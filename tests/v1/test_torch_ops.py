@@ -403,6 +403,74 @@ def scenario_dispatcher_integration(ops: Any, device: str) -> dict[str, torch.Te
     return {"dispatcher_integration": torch.tensor([1], dtype=torch.int32)}
 
 
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Requires the NVIDIA CUDA runtime",
+)
+@pytest.mark.parametrize("staging_device", ["cuda", "cpu", "pinned"])
+def test_block_transfer_skips_prefix_with_raw_staging_pointers(
+    staging_device: str,
+) -> None:
+    """Round-trip partial chunks through the fallback without writing the prefix."""
+    num_layers, num_blocks, block_size = 2, 8, 4
+    num_heads, head_size, blocks_per_chunk = 2, 8, 4
+    chunk_tokens = blocks_per_chunk * block_size
+    shape = (2, num_blocks, block_size, num_heads, head_size)
+    src = [
+        torch.arange(
+            1,
+            1 + 2 * num_blocks * block_size * num_heads * head_size,
+            dtype=torch.float32,
+            device="cuda",
+        ).reshape(shape)
+        + layer
+        for layer in range(num_layers)
+    ]
+    dst = [torch.zeros_like(layer) for layer in src]
+    staging = [
+        torch.empty(
+            (2, num_layers, chunk_tokens, num_heads * head_size),
+            dtype=torch.float32,
+            device="cuda" if staging_device == "cuda" else "cpu",
+            pin_memory=staging_device == "pinned",
+        )
+        for _ in range(num_blocks // blocks_per_chunk)
+    ]
+    staging_ptrs = [chunk.data_ptr() for chunk in staging]
+    shape_desc = _py_ops.PageBufferShapeDesc()
+    shape_desc.kv_size = 2
+    shape_desc.nl = num_layers
+    shape_desc.nb = num_blocks
+    shape_desc.bs = block_size
+    shape_desc.nh = num_heads
+    shape_desc.hs = head_size
+    shape_desc.element_size = torch.float32.itemsize
+    shape_desc.dtype = torch.float32
+    block_ids = torch.arange(num_blocks, dtype=torch.int64, device="cuda")
+    skip_blocks = 1
+    for paged, direction, skip in (
+        (src, lmcache_native.TransferDirection.D2H, 0),
+        (dst, lmcache_native.TransferDirection.H2D, skip_blocks),
+    ):
+        _py_ops.multi_layer_block_kv_transfer(
+            paged,
+            staging_ptrs,
+            block_ids,
+            torch.device("cuda"),
+            direction,
+            shape_desc,
+            chunk_tokens,
+            lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
+            skip,
+        )
+        device_sync("cuda")
+
+    for original, restored in zip(src, dst, strict=True):
+        torch.testing.assert_close(restored[:, skip_blocks:], original[:, skip_blocks:])
+        assert torch.count_nonzero(restored[:, :skip_blocks]).item() == 0
+
+
 def scenario_multi_layer_block_kv_transfer(
     ops: Any, device: str
 ) -> dict[str, torch.Tensor]:
