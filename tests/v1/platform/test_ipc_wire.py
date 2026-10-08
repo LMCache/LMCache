@@ -25,6 +25,7 @@ from lmcache.v1.platform.devices.gcu.ipc_wire import GcuIPCData
 from lmcache.v1.platform.devices.musa.ipc_wire import MusaIPCData
 from lmcache.v1.platform.devices.npu.ipc_wire import NpuIPCData, NpuPlaneData
 from lmcache.v1.platform.devices.rocm.ipc_wire import VmmRocmIPCData
+from lmcache.v1.platform.devices.xpu.ipc_wire import XpuIPCData
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
 from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
 from lmcache.v1.transport.zmq.codec import (
@@ -88,6 +89,11 @@ DESCRIPTORS = [
         version=1,
         metadata=METADATA,
         handle=(0, b"h" * 64, 24, 0, b"refcounter", 0, b"e" * 64, False),
+    ),
+    XpuIPCData(
+        version=1,
+        metadata=METADATA,
+        handle=(0, b"h" * 64, 24, 0, b"/refcounter", 0, b"e" * 64, False),
     ),
 ]
 

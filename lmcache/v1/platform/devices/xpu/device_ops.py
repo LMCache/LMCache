@@ -24,6 +24,9 @@ from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.device_ops_helper import (
     transfer_with_address_kernel,
 )
+from lmcache.v1.platform.devices.xpu.tensor_from_ptr import (
+    construct_xpu_tensor_from_data_pointer,
+)
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -39,6 +42,21 @@ class XpuDeviceOps(DeviceOps):
     def __init__(self) -> None:
         super().__init__()
         self._block_transfer_kernel: Callable[..., None] | None = None
+
+    def tensor_from_ptr(
+        self,
+        ptr: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Create a non-owning XPU tensor from a process-local pointer.
+
+        The LMCache-driven transfer path passes device buffers as raw
+        pointers, so the torch fallback for the block-transfer kernels can
+        only run on XPU once those pointers can be turned back into tensors.
+        """
+        return construct_xpu_tensor_from_data_pointer(ptr, shape, dtype, device)
 
     def ensure_native(self) -> None:
         if self._native_bound:
