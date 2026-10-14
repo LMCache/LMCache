@@ -1232,6 +1232,14 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        allowing L2-to-L1 KV staging to overlap with scheduler queue wait.
        Resumable requests are skipped because their token IDs may be incomplete
        at enqueue time.
+   * - ``lmcache.mp.min_retrieve_tokens``
+     - ``0``
+     - Minimum number of tokens a retrieve must load. When LMCache holds fewer
+       loadable tokens than this beyond vLLM's own prefix-cache hit, the
+       connector skips the retrieve and vLLM computes them. The hit is still
+       recorded, so the chunks are not stored again. ``0`` always retrieves.
+       Raise it when a retrieve's own latency exceeds the prefill time of a
+       short span.
    * - ``lmcache.mp.request_snapshot``
      - ``false``
      - Publish request snapshots. See :ref:`mp-request-snapshot`.
