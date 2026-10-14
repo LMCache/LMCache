@@ -240,6 +240,26 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
         )
 
 
+def test_linker_store_uses_token_offsets_with_packed_prefix() -> None:
+    """An explicit linker offset is measured in tokens with packed inputs."""
+    packed = pack_token_ids(range(18))
+    with _store_connector(revision="revision") as (connector, transfer, _):
+        operation = connector.submit_store(
+            "linker-store",
+            packed,
+            torch.arange(12, 20),
+            device_indices_start=8,
+            store_start=8,
+            cache_salt="tenant",
+        )
+
+        assert operation is not None
+        key = transfer.submit_store.call_args.args[1]
+        assert (key.start, key.end, key.token_bytes) == (8, 16, packed)
+        assert key.cache_salt == "tenant"
+        assert key.request_configs["lmcache.tag.revision"] == "revision"
+
+
 def test_incomplete_packed_token_is_rejected_before_rpc() -> None:
     """Lookup and store reject packed buffers ending in a partial token."""
     client = Mock()
@@ -1358,6 +1378,23 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             [torch.arange(8, 16), torch.tensor([0, 7])],
             device_indices_start=8,
             cache_salt="",
+        )
+
+        self.assertIsNotNone(operation)
+        self.assertEqual(
+            connector._transfer_ctx.store_args[3],
+            [[2, 3], [0, 7]],
+        )
+
+        connector._store_submitted_tokens = {}
+        connector._transfer_ctx = _TransferContext()
+        operation = connector.submit_store(
+            "linker-request",
+            list(range(16)),
+            [torch.arange(8, 16), torch.tensor([0, 7])],
+            device_indices_start=8,
+            cache_salt="",
+            store_start=8,
         )
 
         self.assertIsNotNone(operation)
