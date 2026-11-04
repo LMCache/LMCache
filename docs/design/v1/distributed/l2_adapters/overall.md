@@ -101,6 +101,21 @@ submit_unlock(keys) -> None
   guarantee eventual success (retry internally if needed). The caller will never
   retry.
 
+### Held-Key Query
+
+```
+held_keys(keys) -> list[bool] | None
+```
+
+- **No I/O, no read locks:** reports whether each key is committed or has a
+  store in flight, from the adapter's own state. A lookup uses it for the
+  chunks that the engine's own cache covers: it neither locks nor loads
+  them, so `submit_lookup_and_lock_task` does not fit. An adapter may hold
+  its own index mutex briefly while it answers.
+- **Optional:** the default returns `None`, meaning the adapter cannot tell.
+- **A failed write reads as absent** once it has failed, so a later caller
+  sees the gap.
+
 ### Load Operations
 
 ```
