@@ -221,8 +221,8 @@ class StorageManager:
             )
             cleanup.callback(PeriodicEventNotifier.shutdown)
 
-            # Probes the adapters that support it and tracks whether their
-            # backends are usable.
+            # Probes the adapters that support it and tells the controllers
+            # which ones to route around while their backend is down.
             self._health_monitor = L2HealthMonitor(config.l2_health_config)
 
             for ac in config.l2_adapter_config.adapters:
@@ -286,6 +286,7 @@ class StorageManager:
                     descriptors,
                     create_store_policy(config.store_policy, self._l1_managers),
                     eviction_config=manager.config.eviction or config.eviction_config,
+                    adapter_available=self._health_monitor.is_available,
                 )
                 self._store_controllers[manager.l1_manager_id] = controller
                 controller.start()
@@ -301,14 +302,16 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                adapter_available=self._health_monitor.is_available,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
 
-            # Its cleanup runs before the adapters are closed. It starts no
-            # more probes or reconnects and joins the ones in flight (within
-            # their budgets); one that overran may still be running when the
-            # adapters close, which the adapter contract allows.
+            # Started after the controllers so the first state change finds
+            # them ready. Its cleanup runs before the adapters are closed. It
+            # starts no more probes or reconnects and joins the ones in flight
+            # (within their budgets); one that overran may still be running
+            # when the adapters close, which the adapter contract allows.
             self._health_monitor.start()
             cleanup.callback(self._health_monitor.stop)
 

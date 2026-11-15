@@ -826,6 +826,9 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--l2-health-check-interval-s``
      - ``5``
      - Seconds between health probes of L2 adapters that support them.
+       While an adapter's backend does not answer, no new stores or lookups
+       are sent to it and lookups already waiting on it are given up; when the
+       backend is back the adapter reconnects without restarting the server.
        The result is part of each adapter's entry in ``/status``
        (``l2_adapters``: ``state``, ``reason``, ``consecutive_failures``,
        ``seconds_since_last_ok``, ``data_plane_ok`` and
@@ -845,12 +848,12 @@ Source: ``lmcache/v1/distributed/config.py``
        being called while or after it is closed.
    * - ``--l2-health-failure-threshold``
      - ``3``
-     - Consecutive failed probes before an L2 adapter is reported as
-       unavailable.  A data-plane failure that the adapter reports itself
-       makes it unavailable at once, and a successful probe does not
-       bring it back: only the adapter's report that the data plane works
-       again does (``data_plane_ok`` shows which it is).  An adapter that
-       supports reconnect is reconnected meanwhile.
+     - Consecutive failed probes before an L2 adapter is marked unavailable
+       and no new work is routed to it.  A data-plane failure that the
+       adapter reports itself makes it unavailable at once, and a successful
+       probe does not bring it back: only the adapter's report that the data
+       plane works again does (``data_plane_ok`` shows which it is).  An
+       adapter that supports reconnect is reconnected meanwhile.
 
 L2 Adapters
 -----------
