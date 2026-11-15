@@ -54,6 +54,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2ReconfigureError,
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
+from lmcache.v1.distributed.l2_health_monitor import L2HealthMonitor
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.distributed.serde import create_serde_processor
 from lmcache.v1.distributed.storage_controllers import (
@@ -191,12 +192,17 @@ class StorageManager:
             )
             cleanup.callback(PeriodicEventNotifier.shutdown)
 
+            # Probes the adapters that support it and tracks whether their
+            # backends are usable.
+            self._health_monitor = L2HealthMonitor(config.l2_health_config)
+
             for ac in config.l2_adapter_config.adapters:
                 self._check_dax_devices_unowned(ac)
                 adapter_id, adapter, descriptor = self._build_l2_adapter(ac)
                 cleanup.callback(adapter.close)
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
+                self._health_monitor.register(adapter_id, adapter, descriptor.type_name)
 
             # Per-cache_salt quota registry. Shared across the L2 eviction
             # controller (reads quotas each cycle) and the HTTP quota
@@ -270,6 +276,11 @@ class StorageManager:
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
 
+            # Its cleanup runs before the adapters are closed, so no
+            # probe or reconnect touches an adapter that is being closed.
+            self._health_monitor.start()
+            cleanup.callback(self._health_monitor.stop)
+
             # L2 usage gauge — one observation per adapter, tagged by
             # ``l2_name``.  Parallel to the L1 ``l1_memory_usage_bytes`` gauge.
             register_gauge(
@@ -280,6 +291,16 @@ class StorageManager:
                     "``l2_name`` (one observation per adapter)."
                 ),
                 self.get_l2_usages,
+            )
+            register_gauge(
+                "lmcache.l2",
+                "lmcache_mp.l2_adapter_available",
+                (
+                    "1 while an L2 adapter's backend is usable, 0 while the "
+                    "health monitor has marked it unavailable; one observation "
+                    "per adapter that supports health probes."
+                ),
+                self._health_monitor.get_availability_observations,
             )
             cleanup.pop_all()
 
@@ -1179,6 +1200,7 @@ class StorageManager:
             with self._adapters_lock:
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
+            self._health_monitor.register(adapter_id, adapter, descriptor.type_name)
             owner = manager.l1_manager_id
             self._store_controllers[owner].add_adapter(adapter_id, adapter, descriptor)
             self._prefetch_controller.add_adapter(adapter_id, adapter, descriptor)
@@ -1253,6 +1275,7 @@ class StorageManager:
                     self._closing_adapters.add(adapter_id)
                 self._publish_capacity_changed()
 
+            self._health_monitor.unregister(adapter_id)
             adapter.close()
             with self._adapters_lock:
                 del self._l2_adapters[adapter_id]
@@ -1298,6 +1321,8 @@ class StorageManager:
         may still access L1 buffers.
         The periodic event notifier shuts down after the adapters close.
         """
+        # First, so that no reconnect starts while the adapters are closed.
+        self._health_monitor.stop()
         self._prefetch_controller.stop()
         for controller in self._store_controllers.values():
             controller.stop()
@@ -1354,6 +1379,7 @@ class StorageManager:
         prefetch = self._prefetch_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
         adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
+        l2_health = self._health_monitor.report_status()
         result = {
             "is_healthy": all(
                 c["is_healthy"]
@@ -1372,6 +1398,8 @@ class StorageManager:
             "prefetch_controller": prefetch,
             "l2_eviction_controller": l2_eviction,
             "l2_adapters": adapters,
+            "l2_health": l2_health,
+            "l2_degraded": l2_health["degraded"],
             "num_l2_adapters": len(adapters),
             "l1_usage": self.get_l1_usage(),
             "l1_capacity_bytes_by_backend": dict(capacities),
