@@ -151,9 +151,10 @@ def test_store_owner_callback_round_trip(
         num_kernel_groups=2,
         object_groups=[ObjectGroupInfo(kernel_group_indices=[i]) for i in range(2)],
     )
-    entry = SimpleNamespace(
+    entry = transfer.ContextEntry(
         cache_context=cache_context,
         model_name="model",
+        world_size=1,
         chunk_size=2,
         event_backend=backend,
     )

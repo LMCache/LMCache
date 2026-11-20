@@ -49,6 +49,9 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
         event_module: Object exposing the CUDA-style ``Event`` class
             (``torch.cuda`` on ROCm).
         device_type: Device-type label used in error messages.
+        max_event_records: See ``EventIPCBackend.max_event_records``.
+            The host poll queries the importer's kept import of an event, which
+            tracks the event's latest record like a stream wait does.
         timeout_s: Seconds ``wait_event`` polls before it falls back to a
             stream wait.
         clock: Monotonic clock in seconds; injectable for testing.
@@ -59,11 +62,16 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
         self,
         event_module: object,
         device_type: str,
+        max_event_records: int | None = 1,
         timeout_s: float = HOST_EVENT_WAIT_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        super().__init__(event_module=event_module, device_type=device_type)
+        super().__init__(
+            event_module=event_module,
+            device_type=device_type,
+            max_event_records=max_event_records,
+        )
         self._timeout_s = timeout_s
         self._clock = clock
         self._sleep = sleep

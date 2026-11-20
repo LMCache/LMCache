@@ -152,6 +152,7 @@ def test_rocm_device_spec_keeps_the_cuda_backend_by_default(
     backend = RocmDeviceSpec().event_ipc_backend
 
     assert type(backend) is DefaultEventIPCBackend
+    assert backend.max_event_records == 31
 
 
 def test_rocm_device_spec_selects_the_host_wait_backend_when_enabled(
@@ -168,6 +169,8 @@ def test_rocm_device_spec_selects_the_host_wait_backend_when_enabled(
 
     assert isinstance(backend, RocmHostWaitEventIPCBackend)
     assert backend.device_type == "cuda"
+    # The host wait keeps the ROCm event-reuse capability.
+    assert backend.max_event_records == spec.ipc_event_max_records == 31
     assert spec.event_ipc_backend is backend
     assert event.query() is True
     assert event.stream_waits == []
@@ -186,4 +189,5 @@ def test_rocm_device_spec_ignores_the_variable_under_isolated_ipc(
     backend = RocmDeviceSpec().event_ipc_backend
 
     assert isinstance(backend, TimelineSemaphoreEventIPCBackend)
+    assert backend.max_event_records == 1
     assert len(warnings) == 1
