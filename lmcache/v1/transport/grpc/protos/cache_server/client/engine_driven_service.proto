@@ -36,6 +36,7 @@ message RegisterKvCacheEngineDrivenContextRequest {
   repeated GroupLayout group_layouts = 10;
   optional string worker_set_id = 12;
   optional string engine_id = 13;
+  bool inline_only = 14;
 }
 
 message RegisterKvCacheEngineDrivenContextResponse {
