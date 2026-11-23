@@ -276,8 +276,10 @@ class StorageManager:
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
 
-            # Its cleanup runs before the adapters are closed, so no
-            # probe or reconnect touches an adapter that is being closed.
+            # Its cleanup runs before the adapters are closed. It starts no
+            # more probes or reconnects and joins the ones in flight (within
+            # their budgets); one that overran may still be running when the
+            # adapters close, which the adapter contract allows.
             self._health_monitor.start()
             cleanup.callback(self._health_monitor.stop)
 
@@ -1275,6 +1277,8 @@ class StorageManager:
                     self._closing_adapters.add(adapter_id)
                 self._publish_capacity_changed()
 
+            # No more probes or reconnects start; the ones in flight are joined
+            # (within their budgets) before the adapter is closed.
             self._health_monitor.unregister(adapter_id)
             adapter.close()
             with self._adapters_lock:
@@ -1321,7 +1325,9 @@ class StorageManager:
         may still access L1 buffers.
         The periodic event notifier shuts down after the adapters close.
         """
-        # First, so that no reconnect starts while the adapters are closed.
+        # First: no probe or reconnect starts from here on, and the ones in
+        # flight are joined (within their budgets) before any close below. One
+        # that overran may still be running, which the adapter contract allows.
         self._health_monitor.stop()
         self._prefetch_controller.stop()
         for controller in self._store_controllers.values():

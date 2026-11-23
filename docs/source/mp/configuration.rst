@@ -833,6 +833,11 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--l2-health-probe-timeout-s``
      - ``2``
      - Seconds a health probe may take before it counts as a failure.
+       Shutting down, or removing an adapter, waits for a probe in
+       progress up to this long plus 1 s (5 s plus 1 s for a reconnect)
+       before closing the adapter.  One that has not returned by then is
+       left running: an adapter must return within its budget and tolerate
+       being called while or after it is closed.
    * - ``--l2-health-failure-threshold``
      - ``3``
      - Consecutive failed probes before an L2 adapter is reported as

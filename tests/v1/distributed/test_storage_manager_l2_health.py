@@ -8,6 +8,9 @@ runtime add/delete and ``close``.
 """
 
 # Standard
+from collections.abc import Iterator
+import contextlib
+import threading
 import time
 
 # Third Party
@@ -46,22 +49,70 @@ class _ScriptedProbeConfig(MockL2AdapterConfig):
 
 
 class _ScriptedAdapter(MockL2Adapter):
-    """A mock adapter that supports probing; ``backend_up`` is the script."""
+    """A mock adapter that supports probing and reconnect.
+
+    ``backend_up`` and ``connection_broken`` are the script. Probes wait while
+    ``probe_gate`` is clear and reconnects take ``reconnect_s`` seconds, which
+    lets a test hold the monitor inside the adapter. Any probe or reconnect
+    still running when ``close`` is called, or started after it, is counted
+    in ``calls_overlapping_close``.
+    """
 
     def __init__(self, config: MockL2AdapterConfig) -> None:
         super().__init__(config)
         self.backend_up = True
+        self.connection_broken = False
         self.probe_calls = 0
+        self.reconnect_calls = 0
+        self.reconnect_s = 0.0
+        self.probe_gate = threading.Event()
+        self.probe_gate.set()
+        self.closed = False
+        self.calls_overlapping_close = 0
+        self._calls_inside = 0
+        self._calls_lock = threading.Lock()
 
     @property
     def supports_health_probe(self) -> bool:
         return True
 
     def probe_health(self, timeout_s: float) -> HealthProbe:
-        self.probe_calls += 1
-        if self.backend_up:
+        with self._inside():
+            self.probe_calls += 1
+            self.probe_gate.wait()
+            if not self.backend_up:
+                return HealthProbe(ProbeStatus.UNREACHABLE, "scripted outage")
+            if self.connection_broken:
+                return HealthProbe(ProbeStatus.RECONNECT_NEEDED, "scripted break")
             return HealthProbe(ProbeStatus.OK)
-        return HealthProbe(ProbeStatus.UNREACHABLE, "scripted outage")
+
+    @property
+    def supports_reconnect(self) -> bool:
+        return True
+
+    def reconnect(self, timeout_s: float) -> None:
+        with self._inside():
+            self.reconnect_calls += 1
+            time.sleep(self.reconnect_s)
+            self.connection_broken = False
+
+    def close(self) -> None:
+        with self._calls_lock:
+            self.closed = True
+            self.calls_overlapping_close += self._calls_inside
+        super().close()
+
+    @contextlib.contextmanager
+    def _inside(self) -> Iterator[None]:
+        with self._calls_lock:
+            if self.closed:
+                self.calls_overlapping_close += 1
+            self._calls_inside += 1
+        try:
+            yield
+        finally:
+            with self._calls_lock:
+                self._calls_inside -= 1
 
 
 # Every adapter built by the factory, in creation order.
@@ -176,3 +227,91 @@ def test_adapters_that_do_not_support_probing_are_left_alone():
         assert status["l2_degraded"] is False
     finally:
         manager.close()
+
+
+class TestShutdownWaitsForTheMonitor:
+    """No probe or reconnect is inside an adapter when StorageManager closes
+    it, as long as the adapter keeps to its budgets."""
+
+    @staticmethod
+    def _manager(**health) -> StorageManager:
+        _created.clear()
+        config = _manager_config(1)
+        config.l2_health_config = L2HealthConfig(
+            check_interval_s=0.05, failure_threshold=1, **health
+        )
+        return StorageManager(config)
+
+    def test_close_waits_for_a_probe_within_its_budget(self):
+        # The probe started last round and is still inside its budget plus
+        # grace (2 s) when close() begins.
+        manager = self._manager(probe_timeout_s=1.0)
+        adapter = _created[0]
+        _wait_until(lambda: adapter.probe_calls >= 1)
+        adapter.probe_gate.clear()
+        _wait_until(lambda: adapter.probe_calls >= 2)
+        threading.Timer(1.8, adapter.probe_gate.set).start()
+
+        manager.close()
+
+        assert adapter.calls_overlapping_close == 0
+
+    def test_close_does_not_wait_for_ever_on_a_probe_that_overruns(self):
+        manager = self._manager(probe_timeout_s=0.5)
+        adapter = _created[0]
+        _wait_until(lambda: adapter.probe_calls >= 1)
+        adapter.probe_gate.clear()
+        adapter.connection_broken = True
+        _wait_until(lambda: adapter.probe_calls >= 2)
+
+        started = time.monotonic()
+        manager.close()
+        elapsed = time.monotonic() - started
+        # The probe is still inside the closed adapter and now returns
+        # RECONNECT_NEEDED: nothing may act on it.
+        adapter.probe_gate.set()
+        time.sleep(0.3)
+
+        # Budget + grace for the probe, then the loop thread's bound.
+        assert elapsed < 4.0
+        assert adapter.reconnect_calls == 0
+
+    def test_close_waits_for_a_reconnect_within_its_budget(self):
+        # Longer than the old fixed 5 s wait for reconnect threads.
+        manager = self._manager(probe_timeout_s=0.5, reconnect_timeout_s=8.0)
+        adapter = _created[0]
+        adapter.reconnect_s = 6.0
+        adapter.connection_broken = True
+        _wait_until(lambda: adapter.reconnect_calls == 1)
+
+        manager.close()
+
+        assert adapter.calls_overlapping_close == 0
+
+    def test_delete_waits_for_a_slow_reconnect(self, manager):
+        adapter_id = manager.add_l2_adapter(_ScriptedProbeConfig(0.01, 10.0))
+        added = _created[-1]
+        added.reconnect_s = 1.0
+        added.connection_broken = True
+        _wait_until(lambda: added.reconnect_calls == 1)
+
+        manager.delete_l2_adapter(adapter_id)
+
+        assert added.calls_overlapping_close == 0
+
+    def test_no_reconnect_starts_once_close_has_begun(self):
+        # The probe that asks for a reconnect is still running when close()
+        # begins and returns while close() waits for it.
+        manager = self._manager(probe_timeout_s=2.0)
+        adapter = _created[0]
+        _wait_until(lambda: adapter.probe_calls >= 1)
+        adapter.probe_gate.clear()
+        adapter.connection_broken = True
+        _wait_until(lambda: adapter.probe_calls >= 2)
+        threading.Timer(0.5, adapter.probe_gate.set).start()
+
+        manager.close()
+        time.sleep(0.3)
+
+        assert adapter.reconnect_calls == 0
+        assert adapter.calls_overlapping_close == 0
