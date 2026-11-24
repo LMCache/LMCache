@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
@@ -139,6 +140,8 @@ class L2AdapterInterface(ABC):
         self._backend_name: str = ""
         self._shared: bool = False
         self._event_bus = get_event_bus()
+        # Installed by the health monitor; see ``set_failure_reporter``.
+        self._failure_reporter: Callable[[str], None] | None = None
 
         # Centralized byte accounting. Subclasses pass ``sizes`` to
         # ``_notify_keys_stored`` / ``_notify_keys_deleted`` and the base
@@ -647,6 +650,13 @@ class L2AdapterInterface(ABC):
         answers while the adapter's own connection is broken is
         ``ProbeStatus.RECONNECT_NEEDED``, not ``OK``.
 
+        A probe is not expected to detect a data plane that fails while the
+        control plane answers (for example, a peer whose RPC endpoint is up
+        while the transfer channel behind it is gone): telling that apart
+        would take a real transfer of a known object on every probe. An
+        adapter with such a separate data path reports those failures with
+        :meth:`report_failure` instead.
+
         Args:
             timeout_s: The budget for the whole probe, whatever steps it has.
                 The monitor treats a probe that has not returned shortly after
@@ -700,6 +710,53 @@ class L2AdapterInterface(ABC):
             NotImplementedError: ``supports_reconnect`` is ``False``.
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement reconnect")
+
+    def set_failure_reporter(self, reporter: Callable[[str], None] | None) -> None:
+        """Install the callback that :meth:`report_failure` forwards to.
+
+        Called by the health monitor when it registers an adapter that
+        supports probing (with ``None`` when it unregisters it), so the
+        adapter never holds a reference to the monitor. Wrapping adapters
+        forward the call to the adapter they wrap, which owns the data path.
+
+        Args:
+            reporter: Called with the failure reason; ``None`` removes it.
+        """
+        self._failure_reporter = reporter
+
+    def report_failure(self, reason: str) -> None:
+        """Report that a data-plane operation failed because of a transport
+        or backend fault.
+
+        Optional: an adapter whose probe already sees every fault never needs
+        to call it. An adapter whose data path can fail while
+        :meth:`probe_health` still succeeds calls it from the thread that saw
+        the failure, so the monitor stops routing to it at once instead of
+        after ``failure_threshold`` failed probes. Without an installed
+        reporter (the adapter does not support probing, or the monitor is
+        disabled) the call does nothing.
+
+        Contract:
+
+        * Non-blocking and never raises, so it is safe on a transfer thread
+          and on every failed request. Reports that arrive while the adapter
+          is already out of rotation are counted and dropped, so a dead peer
+          does not cause a log storm.
+        * Only transport and data-plane errors qualify (connection lost,
+          transfer failed, I/O error). A miss, or a backend refusing a
+          request (full, not found, rejected), is a result, not a health
+          event; reporting it would take healthy capacity out of rotation.
+        * The first report makes the adapter unavailable. Recovery stays
+          probe-driven: only a probe that started after the latest report can
+          make it available again, and the result of a probe or reconnect
+          that started before it is discarded.
+
+        Args:
+            reason: Short human-readable cause, shown in ``/status`` and logs.
+        """
+        reporter = self._failure_reporter
+        if reporter is not None:
+            reporter(reason)
 
     #####################
     # Cleanup Interface

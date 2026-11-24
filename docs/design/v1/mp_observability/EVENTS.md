@@ -134,7 +134,7 @@ Health-monitoring event for the L2 prefetch path. See LM-291.
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
 | `L2_PREFETCH_FAILED` | `reason`, `keys` | `str`, `list[ObjectKey]` | `reason` ∈ {`l1_oom`, `l1_contended`, `not_found`} |
-| `L2_ADAPTER_HEALTH_CHANGED` | `adapter_index`, `l2_name`, `old_state`, `new_state`, `reason` | `int`, `str`, `str`, `str`, `str` | `old_state`/`new_state` ∈ {`healthy`, `unavailable`, `recovering`}; `reason` is the probe's or the reconnect's failure text, empty on recovery |
+| `L2_ADAPTER_HEALTH_CHANGED` | `adapter_index`, `l2_name`, `old_state`, `new_state`, `reason` | `int`, `str`, `str`, `str`, `str` | `old_state`/`new_state` ∈ {`healthy`, `unavailable`, `recovering`}; `reason` is the failure text of the probe, the reconnect or the data-plane failure report (`report_failure`) that caused the change, empty on recovery |
 
 Producers of `L2_PREFETCH_FAILED` (all in `PrefetchController`):
 - `reason=l1_oom` — emitted when `reserve_write` of a load's L1 staging buffer returns `OUT_OF_MEMORY`. The affected cells drop their L2 lock and the request is re-planned on what was reserved.
@@ -148,7 +148,9 @@ needed when that happens.
 
 Producer of `L2_ADAPTER_HEALTH_CHANGED`: `L2HealthMonitor`
 (`lmcache/v1/distributed/l2_health_monitor.py`), once per state change of an
-adapter that supports `probe_health`.
+adapter that supports `probe_health`. A burst of data-plane failure reports
+publishes one event: reports that arrive while the adapter is already out of
+rotation only increment `dropped_failure_reports` in `/status`.
 
 ---
 

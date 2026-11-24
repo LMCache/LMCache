@@ -21,6 +21,7 @@ single-gap repros.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 import hashlib
 import threading
@@ -441,6 +442,11 @@ class FaultInjectL2Adapter(L2AdapterInterface):
     def reconnect(self) -> None:
         """Reconnect the inner adapter's backend."""
         self._inner.reconnect()
+
+    def set_failure_reporter(self, reporter: Callable[[str], None] | None) -> None:
+        """Install the reporter on the inner adapter, which owns the data
+        path."""
+        self._inner.set_failure_reporter(reporter)
 
     def get_memory_tags(self) -> MemoryTags:
         """Return the inner adapter's memory tags."""

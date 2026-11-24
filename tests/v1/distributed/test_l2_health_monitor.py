@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for L2HealthMonitor.
 
-The monitor decides, from the probe results of L2 adapters, which ones may take
-new work. These tests drive it with adapters whose probe results and reconnect
-behavior the test controls, through the public interface only: ``check_once``,
-``is_available`` and ``report_status``.
+The monitor decides, from the probe results of L2 adapters and the failures
+they report from their data path, which ones may take new work. These tests
+drive it with adapters whose probe results and reconnect behavior the test
+controls, through the public interface only: ``check_once``, ``is_available``,
+``report_status`` and the adapter's ``report_failure``.
 """
 
 # Standard
@@ -16,6 +17,9 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.config import L2HealthConfig
+from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
+    FaultInjectL2Adapter,
+)
 from lmcache.v1.distributed.l2_adapters.health import (
     HealthProbe,
     L2ReconnectError,
@@ -50,8 +54,20 @@ class _ProbedAdapter(MockL2Adapter):
         self.reconnect_calls = 0
         # When set, the next probe blocks until the event is set.
         self.hold_probe: threading.Event | None = None
+        # When set, reconnect blocks until the event is set.
+        self.hold_reconnect: threading.Event | None = None
         # When set, reconnect raises it.
         self.reconnect_error: Exception | None = None
+        # Every reporter the monitor installed, in order; a transfer thread
+        # may still hold one after the monitor removed it.
+        self.installed_reporters: list = []
+        self.has_reporter = False
+
+    def set_failure_reporter(self, reporter) -> None:
+        if reporter is not None:
+            self.installed_reporters.append(reporter)
+        self.has_reporter = reporter is not None
+        super().set_failure_reporter(reporter)
 
     def push_result(self, result: HealthProbe) -> None:
         """Make every following probe return ``result``."""
@@ -73,18 +89,35 @@ class _ProbedAdapter(MockL2Adapter):
 
     def reconnect(self) -> None:
         self.reconnect_calls += 1
+        if self.hold_reconnect is not None:
+            self.hold_reconnect.wait()
         if self.reconnect_error is not None:
             raise self.reconnect_error
 
 
-def _monitor(threshold: int = 2, probe_timeout_s: float = 0.3) -> L2HealthMonitor:
+def _monitor(
+    threshold: int = 2, probe_timeout_s: float = 0.3, check_interval_s: float = 0
+) -> L2HealthMonitor:
     return L2HealthMonitor(
         L2HealthConfig(
-            check_interval_s=0,
+            check_interval_s=check_interval_s,
             probe_timeout_s=probe_timeout_s,
             failure_threshold=threshold,
         )
     )
+
+
+def _enabled_monitor(threshold: int = 2) -> L2HealthMonitor:
+    """An enabled monitor whose loop never fires during a test; the test drives
+    rounds with ``check_once``."""
+    return _monitor(threshold=threshold, check_interval_s=3600)
+
+
+def _wait_until(condition, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.01)
 
 
 def _state(monitor: L2HealthMonitor, adapter_id: int = 0) -> str:
@@ -101,6 +134,20 @@ def _wait_for_state(
             f"adapter {adapter_id} still {_state(monitor, adapter_id)}, wanted {wanted}"
         )
         time.sleep(0.02)
+
+
+@pytest.fixture(autouse=True)
+def _capture_monitor_logs(caplog):
+    """LMCache loggers do not propagate to the root logger, where pytest
+    attaches its caplog handler. Attach the same handler to the monitor's
+    logger directly when pytest has not already done so."""
+    logger = logging.getLogger(L2HealthMonitor.__module__)
+    added = caplog.handler not in logger.handlers
+    if added:
+        logger.addHandler(caplog.handler)
+    yield
+    if added:
+        logger.removeHandler(caplog.handler)
 
 
 @pytest.fixture
@@ -374,6 +421,148 @@ class TestStatusReport:
             for value, attrs in monitor.get_availability_observations()
         )
         assert observations == {3: 0, 5: 1}
+
+
+class TestFailureReports:
+    """``report_failure`` covers a data plane that fails while probes pass."""
+
+    def test_first_report_takes_it_out_and_a_later_probe_brings_it_back(self, adapters):
+        adapter = adapters([OK])
+        monitor = _enabled_monitor(threshold=3)
+        monitor.register(0, adapter, "p2p")
+        monitor.check_once()
+
+        adapter.report_failure("RDMA read failed")
+
+        # No probe ran in between: one report is enough, no threshold.
+        assert not monitor.is_available(0)
+        status = monitor.report_status()["adapters"][0]
+        assert status["state"] == "unavailable"
+        assert "RDMA read failed" in status["reason"]
+
+        monitor.check_once()
+        assert monitor.is_available(0)
+
+    def test_a_probe_running_when_a_failure_is_reported_cannot_clear_it(self, adapters):
+        adapter = adapters([OK])
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        adapter.hold_probe = threading.Event()
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+
+        adapter.report_failure("RDMA read failed")
+        hold, adapter.hold_probe = adapter.hold_probe, None
+        hold.set()
+        probe_round.join()
+
+        # That probe answered OK, but it started before the report.
+        assert not monitor.is_available(0)
+        monitor.check_once()
+        assert monitor.is_available(0)
+
+    def test_a_reconnect_running_when_a_failure_is_reported_cannot_clear_it(
+        self, adapters
+    ):
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        monitor = _enabled_monitor(threshold=1)
+        monitor.register(0, adapter, "p2p")
+        adapter.hold_reconnect = threading.Event()
+        monitor.check_once()
+        _wait_until(lambda: adapter.reconnect_calls == 1)
+        assert _state(monitor) == "recovering"
+
+        adapter.report_failure("RDMA read failed")
+        adapter.hold_reconnect.set()
+
+        _wait_for_state(monitor, "unavailable")
+        assert "data-plane failure" in monitor.report_status()["adapters"][0]["reason"]
+        adapter.push_result(OK)
+        monitor.check_once()
+        assert monitor.is_available(0)
+
+    def test_a_burst_of_reports_never_waits_on_a_hung_probe_and_is_coalesced(
+        self, adapters, caplog
+    ):
+        adapter = adapters([OK])
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        adapter.hold_probe = threading.Event()
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+
+        num_threads, per_thread = 8, 50
+
+        def report_many(i: int) -> None:
+            for j in range(per_thread):
+                adapter.report_failure(f"transfer {i}/{j} failed")
+
+        reporters = [
+            threading.Thread(target=report_many, args=(i,)) for i in range(num_threads)
+        ]
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            for t in reporters:
+                t.start()
+            for t in reporters:
+                t.join(timeout=5)
+        # All returned while the probe is still hung.
+        assert not any(t.is_alive() for t in reporters)
+        assert adapter.probe_calls == 1
+
+        status = monitor.report_status()["adapters"][0]
+        assert status["state"] == "unavailable"
+        # Only the first report changed anything, and only it was logged.
+        assert status["dropped_failure_reports"] == num_threads * per_thread - 1
+        assert len(caplog.records) == 1
+        adapter.hold_probe.set()
+        probe_round.join()
+
+    def test_a_report_racing_unregister_is_ignored(self, adapters, caplog):
+        # The transfer thread took the reporter just before unregister removed
+        # it, and calls it after. A new adapter registered under the same id
+        # must not be affected, and nothing is logged.
+        adapter = adapters([OK])
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        (stale_reporter,) = adapter.installed_reporters
+        monitor.unregister(0)
+        # The adapter no longer holds the monitor's reporter.
+        assert not adapter.has_reporter
+        monitor.register(0, adapters([OK]), "p2p")
+
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            stale_reporter("RDMA read failed")
+
+        assert monitor.is_available(0)
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        "probe_supported, check_interval_s",
+        [(False, 3600), (True, 0)],
+        ids=["adapter-without-probe", "monitor-disabled"],
+    )
+    def test_ignored_when_nothing_could_bring_it_back(
+        self, adapters, probe_supported, check_interval_s
+    ):
+        adapter = adapters([OK], probe_supported=probe_supported)
+        monitor = _monitor(check_interval_s=check_interval_s)
+        monitor.register(0, adapter, "p2p")
+
+        adapter.report_failure("RDMA read failed")
+
+        assert monitor.is_available(0)
+
+    def test_a_report_from_a_wrapped_adapter_reaches_the_monitor(self, adapters):
+        inner = adapters([OK])
+        wrapper = FaultInjectL2Adapter(inner, rate=0.0, seed=0, gap_indices=())
+        monitor = _enabled_monitor()
+        monitor.register(0, wrapper, "fault_inject")
+
+        inner.report_failure("RDMA read failed")
+
+        assert not monitor.is_available(0)
 
 
 class TestConfigValidation:

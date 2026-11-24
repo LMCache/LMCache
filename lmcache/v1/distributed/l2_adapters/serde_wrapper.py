@@ -30,6 +30,7 @@ invariants don't need to change.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import enum
 import select
@@ -372,6 +373,11 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def reconnect(self) -> None:
         """Reconnect the inner adapter's backend."""
         self._inner.reconnect()
+
+    def set_failure_reporter(self, reporter: Callable[[str], None] | None) -> None:
+        """Install the reporter on the inner adapter, which owns the data
+        path."""
+        self._inner.set_failure_reporter(reporter)
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -20,6 +20,14 @@ State transitions, driven by the probe result:
   when ``UNAVAILABLE``, after ``failure_threshold`` consecutive failures when
   ``HEALTHY``), with the state ``RECOVERING`` meanwhile. Otherwise it counts
   like ``UNREACHABLE``.
+
+A probe cannot see a data plane that fails while the control plane answers, so
+an adapter can also report a failure from its data path
+(``L2AdapterInterface.report_failure``). The first report makes a ``HEALTHY``
+adapter ``UNAVAILABLE`` at once. Every report also advances the adapter's
+failure generation, and the result of a probe or reconnect that started under
+an older generation is discarded, so only a probe that started after the
+latest report can bring the adapter back.
 """
 
 # Future
@@ -27,6 +35,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
+import functools
 import threading
 import time
 
@@ -66,6 +75,12 @@ class _Entry:
     last_reason: str = ""  # lock
     last_change_unix_s: float = 0.0  # lock
     last_ok_unix_s: float | None = None  # lock
+    # Advanced by every failure report. A probe or reconnect records it when
+    # it starts; a result recorded under an older generation is discarded.
+    failure_generation: int = 0  # lock
+    # Reports that changed nothing because the adapter was already out of
+    # rotation; they still advance ``failure_generation``.
+    dropped_failure_reports: int = 0  # lock
     # Written by the monitor loop thread only.
     probe_thread: threading.Thread | None = None
     # Written by the probe thread just before it exits; read by the loop thread
@@ -84,8 +99,9 @@ class L2HealthMonitor:
         """
         Args:
             config: Probe interval, probe timeout and failure threshold. An
-                interval of ``0`` makes :meth:`start` a no-op, so no adapter
-                is ever probed.
+                interval of ``0`` disables the monitor: :meth:`start` is a
+                no-op and no failure reporter is installed, so no adapter
+                ever leaves ``HEALTHY``.
         """
         self._config = config
         self._lock = threading.Lock()
@@ -101,21 +117,32 @@ class L2HealthMonitor:
     def register(self, adapter_id: int, adapter: L2AdapterInterface, name: str) -> None:
         """Start tracking an adapter, initially ``HEALTHY``.
 
+        For an adapter that supports probing, and while the monitor is
+        enabled, this also installs the adapter's failure reporter (see
+        ``L2AdapterInterface.report_failure``). Without probing nothing could
+        bring a reported adapter back, so no reporter is installed then.
+
         Args:
             adapter_id: The adapter's stable id, as controllers know it.
             adapter: The adapter to probe.
             name: The adapter's type name, for logs, events and status.
         """
+        entry = _Entry(adapter=adapter, name=name, last_change_unix_s=time.time())
         with self._lock:
-            self._entries[adapter_id] = _Entry(
-                adapter=adapter, name=name, last_change_unix_s=time.time()
+            self._entries[adapter_id] = entry
+        if self._config.check_interval_s > 0 and adapter.supports_health_probe:
+            adapter.set_failure_reporter(
+                functools.partial(self._on_failure_report, adapter_id, entry)
             )
 
     def unregister(self, adapter_id: int) -> None:
-        """Stop tracking an adapter. A reconnect already running is left to
-        finish and its outcome is discarded."""
+        """Stop tracking an adapter and remove its failure reporter. A
+        reconnect already running is left to finish and its outcome is
+        discarded."""
         with self._lock:
-            self._entries.pop(adapter_id, None)
+            entry = self._entries.pop(adapter_id, None)
+        if entry is not None:
+            entry.adapter.set_failure_reporter(None)
 
     # ------------------------------------------------------------------
     # Queries
@@ -141,10 +168,12 @@ class L2HealthMonitor:
         Returns:
             ``{"enabled": bool, "degraded": bool, "adapters": [...]}``. Each
             adapter entry has ``adapter_id`` (int), ``l2_name`` (str), ``state``
-            (str, a ``BackendState`` value), ``reason`` (str, the last probe's
-            reason), ``consecutive_failures`` (int) and
-            ``seconds_since_last_ok`` (float, ``None`` if never probed OK).
-            Only adapters that support probing are listed; ``degraded`` is true
+            (str, a ``BackendState`` value), ``reason`` (str, the cause of the
+            last probe result or state change), ``consecutive_failures``
+            (int), ``seconds_since_last_ok`` (float, ``None`` if never probed
+            OK) and ``dropped_failure_reports`` (int, failure reports that
+            arrived while the adapter was already out of rotation). Only
+            adapters that support probing are listed; ``degraded`` is true
             when any of them is not ``HEALTHY``.
         """
         now = time.time()
@@ -161,6 +190,7 @@ class L2HealthMonitor:
                         if entry.last_ok_unix_s is None
                         else round(now - entry.last_ok_unix_s, 1)
                     ),
+                    "dropped_failure_reports": entry.dropped_failure_reports,
                 }
                 for adapter_id, entry in sorted(self._entries.items())
                 if entry.adapter.supports_health_probe
@@ -226,16 +256,18 @@ class L2HealthMonitor:
         The loop thread calls this every ``check_interval_s``; tests call it
         directly. Adapters being reconnected are skipped.
         """
+        # The generation is read before the probe starts, so a report that
+        # arrives while it runs leaves it behind.
         with self._lock:
             managed = [
-                (adapter_id, entry)
+                (adapter_id, entry, entry.failure_generation)
                 for adapter_id, entry in self._entries.items()
                 if entry.adapter.supports_health_probe
                 and entry.state is not BackendState.RECOVERING
             ]
 
-        started: list[tuple[int, _Entry, threading.Thread]] = []
-        for adapter_id, entry in managed:
+        started: list[tuple[int, _Entry, threading.Thread, int]] = []
+        for adapter_id, entry, generation in managed:
             if entry.probe_thread is not None and entry.probe_thread.is_alive():
                 self._apply(
                     adapter_id,
@@ -243,6 +275,7 @@ class L2HealthMonitor:
                     HealthProbe(
                         ProbeStatus.UNREACHABLE, "previous probe has not returned"
                     ),
+                    generation,
                 )
                 continue
             entry.probe_result = None
@@ -254,10 +287,10 @@ class L2HealthMonitor:
             )
             entry.probe_thread = thread
             thread.start()
-            started.append((adapter_id, entry, thread))
+            started.append((adapter_id, entry, thread, generation))
 
         deadline = time.monotonic() + self._config.probe_timeout_s + _PROBE_GRACE_S
-        for adapter_id, entry, thread in started:
+        for adapter_id, entry, thread, generation in started:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
             result = None if thread.is_alive() else entry.probe_result
             if result is None:
@@ -266,7 +299,7 @@ class L2HealthMonitor:
                     "probe did not return within "
                     f"{self._config.probe_timeout_s + _PROBE_GRACE_S}s",
                 )
-            self._apply(adapter_id, entry, result)
+            self._apply(adapter_id, entry, result, generation)
 
     def _loop(self) -> None:
         while not self._stop_flag.wait(self._config.check_interval_s):
@@ -287,16 +320,59 @@ class L2HealthMonitor:
             )
 
     # ------------------------------------------------------------------
+    # Failure reports
+    # ------------------------------------------------------------------
+
+    def _on_failure_report(self, adapter_id: int, entry: _Entry, reason: str) -> None:
+        """The reporter installed on an adapter by :meth:`register`.
+
+        Runs on whichever adapter thread saw the failure. It holds the lock
+        only for a few field updates, which no probe or reconnect holds it
+        across, so it never waits on one; it logs and publishes an event only
+        on the report that takes the adapter out of rotation.
+        """
+        with self._lock:
+            if self._entries.get(adapter_id) is not entry:
+                return
+            entry.failure_generation += 1
+            if entry.state is not BackendState.HEALTHY:
+                entry.dropped_failure_reports += 1
+                return
+            entry.state = BackendState.UNAVAILABLE
+            entry.last_reason = f"data-plane failure reported: {reason}"
+            entry.last_change_unix_s = time.time()
+            new_reason = entry.last_reason
+        self._announce(
+            adapter_id,
+            entry,
+            BackendState.HEALTHY,
+            BackendState.UNAVAILABLE,
+            new_reason,
+        )
+
+    # ------------------------------------------------------------------
     # State transitions
     # ------------------------------------------------------------------
 
-    def _apply(self, adapter_id: int, entry: _Entry, probe: HealthProbe) -> None:
-        """Fold one probe result into the adapter's state."""
+    def _apply(
+        self, adapter_id: int, entry: _Entry, probe: HealthProbe, generation: int
+    ) -> None:
+        """Fold one probe result into the adapter's state.
+
+        Args:
+            adapter_id: The adapter's stable id.
+            entry: The adapter's record.
+            probe: The probe result.
+            generation: ``failure_generation`` when the probe started. A
+                failure reported since then supersedes the result.
+        """
         start_reconnect = False
         with self._lock:
             if self._entries.get(adapter_id) is not entry:
                 return
             if entry.state is BackendState.RECOVERING:
+                return
+            if entry.failure_generation != generation:
                 return
             old_state = entry.state
             entry.last_reason = probe.reason
@@ -324,12 +400,12 @@ class L2HealthMonitor:
         if new_state is not old_state:
             self._announce(adapter_id, entry, old_state, new_state, probe.reason)
         if start_reconnect:
-            self._start_reconnect(adapter_id, entry)
+            self._start_reconnect(adapter_id, entry, generation)
 
-    def _start_reconnect(self, adapter_id: int, entry: _Entry) -> None:
+    def _start_reconnect(self, adapter_id: int, entry: _Entry, generation: int) -> None:
         thread = threading.Thread(
             target=self._run_reconnect,
-            args=(adapter_id, entry),
+            args=(adapter_id, entry, generation),
             daemon=True,
             name=f"l2-reconnect-{adapter_id}",
         )
@@ -337,7 +413,7 @@ class L2HealthMonitor:
             entry.reconnect_thread = thread
         thread.start()
 
-    def _run_reconnect(self, adapter_id: int, entry: _Entry) -> None:
+    def _run_reconnect(self, adapter_id: int, entry: _Entry, generation: int) -> None:
         try:
             entry.adapter.reconnect()
         except L2ReconnectError as exc:
@@ -355,6 +431,14 @@ class L2HealthMonitor:
             if self._entries.get(adapter_id) is not entry:
                 return
             entry.reconnect_thread = None
+            if (
+                outcome is BackendState.HEALTHY
+                and entry.failure_generation != generation
+            ):
+                # A failure reported while reconnecting may predate the new
+                # connection or not; let a fresh probe decide.
+                outcome = BackendState.UNAVAILABLE
+                reason = "data-plane failure reported during reconnect"
             entry.state = outcome
             entry.last_reason = reason
             entry.last_change_unix_s = time.time()
