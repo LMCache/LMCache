@@ -181,17 +181,29 @@ class _StallingLookupAdapter(MockL2Adapter):
     an adapter whose backend does not answer.
 
     While stalled, the adapter does the lookup (and pins the keys it finds) but
-    does not hand the result to the caller.
+    does not hand the result to the caller. ``submitted_lookups`` records the
+    key list each lookup was submitted with, and ``unlocked`` every key passed
+    to ``submit_unlock``.
     """
 
     def __init__(self) -> None:
         super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
         self.stalled = True
+        self.submitted_lookups: list[list[ObjectKey]] = []
+        self.unlocked: list[ObjectKey] = []
+
+    def submit_lookup_and_lock_task(self, keys, group_layout_descs) -> L2TaskId:
+        self.submitted_lookups.append(list(keys))
+        return super().submit_lookup_and_lock_task(keys, group_layout_descs)
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId):
         if self.stalled:
             return None
         return super().query_lookup_and_lock_result(task_id)
+
+    def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        self.unlocked.extend(keys)
+        super().submit_unlock(keys)
 
 
 def _adapter() -> MockL2Adapter:
@@ -450,6 +462,42 @@ class TestAbandonedLookups:
             assert _wait_for(
                 lambda: adapter.debug_get_locked_key_count() == 0, timeout=5.0
             )
+        finally:
+            controller.stop()
+            adapter.close()
+
+    @pytest.mark.parametrize("in_l1", [0, 2], ids=["no-l1-hit", "l1-prefix-hit"])
+    def test_a_late_result_unlocks_exactly_the_keys_it_locked(self, l1_manager, in_l1):
+        # The adapter holds only some of the keys, and L1 may hold a prefix
+        # (the case that lets a controller send L2 fewer keys than the
+        # request has). Whatever list a lookup was submitted with, the late
+        # result's bits index that list: exactly the submitted keys whose
+        # bit is set are unlocked, nothing else.
+        keys = [_key(i) for i in range(6)]
+        _write_to_l1(l1_manager, keys[:in_l1])
+        held = [keys[2], keys[4]]
+        adapter = _StallingLookupAdapter()
+        _store_in_l2(adapter, held)
+        availability = _Availability(1)
+        controller = _prefetch_controller(l1_manager, [adapter], availability)
+        controller.start()
+        try:
+            request_id = controller.submit_prefetch_request(_spec(keys))
+            assert _wait_for(
+                lambda: controller.report_status()["lookup_phase_count"] == 1
+            )
+            availability.set(0, False)
+            assert _wait_for_result(controller, request_id) is not None
+            assert adapter.debug_get_locked_key_count() == len(held)
+            (submitted,) = adapter.submitted_lookups
+
+            adapter.stalled = False
+            availability.set(0, True)
+
+            assert _wait_for(lambda: adapter.debug_get_locked_key_count() == 0)
+            assert sorted(adapter.unlocked, key=keys.index) == [
+                k for k in submitted if k in held
+            ]
         finally:
             controller.stop()
             adapter.close()

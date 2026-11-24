@@ -480,6 +480,10 @@ class InFlightPrefetchRequest:
     inflight_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
     inflight_load_tasks: dict[int, L2TaskId] = field(default_factory=dict)
 
+    # The keys the lookups were submitted with, in submission order: bit ``i``
+    # of a lookup result is ``lookup_keys[i]``. Empty until lookups start.
+    lookup_keys: list[ObjectKey] = field(default_factory=list)
+
     # L2 adapter idx -> L1 bytes reserved for that adapter's in-flight load.
     # Entries are removed as load results arrive.
     load_bytes_by_adapter: dict[int, int] = field(default_factory=dict)
@@ -683,11 +687,12 @@ class PrefetchController(StorageControllerInterface):
         self._adapter_ctrl_efd = create_event_notifier()
 
         # Lookups given up on because their adapter became unavailable:
-        # (adapter id, task id) -> the lookup's keys. A lookup that completes
-        # later has locked keys on the adapter; the entry lets the result be
-        # read and those keys unlocked. It is dropped only then, or when the
-        # adapter is removed, so it is bounded by the lookups in flight when
-        # an adapter went down. Background thread only.
+        # (adapter id, task id) -> the keys the lookup was submitted with (its
+        # request's ``lookup_keys``), which is what its result bitmap indexes.
+        # A lookup that completes later has locked keys on the adapter; the
+        # entry lets the result be read and those keys unlocked. It is dropped
+        # only then, or when the adapter is removed, so it is bounded by the
+        # lookups in flight when an adapter went down. Background thread only.
         self._abandoned_lookups: dict[tuple[int, L2TaskId], list[ObjectKey]] = {}
 
         # Loads given up on because their adapter became unavailable:
@@ -1184,7 +1189,7 @@ class PrefetchController(StorageControllerInterface):
                 continue
             for idx in stuck:
                 task_id = request.inflight_lookup_tasks.pop(idx)
-                self._abandoned_lookups[(idx, task_id)] = request.get_flattened_keys()
+                self._abandoned_lookups[(idx, task_id)] = request.lookup_keys
             logger.warning(
                 "Prefetch request %d: abandoned lookups on unavailable adapters %s",
                 request.request_id,
@@ -1522,9 +1527,12 @@ class PrefetchController(StorageControllerInterface):
         # However, for P2P case, this will require the storage manager to
         # support unequal length of key groups. We left this as future refactor
         # TODOs.
+        # Kept with the request so a lookup's result can be mapped back to
+        # keys without assuming which keys were sent.
+        request.lookup_keys = flattened_keys
         for adapter_idx, adapter in active_adapters.items():
             task_id = adapter.submit_lookup_and_lock_task(
-                flattened_keys, spec.group_layout_descs
+                request.lookup_keys, spec.group_layout_descs
             )
             request.inflight_lookup_tasks[adapter_idx] = task_id
 
