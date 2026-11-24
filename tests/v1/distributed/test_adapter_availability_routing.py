@@ -413,6 +413,47 @@ class TestAbandonedLookups:
             controller.stop()
             adapter.close()
 
+    def test_a_result_after_a_long_outage_is_still_unlocked(self, l1_manager):
+        # However long the outage, an abandoned lookup is kept until its
+        # result is read (or its adapter removed): forgetting it would leave
+        # the keys its result locked pinned on the adapter for ever. The
+        # controller has no clock to move, so "long" is many loop iterations
+        # (each at most 500 ms) during which the adapter stays down.
+        adapter = _StallingLookupAdapter()
+        keys = [_key(i) for i in range(3)]
+        _store_in_l2(adapter, keys)
+        availability = _Availability(1)
+        controller = _prefetch_controller(l1_manager, [adapter], availability)
+        controller.start()
+        try:
+            request_id = controller.submit_prefetch_request(_spec(keys))
+            assert _wait_for(
+                lambda: controller.report_status()["lookup_phase_count"] == 1
+            )
+            availability.set(0, False)
+            assert _wait_for_result(controller, request_id) is not None
+            assert adapter.debug_get_locked_key_count() == len(keys)
+            # Wake the loop repeatedly with unrelated L1-only requests.
+            in_l1 = [_key(100)]
+            _write_to_l1(l1_manager, in_l1)
+            for _ in range(20):
+                other = controller.submit_prefetch_request(_spec(in_l1))
+                assert _wait_for_result(controller, other) is not None
+            time.sleep(1.2)
+            # Back before its result: the entry is checked and found empty on
+            # every iteration, and must still not be forgotten.
+            availability.set(0, True)
+            time.sleep(1.2)
+
+            adapter.stalled = False
+
+            assert _wait_for(
+                lambda: adapter.debug_get_locked_key_count() == 0, timeout=5.0
+            )
+        finally:
+            controller.stop()
+            adapter.close()
+
     def test_requests_held_back_by_stuck_lookups_proceed(self, l1_manager):
         adapter = _StallingLookupAdapter()
         availability = _Availability(1)

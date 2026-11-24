@@ -25,7 +25,6 @@ import enum
 import itertools
 import select
 import threading
-import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -79,11 +78,6 @@ logger = init_logger(__name__)
 
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
-
-# How long to keep waiting for the result of a lookup abandoned on an
-# unavailable adapter before forgetting it. The result is only needed to unlock
-# the keys the lookup pinned.
-ABANDONED_LOOKUP_TTL_S = 600.0
 
 PrefetchRequestId = int
 
@@ -689,13 +683,12 @@ class PrefetchController(StorageControllerInterface):
         self._adapter_ctrl_efd = create_event_notifier()
 
         # Lookups given up on because their adapter became unavailable:
-        # (adapter id, task id) -> (the lookup's keys, monotonic time given up).
-        # A lookup that completes later has locked keys on the adapter; the
-        # entry lets the result be read and those keys unlocked. Background
-        # thread only.
-        self._abandoned_lookups: dict[
-            tuple[int, L2TaskId], tuple[list[ObjectKey], float]
-        ] = {}
+        # (adapter id, task id) -> the lookup's keys. A lookup that completes
+        # later has locked keys on the adapter; the entry lets the result be
+        # read and those keys unlocked. It is dropped only then, or when the
+        # adapter is removed, so it is bounded by the lookups in flight when
+        # an adapter went down. Background thread only.
+        self._abandoned_lookups: dict[tuple[int, L2TaskId], list[ObjectKey]] = {}
 
         # Loads given up on because their adapter became unavailable:
         # (adapter id, task id) -> what is needed to settle the load once it
@@ -1185,17 +1178,13 @@ class PrefetchController(StorageControllerInterface):
         }
         if not unavailable:
             return
-        now = time.monotonic()
         for request in list(self._in_flight_requests.values()):
             stuck = [idx for idx in request.inflight_lookup_tasks if idx in unavailable]
             if not stuck:
                 continue
             for idx in stuck:
                 task_id = request.inflight_lookup_tasks.pop(idx)
-                self._abandoned_lookups[(idx, task_id)] = (
-                    request.get_flattened_keys(),
-                    now,
-                )
+                self._abandoned_lookups[(idx, task_id)] = request.get_flattened_keys()
             logger.warning(
                 "Prefetch request %d: abandoned lookups on unavailable adapters %s",
                 request.request_id,
@@ -1226,31 +1215,22 @@ class PrefetchController(StorageControllerInterface):
                 iteration. An abandoned lookup is checked when its adapter
                 signaled, or when the adapter is available again.
         """
-        now = time.monotonic()
-        for (adapter_idx, task_id), (keys, abandoned_at) in list(
-            self._abandoned_lookups.items()
-        ):
+        for (adapter_idx, task_id), keys in list(self._abandoned_lookups.items()):
             adapter = self._l2_adapters.get(adapter_idx)
             if adapter is None:
                 del self._abandoned_lookups[(adapter_idx, task_id)]
                 continue
-            if adapter_idx in signaled_adapters or self._adapter_available(adapter_idx):
-                result = adapter.query_lookup_and_lock_result(task_id)
-                if result is not None:
-                    del self._abandoned_lookups[(adapter_idx, task_id)]
-                    pinned = [k for i, k in enumerate(keys) if result.test(i)]
-                    if pinned:
-                        adapter.submit_unlock(pinned)
-                    continue
-            if now - abandoned_at > ABANDONED_LOOKUP_TTL_S:
-                logger.warning(
-                    "Forgetting abandoned lookup %d on adapter %d: no result after "
-                    "%.0f s",
-                    task_id,
-                    adapter_idx,
-                    ABANDONED_LOOKUP_TTL_S,
-                )
-                del self._abandoned_lookups[(adapter_idx, task_id)]
+            if not (
+                adapter_idx in signaled_adapters or self._adapter_available(adapter_idx)
+            ):
+                continue
+            result = adapter.query_lookup_and_lock_result(task_id)
+            if result is None:
+                continue
+            del self._abandoned_lookups[(adapter_idx, task_id)]
+            pinned = [k for i, k in enumerate(keys) if result.test(i)]
+            if pinned:
+                adapter.submit_unlock(pinned)
 
     def _abandon_loads_on_unavailable_adapters(self) -> None:
         """Stop waiting on loads submitted to adapters whose backend is down.
