@@ -827,8 +827,11 @@ Source: ``lmcache/v1/distributed/config.py``
      - ``5``
      - Seconds between health probes of L2 adapters that support them.
        While an adapter's backend does not answer, no new stores or lookups
-       are sent to it and lookups already waiting on it are given up; when the
-       backend is back the adapter reconnects without restarting the server.
+       are sent to it, and lookups and loads already waiting on it are given
+       up so their requests finish; a given-up load keeps its L1 buffers
+       until it reports, since the backend may still write them, but they no
+       longer hold back new prefetches.  When the backend is back the
+       adapter reconnects without restarting the server.
        The result is part of each adapter's entry in ``/status``
        (``l2_adapters``: ``state``, ``reason``, ``consecutive_failures``,
        ``seconds_since_last_ok``, ``data_plane_ok`` and

@@ -572,6 +572,22 @@ class _AdmissionWakeListener(L1ManagerListener):
         pass
 
 
+@dataclass(frozen=True)
+class _AbandonedLoad:
+    """A load whose request finished without it because its adapter became
+    unavailable. Held until the load reports, so its L1 staging buffers are
+    freed only once the backend can no longer write them."""
+
+    # The L1 manager holding the staging buffers, and the write tag they are
+    # reserved under.
+    l1_idx: int
+    tag: str
+    # The keys the load was submitted with, in submission order.
+    keys: list[ObjectKey]
+    # L1 bytes the buffers take.
+    staged_bytes: int
+
+
 class PrefetchController(StorageControllerInterface):
     """
     Asynchronously prefetches data from L2 adapters into L1 memory.
@@ -635,8 +651,9 @@ class PrefetchController(StorageControllerInterface):
                 prefetches may stage before new requests wait.
             adapter_available: Called with an adapter id; ``False`` means the
                 adapter's backend is down. No new lookup or load goes to it,
-                and lookups already waiting on it are abandoned: the request
-                proceeds as if the adapter had missed every key.
+                and lookups and loads already waiting on it are abandoned:
+                the request proceeds as if the adapter had missed every key.
+                An abandoned load's L1 buffers are freed only once it reports.
         """
         self._adapter_available = adapter_available
         self._l1_managers: dict[int, L1ManagerInterface] = {
@@ -679,6 +696,12 @@ class PrefetchController(StorageControllerInterface):
         self._abandoned_lookups: dict[
             tuple[int, L2TaskId], tuple[list[ObjectKey], float]
         ] = {}
+
+        # Loads given up on because their adapter became unavailable:
+        # (adapter id, task id) -> what is needed to settle the load once it
+        # reports. Their staging buffers stay reserved until then, since the
+        # backend may still write them. Background thread only.
+        self._abandoned_loads: dict[tuple[int, L2TaskId], _AbandonedLoad] = {}
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
@@ -1100,9 +1123,14 @@ class PrefetchController(StorageControllerInterface):
             try:
                 self._abandon_lookups_on_unavailable_adapters()
                 self._drain_abandoned_lookups(signaled_adapters[PrefetchPhase.LOOKUP])
+                self._abandon_loads_on_unavailable_adapters()
+                self._drain_abandoned_loads(
+                    signaled_adapters[PrefetchPhase.PLAN_AND_LOAD]
+                )
             except Exception:
                 logger.exception(
-                    "Unexpected error in prefetch loop while abandoning lookups"
+                    "Unexpected error in prefetch loop while abandoning lookups "
+                    "or loads"
                 )
 
             try:
@@ -1224,6 +1252,84 @@ class PrefetchController(StorageControllerInterface):
                 )
                 del self._abandoned_lookups[(adapter_idx, task_id)]
 
+    def _abandon_loads_on_unavailable_adapters(self) -> None:
+        """Stop waiting on loads submitted to adapters whose backend is down.
+
+        The request continues as if those loads had found nothing, so it
+        finishes and stops counting against the admission watermark. Each
+        load's staging buffers stay reserved, under the request's write tag,
+        until the load reports (``_drain_abandoned_loads``): the backend may
+        still write them, and freeing them earlier could hand the memory to
+        another object under that write. While held, their bytes are not
+        counted against the watermark (see ``_can_admit_new_prefetch``).
+        """
+        unavailable = {
+            idx for idx in self._l2_adapters if not self._adapter_available(idx)
+        }
+        if not unavailable:
+            return
+        for request in list(self._in_flight_requests.values()):
+            if request.phase is not PrefetchPhase.PLAN_AND_LOAD:
+                continue
+            stuck = [idx for idx in request.inflight_load_tasks if idx in unavailable]
+            if not stuck:
+                continue
+            states = request.key_states
+            tag = _get_prefetch_write_tag(request.request_id)
+            for idx in stuck:
+                task_id = request.inflight_load_tasks.pop(idx)
+                planned = states.l2_locked_keys[idx]
+                del states.l2_locked_keys[idx]
+                l1_idx = self._get_l2_affinity_manager(idx)
+                # The buffers move from the request to the abandoned load, so
+                # the request's cleanup does not free them.
+                states.l1_reserved_keys[l1_idx] -= planned
+                self._abandoned_loads[(idx, task_id)] = _AbandonedLoad(
+                    l1_idx=l1_idx,
+                    tag=tag,
+                    keys=_gather_keys(request.key_groups, planned),
+                    staged_bytes=request.load_bytes_by_adapter.pop(idx, 0),
+                )
+            logger.warning(
+                "Prefetch request %d: abandoned loads on unavailable adapters %s; "
+                "their L1 buffers stay reserved until the loads report",
+                request.request_id,
+                stuck,
+            )
+            if request.all_loads_done():
+                self._finish_request(request)
+                self._retire_request(request)
+
+    def _drain_abandoned_loads(self, signaled_adapters: set[int]) -> None:
+        """Settle abandoned loads that have reported: free their staging
+        buffers and return the locks they hold on the adapter.
+
+        The loaded data is discarded rather than admitted: the request it was
+        for has finished, and its result did not count these keys.
+
+        Args:
+            signaled_adapters: Adapters whose load event fd fired this
+                iteration. An abandoned load is checked when its adapter
+                signaled, or when the adapter is available again.
+        """
+        for (adapter_idx, task_id), load in list(self._abandoned_loads.items()):
+            adapter = self._l2_adapters.get(adapter_idx)
+            if adapter is None:
+                # Detached: a drained adapter has no load in flight.
+                del self._abandoned_loads[(adapter_idx, task_id)]
+                continue
+            if not (
+                adapter_idx in signaled_adapters or self._adapter_available(adapter_idx)
+            ):
+                continue
+            if adapter.query_load_result(task_id) is None:
+                continue
+            del self._abandoned_loads[(adapter_idx, task_id)]
+            self._l1_managers[load.l1_idx].finish_write_and_delete(
+                load.keys, tag=load.tag
+            )
+            adapter.submit_unlock(load.keys)
+
     # =========================================================================
     # Dynamic adapter add/remove ops
     # =========================================================================
@@ -1275,7 +1381,8 @@ class PrefetchController(StorageControllerInterface):
                 or adapter_id in request.key_states.l2_locked_keys
             ):
                 return True
-        return False
+        # An abandoned load may still write L1, and still holds L2 locks.
+        return any(idx == adapter_id for idx, _task in self._abandoned_loads)
 
     def _finalize_drained_adapters(self, poller: "select.poll") -> None:
         """Detach draining adapters no longer referenced by any request."""
@@ -1343,6 +1450,11 @@ class PrefetchController(StorageControllerInterface):
            <= ``inflight_watermark`` * capacity.
         2. free bytes - lookup bytes >= request bytes.
 
+        Staging bytes held by loads abandoned on an unavailable adapter are
+        left out of condition 1: they wait on a dead backend, not on work
+        that will finish soon, and counting them would let one dead adapter
+        stop every new prefetch. They still count as used in condition 2.
+
         With no request in flight and no prefetch-locked bytes, ``spec`` is admitted
         regardless, so a request that can never fit does not block the
         queue.
@@ -1364,6 +1476,9 @@ class PrefetchController(StorageControllerInterface):
             for adapter_idx in self._l2_adapters
             if adapter_idx not in self._draining
         }
+        abandoned_bytes: dict[int, int] = defaultdict(int)
+        for load in self._abandoned_loads.values():
+            abandoned_bytes[load.l1_idx] += load.staged_bytes
         idle = not self._in_flight_requests
         for l1_idx in target_l1_indices:
             l1_manager = self._l1_managers[l1_idx]
@@ -1374,7 +1489,10 @@ class PrefetchController(StorageControllerInterface):
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (
-                l1_manager.get_staging_memory_usage() + lookup_bytes + locked_bytes
+                l1_manager.get_staging_memory_usage()
+                - abandoned_bytes[l1_idx]
+                + lookup_bytes
+                + locked_bytes
             )
             if held_bytes + request_bytes > self._inflight_watermark * total_bytes:
                 return False
@@ -2034,3 +2152,12 @@ class PrefetchController(StorageControllerInterface):
             )
             self._release_all_locks(request)
             self._retire_request(request)
+        # Treated like the in-flight loads above, whose buffers are released
+        # the same way at shutdown.
+        for (adapter_idx, _task_id), load in self._abandoned_loads.items():
+            self._l1_managers[load.l1_idx].finish_write_and_delete(
+                load.keys, tag=load.tag
+            )
+            if adapter_idx in self._l2_adapters:
+                self._l2_adapters[adapter_idx].submit_unlock(load.keys)
+        self._abandoned_loads.clear()

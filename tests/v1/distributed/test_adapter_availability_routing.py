@@ -2,11 +2,15 @@
 """Tests for how the store and prefetch controllers treat an unavailable adapter.
 
 ``adapter_available`` is the controllers' only view of the health monitor: a
-callable that says whether an adapter's backend is up. These tests flip it by
-hand and check the controllers' observable behavior.
+callable that says whether an adapter's backend is up. Most tests flip it by
+hand and check the controllers' observable behavior; the last group puts a
+real ``L2HealthMonitor`` in between, driven by an adapter that reports failed
+transfers.
 """
 
 # Standard
+from collections.abc import Callable
+import threading
 import time
 
 # Third Party
@@ -14,6 +18,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
@@ -23,14 +28,20 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    L2HealthConfig,
+)
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2TaskId
+from lmcache.v1.distributed.l2_adapters.health import HealthProbe, ProbeStatus
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
 )
+from lmcache.v1.distributed.l2_health_monitor import L2HealthMonitor
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
 )
@@ -187,6 +198,49 @@ def _adapter() -> MockL2Adapter:
     return MockL2Adapter(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
 
 
+class _StallingLoadAdapter(MockL2Adapter):
+    """A mock adapter whose loads can be held back, like a backend that went
+    silent while it was writing into L1.
+
+    While stalled, a submitted load is held: it does not touch its L1 buffers
+    and reports nothing. ``release`` hands the held loads to the mock, which
+    then writes the buffers and reports; the result is returned under the task
+    id the caller was given.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.stalled = True
+        self.load_calls = 0
+        self._held: list[tuple[list[ObjectKey], list]] = []
+        # Task id the caller was given -> task id the mock ran it under.
+        self._ran_as: dict[L2TaskId, L2TaskId] = {}
+        self._next_held_id = 1_000_000
+        self._held_ids: list[L2TaskId] = []
+
+    def submit_load_task(self, keys, objects) -> L2TaskId:
+        self.load_calls += 1
+        if not self.stalled:
+            return super().submit_load_task(keys, objects)
+        task_id = self._next_held_id
+        self._next_held_id += 1
+        self._held.append((keys, objects))
+        self._held_ids.append(task_id)
+        return task_id
+
+    def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        return super().query_load_result(self._ran_as.get(task_id, task_id))
+
+    def release(self) -> None:
+        """Let every held load run now, writing into the buffers it was
+        given, and report under the id it was submitted with."""
+        self.stalled = False
+        held, self._held = self._held, []
+        ids, self._held_ids = self._held_ids, []
+        for (keys, objects), task_id in zip(held, ids, strict=True):
+            self._ran_as[task_id] = super().submit_load_task(keys, objects)
+
+
 @pytest.fixture
 def l1_manager():
     manager = DramL1Manager(_l1_config())
@@ -251,7 +305,7 @@ class TestStoreRouting:
 def _prefetch_controller(
     l1_manager: DramL1Manager,
     adapters: list,
-    availability: _Availability,
+    availability: Callable[[int], bool],
     inflight_watermark: float = 0.5,
 ) -> PrefetchController:
     return PrefetchController(
@@ -388,6 +442,204 @@ class TestAbandonedLookups:
             adapter.close()
 
 
+class TestLoadsStuckOnAnUnavailableAdapter:
+    """A load whose adapter dies mid-transfer keeps its L1 staging buffers:
+    the backend may still write them, so they are never freed early. The
+    request it belongs to, and later requests, must not wait for it."""
+
+    # 1 % of the 128 MiB L1: one 8-chunk load (1.6 MB) is over it.
+    WATERMARK = 0.01
+
+    @staticmethod
+    def _stuck_load(l1_manager, availability, keys):
+        adapter = _StallingLoadAdapter()
+        _store_in_l2(adapter, keys)
+        controller = _prefetch_controller(
+            l1_manager, [adapter], availability, inflight_watermark=0.01
+        )
+        controller.start()
+        stuck = controller.submit_prefetch_request(_spec(keys))
+        assert _wait_for(lambda: adapter.load_calls == 1)
+        assert _wait_for_result(controller, stuck, timeout=0.5) is None
+        return adapter, controller, stuck
+
+    def test_the_request_finishes_once_the_adapter_is_unavailable(self, l1_manager):
+        keys = [_key(i) for i in range(8)]
+        availability = _Availability(1)
+        adapter, controller, stuck = self._stuck_load(l1_manager, availability, keys)
+        try:
+            staged = l1_manager.get_staging_memory_usage()
+            availability.set(0, False)
+
+            assert _hit_counts(_wait_for_result(controller, stuck)) == (0, 0)
+            assert controller.report_status()["in_flight_request_count"] == 0
+            # Its staging buffers stay reserved while the load may write them,
+            # through later loop iterations too.
+            time.sleep(0.6)
+            assert l1_manager.get_staging_memory_usage() == staged
+        finally:
+            controller.stop()
+            adapter.close()
+
+    def test_l1_hits_are_not_held_back_by_the_stuck_load(self, l1_manager):
+        keys = [_key(i) for i in range(8)]
+        in_l1 = [_key(100 + i) for i in range(2)]
+        _write_to_l1(l1_manager, in_l1)
+        availability = _Availability(1)
+        adapter, controller, stuck = self._stuck_load(l1_manager, availability, keys)
+        try:
+            # Over the watermark: while the adapter is up, the stuck load is
+            # ordinary in-flight work and later requests wait for it.
+            later = controller.submit_prefetch_request(_spec(in_l1))
+            assert _wait_for_result(controller, later, timeout=0.5) is None
+            assert controller.report_status()["pending_queue_size"] == 1
+
+            availability.set(0, False)
+            assert _hit_counts(_wait_for_result(controller, later)) == (2, 0)
+
+            # Still stuck, buffers still staged: a new request after the
+            # first one has gone through is admitted too.
+            assert l1_manager.get_staging_memory_usage() > 0
+            again = controller.submit_prefetch_request(_spec(in_l1))
+            assert _hit_counts(_wait_for_result(controller, again)) == (2, 0)
+            assert controller.report_status()["pending_queue_size"] == 0
+        finally:
+            controller.stop()
+            adapter.close()
+
+    def test_a_late_load_result_frees_its_buffers(self, l1_manager):
+        keys = [_key(i) for i in range(8)]
+        availability = _Availability(1)
+        adapter, controller, stuck = self._stuck_load(l1_manager, availability, keys)
+        try:
+            availability.set(0, False)
+            assert _hit_counts(_wait_for_result(controller, stuck)) == (0, 0)
+            assert l1_manager.get_staging_memory_usage() > 0
+
+            adapter.release()
+
+            # The buffers are freed only once the load has reported, and the
+            # keys the load locked on the adapter are unlocked.
+            assert _wait_for(lambda: l1_manager.get_staging_memory_usage() == 0)
+            assert _wait_for(lambda: adapter.debug_get_locked_key_count() == 0)
+            # The loaded data is discarded: the request it was for is gone.
+            assert all(
+                err != L1Error.SUCCESS
+                for err, _ in l1_manager.reserve_read(keys, 1).values()
+            )
+        finally:
+            controller.stop()
+            adapter.close()
+
+    def test_a_load_that_was_never_given_up_completes_as_before(self, l1_manager):
+        keys = [_key(i) for i in range(8)]
+        availability = _Availability(1)
+        adapter, controller, stuck = self._stuck_load(l1_manager, availability, keys)
+        try:
+            adapter.release()
+
+            assert _hit_counts(_wait_for_result(controller, stuck)) == (0, 8)
+        finally:
+            controller.stop()
+            adapter.close()
+
+    def test_loads_from_other_adapters_still_land(self, l1_manager):
+        # The dead adapter holds the second half, the live one the first, so
+        # under prefix fetching the first half is still a hit.
+        first, second = [_key(i) for i in range(4)], [_key(4 + i) for i in range(4)]
+        live = _adapter()
+        dead = _StallingLoadAdapter()
+        _store_in_l2(live, first)
+        _store_in_l2(dead, second)
+        availability = _Availability(2)
+        controller = _prefetch_controller(l1_manager, [live, dead], availability)
+        controller.start()
+        try:
+            request_id = controller.submit_prefetch_request(_spec(first + second))
+            assert _wait_for(lambda: dead.load_calls == 1)
+
+            availability.set(1, False)
+
+            assert _hit_counts(_wait_for_result(controller, request_id)) == (0, 4)
+            assert _wait_for(lambda: live.debug_get_locked_key_count() == 0)
+        finally:
+            controller.stop()
+            dead.close()
+            live.close()
+
+    def test_the_stuck_buffers_do_not_count_against_the_watermark(self, l1_manager):
+        # Admission checks the watermark only while some request is in flight,
+        # so a second adapter holds one lookup open the whole time.
+        keys = [_key(i) for i in range(8)]
+        dead = _StallingLoadAdapter()
+        blocker = _StallingLookupAdapter()
+        _store_in_l2(dead, keys)
+        availability = _Availability(2)
+        availability.set(1, False)
+        controller = _prefetch_controller(
+            l1_manager, [dead, blocker], availability, inflight_watermark=0.01
+        )
+        controller.start()
+        try:
+            stuck = controller.submit_prefetch_request(_spec(keys))
+            assert _wait_for(lambda: dead.load_calls == 1)
+            availability.set(0, False)
+            assert _wait_for_result(controller, stuck) is not None
+            availability.set(1, True)
+            held_open = controller.submit_prefetch_request(_spec([_key(300)]))
+            assert _wait_for(
+                lambda: controller.report_status()["lookup_phase_count"] == 1
+            )
+
+            # 2 small chunks: under the watermark unless the stuck 1.6 MB count.
+            controller.submit_prefetch_request(_spec([_key(400), _key(401)]))
+
+            # Admitted: it left the pending queue and started its lookup.
+            assert _wait_for(
+                lambda: controller.report_status()["lookup_phase_count"] == 2
+            )
+            assert controller.report_status()["pending_queue_size"] == 0
+            assert _wait_for_result(controller, held_open, timeout=0.1) is None
+        finally:
+            controller.stop()
+            dead.close()
+            blocker.close()
+
+    def test_stop_releases_the_buffers_of_an_abandoned_load(self, l1_manager):
+        keys = [_key(i) for i in range(8)]
+        availability = _Availability(1)
+        adapter, controller, stuck = self._stuck_load(l1_manager, availability, keys)
+        try:
+            availability.set(0, False)
+            assert _wait_for_result(controller, stuck) is not None
+            assert l1_manager.get_staging_memory_usage() > 0
+        finally:
+            controller.stop()
+            adapter.close()
+
+        # Like any load still in flight at shutdown.
+        assert l1_manager.get_staging_memory_usage() == 0
+
+    def test_removing_the_adapter_waits_for_its_abandoned_load(self, l1_manager):
+        keys = [_key(i) for i in range(8)]
+        availability = _Availability(1)
+        adapter, controller, stuck = self._stuck_load(l1_manager, availability, keys)
+        try:
+            availability.set(0, False)
+            assert _wait_for_result(controller, stuck) is not None
+
+            removed = controller.request_remove_adapter(0)
+            # The load may still write L1, so the adapter stays attached.
+            assert not removed.wait(timeout=0.5)
+
+            adapter.release()
+            assert removed.wait(timeout=5.0)
+            assert l1_manager.get_staging_memory_usage() == 0
+        finally:
+            controller.stop()
+            adapter.close()
+
+
 def test_l1_only_hits_are_unaffected_by_an_unavailable_adapter(l1_manager):
     adapter = _adapter()
     keys = [_key(i) for i in range(2)]
@@ -403,3 +655,61 @@ def test_l1_only_hits_are_unaffected_by_an_unavailable_adapter(l1_manager):
     finally:
         controller.stop()
         adapter.close()
+
+
+class _SplitPlaneAdapter(MockL2Adapter):
+    """Shaped like P2P over NIXL: the control plane (probe, lookup) keeps
+    answering while the data plane (load) can be down.
+
+    A load submitted while ``data_plane_up`` is false fails (empty bitmap), and
+    the adapter reports it from a thread of its own, as a transfer thread
+    would.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.data_plane_up = True
+        self.lookup_calls = 0
+        self.load_calls = 0
+        self.probe_calls = 0
+        # task id -> key count of a load that failed; prefetch thread only.
+        self._failed_loads: dict[L2TaskId, int] = {}
+
+    @property
+    def supports_health_probe(self) -> bool:
+        return True
+
+    def probe_health(self, timeout_s: float) -> HealthProbe:
+        self.probe_calls += 1
+        return HealthProbe(ProbeStatus.OK)
+
+    def submit_lookup_and_lock_task(self, keys, group_layout_descs) -> L2TaskId:
+        self.lookup_calls += 1
+        return super().submit_lookup_and_lock_task(keys, group_layout_descs)
+
+    def submit_load_task(self, keys, objects) -> L2TaskId:
+        self.load_calls += 1
+        task_id = super().submit_load_task(keys, objects)
+        if not self.data_plane_up:
+            self._failed_loads[task_id] = len(keys)
+            threading.Thread(
+                target=self.report_failure, args=("RDMA read failed",)
+            ).start()
+        return task_id
+
+    def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        result = super().query_load_result(task_id)
+        if result is not None and task_id in self._failed_loads:
+            return Bitmap(self._failed_loads.pop(task_id))
+        return result
+
+
+def _monitor_for(adapters: list) -> L2HealthMonitor:
+    """An enabled monitor whose loop never fires during a test; the test runs
+    probe rounds with ``check_once``."""
+    monitor = L2HealthMonitor(
+        L2HealthConfig(check_interval_s=3600, probe_timeout_s=1, failure_threshold=3)
+    )
+    for i, adapter in enumerate(adapters):
+        monitor.register(i, adapter, "p2p")
+    return monitor
