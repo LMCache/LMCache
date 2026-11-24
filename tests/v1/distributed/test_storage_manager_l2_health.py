@@ -15,8 +15,15 @@ import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
+    MemoryLayoutDesc,
+    ObjectKey,
+    PrefetchTaskSpec,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -35,7 +42,7 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 
 _TYPE = "scripted_probe_mock"
 
@@ -459,3 +466,68 @@ class TestShutdownWaitsForTheMonitor:
 
         assert adapter.reconnect_calls == 0
         assert adapter.calls_overlapping_close == 0
+
+
+def _key(chunk_id: int) -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
+        model_name="test_model",
+        kv_rank=0,
+    )
+
+
+_LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([16, 2, 64])], dtypes=[torch.bfloat16])
+
+
+def _write(manager: StorageManager, keys: list[ObjectKey]) -> None:
+    reserved = manager.reserve_write(keys, _LAYOUT)
+    assert len(reserved) == len(keys)
+    manager.finish_write(list(reserved), l1_owners_of(reserved))
+
+
+def _l2_hits(manager: StorageManager, keys: list[ObjectKey]) -> int:
+    spec = PrefetchTaskSpec(
+        key_groups=[
+            GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=_LAYOUT)
+        ]
+    )
+    handle = manager.submit_prefetch_task(spec)
+    result = None
+
+    def done() -> bool:
+        nonlocal result
+        result = manager.query_prefetch_status(handle)
+        return result is not None
+
+    _wait_until(done)
+    assert result is not None
+    return result.l2_hit_count
+
+
+class TestRoutingFollowsTheMonitor:
+    """The controllers are wired to the monitor: while it reports an adapter
+    unavailable, StorageManager stores nothing new to it and prefetches load
+    nothing from it."""
+
+    def test_an_unavailable_adapter_gets_no_stores_and_serves_no_hits(self, manager):
+        adapter = _created[0]
+        held = [_key(i) for i in range(2)]
+        _write(manager, held)
+        _wait_until(lambda: all(adapter.debug_has_key(k) for k in held))
+        manager.clear(force=True)
+        assert _l2_hits(manager, held) == 2
+
+        adapter.backend_up = False
+        _wait_until(lambda: not _adapter_status(manager)["is_healthy"])
+        manager.clear(force=True)
+
+        new = [_key(100 + i) for i in range(2)]
+        _write(manager, new)
+        time.sleep(0.5)
+        assert not any(adapter.debug_has_key(k) for k in new)
+        assert _l2_hits(manager, held) == 0
+
+        adapter.backend_up = True
+        _wait_until(lambda: _adapter_status(manager)["is_healthy"])
+        manager.clear(force=True)
+        assert _l2_hits(manager, held) == 2

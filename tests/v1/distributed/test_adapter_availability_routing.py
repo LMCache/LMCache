@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
     MemoryLayoutDesc,
+    MemoryTags,
     ObjectKey,
     PrefetchLockMode,
     PrefetchResult,
@@ -191,15 +192,25 @@ class _StallingLookupAdapter(MockL2Adapter):
         self.stalled = True
         self.submitted_lookups: list[list[ObjectKey]] = []
         self.unlocked: list[ObjectKey] = []
+        self.lookup_result_polls = 0
+        # When set, get_memory_tags raises, standing in for an unexpected
+        # error while the controller plans a request.
+        self.fail_memory_tags = False
 
     def submit_lookup_and_lock_task(self, keys, group_layout_descs) -> L2TaskId:
         self.submitted_lookups.append(list(keys))
         return super().submit_lookup_and_lock_task(keys, group_layout_descs)
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId):
+        self.lookup_result_polls += 1
         if self.stalled:
             return None
         return super().query_lookup_and_lock_result(task_id)
+
+    def get_memory_tags(self) -> MemoryTags:
+        if self.fail_memory_tags:
+            raise RuntimeError("scripted planning error")
+        return super().get_memory_tags()
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         self.unlocked.extend(keys)
@@ -501,6 +512,65 @@ class TestAbandonedLookups:
         finally:
             controller.stop()
             adapter.close()
+
+    def test_an_adapter_added_under_a_removed_ones_id_is_not_unlocked(self, l1_manager):
+        # Removing an adapter drops its abandoned lookups. An entry kept past
+        # the removal would be polled on whatever adapter gets the id next and
+        # unlock keys there that nothing of this controller locked.
+        removed = _StallingLookupAdapter()
+        keys = [_key(i) for i in range(3)]
+        _store_in_l2(removed, keys)
+        availability = _Availability(1)
+        controller = _prefetch_controller(l1_manager, [removed], availability)
+        controller.start()
+        replacement = _StallingLookupAdapter()
+        try:
+            request_id = controller.submit_prefetch_request(_spec(keys))
+            assert _wait_for(
+                lambda: controller.report_status()["lookup_phase_count"] == 1
+            )
+            availability.set(0, False)
+            assert _wait_for_result(controller, request_id) is not None
+            assert controller.request_remove_adapter(0).wait(timeout=5.0)
+
+            controller.add_adapter(0, replacement, _descriptor(0))
+            availability.set(0, True)
+            time.sleep(1.2)
+
+            assert replacement.lookup_result_polls == 0
+            assert replacement.unlocked == []
+        finally:
+            controller.stop()
+            removed.close()
+            replacement.close()
+
+    def test_a_request_whose_hand_off_fails_is_aborted_not_left_stuck(self, l1_manager):
+        # Abandoning the stuck lookup hands the request to the load phase,
+        # which plans over the other, still available adapter; that adapter
+        # raising there stands in for any unexpected error in the hand-off.
+        stuck = _StallingLookupAdapter()
+        other = _StallingLookupAdapter()
+        other.stalled = False
+        keys = [_key(i) for i in range(3)]
+        _write_to_l1(l1_manager, keys[:1])
+        availability = _Availability(2)
+        controller = _prefetch_controller(l1_manager, [stuck, other], availability)
+        controller.start()
+        try:
+            request_id = controller.submit_prefetch_request(_spec(keys))
+            assert _wait_for(lambda: other.lookup_result_polls >= 1)
+            assert _wait_for_result(controller, request_id, timeout=0.3) is None
+            other.fail_memory_tags = True
+            availability.set(0, False)
+
+            # Aborted: a result with no hits, and its L1 lock is returned.
+            assert _hit_counts(_wait_for_result(controller, request_id)) == (0, 0)
+            assert controller.report_status()["in_flight_request_count"] == 0
+            assert l1_manager.is_key_evictable(keys[0])
+        finally:
+            controller.stop()
+            stuck.close()
+            other.close()
 
     def test_requests_held_back_by_stuck_lookups_proceed(self, l1_manager):
         adapter = _StallingLookupAdapter()
