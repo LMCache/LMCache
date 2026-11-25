@@ -2,6 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
 import threading
@@ -9,6 +10,7 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.group_view import PartContentDesc
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
@@ -55,6 +57,11 @@ class LayoutDescEntry:
     shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
+    group_content_descs: dict[int, tuple[PartContentDesc | None, ...]] = field(
+        default_factory=dict, compare=False
+    )
+    """What each part of each object group holds, by object_group_id; a group
+    whose registrations disagreed maps to ``()``."""
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -148,6 +155,31 @@ def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
     return groups if any(group != (1, 1) for group in groups) else ()
 
 
+def _merge_group_content_descs(
+    registered: Mapping[int, tuple[PartContentDesc | None, ...]],
+    incoming: Mapping[int, tuple[PartContentDesc | None, ...]],
+) -> dict[int, tuple[PartContentDesc | None, ...]]:
+    """Merge a re-registration's group contents into the registered ones.
+
+    Registrations sharing an entry describe the same objects, so a group they
+    disagree on is unreliable: it becomes ``()`` (every part unknown) instead
+    of taking either side, and stays so while the entry lives.
+
+    Args:
+        registered: Group contents already in the entry.
+        incoming: Group contents of the new registration.
+
+    Returns:
+        The merged group contents.
+    """
+    return {
+        gid: registered.get(gid, ())
+        if registered.get(gid, ()) == incoming.get(gid, ())
+        else ()
+        for gid in registered.keys() | incoming.keys()
+    }
+
+
 class LayoutDescRegistry:
     """Layouts keyed by engine ID or a legacy (model, world size) pair.
 
@@ -177,11 +209,14 @@ class LayoutDescRegistry:
         group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC,
         engine_id: str | None = None,
+        group_content_descs: Mapping[int, tuple[PartContentDesc | None, ...]]
+        | None = None,
     ) -> None:
         """Register a layout for an engine or a legacy model and world size.
 
         Workers sharing an engine ID must agree on model and world size.
-        Each worker adds one reference to its registration.
+        Each worker adds one reference to its registration. Group contents on
+        which registrations disagree become unknown.
 
         Args:
             model_name: The model name.
@@ -202,6 +237,9 @@ class LayoutDescRegistry:
                 Empty (the default) stores every group per rank; otherwise it
                 describes every object group of ``attn_desc``.
             engine_id: Shared worker and scheduler registration ID, if supplied.
+            group_content_descs: Maps object_group_id to what each of that
+                group's parts holds, in part order; an entry is ``None`` when
+                the worker did not report it. ``None`` reports nothing.
 
         Raises:
             ValueError: If the chunk size, hash algorithm, or shard geometry
@@ -237,6 +275,8 @@ class LayoutDescRegistry:
         group_unfull_chunk_layout_descs = (
             group_unfull_chunk_layout_descs or group_layout_descs
         )
+        if group_content_descs is None:
+            group_content_descs = {}
         with self._lock:
             entry = self._registry.get(key)
             if entry is None:
@@ -252,6 +292,7 @@ class LayoutDescRegistry:
                     group_layout_descs=group_layout_descs,
                     group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
                     shard_replication_desc=shard_replication_desc,
+                    group_content_descs=dict(group_content_descs),
                 )
                 return
 
@@ -283,6 +324,9 @@ class LayoutDescRegistry:
                 attn_desc=attn_desc,
                 group_layout_descs=group_layout_descs,
                 group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
+                group_content_descs=_merge_group_content_descs(
+                    entry.group_content_descs, group_content_descs
+                ),
                 ref_count=entry.ref_count + 1,
             )
 
@@ -335,6 +379,33 @@ class LayoutDescRegistry:
         """
         entry = self.get_registration(model_name, world_size, engine_id)
         return entry.layout_desc if entry else None
+
+    def find_part_content(
+        self, model_name: str, object_group_id: int, part: int
+    ) -> PartContentDesc | None:
+        """Look up what one part of an object group's objects holds.
+
+        Object keys carry no world size or engine ID, so every registration of
+        ``model_name`` is consulted; they must agree, since registrations with
+        different world sizes may shard state differently.
+
+        Args:
+            model_name: Registered model name.
+            object_group_id: Object group of the objects.
+            part: Index of the part (tensor) within each object.
+
+        Returns:
+            The part's content descriptor, or ``None`` when the model is not
+            registered, the part is unknown, or registrations disagree.
+        """
+        found: set[PartContentDesc | None] = set()
+        with self._lock:
+            for entry in self._registry.values():
+                if entry.model_key[0] != model_name:
+                    continue
+                parts = entry.group_content_descs.get(object_group_id, ())
+                found.add(parts[part] if part < len(parts) else None)
+        return found.pop() if len(found) == 1 else None
 
     def get_chunk_size(
         self, model_name: str, world_size: int, engine_id: str | None = None
@@ -538,7 +609,11 @@ class MPCacheServerContext:
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
+        self._layout_desc_registry = LayoutDescRegistry()
+        self._storage_manager = StorageManager(
+            storage_manager_config,
+            part_content_resolver=self._resolve_part_content,
+        )
         self._stores_unfull_chunks = any(
             m.config.tag == UNFULL_CHUNK_L1_TAG
             for m in self._storage_manager.l1_managers()
@@ -555,7 +630,6 @@ class MPCacheServerContext:
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
-        self._layout_desc_registry = LayoutDescRegistry()
 
     def close(self) -> None:
         """
@@ -788,3 +862,12 @@ class MPCacheServerContext:
         if not bare.startswith("lmcache_l1_pool_"):
             shm_name = f"lmcache_l1_pool_{bare}"
         return {"shm_name": shm_name, "pool_size": mem_cfg.size_in_bytes}
+
+    def _resolve_part_content(
+        self, key: ObjectKey, part: int
+    ) -> PartContentDesc | None:
+        """Return what part ``part`` of the objects under ``key`` holds, per
+        the KV cache registrations, or ``None`` when unknown."""
+        return self._layout_desc_registry.find_part_content(
+            key.model_name, key.object_group_id, part
+        )
