@@ -439,9 +439,9 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         """Whether the inner adapter implements ``reconnect``."""
         return self._inner.supports_reconnect
 
-    def reconnect(self) -> None:
+    def reconnect(self, timeout_s: float) -> None:
         """Reconnect the inner adapter's backend."""
-        self._inner.reconnect()
+        self._inner.reconnect(timeout_s)
 
     def set_failure_reporter(self, reporter: Callable[[str], None] | None) -> None:
         """Install the reporter on the inner adapter, which owns the data

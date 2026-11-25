@@ -752,6 +752,10 @@ class L2HealthConfig:
     probe_timeout_s: float = 2.0
     """Seconds a probe may take before it counts as a failure."""
 
+    reconnect_timeout_s: float = 5.0
+    """Seconds a reconnect may take. Passed to ``reconnect``, and bounds how
+    long stopping the monitor or removing an adapter waits for one."""
+
     failure_threshold: int = 3
     """Consecutive failed probes before a healthy adapter is marked
     unavailable."""
@@ -763,6 +767,10 @@ class L2HealthConfig:
             )
         if self.probe_timeout_s <= 0:
             raise ValueError(f"probe_timeout_s must be > 0, got {self.probe_timeout_s}")
+        if self.reconnect_timeout_s <= 0:
+            raise ValueError(
+                f"reconnect_timeout_s must be > 0, got {self.reconnect_timeout_s}"
+            )
         if self.failure_threshold < 1:
             raise ValueError(
                 f"failure_threshold must be >= 1, got {self.failure_threshold}"

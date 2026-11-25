@@ -9,6 +9,7 @@ controls, through the public interface only: ``check_once``, ``is_available``,
 """
 
 # Standard
+import logging
 import threading
 import time
 
@@ -30,6 +31,8 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_health_monitor import L2HealthMonitor
+from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 
 OK = HealthProbe(ProbeStatus.OK)
 DOWN = HealthProbe(ProbeStatus.UNREACHABLE, "backend down")
@@ -58,10 +61,19 @@ class _ProbedAdapter(MockL2Adapter):
         self.hold_reconnect: threading.Event | None = None
         # When set, reconnect raises it.
         self.reconnect_error: Exception | None = None
+        # When set, the probe raises it once it is no longer held.
+        self.probe_error: Exception | None = None
         # Every reporter the monitor installed, in order; a transfer thread
         # may still hold one after the monitor removed it.
         self.installed_reporters: list = []
         self.has_reporter = False
+        # Probes and reconnects that were inside the adapter when, or
+        # started after, it was marked closed.
+        self.closed = False
+        self.calls_overlapping_close = 0
+        # Seconds that reading ``supports_reconnect`` takes, like a property
+        # that asks a native client.
+        self.capability_delay_s = 0.0
 
     def set_failure_reporter(self, reporter) -> None:
         if reporter is not None:
@@ -81,18 +93,28 @@ class _ProbedAdapter(MockL2Adapter):
         self.probe_calls += 1
         if self.hold_probe is not None:
             self.hold_probe.wait()
+        self._note_if_closed()
+        if self.probe_error is not None:
+            raise self.probe_error
         return self._results.pop(0) if len(self._results) > 1 else self._results[0]
 
     @property
     def supports_reconnect(self) -> bool:
+        time.sleep(self.capability_delay_s)
+        self._note_if_closed()
         return self._reconnect_supported
 
-    def reconnect(self) -> None:
+    def reconnect(self, timeout_s: float) -> None:
         self.reconnect_calls += 1
         if self.hold_reconnect is not None:
             self.hold_reconnect.wait()
+        self._note_if_closed()
         if self.reconnect_error is not None:
             raise self.reconnect_error
+
+    def _note_if_closed(self) -> None:
+        if self.closed:
+            self.calls_overlapping_close += 1
 
 
 def _monitor(
@@ -254,9 +276,13 @@ class TestFailureDetection:
             assert monitor.is_available(1)
             assert healthy.probe_calls == 1
 
-            # While the first probe is still stuck, no second one piles up.
+            # While the first probe is still stuck, no second one piles up,
+            # and the stuck probe keeps counting as a failure.
             monitor.check_once()
             assert hung.probe_calls == 1
+            status = monitor.report_status()["adapters"][0]
+            assert status["consecutive_failures"] == 2
+            assert status["reason"] == "previous probe has not returned"
         finally:
             hung.hold_probe.set()
 
@@ -268,6 +294,62 @@ class TestFailureDetection:
         assert not monitor.is_available(0)
 
         monitor.unregister(0)
+
+        assert monitor.is_available(0)
+
+    def test_a_result_that_returns_after_unregister_is_ignored(self, adapters):
+        # Unregistered while its probe runs, as delete_l2_adapter does before
+        # closing it. Acting on the result would reconnect that adapter.
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        adapter.hold_probe = threading.Event()
+        monitor = _monitor(threshold=1)
+        monitor.register(0, adapter, "mock")
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+        threading.Timer(0.1, adapter.hold_probe.set).start()
+
+        monitor.unregister(0)
+        probe_round.join()
+
+        time.sleep(0.1)
+        assert adapter.reconnect_calls == 0
+        assert monitor.is_available(0)
+
+    def test_a_reconnect_that_finishes_during_unregister_is_ignored(
+        self, adapters, caplog
+    ):
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        adapter.hold_reconnect = threading.Event()
+        monitor = _monitor(threshold=1)
+        monitor.register(0, adapter, "mock")
+        monitor.check_once()
+        _wait_until(lambda: adapter.reconnect_calls == 1)
+        threading.Timer(0.1, adapter.hold_reconnect.set).start()
+
+        caplog.clear()
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            monitor.unregister(0)
+            time.sleep(0.1)
+
+        # The successful reconnect of an adapter being removed is not
+        # announced as a state change.
+        assert caplog.records == []
+        assert monitor.report_status()["adapters"] == []
+
+    def test_a_probe_that_uses_its_whole_budget_still_counts(self, adapters):
+        # Returns OK just after the budget; the grace exists for this case.
+        adapter = adapters([OK])
+        monitor = _monitor(threshold=1, probe_timeout_s=0.3)
+        monitor.register(0, adapter, "mock")
+        original = adapter.probe_health
+
+        def probe_at_the_deadline(timeout_s: float) -> HealthProbe:
+            time.sleep(timeout_s + 0.2)
+            return original(timeout_s)
+
+        adapter.probe_health = probe_at_the_deadline  # type: ignore[method-assign]
+        monitor.check_once()
 
         assert monitor.is_available(0)
 
@@ -305,13 +387,7 @@ class TestReconnect:
     def test_not_available_while_reconnecting(self, adapters):
         adapter = adapters([BROKEN], reconnect_supported=True)
         gate = threading.Event()
-        original = adapter.reconnect
-
-        def slow_reconnect() -> None:
-            gate.wait()
-            original()
-
-        adapter.reconnect = slow_reconnect  # type: ignore[method-assign]
+        adapter.hold_reconnect = gate
         monitor = _monitor(threshold=1)
         monitor.register(0, adapter, "mock")
 
@@ -365,6 +441,22 @@ class TestReconnect:
         assert adapter.reconnect_calls == 0
         assert not monitor.is_available(0)
 
+    def test_an_unavailable_adapter_reconnects_on_the_first_broken_probe(
+        self, adapters
+    ):
+        # A report makes it unavailable with no failed probe counted, so with a
+        # threshold of 3 only "reconnect at once" explains a reconnect here.
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        monitor = _enabled_monitor(threshold=3)
+        monitor.register(0, adapter, "mock")
+        adapter.report_failure("transfer failed")
+        assert _state(monitor) == "unavailable"
+
+        monitor.check_once()
+
+        _wait_for_state(monitor, "healthy")
+        assert adapter.reconnect_calls == 1
+
 
 class TestBackgroundLoop:
     def test_loop_detects_failure_and_recovery(self, adapters):
@@ -397,6 +489,299 @@ class TestBackgroundLoop:
         assert adapter.probe_calls == 0
         assert monitor.is_available(0)
         assert not monitor.report_status()["enabled"]
+
+
+class TestStop:
+    """``stop`` and ``unregister`` start no new probe or reconnect, and return
+    only once none is inside the adapter (within its budget plus a grace), so
+    the caller may close the adapter right after."""
+
+    @staticmethod
+    def _close_after(monitor_call, adapter: _ProbedAdapter) -> float:
+        """Run ``monitor_call`` then mark ``adapter`` closed, as StorageManager
+        does; return how long ``monitor_call`` took."""
+        started = time.monotonic()
+        monitor_call()
+        elapsed = time.monotonic() - started
+        adapter.closed = True
+        return elapsed
+
+    @staticmethod
+    def _wait_for_calls_to_end() -> None:
+        """Wait until no probe or reconnect thread is left, so that a call that
+        stop() did not wait for has been counted by ``calls_overlapping_close``
+        before it is asserted on."""
+        _wait_until(
+            lambda: (
+                not any(
+                    t.name.startswith(("l2-probe-", "l2-reconnect-"))
+                    for t in threading.enumerate()
+                )
+            )
+        )
+
+    def test_the_round_in_progress_has_finished_when_stop_returns(
+        self, adapters, caplog
+    ):
+        # After its probe returns, the round still reads the adapter's state
+        # and logs the change; none of that may happen after stop() returns.
+        adapter = adapters([DOWN])
+        adapter.hold_probe = threading.Event()
+        monitor = L2HealthMonitor(
+            L2HealthConfig(
+                check_interval_s=0.01, probe_timeout_s=1, failure_threshold=1
+            )
+        )
+        monitor.register(0, adapter, "mock")
+        monitor.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+        threading.Timer(0.3, adapter.hold_probe.set).start()
+
+        monitor.stop()
+        alive_at_return = [
+            t.name for t in threading.enumerate() if t.name == "l2-health-monitor"
+        ]
+        caplog.clear()
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            time.sleep(0.3)
+
+        assert alive_at_return == []
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("call", ["stop", "unregister"])
+    def test_waits_for_a_slow_probe_within_its_budget(self, adapters, call):
+        adapter = adapters([OK])
+        adapter.hold_probe = threading.Event()
+        monitor = _monitor(probe_timeout_s=1.0)
+        monitor.register(0, adapter, "mock")
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+        threading.Timer(0.8, adapter.hold_probe.set).start()
+
+        elapsed = self._close_after(
+            monitor.stop if call == "stop" else lambda: monitor.unregister(0),
+            adapter,
+        )
+        probe_round.join()
+        self._wait_for_calls_to_end()
+
+        assert adapter.calls_overlapping_close == 0
+        assert 0.6 < elapsed < 2.0
+
+    @pytest.mark.parametrize("call", ["stop", "unregister"])
+    def test_waits_for_a_slow_reconnect_within_its_budget(self, adapters, call):
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        adapter.hold_reconnect = threading.Event()
+        monitor = L2HealthMonitor(
+            L2HealthConfig(
+                check_interval_s=0,
+                probe_timeout_s=0.3,
+                reconnect_timeout_s=2.0,
+                failure_threshold=1,
+            )
+        )
+        monitor.register(0, adapter, "mock")
+        monitor.check_once()
+        _wait_until(lambda: adapter.reconnect_calls == 1)
+        threading.Timer(1.5, adapter.hold_reconnect.set).start()
+
+        elapsed = self._close_after(
+            monitor.stop if call == "stop" else lambda: monitor.unregister(0),
+            adapter,
+        )
+
+        self._wait_for_calls_to_end()
+
+        assert adapter.calls_overlapping_close == 0
+        assert 1.3 < elapsed < 3.0
+
+    def test_a_probe_that_overruns_its_budget_is_given_up_on(self, adapters, caplog):
+        adapter = adapters([OK])
+        adapter.hold_probe = threading.Event()
+        monitor = _monitor(probe_timeout_s=0.2)
+        monitor.register(0, adapter, "mock")
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+
+        with caplog.at_level("WARNING", logger=L2HealthMonitor.__module__):
+            elapsed = self._close_after(monitor.stop, adapter)
+        adapter.hold_probe.set()
+        probe_round.join()
+
+        # Bounded by the budget plus the grace, and logged.
+        assert elapsed < 2.0
+        assert any(
+            "still running past its budget" in r.getMessage() for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "probe-needs-reconnect",
+            "probe-raises",
+            "reconnect-succeeds",
+            "reconnect-raises",
+        ],
+    )
+    def test_a_call_that_returns_after_the_close_changes_nothing(
+        self, adapters, caplog, case
+    ):
+        # A thread cannot be killed: a call that overran its budget is still
+        # inside the adapter when stop() gives up on it, and returns, or fails,
+        # once the adapter was closed. That is allowed; it must not change the
+        # monitor's state, start a reconnect, or be reported as an error.
+        in_probe = case.startswith("probe")
+        adapter = adapters(
+            [OK if case == "probe-raises" else BROKEN], reconnect_supported=True
+        )
+        hold = threading.Event()
+        if in_probe:
+            adapter.hold_probe = hold
+        else:
+            adapter.hold_reconnect = hold
+        if case == "probe-raises":
+            adapter.probe_error = RuntimeError("closed")
+        if case == "reconnect-raises":
+            adapter.reconnect_error = RuntimeError("closed")
+        monitor = L2HealthMonitor(
+            L2HealthConfig(
+                check_interval_s=0,
+                probe_timeout_s=0.1,
+                reconnect_timeout_s=0.1,
+                failure_threshold=1,
+            )
+        )
+        monitor.register(0, adapter, "mock")
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(
+            lambda: (adapter.probe_calls if in_probe else adapter.reconnect_calls) == 1
+        )
+
+        elapsed = self._close_after(monitor.stop, adapter)
+        state = _state(monitor)
+        caplog.clear()
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            hold.set()
+            probe_round.join()
+            time.sleep(0.3)
+
+        assert elapsed < 2.5
+        assert _state(monitor) == state
+        assert adapter.reconnect_calls == (0 if in_probe else 1)
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not any("->" in r.getMessage() for r in caplog.records)
+
+    def test_a_probe_that_returns_within_the_grace_is_waited_for(self, adapters):
+        # Same grace as for counting the probe's result.
+        adapter = adapters([OK])
+        adapter.hold_probe = threading.Event()
+        monitor = _monitor(probe_timeout_s=0.2)
+        monitor.register(0, adapter, "mock")
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+        threading.Timer(0.6, adapter.hold_probe.set).start()
+
+        self._close_after(monitor.stop, adapter)
+        probe_round.join()
+        self._wait_for_calls_to_end()
+
+        assert adapter.calls_overlapping_close == 0
+
+    def test_reconnect_is_given_its_budget(self, adapters):
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        budgets: list[float] = []
+        original = adapter.reconnect
+
+        def recording_reconnect(timeout_s: float) -> None:
+            budgets.append(timeout_s)
+            original(timeout_s)
+
+        adapter.reconnect = recording_reconnect  # type: ignore[method-assign]
+        monitor = L2HealthMonitor(
+            L2HealthConfig(
+                check_interval_s=0,
+                probe_timeout_s=0.3,
+                reconnect_timeout_s=7.5,
+                failure_threshold=1,
+            )
+        )
+        monitor.register(0, adapter, "mock")
+
+        monitor.check_once()
+
+        _wait_for_state(monitor, "healthy")
+        assert budgets == [7.5]
+
+    def test_no_reconnect_starts_after_stop(self, adapters):
+        # The probe that will ask for a reconnect is still running when stop()
+        # is called, and returns before stop() gives up on it.
+        adapter = adapters([BROKEN], reconnect_supported=True)
+        adapter.hold_probe = threading.Event()
+        monitor = _monitor(threshold=1, probe_timeout_s=1.0)
+        monitor.register(0, adapter, "mock")
+        probe_round = threading.Thread(target=monitor.check_once)
+        probe_round.start()
+        _wait_until(lambda: adapter.probe_calls == 1)
+        threading.Timer(0.2, adapter.hold_probe.set).start()
+
+        self._close_after(monitor.stop, adapter)
+        probe_round.join()
+        time.sleep(0.2)
+        self._wait_for_calls_to_end()
+
+        assert adapter.reconnect_calls == 0
+        assert adapter.calls_overlapping_close == 0
+
+    def test_no_probe_starts_after_stop(self, adapters):
+        adapter = adapters([OK])
+        monitor = _monitor()
+        monitor.register(0, adapter, "mock")
+        monitor.stop()
+
+        monitor.check_once()
+
+        assert adapter.probe_calls == 0
+
+
+class TestEvents:
+    def test_every_state_change_is_published(self, adapters):
+        bus = init_event_bus(EventBusConfig(enabled=True, max_queue_size=1000))
+        events: list[Event] = []
+        bus.subscribe(EventType.L2_ADAPTER_HEALTH_CHANGED, events.append)
+        bus.start()
+        try:
+            adapter = adapters([DOWN])
+            monitor = _monitor(threshold=1)
+            monitor.register(4, adapter, "resp")
+            monitor.check_once()
+            monitor.check_once()  # No change, no event.
+            adapter.push_result(OK)
+            monitor.check_once()
+            _wait_until(lambda: len(events) == 2)
+        finally:
+            bus.stop()
+            init_event_bus(EventBusConfig(enabled=False))
+
+        assert [e.metadata for e in events] == [
+            {
+                "adapter_index": 4,
+                "l2_name": "resp",
+                "old_state": "healthy",
+                "new_state": "unavailable",
+                "reason": "backend down",
+            },
+            {
+                "adapter_index": 4,
+                "l2_name": "resp",
+                "old_state": "unavailable",
+                "new_state": "healthy",
+                "reason": "",
+            },
+        ]
 
 
 class TestStatusReport:
@@ -564,6 +949,20 @@ class TestFailureReports:
 
         assert not monitor.is_available(0)
 
+    def test_reports_after_unregister_reach_no_monitor(self, adapters, caplog):
+        adapter = adapters([OK])
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        monitor.unregister(0)
+
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            adapter.report_failure("RDMA read failed")
+        # Registered again: a report from before must not have been recorded.
+        monitor.register(0, adapter, "p2p")
+
+        assert caplog.records == []
+        assert monitor.is_available(0)
+
 
 class TestConfigValidation:
     @pytest.mark.parametrize(
@@ -571,6 +970,7 @@ class TestConfigValidation:
         [
             {"check_interval_s": -1},
             {"probe_timeout_s": 0},
+            {"reconnect_timeout_s": 0},
             {"failure_threshold": 0},
         ],
     )

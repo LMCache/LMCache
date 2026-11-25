@@ -626,6 +626,30 @@ class L2AdapterInterface(ABC):
     # backend. The framework (``L2HealthMonitor``) only manages adapters that
     # declare support; for every other adapter nothing changes: it stays
     # routable and ``reconnect`` is never called.
+    #
+    # What the monitor guarantees: it never starts a probe or a reconnect once
+    # it was stopped or the adapter was unregistered, and it then joins the
+    # ones in flight for at most their budget plus a short grace. It cannot
+    # kill a thread, so a call that has not returned by then may still be
+    # inside the adapter when ``close`` runs, and may return after it; its
+    # result is ignored.
+    #
+    # What an adapter must do:
+    #
+    # * Return from ``probe_health`` and ``reconnect`` within the ``timeout_s``
+    #   they are given, reporting failure (``ProbeStatus.UNREACHABLE``,
+    #   ``L2ReconnectError``) if it cannot finish in time. Every blocking step
+    #   needs its own deadline. A well-behaved call is then always done before
+    #   ``close`` runs.
+    # * Tolerate a call that is not: ``probe_health`` and ``reconnect`` must be
+    #   safe to run while ``close`` runs and after it returned. They must not
+    #   use a resource ``close`` released, ``reconnect`` must not open a new
+    #   connection on a closed adapter, and both should fail fast. ``close``
+    #   may interrupt a call that is blocked, for example by closing the
+    #   connection it waits on.
+    #
+    # ``supports_health_probe`` and ``supports_reconnect`` are read once, when
+    # the adapter is registered, and must not change.
 
     @property
     def supports_health_probe(self) -> bool:
@@ -658,9 +682,12 @@ class L2AdapterInterface(ABC):
         :meth:`report_failure` instead.
 
         Args:
-            timeout_s: The budget for the whole probe, whatever steps it has.
-                The monitor treats a probe that has not returned shortly after
-                that as ``UNREACHABLE``, so waiting longer is wasted.
+            timeout_s: The budget for the whole probe, whatever steps it has;
+                return within it, with ``UNREACHABLE`` if the backend did not
+                answer in time. The monitor treats a probe that has not
+                returned shortly after that as ``UNREACHABLE``, so waiting
+                longer is wasted, and shutdown joins it only that long: one
+                still running after that may overlap ``close``.
 
         Returns:
             What the probe found.
@@ -682,7 +709,7 @@ class L2AdapterInterface(ABC):
         """
         return False
 
-    def reconnect(self) -> None:
+    def reconnect(self, timeout_s: float) -> None:
         """Re-establish the connection to the backend without a restart.
 
         Called by the monitor when :meth:`probe_health` reports
@@ -703,6 +730,14 @@ class L2AdapterInterface(ABC):
         can still touch the task's L1 buffer: it ends that I/O first, for
         example by closing the old client. If it can neither end nor wait for
         the I/O, it raises, and the controllers keep the buffers pinned.
+
+        Args:
+            timeout_s: The budget for the whole reconnect; return within it.
+                An adapter that cannot finish in time raises
+                ``L2ReconnectError``. Shutdown joins the reconnect only that
+                long (plus a short grace): one still running after that may
+                overlap ``close``, and must not leave a new connection behind
+                on a closed adapter.
 
         Raises:
             L2ReconnectError: The connection could not be restored. The
