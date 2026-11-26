@@ -37,7 +37,11 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2TaskId
-from lmcache.v1.distributed.l2_adapters.health import HealthProbe, ProbeStatus
+from lmcache.v1.distributed.l2_adapters.health import (
+    HealthProbe,
+    L2ReconnectError,
+    ProbeStatus,
+)
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -822,15 +826,19 @@ class _SplitPlaneAdapter(MockL2Adapter):
 
     A load submitted while ``data_plane_up`` is false fails (empty bitmap), and
     the adapter reports it from a thread of its own, as a transfer thread
-    would.
+    would. With ``reconnect_supported`` its ``reconnect`` checks the data plane
+    the way P2P does with a transfer on the new connection: it reports it
+    healthy when it works and raises otherwise.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, reconnect_supported: bool = True) -> None:
         super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
         self.data_plane_up = True
+        self._reconnect_supported = reconnect_supported
         self.lookup_calls = 0
         self.load_calls = 0
         self.probe_calls = 0
+        self.reconnect_calls = 0
         # task id -> key count of a load that failed; prefetch thread only.
         self._failed_loads: dict[L2TaskId, int] = {}
 
@@ -842,6 +850,16 @@ class _SplitPlaneAdapter(MockL2Adapter):
         self.probe_calls += 1
         return HealthProbe(ProbeStatus.OK)
 
+    @property
+    def supports_reconnect(self) -> bool:
+        return self._reconnect_supported
+
+    def reconnect(self, timeout_s: float) -> None:
+        self.reconnect_calls += 1
+        if not self.data_plane_up:
+            raise L2ReconnectError("data plane still down")
+        self.report_data_plane(True)
+
     def submit_lookup_and_lock_task(self, keys, group_layout_descs) -> L2TaskId:
         self.lookup_calls += 1
         return super().submit_lookup_and_lock_task(keys, group_layout_descs)
@@ -852,7 +870,7 @@ class _SplitPlaneAdapter(MockL2Adapter):
         if not self.data_plane_up:
             self._failed_loads[task_id] = len(keys)
             threading.Thread(
-                target=self.report_failure, args=("RDMA read failed",)
+                target=self.report_data_plane, args=(False, "RDMA read failed")
             ).start()
         return task_id
 
@@ -872,3 +890,155 @@ def _monitor_for(adapters: list) -> L2HealthMonitor:
     for i, adapter in enumerate(adapters):
         monitor.register(i, adapter, "p2p")
     return monitor
+
+
+class TestDataPlaneFailureReports:
+    """A real ``L2HealthMonitor`` between an adapter that reports failed
+    transfers and the controllers, for a data plane that fails while every
+    probe passes."""
+
+    def test_a_failed_transfer_stops_new_work_until_a_reconnect_restores_it(
+        self, l1_manager
+    ):
+        adapter = _SplitPlaneAdapter()
+        keys = [_key(i) for i in range(3)]
+        _store_in_l2(adapter, keys)
+        monitor = _monitor_for([adapter])
+        prefetch = _prefetch_controller(l1_manager, [adapter], monitor.is_available)
+        store = StoreController(
+            l1_manager,
+            [adapter],
+            [_descriptor(0)],
+            DefaultStorePolicy([l1_manager]),
+            adapter_available=monitor.is_available,
+        )
+        prefetch.start()
+        store.start()
+        try:
+            adapter.data_plane_up = False
+            first = prefetch.submit_prefetch_request(_spec(keys))
+            # The lookup (control plane) finds the keys; the load fails.
+            assert _hit_counts(_wait_for_result(prefetch, first)) == (0, 0)
+            assert _wait_for(lambda: not monitor.is_available(0))
+            lookups, loads = adapter.lookup_calls, adapter.load_calls
+
+            second = prefetch.submit_prefetch_request(_spec(keys))
+            assert _hit_counts(_wait_for_result(prefetch, second)) == (0, 0)
+            assert (adapter.lookup_calls, adapter.load_calls) == (lookups, loads)
+            skipped = [_key(100 + i) for i in range(2)]
+            _write_to_l1(l1_manager, skipped)
+            assert not _wait_for(
+                lambda: any(adapter.debug_has_key(k) for k in skipped), timeout=0.5
+            )
+
+            # The probe passes, but the data plane is still down: the reconnect
+            # fails, and no work is routed in the meantime.
+            monitor.check_once()
+            assert _wait_for(lambda: adapter.reconnect_calls == 1)
+            assert _wait_for(lambda: _status_state(monitor) == "unavailable")
+            assert not monitor.is_available(0)
+
+            adapter.data_plane_up = True
+            monitor.check_once()
+            assert _wait_for(lambda: monitor.is_available(0))
+
+            third = prefetch.submit_prefetch_request(_spec(keys))
+            assert _hit_counts(_wait_for_result(prefetch, third)) == (0, 3)
+            stored = [_key(200 + i) for i in range(2)]
+            _write_to_l1(l1_manager, stored)
+            assert _wait_for(lambda: all(adapter.debug_has_key(k) for k in stored))
+        finally:
+            store.stop()
+            prefetch.stop()
+            adapter.close()
+
+    def test_requests_move_to_another_adapter_after_the_first_failed_transfer(
+        self, l1_manager
+    ):
+        # Planned first: the L2 tier is planned in ascending adapter index.
+        broken = _SplitPlaneAdapter()
+        healthy = _adapter()
+        keys = [_key(i) for i in range(3)]
+        _store_in_l2(broken, keys)
+        _store_in_l2(healthy, keys)
+        monitor = _monitor_for([broken, healthy])
+        controller = _prefetch_controller(
+            l1_manager, [broken, healthy], monitor.is_available
+        )
+        controller.start()
+        try:
+            broken.data_plane_up = False
+            first = controller.submit_prefetch_request(_spec(keys))
+            assert _hit_counts(_wait_for_result(controller, first)) == (0, 0)
+            assert _wait_for(lambda: not monitor.is_available(0))
+            loads = broken.load_calls
+
+            second = controller.submit_prefetch_request(_spec(keys))
+
+            assert _hit_counts(_wait_for_result(controller, second)) == (0, 3)
+            assert broken.load_calls == loads
+        finally:
+            controller.stop()
+            broken.close()
+            healthy.close()
+
+    def test_a_probe_blind_to_the_data_plane_lets_only_one_transfer_through(
+        self, l1_manager
+    ):
+        adapter = _SplitPlaneAdapter()
+        keys = [_key(i) for i in range(3)]
+        _store_in_l2(adapter, keys)
+        monitor = _monitor_for([adapter])
+        controller = _prefetch_controller(l1_manager, [adapter], monitor.is_available)
+        controller.start()
+        try:
+            adapter.data_plane_up = False
+            first = controller.submit_prefetch_request(_spec(keys))
+            _wait_for_result(controller, first)
+            assert _wait_for(lambda: not monitor.is_available(0))
+            loads = adapter.load_calls
+            for probe_round in range(1, 4):
+                # The probe passes every round, but a reconnect on a broken
+                # data plane fails, so the adapter never gets another transfer.
+                monitor.check_once()
+                assert _wait_for(lambda n=probe_round: adapter.reconnect_calls == n)
+                assert _wait_for(lambda: _status_state(monitor) == "unavailable")
+                request_id = controller.submit_prefetch_request(_spec(keys))
+                _wait_for_result(controller, request_id)
+                assert not monitor.is_available(0)
+            assert adapter.load_calls == loads
+        finally:
+            controller.stop()
+            adapter.close()
+
+    def test_without_reconnect_support_only_the_adapters_report_restores_it(
+        self, l1_manager
+    ):
+        adapter = _SplitPlaneAdapter(reconnect_supported=False)
+        keys = [_key(i) for i in range(3)]
+        _store_in_l2(adapter, keys)
+        monitor = _monitor_for([adapter])
+        controller = _prefetch_controller(l1_manager, [adapter], monitor.is_available)
+        controller.start()
+        try:
+            adapter.data_plane_up = False
+            first = controller.submit_prefetch_request(_spec(keys))
+            _wait_for_result(controller, first)
+            assert _wait_for(lambda: not monitor.is_available(0))
+
+            adapter.data_plane_up = True
+            for _ in range(3):
+                monitor.check_once()
+            assert not monitor.is_available(0)
+            assert adapter.reconnect_calls == 0
+
+            adapter.report_data_plane(True)
+            second = controller.submit_prefetch_request(_spec(keys))
+            assert _hit_counts(_wait_for_result(controller, second)) == (0, 3)
+        finally:
+            controller.stop()
+            adapter.close()
+
+
+def _status_state(monitor: L2HealthMonitor) -> str:
+    return monitor.report_status()["adapters"][0]["state"]
