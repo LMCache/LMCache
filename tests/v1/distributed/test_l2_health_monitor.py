@@ -10,6 +10,7 @@ controls, through the public interface only: ``check_once``, ``is_available``,
 
 # Standard
 import logging
+import random
 import threading
 import time
 
@@ -996,6 +997,151 @@ class TestDataPlaneReports:
 
         assert caplog.records == []
         assert monitor.is_available(0)
+
+
+class TestDataPlaneStateMachine:
+    """The transitions that ``report_data_plane`` adds, case by case and against
+    a reference model."""
+
+    def test_an_unreachable_backend_is_not_reconnected_after_a_failure_report(
+        self, adapters
+    ):
+        adapter = adapters([DOWN], reconnect_supported=True)
+        monitor = _enabled_monitor(threshold=1)
+        monitor.register(0, adapter, "p2p")
+        adapter.report_data_plane(False, "RDMA read failed")
+
+        for _ in range(3):
+            monitor.check_once()
+
+        # Reconnecting to a peer that does not answer only waits for the
+        # handshake to time out.
+        assert adapter.reconnect_calls == 0
+        assert _state(monitor) == "unavailable"
+
+    def test_a_healthy_report_does_not_outrun_failing_probes(self, adapters):
+        adapter = adapters([DOWN])
+        monitor = _enabled_monitor(threshold=2)
+        monitor.register(0, adapter, "p2p")
+        adapter.report_data_plane(False, "RDMA read failed")
+        monitor.check_once()
+        monitor.check_once()
+
+        adapter.report_data_plane(True)
+
+        # The data plane is fine again, but the backend does not answer.
+        assert _state(monitor) == "unavailable"
+        status = monitor.report_status()["adapters"][0]
+        assert status["data_plane_ok"] is True
+        adapter.push_result(OK)
+        monitor.check_once()
+        assert monitor.is_available(0)
+
+    def test_a_failed_reconnect_keeps_the_data_plane_reported_down(self, adapters):
+        adapter = adapters([OK], reconnect_supported=True)
+        adapter.reconnect_error = L2ReconnectError("handshake timed out")
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        adapter.report_data_plane(False, "RDMA read failed")
+
+        monitor.check_once()
+        _wait_for_state(monitor, "unavailable")
+        adapter.reconnect_error = None
+        adapter.reconnect_reports_healthy = True
+        monitor.check_once()
+
+        # Each round retries until the adapter reports the data plane healthy.
+        _wait_for_state(monitor, "healthy")
+        assert adapter.reconnect_calls == 2
+
+    def test_a_reconnect_that_reported_healthy_and_then_raised_stays_down(
+        self, adapters
+    ):
+        adapter = adapters([OK], reconnect_supported=True)
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        adapter.report_data_plane(False, "RDMA read failed")
+
+        def reconnect_then_fail(timeout_s: float) -> None:
+            adapter.report_data_plane(True)
+            raise L2ReconnectError("verification transfer failed")
+
+        adapter.reconnect = reconnect_then_fail
+        monitor.check_once()
+
+        _wait_for_state(monitor, "unavailable")
+        assert monitor.report_status()["adapters"][0]["data_plane_ok"] is False
+
+    @pytest.mark.parametrize("reconnect_supported", [True, False])
+    @pytest.mark.parametrize("reconnect_outcome", ["reports", "silent", "raises"])
+    @pytest.mark.parametrize("seed", range(40))
+    def test_random_sequences_follow_the_reference_model(
+        self, adapters, seed, reconnect_outcome, reconnect_supported
+    ):
+        rng = random.Random(seed)
+        threshold = 2
+        adapter = adapters([OK], reconnect_supported=reconnect_supported)
+        adapter.reconnect_reports_healthy = reconnect_outcome == "reports"
+        if reconnect_outcome == "raises":
+            adapter.reconnect_error = L2ReconnectError("handshake timed out")
+        monitor = _enabled_monitor(threshold=threshold)
+        monitor.register(0, adapter, "p2p")
+
+        # The reference model: ``state`` is one of H, U, and the data-plane flag.
+        state, flag, failures = "healthy", True, 0
+
+        def model_reconnect() -> None:
+            nonlocal state, flag, failures
+            if reconnect_outcome == "raises":
+                state = "unavailable"
+                return
+            flag = flag or reconnect_outcome == "reports"
+            if flag:
+                state, failures = "healthy", 0
+            else:
+                state = "unavailable"
+
+        for step in range(40):
+            action = rng.choice(["ok", "down", "broken", "fail", "heal"])
+            if action == "fail":
+                adapter.report_data_plane(False, "RDMA read failed")
+                if flag:
+                    flag = False
+                    state = "unavailable"
+            elif action == "heal":
+                adapter.report_data_plane(True)
+                if not flag:
+                    flag = True
+                    if state == "unavailable" and failures < threshold:
+                        state = "healthy"
+            else:
+                adapter.push_result({"ok": OK, "down": DOWN, "broken": BROKEN}[action])
+                monitor.check_once()
+                if action == "ok":
+                    failures = 0
+                    if flag:
+                        state = "healthy"
+                    elif reconnect_supported:
+                        model_reconnect()
+                else:
+                    failures += 1
+                    if (
+                        action == "broken"
+                        and reconnect_supported
+                        and (state == "unavailable" or failures >= threshold)
+                    ):
+                        model_reconnect()
+                    elif state == "healthy" and failures >= threshold:
+                        state = "unavailable"
+                _wait_for_state(monitor, state)
+
+            status = monitor.report_status()["adapters"][0]
+            assert (status["state"], status["data_plane_ok"]) == (state, flag), (
+                f"step {step} after {action}"
+            )
+            assert monitor.is_available(0) == (state == "healthy")
+            # The invariant that makes the flag meaningful.
+            assert status["data_plane_ok"] or status["state"] != "healthy"
 
 
 class TestConfigValidation:
