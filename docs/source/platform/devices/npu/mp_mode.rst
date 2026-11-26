@@ -99,5 +99,7 @@ Further reading
 * :doc:`lmcache_driven` -- start the server and vLLM in ``lmcache_driven``
   mode and verify a hit (DeepSeek-V4 example).
 * :doc:`engine_driven` -- the same in ``engine_driven`` mode (Qwen3 example).
+* :doc:`p2p` -- share KV caches between Ascend MP servers using HIXL or
+  Mooncake TE; includes allocation requirements and transfer benchmarks.
 * :doc:`hybrid_mamba` -- hybrid Mamba models on Ascend: the flags that match
   the :doc:`../../../recipes/qwen3_5` recipe, plus the Ascend differences.
