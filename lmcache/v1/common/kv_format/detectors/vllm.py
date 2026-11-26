@@ -15,6 +15,7 @@ from lmcache.v1.common.kv_format.detectors.base import (
     measure_list_depth_until_tensor,
 )
 from lmcache.v1.common.kv_format.types import (
+    KV_HEAD_PACKINGS,
     KV_LAYOUT_NAMES,
     DiscoverableKVCache,
     LayoutHints,
@@ -38,6 +39,28 @@ def resolve_vllm_kv_layout(layout_hints: LayoutHints) -> str:
     return kv_layout
 
 
+def resolve_vllm_head_packing(layout_hints: LayoutHints) -> str | None:
+    """Validate the engine's ``head_packing`` hint.
+
+    Args:
+        layout_hints: Hints the engine passed at KV cache registration.
+
+    Returns:
+        The declared packing, or ``None`` when absent (``[K | V]`` rows).
+
+    Raises:
+        ValueError: For a packing LMCache does not know. Copying it as
+            ``[K | V]`` rows would store bytes other engines misread.
+    """
+    head_packing = layout_hints.get("head_packing")
+    if head_packing is not None and head_packing not in KV_HEAD_PACKINGS:
+        raise ValueError(
+            f"head_packing hint {head_packing!r} is not a packing LMCache "
+            f"supports; expected one of {', '.join(KV_HEAD_PACKINGS)}."
+        )
+    return head_packing
+
+
 def _is_blocked_indexer_plane(t: torch.Tensor) -> bool:
     """Whether a per-layer plane is the fp8 DSA indexer cache."""
     # Row: 128 fp8 values + one fp32 scale.
@@ -53,6 +76,7 @@ class VLLM_Detector(EngineDetector):
         layout_hints: LayoutHints,
     ) -> "tuple[Optional[lmcache_native.EngineKVFormat], DiscoverableKVCache]":
         kv_layout = resolve_vllm_kv_layout(layout_hints)
+        resolve_vllm_head_packing(layout_hints)
         is_hnd = kv_layout in ("HND", "BLHNC")
 
         # Fused K/V is the only rank-4 vLLM layout, so its raw rank

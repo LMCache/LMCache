@@ -12,9 +12,6 @@ These tests pin that a declared CPU packing is converted to standard
 independently built bytes, and that caches without the hint are unchanged.
 """
 
-# Standard
-from typing import cast
-
 # Third Party
 import pytest
 import torch
@@ -27,11 +24,8 @@ from lmcache.v1.client.transfer_context.base import (
 )
 from lmcache.v1.common.kv_format.types import LayoutHints
 
-# TODO(piluiz): hint key and value names are placeholders until settled in #6748.
-PACKING_KEY = "head_packing"
-CPU_PACKING = "kt_v"  # K transposed, then V (vLLM CPU ISA vec / vec16)
-CPU_HINTS = {"kv_layout": "HND", PACKING_KEY: CPU_PACKING}
-STANDARD_HINTS = {"kv_layout": "HND"}
+CPU_HINTS: LayoutHints = {"kv_layout": "HND", "head_packing": "kt_v"}
+STANDARD_HINTS: LayoutHints = {"kv_layout": "HND"}
 
 NL, NB, NH = 2, 8, 2
 BLOCKS_PER_CHUNK = 4
@@ -89,20 +83,19 @@ def _as_dict(caches: list[torch.Tensor]) -> dict[str, torch.Tensor]:
     return {f"model.layers.{i}.self_attn.attn": c for i, c in enumerate(caches)}
 
 
-# TODO(piluiz): drop the casts once LayoutHints declares the packing key.
-def _gather(caches: list[torch.Tensor], hints: dict[str, str]) -> list[torch.Tensor]:
+def _gather(caches: list[torch.Tensor], hints: LayoutHints) -> list[torch.Tensor]:
     return gather_paged_kv_to_cpu(
         _as_dict(caches),
         BLOCK_IDS,
         BLOCKS_PER_CHUNK,
-        layout_hints=cast(LayoutHints, hints),
+        layout_hints=hints,
     )
 
 
 def _scatter(
     caches: list[torch.Tensor],
     chunks: list[torch.Tensor],
-    hints: dict[str, str],
+    hints: LayoutHints,
     skip_first_n_tokens: int = 0,
 ) -> None:
     scatter_cpu_to_paged_kv(
@@ -111,7 +104,7 @@ def _scatter(
         chunks,
         BLOCKS_PER_CHUNK,
         skip_first_n_tokens=skip_first_n_tokens,
-        layout_hints=cast(LayoutHints, hints),
+        layout_hints=hints,
     )
 
 
@@ -208,8 +201,9 @@ def test_round_trip_restores_cpu_bytes() -> None:
 def test_unknown_packing_is_rejected() -> None:
     """An undeclared packing must fail loudly, not be copied as standard."""
     k, v = _kv_per_block(64, 32)
-    with pytest.raises(ValueError):
-        _gather(_caches_in_cpu_layout(k, v), {"kv_layout": "HND", PACKING_KEY: "bogus"})
+    bogus = {"kv_layout": "HND", "head_packing": "bogus"}
+    with pytest.raises(ValueError, match="bogus"):
+        _gather(_caches_in_cpu_layout(k, v), bogus)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------- vLLM's own CPU kernel
