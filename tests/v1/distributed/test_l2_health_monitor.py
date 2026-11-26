@@ -5,7 +5,7 @@ The monitor decides, from the probe results of L2 adapters and the failures
 they report from their data path, which ones may take new work. These tests
 drive it with adapters whose probe results and reconnect behavior the test
 controls, through the public interface only: ``check_once``, ``is_available``,
-``report_status`` and the adapter's ``report_failure``.
+``report_status`` and the adapter's ``report_data_plane``.
 """
 
 # Standard
@@ -67,6 +67,9 @@ class _ProbedAdapter(MockL2Adapter):
         # may still hold one after the monitor removed it.
         self.installed_reporters: list = []
         self.has_reporter = False
+        # When set, a successful reconnect reports the data plane healthy, as
+        # an adapter does once a transfer worked on the new connection.
+        self.reconnect_reports_healthy = False
         # Probes and reconnects that were inside the adapter when, or
         # started after, it was marked closed.
         self.closed = False
@@ -75,11 +78,11 @@ class _ProbedAdapter(MockL2Adapter):
         # that asks a native client.
         self.capability_delay_s = 0.0
 
-    def set_failure_reporter(self, reporter) -> None:
+    def set_data_plane_reporter(self, reporter) -> None:
         if reporter is not None:
             self.installed_reporters.append(reporter)
         self.has_reporter = reporter is not None
-        super().set_failure_reporter(reporter)
+        super().set_data_plane_reporter(reporter)
 
     def push_result(self, result: HealthProbe) -> None:
         """Make every following probe return ``result``."""
@@ -111,6 +114,8 @@ class _ProbedAdapter(MockL2Adapter):
         self._note_if_closed()
         if self.reconnect_error is not None:
             raise self.reconnect_error
+        if self.reconnect_reports_healthy:
+            self.report_data_plane(True)
 
     def _note_if_closed(self) -> None:
         if self.closed:
@@ -447,9 +452,10 @@ class TestReconnect:
         # A report makes it unavailable with no failed probe counted, so with a
         # threshold of 3 only "reconnect at once" explains a reconnect here.
         adapter = adapters([BROKEN], reconnect_supported=True)
+        adapter.reconnect_reports_healthy = True
         monitor = _enabled_monitor(threshold=3)
         monitor.register(0, adapter, "mock")
-        adapter.report_failure("transfer failed")
+        adapter.report_data_plane(False, "transfer failed")
         assert _state(monitor) == "unavailable"
 
         monitor.check_once()
@@ -808,25 +814,37 @@ class TestStatusReport:
         assert observations == {3: 0, 5: 1}
 
 
-class TestFailureReports:
-    """``report_failure`` covers a data plane that fails while probes pass."""
+class TestDataPlaneReports:
+    """``report_data_plane`` covers a data plane that fails while probes pass."""
 
-    def test_first_report_takes_it_out_and_a_later_probe_brings_it_back(self, adapters):
+    def test_a_failure_report_takes_it_out_and_only_a_healthy_report_brings_it_back(
+        self, adapters
+    ):
         adapter = adapters([OK])
         monitor = _enabled_monitor(threshold=3)
         monitor.register(0, adapter, "p2p")
         monitor.check_once()
 
-        adapter.report_failure("RDMA read failed")
+        adapter.report_data_plane(False, "RDMA read failed")
 
         # No probe ran in between: one report is enough, no threshold.
         assert not monitor.is_available(0)
         status = monitor.report_status()["adapters"][0]
         assert status["state"] == "unavailable"
+        assert status["data_plane_ok"] is False
         assert "RDMA read failed" in status["reason"]
 
-        monitor.check_once()
+        # The backend answers, but the probe cannot see the data plane.
+        for _ in range(3):
+            monitor.check_once()
+        assert not monitor.is_available(0)
+        assert "RDMA read failed" in monitor.report_status()["adapters"][0]["reason"]
+
+        adapter.report_data_plane(True)
         assert monitor.is_available(0)
+        status = monitor.report_status()["adapters"][0]
+        assert status["data_plane_ok"] is True
+        assert status["reason"] == ""
 
     def test_a_probe_running_when_a_failure_is_reported_cannot_clear_it(self, adapters):
         adapter = adapters([OK])
@@ -837,20 +855,37 @@ class TestFailureReports:
         probe_round.start()
         _wait_until(lambda: adapter.probe_calls == 1)
 
-        adapter.report_failure("RDMA read failed")
+        adapter.report_data_plane(False, "RDMA read failed")
         hold, adapter.hold_probe = adapter.hold_probe, None
         hold.set()
         probe_round.join()
 
-        # That probe answered OK, but it started before the report.
         assert not monitor.is_available(0)
         monitor.check_once()
-        assert monitor.is_available(0)
+        assert not monitor.is_available(0)
 
-    def test_a_reconnect_running_when_a_failure_is_reported_cannot_clear_it(
+    def test_a_reconnect_that_did_not_report_healthy_leaves_it_unavailable(
+        self, adapters
+    ):
+        adapter = adapters([OK], reconnect_supported=True)
+        monitor = _enabled_monitor()
+        monitor.register(0, adapter, "p2p")
+        adapter.report_data_plane(False, "RDMA read failed")
+
+        monitor.check_once()
+
+        _wait_for_state(monitor, "unavailable")
+        assert adapter.reconnect_calls == 1
+        assert not monitor.is_available(0)
+        assert (
+            "not reported healthy" in monitor.report_status()["adapters"][0]["reason"]
+        )
+
+    def test_the_reconnects_healthy_report_supersedes_a_failure_during_it(
         self, adapters
     ):
         adapter = adapters([BROKEN], reconnect_supported=True)
+        adapter.reconnect_reports_healthy = True
         monitor = _enabled_monitor(threshold=1)
         monitor.register(0, adapter, "p2p")
         adapter.hold_reconnect = threading.Event()
@@ -858,14 +893,12 @@ class TestFailureReports:
         _wait_until(lambda: adapter.reconnect_calls == 1)
         assert _state(monitor) == "recovering"
 
-        adapter.report_failure("RDMA read failed")
+        # A transfer of the old connection fails after the reconnect began; the
+        # reconnect then reports healthy first, as it would for the new one.
+        adapter.report_data_plane(False, "RDMA read failed")
         adapter.hold_reconnect.set()
-
-        _wait_for_state(monitor, "unavailable")
-        assert "data-plane failure" in monitor.report_status()["adapters"][0]["reason"]
-        adapter.push_result(OK)
-        monitor.check_once()
-        assert monitor.is_available(0)
+        _wait_until(lambda: monitor.report_status()["adapters"][0]["data_plane_ok"])
+        _wait_for_state(monitor, "healthy")
 
     def test_a_burst_of_reports_never_waits_on_a_hung_probe_and_is_coalesced(
         self, adapters, caplog
@@ -882,7 +915,7 @@ class TestFailureReports:
 
         def report_many(i: int) -> None:
             for j in range(per_thread):
-                adapter.report_failure(f"transfer {i}/{j} failed")
+                adapter.report_data_plane(False, f"transfer {i}/{j} failed")
 
         reporters = [
             threading.Thread(target=report_many, args=(i,)) for i in range(num_threads)
@@ -918,7 +951,7 @@ class TestFailureReports:
         monitor.register(0, adapters([OK]), "p2p")
 
         with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
-            stale_reporter("RDMA read failed")
+            stale_reporter(False, "RDMA read failed")
 
         assert monitor.is_available(0)
         assert caplog.records == []
@@ -928,14 +961,14 @@ class TestFailureReports:
         [(False, 3600), (True, 0)],
         ids=["adapter-without-probe", "monitor-disabled"],
     )
-    def test_ignored_when_nothing_could_bring_it_back(
+    def test_ignored_when_the_monitor_does_not_manage_the_adapter(
         self, adapters, probe_supported, check_interval_s
     ):
         adapter = adapters([OK], probe_supported=probe_supported)
         monitor = _monitor(check_interval_s=check_interval_s)
         monitor.register(0, adapter, "p2p")
 
-        adapter.report_failure("RDMA read failed")
+        adapter.report_data_plane(False, "RDMA read failed")
 
         assert monitor.is_available(0)
 
@@ -945,9 +978,10 @@ class TestFailureReports:
         monitor = _enabled_monitor()
         monitor.register(0, wrapper, "fault_inject")
 
-        inner.report_failure("RDMA read failed")
-
+        inner.report_data_plane(False, "RDMA read failed")
         assert not monitor.is_available(0)
+        inner.report_data_plane(True)
+        assert monitor.is_available(0)
 
     def test_reports_after_unregister_reach_no_monitor(self, adapters, caplog):
         adapter = adapters([OK])
@@ -956,7 +990,7 @@ class TestFailureReports:
         monitor.unregister(0)
 
         with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
-            adapter.report_failure("RDMA read failed")
+            adapter.report_data_plane(False, "RDMA read failed")
         # Registered again: a report from before must not have been recorded.
         monitor.register(0, adapter, "p2p")
 

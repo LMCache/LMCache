@@ -443,10 +443,12 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         """Reconnect the inner adapter's backend."""
         self._inner.reconnect(timeout_s)
 
-    def set_failure_reporter(self, reporter: Callable[[str], None] | None) -> None:
+    def set_data_plane_reporter(
+        self, reporter: Callable[[bool, str], None] | None
+    ) -> None:
         """Install the reporter on the inner adapter, which owns the data
         path."""
-        self._inner.set_failure_reporter(reporter)
+        self._inner.set_data_plane_reporter(reporter)
 
     def get_memory_tags(self) -> MemoryTags:
         """Return the inner adapter's memory tags."""

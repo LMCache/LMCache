@@ -134,7 +134,7 @@ Health-monitoring event for the L2 prefetch path. See LM-291.
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
 | `L2_PREFETCH_FAILED` | `reason`, `keys` | `str`, `list[ObjectKey]` | `reason` ∈ {`l1_oom`, `l1_contended`, `not_found`} |
-| `L2_ADAPTER_HEALTH_CHANGED` | `adapter_index`, `l2_name`, `old_state`, `new_state`, `reason` | `int`, `str`, `str`, `str`, `str` | `old_state`/`new_state` ∈ {`healthy`, `unavailable`, `recovering`}; `reason` is the failure text of the probe, the reconnect or the data-plane failure report (`report_failure`) that caused the change, empty on recovery |
+| `L2_ADAPTER_HEALTH_CHANGED` | `adapter_index`, `l2_name`, `old_state`, `new_state`, `reason` | `int`, `str`, `str`, `str`, `str` | `old_state`/`new_state` ∈ {`healthy`, `unavailable`, `recovering`}; `reason` is the failure text of the probe, the reconnect or the data-plane report (`report_data_plane`) that caused the change, empty on recovery |
 
 Producers of `L2_PREFETCH_FAILED` (all in `PrefetchController`):
 - `reason=l1_oom` — emitted when `reserve_write` of a load's L1 staging buffer returns `OUT_OF_MEMORY`. The affected cells drop their L2 lock and the request is re-planned on what was reserved.

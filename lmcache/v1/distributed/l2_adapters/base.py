@@ -140,8 +140,8 @@ class L2AdapterInterface(ABC):
         self._backend_name: str = ""
         self._shared: bool = False
         self._event_bus = get_event_bus()
-        # Installed by the health monitor; see ``set_failure_reporter``.
-        self._failure_reporter: Callable[[str], None] | None = None
+        # Installed by the health monitor; see ``set_data_plane_reporter``.
+        self._data_plane_reporter: Callable[[bool, str], None] | None = None
 
         # Centralized byte accounting. Subclasses pass ``sizes`` to
         # ``_notify_keys_stored`` / ``_notify_keys_deleted`` and the base
@@ -678,8 +678,10 @@ class L2AdapterInterface(ABC):
         control plane answers (for example, a peer whose RPC endpoint is up
         while the transfer channel behind it is gone): telling that apart
         would take a real transfer of a known object on every probe. An
-        adapter with such a separate data path reports those failures with
-        :meth:`report_failure` instead.
+        adapter with such a separate data path reports those failures, and
+        when the path works again, with :meth:`report_data_plane` instead. A
+        probe of such an adapter checks that the backend answers, so that the
+        monitor does not reconnect to a backend that is gone.
 
         Args:
             timeout_s: The budget for the whole probe, whatever steps it has;
@@ -713,8 +715,10 @@ class L2AdapterInterface(ABC):
         """Re-establish the connection to the backend without a restart.
 
         Called by the monitor when :meth:`probe_health` reports
-        ``RECONNECT_NEEDED``, never concurrently with another ``reconnect`` or
-        ``probe_health`` on the same adapter.
+        ``RECONNECT_NEEDED``, or reports ``OK`` while the adapter has reported
+        its data plane unhealthy with :meth:`report_data_plane` (an adapter
+        whose backend is unreachable is not reconnected). Never concurrently
+        with another ``reconnect`` or ``probe_health`` on the same adapter.
 
         On normal return:
 
@@ -731,6 +735,11 @@ class L2AdapterInterface(ABC):
         example by closing the old client. If it can neither end nor wait for
         the I/O, it raises, and the controllers keep the buffers pinned.
 
+        An adapter that reported its data plane unhealthy calls
+        ``report_data_plane(True)`` before returning, once the new connection
+        carried a transfer. Returning normally without it leaves the adapter
+        unavailable, and the monitor reconnects again on its next round.
+
         Args:
             timeout_s: The budget for the whole reconnect; return within it.
                 An adapter that cannot finish in time raises
@@ -746,8 +755,10 @@ class L2AdapterInterface(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement reconnect")
 
-    def set_failure_reporter(self, reporter: Callable[[str], None] | None) -> None:
-        """Install the callback that :meth:`report_failure` forwards to.
+    def set_data_plane_reporter(
+        self, reporter: Callable[[bool, str], None] | None
+    ) -> None:
+        """Install the callback that :meth:`report_data_plane` forwards to.
 
         Called by the health monitor when it registers an adapter that
         supports probing (with ``None`` when it unregisters it), so the
@@ -755,43 +766,62 @@ class L2AdapterInterface(ABC):
         forward the call to the adapter they wrap, which owns the data path.
 
         Args:
-            reporter: Called with the failure reason; ``None`` removes it.
+            reporter: Called with ``(healthy, reason)``; ``None`` removes it.
         """
-        self._failure_reporter = reporter
+        self._data_plane_reporter = reporter
 
-    def report_failure(self, reason: str) -> None:
-        """Report that a data-plane operation failed because of a transport
-        or backend fault.
+    def report_data_plane(self, healthy: bool, reason: str = "") -> None:
+        """Report whether the adapter's data plane works.
 
-        Optional: an adapter whose probe already sees every fault never needs
-        to call it. An adapter whose data path can fail while
-        :meth:`probe_health` still succeeds calls it from the thread that saw
-        the failure, so the monitor stops routing to it at once instead of
-        after ``failure_threshold`` failed probes. Without an installed
-        reporter (the adapter does not support probing, or the monitor is
-        disabled) the call does nothing.
+        For an adapter whose data path can fail while :meth:`probe_health`
+        still succeeds (a peer whose RPC endpoint answers while the transfer
+        connection behind it is gone), and which can therefore tell, and is
+        the only one that can tell, when that path works again. An adapter
+        whose probe sees every fault never needs to call it. Without an
+        installed reporter (the adapter does not support probing, or the
+        monitor is disabled) the call does nothing.
+
+        * ``report_data_plane(False, reason)`` takes the adapter out of
+          rotation at once. If the adapter supports reconnect, the monitor then
+          calls :meth:`reconnect` on its next round, as if the probe had
+          returned ``RECONNECT_NEEDED``, unless the probe says the backend is
+          unreachable: reconnecting to a backend that is gone only waits for
+          the handshake to time out. Otherwise the adapter stays unavailable.
+        * Only ``report_data_plane(True)`` puts it back. A successful probe
+          does not: it cannot see the data plane. The adapter calls it once it
+          has seen the data plane work, typically at the end of
+          :meth:`reconnect` after a transfer on the new connection succeeded.
+          An adapter that reports ``False`` and never ``True`` stays out of
+          rotation for good.
 
         Contract:
 
         * Non-blocking and never raises, so it is safe on a transfer thread
-          and on every failed request. Reports that arrive while the adapter
-          is already out of rotation are counted and dropped, so a dead peer
-          does not cause a log storm.
-        * Only transport and data-plane errors qualify (connection lost,
-          transfer failed, I/O error). A miss, or a backend refusing a
-          request (full, not found, rejected), is a result, not a health
-          event; reporting it would take healthy capacity out of rotation.
-        * The first report makes the adapter unavailable. Recovery stays
-          probe-driven: only a probe that started after the latest report can
-          make it available again, and the result of a probe or reconnect
-          that started before it is discarded.
+          and on every failed request. Reports that change nothing are cheap;
+          a report of ``False`` while the data plane is already reported
+          unhealthy is only counted, so a dead peer does not cause a log
+          storm.
+        * Report ``False`` only for transport and data-plane errors
+          (connection lost, transfer failed, I/O error). A miss, or a backend
+          refusing a request (full, not found, rejected), is a result, not a
+          health event; reporting it would take healthy capacity out of
+          rotation.
+        * Do not call it from a timer: report what a transfer or a
+          :meth:`reconnect` saw. Report only about the current connection. The
+          monitor takes reports in the order they arrive, so a failure of a
+          transfer that was started on a connection that has since been
+          replaced must not be reported after the new connection was reported
+          healthy; the adapter drops such a failure.
 
         Args:
-            reason: Short human-readable cause, shown in ``/status`` and logs.
+            healthy: ``False`` when the data plane failed, ``True`` when it
+                works again.
+            reason: Short human-readable cause of a failure, shown in
+                ``/status`` and logs.
         """
-        reporter = self._failure_reporter
+        reporter = self._data_plane_reporter
         if reporter is not None:
-            reporter(reason)
+            reporter(healthy, reason)
 
     #####################
     # Cleanup Interface

@@ -12,7 +12,8 @@ adapters. A hung probe counts as a failed probe.
 
 State transitions, driven by the probe result:
 
-* ``OK``: failure count resets; ``UNAVAILABLE`` becomes ``HEALTHY``.
+* ``OK``: failure count resets; ``UNAVAILABLE`` becomes ``HEALTHY``, unless the
+  adapter reported its data plane unhealthy (see below).
 * ``UNREACHABLE``: after ``failure_threshold`` consecutive failures a
   ``HEALTHY`` adapter becomes ``UNAVAILABLE``.
 * ``RECONNECT_NEEDED``: the adapter's own connection is broken although the
@@ -22,12 +23,23 @@ State transitions, driven by the probe result:
   like ``UNREACHABLE``.
 
 A probe cannot see a data plane that fails while the control plane answers, so
-an adapter can also report a failure from its data path
-(``L2AdapterInterface.report_failure``). The first report makes a ``HEALTHY``
-adapter ``UNAVAILABLE`` at once. Every report also advances the adapter's
-failure generation, and the result of a probe or reconnect that started under
-an older generation is discarded, so only a probe that started after the
-latest report can bring the adapter back.
+an adapter reports its data plane itself
+(``L2AdapterInterface.report_data_plane``). The monitor keeps that as a flag
+next to the state, ``data_plane_ok``, which only a report can change:
+
+* ``report_data_plane(False)`` clears the flag and makes a ``HEALTHY`` adapter
+  ``UNAVAILABLE`` at once. An ``OK`` probe does not bring it back. If the
+  adapter supports reconnect, an ``OK`` or ``RECONNECT_NEEDED`` probe starts a
+  ``reconnect`` (an ``UNREACHABLE`` one does not: the backend is gone, and
+  reconnecting would wait for the handshake to time out); a ``reconnect`` that
+  returns normally brings the adapter back only if the flag is set again by
+  then. Without reconnect support the adapter waits for the report.
+* ``report_data_plane(True)`` sets the flag, and an ``UNAVAILABLE`` adapter
+  whose probes were not failing becomes ``HEALTHY``.
+
+The flag is orthogonal to the probe: an adapter is ``HEALTHY`` only when the
+probes do not fail and the flag is set, and the adapter never reports a flag
+the probe could have cleared.
 
 Shutdown: :meth:`stop` and :meth:`unregister` start no new probe or reconnect,
 which is all the monitor can guarantee. A thread cannot be killed, so the ones
@@ -86,11 +98,11 @@ class _Entry:
     last_reason: str = ""  # lock
     last_change_unix_s: float = 0.0  # lock
     last_ok_unix_s: float | None = None  # lock
-    # Advanced by every failure report. A probe or reconnect records it when
-    # it starts; a result recorded under an older generation is discarded.
-    failure_generation: int = 0  # lock
-    # Reports that changed nothing because the adapter was already out of
-    # rotation; they still advance ``failure_generation``.
+    # False from ``report_data_plane(False)`` until ``report_data_plane(True)``;
+    # no probe result changes it. Never False while ``state`` is ``HEALTHY``.
+    data_plane_ok: bool = True  # lock
+    # ``report_data_plane(False)`` calls that changed nothing because the data
+    # plane was already reported unhealthy.
     dropped_failure_reports: int = 0  # lock
     # The latest probe and reconnect threads, so that shutdown can join them.
     # Created, registered here and started under the lock, only while the entry
@@ -113,7 +125,7 @@ class L2HealthMonitor:
         Args:
             config: Probe interval, probe timeout and failure threshold. An
                 interval of ``0`` disables the monitor: :meth:`start` is a
-                no-op and no failure reporter is installed, so no adapter
+                no-op and no data-plane reporter is installed, so no adapter
                 ever leaves ``HEALTHY``.
         """
         self._config = config
@@ -134,9 +146,9 @@ class L2HealthMonitor:
         """Start tracking an adapter, initially ``HEALTHY``.
 
         For an adapter that supports probing, and while the monitor is
-        enabled, this also installs the adapter's failure reporter (see
-        ``L2AdapterInterface.report_failure``). Without probing nothing could
-        bring a reported adapter back, so no reporter is installed then.
+        enabled, this also installs the adapter's data-plane reporter (see
+        ``L2AdapterInterface.report_data_plane``). The monitor only manages
+        adapters that support probing, so no reporter is installed otherwise.
 
         Args:
             adapter_id: The adapter's stable id, as controllers know it.
@@ -153,12 +165,12 @@ class L2HealthMonitor:
         with self._lock:
             self._entries[adapter_id] = entry
         if self._config.check_interval_s > 0 and entry.supports_probe:
-            adapter.set_failure_reporter(
-                functools.partial(self._on_failure_report, adapter_id, entry)
+            adapter.set_data_plane_reporter(
+                functools.partial(self._on_data_plane_report, adapter_id, entry)
             )
 
     def unregister(self, adapter_id: int) -> None:
-        """Stop tracking an adapter and remove its failure reporter.
+        """Stop tracking an adapter and remove its data-plane reporter.
 
         No probe or reconnect starts on the adapter afterwards. The ones already
         running are joined for at most their budget plus a grace; one that has
@@ -170,7 +182,7 @@ class L2HealthMonitor:
             if entry is None:
                 return
             threads = self._threads_of_locked([(adapter_id, entry)])
-        entry.adapter.set_failure_reporter(None)
+        entry.adapter.set_data_plane_reporter(None)
         self._join_threads(threads)
 
     # ------------------------------------------------------------------
@@ -200,8 +212,10 @@ class L2HealthMonitor:
             (str, a ``BackendState`` value), ``reason`` (str, the cause of the
             last probe result or state change), ``consecutive_failures``
             (int), ``seconds_since_last_ok`` (float, ``None`` if never probed
-            OK) and ``dropped_failure_reports`` (int, failure reports that
-            arrived while the adapter was already out of rotation). Only
+            OK), ``data_plane_ok`` (bool, false from a data-plane failure
+            report until the adapter reports it healthy again) and
+            ``dropped_failure_reports`` (int, failure reports that arrived
+            while the data plane was already reported unhealthy). Only
             adapters that support probing are listed; ``degraded`` is true
             when any of them is not ``HEALTHY``.
         """
@@ -219,6 +233,7 @@ class L2HealthMonitor:
                         if entry.last_ok_unix_s is None
                         else round(now - entry.last_ok_unix_s, 1)
                     ),
+                    "data_plane_ok": entry.data_plane_ok,
                     "dropped_failure_reports": entry.dropped_failure_reports,
                 }
                 for adapter_id, entry in sorted(self._entries.items())
@@ -292,17 +307,15 @@ class L2HealthMonitor:
         The loop thread calls this every ``check_interval_s``; tests call it
         directly. Adapters being reconnected are skipped.
         """
-        # The generation is read before the probe starts, so a report that
-        # arrives while it runs leaves it behind.
         with self._lock:
             managed = [
-                (adapter_id, entry, entry.failure_generation)
+                (adapter_id, entry)
                 for adapter_id, entry in self._entries.items()
                 if entry.supports_probe and entry.state is not BackendState.RECOVERING
             ]
 
-        started: list[tuple[int, _Entry, threading.Thread, int]] = []
-        for adapter_id, entry, generation in managed:
+        started: list[tuple[int, _Entry, threading.Thread]] = []
+        for adapter_id, entry in managed:
             if entry.probe_thread is not None and entry.probe_thread.is_alive():
                 self._apply(
                     adapter_id,
@@ -310,7 +323,6 @@ class L2HealthMonitor:
                     HealthProbe(
                         ProbeStatus.UNREACHABLE, "previous probe has not returned"
                     ),
-                    generation,
                 )
                 continue
             entry.probe_result = None
@@ -327,10 +339,10 @@ class L2HealthMonitor:
                     continue
                 entry.probe_thread = thread
                 thread.start()
-            started.append((adapter_id, entry, thread, generation))
+            started.append((adapter_id, entry, thread))
 
         deadline = time.monotonic() + self._config.probe_timeout_s + _PROBE_GRACE_S
-        for adapter_id, entry, thread, generation in started:
+        for adapter_id, entry, thread in started:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
             result = None if thread.is_alive() else entry.probe_result
             if result is None:
@@ -339,7 +351,7 @@ class L2HealthMonitor:
                     "probe did not return within "
                     f"{self._config.probe_timeout_s + _PROBE_GRACE_S}s",
                 )
-            self._apply(adapter_id, entry, result, generation)
+            self._apply(adapter_id, entry, result)
 
     def _is_live_locked(self, adapter_id: int, entry: _Entry) -> bool:
         """Whether ``entry`` is still registered under ``adapter_id`` and the
@@ -418,65 +430,81 @@ class L2HealthMonitor:
             )
 
     # ------------------------------------------------------------------
-    # Failure reports
+    # Data-plane reports
     # ------------------------------------------------------------------
 
-    def _on_failure_report(self, adapter_id: int, entry: _Entry, reason: str) -> None:
+    def _on_data_plane_report(
+        self, adapter_id: int, entry: _Entry, healthy: bool, reason: str
+    ) -> None:
         """The reporter installed on an adapter by :meth:`register`.
 
-        Runs on whichever adapter thread saw the failure. It holds the lock
-        only for a few field updates, which no probe or reconnect holds it
-        across, so it never waits on one; it logs and publishes an event only
-        on the report that takes the adapter out of rotation.
+        Runs on whichever adapter thread saw the transfer, or on the reconnect
+        thread. It holds the lock only for a few field updates, which no probe
+        or reconnect holds it across, so it never waits on one; it logs and
+        publishes an event only when the adapter enters or leaves rotation.
         """
         with self._lock:
             if not self._is_live_locked(adapter_id, entry):
                 return
-            entry.failure_generation += 1
-            if entry.state is not BackendState.HEALTHY:
-                entry.dropped_failure_reports += 1
-                return
-            entry.state = BackendState.UNAVAILABLE
-            entry.last_reason = f"data-plane failure reported: {reason}"
-            entry.last_change_unix_s = time.time()
+            old_state = entry.state
+            if healthy:
+                if entry.data_plane_ok:
+                    return
+                entry.data_plane_ok = True
+                # An adapter whose probes are failing stays out until a probe
+                # succeeds: its backend is gone whatever its data plane did.
+                if (
+                    old_state is not BackendState.UNAVAILABLE
+                    or entry.consecutive_failures >= self._config.failure_threshold
+                ):
+                    return
+                entry.state = BackendState.HEALTHY
+                entry.last_reason = ""
+            else:
+                if not entry.data_plane_ok:
+                    entry.dropped_failure_reports += 1
+                    return
+                entry.data_plane_ok = False
+                if old_state is not BackendState.HEALTHY:
+                    return
+                entry.state = BackendState.UNAVAILABLE
+                entry.last_reason = f"data-plane failure reported: {reason}"
+            new_state = entry.state
             new_reason = entry.last_reason
-        self._announce(
-            adapter_id,
-            entry,
-            BackendState.HEALTHY,
-            BackendState.UNAVAILABLE,
-            new_reason,
-        )
+            entry.last_change_unix_s = time.time()
+        self._announce(adapter_id, entry, old_state, new_state, new_reason)
 
     # ------------------------------------------------------------------
     # State transitions
     # ------------------------------------------------------------------
 
-    def _apply(
-        self, adapter_id: int, entry: _Entry, probe: HealthProbe, generation: int
-    ) -> None:
+    def _apply(self, adapter_id: int, entry: _Entry, probe: HealthProbe) -> None:
         """Fold one probe result into the adapter's state.
 
         Args:
             adapter_id: The adapter's stable id.
             entry: The adapter's record.
             probe: The probe result.
-            generation: ``failure_generation`` when the probe started. A
-                failure reported since then supersedes the result.
         """
         with self._lock:
             if not self._is_live_locked(adapter_id, entry):
                 return
             if entry.state is BackendState.RECOVERING:
                 return
-            if entry.failure_generation != generation:
-                return
             old_state = entry.state
-            entry.last_reason = probe.reason
+            # An OK probe says nothing about a data plane reported unhealthy,
+            # so it does not replace the reason that report left.
+            if probe.status is not ProbeStatus.OK or entry.data_plane_ok:
+                entry.last_reason = probe.reason
+            reconnect = False
             if probe.status is ProbeStatus.OK:
                 entry.consecutive_failures = 0
                 entry.last_ok_unix_s = time.time()
-                entry.state = BackendState.HEALTHY
+                if entry.data_plane_ok:
+                    entry.state = BackendState.HEALTHY
+                else:
+                    # The backend answers, so a new connection may work.
+                    reconnect = entry.supports_reconnect
             else:
                 entry.consecutive_failures += 1
                 threshold_reached = (
@@ -486,27 +514,41 @@ class L2HealthMonitor:
                     probe.status is ProbeStatus.RECONNECT_NEEDED
                     and entry.supports_reconnect
                 ):
-                    if old_state is BackendState.UNAVAILABLE or threshold_reached:
-                        entry.state = BackendState.RECOVERING
-                        # Registered and started with the state change, under
-                        # the lock that stop() and unregister() take, so they
-                        # either join this reconnect or prevent it.
-                        entry.reconnect_thread = threading.Thread(
-                            target=self._run_reconnect,
-                            args=(adapter_id, entry, generation),
-                            daemon=True,
-                            name=f"l2-reconnect-{adapter_id}",
-                        )
-                        entry.reconnect_thread.start()
+                    reconnect = (
+                        old_state is BackendState.UNAVAILABLE or threshold_reached
+                    )
                 elif old_state is BackendState.HEALTHY and threshold_reached:
                     entry.state = BackendState.UNAVAILABLE
+            if reconnect:
+                entry.state = BackendState.RECOVERING
+                # Registered and started with the state change, under the lock
+                # that stop() and unregister() take, so they either join this
+                # reconnect or prevent it.
+                entry.reconnect_thread = threading.Thread(
+                    target=self._run_reconnect,
+                    args=(adapter_id, entry, not entry.data_plane_ok),
+                    daemon=True,
+                    name=f"l2-reconnect-{adapter_id}",
+                )
+                entry.reconnect_thread.start()
             new_state = entry.state
             if new_state is not old_state:
                 entry.last_change_unix_s = time.time()
         if new_state is not old_state:
             self._announce(adapter_id, entry, old_state, new_state, probe.reason)
 
-    def _run_reconnect(self, adapter_id: int, entry: _Entry, generation: int) -> None:
+    def _run_reconnect(
+        self, adapter_id: int, entry: _Entry, data_plane_reported_down: bool
+    ) -> None:
+        """Run ``reconnect`` and fold its outcome into the adapter's state.
+
+        Args:
+            adapter_id: The adapter's stable id.
+            entry: The adapter's record.
+            data_plane_reported_down: Whether the reconnect was started
+                because the adapter reported its data plane unhealthy, in which
+                case it must report it healthy again before it returns.
+        """
         try:
             entry.adapter.reconnect(self._config.reconnect_timeout_s)
         except L2ReconnectError as exc:
@@ -523,14 +565,16 @@ class L2HealthMonitor:
         with self._lock:
             if not self._is_live_locked(adapter_id, entry):
                 return
-            if (
-                outcome is BackendState.HEALTHY
-                and entry.failure_generation != generation
-            ):
-                # A failure reported while reconnecting may predate the new
-                # connection or not; let a fresh probe decide.
+            if outcome is BackendState.UNAVAILABLE:
+                # A reconnect that failed after reporting the data plane
+                # healthy has not repaired it.
+                if data_plane_reported_down:
+                    entry.data_plane_ok = False
+            elif not entry.data_plane_ok:
+                # Never reported healthy, or a failure was reported after it.
+                # The next round reconnects again.
                 outcome = BackendState.UNAVAILABLE
-                reason = "data-plane failure reported during reconnect"
+                reason = "data plane not reported healthy by reconnect"
             entry.state = outcome
             entry.last_reason = reason
             entry.last_change_unix_s = time.time()
