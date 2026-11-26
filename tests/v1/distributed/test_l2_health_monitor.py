@@ -1054,6 +1054,37 @@ class TestDataPlaneStateMachine:
         _wait_for_state(monitor, "healthy")
         assert adapter.reconnect_calls == 2
 
+    def test_a_failure_report_while_unavailable_survives_passing_probes(
+        self, adapters, caplog
+    ):
+        # Failing probes took it out with the marker still set; a transfer then
+        # fails too. The marker must follow the report, so that the passing
+        # probes that follow cannot put the broken data plane back in rotation.
+        adapter = adapters([DOWN])
+        monitor = _enabled_monitor(threshold=1)
+        monitor.register(0, adapter, "p2p")
+        monitor.check_once()
+        assert _state(monitor) == "unavailable"
+        assert monitor.report_status()["adapters"][0]["data_plane_ok"] is True
+
+        caplog.clear()
+        with caplog.at_level("INFO", logger=L2HealthMonitor.__module__):
+            adapter.report_data_plane(False, "RDMA read failed")
+
+        status = monitor.report_status()["adapters"][0]
+        assert status["data_plane_ok"] is False
+        # Only a report of a marker that is already down is a dropped report.
+        assert status["dropped_failure_reports"] == 0
+        # It was out of rotation already: no second event and no log line.
+        assert caplog.records == []
+        adapter.push_result(OK)
+        for _ in range(3):
+            monitor.check_once()
+        assert _state(monitor) == "unavailable"
+
+        adapter.report_data_plane(True)
+        assert monitor.is_available(0)
+
     def test_a_reconnect_that_reported_healthy_and_then_raised_stays_down(
         self, adapters
     ):
