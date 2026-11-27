@@ -11,6 +11,7 @@ and policy suites.
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 # Third Party
 import pytest
@@ -23,21 +24,16 @@ from vllm.v1.request import RequestStatus  # noqa: E402
 # First Party
 from lmcache.integration.vllm.lazy_offload_manager import (  # noqa: E402
     LazyOffloadActions,
-    LazyOffloadManager,
 )
 from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
     KVConnectorRole,
     LMCacheMPConnector,
 )
 from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
-    LMCacheMPConnectorMetadata,
     LMCacheMPRequestMetadata,
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
     LMCacheMPWorkerMetadata,
-)
-from lmcache.integration.vllm.lmcache_mp_metrics import (  # noqa: E402
-    LMCacheMPConnectorStats,
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     LoadStoreOp,
@@ -151,6 +147,9 @@ class _FakeSchedulerAdapter:
         """Report the canned lookup outcome."""
         return self.lookup_result
 
+    def report_block_allocations(self, records: list[object]) -> None:
+        """Ignore allocation telemetry in these transport doubles."""
+
     def cleanup_lookup_result(self, request_id: str) -> None:
         """Record one lookup-state cleanup."""
         self.cleaned_up_lookups.append(request_id)
@@ -168,9 +167,9 @@ class _ConstructorFakeSchedulerAdapter:
 class _FakeKVTransferConfig:
     """The ``KVTransferConfig`` members the connector constructor reads."""
 
-    def __init__(self, extra_config: dict[str, Any]) -> None:
+    def __init__(self, extra_config: dict[str, Any], *, can_store: bool = True) -> None:
         self.kv_connector_extra_config = extra_config
-        self.is_kv_producer = True
+        self.is_kv_producer = can_store
 
     def get_from_extra_config(self, key: str, default: Any) -> Any:
         """Read one entry of ``kv_connector_extra_config``."""
@@ -178,12 +177,12 @@ class _FakeKVTransferConfig:
 
 
 def _make_vllm_config(
-    lazy_offload: bool, enable_prefix_caching: bool
+    lazy_offload: bool, enable_prefix_caching: bool, *, can_store: bool = True
 ) -> SimpleNamespace:
     """Duck-typed single-rank ``VllmConfig`` for constructor validation."""
     return SimpleNamespace(
         kv_transfer_config=_FakeKVTransferConfig(
-            {"lmcache.mp.lazy_offload": lazy_offload}
+            {"lmcache.mp.lazy_offload": lazy_offload}, can_store=can_store
         ),
         cache_config=SimpleNamespace(
             enable_prefix_caching=enable_prefix_caching,
@@ -211,31 +210,35 @@ class _Harness:
     adapter: _FakeSchedulerAdapter
 
 
-def _make_connector() -> _Harness:
+def _make_connector(
+    *,
+    can_store: bool = True,
+    lazy: bool = True,
+    role: KVConnectorRole = KVConnectorRole.SCHEDULER,
+) -> _Harness:
     """Construct the smallest scheduler-side connector these tests need."""
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     manager = _RecordingManager()
     adapter = _FakeSchedulerAdapter(manager.call_log)
-    # ``role`` is a read-only property over ``_role`` on the vLLM base.
-    connector._role = KVConnectorRole.SCHEDULER
-    connector.lazy_offload = True
-    connector.request_trackers = {}
-    connector._delay_free_req_ids = set()
-    connector._group_tokens_per_block = [TOKENS_PER_BLOCK]
-    connector._hit_alignment_tokens = TOKENS_PER_BLOCK
-    connector._lazy_offload_manager = manager  # type: ignore[assignment]
-    connector.scheduler_adapter = adapter  # type: ignore[assignment]
-    connector._connector_stats = LMCacheMPConnectorStats()
-    connector._can_store = True
-    connector._reserve_last_token_for_lookup = False
-    # Default config: store only complete prompt chunks, no decode tokens.
-    connector._save_decode_cache = False
-    connector._save_unfull_chunk = False
-    connector._mamba_relocation_window = 0
-    # To make transfer_intermediate_tensors False and turn off Q tensor capture
-    connector._vllm_config = _make_vllm_config(
-        lazy_offload=True, enable_prefix_caching=False
-    )
+    # Initialize real connector state through its constructor. Only external
+    # dependencies are substituted for this integration fixture.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            mp_connector_module, "LMCacheMPSchedulerAdapter", lambda **kwargs: adapter
+        )
+        monkeypatch.setattr(
+            mp_connector_module, "LazyOffloadManager", lambda *args: manager
+        )
+        monkeypatch.setattr(
+            LMCacheMPConnector,
+            "create_lmcache_mp_worker_adapter",
+            lambda self, **kwargs: Mock(),
+        )
+        connector = LMCacheMPConnector(
+            _make_vllm_config(
+                lazy_offload=lazy, enable_prefix_caching=True, can_store=can_store
+            ),
+            role,
+        )
     return _Harness(connector, manager, adapter)
 
 
@@ -262,18 +265,6 @@ def _scheduler_output(total_tokens: int = 32) -> SimpleNamespace:
         ),
         preempted_req_ids=[],
     )
-
-
-def _stub_regular_step_processing(connector: LMCacheMPConnector) -> None:
-    """Silence the non-lazy per-step passes so only the manager fork runs."""
-
-    def _no_op(*args: Any, **kwargs: Any) -> None:
-        return None
-
-    connector._process_retrieve_requests = _no_op  # type: ignore[method-assign]
-    connector._process_new_requests = _no_op  # type: ignore[method-assign]
-    connector._process_cached_requests = _no_op  # type: ignore[method-assign]
-    connector._report_block_allocation_deltas = _no_op  # type: ignore[method-assign]
 
 
 def test_constructor_rejects_lazy_offload_without_prefix_caching() -> None:
@@ -326,12 +317,12 @@ def test_constructor_wires_the_manager_for_the_lazy_scheduler_role(
     )
 
     assert connector.lazy_offload is True
-    assert isinstance(connector._lazy_offload_manager, LazyOffloadManager)
+    assert connector.has_pending_push_work() is False
+    assert len(connector.build_connector_meta(_scheduler_output(0))) == 0
 
 
 def test_build_connector_meta_forwards_step_and_applies_actions() -> None:
     harness = _make_connector()
-    _stub_regular_step_processing(harness.connector)
     store = _store_metadata()
     harness.manager.scheduler_actions = LazyOffloadActions(
         stores_to_submit=[store], sessions_to_end=["finished"]
@@ -348,7 +339,6 @@ def test_build_connector_meta_forwards_step_and_applies_actions() -> None:
 def test_build_connector_meta_forwards_zero_token_step_to_manager() -> None:
     """The manager owns no-forward gating; the connector does not duplicate it."""
     harness = _make_connector()
-    _stub_regular_step_processing(harness.connector)
     output = _scheduler_output(total_tokens=0)
 
     metadata = harness.connector.build_connector_meta(output)
@@ -416,9 +406,9 @@ def test_new_request_arrival_forwards_event_and_applies_release() -> None:
         num_prompt_tokens=32,
     )
 
-    tracker = harness.connector._get_or_create_request_tracker(request)
+    assert harness.connector.get_num_new_matched_tokens(request, 0) == (0, False)
 
-    assert tracker is harness.connector.request_trackers["X"]
+    assert "X" in harness.connector.request_trackers
     assert harness.manager.arrived_requests == ["X"]
     assert harness.adapter.ended_sessions == ["predecessor"]
 
@@ -437,7 +427,8 @@ def test_preempted_tracker_reset_forwards_reset_before_rearrival() -> None:
     stale.state = LMCacheMPRequestState.READY
     harness.connector.request_trackers["X"] = stale
 
-    tracker = harness.connector._get_or_create_request_tracker(request)  # type: ignore[arg-type]
+    harness.connector.get_num_new_matched_tokens(request, 0)
+    tracker = harness.connector.request_trackers["X"]
 
     assert tracker is not stale
     assert harness.manager.reset_requests == ["X"]
@@ -461,7 +452,8 @@ def test_preempted_tracker_in_prefetching_state_is_kept() -> None:
     fresh = LMCacheMPRequestTracker(request)  # type: ignore[arg-type]
     harness.connector.request_trackers["X"] = fresh
 
-    tracker = harness.connector._get_or_create_request_tracker(request)  # type: ignore[arg-type]
+    harness.connector.get_num_new_matched_tokens(request, 0)
+    tracker = harness.connector.request_trackers["X"]
 
     assert tracker is fresh
     assert harness.manager.reset_requests == []
@@ -490,16 +482,12 @@ def test_lazy_new_request_store_routes_to_manager_not_metadata() -> None:
     assert harness.adapter.lookup_requests == ["L-new"]
     tracker = harness.connector.request_trackers["L-new"]
     tracker.allocated_block_ids = {0: [1, 2, 3, 4]}
-    scheduler_output = SimpleNamespace(
-        scheduled_new_reqs=[SimpleNamespace(req_id="L-new", num_computed_tokens=0)],
-        num_scheduled_tokens={"L-new": 4 * TOKENS_PER_BLOCK},
-    )
-    connector_metadata = LMCacheMPConnectorMetadata()
-
-    harness.connector._process_new_requests(
-        scheduler_output,
-        connector_metadata,  # type: ignore[arg-type]
-    )
+    scheduler_output = _scheduler_output()
+    scheduler_output.scheduled_new_reqs = [
+        SimpleNamespace(req_id="L-new", num_computed_tokens=0)
+    ]
+    scheduler_output.num_scheduled_tokens = {"L-new": 4 * TOKENS_PER_BLOCK}
+    connector_metadata = harness.connector.build_connector_meta(scheduler_output)
 
     assert connector_metadata.requests == []
     assert [c.request_id for c in harness.manager.candidates] == ["L-new"]
@@ -528,21 +516,15 @@ def test_lazy_cached_request_store_routes_to_manager_not_metadata() -> None:
     ) == (0, False)
     tracker = harness.connector.request_trackers["L-cached"]
     tracker.allocated_block_ids = {0: [1, 2, 3, 4]}
-    scheduler_output = SimpleNamespace(
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=["L-cached"],
-            new_block_ids=[[]],
-            resumed_req_ids={"L-cached"},
-            num_computed_tokens=[3 * TOKENS_PER_BLOCK + 4],
-        ),
-        num_scheduled_tokens={"L-cached": 4},
+    scheduler_output = _scheduler_output()
+    scheduler_output.scheduled_cached_reqs = SimpleNamespace(
+        req_ids=["L-cached"],
+        new_block_ids=[[]],
+        resumed_req_ids={"L-cached"},
+        num_computed_tokens=[3 * TOKENS_PER_BLOCK + 4],
     )
-    connector_metadata = LMCacheMPConnectorMetadata()
-
-    harness.connector._process_cached_requests(
-        scheduler_output,
-        connector_metadata,  # type: ignore[arg-type]
-    )
+    scheduler_output.num_scheduled_tokens = {"L-cached": 4}
+    connector_metadata = harness.connector.build_connector_meta(scheduler_output)
 
     assert connector_metadata.requests == []
     assert [c.request_id for c in harness.manager.candidates] == ["L-cached"]
@@ -552,8 +534,7 @@ def test_lazy_cached_request_store_routes_to_manager_not_metadata() -> None:
 
 def test_consumer_role_offers_no_new_request_store_to_the_manager() -> None:
     """A kv_consumer never writes, so the lazy manager must stay empty."""
-    harness = _make_connector()
-    harness.connector._can_store = False
+    harness = _make_connector(can_store=False)
     tokens = list(range(4 * TOKENS_PER_BLOCK))
     request = SimpleNamespace(
         request_id="C-new",
@@ -566,15 +547,10 @@ def test_consumer_role_offers_no_new_request_store_to_the_manager() -> None:
     )
     harness.connector.get_num_new_matched_tokens(request, num_computed_tokens=0)
     harness.connector.request_trackers["C-new"].allocated_block_ids = {0: [1, 2, 3, 4]}
-    connector_metadata = LMCacheMPConnectorMetadata()
-
-    harness.connector._process_new_requests(
-        SimpleNamespace(
-            scheduled_new_reqs=[SimpleNamespace(req_id="C-new", num_computed_tokens=0)],
-            num_scheduled_tokens={"C-new": 4 * TOKENS_PER_BLOCK},
-        ),
-        connector_metadata,  # type: ignore[arg-type]
-    )
+    output = _scheduler_output()
+    output.scheduled_new_reqs = [SimpleNamespace(req_id="C-new", num_computed_tokens=0)]
+    output.num_scheduled_tokens = {"C-new": 4 * TOKENS_PER_BLOCK}
+    connector_metadata = harness.connector.build_connector_meta(output)
 
     assert harness.manager.candidates == []
     assert connector_metadata.requests == []
@@ -600,8 +576,7 @@ def test_consumer_tracks_cached_blocks_without_offering_stores(
     step_blocks: list[int],
     expected_blocks: list[int],
 ) -> None:
-    harness = _make_connector()
-    harness.connector._can_store = False
+    harness = _make_connector(can_store=False)
     tokens = list(range(4 * TOKENS_PER_BLOCK))
     request = SimpleNamespace(
         request_id="C-cached",
@@ -617,20 +592,15 @@ def test_consumer_tracks_cached_blocks_without_offering_stores(
     )
     tracker = harness.connector.request_trackers["C-cached"]
     tracker.allocated_block_ids = {0: [1, 2, 3, 4]}
-    connector_metadata = LMCacheMPConnectorMetadata()
-
-    harness.connector._process_cached_requests(
-        SimpleNamespace(
-            scheduled_cached_reqs=SimpleNamespace(
-                req_ids=["C-cached"],
-                new_block_ids=[(step_blocks,)],
-                num_computed_tokens=[3 * TOKENS_PER_BLOCK + 4],
-                **resume_fields,
-            ),
-            num_scheduled_tokens={"C-cached": 4},
-        ),
-        connector_metadata,  # type: ignore[arg-type]
+    output = _scheduler_output()
+    output.scheduled_cached_reqs = SimpleNamespace(
+        req_ids=["C-cached"],
+        new_block_ids=[(step_blocks,)],
+        num_computed_tokens=[3 * TOKENS_PER_BLOCK + 4],
+        **resume_fields,
     )
+    output.num_scheduled_tokens = {"C-cached": 4}
+    connector_metadata = harness.connector.build_connector_meta(output)
 
     assert tracker.allocated_block_ids[0] == expected_blocks
     assert harness.manager.candidates == []
@@ -654,9 +624,8 @@ def test_eager_mode_needs_no_keepalive() -> None:
     """Without lazy offload the connector uses vLLM's normal delayed-free path, so it
     must never hold the engine awake.
     """
-    harness = _make_connector()
+    harness = _make_connector(lazy=False)
     harness.manager.inflight_store_work = True
-    harness.connector.lazy_offload = False
 
     assert harness.connector.has_pending_push_work() is False
 
@@ -665,9 +634,8 @@ def test_worker_role_needs_no_keepalive() -> None:
     """The keepalive is a scheduler-side decision; the worker half has no manager to
     ask.
     """
-    harness = _make_connector()
+    harness = _make_connector(role=KVConnectorRole.WORKER)
     harness.manager.inflight_store_work = True
-    harness.connector._role = KVConnectorRole.WORKER
 
     assert harness.connector.has_pending_push_work() is False
 
@@ -677,7 +645,6 @@ def test_bind_gpu_block_pool_forwards_to_the_manager() -> None:
     scheduler's bind call.
     """
     harness = _make_connector()
-    harness.connector._role = KVConnectorRole.SCHEDULER
     pool = object()
 
     harness.connector.bind_gpu_block_pool(pool)  # type: ignore[arg-type]
