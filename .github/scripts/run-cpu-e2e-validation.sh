@@ -84,7 +84,6 @@ LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE:-engine_driven}"
 # --grpc-server-mode aio and native.
 LMCACHE_TRANSPORT_ARGS=(--transport "${LMCACHE_REQUEST_TRANSPORT}")
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-  zmq) LMCACHE_REQUEST_SCHEME="tcp" ;;
   grpc) LMCACHE_REQUEST_SCHEME="grpc" ;;
   grpc-aio|grpc-native)
     LMCACHE_REQUEST_SCHEME="grpc"
@@ -93,7 +92,7 @@ case "${LMCACHE_REQUEST_TRANSPORT}" in
     ;;
   *)
     echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'" >&2
-    echo "Valid values: zmq, grpc, grpc-aio, grpc-native" >&2
+    echo "Valid values: grpc, grpc-aio, grpc-native" >&2
     exit 1
     ;;
 esac
@@ -948,7 +947,7 @@ echo "✅ All phases passed (Phase 1 + 2 + 3)"
 echo "=========================================="
 
 # Make sure lmcache/vllm processes started in this run are reaped so
-# the next CI step does not collide on their default ZMQ/HTTP ports.
+# the next CI step does not collide on their default request/HTTP ports.
 cleanup_processes
 
 # Upload artifacts BEFORE deleting the workspace
