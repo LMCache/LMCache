@@ -2,6 +2,69 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
+  - label: ":campaign: a670-battery-rtxpro"
+    agents:
+      queue: k8s
+    timeout_in_minutes: 20
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+                resources:
+                  limits:
+                    nvidia.com/gpu: "1"
+    command: |
+      set +e
+      echo A670-BEGIN
+      echo A670-S1-BEGIN
+      nvidia-smi -L
+      nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version,utilization.gpu --format=csv,noheader
+      echo A670-COMPUTE-APPS-COUNT
+      nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l
+      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
+      echo A670-ARGV-1-L
+      nvidia-smi -L
+      echo A670-ARGV-2-HELP
+      nvidia-smi --help 2>&1 | head -3
+      echo A670-ARGV-3-UUID
+      nvidia-smi --query-gpu=uuid --format=csv,noheader
+      echo A670-DEV
+      ls -l /dev/nvidia* 2>&1
+      echo A670-LIBCUDA
+      ldconfig -p 2>/dev/null | grep -E 'libcuda|libcudart' || true
+      command -v ldconfig || echo A670-NO-LDCONFIG
+      find /usr /opt -maxdepth 6 -name 'libcuda.so*' 2>/dev/null | head -3
+      find /usr /opt -maxdepth 6 -name 'libcudart.so*' 2>/dev/null | head -3
+      echo A670-PCI
+      lspci -nn 2>/dev/null | grep -i -E 'nvidia|10de' || true
+      command -v lspci || echo A670-NO-LSPCI
+      echo A670-SYSFS-10DE
+      grep -H 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null | head -5 || true
+      echo A670-PROC-DRIVER
+      cat /proc/driver/nvidia/version 2>/dev/null || true
+      nvidia-smi --query-gpu=pci.bus_id,pci.device_id,pci.sub_device_id --format=csv,noheader 2>/dev/null || true
+      echo A670-IDENT
+      id
+      hostname
+      uname -a
+      nproc
+      cat /proc/1/cgroup 2>/dev/null | head -3
+      echo A670-S1-END
+      echo A670-SLEEP-250
+      sleep 250
+      echo A670-S2-BEGIN
+      nvidia-smi -L
+      nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version,utilization.gpu --format=csv,noheader
+      echo A670-COMPUTE-APPS-COUNT
+      nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l
+      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
+      ls -l /dev/nvidia* 2>&1
+      ldconfig -p 2>/dev/null | grep -E 'libcuda|libcudart' || true
+      echo A670-S2-END
+      echo A670-DONE
   - label: ":test_tube: Unit Tests"
     command: .buildkite/k3_tests/unit/run.sh
     timeout_in_minutes: 60
