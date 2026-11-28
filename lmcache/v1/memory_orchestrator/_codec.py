@@ -2,9 +2,9 @@
 """Conversions between the api types and the generated protobuf messages."""
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
-from typing import TypeVar
+from typing import TypeVar, cast
 
 # Third Party
 from google.protobuf.message import Message
@@ -12,6 +12,7 @@ from google.protobuf.message import Message
 # First Party
 from lmcache.v1.memory_orchestrator._proto_gen import memory_orchestrator_pb2 as pb2
 from lmcache.v1.memory_orchestrator.api import (
+    DeleteStatus,
     Envelope,
     ExtentHandle,
     OrchestratorError,
@@ -27,7 +28,11 @@ from lmcache.v1.memory_orchestrator.api import (
     WriteRequest,
     WriteStatus,
 )
-from lmcache.v1.multiprocess.transport.grpc_impl._proto_gen import p2p_service_pb2
+from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
+from lmcache.v1.transport.grpc.proto_codec import (
+    compile_response_decoder_for_type,
+    compile_response_encoder_for_type,
+)
 
 _WireT = TypeVar("_WireT")
 _ApiT = TypeVar("_ApiT")
@@ -36,9 +41,13 @@ _ApiT = TypeVar("_ApiT")
 _WRITE_STATUS_TO_PROTO = {s: pb2.WriteGrant.Status.Value(s.name) for s in WriteStatus}
 _READ_STATUS_TO_PROTO = {s: pb2.ReadGrant.Status.Value(s.name) for s in ReadStatus}
 _TOKEN_STATUS_TO_PROTO = {s: pb2.ResultBatch.Status.Value(s.name) for s in TokenStatus}
+_DELETE_STATUS_TO_PROTO = {
+    s: pb2.DeleteObjectsReply.Status.Value(s.name) for s in DeleteStatus
+}
 _WRITE_STATUS_FROM_PROTO = {wire: api for api, wire in _WRITE_STATUS_TO_PROTO.items()}
 _READ_STATUS_FROM_PROTO = {wire: api for api, wire in _READ_STATUS_TO_PROTO.items()}
 _TOKEN_STATUS_FROM_PROTO = {wire: api for api, wire in _TOKEN_STATUS_TO_PROTO.items()}
+_DELETE_STATUS_FROM_PROTO = {wire: api for api, wire in _DELETE_STATUS_TO_PROTO.items()}
 
 
 def _from_proto(cls: type[_ApiT], msg: Message) -> _ApiT:
@@ -46,28 +55,22 @@ def _from_proto(cls: type[_ApiT], msg: Message) -> _ApiT:
     return cls(**{f.name: getattr(msg, f.name) for f in msg.DESCRIPTOR.fields})
 
 
-# Keys and handles are converted once per batch entry, so they spell out their
-# fields; the generic helper costs about twice as much per entry.
+_encode_key = compile_response_encoder_for_type(
+    p2p_service_pb2.ObjectKey, WireObjectKey
+)
+_decode_key = compile_response_decoder_for_type(
+    p2p_service_pb2.ObjectKey, WireObjectKey
+)
+
+
 def _key_to_proto(key: WireObjectKey) -> p2p_service_pb2.ObjectKey:
     """Convert an object key to its wire form."""
-    return p2p_service_pb2.ObjectKey(
-        chunk_hash=key.chunk_hash,
-        model_name=key.model_name,
-        kv_rank=key.kv_rank,
-        object_group_id=key.object_group_id,
-        cache_salt=key.cache_salt,
-    )
+    return cast(p2p_service_pb2.ObjectKey, _encode_key(key))
 
 
 def _key_from_proto(msg: p2p_service_pb2.ObjectKey) -> WireObjectKey:
     """Convert a wire object key."""
-    return WireObjectKey(
-        chunk_hash=msg.chunk_hash,
-        model_name=msg.model_name,
-        kv_rank=msg.kv_rank,
-        object_group_id=msg.object_group_id,
-        cache_salt=msg.cache_salt,
-    )
+    return cast(WireObjectKey, _decode_key(msg))
 
 
 def _handle_to_proto(handle: ExtentHandle | None) -> pb2.Handle | None:
@@ -209,6 +212,34 @@ def token_status_from_proto(value: pb2.ResultBatch.Status) -> TokenStatus:
         OrchestratorError: If the status is unknown.
     """
     return _decode_status(_TOKEN_STATUS_FROM_PROTO, value, "ResultBatch")
+
+
+def delete_keys_to_proto(
+    keys: Sequence[WireObjectKey],
+) -> list[p2p_service_pb2.ObjectKey]:
+    """Convert the keys of a delete request to their wire form."""
+    return [_key_to_proto(key) for key in keys]
+
+
+def delete_keys_from_proto(
+    msgs: Iterable[p2p_service_pb2.ObjectKey],
+) -> list[WireObjectKey]:
+    """Convert the wire keys of a delete request."""
+    return [_key_from_proto(msg) for msg in msgs]
+
+
+def delete_status_to_proto(status: DeleteStatus) -> pb2.DeleteObjectsReply.Status:
+    """Convert a delete result to its wire form."""
+    return _DELETE_STATUS_TO_PROTO[status]
+
+
+def delete_status_from_proto(value: pb2.DeleteObjectsReply.Status) -> DeleteStatus:
+    """Convert a wire delete result.
+
+    Raises:
+        OrchestratorError: If the status is unknown.
+    """
+    return _decode_status(_DELETE_STATUS_FROM_PROTO, value, "DeleteObjectsReply")
 
 
 def contract_to_proto(contract: RegionContract) -> pb2.RegionContract:
