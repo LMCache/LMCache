@@ -24,8 +24,8 @@ from lmcache.cli.commands.bench.server_bench.client import (
 
 # A STORE reply can arrive before the stored objects are visible to lookups
 # (lmcache_driven mode commits them with a later stream callback). A warm
-# LOOKUP that fully misses right after a successful cold STORE is retried for
-# at most this long before it is accepted as a real miss.
+# LOOKUP that fully misses, or hits only a prefix, right after a successful cold
+# STORE is retried for at most this long before it is accepted as a real one.
 _VISIBILITY_RETRY_INTERVAL_S = 0.01
 _VISIBILITY_RETRY_BUDGET_S = 0.5
 
