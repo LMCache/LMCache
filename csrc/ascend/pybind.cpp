@@ -75,13 +75,8 @@ PYBIND11_MODULE(npu_ops, m) {
       [](const torch::Tensor& paged_buffer_ptrs_tensor,
          std::vector<uintptr_t> lmcache_objects_ptrs,
          const torch::Tensor& block_ids, const torch::Device& device,
-         const py::object& direction, PageBufferShapeDesc shape_desc,
-         int lmcache_chunk_size, const py::object& engine_kv_format,
-         int skip_prefix_n_blocks) {
-        const auto dir =
-            static_cast<TransferDirection>(py::int_(direction).cast<int>());
-        const auto fmt =
-            static_cast<EngineKVFormat>(py::int_(engine_kv_format).cast<int>());
+         int direction, PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
+         int engine_kv_format, int skip_prefix_n_blocks) {
         // Direct launch path: release the GIL while the transfer drains
         // torch_npu's ACL task queue (getCurrentNPUStream().stream()) and
         // enqueues kernels + memcpys. A c10::Error from TORCH_CHECK
@@ -90,7 +85,9 @@ PYBIND11_MODULE(npu_ops, m) {
         py::gil_scoped_release release;
         multi_layer_block_kv_transfer(
             paged_buffer_ptrs_tensor, std::move(lmcache_objects_ptrs),
-            block_ids, device, dir, shape_desc, lmcache_chunk_size, fmt,
+            block_ids, device, static_cast<TransferDirection>(direction),
+            shape_desc, lmcache_chunk_size,
+            static_cast<EngineKVFormat>(engine_kv_format),
             skip_prefix_n_blocks);
       },
       py::arg("paged_buffer_ptrs_tensor"), py::arg("lmcache_objects_ptrs"),
