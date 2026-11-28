@@ -517,7 +517,9 @@ C++ extensions on torch's `BuildExtension`. The profile is auto-detected from
 the CANN toolkit directory, an installed `torch_npu`, and a device signal —
 a board reported by `npu-smi`, else `SOC_VERSION`, else an available
 `torch.npu` — because installing LMCache on Ascend runs with
-`TORCH_DEVICE_BACKEND_AUTOLOAD=0`, where `torch.npu` does not exist.
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0`, where `torch.npu` does not exist. Profiles
+are discovered in name order, so `ascend` is checked before `cuda`; a host
+with both picks Ascend unless `BUILD_WITH_CUDA=1` is set.
 
 ---
 

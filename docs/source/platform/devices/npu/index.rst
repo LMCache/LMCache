@@ -99,6 +99,9 @@ Verify the installation:
 and ``torch_npu`` and an NPU is visible (``npu-smi``). On a build host without
 the NPU driver, set ``SOC_VERSION`` (for example ``Ascend910B3``) before
 installing LMCache; ``BUILD_WITH_ASCEND=1`` selects the build unconditionally.
+Build profiles are tried by name, so ``ascend`` is checked before ``cuda``:
+on a host with both an NPU and CUDA GPUs only the Ascend extension is built;
+set ``BUILD_WITH_CUDA=1`` to build the CUDA extension there instead.
 
 LMCache selects ``npu`` automatically when ``torch.npu`` reports an
 available device. To pin the backend, set:

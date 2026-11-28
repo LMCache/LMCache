@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 # Third Party
+from torch.utils.cpp_extension import BuildExtension
 import pytest
 import torch
 
@@ -237,10 +238,16 @@ def test_build_with_ascend_selects_the_profile(
 
 
 def test_build_emits_the_cmake_extension() -> None:
-    """The profile's only extension is the CMake-backed ``lmcache.npu_ops``."""
+    """The profile's only extension is the CMake-backed ``lmcache.npu_ops``.
+
+    Its ``build_ext`` command subclasses torch's ``BuildExtension`` so the
+    common C++ extensions keep their usual build path.
+    """
     ext_modules, cmdclass = ascend.AscendProfile().build()
 
     assert [ext.name for ext in ext_modules] == ["lmcache.npu_ops"]
     assert isinstance(ext_modules[0], ascend.CMakeExtension)
     assert ext_modules[0].cmake_lists_dir == str(ascend.ROOT_DIR / "csrc" / "ascend")
-    assert cmdclass == {"build_ext": ascend.AscendCMakeBuildExt}
+    build_ext = cmdclass["build_ext"]
+    assert issubclass(build_ext, BuildExtension)
+    assert build_ext is not BuildExtension

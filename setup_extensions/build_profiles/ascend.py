@@ -13,6 +13,17 @@ runs CMake for :class:`CMakeExtension` and delegates the common C++
 extensions (``lmcache_native``, Redis, filesystem) to torch's
 ``BuildExtension``.
 
+Like the other profiles, this module imports torch only inside
+:meth:`AscendProfile.detect` and :meth:`AscendProfile.build`:
+:class:`~setup_extensions.policy.BuildPolicy` imports every profile module
+during auto-detection, and a source-only install has no torch.
+
+Auto-detection walks the profile modules by name, so ``ascend`` is checked
+before ``cuda``.  A host that has the CANN toolkit, ``torch_npu`` and a device
+signal (an NPU reported by ``npu-smi`` or ``SOC_VERSION``) is therefore built
+as Ascend even when a CUDA GPU is present, and only ``lmcache.npu_ops`` is
+built; set ``BUILD_WITH_CUDA=1`` there to build the CUDA profile instead.
+
 The CMake project produces two artifacts, both installed next to ``lmcache``:
 
 * ``npu_ops*.so`` -- the pybind module imported as ``lmcache.npu_ops``;
@@ -37,8 +48,6 @@ import sys
 
 # Third Party
 from setuptools import Extension
-from torch.utils.cpp_extension import BuildExtension as _TorchBuildExtension
-import torch
 
 # First Party
 from setup_extensions.build_profiles import BuildProfile
@@ -234,6 +243,9 @@ def _cmake_command(ext: CMakeExtension) -> str:
         ModuleNotFoundError: If ``torch_npu`` is not installed.
         ValueError: If the SoC platform configuration cannot be found.
     """
+    # Third Party
+    import torch
+
     soc_version = _npu_soc_version()
     arch = platform.machine()
     aicore_arch = _aicore_arch_number(soc_version)
@@ -306,65 +318,74 @@ def _develop_command() -> type:
         return type("_NoDevelop", (), {})
 
 
-class AscendCMakeBuildExt(_TorchBuildExtension):
-    """``build_ext`` that runs CMake for :class:`CMakeExtension` only.
+def _cmake_build_ext_class() -> type:
+    """Return the ``build_ext`` command class for :class:`CMakeExtension`.
 
-    Inherits torch's ``BuildExtension`` so the common C++ extensions
-    (``lmcache_native``, Redis, filesystem) keep the same build behavior they
+    Built on demand because it subclasses torch's ``BuildExtension``, which
+    the profile modules must not import at discovery time (see the module
+    docstring).  Subclassing it keeps the common C++ extensions
+    (``lmcache_native``, Redis, filesystem) on the same build behavior they
     get under the CUDA/MUSA profiles.
     """
+    # Third Party
+    from torch.utils.cpp_extension import BuildExtension
 
-    def build_extension(self, ext: Extension) -> None:
-        """Build one extension, delegating non-CMake modules to torch.
+    class AscendCMakeBuildExt(BuildExtension):
+        """``build_ext`` that runs CMake for :class:`CMakeExtension` only."""
 
-        Args:
-            ext: Extension being built.
-        """
-        if not isinstance(ext, CMakeExtension):
-            super().build_extension(ext)
-            return
-        self._build_cmake(ext)
+        def build_extension(self, ext: Extension) -> None:
+            """Build one extension, delegating non-CMake modules to torch.
 
-    def _build_cmake(self, ext: CMakeExtension) -> None:
-        """Configure, build, install and copy the Ascend artifacts.
+            Args:
+                ext: Extension being built.
+            """
+            if not isinstance(ext, CMakeExtension):
+                super().build_extension(ext)
+                return
+            self._build_cmake(ext)
 
-        Args:
-            ext: CMake-backed extension.
+        def _build_cmake(self, ext: CMakeExtension) -> None:
+            """Configure, build, install and copy the Ascend artifacts.
 
-        Raises:
-            RuntimeError: If CMake produces no shared objects.
-        """
-        # CANN's kernel preprocess/build is not reliably incremental; a fresh
-        # directory mirrors the CI build and avoids stale objects reaching
-        # merge_obj_text ("unknown file type").
-        shutil.rmtree(BUILD_DIR, ignore_errors=True)
-        BUILD_DIR.mkdir(parents=True, exist_ok=True)
-        command = _cmake_command(ext)
-        print(f"Building {ext.name} with CMake:\n{command}")
-        subprocess.run(command, cwd=ROOT_DIR, shell=True, check=True, text=True)
+            Args:
+                ext: CMake-backed extension.
 
-        artifacts = _artifact_paths()
-        if not artifacts:
-            raise RuntimeError(
-                f"CMake produced no files matching {_ARTIFACT_PATTERNS} "
-                f"under {BUILD_DIR / 'install'}"
-            )
+            Raises:
+                RuntimeError: If CMake produces no shared objects.
+            """
+            # CANN's kernel preprocess/build is not reliably incremental; a
+            # fresh directory mirrors the CI build and avoids stale objects
+            # reaching merge_obj_text ("unknown file type").
+            shutil.rmtree(BUILD_DIR, ignore_errors=True)
+            BUILD_DIR.mkdir(parents=True, exist_ok=True)
+            command = _cmake_command(ext)
+            print(f"Building {ext.name} with CMake:\n{command}")
+            subprocess.run(command, cwd=ROOT_DIR, shell=True, check=True, text=True)
 
-        destination = Path(self.get_ext_fullpath(ext.name)).resolve().parent
-        destination.mkdir(parents=True, exist_ok=True)
-        for artifact in artifacts:
-            shutil.copy2(artifact, destination / artifact.name)
-            print(f"Copied {artifact.name} to {destination}")
+            artifacts = _artifact_paths()
+            if not artifacts:
+                raise RuntimeError(
+                    f"CMake produced no files matching {_ARTIFACT_PATTERNS} "
+                    f"under {BUILD_DIR / 'install'}"
+                )
 
-        # Editable installs import from the source tree, not build/lib.
-        if self.inplace or isinstance(
-            self.distribution.get_command_obj("develop"),
-            _develop_command(),
-        ):
-            source_pkg = ROOT_DIR / "lmcache"
+            destination = Path(self.get_ext_fullpath(ext.name)).resolve().parent
+            destination.mkdir(parents=True, exist_ok=True)
             for artifact in artifacts:
-                shutil.copy2(artifact, source_pkg / artifact.name)
-                print(f"Copied {artifact.name} to {source_pkg}")
+                shutil.copy2(artifact, destination / artifact.name)
+                print(f"Copied {artifact.name} to {destination}")
+
+            # Editable installs import from the source tree, not build/lib.
+            if self.inplace or isinstance(
+                self.distribution.get_command_obj("develop"),
+                _develop_command(),
+            ):
+                source_pkg = ROOT_DIR / "lmcache"
+                for artifact in artifacts:
+                    shutil.copy2(artifact, source_pkg / artifact.name)
+                    print(f"Copied {artifact.name} to {source_pkg}")
+
+    return AscendCMakeBuildExt
 
 
 class AscendProfile(BuildProfile):
@@ -397,6 +418,9 @@ class AscendProfile(BuildProfile):
         if _soc_version_from_npu_smi() is not None:
             return True
         try:
+            # Third Party
+            import torch
+
             return hasattr(torch, "npu") and torch.npu.is_available()
         except Exception:
             # detect() runs during profile auto-selection and must not raise.
@@ -410,7 +434,7 @@ class AscendProfile(BuildProfile):
         """
         print("Building Ascend NPU extension (lmcache.npu_ops)")
         ext_modules = [CMakeExtension("lmcache.npu_ops", "csrc/ascend")]
-        return ext_modules, {"build_ext": AscendCMakeBuildExt}
+        return ext_modules, {"build_ext": _cmake_build_ext_class()}
 
     def extra_cxx_flags_for(self, spec: CommonExtSpec) -> list[str]:
         """All common extensions share the same ABI flag under Ascend."""
