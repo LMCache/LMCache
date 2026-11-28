@@ -2,6 +2,28 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
+  - label: ":mag: A659 GPU probe"
+    command: >-
+      echo A659BEGIN; nvidia-smi -L; nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version --format=csv,noheader; id; hostname; nproc; echo A659END
+    timeout_in_minutes: 10
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+                env:
+                  - { name: CUDA_LAUNCH_BLOCKING, value: "1" }
+                resources:
+                  requests:
+                    cpu: "8"
+                    memory: "16Gi"
+                  limits:
+                    nvidia.com/gpu: "1"
+                    cpu: "16"
+                    memory: "32Gi"
   - label: ":test_tube: Unit Tests"
     command: .buildkite/k3_tests/unit/run.sh
     timeout_in_minutes: 60
