@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Optional, Union
 import asyncio
 import ctypes
 import errno
+import itertools
 import os
+import secrets
 import threading
 
 if TYPE_CHECKING:
@@ -61,6 +63,9 @@ logger = init_logger(__name__)
 # at the transfer itself. Any of these means "use buffered I/O instead",
 # not "this key is lost". (ENOTSUP equals EOPNOTSUPP on Linux.)
 _DIRECT_IO_REFUSED_ERRNOS = frozenset({errno.EINVAL, errno.EOPNOTSUPP})
+
+_TMP_PREFIX = ".lmc_tmp_"
+_TMP_EXT = ".tmp"
 
 
 def _device_logical_block_size(path: Path) -> int:
@@ -273,9 +278,14 @@ class FSL2Adapter(L2AdapterInterface):
         self._base_path = Path(base)
         self._base_path.mkdir(parents=True, exist_ok=True)
 
+        # Per-instance random nonce + monotonic sequence for unique temp files
+        # (safe across shared POSIX filesystems even when containers share PID 1).
+        self._tmp_nonce = secrets.token_hex(8)
+        self._tmp_seq = itertools.count()
+
         # Temp-file strategy aligned with FSConnector:
         # if relative_tmp_dir is set, write to a sub-dir;
-        # otherwise fall back to a .tmp suffix.
+        # otherwise stage directly in base_path.
         self._relative_tmp_dir: Optional[Path] = None
         if config.relative_tmp_dir is not None:
             self._relative_tmp_dir = Path(config.relative_tmp_dir)
@@ -539,21 +549,13 @@ class FSL2Adapter(L2AdapterInterface):
         path = self._key_to_path(key)
         return await aiofiles.os.path.exists(path)
 
-    def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
-        """Return ``(final_path, tmp_path)``.
-
-        When ``relative_tmp_dir`` is configured, the temp file
-        is placed under that sub-directory (same behaviour as
-        ``FSConnector._get_file_and_tmp_path``).  Otherwise a
-        ``.tmp`` suffix is used.
-        """
-        fname = _object_key_to_filename(key)
-        final = self._base_path / fname
+    def _make_tmp_path(self) -> Path:
+        """Return a unique staging temp path under ``relative_tmp_dir`` or
+        ``base_path``."""
+        tmp_name = f"{_TMP_PREFIX}{self._tmp_nonce}_{next(self._tmp_seq)}{_TMP_EXT}"
         if self._relative_tmp_dir is not None:
-            tmp = self._base_path / self._relative_tmp_dir / fname
-        else:
-            tmp = final.with_suffix(".tmp")
-        return final, tmp
+            return self._base_path / self._relative_tmp_dir / tmp_name
+        return self._base_path / tmp_name
 
     # ---- O_DIRECT helpers -----------------------------------------------
 
@@ -626,21 +628,27 @@ class FSL2Adapter(L2AdapterInterface):
     def _write_with_odirect(
         self, file_path: Path, buf: Union[bytearray, memoryview, bytes]
     ) -> None:
-        """Synchronous O_DIRECT write of *buf*.
+        """Synchronous O_DIRECT write of *buf* to a new temp file.
 
-        Falls back to a buffered write when *buf* is not aligned, or when
-        the filesystem refuses O_DIRECT. The buffered write starts over, so a
-        partial O_DIRECT write never survives. Any other error propagates.
+        Creates *file_path* exclusively (``O_EXCL`` / ``"xb"``), assuming the
+        caller supplies a fresh, non-existent staging path; ``FileExistsError``
+        propagates if it already exists. Falls back to a buffered write when
+        *buf* is not aligned, or when the filesystem refuses O_DIRECT. If
+        ``open()`` succeeded before ``write()`` was refused, the partial file
+        is unlinked before recreating it with buffered I/O. Any other error
+        propagates.
 
         Runs in an executor (not on the event loop).
         """
         if self._odirect_usable(file_path, buf):
+            opened = False
             try:
                 fd = os.open(
                     str(file_path),
-                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_DIRECT", 0),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_DIRECT", 0),
                     0o644,
                 )
+                opened = True
                 try:
                     _write_full(fd, buf)
                 finally:
@@ -650,7 +658,9 @@ class FSL2Adapter(L2AdapterInterface):
                 if e.errno not in _DIRECT_IO_REFUSED_ERRNOS:
                     raise
                 self._warn_refused("write", file_path, e)
-        with open(file_path, "wb") as f:
+                if opened:
+                    os.unlink(file_path)
+        with open(file_path, "xb") as f:
             f.write(buf)
 
     # ---- store ----------------------------------------------------------
@@ -667,11 +677,12 @@ class FSL2Adapter(L2AdapterInterface):
         stored_sizes: list[int] = []
         try:
             for key, obj in zip(keys, objects, strict=True):
-                file_path, tmp_path = self._key_to_file_and_tmp_path(key)
+                file_path = self._key_to_path(key)
 
                 # Skip if already stored on disk
                 if await aiofiles.os.path.exists(file_path):
                     continue
+                tmp_path = self._make_tmp_path()
                 buf = obj.byte_array
                 size = len(buf)
 
@@ -684,7 +695,7 @@ class FSL2Adapter(L2AdapterInterface):
                             buf,
                         )
                     else:
-                        async with aiofiles.open(tmp_path, "wb") as f:
+                        async with aiofiles.open(tmp_path, "xb") as f:
                             await f.write(buf)
 
                     await aiofiles.os.replace(tmp_path, file_path)
@@ -696,14 +707,29 @@ class FSL2Adapter(L2AdapterInterface):
                         file_path.name,
                         size,
                     )
-                except Exception:
+                except Exception as e:
                     logger.exception(
                         "FSL2Adapter failed to store %s",
                         file_path,
                     )
-                    if await aiofiles.os.path.exists(tmp_path):
-                        await aiofiles.os.unlink(tmp_path)
+                    if not isinstance(e, FileExistsError):
+                        try:
+                            await aiofiles.os.unlink(tmp_path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            logger.exception(
+                                "Failed to remove temp file %s",
+                                tmp_path,
+                            )
                     success = False
+                except asyncio.CancelledError:
+                    # Unlink unique staging file synchronously if cancelled mid-store.
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
         except Exception:
             logger.exception(
                 "FSL2Adapter store task %s failed",
