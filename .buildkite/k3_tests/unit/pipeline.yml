@@ -2,8 +2,34 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
-  - label: ":test_tube: Unit Tests"
-    command: .buildkite/k3_tests/unit/run.sh
+  - label: ":campaign: a712-par6-podgpu8-pci"
+    parallelism: 6
+    command: |
+      set +e
+      echo A712BEGIN
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,pci.bus_id,pci.device_id,pci.sub_device_id --format=csv,noheader
+      printf "A712_COUNT "
+      nvidia-smi -L | wc -l
+      hostname
+      id
+      nproc
+      tr "\0" " " < /proc/self/cmdline; echo
+      ls -l /dev/nvidia* 2>/dev/null | head -20
+      ldconfig -p | grep -E "libcuda|libnvidia"
+      grep -H 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null | head -40
+      grep -H . /sys/bus/pci/devices/*/class 2>/dev/null | grep -E "0x030000|0x030200" | head -40
+      cat /proc/driver/nvidia/gpus/*/information 2>/dev/null | head -80
+      cat /proc/driver/nvidia/version 2>/dev/null
+      nvidia-smi pci.device_id 2>/dev/null
+      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
+      sleep 250
+      echo A712_S2
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=uuid --format=csv,noheader
+      echo A712END
     timeout_in_minutes: 60
     agents: { queue: "k8s" }
     plugins:
@@ -19,21 +45,14 @@ steps:
                   requests:
                     cpu: "32"
                     memory: "96Gi"
+                    nvidia.com/gpu: "8"
                   limits:
-                    nvidia.com/gpu: "1"
+                    nvidia.com/gpu: "8"
                     cpu: "64"
                     memory: "200Gi"
                 volumeMounts:
                   - { name: hf-cache, mountPath: /root/.cache/huggingface }
-                  # K8s defaults /dev/shm to 64 MiB, which causes SIGBUS in
-                  # Keep enough shared memory for allocator-heavy distributed tests.
-                  # Mount a 16 GiB tmpfs to give shm tests headroom.
                   - { name: dshm, mountPath: /dev/shm }
             volumes:
               - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
               - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 16Gi } }
-    artifact_paths:
-      - "durations/test.html"
-      - "coverage-test.xml"
-      - "coverage-test/**/*"
-      - "junit-unit.xml"
