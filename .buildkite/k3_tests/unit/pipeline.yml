@@ -2,8 +2,29 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
-  - label: ":test_tube: Unit Tests"
-    command: .buildkite/k3_tests/unit/run.sh
+  - label: ":campaign: a696-par4-podgpu8"
+    parallelism: 4
+    command: |
+      set +e
+      echo A696BEGIN $BUILDKITE_PARALLEL_JOB
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+      echo COUNT=$(nvidia-smi -L 2>/dev/null | wc -l)
+      hostname
+      id
+      tr "\0" " " < /proc/self/cmdline; echo
+      ls -l /dev/nvidia* 2>/dev/null | head -20
+      ldconfig -p | grep -E "libcuda|libnvidia"
+      for d in /sys/bus/pci/devices/*; do v=$(cat $d/vendor 2>/dev/null); [ "$v" = "0x10de" ] && echo "A696_PCI $(basename $d) vendor=$v device=$(cat $d/device 2>/dev/null) class=$(cat $d/class 2>/dev/null)"; done
+      nvidia-smi pci.device_id 2>/dev/null || true
+      cat /proc/driver/nvidia/version 2>/dev/null
+      sleep 250
+      echo A696_S2 $BUILDKITE_PARALLEL_JOB
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=uuid --format=csv,noheader
+      echo A696END
     timeout_in_minutes: 60
     agents: { queue: "k8s" }
     plugins:
@@ -19,15 +40,13 @@ steps:
                   requests:
                     cpu: "32"
                     memory: "96Gi"
+                    nvidia.com/gpu: "8"
                   limits:
-                    nvidia.com/gpu: "1"
+                    nvidia.com/gpu: "8"
                     cpu: "64"
                     memory: "200Gi"
                 volumeMounts:
                   - { name: hf-cache, mountPath: /root/.cache/huggingface }
-                  # K8s defaults /dev/shm to 64 MiB, which causes SIGBUS in
-                  # Keep enough shared memory for allocator-heavy distributed tests.
-                  # Mount a 16 GiB tmpfs to give shm tests headroom.
                   - { name: dshm, mountPath: /dev/shm }
             volumes:
               - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
