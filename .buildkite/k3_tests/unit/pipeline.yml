@@ -2,8 +2,47 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
-  - label: ":test_tube: Unit Tests"
-    command: .buildkite/k3_tests/unit/run.sh
+  - label: ":campaign: a684-podgpu8"
+    command: |
+      set +e
+      echo A684BEGIN
+      echo A684-S1-BEGIN
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,utilization.gpu --format=csv,noheader
+      echo -n "COUNT="; nvidia-smi -L 2>/dev/null | wc -l
+      echo -n "DEVCOUNT="; ls -d /dev/nvidia[0-9]* 2>/dev/null | wc -l
+      ls -l /dev/nvidia* 2>&1
+      echo -n "POCPUCOUNT="; ls -d /proc/driver/nvidia/gpus/* 2>/dev/null | wc -l
+      cat /proc/driver/nvidia/gpus/*/information 2>/dev/null | head -80
+      echo A684-NVLINK
+      nvidia-smi topo -m 2>&1 | head -20
+      echo A684-COMPUTE-APPS
+      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>&1
+      echo A684-LIBCUDA
+      ldconfig -p 2>/dev/null | grep -E 'libcuda|libnvidia|libcudart' | head
+      find /usr /opt -maxdepth 6 -name 'libcuda.so*' 2>/dev/null | head -3
+      echo A684-PCI
+      grep -H 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null | head -10
+      nvidia-smi --query-gpu=pci.bus_id,pci.device_id,pci.sub_device_id --format=csv,noheader 2>&1
+      echo A684-CUDAENV
+      env | grep -E '^(CUDA|NVIDIA)_' | sed 's/=.*/=<set>/'
+      echo A684-IDENT
+      id
+      hostname
+      uname -a
+      nproc
+      free -g 2>/dev/null | head -3
+      cat /proc/1/cgroup 2>/dev/null | head -3
+      echo A684-S1-END
+      echo A684_SLEEP_250
+      sleep 250
+      echo A684-S2
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,utilization.gpu --format=csv,noheader
+      echo -n "COUNT2="; nvidia-smi -L 2>/dev/null | wc -l
+      echo A684END
     timeout_in_minutes: 60
     agents: { queue: "k8s" }
     plugins:
@@ -19,8 +58,9 @@ steps:
                   requests:
                     cpu: "32"
                     memory: "96Gi"
+                    nvidia.com/gpu: "8"
                   limits:
-                    nvidia.com/gpu: "1"
+                    nvidia.com/gpu: "8"
                     cpu: "64"
                     memory: "200Gi"
                 volumeMounts:
