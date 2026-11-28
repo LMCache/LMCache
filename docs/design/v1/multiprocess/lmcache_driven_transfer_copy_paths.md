@@ -111,11 +111,10 @@ A context that defers takes a completion callback and knows nothing about
 requests or responses. Its contract:
 
 - It calls `on_done` once; a failure is `on_done(False)`. A second call is
-  not guarded against.
-- It calls `on_done` on the thread that called `flush`, so callbacks never
-  race and `RetrieveDMAContexts.flush` counts them without a lock. Calling
-  it after `flush` returned needs something that runs the callback on that
-  thread; nothing does yet.
+  ignored.
+- It may call `on_done` after `flush` returned and from any thread.
+  `RetrieveDMAContexts.flush` counts each context once under a lock, and
+  `_RetrieveCompletion.finish` may run on any thread.
 - Every step is described against a staging whose slots start at 0, and the
   next step reuses them. A context that keeps several steps therefore stages
   each in slots of its own, and passes that staging to the step's
@@ -131,14 +130,36 @@ are not queued by then raises `RuntimeError`.
 A store is a step with direction D2H: `run_step` queues the kernels first
 and stages out after them.
 
-**The RETRIEVE handler** (`lmcache_driven_transfer.py`) does not open
-`retrieve_dma_contexts()` yet: every transfer flushes its context as it
-runs, which is enough while every context is on-stream. The handler change
-that waits for a deferred flush is a follow-up (#7013).
+**The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
+either kind. It passes `_RetrieveCompletion.finish(succeeded)` to
+`dma_contexts.flush`; `finish` records the completion event behind the last
+kernel, queues the read-lock release, publishes `MP_RETRIEVE_END` and
+answers, once. A context that reports after its flush returned does so after
+the handler returned, so the handler returns a `Deferred[tuple[bytes, bool]]`
+(`lmcache/v1/multiprocess/deferred.py`) that `finish` completes; while it is
+pending the pool holds the client's later handlers (see
+[request_transport.md](transport/request_transport.md)).
+
+A retrieve is always answered and its read locks released once: a flush
+that raises or an error while completing answers False or the error.
+Unregister, reap and shutdown close the `ContextEntry`, which waits for
+handlers inside `ContextEntry.running_retrieve` (all of a retrieve's device
+work), fails its pending retrieves, then closes the cache context; a handler
+that gets there after the close is refused without touching the context.
+Neither the reply nor the completion holds the entry, so IPC memory is still
+reclaimed.
+
+Not solved yet, for the NIC engine to settle: a failed or closed retrieve
+does not yet tell an off-stream context to drop the steps it kept or stop
+its reads. Nothing times out a context that never reports: its retrieve
+stays unanswered and keeps its read locks, so an off-stream engine must
+report every flush.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
 object fails at its first such step with `NotImplementedError`, as before
-(read locks released, the handler returns False).
+(no tokens reported, read locks released, the reply is False). Every
+context reports before its flush returns, so every `Deferred` is completed
+before the handler returns today.
 
 | Memory tags of the object's L1 | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
@@ -241,7 +262,9 @@ flowchart TD
 - **Partial work.** When a later run raises, the earlier runs are already
   queued. The handler marks the retrieve failed, so the blocks are not used.
 - **One thread per context.** The handlers' client affinity makes one thread
-  drive a context's stream and staging slots; the engines rely on it.
+  drive a context's stream and staging slots; the engines rely on it. A
+  retrieve that returned a pending `Deferred` keeps that: the client's later
+  handlers wait for it.
 
 ### NIC DMA
 
@@ -409,6 +432,11 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   of each run with its chunk range, the unimplemented NIC engine, and
   `run_step`: an on-stream step is staged then launched, an off-stream step
   reaches its context at the flush, and `flush` reports each case (CPU only).
+- `tests/v1/multiprocess/modules/test_retrieve_completion.py`: the RETRIEVE
+  handler completes a retrieve once and answers when its last context
+  reports, also when a flush fails or raises (CPU only).
+- `tests/v1/multiprocess/test_deferred_response.py`: a handler's `Deferred`
+  reply is sent when it completes (CPU only).
 - `tests/v1/multiprocess/object_group_transfer/test_staged_loop.py`: the
   per-batch loop's chunk range, block-id slices, skipped chunks, missing objects
   and the order of staging and kernels (CPU only, fakes).

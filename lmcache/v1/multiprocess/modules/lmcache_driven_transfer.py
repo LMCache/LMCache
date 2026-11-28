@@ -2,9 +2,9 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Iterable
-from contextlib import ExitStack
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 import threading
 import time
@@ -29,6 +29,8 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
+from lmcache.v1.mp_observability.event_bus import EventBus
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     validate_shard_geometry,
@@ -50,6 +52,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
+    retrieve_dma_contexts,
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
@@ -75,6 +78,9 @@ from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
+
+# How often closing a cache context logs while retrieve handlers still run.
+_CLOSE_WAIT_LOG_S = 30.0
 
 
 def get_layout_desc(
@@ -230,6 +236,188 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+    _running_retrieves: int = field(default=0, init=False, repr=False)
+    _pending_retrieves: list["_RetrieveCompletion"] = field(
+        default_factory=list, init=False, repr=False
+    )
+    _closed: bool = field(default=False, init=False, repr=False)
+    _retrieves_changed: threading.Condition = field(
+        default_factory=threading.Condition, init=False, repr=False
+    )
+
+    @contextmanager
+    def running_retrieve(self) -> Iterator[bool]:
+        """Run a retrieve's device work inside; close waits for it.
+
+        Yields:
+            False if the entry is closed: the handler must then not use the
+            cache context.
+        """
+        with self._retrieves_changed:
+            admitted = not self._closed
+            if admitted:
+                self._running_retrieves += 1
+        if not admitted:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with self._retrieves_changed:
+                self._running_retrieves -= 1
+                self._retrieves_changed.notify_all()
+
+    def add_pending_retrieve(self, completion: "_RetrieveCompletion") -> None:
+        """Have close fail a retrieve that is still pending then. Call inside
+        running_retrieve.
+
+        Args:
+            completion: The retrieve's completion.
+        """
+        with self._retrieves_changed:
+            self._pending_retrieves = [
+                pending
+                for pending in self._pending_retrieves
+                if not pending.response.done()
+            ]
+            self._pending_retrieves.append(completion)
+
+    def close(self) -> None:
+        """Wait for running retrieve handlers, fail the retrieves still
+        pending, then close the cache context.
+
+        Their replies are (event handle, False) and their read locks are
+        released before the context goes away.
+        """
+        with self._retrieves_changed:
+            self._closed = True
+            while not self._retrieves_changed.wait_for(
+                lambda: self._running_retrieves == 0, timeout=_CLOSE_WAIT_LOG_S
+            ):
+                logger.warning(
+                    "Closing a cache context waits for %d retrieve handler(s)",
+                    self._running_retrieves,
+                )
+            pending, self._pending_retrieves = self._pending_retrieves, []
+        for completion in pending:
+            completion.finish(False)
+        self.cache_context.close()
+
+
+@dataclass(eq=False)
+class _RetrieveCompletion:
+    """Completes one retrieve and answers its request.
+
+    Attributes:
+        device: The cache context's device.
+        stream: The cache context's stream, which the kernels are queued on.
+        cupy_stream: The same stream, for host callbacks and events.
+        event_backend: Records and exports the completion event.
+        event_bus: Publishes MP_RETRIEVE_END.
+        event: The completion event.
+        read_completion: Releases the read locks of retained_keys.
+        retained_keys: Keys whose read locks the retrieve holds.
+        prefetched_keys: Keys transferred so far; the handler appends.
+        expected_num_keys: Keys a complete retrieve transfers.
+        full_num_tokens: Tokens a complete retrieve reports.
+        session_id: The request id.
+        end_event_metadata: Static MP_RETRIEVE_END metadata.
+        started_at: time.perf_counter() when the retrieve started.
+        total_bytes: Bytes transferred; set before the flush.
+        response: The reply: (event handle, succeeded); it cannot be
+            cancelled.
+    """
+
+    device: torch.device
+    stream: Any
+    cupy_stream: Any
+    event_backend: EventIPCBackend
+    event_bus: EventBus
+    event: object
+    read_completion: L1WriteCompletion
+    retained_keys: list[ObjectKey]
+    prefetched_keys: list[ObjectKey]
+    expected_num_keys: int
+    full_num_tokens: int
+    session_id: str
+    end_event_metadata: dict[str, Any]
+    started_at: float
+    total_bytes: int = 0
+    response: Deferred[tuple[bytes, bool]] = field(default_factory=Deferred, init=False)
+    _finished: bool = field(default=False, init=False, repr=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        # Running futures cannot be cancelled, so only finish completes it.
+        self.response.set_running_or_notify_cancel()
+
+    def finish(self, succeeded: bool) -> None:
+        """Complete the retrieve: record the event behind the last kernel,
+        release the read locks, publish the end event and answer.
+
+        The only place a retrieve is completed. Any thread may call it;
+        only the first call has an effect. It does not raise: an error
+        becomes the reply, and the read locks are released even if the
+        event cannot be recorded.
+
+        Args:
+            succeeded: Whether the blocks will hold the cached bytes.
+        """
+        # Only the first call completes; the Deferred's callbacks then run
+        # outside the lock.
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+        try:
+            with torch_dev.device(self.device), torch_dev.stream(self.stream):
+                failure: Exception | None = None
+                handle = b""
+                try:
+                    self.event_backend.record_event(self.event, self.stream)
+                    handle = self.event_backend.export_event(self.event, self.device)
+                except Exception as error:
+                    logger.exception("Cannot record the completion event")
+                    failure = error
+                if self.retained_keys:
+                    submit_callback_to_stream(
+                        self.cupy_stream, "finish_read_by_owner", self.read_completion
+                    )
+                complete = (
+                    failure is None
+                    and succeeded
+                    and len(self.prefetched_keys) == self.expected_num_keys
+                )
+                num_tokens = self.full_num_tokens if complete else 0
+                self.event_bus.publish_on_stream(
+                    self.cupy_stream,
+                    Event(
+                        event_type=EventType.MP_RETRIEVE_END,
+                        session_id=self.session_id,
+                        metadata={
+                            **self.end_event_metadata,
+                            "retrieved_count": len(self.prefetched_keys),
+                            "total_bytes": self.total_bytes,
+                            "num_tokens": num_tokens,
+                        },
+                    ),
+                )
+            if failure is not None:
+                self.response.set_exception(failure)
+                return
+            if succeeded:
+                logger.info(
+                    "Retrieved %d tokens in %.3f seconds",
+                    num_tokens,
+                    time.perf_counter() - self.started_at,
+                )
+            self.response.set_result((handle, succeeded))
+        except Exception as error:
+            # Unanswered, the client's later requests would wait.
+            logger.exception("Cannot complete the retrieve")
+            self.response.set_exception(error)
 
     @property
     def chunk_size(self) -> int:
@@ -492,7 +680,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if not entries:
             return
         for entry in entries:
-            entry.cache_context.close()
+            entry.close()
             self._ctx.layout_desc_registry.unregister(
                 entry.model_name, entry.world_size
             )
@@ -532,14 +720,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
     def close(self) -> None:
         """Release GPU resources owned by this module."""
-        # Stop the drain thread before storage_manager.close() so any
-        # in-flight completions reach a live storage manager.
-        self._device_host_func_dispatcher.stop()
-
         with self._lock:
             entries = list(self._cache_contexts.values())
             self._cache_contexts.clear()
         self._release_entries(entries)
+        # Stop the drain thread before storage_manager.close() so any
+        # in-flight completions reach a live storage manager, and after the
+        # entries closed: closing one can queue a read-lock release.
+        self._device_host_func_dispatcher.stop()
         if self._fd_channel is not None:
             set_fd_resolver(None)
             self._fd_channel.close()
@@ -1226,7 +1414,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         gpu_block_ids: list[list[int]],
         event_ipc_handle: bytes,
         skip_first_n_tokens: int = 0,
-    ) -> tuple[bytes, bool]:
+    ) -> Deferred[tuple[bytes, bool]]:
         """Retrieve the CPU KV cache and put into GPU blocks.
 
         Args:
@@ -1242,10 +1430,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 requests.
 
         Returns:
-            A tuple where the first element is the IPC handle of the event
-            that signals the completion of the retrieve operation, and the
-            second element indicates whether the key was successfully retrieved.
-            The event handle is empty when no device work was submitted.
+            A Deferred of a tuple where the first element is the IPC handle
+            of the event that signals the completion of the retrieve operation,
+            and the second element indicates whether the key was successfully
+            retrieved. The event handle is empty when no device work was
+            submitted. It completes once all device work is queued: before
+            this method returns, unless a DMA context reports later. An error
+            recording the event is its exception.
 
         Raises:
             RuntimeError: If the backend does not support IPC event handles.
@@ -1269,7 +1460,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "Rejecting RETRIEVE for unregistered GPU instance ID %d",
                 instance_id,
             )
-            return b"", False
+            return Deferred.completed((b"", False))
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1290,32 +1481,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
         num_chunks = len(obj_keys_per_obj_group[0])
 
-        # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
-        # Must be published via publish() (not publish_on_stream) so the
-        # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
-        self._ctx.event_bus.publish(
-            Event(
-                event_type=EventType.MP_RETRIEVE_SUBMITTED,
-                session_id=key.request_id,
-                metadata={"device": str(cache_context.device)},
-            )
-        )
-
-        transfer_key = next_transfer_key(key.request_id)
-        self._ctx.event_bus.publish_on_stream(
-            cache_context.cupy_stream,
-            Event(
-                event_type=EventType.MP_RETRIEVE_START,
-                session_id=key.request_id,
-                metadata={
-                    "device": str(cache_context.device),
-                    "engine_id": instance_id,
-                    "model_name": model_name,
-                    "transfer_key": transfer_key,
-                },
-            ),
-        )
-
         blocks_per_chunk = [
             cache_context.calculate_num_blocks(chunk_size, group_idx)
             for group_idx in range(
@@ -1326,10 +1491,43 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
         )
 
-        with (
-            torch_dev.device(cache_context.device),
-            torch_dev.stream(cache_context.stream),
-        ):
+        with ExitStack() as scope:
+            if not scope.enter_context(entry.running_retrieve()):
+                # Closed meanwhile: answer as for an unregistered instance,
+                # without touching the cache context.
+                logger.warning(
+                    "Rejecting RETRIEVE for unregistered GPU instance ID %d",
+                    instance_id,
+                )
+                return Deferred.completed((b"", False))
+            # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
+            # Must be published via publish() (not publish_on_stream) so the
+            # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_RETRIEVE_SUBMITTED,
+                    session_id=key.request_id,
+                    metadata={"device": str(cache_context.device)},
+                )
+            )
+
+            transfer_key = next_transfer_key(key.request_id)
+            self._ctx.event_bus.publish_on_stream(
+                cache_context.cupy_stream,
+                Event(
+                    event_type=EventType.MP_RETRIEVE_START,
+                    session_id=key.request_id,
+                    metadata={
+                        "device": str(cache_context.device),
+                        "engine_id": instance_id,
+                        "model_name": model_name,
+                        "transfer_key": transfer_key,
+                    },
+                ),
+            )
+            scope.enter_context(torch_dev.device(cache_context.device))
+            scope.enter_context(torch_dev.stream(cache_context.stream))
+            dma_contexts = scope.enter_context(retrieve_dma_contexts())
             event = event_backend.create_event(cache_context.device)
 
             # Fail closed: a short block-id list would drive the transfer
@@ -1352,7 +1550,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     blocks_per_chunk,
                 )
                 event_backend.record_event(event, cache_context.stream)
-                return event_backend.export_event(event, cache_context.device), False
+                return Deferred.completed(
+                    (event_backend.export_event(event, cache_context.device), False)
+                )
 
             # Cut and stage all block_ids to GPU once before the transfer
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
@@ -1410,6 +1610,30 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             total_bytes = 0
             retrieve_succeeded = True
+            completion = _RetrieveCompletion(
+                device=cache_context.device,
+                stream=cache_context.stream,
+                cupy_stream=cache_context.cupy_stream,
+                event_backend=event_backend,
+                event_bus=self._ctx.event_bus,
+                event=event,
+                read_completion=read_completion,
+                retained_keys=retained_keys,
+                prefetched_keys=prefetched_keys,
+                expected_num_keys=expected_retained,
+                full_num_tokens=num_chunks * chunk_size
+                + (key.end % chunk_size if unfull_obj_keys else 0),
+                session_id=key.request_id,
+                end_event_metadata={
+                    "device": str(cache_context.device),
+                    "engine_id": instance_id,
+                    "model_name": model_name,
+                    "cache_salt": key.cache_salt,
+                    "transfer_key": transfer_key,
+                },
+                started_at=st,
+            )
+            entry.add_pending_retrieve(completion)
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1459,54 +1683,23 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             except UnconfirmedDMAError:
                 # The copy may still run: keep the read locks, and raise so
                 # the engine gets an error, not the completion event.
-                retained_keys = []
+                completion.retained_keys = []
+                retrieve_succeeded = False
                 raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
-                event_backend.record_event(event, cache_context.stream)
-                if retained_keys:
-                    submit_callback_to_stream(
-                        cache_context.cupy_stream,
-                        "finish_read_by_owner",
-                        read_completion,
-                    )
-                num_tokens = (
-                    num_chunks * chunk_size
-                    + (key.end % chunk_size if unfull_obj_keys else 0)
-                    if len(prefetched_keys) == expected_retained
-                    else 0
-                )
-                self._ctx.event_bus.publish_on_stream(
-                    cache_context.cupy_stream,
-                    Event(
-                        event_type=EventType.MP_RETRIEVE_END,
-                        session_id=key.request_id,
-                        metadata={
-                            "retrieved_count": len(prefetched_keys),
-                            "device": str(cache_context.device),
-                            "engine_id": instance_id,
-                            "model_name": model_name,
-                            "cache_salt": key.cache_salt,
-                            "total_bytes": total_bytes,
-                            "num_tokens": num_tokens,
-                            "transfer_key": transfer_key,
-                        },
-                    ),
-                )
-        if retrieve_succeeded:
-            ed = time.perf_counter()
-            logger.info(
-                "Retrieved %d tokens in %.3f seconds",
-                num_tokens,
-                ed - st,
-            )
-
-        return (
-            event_backend.export_event(event, cache_context.device),
-            retrieve_succeeded,
-        )
+                # finish runs once, when the last context reports: now, or
+                # after this handler returned.
+                completion.total_bytes = total_bytes
+                try:
+                    dma_contexts.flush(retrieve_succeeded, completion.finish)
+                except Exception:
+                    # A context that raised will not report.
+                    logger.exception("Cannot flush the retrieve's DMA contexts")
+                    completion.finish(False)
+        return completion.response
 
     def _publish_token_bindings(
         self,

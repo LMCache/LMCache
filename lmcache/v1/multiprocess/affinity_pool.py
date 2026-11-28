@@ -8,20 +8,70 @@ worker thread.  Within each worker, tasks execute sequentially in FIFO order.
 This is used for GPU-bound request handlers (STORE / RETRIEVE) so that all
 operations for a given vLLM instance land on one thread, eliminating the need
 for per-instance locks on the shared temporary GPU buffer.
+
+A task may return a Deferred: its worker is then free for other keys, and
+the submitter's future completes when the Deferred does. Later tasks of the
+same key wait for it, so tasks of one key still never overlap.
 """
 
 # Standard
-from concurrent.futures import Future
+from collections import deque
+from concurrent.futures import CancelledError, Future
+from dataclasses import dataclass, field
+from typing import Any, Callable, TypeVar
 import queue
 import threading
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.multiprocess.deferred import Deferred
 
 logger = init_logger(__name__)
 
+T = TypeVar("T")
+
 # Sentinel object to signal worker shutdown
 _SHUTDOWN = object()
+
+
+def _complete_from(target: "Future[T]", source: "Future[T]") -> None:
+    """Give target the result or exception source finished with; a cancelled
+    source fails target with CancelledError."""
+    if source.cancelled():
+        target.set_exception(CancelledError())
+        return
+    exc = source.exception()
+    if exc is not None:
+        target.set_exception(exc)
+    else:
+        target.set_result(source.result())
+
+
+@dataclass
+class _Task:
+    """A submitted call and its submitter's future."""
+
+    future: "Future[Any]"
+    fn: Callable[..., Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    key: int
+
+
+@dataclass
+class _HeldKey:
+    """A key whose Deferred is pending, and its later tasks in order."""
+
+    future: "Future[Any]"
+    waiting: "deque[_Task]" = field(default_factory=deque)
+
+
+@dataclass
+class _Resume:
+    """Queued when a held key's Deferred completes."""
+
+    key: int
+    deferred: "Future[Any]"
 
 
 class AffinityThreadPool:
@@ -73,17 +123,51 @@ class AffinityThreadPool:
 
     @staticmethod
     def _worker(q: queue.Queue) -> None:
+        # Only this thread touches held, so it needs no lock.
+        held: dict[int, _HeldKey] = {}
+
+        def run(task: _Task) -> None:
+            """Run one task; hold its key if it returns a pending Deferred."""
+            if not task.future.set_running_or_notify_cancel():
+                return
+            try:
+                result = task.fn(*task.args, **task.kwargs)
+            except BaseException as exc:
+                task.future.set_exception(exc)
+                return
+            if not isinstance(result, Deferred):
+                task.future.set_result(result)
+            elif result.done():
+                _complete_from(task.future, result)
+            else:
+                held[task.key] = _HeldKey(task.future)
+                key = task.key
+
+                def resume(done: "Future[Any]") -> None:
+                    q.put(_Resume(key, done))
+
+                result.add_done_callback(resume)
+
         while True:
             item = q.get()
             if item is _SHUTDOWN:
                 break
-            future, fn, args, kwargs = item
-            if future.set_running_or_notify_cancel():
-                try:
-                    result = fn(*args, **kwargs)
-                    future.set_result(result)
-                except BaseException as exc:
-                    future.set_exception(exc)
+            if isinstance(item, _Resume):
+                resumed = held.pop(item.key)
+                _complete_from(resumed.future, item.deferred)
+                while resumed.waiting and item.key not in held:
+                    run(resumed.waiting.popleft())
+                if resumed.waiting:
+                    held[item.key].waiting.extend(resumed.waiting)
+            elif item.key in held:
+                held[item.key].waiting.append(item)
+            else:
+                run(item)
+        error = RuntimeError("AffinityThreadPool was shut down")
+        for key in held.values():
+            key.future.set_exception(error)
+            for task in key.waiting:
+                task.future.set_exception(error)
 
     # ------------------------------------------------------------------
     # Routing
@@ -134,18 +218,21 @@ class AffinityThreadPool:
     def submit(self, fn, *args, affinity_key: int = 0, **kwargs) -> Future:
         """Submit *fn* for execution on the worker bound to *affinity_key*.
 
-        Returns a :class:`concurrent.futures.Future`.
+        Returns a :class:`concurrent.futures.Future`. If *fn* returns a
+        Deferred, the future completes when that does, on the worker, and
+        later tasks of *affinity_key* run after it.
         """
         future: Future = Future()
         slot = self._slot_for_key(affinity_key)
-        self._queues[slot].put((future, fn, args, kwargs))
+        self._queues[slot].put(_Task(future, fn, args, kwargs, affinity_key))
         return future
 
     def shutdown(self, wait: bool = True) -> None:
         """Shut down the pool.
 
         Sends a shutdown sentinel to every worker.  If *wait* is true, blocks
-        until all workers have exited.
+        until all workers have exited. A task whose Deferred is still pending
+        then, and the tasks waiting behind it, fail with RuntimeError.
         """
         for q in self._queues:
             q.put(_SHUTDOWN)
