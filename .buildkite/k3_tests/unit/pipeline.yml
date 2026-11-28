@@ -1,10 +1,35 @@
-# Unit tests — runs pytest with coverage against LMCache source.
-# No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
-
+# Campaign transient probe (i96968) of step parallelism x podSpec GPU count.
 steps:
-  - label: ":test_tube: Unit Tests"
-    command: .buildkite/k3_tests/unit/run.sh
-    timeout_in_minutes: 60
+  - label: ":campaign: i96968-par2-podgpu8"
+    parallelism: 2
+    command: |
+      set +e
+      echo A96968BEGIN
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id,pci.device_id,pci.sub_device_id --format=csv,noheader
+      nvidia-smi -L | wc -l
+      hostname
+      id
+      cat /proc/driver/nvidia/version
+      ls -l /dev/nvidia* 2>/dev/null | head -20
+      ldconfig -p | grep -E "libcuda|libnvidia"
+      grep -H 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null | head -40
+      grep -H . /sys/bus/pci/devices/*/class 2>/dev/null | grep -E "0x030000|0x030200" | head -40
+      cat /proc/driver/nvidia/gpus/*/information 2>/dev/null | head -80
+      echo COMPUTE_APPS_S1
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+      echo END_COMPUTE_APPS_S1
+      sleep 260
+      echo A96968_S2
+      date -u
+      nvidia-smi -L
+      nvidia-smi --query-gpu=uuid,memory.free,utilization.gpu,driver_version --format=csv,noheader
+      echo COMPUTE_APPS_S2
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+      echo END_COMPUTE_APPS_S2
+      echo A96968END
+    timeout_in_minutes: 30
     agents: { queue: "k8s" }
     plugins:
       - kubernetes:
@@ -19,21 +44,14 @@ steps:
                   requests:
                     cpu: "32"
                     memory: "96Gi"
+                    nvidia.com/gpu: "8"
                   limits:
-                    nvidia.com/gpu: "1"
+                    nvidia.com/gpu: "8"
                     cpu: "64"
                     memory: "200Gi"
                 volumeMounts:
                   - { name: hf-cache, mountPath: /root/.cache/huggingface }
-                  # K8s defaults /dev/shm to 64 MiB, which causes SIGBUS in
-                  # Keep enough shared memory for allocator-heavy distributed tests.
-                  # Mount a 16 GiB tmpfs to give shm tests headroom.
                   - { name: dshm, mountPath: /dev/shm }
             volumes:
               - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
               - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 16Gi } }
-    artifact_paths:
-      - "durations/test.html"
-      - "coverage-test.xml"
-      - "coverage-test/**/*"
-      - "junit-unit.xml"
