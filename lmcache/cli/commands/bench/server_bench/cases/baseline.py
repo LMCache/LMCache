@@ -42,6 +42,12 @@ def _transfer_succeeded(transfer: TransferResult | None) -> bool:
     )
 
 
+def _not_yet_visible(lookup: LookupResult) -> bool:
+    """Whether a warm LOOKUP may still be racing the cold STORE: nothing found,
+    or only a prefix found."""
+    return lookup.is_full_miss or lookup.is_partial_hit
+
+
 def _stored_new_chunks(outcome: _RequestOutcome | None) -> bool:
     """Return whether a cold request stored chunks the warm one must find."""
     return (
@@ -326,14 +332,16 @@ class BaselineBenchCase:
         lookup: LookupResult,
         log: Callable[[str], None] | None,
     ) -> LookupResult:
-        """Re-run a warm LOOKUP that fully missed a just-completed STORE.
+        """Re-run a warm LOOKUP that missed, or only partly hit, a just-completed STORE.
 
-        The STORE reply does not mean the objects are readable yet. The retry
-        is bounded, so a store the server really dropped still shows as a miss.
+        The STORE reply does not mean the objects are readable yet: the warm
+        LOOKUP can miss everything, or see just a cached prefix while the newly
+        stored chunks are still write-locked. The retry is bounded, so a store
+        the server really dropped still shows as a miss or a partial hit.
         """
         deadline = time.monotonic() + _VISIBILITY_RETRY_BUDGET_S
         retries = 0
-        while lookup.is_full_miss and time.monotonic() < deadline:
+        while _not_yet_visible(lookup) and time.monotonic() < deadline:
             time.sleep(_VISIBILITY_RETRY_INTERVAL_S)
             # The sleep may cross the deadline; do not start a LOOKUP after it.
             if time.monotonic() >= deadline:
@@ -351,6 +359,17 @@ class BaselineBenchCase:
                     "  [seq %d/warm] LOOKUP retried %d time(s); cold STORE "
                     "still not visible after retry budget"
                     % (request.sequence_id, retries)
+                )
+            elif lookup.is_partial_hit:
+                log(
+                    "  [seq %d/warm] LOOKUP retried %d time(s); cold STORE "
+                    "still not fully visible after retry budget (%d of %d chunks)"
+                    % (
+                        request.sequence_id,
+                        retries,
+                        lookup.hit_chunks,
+                        lookup.total_chunks,
+                    )
                 )
             else:
                 log(

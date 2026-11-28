@@ -680,3 +680,54 @@ def test_baseline_visibility_retry_error_does_not_claim_store_is_visible(
         "until the cold STORE was visible" in message for message in messages
     )
     assert any("LOOKUP timed out" in message for message in messages)
+
+
+def test_baseline_warm_lookup_retries_a_partial_hit_until_the_whole_store_is_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(baseline_module, "_VISIBILITY_RETRY_INTERVAL_S", 0.0)
+    client = _client("same", "same")
+    client.lookup.side_effect = [
+        LookupResult(0, 2, 1.0),  # cold: nothing cached
+        LookupResult(1, 2, 1.0),  # warm: the first chunk is readable, the rest locked
+        LookupResult(1, 2, 1.0),
+        LookupResult(2, 2, 1.5),
+    ]
+    messages: list[str] = []
+
+    result = BaselineBenchCase(sequence_count=1, interval_seconds=0, num_tokens=1).run(
+        client, messages.append
+    )
+
+    assert client.lookup.call_count == 4
+    assert result.checks["warm_full_hit"] == [True]
+    assert any("retried 2 time(s)" in message for message in messages)
+
+
+def test_baseline_partial_hit_that_outlasts_the_budget_is_not_called_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(
+        baseline_module, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+    client = _client("same", "same")
+    client.lookup.side_effect = [LookupResult(0, 2, 1.0)] + [
+        LookupResult(1, 2, 1.0)
+    ] * 100
+    client.store.side_effect = [_transfer("store"), _transfer("store")]
+    messages: list[str] = []
+
+    result = BaselineBenchCase(sequence_count=1, interval_seconds=0, num_tokens=1).run(
+        client, messages.append
+    )
+
+    assert result.checks["warm_full_hit"] == [False]
+    assert any("still not fully visible" in message for message in messages)
+    assert not any(
+        "until the cold STORE was visible" in message for message in messages
+    )
