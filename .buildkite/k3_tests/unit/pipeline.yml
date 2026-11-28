@@ -2,29 +2,32 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
-  - label: ":campaign: a696-par4-podgpu8"
-    parallelism: 4
+  - label: ":campaign: a696-par2-podgpu8-pci"
+    parallelism: 2
     command: |
       set +e
-      echo A696BEGIN $BUILDKITE_PARALLEL_JOB
+      echo A696B2BEGIN
       date -u
       nvidia-smi -L
-      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
-      echo COUNT=$(nvidia-smi -L 2>/dev/null | wc -l)
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,pci.bus_id,pci.device_id,pci.sub_device_id --format=csv,noheader
+      nvidia-smi -L | wc -l
       hostname
       id
       tr "\0" " " < /proc/self/cmdline; echo
       ls -l /dev/nvidia* 2>/dev/null | head -20
       ldconfig -p | grep -E "libcuda|libnvidia"
-      for d in /sys/bus/pci/devices/*; do v=$(cat $d/vendor 2>/dev/null); [ "$v" = "0x10de" ] && echo "A696_PCI $(basename $d) vendor=$v device=$(cat $d/device 2>/dev/null) class=$(cat $d/class 2>/dev/null)"; done
-      nvidia-smi pci.device_id 2>/dev/null || true
-      cat /proc/driver/nvidia/version 2>/dev/null
+      lspci -nn 2>/dev/null | grep -i nvidia
+      grep -H 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null | head -40
+      grep -H . /sys/bus/pci/devices/*/class 2>/dev/null | grep -E "0x030000|0x030200" | head -40
+      cat /proc/driver/nvidia/gpus/*/information 2>/dev/null | head -80
+      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
+      cat /proc/driver/nvidia/version
       sleep 250
-      echo A696_S2 $BUILDKITE_PARALLEL_JOB
+      echo A696B2_S2
       date -u
       nvidia-smi -L
       nvidia-smi --query-gpu=uuid --format=csv,noheader
-      echo A696END
+      echo A696B2END
     timeout_in_minutes: 60
     agents: { queue: "k8s" }
     plugins:
@@ -51,8 +54,3 @@ steps:
             volumes:
               - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
               - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 16Gi } }
-    artifact_paths:
-      - "durations/test.html"
-      - "coverage-test.xml"
-      - "coverage-test/**/*"
-      - "junit-unit.xml"
