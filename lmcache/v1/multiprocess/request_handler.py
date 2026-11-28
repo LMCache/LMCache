@@ -8,6 +8,7 @@ from typing import Any, Callable, TypeVar, get_type_hints
 import inspect
 
 # First Party
+from lmcache.v1.transport.futures import unwrap_deferred_type
 from lmcache.v1.transport.rpc import RpcOperation, get_rpc_spec
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -81,7 +82,8 @@ def validate_handler(
     handler: Callable[..., Any],
     rpc_client: type | None = None,
 ) -> None:
-    """Check handler against operation's RPC types; raise TypeError on mismatch."""
+    """Check handler against operation's RPC types; raise TypeError on mismatch
+    or if a handler without client affinity returns a Deferred."""
     spec = get_rpc_spec(operation, rpc_client)
     handler_signature = inspect.signature(handler)
     hints = get_type_hints(handler)
@@ -91,7 +93,15 @@ def validate_handler(
     payload_types = tuple(
         hints.get(parameter.name, parameter.annotation) for parameter in parameters
     )
-    response_type = hints.get("return", handler_signature.return_annotation)
+    return_annotation = hints.get("return", handler_signature.return_annotation)
+    response_type = unwrap_deferred_type(return_annotation)
+    if response_type is not return_annotation:
+        options = get_request_handler_options(handler)
+        if options is None or not options.requires_client_affinity:
+            raise TypeError(
+                f"Handler {handler.__qualname__} returns a Deferred, which "
+                "requires client affinity"
+            )
     if payload_types != spec.payload_types:
         raise TypeError(
             f"Handler {handler.__qualname__} payload annotations "
