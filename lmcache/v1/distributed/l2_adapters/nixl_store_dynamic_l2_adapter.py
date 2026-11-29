@@ -13,6 +13,7 @@ Atomic publish:
 
 Persist (enabled by default via ``persist_enabled``, can be opted out):
 - Keeps data files on disk at shutdown (no metadata dump).
+- A ``shared`` directory requires persist and deletes no files at shutdown.
 
 Secondary lookup (always on):
 - Lookup always checks secondary storage (disk) on miss and lazily
@@ -100,6 +101,10 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     When ``persist_enabled`` is True (the default), data files are kept
     on disk at shutdown.  Lookup always checks secondary storage (disk)
     for keys not in the in-memory index and populates the index lazily.
+
+    With ``shared`` set, several servers use the same directory, so
+    shutdown deletes no files: neither data files nor leftover temp files,
+    which may belong to another server's in-flight store.
     """
 
     def __init__(
@@ -107,6 +112,26 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         config: DynamicNixlStoreL2AdapterConfig,
         l1_memory_desc: L1MemoryDesc,
     ):
+        """Create the adapter and start its event loop.
+
+        Args:
+            config: Adapter config, including ``shared`` and
+                ``persist_config``.
+            l1_memory_desc: L1 memory region registered with NIXL.
+
+        Raises:
+            ValueError: If ``shared`` is set with ``persist_enabled=False``,
+                if ``max_capacity_gb`` is missing or not positive, or if the
+                backend or its required ``backend_params`` are invalid.
+        """
+        if config.shared and not config.persist_config.persist_enabled:
+            # Lookup indexes files written by other servers, so deleting the
+            # index at shutdown would remove data they still use.
+            raise ValueError(
+                "nixl_store_dynamic: persist_enabled=false cannot be combined "
+                "with shared=true; other servers sharing file_path still use "
+                "the data files"
+            )
         max_capacity_gb = float(config.backend_params.get("max_capacity_gb", 0))
         if max_capacity_gb <= 0:
             raise ValueError("backend_params must include a positive 'max_capacity_gb'")
@@ -326,7 +351,11 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     self.nixl_agent.dynamic_delete(key)
 
         # Best-effort cleanup of orphaned temp files from crashed stores.
-        self.nixl_agent.cleanup()
+        # This server's own temp files are already gone (renamed, or unlinked
+        # when their store failed or was cancelled above), so in a shared
+        # directory any temp file left may be a live peer's in-flight store.
+        if not self._config.shared:
+            self.nixl_agent.cleanup()
 
         self.nixl_agent.close()
 
@@ -648,7 +677,11 @@ class DynamicNixlStoreL2AdapterConfig(L2AdapterConfigBase):
             "string key-value pairs. Must include "
             "'file_path' and 'use_direct_io'.\n"
             "- persist_enabled (bool): if True, keep data files on disk "
-            "at shutdown (optional, default True)\n"
+            "at shutdown (optional, default True). Must be True when "
+            "shared is set.\n"
+            "- shared (bool): set when several servers use the same "
+            "file_path; shutdown then deletes no files (optional, "
+            "default False)\n"
             "Lookup always checks secondary storage (disk) on miss."
             % (_VALID_DYNAMIC_BACKENDS,)
         )
