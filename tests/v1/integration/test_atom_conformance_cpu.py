@@ -117,6 +117,23 @@ class _Server:
         self.rpc_port = _free_port()
         self.http_port = _free_port()
         self._process: subprocess.Popen[bytes] | None = None
+        self.log_path = pathlib.Path(f"atom-conformance-{uuid.uuid4().hex}.log")
+
+    def log_tail(self, limit: int = 4000) -> str:
+        """The end of the server's log, for a failure message."""
+        try:
+            return self.log_path.read_text(errors="replace")[-limit:]
+        except OSError:
+            return "<no server log>"
+
+    def metric_total(self, family: str) -> float:
+        """Sum one counter family over its series."""
+        total = 0.0
+        for line in _get(f"http://127.0.0.1:{self.http_port}/metrics").splitlines():
+            if line.startswith("#") or not line.startswith(family):
+                continue
+            total += float(line.rsplit(" ", 1)[-1])
+        return total
 
     @property
     def rpc_url(self) -> str:
@@ -154,8 +171,7 @@ class _Server:
             "--supported-transfer-mode",
             "lmcache_driven",
         ]
-        log = pathlib.Path(f"atom-conformance-{uuid.uuid4().hex}.log")
-        with log.open("wb") as sink:
+        with self.log_path.open("wb") as sink:
             self._process = subprocess.Popen(
                 command, env=env, stdout=sink, stderr=subprocess.STDOUT
             )
@@ -169,7 +185,7 @@ class _Server:
             except Exception:
                 pass
             time.sleep(0.2)
-        log_text = log.read_text(errors="replace")[-4000:]
+        log_text = self.log_tail()
         self._stop()
         raise RuntimeError(f"the conformance server did not come up:\n{log_text}")
 
@@ -288,6 +304,21 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
             assert stored
             client.end_session(store_id).result(timeout=_RPC_TIMEOUT_S)
 
+            # The store future can complete before the L1 write does; wait
+            # until the server has committed both chunks, otherwise the
+            # lookup races the write and records a miss.
+            write_deadline = time.monotonic() + 60.0
+            written = 0.0
+            while time.monotonic() < write_deadline:
+                written = server.metric_total("lmcache_mp_l1_write_chunks_total")
+                if written >= _CHUNKS:
+                    break
+                time.sleep(0.1)
+            assert written >= _CHUNKS, (
+                f"server committed {written} of {_CHUNKS} chunks; log tail:\n"
+                f"{server.log_tail()}"
+            )
+
             lookup_id = uuid.uuid4().hex
             raw = spec.chunk_hashes
             assert raw is not None
@@ -310,7 +341,7 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
             # means the converted identity matched what the ATOM-shaped store
             # wrote.
             expected_hit_tokens = _CHUNK_TOKENS * _CHUNKS
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + 90.0
             hit_tokens = None
             while time.monotonic() < deadline:
                 hit_tokens = client.query_prefetch_status(lookup_id).result(
@@ -318,8 +349,13 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
                 )
                 if hit_tokens == expected_hit_tokens:
                     break
-                time.sleep(0.1)
-            assert hit_tokens == expected_hit_tokens
+                time.sleep(0.2)
+            assert hit_tokens == expected_hit_tokens, (
+                f"lookup returned {hit_tokens!r} of {expected_hit_tokens} tokens; "
+                "server L1 writes="
+                f"{server.metric_total('lmcache_mp_l1_write_chunks_total')}; "
+                f"server log tail:\n{server.log_tail()}"
+            )
         finally:
             try:
                 unregistered = transfer.unregister()
