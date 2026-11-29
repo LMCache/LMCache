@@ -26,10 +26,11 @@ def _missing_orchestrator_binding() -> ModuleNotFoundError:
     )
 
 
+@pytest.mark.usefixtures("source_checkout")
 def test_memory_command_reports_ungenerated_bindings_at_registration(
     failing_import: _FailingImport,
 ) -> None:
-    """A build that skipped the gRPC generator names it, not a reinstall."""
+    """A source build that skipped the generator names it, not a reinstall."""
     with (
         failing_import(
             "lmcache.v1.memory_orchestrator.server", _missing_orchestrator_binding()
@@ -42,10 +43,11 @@ def test_memory_command_reports_ungenerated_bindings_at_registration(
     assert (template % tuple(values)).endswith("_generate.py")
 
 
+@pytest.mark.usefixtures("source_checkout")
 def test_memory_command_explains_ungenerated_bindings(
     failing_import: _FailingImport, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A build that skipped the gRPC generator points at the generator."""
+    """A source build that skipped the generator points at the generator."""
     command = MemoryCommand()
     command.register(argparse.ArgumentParser().add_subparsers())
     with (
