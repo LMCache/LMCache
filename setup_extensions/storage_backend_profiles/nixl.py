@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from setuptools.extension import Extension
 
 # First Party
+from csrc.storage_backends.nixl.nixl_features import tracking_macros
 from setup_extensions.storage_backend_profiles import StorageBackendProfile
 
 
@@ -70,6 +71,7 @@ class NixlStorageBackend(StorageBackendProfile):
                 ],
                 library_dirs=library_dirs,
                 libraries=["nixl"],
+                define_macros=tracking_macros([str(include_dir)]),
                 runtime_library_dirs=list(library_dirs),
                 extra_compile_args={
                     "cxx": extra_cxx_flags + ["-O3", "-std=c++20"],

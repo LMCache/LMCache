@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "entry_tracking.h"
 
 #include "storage.h"
 
@@ -174,11 +175,14 @@ class TransferRequest {
   TransferRequest(nixlAgent& agent, nixlBackendH* backend,
                   nixl_xfer_op_t operation, const PreparedDlist& local,
                   const PreparedDlist& storage, size_t descriptor_count)
-      : agent_(agent) {
+      : agent_(agent),
+        entries_(descriptor_count, operation == NIXL_READ),
+        read_(operation == NIXL_READ) {
     std::vector<int> indices(descriptor_count);
     std::iota(indices.begin(), indices.end(), 0);
     nixl_opt_args_t options;
     options.backends = {backend};
+    entries_.configure(options);
     check_nixl(agent_.makeXferReq(operation, local.get(), indices,
                                   storage.get(), indices, handle_, &options),
                "NIXL transfer creation");
@@ -186,6 +190,13 @@ class TransferRequest {
 
   ~TransferRequest() {
     if (handle_ != nullptr) {
+      // Neither shutdown nor an early error event revokes DMA ownership.
+      // Keep the handle, dlists, registration and caller's arena alive to
+      // drain.
+      while (NixlEntryTracking::pending(status_)) {
+        status_ = entries_.poll(agent_, handle_);
+        if (NixlEntryTracking::pending(status_)) std::this_thread::yield();
+      }
       nixl_status_t status = agent_.releaseXferReq(handle_);
       if (status != NIXL_SUCCESS) {
         std::fprintf(stderr, "[LMCache NIXL] transfer release failed: %s\n",
@@ -197,33 +208,44 @@ class TransferRequest {
   TransferRequest(const TransferRequest&) = delete;
   TransferRequest& operator=(const TransferRequest&) = delete;
 
-  void execute(const std::atomic<bool>& stop) {
-    nixl_status_t status = agent_.postXferReq(handle_);
-    if (status < NIXL_SUCCESS) {
-      check_nixl(status, "NIXL transfer submission");
+  std::vector<uint8_t> execute(const std::atomic<bool>& stop) {
+    status_ = agent_.postXferReq(handle_);
+    // Even synchronous completion must drain the final per-entry events.
+    if (status_ == NIXL_SUCCESS || NixlEntryTracking::pending(status_)) {
+      do {
+        status_ = entries_.poll(agent_, handle_);
+        if (NixlEntryTracking::pending(status_)) std::this_thread::yield();
+      } while (NixlEntryTracking::pending(status_));
     }
-    while (status == NIXL_IN_PROG) {
-      if (stop.load(std::memory_order_acquire)) {
-        throw std::runtime_error("NIXL transfer cancelled during shutdown");
-      }
-      status = agent_.getXferStatus(handle_);
-      if (status == NIXL_IN_PROG) std::this_thread::yield();
-    }
-    check_nixl(status, "NIXL transfer progress");
+    if (stop.load(std::memory_order_acquire))
+      throw std::runtime_error(
+          "NIXL transfer cancelled after draining shutdown");
+    if (!read_) check_nixl(status_, "NIXL transfer progress");
+    auto results = entries_.results(status_);
+    if (read_ && status_ != NIXL_SUCCESS)
+      std::fprintf(
+          stderr, "[LMCache NIXL GET] status=%s successful=%zu/%zu\n",
+          nixlEnumStrings::statusStr(status_).c_str(),
+          static_cast<size_t>(std::count(results.begin(), results.end(), 1)),
+          results.size());
+    return results;
   }
 
  private:
   nixlAgent& agent_;
   nixlXferReqH* handle_ = nullptr;
+  NixlEntryTracking entries_;
+  bool read_;
+  nixl_status_t status_ = NIXL_SUCCESS;
 };
 
-void execute_transfer(nixlAgent& agent, nixlBackendH* backend,
-                      const std::string& agent_name, nixl_xfer_op_t operation,
-                      const nixl_xfer_dlist_t& local_descriptors,
-                      const nixl_reg_dlist_t& storage_registration,
-                      const nixl_xfer_dlist_t& storage_descriptors,
-                      const std::atomic<bool>& stop) {
-  if (local_descriptors.isEmpty()) return;
+std::vector<uint8_t> execute_transfer(
+    nixlAgent& agent, nixlBackendH* backend, const std::string& agent_name,
+    nixl_xfer_op_t operation, const nixl_xfer_dlist_t& local_descriptors,
+    const nixl_reg_dlist_t& storage_registration,
+    const nixl_xfer_dlist_t& storage_descriptors,
+    const std::atomic<bool>& stop) {
+  if (local_descriptors.isEmpty()) return {};
   if (local_descriptors.descCount() != storage_descriptors.descCount()) {
     throw std::runtime_error("NIXL descriptor lists have different sizes");
   }
@@ -232,7 +254,7 @@ void execute_transfer(nixlAgent& agent, nixlBackendH* backend,
   PreparedDlist storage(agent, backend, agent_name, storage_descriptors);
   TransferRequest request(agent, backend, operation, local, storage,
                           static_cast<size_t>(local_descriptors.descCount()));
-  request.execute(stop);
+  return request.execute(stop);
 }
 
 bool parse_bool_parameter(
@@ -249,7 +271,6 @@ std::vector<uint8_t> query_storage(nixlAgent& agent, nixlBackendH* backend,
                                    nixl_mem_t memory_type,
                                    const std::vector<std::string>& identities) {
   nixl_reg_dlist_t descriptors(memory_type);
-  descriptors.reserve(identities.size());
   for (const std::string& identity : identities) {
     descriptors.addDesc(nixlBlobDesc(0, 0, 0, identity));
   }
@@ -379,9 +400,8 @@ class NixlFileStorage final : public NixlStorageStrategy {
     }
 
     try {
-      execute_transfer(agent, backend, agent_name, NIXL_READ, local,
-                       registration, storage, stop);
-      std::fill(results.begin(), results.end(), 1);
+      results = execute_transfer(agent, backend, agent_name, NIXL_READ, local,
+                                 registration, storage, stop);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "[LMCache NIXL GET] %s\n", error.what());
     }
@@ -488,9 +508,11 @@ class NixlObjectStorage final : public NixlStorageStrategy {
       storage.addDesc(object_descriptor);
     }
     try {
-      execute_transfer(agent, backend, agent_name, NIXL_READ, local,
-                       registration, storage, stop);
-      for (size_t index : selected_indices) results[index] = 1;
+      const auto outcomes =
+          execute_transfer(agent, backend, agent_name, NIXL_READ, local,
+                           registration, storage, stop);
+      for (size_t i = 0; i < selected_indices.size(); ++i)
+        results[selected_indices[i]] = outcomes[i];
     } catch (const std::exception& error) {
       std::fprintf(stderr, "[LMCache NIXL GET] %s\n", error.what());
     }

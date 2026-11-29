@@ -132,7 +132,15 @@ class _FakeNixlClient:
     supports_direct_io = False
     atomic_publication = False
 
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(
+        self,
+        backend: str,
+        backend_params: dict[str, str],
+        num_workers: int,
+        l1_base: int,
+        l1_size: int,
+        l1_alignment: int,
+    ) -> None:
         self.read_fd, self.write_fd = os.pipe()
 
     def event_fd(self) -> int:

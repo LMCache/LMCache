@@ -156,7 +156,9 @@ the complete deterministic path, not a mode-prefixed string. Load performs no
 filesystem open, existence check, or size preflight in LMCache. The caller must
 query first and provide the correct destination length; NIXL registers every
 ``ro:<absolute-path>`` descriptor and executes the tile as one batch. A
-registration or transfer error fails that load batch. Delete removes the
+registration error fails that load batch. With per-entry support, transfer
+results preserve successful descriptors; otherwise transfer errors fail the
+batch conservatively. Delete removes the
 deterministic file.
 
 Set ``use_direct_io`` to ``"true"`` to request direct I/O for eligible FILE
@@ -325,3 +327,23 @@ OBJ authentication or lookup fails
    Check the credential provider, bucket, endpoint, scheme, region, and path
    versus virtual addressing choice. Status output includes backend and storage
    type but never includes ``backend_params`` or credential values.
+
+
+Per-object GET failures
+-----------------------
+
+Per-object reporting requires `NIXL PR #1274
+<https://github.com/ai-dynamo/nixl/pull/1274>`_ and a backend implementing its
+tracking API. GETs remain batched and request success and error events. LMCache
+waits for all submitted operations to settle before publishing its existing
+per-key result bitmap; ``NIXL_IN_PROG_WITH_ERR`` remains pending. Unknown
+outcomes fail conservatively. Older SDKs or unsupported backends keep the
+aggregate-status path. No additional GET retry is introduced.
+
+Suffix recompute keeps normal contiguous-prefix lookup. Its asynchronous
+prefetch can return a shorter prefix after a GET failure even when EXISTS was
+positive. Eligible selective-repair callers alone opt into coverage-aware
+lookup. Recovery uses the existing scheduler and normal STORE path; a normal
+suffix STORE can rewrite rebuilt suffix blocks, whereas selective repair keeps
+the healthy stored frontier. Diagnostic injection stays in NIXL, including
+the optional host-side GET-completion mode; LMCache has no injection setting.

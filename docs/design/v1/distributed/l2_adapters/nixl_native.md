@@ -93,8 +93,8 @@ handles, and unpublished temporary paths through completion. NIXL owns any
 file descriptors opened by a path-mode registration and closes them when the
 registration is deregistered. An exception unwinds these resources in reverse
 order. FILE loads do not preflight individual paths: the caller queries first,
-supplies the correct destination lengths, and the complete tile succeeds or
-fails as one batch.
+supplies the correct destination lengths. Transfer outcomes are per descriptor
+when supported, with conservative aggregate fallback otherwise.
 
 ## FILE strategy
 
@@ -292,3 +292,42 @@ Sharing agents, registering out-of-arena buffers, registration caches, native
 object deletion, and a custom asynchronous progress engine require separate
 correctness tests and benchmark evidence. They are not part of the initial
 lifetime model.
+
+
+## Per-object GET outcomes (NIXL #1274 dependency)
+
+Selective preservation after a real batched GET error requires
+[NIXL #1274](https://github.com/ai-dynamo/nixl/pull/1274), including backend
+support for `checkXferEvents`. The build compiles an SDK feature probe; GET
+requests then enable both success and error events. Original requested-key
+indices are retained across OBJECT existence filtering, so successful neighbors
+survive a failed object. DOCA_MEMOS additionally aggregates physical fragments
+into one original-descriptor outcome. Unknown or unsupported results remain
+failed; older SDKs and unsupported backends retain aggregate status semantics.
+
+Intermediate events update native bookkeeping only. `NIXL_IN_PROG_WITH_ERR`
+is pending despite its negative enum value. Transfer handles, prepared lists,
+per-transfer registrations and the owning L1 arena remain live until the
+submitted work settles. Shutdown drains before releasing these resources;
+there is no timeout that frees a still-active DMA destination. A permanently
+hung backend can therefore block shutdown, as safe cancellation requires the
+backend to drain its submitted operations.
+
+Terminal per-key bits feed existing lookup/prefetch decisions and, for ranges
+delivered to the GPU, terminal KV coverage, scheduler repair and ordinary
+regenerated-block STORE. No GET retry,
+new scheduler mechanism, attention kernel or wire format is added. Non-repair policies retain contiguous-prefix lookup. Asynchronous prefetch can
+shorten that lookup after a GET failure even when EXISTS was positive. Only
+eligible selective-repair callers opt into coverage-aware lookup. A normal
+suffix STORE can rewrite rebuilt healthy suffix blocks when lookup reported
+only the shorter prefix; the selective path retains the healthy stored frontier. A request-scoped or uncertain GET
+failure does not prove object loss; its failed range is conservatively eligible
+for the same normal regenerated-block STORE as a confirmed loss.
+
+Run `python tests/native/storage_backends/nixl/run_tests.py` for new-API and
+old-SDK polling contracts under address/undefined sanitizers. Diagnostic GET
+fault injection belongs entirely to the NIXL host plugin, not this adapter.
+
+The SDK, native extension and backend plugins must be rebuilt together against
+matching headers/libraries; this is source-level fallback support, not a claim
+that pre-#1274 C++ plugin binaries are ABI-compatible with its new virtual API.
