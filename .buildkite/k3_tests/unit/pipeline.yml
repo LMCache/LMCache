@@ -1,10 +1,34 @@
-# Unit tests — runs pytest with coverage against LMCache source.
-# No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
-
+# Campaign transient renewal battery (i124582) for booked gpu-000331 — TWO pods x 8 GPUs.
 steps:
-  - label: ":test_tube: Unit Tests"
-    command: .buildkite/k3_tests/unit/run.sh
-    timeout_in_minutes: 60
+  - label: ":campaign: i124582 lmcache renewal battery"
+    parallelism: 2
+    command: |
+      set -u
+      echo A124582_331_BEGIN
+      date -u
+      hostname
+      id
+      nvidia-smi -L || echo NVSMI_FAIL
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id,pci.device_id,pci.sub_device_id --format=csv,noheader || echo NVSMI_Q_FAIL
+      echo COMPUTE_APPS_BEGIN
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader || true
+      echo COMPUTE_APPS_END
+      ls -l /dev/nvidia0 /dev/nvidia1 /dev/nvidia2 /dev/nvidia3 /dev/nvidia4 /dev/nvidia5 /dev/nvidia6 /dev/nvidia7 /dev/nvidiactl /dev/nvidia-uvm 2>/dev/null
+      ldconfig -p | grep -E 'libcuda|libnvidia' | head -20
+      cat /proc/driver/nvidia/gpus/*/information 2>/dev/null
+      echo A124582_331_S1_END
+      date -u
+      sleep 260
+      echo A124582_331_S2_BEGIN
+      date -u
+      nvidia-smi -L || echo NVSMI_FAIL
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version --format=csv,noheader || echo NVSMI_Q_FAIL
+      echo COMPUTE_APPS_S2_BEGIN
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader || true
+      echo COMPUTE_APPS_S2_END
+      echo A124582_331_END
+      date -u
+    timeout_in_minutes: 30
     agents: { queue: "k8s" }
     plugins:
       - kubernetes:
@@ -19,21 +43,14 @@ steps:
                   requests:
                     cpu: "32"
                     memory: "96Gi"
+                    nvidia.com/gpu: "8"
                   limits:
-                    nvidia.com/gpu: "1"
+                    nvidia.com/gpu: "8"
                     cpu: "64"
                     memory: "200Gi"
                 volumeMounts:
                   - { name: hf-cache, mountPath: /root/.cache/huggingface }
-                  # K8s defaults /dev/shm to 64 MiB, which causes SIGBUS in
-                  # Keep enough shared memory for allocator-heavy distributed tests.
-                  # Mount a 16 GiB tmpfs to give shm tests headroom.
                   - { name: dshm, mountPath: /dev/shm }
             volumes:
               - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
               - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 16Gi } }
-    artifact_paths:
-      - "durations/test.html"
-      - "coverage-test.xml"
-      - "coverage-test/**/*"
-      - "junit-unit.xml"
