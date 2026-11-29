@@ -97,15 +97,15 @@ def test_incomplete_coverage_is_rejected() -> None:
         RetrieveCoverage(3, [0, 1], [1, 2]).validate()
 
 
-@pytest.mark.parametrize("hole", [0, 1, 2])
+@pytest.mark.parametrize("holes", [(), (0,), (1,), (2,), (0, 1, 2)])
 def test_missing_chunk_leaves_its_gpu_destination_untouched(
-    monkeypatch, hole: int
+    monkeypatch, holes: tuple[int, ...]
 ) -> None:
     from types import SimpleNamespace
     import lmcache.lmcache_native as native
     from lmcache.v1.multiprocess.object_group_transfer import dispatch
 
-    objects = [object(), object(), object()]
+    objects = [None if i in holes else object() for i in range(3)]
     destinations = {20: -1, 21: -1, 22: -1}
 
     def copy(
@@ -136,9 +136,8 @@ def test_missing_chunk_leaves_its_gpu_destination_untouched(
         0,
         native.TransferDirection.H2D,
         transfer_key="test",
-        omitted_chunks=[hole],
     )
-    assert destinations == {20 + i: (-1 if i == hole else i + 10) for i in range(3)}
+    assert destinations == {20 + i: (-1 if i in holes else i + 10) for i in range(3)}
 
 
 def test_coverage_is_not_complete_until_gpu_event_is_ready() -> None:

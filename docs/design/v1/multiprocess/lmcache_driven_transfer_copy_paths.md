@@ -117,8 +117,12 @@ flowchart TD
 - **Store.** The loop queues the kernels, then stages out.
 - **NIC DMA** is not implemented: a run of objects a peer owns raises
   `NotImplementedError`, so the transfer fails.
-- **Errors.** A retrieve raises on a missing object; a store skips the batch
-  that contains one.
+- **Missing objects.** The dispatcher leaves absent full-chunk retrieve
+  destinations untouched and transfers only present contiguous runs. Terminal
+  coverage identifies the absent chunks for engine recovery. A store retains
+  its batch-skipping behavior when a batch contains a missing object. Fault
+  simulation belongs below LMCache; there are no request-scoped chunk/group
+  omission controls in the transfer handler.
 - **Partial work.** When a later run raises, the earlier runs are already
   queued. The handler marks the retrieve failed, so the blocks are not used.
 - **One thread per context.** The handlers' client affinity makes one thread

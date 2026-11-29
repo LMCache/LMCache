@@ -39,7 +39,6 @@ def transfer_kv_per_object_group(
     *,
     transfer_key: str,
     block_ids_host: Sequence[Sequence[int]] = (),
-    omitted_chunks: Sequence[int] = (),
 ) -> None:
     """Transfer one object group's chunks, each by the engine its L1 object
     selects. Runs are issued in chunk order on the context's stream.
@@ -53,8 +52,9 @@ def transfer_kv_per_object_group(
             stages them with :func:`downsample_and_stage_block_ids`; for each
             kernel group ``i``, ``len(block_ids_gpu[i])`` is
             ``len(memory_objs)`` times the blocks kept per chunk in that group.
-        memory_objs: One object per chunk; a None entry raises on retrieve and
-            skips its batch on store.
+        memory_objs: One object per chunk; missing objects are None. Retrieve
+            copies only present runs, leaving missing destinations untouched.
+            Store retains its existing batch-skipping behavior for None entries.
         object_group_id: Object group index.
         batch_size: Chunks per batch.
         skip_first_n_tokens: Leading tokens not written, to leave shared blocks
@@ -62,18 +62,18 @@ def transfer_kv_per_object_group(
         direction: H2D (retrieve) or D2H (store).
         transfer_key: Operation id for phase timing.
         block_ids_host: Block IDs as host lists; empty forces the kernel path.
-        omitted_chunks: Chunks intentionally unavailable; leave destinations untouched.
 
     Raises:
-        ValueError: If a None entry is found on retrieve.
         NotImplementedError: If an object is owned by a peer.
     """
     runs = []
-    omitted = set(omitted_chunks)
     for engine, start, end in split_into_runs(memory_objs):
         run_start = start
         for index in range(start, end):
-            if index in omitted:
+            if (
+                direction == lmcache_native.TransferDirection.H2D
+                and memory_objs[index] is None
+            ):
                 if run_start < index:
                     runs.append((engine, run_start, index))
                 run_start = index + 1

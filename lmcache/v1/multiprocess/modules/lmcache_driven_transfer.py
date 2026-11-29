@@ -1180,7 +1180,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             that signals the completion of the retrieve operation, and the
             second element is a boolean status or terminal chunk coverage when
             requested by a coverage-aware client. Coverage is usable only after
-            the completion event; omitted chunks are never copied to the GPU.
+            the completion event; missing chunks are never copied to the GPU.
             The event handle is empty when no device work was submitted.
 
         Raises:
@@ -1226,7 +1226,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
         num_chunks = len(obj_keys_per_obj_group[0])
         coverage_enabled = bool((key.request_configs or {}).get("holemiss_coverage"))
-        omitted_chunks = (key.request_configs or {}).get("holemiss_omitted_chunks", [])
         manager = cache_context.kv_layer_groups_manager
         if coverage_enabled and (
             unfull_obj_keys
@@ -1245,23 +1244,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "Partial delivery coverage requires full chunks and separated "
                 "attention/recurrent object groups"
             )
-        if omitted_chunks and (
-            not coverage_enabled
-            or any(
-                not isinstance(c, int) or c < 0 or c >= num_chunks
-                for c in omitted_chunks
-            )
-        ):
-            raise ValueError("Invalid request-scoped omitted chunk")
-        omitted_groups = (key.request_configs or {}).get("holemiss_omitted_groups")
-        if omitted_groups is not None and (
-            not coverage_enabled
-            or any(
-                not isinstance(g, int) or not 0 <= g < num_object_groups
-                for g in omitted_groups
-            )
-        ):
-            raise ValueError("Invalid request-scoped omitted object group")
         group_coverage: list[RetrieveGroupCoverage] = []
 
         # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
@@ -1406,21 +1388,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     total_bytes += sum(mo.get_size() for mo in window_objs)
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     found = dict(zip(found_keys, window_objs, strict=True))
-                    group_omitted = (
-                        omitted_chunks
-                        if omitted_chunks
-                        and (
-                            obj_group_id in omitted_groups
-                            if omitted_groups is not None
-                            else attn_desc.group_kinds[obj_group_id] == "attention"
-                        )
-                        else []
-                    )
                     failed = [
                         c
                         for c in range(skip, num_chunks)
                         if obj_keys_per_obj_group[obj_group_id][c] not in found
-                        or c in group_omitted
                     ]
                     memory_objs: list[MemoryObj | None] = [None] * skip + [
                         found.get(obj_key) for obj_key in in_window_keys
@@ -1444,11 +1415,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             )
                         )
                     transfer = cache_context.transfer_object_group
-                    if group_omitted:
+                    if failed:
                         transfer = partial(
                             transfer_kv_per_object_group,
                             cache_context,
-                            omitted_chunks=group_omitted,
                         )
                     transfer(
                         block_ids_per_group_gpu,
