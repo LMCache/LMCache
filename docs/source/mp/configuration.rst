@@ -823,6 +823,9 @@ Source: ``lmcache/v1/distributed/config.py``
        controller poll loops for L2 adapters that lack native
        async completion callbacks.
 
+For the class requirements and a runnable command, see
+:ref:`mp-server-external-l2-policies`.
+
 L2 Adapters
 -----------
 

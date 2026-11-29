@@ -27,6 +27,41 @@ Quick start
        --l1-size-gb 100 \
        --eviction-policy LRU
 
+.. _mp-server-external-l2-policies:
+
+Use external L2 policies
+------------------------
+
+Install your policy package in the Python environment that runs the MP server.
+Use ``package.module:Class`` with either or both policy flags.
+
+* ``--l2-store-policy`` takes a concrete ``StorePolicy`` subclass. It chooses
+  which L2 adapters receive each key and whether to drop its L1 copy after a
+  successful store.
+* ``--l2-prefetch-policy`` takes a concrete ``PrefetchPolicy`` subclass. It
+  plans which keys to serve from L1 or load from L2 and which loaded keys to
+  retain in L1. The class must implement or inherit ``plan_load`` and
+  ``plan_l1_retention``.
+
+LMCache constructs an external class with no arguments. Registered names still
+work and take precedence. An invalid selection stops server startup and the
+error appears in the startup log.
+
+From the root of an LMCache checkout, run the bundled example.
+
+.. code-block:: bash
+
+   PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" lmcache server \
+       --l1-size-gb 1 \
+       --eviction-policy LRU \
+       --l2-store-policy examples.external_policies.policies:KeepL1Only \
+       --l2-prefetch-policy examples.external_policies.policies:RetainLoaded
+
+``KeepL1Only`` leaves newly stored keys in L1 and submits no copies to L2.
+``RetainLoaded`` retains prefetched keys in L1 when an L2 source is configured
+and has the requested data. See :doc:`/mp/configuration` for adapter setup and
+the built-in policy defaults.
+
 Options
 -------
 
