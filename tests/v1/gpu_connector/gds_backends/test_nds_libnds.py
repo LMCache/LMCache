@@ -634,12 +634,13 @@ class TestLibraryPath:
     ) -> None:
         monkeypatch.delenv("NDS_LIBRARY_PATH", raising=False)
         loaded: list[str] = []
+
+        def load(path: str, mode: int = 0) -> _FakeCDLL:
+            loaded.append(path)
+            return _FakeCDLL()
+
         monkeypatch.setattr(nl.os.path, "isfile", lambda _path: False)
-        monkeypatch.setattr(
-            nl.ctypes,
-            "CDLL",
-            lambda path, mode=0: loaded.append(path) or _FakeCDLL(),
-        )
+        monkeypatch.setattr(nl.ctypes, "CDLL", load)
         OpenEulerNDSLibrary()
         assert loaded == ["libnds.so"]
 
@@ -648,16 +649,17 @@ class TestLibraryPath:
     ) -> None:
         monkeypatch.delenv("NDS_LIBRARY_PATH", raising=False)
         loaded: list[str] = []
+
+        def load(path: str, mode: int = 0) -> _FakeCDLL:
+            loaded.append(path)
+            return _FakeCDLL()
+
         monkeypatch.setattr(
             nl.os.path,
             "isfile",
             lambda path: path == nl._DEFAULT_NDS_LIBRARY_PATH,
         )
-        monkeypatch.setattr(
-            nl.ctypes,
-            "CDLL",
-            lambda path, mode=0: loaded.append(path) or _FakeCDLL(),
-        )
+        monkeypatch.setattr(nl.ctypes, "CDLL", load)
         OpenEulerNDSLibrary()
         assert loaded == [nl._DEFAULT_NDS_LIBRARY_PATH]
 
