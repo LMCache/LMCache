@@ -294,15 +294,8 @@ ignores the extra mount).  It fails open
 (``failurePolicy: Ignore``) and is idempotent (re-admitted pods carrying the
 ``lmcache.ai/lmcache-injected`` stamp are allowed unchanged).
 
-Connection injection prerequisites
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. Preserve fragment links generated before the section titles were unique.
-
-.. container::
-   :name: id1
-
-   .. Legacy section fragment.
+Prerequisites
+~~~~~~~~~~~~~
 
 - **cert-manager** + ``make deploy`` (not ``make run``, which is
   controller-only and disables the webhook via ``ENABLE_WEBHOOKS=false``) --
@@ -1233,13 +1226,8 @@ emits a ``my-cacheblend-connection`` ConfigMap with the ``CBKVConnector``
 ``kv-transfer-config`` (the operator wires the node-local Service host/port and
 the ``cb.*`` tunables).
 
-Opting a CacheBlend vLLM Pod In
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id2
-
-   .. Legacy section fragment.
+Opting a vLLM Pod In
+~~~~~~~~~~~~~~~~~~~~~
 
 Label the pod template for the webhook and bind it to an engine by name.  Launch
 vLLM via the image **ENTRYPOINT** (args only) -- a
@@ -1281,13 +1269,8 @@ private-image pull secret, and the required CacheBlend vLLM flags
 ``--pipeline-parallel-size 1``, ``--no-enable-chunked-prefill``,
 ``--enforce-eager``).  You supply only the model and your non-CacheBlend flags.
 
-Verifying CacheBlend injection
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id3
-
-   .. Legacy section fragment.
+Verifying Injection
+~~~~~~~~~~~~~~~~~~~~~
 
 The webhook mutates **Pods**, not the Deployment, so inspect a pod:
 

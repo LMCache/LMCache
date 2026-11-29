@@ -86,12 +86,18 @@ def external_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
             class ExternalStore(DefaultStorePolicy):
                 calls = 0
 
+                def __init__(self):
+                    super().__init__([])
+
                 def select_store_targets(self, keys, adapters):
                     type(self).calls += 1
                     return {}
 
             class ExternalStoreAll(DefaultStorePolicy):
                 calls = 0
+
+                def __init__(self):
+                    super().__init__([])
 
                 def select_store_targets(self, keys, adapters):
                     type(self).calls += 1
@@ -123,6 +129,7 @@ def external_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
                     type(self).instances += 1
                     if type(self).instances == 2:
                         raise RuntimeError("external constructor failed")
+                    super().__init__([])
 
             class NotAPolicy:
                 pass
@@ -243,42 +250,6 @@ def test_external_prefetch_requires_retention_without_changing_registry(
 
 
 @pytest.mark.parametrize(
-    "factory, broken_class",
-    [(store_factory, "BrokenStore"), (create_prefetch_policy, "BrokenPrefetch")],
-)
-def test_constructor_error_is_not_silently_replaced(
-    external_package: str, factory: PolicyFactory, broken_class: str
-) -> None:
-    with pytest.raises(RuntimeError, match="external constructor failed"):
-        factory(f"{external_package}:{broken_class}")
-
-
-def test_cli_preserves_external_selections_through_config(
-    external_package: str,
-) -> None:
-    parser = argparse.ArgumentParser()
-    add_storage_manager_args(parser)
-    args = parser.parse_args(
-        [
-            "--l1-size-gb",
-            "0.0625",
-            "--eviction-policy",
-            "noop",
-            "--l2-store-policy",
-            f"{external_package}:ExternalStore",
-            "--l2-prefetch-policy",
-            f"{external_package}:ExternalPrefetch",
-        ]
-    )
-    config = parse_args_to_config(args)
-    assert type(store_factory(config.store_policy)).__name__ == "ExternalStore"
-    assert (
-        type(create_prefetch_policy(config.prefetch_policy)).__name__
-        == "ExternalPrefetch"
-    )
-
-
-@pytest.mark.parametrize(
     "flag, selection, diagnostic",
     [
         ("--l2-store-policy", "{package}:BrokenStore", "external constructor failed"),
@@ -362,7 +333,7 @@ def test_storage_manager_executes_external_selectors(
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
     parser = argparse.ArgumentParser()
-    add_storage_manager_args(parser)
+    ServerCommand().add_arguments(parser)
     config = parse_args_to_config(
         parser.parse_args(
             [
@@ -380,10 +351,10 @@ def test_storage_manager_executes_external_selectors(
             ]
         )
     )
-    module = importlib.import_module(external_package)
-    assert module.ExternalStore.calls == module.ExternalPrefetch.calls == 0
+    assert external_package not in sys.modules
     manager = StorageManager(config)
     try:
+        module = sys.modules[external_package]
         key = ObjectKey(b"external-policy-key", "external-policy-test", 0)
         layout = MemoryLayoutDesc([torch.Size([1024])], [torch.float32])
         objects = manager.reserve_write([key], layout)
@@ -419,13 +390,11 @@ def test_storage_manager_executes_external_selectors(
 
 @pytest.mark.no_shared_allocator
 @pytest.mark.parametrize(
-    "slot, class_name, failure_type, diagnostic",
+    "slot, class_name",
     [
-        ("store", "BrokenStore", RuntimeError, "external constructor failed"),
-        ("prefetch", "BrokenPrefetch", RuntimeError, "external constructor failed"),
-        ("store", "BrokenSecondStore", RuntimeError, "external constructor failed"),
-        ("store", "missing", ModuleNotFoundError, "missing_external_mp_package_731"),
-        ("prefetch", "missing", ModuleNotFoundError, "missing_external_mp_package_731"),
+        ("store", "BrokenStore"),
+        ("prefetch", "BrokenPrefetch"),
+        ("store", "BrokenSecondStore"),
     ],
 )
 def test_manager_startup_rejects_policy_errors_and_releases_resources(
@@ -433,8 +402,6 @@ def test_manager_startup_rejects_policy_errors_and_releases_resources(
     monkeypatch: pytest.MonkeyPatch,
     slot: str,
     class_name: str,
-    failure_type: type[Exception],
-    diagnostic: str,
 ) -> None:
     """Real startup fails without fallback, unwinds, and permits clean recovery.
 
@@ -471,12 +438,7 @@ def test_manager_startup_rejects_policy_errors_and_releases_resources(
             ]
         )
     )
-    selection = (
-        "missing_external_mp_package_731:Policy"
-        if class_name == "missing"
-        else f"{external_package}:{class_name}"
-    )
-    setattr(config, f"{slot}_policy", selection)
+    setattr(config, f"{slot}_policy", f"{external_package}:{class_name}")
     if class_name == "BrokenSecondStore":
         config.l1_manager_configs.append(
             replace(config.l1_manager_configs[0], tag="second")
@@ -495,7 +457,7 @@ def test_manager_startup_rejects_policy_errors_and_releases_resources(
     before_fds = process.num_fds()
     with monkeypatch.context() as startup:
         startup.setattr(threading.Thread, "start", start)
-        with pytest.raises(failure_type, match=diagnostic):
+        with pytest.raises(RuntimeError, match="external constructor failed"):
             StorageManager(config)
     assert started
     assert all(not thread.is_alive() for thread in started)

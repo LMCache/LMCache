@@ -18,6 +18,10 @@ from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 class KeepL1Only(StorePolicy):
     """Keep L1 data without submitting copies to any L2 adapter."""
 
+    def __init__(self) -> None:
+        """Initialize the policy with no L1 manager handles."""
+        super().__init__([])
+
     def select_store_targets(
         self, keys: list[ObjectKey], adapters: list[L2AdapterDescriptor]
     ) -> dict[int, list[ObjectKey]]:

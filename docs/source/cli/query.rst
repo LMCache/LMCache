@@ -458,15 +458,8 @@ to it.
    lmcache query coordinator --api metrics | promtool check metrics
    lmcache query coordinator --api metrics | grep lmcache_coordinator
 
-Coordinator query options
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. Preserve fragment links generated before the section titles were unique.
-
-.. container::
-   :name: id1
-
-   .. Legacy section fragment.
+Options
+~~~~~~~
 
 .. list-table::
    :header-rows: 1

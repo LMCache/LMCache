@@ -1079,15 +1079,8 @@ completion of all workers. ``--transfer-timeout`` bounds each call's wait. After
 timeout or transfer exception, close the client before reuse. Shutdown waits for
 running transfers and may block if a native call hangs.
 
-Server quick start
-~~~~~~~~~~~~~~~~~~
-
-.. Preserve fragment links generated before the section titles were unique.
-
-.. container::
-   :name: id2
-
-   .. Legacy section fragment.
+Quick start
+~~~~~~~~~~~
 
 Start the MP server in one terminal:
 
@@ -1422,13 +1415,8 @@ that recording a live process is never free.
    numbers as indicative, not a clean baseline.
 
 
-Server output
-~~~~~~~~~~~~~
-
-.. container::
-   :name: id3
-
-   .. Legacy section fragment.
+Output
+~~~~~~
 
 After the run completes (or is interrupted with ``Ctrl-C``), a structured
 metrics summary is printed. The summary includes:
@@ -1511,13 +1499,8 @@ Any ``CHECKSUM MISMATCH``, ``ERROR``, or Python traceback in the log
 indicates a real problem worth investigating.
 
 
-Server exit codes
-~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id4
-
-   .. Legacy section fragment.
+Exit codes
+~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -1554,13 +1537,8 @@ only needs the adapter's own backing storage to be reachable (for the
 ``fs`` adapter, that simply means a writable directory).
 
 
-What L2 benchmarking does
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id5
-
-   .. Legacy section fragment.
+What it does
+~~~~~~~~~~~~
 
 For each measured operation the tool drives the adapter directly via
 its public submit/wait API:
@@ -1622,13 +1600,8 @@ support a clean store -> load round-trip.
    pages.
 
 
-L2 quick start
-~~~~~~~~~~~~~~
-
-.. container::
-   :name: id6
-
-   .. Legacy section fragment.
+Quick start
+~~~~~~~~~~~
 
 Benchmark the local filesystem adapter with default parameters:
 
@@ -1696,13 +1669,8 @@ If you prefer to keep the JSON spec out of the command line, set the
    lmcache bench l2 --num-keys 32 --in-flight 2
 
 
-L2 options
-~~~~~~~~~~
-
-.. container::
-   :name: id7
-
-   .. Legacy section fragment.
+Options
+~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -1961,13 +1929,8 @@ The SVG is written to ``--flamegraph-output`` (default
 ``/tmp/lmcache_bench_flames/<adapter>.<mode>.svg``).
 
 
-L2 exit codes
-~~~~~~~~~~~~~
-
-.. container::
-   :name: id8
-
-   .. Legacy section fragment.
+Exit codes
+~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -2713,13 +2676,8 @@ text, not token ids: its tools, then each message's role and text, are packed
 four UTF-8 bytes per integer, about one per token.
 
 
-What trace analysis does
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id9
-
-   .. Legacy section fragment.
+What it does
+~~~~~~~~~~~~
 
 Requests are sorted by timestamp and replayed, for every ``(chunk size,
 capacity)`` pair in the grid, through one LRU cache keyed by chained chunk
@@ -2739,13 +2697,8 @@ hashes (the trailing partial chunk is never cached):
 Capacity is a token budget, since the trace carries no KV shape.
 
 
-Trace analysis quick start
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id10
-
-   .. Legacy section fragment.
+Quick start
+~~~~~~~~~~~
 
 .. code-block:: bash
 
@@ -2764,13 +2717,8 @@ smoother sweep. A plain-text summary with the same
 grid goes to stdout (``--format json`` for machine-readable output).
 
 
-Trace analysis options
-~~~~~~~~~~~~~~~~~~~~~~
-
-.. container::
-   :name: id11
-
-   .. Legacy section fragment.
+Options
+~~~~~~~
 
 .. list-table::
    :header-rows: 1

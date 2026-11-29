@@ -306,6 +306,7 @@ def run_http_server(
             coordinator event reporting or ``--trace-level events`` is enabled
             with observability disabled (the cache-event stream rides the
             event bus).
+        RuntimeError: If Uvicorn returns before the HTTP server starts.
     """
     if mp_config.p2p_config.enabled:
         if not coordinator_config.url:

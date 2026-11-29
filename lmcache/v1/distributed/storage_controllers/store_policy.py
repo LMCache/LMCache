@@ -31,12 +31,11 @@ class StorePolicy(ABC):
     Args:
         l1_managers: Every L1 manager of the storage manager, in
             write-placement order. A policy may read their memory tags,
-            memory usage or configuration to decide. External policies
-            are constructed without manager handles.
+            memory usage or configuration to decide.
     """
 
-    def __init__(self, l1_managers: list[L1ManagerInterface] | None = None) -> None:
-        self._l1_managers = l1_managers if l1_managers is not None else []
+    def __init__(self, l1_managers: list[L1ManagerInterface]) -> None:
+        self._l1_managers = l1_managers
 
     @abstractmethod
     def select_store_targets(
@@ -129,10 +128,12 @@ def create_store_policy(
     """
     if name not in _STORE_POLICY_REGISTRY:
         if ":" in name:
-            return resolve_external_policy(
+            policy_cls = resolve_external_policy(
                 name,
                 StorePolicy,  # type: ignore[type-abstract]
-            )()
+            )
+            # An external subclass supplies its own no-argument constructor.
+            return policy_cls()  # type: ignore[call-arg]
         known = ", ".join(sorted(_STORE_POLICY_REGISTRY)) or "(none)"
         raise ValueError(
             f"Unknown store policy {name!r}. Known: {known}, or 'package.module:Class'"
