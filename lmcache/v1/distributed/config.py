@@ -1198,7 +1198,7 @@ def add_storage_manager_args(
         type=float,
         default=5.0,
         help="Seconds between health probes of L2 adapters that support them. "
-        "0 disables probing. Default is 5.",
+        "0 disables probing and data-plane failure reports. Default is 5.",
     )
     health_group.add_argument(
         "--l2-health-probe-timeout-s",
@@ -1212,7 +1212,8 @@ def add_storage_manager_args(
         type=int,
         default=3,
         help="Consecutive failed probes before an L2 adapter is reported "
-        "as unavailable. Default is 3.",
+        "as unavailable; a data-plane failure the adapter reports itself "
+        "takes effect at once. Default is 3.",
     )
 
     # Adapter config

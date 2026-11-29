@@ -453,6 +453,17 @@ Prometheus metrics for time-series data — see :doc:`observability/index`).
       }
     }
 
+``is_healthy`` is true only when every component is healthy, including each
+L2 adapter in ``storage_manager.l2_adapters``. For an L2 adapter that can probe
+its backend (see ``--l2-health-check-interval-s``), its ``is_healthy`` is the
+adapter's own (its threads are alive) **and** the backend being ``healthy``, so
+a backend that is down makes it, and the engine's ``is_healthy``, false. That
+adapter's entry also has ``state`` (``healthy``, ``unavailable`` or
+``recovering``), ``reason``, ``consecutive_failures``, ``seconds_since_last_ok``,
+``data_plane_ok`` (false from a data-plane failure the adapter reported until
+it reports the data plane healthy again) and ``dropped_failure_reports``. The ``/healthcheck`` endpoint used by Kubernetes
+probes does not depend on it.
+
 **Response** (``503 Service Unavailable``) when the engine has not yet
 been initialized:
 

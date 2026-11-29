@@ -107,6 +107,35 @@ L1WriteCompletion = list[tuple[int, list[ObjectKey]]]
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
 
+def _with_backend_health(status: dict, backend: dict) -> dict:
+    """Merge the health monitor's view of an adapter's backend into the
+    adapter's own status.
+
+    ``is_healthy`` becomes true only when both hold: the adapter's own
+    ``is_healthy`` (its threads, say) and the backend being ``healthy`` for the
+    monitor. The monitor's ``state`` and failure details are added as they are.
+
+    Args:
+        status: The adapter's ``report_status()``.
+        backend: The adapter's entry in ``L2HealthMonitor.report_status()``.
+
+    Returns:
+        A new status dict; ``status`` is not modified.
+    """
+    merged = dict(status)
+    merged["is_healthy"] = status["is_healthy"] and backend["state"] == "healthy"
+    for field in (
+        "state",
+        "reason",
+        "consecutive_failures",
+        "seconds_since_last_ok",
+        "data_plane_ok",
+        "dropped_failure_reports",
+    ):
+        merged[field] = backend[field]
+    return merged
+
+
 def _validate_write_targets(
     keys: list[ObjectKey],
     targets: dict[int, list[ObjectKey]],
@@ -1384,8 +1413,20 @@ class StorageManager:
         }
         prefetch = self._prefetch_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
-        adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
-        l2_health = self._health_monitor.report_status()
+        # An adapter the health monitor does not manage, because it cannot probe
+        # its backend or the monitor is disabled, reports only its own status.
+        health = self._health_monitor.report_status()
+        backends = (
+            {a["adapter_id"]: a for a in health["adapters"]}
+            if health["enabled"]
+            else {}
+        )
+        adapters = []
+        for adapter_id, _desc, adapter in self._snapshot_adapters():
+            status = adapter.report_status()
+            if adapter_id in backends:
+                status = _with_backend_health(status, backends[adapter_id])
+            adapters.append(status)
         result = {
             "is_healthy": all(
                 c["is_healthy"]
@@ -1404,8 +1445,6 @@ class StorageManager:
             "prefetch_controller": prefetch,
             "l2_eviction_controller": l2_eviction,
             "l2_adapters": adapters,
-            "l2_health": l2_health,
-            "l2_degraded": l2_health["degraded"],
             "num_l2_adapters": len(adapters),
             "l1_usage": self.get_l1_usage(),
             "l1_capacity_bytes_by_backend": dict(capacities),

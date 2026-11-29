@@ -55,7 +55,8 @@ class _ScriptedAdapter(MockL2Adapter):
     ``probe_gate`` is clear and reconnects take ``reconnect_s`` seconds, which
     lets a test hold the monitor inside the adapter. Any probe or reconnect
     still running when ``close`` is called, or started after it, is counted
-    in ``calls_overlapping_close``.
+    in ``calls_overlapping_close``. ``threads_alive`` stands for the adapter's
+    own ``is_healthy``, which says nothing about its backend.
     """
 
     def __init__(self, config: MockL2AdapterConfig) -> None:
@@ -65,6 +66,7 @@ class _ScriptedAdapter(MockL2Adapter):
         self.probe_calls = 0
         self.reconnect_calls = 0
         self.reconnect_s = 0.0
+        self.threads_alive = True
         self.probe_gate = threading.Event()
         self.probe_gate.set()
         self.closed = False
@@ -75,6 +77,9 @@ class _ScriptedAdapter(MockL2Adapter):
     @property
     def supports_health_probe(self) -> bool:
         return True
+
+    def report_status(self) -> dict:
+        return {**super().report_status(), "is_healthy": self.threads_alive}
 
     def probe_health(self, timeout_s: float) -> HealthProbe:
         with self._inside():
@@ -163,6 +168,10 @@ def _wait_until(predicate, timeout_s: float = 5.0) -> None:
         time.sleep(0.02)
 
 
+def _adapter_status(manager: StorageManager, index: int = 0) -> dict:
+    return manager.report_status()["l2_adapters"][index]
+
+
 @pytest.fixture
 def manager():
     _created.clear()
@@ -172,30 +181,181 @@ def manager():
 
 
 def test_status_shows_when_a_backend_goes_down_and_comes_back(manager):
-    assert manager.report_status()["l2_degraded"] is False
+    assert _adapter_status(manager)["is_healthy"]
+    assert _adapter_status(manager)["state"] == "healthy"
 
     _created[0].backend_up = False
-    _wait_until(lambda: manager.report_status()["l2_degraded"])
+    _wait_until(lambda: not _adapter_status(manager)["is_healthy"])
 
-    health = manager.report_status()["l2_health"]
-    assert health["enabled"]
-    assert health["adapters"][0]["state"] == "unavailable"
-    assert health["adapters"][0]["reason"] == "scripted outage"
+    status = _adapter_status(manager)
+    assert status["state"] == "unavailable"
+    assert status["reason"] == "scripted outage"
+    # The adapter's own threads are fine: only its backend is down.
+    assert _created[0].threads_alive
 
     _created[0].backend_up = True
-    _wait_until(lambda: not manager.report_status()["l2_degraded"])
-    assert manager.report_status()["l2_health"]["adapters"][0]["state"] == "healthy"
+    _wait_until(lambda: _adapter_status(manager)["is_healthy"])
+    assert _adapter_status(manager)["state"] == "healthy"
+
+
+def test_a_reported_data_plane_failure_lasts_until_the_adapter_reports_it_healthy(
+    manager,
+):
+    adapter = _created[0]
+    _wait_until(lambda: adapter.probe_calls >= 1)
+    # Hold the monitor so the order of what follows is fixed.
+    adapter.probe_gate.clear()
+
+    # Probes keep passing: only the data path is broken.
+    adapter.report_data_plane(False, "transfer failed")
+    adapter.report_data_plane(False, "transfer failed")
+
+    status = _adapter_status(manager)
+    assert not status["is_healthy"]
+    assert status["state"] == "unavailable"
+    assert status["data_plane_ok"] is False
+    assert "transfer failed" in status["reason"]
+    assert status["dropped_failure_reports"] == 1
+
+    # Probes pass again, and the scripted adapter's reconnect does not report
+    # the data plane healthy, so it stays out however many rounds go by.
+    adapter.probe_gate.set()
+    calls = adapter.probe_calls
+    _wait_until(lambda: adapter.probe_calls >= calls + 2)
+    assert not _adapter_status(manager)["is_healthy"]
+
+    adapter.report_data_plane(True)
+    _wait_until(lambda: _adapter_status(manager)["is_healthy"])
+    assert _adapter_status(manager)["data_plane_ok"] is True
+
+
+class TestAdapterStatusCarriesBackendHealth:
+    """The health monitor's view of an adapter's backend is part of that
+    adapter's status, and ``is_healthy`` says both its threads and its backend
+    are fine."""
+
+    def test_the_monitors_details_are_added_to_the_adapters_own_status(self, manager):
+        adapter = _created[0]
+        _wait_until(lambda: adapter.probe_calls >= 1)
+
+        status = _adapter_status(manager)
+
+        # What the adapter reports itself is kept ...
+        assert status["type"] == "MockL2Adapter"
+        assert "stored_object_count" in status
+        # ... and what the monitor knows about its backend is added.
+        for field in (
+            "state",
+            "reason",
+            "consecutive_failures",
+            "seconds_since_last_ok",
+            "data_plane_ok",
+            "dropped_failure_reports",
+        ):
+            assert field in status
+        # Nothing is reported on the side any more.
+        assert "l2_health" not in manager.report_status()
+        assert "l2_degraded" not in manager.report_status()
+
+    @pytest.mark.parametrize(
+        "threads_alive, backend_up, expected",
+        [
+            (True, True, True),
+            (False, True, False),
+            (True, False, False),
+            (False, False, False),
+        ],
+        ids=["both-fine", "threads-dead", "backend-down", "both-bad"],
+    )
+    def test_is_healthy_needs_both_the_threads_and_the_backend(
+        self, manager, threads_alive, backend_up, expected
+    ):
+        adapter = _created[0]
+        adapter.threads_alive = threads_alive
+        adapter.backend_up = backend_up
+        want = "healthy" if backend_up else "unavailable"
+        _wait_until(lambda: _adapter_status(manager)["state"] == want)
+
+        assert _adapter_status(manager)["is_healthy"] is expected
+
+    def test_an_adapter_that_is_reconnecting_is_not_healthy(self, manager):
+        adapter = _created[0]
+        adapter.reconnect_s = 1.0
+        adapter.connection_broken = True
+
+        _wait_until(lambda: _adapter_status(manager)["state"] == "recovering")
+
+        assert not _adapter_status(manager)["is_healthy"]
+        _wait_until(lambda: _adapter_status(manager)["is_healthy"])
+
+    def test_the_monitors_view_is_matched_to_adapters_by_id(self, manager):
+        # Once adapter 0 is gone, adapter 1 is the first one in the status.
+        adapter_id = manager.add_l2_adapter(_ScriptedProbeConfig(0.01, 10.0))
+        manager.delete_l2_adapter(0)
+        added = _created[-1]
+        added.backend_up = False
+
+        _wait_until(lambda: not _adapter_status(manager)["is_healthy"])
+
+        assert adapter_id == 1
+        assert len(manager.report_status()["l2_adapters"]) == 1
+        assert _adapter_status(manager)["state"] == "unavailable"
+
+    def test_the_services_health_follows_a_backend_that_is_down(self, manager):
+        assert manager.report_status()["is_healthy"]
+
+        _created[0].backend_up = False
+        _wait_until(lambda: not manager.report_status()["is_healthy"])
+
+        _created[0].backend_up = True
+        _wait_until(lambda: manager.report_status()["is_healthy"])
+
+    def test_an_adapter_that_cannot_probe_keeps_its_own_status(self):
+        _created.clear()
+        config = _manager_config(0)
+        config.l2_adapter_config = L2AdaptersConfig(
+            [MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)]
+        )
+        manager = StorageManager(config)
+        try:
+            time.sleep(0.3)
+            status = _adapter_status(manager)
+
+            assert status["is_healthy"] is True
+            assert "state" not in status
+            assert "dropped_failure_reports" not in status
+        finally:
+            manager.close()
+
+    def test_nothing_is_added_while_the_monitor_is_disabled(self):
+        _created.clear()
+        config = _manager_config(1)
+        config.l2_health_config = L2HealthConfig(check_interval_s=0)
+        manager = StorageManager(config)
+        try:
+            # It supports probing, but nothing probes it.
+            _created[0].backend_up = False
+            time.sleep(0.3)
+            status = _adapter_status(manager)
+
+            assert status["is_healthy"] is True
+            assert "state" not in status
+            assert _created[0].probe_calls == 0
+        finally:
+            manager.close()
 
 
 def test_an_adapter_added_at_runtime_is_monitored_until_it_is_deleted(manager):
     adapter_id = manager.add_l2_adapter(_ScriptedProbeConfig(0.01, 10.0))
     added = _created[-1]
     added.backend_up = False
-    _wait_until(lambda: manager.report_status()["l2_degraded"])
+    _wait_until(lambda: not _adapter_status(manager, 1)["is_healthy"])
+    assert _adapter_status(manager, 0)["is_healthy"]
 
     manager.delete_l2_adapter(adapter_id)
 
-    assert not manager.report_status()["l2_degraded"]
+    assert len(manager.report_status()["l2_adapters"]) == 1
+    assert manager.report_status()["is_healthy"]
     calls_after_delete = added.probe_calls
     time.sleep(0.3)
     assert added.probe_calls == calls_after_delete
@@ -211,22 +371,6 @@ def test_close_stops_the_probing():
     calls_at_close = _created[0].probe_calls
     time.sleep(0.3)
     assert _created[0].probe_calls == calls_at_close
-
-
-def test_adapters_that_do_not_support_probing_are_left_alone():
-    _created.clear()
-    config = _manager_config(0)
-    config.l2_adapter_config = L2AdaptersConfig(
-        [MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)]
-    )
-    manager = StorageManager(config)
-    try:
-        time.sleep(0.3)
-        status = manager.report_status()
-        assert status["l2_health"]["adapters"] == []
-        assert status["l2_degraded"] is False
-    finally:
-        manager.close()
 
 
 class TestShutdownWaitsForTheMonitor:
