@@ -1361,6 +1361,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ] + unfull_retained_keys
             # Capture every retained lock before enqueuing GPU work, including
             # groups that a later transfer failure may leave unvisited.
+            if read_owners is not None:
+                retained_keys = [
+                    obj_key for obj_key in retained_keys if obj_key in read_owners
+                ]
             read_completion = self._ctx.storage_manager.prepare_read_completion(
                 retained_keys, read_owners
             )
@@ -1376,7 +1380,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     if unfull_obj_keys and (not in_window_keys):
                         continue
                     found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
-                        in_window_keys, l1_owners=read_owners
+                        [
+                            obj_key
+                            for obj_key in in_window_keys
+                            if obj_key in read_owners
+                        ]
+                        if read_owners is not None
+                        else in_window_keys,
+                        l1_owners=read_owners,
                     )
                     if (
                         not window_objs or found_keys != in_window_keys

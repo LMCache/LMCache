@@ -220,7 +220,9 @@ def test_decode_store_policy_through_scheduler(
         connector.update_state_after_alloc(
             request, MagicMock(get_block_ids=lambda: ([0, 1, 2],)), 0
         )
-        connector.build_connector_meta(_schedule(num_tokens=6, new=True))
+        connector.build_connector_meta(
+            _schedule(num_tokens=6, new=True, block_ids=([0, 1, 2],))
+        )
         # Decode finishes the partial prompt chunk and one all-output chunk.
         metadata = connector.build_connector_meta(_schedule(num_tokens=6))
         tracker = connector.request_trackers[request.request_id]

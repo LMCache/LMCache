@@ -513,9 +513,17 @@ class MPCacheServerContext:
         Raises:
             ValueError: A multi-L1 retrieve has no live lookup session.
         """
-        if not self._storage_manager.is_multi_l1:
-            return None
         session = self._session_manager.get(request_id)
+        coverage = (
+            session is not None
+            and session.lookup_ipc_key is not None
+            and (
+                (session.lookup_ipc_key.request_configs or {}).get("holemiss_coverage")
+                is True
+            )
+        )
+        if not self._storage_manager.is_multi_l1 and not coverage:
+            return None
         if session is None:
             raise ValueError("Multi-L1 retrieve requires a live prefetch session")
         return session.get_prefetch_owners()

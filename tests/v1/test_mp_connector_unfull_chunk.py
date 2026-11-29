@@ -449,6 +449,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     connector._writeback_backlog = {}
     connector._writeback_supported = False
     connector._hybrid_coverage = False
+    connector._attention_coverage = False
     connector._preserved_store_frontiers = {}
     connector.request_trackers = {}
     connector.scheduler_adapter = scheduler_adapter
@@ -715,3 +716,76 @@ def test_attention_only_zero_rewind_keeps_frontier_with_independent_dirty_ranges
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
     assert tracker.num_stored_tokens == 2 * CHUNK
     assert tracker.writeback.ready(2 * CHUNK) == [(0, failed_end)]
+
+
+@pytest.mark.parametrize("repair_policy", [False, True])
+def test_attention_delivery_uses_single_group_recovery_and_keeps_the_suffix(
+    repair_policy,
+):
+    from lmcache.v1.common.custom_types import RetrieveCoverage, RetrieveGroupCoverage
+    from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
+
+    connector, _ = _connector(0)
+    connector._attention_coverage = True
+    connector._repair_policy = repair_policy
+    connector._report_request_errors = False
+    connector._can_store = True
+    connector._delay_free_req_ids = set()
+    connector._repair_reports = []
+    connector._repair_attestations = []
+    connector._repair_represented = set()
+    connector._repair_represented_blocks = set()
+    connector._hybrid_attention_groups = {0: 2}
+    connector._hybrid_attention_layers = {0: [0, 1]}
+    connector._hybrid_recurrent_groups = ()
+    connector._group_tokens_per_block = [128]
+    connector._repair_attempts = {
+        "req": LMCacheMPRequestMetadata(
+            "req",
+            "RETRIEVE",
+            LoadStoreOp(token_bytes=b"", block_ids=[[20, 21, 22]], start=0, end=384),
+            transfer_generation=7,
+            request_configs={"recomputed_generation": "storage-gen"},
+        )
+    }
+    coverage = RetrieveCoverage(
+        3,
+        [0, 2],
+        [1],
+        groups=[RetrieveGroupCoverage(0, [0], "attention", 0, [0, 2], [1])],
+    )
+    worker = connector.worker_adapter = MagicMock()
+    worker.lmcache_tokens_per_chunk = 128
+    worker.get_finished.return_value = (set(), {"req"})
+    worker.get_failed_request_ids.return_value = set()
+    worker.get_retrieve_completions.return_value = [("req", coverage)]
+    worker.get_writeback_results.return_value = ({}, {})
+    worker.get_block_ids_with_load_errors.return_value = {21}
+    connector.get_transfer_results(set())
+    assert connector.build_connector_worker_meta().preserved_store_frontiers == {
+        "req": ("storage-gen", 384)
+    }
+    errors = connector.get_block_ids_with_load_errors()
+    reports = connector.get_load_failure_reports()
+    if repair_policy:
+        assert errors == set()
+        (report,) = reports
+        assert report.failed_block_ids == [21]
+        assert report.failed_blocks_by_group is None
+        assert report.rollback_boundary == 128 and report.token_span == (128, 256)
+        assert report.restored_extent == 384
+        (attestation,) = connector.get_load_attestations()
+        assert attestation.certifies_content()
+    else:
+        assert errors == {21} and reports == []
+
+
+@pytest.mark.parametrize("repair_policy", [False, True])
+def test_attention_lookup_coverage_is_enabled_only_for_selective_repair(repair_policy):
+    connector, adapter = _connector(0)
+    connector._attention_coverage = True
+    connector._repair_policy = repair_policy
+    connector._save_unfull_chunk = False
+    connector.get_num_new_matched_tokens(_request(), 0)
+    configs = adapter.maybe_submit_lookup_request.call_args.kwargs["request_configs"]
+    assert configs["holemiss_coverage"] is repair_policy

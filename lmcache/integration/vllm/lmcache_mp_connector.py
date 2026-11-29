@@ -673,19 +673,22 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._repair_reports: list[Any] = []
         self._repair_attestations: list[Any] = []
         self._repair_represented: set[str] = set()
+        self._repair_represented_blocks: set[int] = set()
         groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else []
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
         self._hybrid_attention_groups = {
             gid: len(group.layer_names)
             for gid, group in enumerate(groups)
-            if isinstance(group.kv_cache_spec, FullAttentionSpec)
+            if all(isinstance(spec, AttentionSpec) for spec in group_specs(group))
+            and not is_scratch_group(group)
+            and not is_windowed_group(group)
         }
         self._hybrid_attention_layers: dict[int, list[int]] = {}
         self._hybrid_recurrent_groups = tuple(
             gid
             for gid, group in enumerate(groups)
-            if isinstance(group.kv_cache_spec, MambaSpec)
+            if all(isinstance(spec, MambaSpec) for spec in group_specs(group))
         )
         self._hybrid_coverage = (
             len(groups) >= 2
@@ -707,7 +710,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             and len(kv_cache_config.kv_cache_groups) > 1
         )
 
-        if self._hybrid_coverage:
+        if self._hybrid_coverage or (
+            len(groups) == 1 and 0 in self._hybrid_attention_groups
+        ):
             from vllm.model_executor.models.utils import extract_layer_index
 
             try:
@@ -752,6 +757,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
+        self._attention_coverage = (
+            len(groups) == 1
+            and 0 in self._hybrid_attention_layers
+            and not self._hybrid_recurrent_groups
+            and vllm_config.parallel_config.world_size == 1
+            and vllm_config.speculative_config is None
+            and not self._save_unfull_chunk
+        )
         spec_config = getattr(vllm_config, "speculative_config", None)
         if (
             self._save_unfull_chunk
@@ -1157,7 +1170,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", transfer_generation: int
     ) -> None:
         """Bind delivery evidence to this engine-issued asynchronous attempt."""
-        if self._hybrid_coverage:
+        if self._hybrid_coverage or self._attention_coverage:
             self._repair_generations[request.request_id] = transfer_generation
 
     def get_load_failure_reports(self) -> list[Any]:
@@ -1170,11 +1183,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         attestations, self._repair_attestations = self._repair_attestations, []
         return attestations
 
-    def _collect_hybrid_load_evidence(self) -> None:
+    def _collect_load_evidence(self) -> None:
         """Drain terminal coverage for storage bookkeeping and engine recovery.
 
-        Complete registered-group coverage with healthy recurrent delivery can
-        preserve the external stored-prefix frontier for either engine policy.
+        Complete attention coverage (and healthy recurrent delivery for hybrid)
+        can preserve the external stored-prefix frontier for either engine policy.
         Only the repair policy receives native engine replay descriptors.
 
         Raises:
@@ -1276,18 +1289,26 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                             bid for ids in failed_blocks.values() for bid in ids
                         ],
                         token_span=(start, end),
-                        rollback_boundary=meta.op.start,
+                        rollback_boundary=meta.op.start
+                        if self._hybrid_coverage
+                        else start,
                         observed_failed_layers=self._hybrid_attention_layers[
                             next(iter(self._hybrid_attention_groups))
                         ],
                         healthy_above_span=True,
                         restored_extent=meta.op.end,
                         transfer_generation=meta.transfer_generation,
-                        failed_blocks_by_group=failed_blocks,
+                        failed_blocks_by_group=failed_blocks
+                        if self._hybrid_coverage
+                        else None,
                         healthy_recurrent_group_ids=self._hybrid_recurrent_groups,
                     )
                 )
                 self._repair_represented.add(rid)
+                if not self._hybrid_coverage:
+                    self._repair_represented_blocks.update(
+                        bid for ids in failed_blocks.values() for bid in ids
+                    )
             continue
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
@@ -1317,7 +1338,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         for meta in metadata.requests:
             if meta.direction != "RETRIEVE":
                 continue
-            if self._hybrid_coverage:
+            if self._hybrid_coverage or self._attention_coverage:
                 self._repair_attempts[meta.request_id] = meta
             request_ids.append(meta.request_id)
             ops.append(meta.op)
@@ -1472,8 +1493,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             finished_sending = set(finished_sending or ()) & self._delay_free_req_ids
             self._delay_free_req_ids -= finished_sending
             val = (finished_sending, finished_receiving)
-        if self._hybrid_coverage:
-            self._collect_hybrid_load_evidence()
+        if self._hybrid_coverage or self._attention_coverage:
+            self._collect_load_evidence()
             for rid in val[1] or ():
                 self._repair_attempts.pop(rid, None)
         # logger.error("Finished req ids: %s, %s", val[0], val[1])
@@ -1585,7 +1606,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if self._report_request_errors:
             return set()
-        return self.worker_adapter.get_block_ids_with_load_errors()
+        errors = self.worker_adapter.get_block_ids_with_load_errors()
+        if self._attention_coverage:
+            errors -= self._repair_represented_blocks
+            self._repair_represented_blocks.clear()
+        return errors
 
     def shutdown(self) -> None:
         """
@@ -2322,7 +2347,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 group_tokens_per_block=self._group_tokens_per_block,
             )
             if r_metadata is not None:
-                if self._hybrid_coverage:
+                if self._hybrid_coverage or self._attention_coverage:
                     r_metadata.transfer_generation = self._repair_generations.pop(
                         r_metadata.request_id, None
                     )
@@ -2603,6 +2628,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             **(tracker.request_configs or {}),
             "lmcache.hint.engine_computed_tokens": num_computed_tokens,
         }
+        if self._attention_coverage:
+            request_configs["holemiss_coverage"] = self._repair_policy
         if self._save_unfull_chunk:
             # Unfull-chunk boundaries lie on this grid, so the server probes
             # only it.

@@ -4,6 +4,7 @@
 # Standard
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import cast
 import threading
 import time
 
@@ -168,6 +169,7 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    coverage_enabled: bool = False
 
 
 class LookupModule(DiscoverableModule):
@@ -461,7 +463,15 @@ class LookupModule(DiscoverableModule):
                 )
             )
 
+        # Only complete full-attention chunks have the engine recovery contract.
+        # Legacy and recurrent/windowed layouts retain their prefix semantics.
+        coverage_enabled = (
+            (key.request_configs or {}).get("holemiss_coverage") is True
+            and attn_desc.num_chunks_in_sw == [-1]
+            and key.end % chunk_size == 0
+        )
         spec = PrefetchTaskSpec(
+            fetching_policy="full" if coverage_enabled else "prefix",
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
                 suffix_hashes,
@@ -495,6 +505,7 @@ class LookupModule(DiscoverableModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
+                coverage_enabled=coverage_enabled,
             )
         )
 
@@ -505,8 +516,10 @@ class LookupModule(DiscoverableModule):
     ) -> int | None:
         """Poll the status of a prefetch job by request_id.
 
-        Returns the hit token count when the prefetch is complete, or None
-        if it is still in progress.  The job entry is automatically
+        Returns the usable prefix, or a recovery extent for opted-in complete
+        full-attention coverage, when prefetch completes; None while pending.
+        A recovery extent may contain one hole and is not usable until RETRIEVE
+        has supplied terminal coverage to the engine.  The job entry is automatically
         removed once a non-None result is returned (exactly-once
         semantics).
 
@@ -691,9 +704,13 @@ class LookupModule(DiscoverableModule):
         if not obj_keys:
             return
 
-        finish_lookup_read(
-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
-        )
+        owners = self._ctx.get_read_owners(key.request_id)
+        if lookup_key is not None and (
+            (lookup_key.request_configs or {}).get("holemiss_coverage") is True
+        ):
+            owners = session.get_prefetch_owners()
+            obj_keys = [obj_key for obj_key in obj_keys if obj_key in owners]
+        finish_lookup_read(self._ctx, key, obj_keys, owners)
 
     @request_handler(HandlerType.BLOCKING)
     def end_session(self, request_id: str) -> None:
@@ -851,8 +868,8 @@ class LookupModule(DiscoverableModule):
         about what a lookup locked.
 
         Returns:
-            The hit token count: the boundary of the unfull chunk read-locked
-            after the hit prefix, else the hit prefix's tokens.
+            The contiguous hit prefix, extended through a locked unfull chunk,
+            or the recovery extent for complete opted-in attention coverage.
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
@@ -871,10 +888,43 @@ class LookupModule(DiscoverableModule):
             found_count = 0
             l1_found_count = 0
 
+        served_chunks = found_count
+        owners = dict(result.l1_owners)
+        if job.coverage_enabled and result.hit_cells:
+            width = len(result.hit_cells[0])
+            present = set(range(width))
+            l1_present = set(range(width))
+            for row in result.hit_cells:
+                present.intersection_update(row.get_indices_list())
+            for row in result.l1_hit_cells:
+                l1_present.intersection_update(row.get_indices_list())
+            # One real hole may be repaired only after terminal transfer evidence.
+            # An empty cache or multiple holes remains a conservative prefix hit.
+            if present and width - len(present) <= 1:
+                found_count = width
+            served_chunks = len({i for i in present if i < found_count})
+            l1_found_count = len({i for i in l1_present if i < found_count})
+            if found_count < width:
+                lookup_key = cast(IPCCacheServerKey, job.unfull_chunk_lookup_key)
+                retained = set(
+                    resolve_prefetched_obj_keys(
+                        self._ctx,
+                        lookup_key,
+                        found_count + job.start_chunk,
+                        tuple(range(job.attn_desc.num_object_groups)),
+                    )
+                )
+                unused = [key for key in owners if key not in retained]
+                if unused:
+                    finish_lookup_read(self._ctx, lookup_key, unused, owners)
+                owners = {
+                    key: owner for key, owner in owners.items() if key in retained
+                }
+
         # The fold covers only the looked-up sub-range: the tier split is
         # attributed on it, so the covered prefix never counts as an L1 hit.
-        l1_chunks = min(l1_found_count, found_count)
-        l2_chunks = found_count - l1_chunks
+        l1_chunks = min(l1_found_count, served_chunks)
+        l2_chunks = served_chunks - l1_chunks
         # The engine resolves the hit in absolute chunks; shift it back.
         found_count += job.start_chunk
 
@@ -895,7 +945,7 @@ class LookupModule(DiscoverableModule):
         session.record_prefetch_result(
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
-            {**result.l1_owners, **unfull_chunk_owners},
+            {**owners, **unfull_chunk_owners},
         )
 
         chunk_size = job.chunk_size
