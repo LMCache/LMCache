@@ -21,7 +21,6 @@ from lmcache.cli.commands.bench.server_bench.client import (
     TransferResult,
 )
 
-
 # A STORE reply can arrive before the stored objects are visible to lookups
 # (lmcache_driven mode commits them with a later stream callback). A warm
 # LOOKUP that fully misses, or hits only a prefix, right after a successful cold

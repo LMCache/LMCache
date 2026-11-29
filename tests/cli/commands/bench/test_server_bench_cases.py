@@ -16,8 +16,8 @@ import zmq
 from lmcache.cli.commands.bench.server_bench import client as client_module
 from lmcache.cli.commands.bench.server_bench.allocator import GroupBlocks, RequestBlocks
 from lmcache.cli.commands.bench.server_bench.buffers import KVCacheBuffers
-from lmcache.cli.commands.bench.server_bench.cases.base import BenchResult
 from lmcache.cli.commands.bench.server_bench.cases import baseline as baseline_module
+from lmcache.cli.commands.bench.server_bench.cases.base import BenchResult
 from lmcache.cli.commands.bench.server_bench.cases.baseline import (
     BaselineBenchCase,
 )
