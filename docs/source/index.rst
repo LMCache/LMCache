@@ -125,9 +125,16 @@ Documentation
 :raw-html:`<br />`
 
 .. toctree::
-   :maxdepth: 2
+   :maxdepth: 3
 
    platform/index
+
+:raw-html:`<br />`
+
+.. toctree::
+   :maxdepth: 2
+
+   client/index
 
 :raw-html:`<br />`
 

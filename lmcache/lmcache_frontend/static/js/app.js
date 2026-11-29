@@ -303,6 +303,7 @@ async function loadNodeListForManagement() {
                 const node = data.nodes.find(n => n.name === nodeName);
                 if (node) {
                     document.getElementById('nodeName').value = node.name;
+                    document.getElementById('nodeName').dataset.originalName = node.name;
                     document.getElementById('nodeHost').value = node.host;
                     document.getElementById('nodePort').value = node.port;
                     
@@ -341,8 +342,14 @@ async function addNode() {
         return;
     }
     
+    if (!isProxy && !proxyId) {
+        alert('Please enter a proxy node name for a child node');
+        return;
+    }
+
     try {
-        const response = await fetch('/api/nodes', {
+        const url = isProxy ? '/api/proxies' : `/api/proxies/${encodeURIComponent(proxyId)}/nodes`;
+        const response = await fetch(url, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
@@ -361,6 +368,7 @@ async function addNode() {
         
         // Refresh UI
         document.getElementById('nodeName').value = '';
+        delete document.getElementById('nodeName').dataset.originalName;
         document.getElementById('nodeHost').value = '';
         document.getElementById('nodePort').value = '';
         
@@ -388,7 +396,8 @@ async function updateNode() {
     }
     
     try {
-        const response = await fetch(`/api/nodes/${encodeURIComponent(name)}`, {
+        const originalName = document.getElementById('nodeName').dataset.originalName || name;
+        const response = await fetch(`/api/nodes/${encodeURIComponent(originalName)}`, {
             method: 'PUT',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
@@ -409,6 +418,7 @@ async function updateNode() {
         loadNodeListForManagement();
         loadNodes(); // Refresh node selector
         
+        document.getElementById('nodeName').dataset.originalName = name;
         alert('Node updated successfully');
     } catch (error) {
         console.error('Update node error:', error);
@@ -433,7 +443,9 @@ async function deleteNode(nodeName) {
         loadNodes(); // Refresh node selector
         
         // Clear form if deleting the currently edited node
-        if (document.getElementById('nodeName').value === nodeName) {
+        const nameInput = document.getElementById('nodeName');
+        if ((nameInput.dataset.originalName || nameInput.value) === nodeName) {
+            delete nameInput.dataset.originalName;
             document.getElementById('nodeName').value = '';
             document.getElementById('nodeHost').value = '';
             document.getElementById('nodePort').value = '';
@@ -835,6 +847,19 @@ async function setLogLevel() {
     }
 }
 
+// Read a top-level section from the MP configuration endpoint.
+async function readConfig(configKey = '') {
+    const response = await fetch(transformPath('config'));
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+    }
+    if (configKey) {
+        const data = await response.json();
+        return JSON.stringify(Object.hasOwn(data, configKey) ? {[configKey]: data[configKey]} : {}, null, 2);
+    }
+    return response.text();
+}
+
 // Load configuration
 async function loadConfig() {
     if (!currentNode) return;
@@ -848,9 +873,7 @@ async function loadConfig() {
     configValueInput.value = '';
 
     try {
-        const response = await fetch(transformPath('conf'));
-        const text = await response.text();
-        contentDiv.textContent = text;
+        contentDiv.textContent = await readConfig();
     } catch (error) {
         contentDiv.textContent = `Failed to load configuration: ${error.message}`;
     }
@@ -864,13 +887,7 @@ async function getConfig() {
     const configKey = configKeyInput.value.trim();
 
     try {
-        let url = transformPath('conf');
-        if (configKey) {
-            url += `?key=${encodeURIComponent(configKey)}`;
-        }
-        const response = await fetch(url);
-        const text = await response.text();
-        alert(text);
+        alert(await readConfig(configKey));
     } catch (error) {
         alert(`Failed to get configuration: ${error.message}`);
     }
