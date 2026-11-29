@@ -24,6 +24,14 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestTracker,
 )
 
+from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
+    LoadStoreOp,
+)
+from lmcache.v1.common.custom_types import (  # noqa: E402
+    RetrieveCoverage,
+    RetrieveGroupCoverage,
+)
+
 CHUNK = 128
 PROMPT = 337
 GRID = 16
@@ -720,11 +728,9 @@ def test_attention_only_zero_rewind_keeps_frontier_with_independent_dirty_ranges
 
 @pytest.mark.parametrize("repair_policy", [False, True])
 def test_attention_delivery_uses_single_group_recovery_and_keeps_the_suffix(
-    repair_policy,
-):
-    from lmcache.v1.common.custom_types import RetrieveCoverage, RetrieveGroupCoverage
-    from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
-
+    repair_policy: bool,
+) -> None:
+    """Terminal attention evidence selects the policy and preserves stored KV."""
     connector, _ = _connector(0)
     connector._attention_coverage = True
     connector._repair_policy = repair_policy
@@ -781,7 +787,10 @@ def test_attention_delivery_uses_single_group_recovery_and_keeps_the_suffix(
 
 
 @pytest.mark.parametrize("repair_policy", [False, True])
-def test_attention_lookup_coverage_is_enabled_only_for_selective_repair(repair_policy):
+def test_attention_lookup_coverage_is_enabled_only_for_selective_repair(
+    repair_policy: bool,
+) -> None:
+    """Only explicit repair opts into the server coverage lookup contract."""
     connector, adapter = _connector(0)
     connector._attention_coverage = True
     connector._repair_policy = repair_policy
