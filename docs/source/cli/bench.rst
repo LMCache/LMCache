@@ -1375,6 +1375,13 @@ Use ``--interval 0`` when comparing throughput, otherwise the delay
 dominates. ``Requests / s`` counts cold/warm sequence pairs, matching
 ``Total requests``.
 
+In ``lmcache_driven`` mode a STORE reply can arrive before the stored objects
+are visible to lookups. The bench retries a warm LOOKUP that fully misses, or
+hits only a prefix, right after a successful cold STORE for up to 0.5 s, and
+logs ``LOOKUP retried N time(s)``. A miss or partial hit that outlasts the
+retries is a real one (for example a dropped store) and lowers the checksum
+pass rate.
+
 Size the server's L1 to hold the whole run. If stores arrive faster than
 the eviction controller frees memory, the server drops them, and the
 affected warm lookups miss and fail their checks.
@@ -2694,7 +2701,9 @@ hashes (the trailing partial chunk is never cached):
   kept. Evicted chunks are removed from the matcher. Only matched tokens
   are reported; CacheBlend's recompute is not modelled.
 
-Capacity is a token budget, since the trace carries no KV shape.
+Capacity is a token budget, since the trace carries no KV shape. Only whole
+chunks fit. A budget smaller than one chunk yields zero prefix and non-prefix
+hits.
 
 
 Quick start
