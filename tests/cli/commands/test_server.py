@@ -222,10 +222,11 @@ class TestServerCommandArguments:
         assert args.http_host == "127.0.0.1"
         assert args.http_port == 8080
 
+    @pytest.mark.usefixtures("source_checkout")
     def test_ungenerated_bindings_are_reported_at_registration(
         self, failing_import: _FailingImport
     ) -> None:
-        """A build that skipped the gRPC generator names it, not the CLI package.
+        """A source build that skipped the generator names it, not the CLI package.
 
         The server's runtime is made to fail the way it does when the
         transport bindings were never generated. LMCache loggers do not
@@ -282,13 +283,14 @@ class TestServerCommandExecute:
             assert "obs_config" in kwargs
             assert "http_authentication" in kwargs
 
+    @pytest.mark.usefixtures("source_checkout")
     def test_execute_explains_ungenerated_bindings(
         self,
         failing_import: _FailingImport,
         parser: argparse.ArgumentParser,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """A build that skipped the gRPC generator points at the generator."""
+        """A source build that skipped the generator points at the generator."""
         args = parser.parse_args(["server"])
         with (
             failing_import("lmcache.v1.distributed.config", _cannot_import_binding()),
@@ -302,6 +304,7 @@ class TestServerCommandExecute:
         assert "requirements/proto.txt" in err
         assert "CUDA extensions" not in err
 
+    @pytest.mark.usefixtures("source_checkout")
     def test_execute_reports_other_import_errors_without_a_hint(
         self,
         failing_import: _FailingImport,
@@ -359,17 +362,21 @@ class TestServerCommandExecute:
         assert "pip install lmcache" in err
         assert "_generate.py" not in err
 
+    @pytest.mark.usefixtures("source_checkout")
     def test_cli_names_the_generator_when_bindings_are_missing(
         self, tmp_path: Path
     ) -> None:
         """``lmcache server`` through the real entry point names the generator.
 
-        The generated files are hidden by pointing both ``_proto_gen``
-        packages at an empty directory before the CLI runs.
+        The child shares the fixture's simulated source location. Generated
+        files are hidden by pointing both ``_proto_gen`` packages at an empty
+        directory before the CLI runs.
         """
         empty = tmp_path / "no_bindings"
         empty.mkdir()
         script = (
+            "from lmcache.cli.commands import base\n"
+            f"base.__file__ = {base.__file__!r}\n"
             "import lmcache.v1.transport.grpc._proto_gen as transport\n"
             "import lmcache.v1.memory_orchestrator._proto_gen as orchestrator\n"
             f"transport.__path__ = [{str(empty)!r}]\n"
