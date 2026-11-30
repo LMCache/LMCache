@@ -3,7 +3,7 @@
 
 # Standard
 from types import ModuleType
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 import os
 import sys
 import threading
@@ -214,9 +214,13 @@ def test_grpc_observability_version_checks_the_imported_copy(
 def test_grpc_observability_version_ignores_missing_metadata(monkeypatch, tmp_path):
     (tmp_path / "grpc_observability").mkdir()
     (tmp_path / "grpc_observability" / "__init__.py").write_text("")
-    (tmp_path / "grpcio_observability-1.85.4.dist-info").mkdir()
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)
+    dist = MagicMock()
+    dist.locate_file.side_effect = lambda name: tmp_path / name
+    # What importlib_metadata raises when the METADATA file is missing.
+    type(dist).version = PropertyMock(side_effect=TypeError)
+    monkeypatch.setattr(otel_init.metadata, "distribution", lambda name: dist)
 
     assert _grpc_observability_version() is None
 
