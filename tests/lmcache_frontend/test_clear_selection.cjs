@@ -65,20 +65,31 @@ test('A proxy response that arrives after Clear does not re-enable the target se
     assert.equal(ui.document.getElementById('targetSelector').children.length, 0);
 });
 
-test('An old configuration read cannot overwrite a newly selected node', async () => {
-    let complete;
-    const ui = dashboard(() => !complete
-        ? new Promise(resolve => { complete = resolve; })
-        : Response.json({chunk_size: 256}));
-    ui.run("currentNode = {name: 'node-a'}");
-    const pending = ui.run('loadConfig()');
-    ui.run("currentNode = {name: 'node-b'}");
-    ui.document.getElementById('configContent').textContent = 'Node B configuration';
-    complete(new Response('Not Found', {status: 404}));
-    await pending;
-    assert.equal(ui.document.getElementById('configContent').textContent, 'Node B configuration');
-    assert.ok(ui.requests.every(request => request.url.startsWith('/proxy2/node-a/')));
-});
+for (const outcome of ['success', 'http-error', 'network-error']) {
+    test(`A late configuration ${outcome} cannot overwrite a newly selected node`, async () => {
+        let complete;
+        let fail;
+        const config = {mp: {chunk_size: 256}};
+        const ui = dashboard(url => url.startsWith('/proxy2/node-b/')
+            ? Response.json(config)
+            : new Promise((resolve, reject) => { complete = resolve; fail = reject; }));
+        ui.run("currentNode = {name: 'node-a'}");
+        const pending = ui.run('loadConfig()');
+        const originalUrl = ui.requests[0].url;
+        ui.run("currentNode = {name: 'node-b'}");
+        await ui.run('loadConfig()');
+        if (outcome === 'network-error') fail(new Error('offline'));
+        else complete(outcome === 'http-error'
+            ? new Response('Not Found', {status: 404})
+            : Response.json({mp: {chunk_size: 128}}));
+        await pending;
+        assert.deepEqual(JSON.parse(ui.document.getElementById('configContent').textContent), config);
+        assert.equal(originalUrl, '/proxy2/node-a/config');
+        assert.deepEqual(ui.requests.map(request => request.url), [
+            '/proxy2/node-a/config', '/proxy2/node-b/config',
+        ]);
+    });
+}
 
 // These controls prove that Overview reaches each renderer before testing cancellation.
 for (const mode of ['mp', 'version', 'version-error']) {
