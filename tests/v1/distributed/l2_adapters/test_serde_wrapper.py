@@ -118,14 +118,14 @@ def wait_for_store_result(
             consume_fd(fd)
 
 
-def wait_for_load_result(wrapper: SerdeL2AdapterWrapper, task_id: L2TaskId) -> Bitmap:
-    """Block on the wrapper's load eventfd until ``task_id`` completes."""
-    fd = wrapper.get_load_event_fd()
+def wait_for_load_result(adapter: L2AdapterInterface, task_id: L2TaskId) -> Bitmap:
+    """Block on the adapter's load eventfd until ``task_id`` completes."""
+    fd = adapter.get_load_event_fd()
     poller = select.poll()
     poller.register(fd, select.POLLIN)
     deadline = time.monotonic() + WAIT_TIMEOUT_S
     while True:
-        bitmap = wrapper.query_load_result(task_id)
+        bitmap = adapter.query_load_result(task_id)
         if bitmap is not None:
             return bitmap
         remaining_ms = (deadline - time.monotonic()) * 1000
@@ -721,6 +721,29 @@ def test_short_framed_fs_object(
         )
     finally:
         adapter.close()
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["exact", "bounded"])
+@pytest.mark.parametrize("read_ahead_size", [None, 2], ids=["one-read", "read-ahead"])
+def test_buffered_load_checks_eof_at_capacity(
+    l1: DramL1Manager, tmp_path: Path, bounded: bool, read_ahead_size: int | None
+) -> None:
+    """One trailing byte invalidates only that key, even when its prefix fits."""
+    fs = FSL2Adapter(
+        FSL2AdapterConfig(base_path=str(tmp_path), read_ahead_size=read_ahead_size)
+    )
+    try:
+        keys, objs = commit_objects(l1, 2)
+        payload = b"x" * len(objs[0].byte_array)
+        (tmp_path / encode_fs_filename(keys[0])).write_bytes(payload + b"!")
+        (tmp_path / encode_fs_filename(keys[1])).write_bytes(payload)
+        submit = fs.get_bounded_load_submitter() if bounded else fs.submit_load_task
+        assert submit is not None
+        result = wait_for_load_result(fs, submit(keys, objs))
+        assert [result.test(i) for i in range(2)] == [False, True]
+        assert bytes(objs[1].byte_array) == payload
+    finally:
+        fs.close()
 
 
 @pytest.mark.parametrize("size", ["truncated", "over_capacity"])

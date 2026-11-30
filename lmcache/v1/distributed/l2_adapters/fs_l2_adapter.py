@@ -812,14 +812,11 @@ class FSL2Adapter(L2AdapterInterface):
                         else:
                             num_read = n_head
 
+                    # A full destination may contain only the prefix of a larger file.
+                    if num_read == expected and await f.read(1):
+                        logger.warning("Record exceeds capacity for %s", file_path.name)
+                        continue
                     if bounded:
-                        # A full destination can contain only the prefix of a
-                        # larger file. Check EOF on this same open file.
-                        if num_read == expected and await f.read(1):
-                            logger.warning(
-                                "Encoded record exceeds capacity for %s", file_path.name
-                            )
-                            continue
                         objects[i].set_used_size(num_read)
                         if len(objects[i].byte_array) != num_read:
                             logger.error(

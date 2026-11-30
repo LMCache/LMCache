@@ -4,7 +4,7 @@ Design for [RFC #6669](https://github.com/LMCache/LMCache/issues/6669). The exis
 
 ## Implemented in this change
 
-A serde factory can construct `AsyncSerdeProcessor(serializer, deserializer, framed_variable_length=True)` if its decoder validates a complete record, including its length. The storage wrapper asks its L2 adapter for a bounded load operation at setup. The buffered filesystem adapter accepts files up to the destination capacity, checks EOF when the buffer fills, and sets the temporary object's used length before reporting a hit. The decoder sees exactly that byte range. A decoder error fails the deserialize task. Existing serdes default to exact-size reads. This opt-in requires buffered filesystem I/O in the initial implementation.
+A serde factory can construct `AsyncSerdeProcessor(serializer, deserializer, framed_variable_length=True)` if its decoder validates a complete record, including its length. The storage wrapper asks its L2 adapter for a bounded load operation at setup. For buffered filesystem reads, a full destination triggers a one-byte EOF check on the same open file. A trailing byte makes that object a miss in both read modes. Exact-size reads also reject short files. An opted-in framed read accepts a shorter file and sets the temporary object's used length to the bytes read, so the decoder can validate the complete frame. A decoder error fails the deserialize task. Existing serdes default to exact-size reads. The framed opt-in requires buffered filesystem I/O.
 
 ## Proposed interface
 
