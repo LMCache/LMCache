@@ -42,9 +42,11 @@ class DescribeError(Exception):
     """Raised when the describe command cannot fetch or parse status data."""
 
 
-# ``/metrics`` is optional for every target, so it gets a short timeout: a
-# stalled endpoint delays the report by at most this many seconds, while the
-# required ``/status`` and ``/v1/models`` fetches keep their 10 s.
+# ``/metrics`` is optional for every target, so it gets a short timeout, while
+# the required ``/status`` and ``/v1/models`` fetches keep their 10 s. It is a
+# socket timeout: it bounds inactivity, so an endpoint that hangs delays the
+# report by about this many seconds, but it does not cap the total time of a
+# response that keeps arriving slowly.
 METRICS_TIMEOUT = 2
 
 # vLLM engine metrics (``vllm/v1/metrics/loggers.py``), named by Prometheus
@@ -133,7 +135,8 @@ def fetch_metric_totals(
     Args:
         url: Full ``/metrics`` URL to GET.
         names: Metric family names to read.
-        timeout: Socket timeout in seconds.
+        timeout: Socket timeout in seconds. It bounds inactivity (connecting
+            and each read), not the total time of the fetch.
 
     Returns:
         A mapping from each requested family found on the page to its sum.

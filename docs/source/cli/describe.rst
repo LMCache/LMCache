@@ -149,8 +149,10 @@ The output shows:
 
 Only the ``/v1/models`` fetch is required: if ``/health`` or ``/metrics`` is
 unavailable the command still reports what it can rather than failing.
-``/metrics`` is optional for both targets, so it gets a 2-second timeout: a
-stalled ``/metrics`` delays the report by at most 2 seconds.
+``/metrics`` is optional for both targets, so it gets a 2-second timeout. The
+timeout bounds inactivity (connecting and each read): a ``/metrics`` that hangs
+delays the report by about 2 seconds, but one that keeps sending data slowly
+can take longer.
 
 .. code-block:: bash
 

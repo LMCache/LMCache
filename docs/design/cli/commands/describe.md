@@ -226,7 +226,7 @@ defaults to `http://localhost:8080`).
 |---|---|
 | `/v1/models` unreachable / errors | Print error to stderr, exit 1 (same as `kvcache`) |
 | `/health` not reachable or non-200 | `Status: UNHEALTHY` (does not fail the command) |
-| `/metrics` unreachable, slower than 2 s, or a metric absent | Affected rows (`Running requests`, `cache_hits.*`) are `N/A` (best-effort; metrics are informational) |
+| `/metrics` unreachable, silent for 2 s, or a metric absent | Affected rows (`Running requests`, `cache_hits.*`) are `N/A` (best-effort; metrics are informational) |
 | A hit counter is 0 queries (no traffic yet) | That hit rate is `N/A`; token counts show `0` |
 | Empty model list | `Model` / `Max context` render as `N/A` |
 
@@ -236,8 +236,16 @@ useful report rather than a hard failure. Only the primary `/v1/models` fetch
 exits non-zero on failure.
 
 Because `/metrics` is optional, it is fetched with a 2 s timeout instead of the
-10 s used for `/v1/models` and `/status`, so a stalled `/metrics` delays the
-report by at most 2 s. `describe kvcache` uses the same short timeout.
+10 s used for `/v1/models` and `/status`. `describe kvcache` uses the same short
+timeout. It is a socket timeout, so it bounds **inactivity** (connecting and
+each read), not the whole fetch:
+
+- A `/metrics` that hangs is cut off after about 2 s, and its rows are `N/A`.
+- A `/metrics` that keeps trickling bytes can take longer, because each read
+  resets the timeout. A hard deadline on the whole fetch would need a worker
+  thread (or a chunked read that can still overshoot by one timeout); a real
+  metrics page is a few KB served in milliseconds, so that machinery is not
+  worth it for this case.
 
 ---
 
@@ -341,7 +349,7 @@ existing `lmcache/tools/mp_status_viewer/__main__.py`.
 | Connection refused / timeout | Print error to stderr, exit 1 |
 | HTTP 503 (engine not initialized) | Print "Server unhealthy: engine not initialized", exit 1 |
 | Missing fields in response | Display as `N/A` (Metrics default for `None` values) |
-| `/metrics` unreachable, slower than 2 s, truncated, unparsable, missing a hit counter, or reporting `NaN`/`Inf` | Affected `cache_hits` rows are `N/A`; exit code unchanged |
+| `/metrics` unreachable, silent for 2 s, truncated, unparsable, missing a hit counter, or reporting `NaN`/`Inf` | Affected `cache_hits` rows are `N/A`; exit code unchanged |
 
 ---
 
