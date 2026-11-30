@@ -17,8 +17,10 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     staged,
     transfer_kv_per_object_group,
 )
-from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
-from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    TransferEngine,
+    get_engine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     resolve_chunk_range,
@@ -94,7 +96,6 @@ def test_peer_engine_can_accept_or_decline_overlap(harness, monkeypatch, aliased
         ids[-1] = ids[-2]
 
     def overlap(
-        self,
         context,
         objects,
         group,
@@ -112,7 +113,8 @@ def test_peer_engine_can_accept_or_decline_overlap(harness, monkeypatch, aliased
         launch_kernels(end - 1, skip - CHUNK, 1)
         return True
 
-    monkeypatch.setattr(NicDmaEngine, "stage_overlapped", overlap, raising=False)
+    peer_engine = get_engine(TransferEngine.NIC_DMA)
+    monkeypatch.setattr(peer_engine, "stage_overlapped", overlap, raising=False)
 
     def transfer():
         transfer_kv_per_object_group(
