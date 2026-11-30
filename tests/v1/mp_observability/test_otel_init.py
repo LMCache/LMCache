@@ -211,6 +211,16 @@ def test_grpc_observability_version_checks_the_imported_copy(
     assert _grpc_observability_version() == (None if shadowed else "1.85.4")
 
 
+def test_grpc_observability_version_ignores_missing_metadata(monkeypatch, tmp_path):
+    (tmp_path / "grpc_observability").mkdir()
+    (tmp_path / "grpc_observability" / "__init__.py").write_text("")
+    (tmp_path / "grpcio_observability-1.85.4.dist-info").mkdir()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)
+
+    assert _grpc_observability_version() is None
+
+
 def test_init_grpc_otel_metrics_skips_non_linux_without_warning(monkeypatch):
     monkeypatch.setattr(otel_init.sys, "platform", "darwin")
     monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)

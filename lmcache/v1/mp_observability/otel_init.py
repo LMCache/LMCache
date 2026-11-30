@@ -386,7 +386,11 @@ def _grpc_observability_version() -> str | None:
     installed = Path(str(dist.locate_file("grpc_observability/__init__.py")))
     if Path(spec.origin).resolve() != installed.resolve():
         return None
-    return dist.version
+    try:
+        return dist.version
+    # importlib_metadata raises TypeError when the METADATA file is missing.
+    except TypeError:
+        return None
 
 
 def shutdown_grpc_otel_metrics() -> None:
