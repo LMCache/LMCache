@@ -810,12 +810,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if not result.is_finished():
             return None
 
-        if result.undrained_mask:
+        undrained_mask = getattr(result, "undrained_mask", None)
+        if isinstance(undrained_mask, (list, tuple)) and undrained_mask:
             undrained = [
                 obj
-                for obj, is_undrained in zip(
-                    task.objects, result.undrained_mask, strict=True
-                )
+                for obj, is_undrained in zip(task.objects, undrained_mask, strict=True)
                 if is_undrained
             ]
             self._quarantine_objects(task_id, undrained, "left DMA undrained")

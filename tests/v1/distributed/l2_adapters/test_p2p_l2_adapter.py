@@ -1375,3 +1375,60 @@ def test_load_drained_minus_one_returns_buffers_to_allocator() -> None:
             assert l1_mgr.memcheck() is True
     finally:
         l1_mgr.close()
+
+
+def test_load_result_tolerates_mock_without_undrained_mask() -> None:
+    """Mocks returning MagicMock without undrained_mask must not break loads."""
+    l1_mgr = _make_cpu_l1_manager(1024, 256)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    keys = [_key(0), _key(1)]
+    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-mock")
+    reserved_objs = [res[k][1] for k in keys]
+    assert all(obj is not None for obj in reserved_objs)
+    non_null_objs = [obj for obj in reserved_objs if obj is not None]
+
+    try:
+        with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+            tc_client.submit_read.return_value = 10
+            tc_client.query_status.return_value = MagicMock(
+                is_finished=MagicMock(return_value=True),
+                succeeded_mask=[True, True],
+            )
+            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
+                offset=100, size=256
+            )
+            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
+                offset=400, size=256
+            )
+
+            task_id = adapter.submit_load_task(keys, non_null_objs)
+            bitmap = adapter.query_load_result(task_id)
+            assert bitmap is not None
+            assert bitmap.popcount() == 2
+            assert adapter._quarantined_objects == []
+            assert not any(obj.is_pinned for obj in non_null_objs)
+
+            l1_mgr.finish_write_and_delete(keys, tag="prefetch-mock")
+            assert l1_mgr.get_memory_usage() == (0, 1024)
+            assert l1_mgr.memcheck() is True
+    finally:
+        l1_mgr.close()
+
+
+def test_discard_or_quarantine_staging_tolerates_not_implemented_is_pinned() -> None:
+    """Objects whose is_pinned raises NotImplementedError (e.g. GDS) are discarded."""
+    l1_mgr = _make_cpu_l1_manager(1024, 256)
+
+    class _NoIsPinnedObj:
+        @property
+        def is_pinned(self) -> bool:
+            raise NotImplementedError("not supported")
+
+    fake_obj = _NoIsPinnedObj()
+    discarded: list = []
+    try:
+        l1_mgr._discard_or_quarantine_staging(_key(0), "tag", fake_obj, discarded)  # type: ignore[arg-type]
+        assert discarded == [fake_obj]
+        assert l1_mgr._quarantined_objects == []
+    finally:
+        l1_mgr.close()

@@ -1262,7 +1262,11 @@ class BaseL1Manager(L1ManagerInterface):
         log_discard: bool = True,
     ) -> None:
         """Queue an unpinned staging object for free, or quarantine a pinned one."""
-        if memory_obj.is_pinned:
+        try:
+            is_pinned = memory_obj.is_pinned is True
+        except NotImplementedError:
+            is_pinned = False
+        if is_pinned:
             logger.error(
                 "L1Manager: keeping pinned staging object for key %s (tag %r) "
                 "out of allocator due to undrained transfer",
