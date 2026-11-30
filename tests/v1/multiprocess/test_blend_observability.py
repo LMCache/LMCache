@@ -473,6 +473,7 @@ class TestLookupOnlyRequestEnds:
         )
         eng = self._engine_with_finished_job(rid, job)
         eng._sparse_classify.return_value = [match]
+        eng._non_overlapping_after_prefix.return_value = [match]
 
         result = _bind(eng, "cb_unified_lookup")(self._key(rid, 3), 2)
 

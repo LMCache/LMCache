@@ -706,9 +706,23 @@ class LookupMixin:
                 job.avail_rows,
                 l1_owners=job.l1_owners,
             )
-            # Already non-overlapping and in cur_st order (resolved before
-            # the prefetch).
-            found = fetched
+            # Resolve again over what actually landed in L1. The chunks were
+            # resolved before the prefetch, so this drops nothing today: a
+            # subset of a non-overlapping set does not overlap. It keeps the
+            # result correct should the prefetch ever return more than the
+            # resolved set. A winner that did not land (stale, or cut for L1
+            # space) leaves a gap the engine recomputes: the matches it beat
+            # were never loaded.
+            found = self._non_overlapping_after_prefix(
+                fetched, prefix_chunks * chunk_size
+            )
+            if len(found) != len(fetched):
+                logger.debug(
+                    "CB kept %d of %d retrievable matches after overlap dedup (req=%s)",
+                    len(found),
+                    len(fetched),
+                    rid,
+                )
         else:
             found = []
 
