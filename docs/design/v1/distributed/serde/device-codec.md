@@ -87,7 +87,7 @@ The tests below used the [filesystem implementation at `5180a5ba`](https://githu
 | Check | Observed result |
 |---|---|
 | Record boundaries | In a two-file batch, the oversized record missed and its exact-fit sibling hit in both read modes, with and without read-ahead. The framed-serde tests also cover valid short files and decoder rejection of truncated frames. [Repository regression tests](../../../../../tests/v1/distributed/l2_adapters/test_serde_wrapper.py) |
-| Lossless codec compatibility | Registered test adapters for nvCOMP 6.0 (LZ4, ANS and Zstd) on a GB200 each restored a captured BF16 KV page byte-for-byte after the writer exited and a fresh process reopened L2. CPU Zstandard restored the same page after recreating the storage manager in one process. |
+| Lossless codec compatibility | Registered test adapters for nvCOMP 6.0 (LZ4, asymmetric numeral systems, and Zstd) on a GB200 each restored a captured BF16 KV page byte-for-byte after the writer exited and a fresh process reopened L2. CPU Zstandard restored the same page after recreating the storage manager in one process. |
 | Negative controls | Exact-size mode missed all three records for each codec because every file was shorter than its reserved capacity. All 21 malformed-record cases missed. For the 15 nvCOMP cases, the filesystem rejected over-capacity files and the test adapter validated the remaining records against its authenticated frame before GPU decode. |
 
 These results cover the buffered storage path using registered test adapters. Serving latency, GPU↔L1 transfer and mapped UMA restore have separate acceptance checks.
