@@ -722,8 +722,8 @@ class DirectoryChunkInfo(BaseModel):
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the chunk was stored.
         world_sizes: The world sizes the chunk is stored at, ascending.
-        placements: Where its keys are held that matched the listing
-            filters, one entry per instance, tier and backend.
+        placements: Each place any of its keys is held that matched the
+            listing filters, once per instance, tier and backend.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
             keys.

@@ -263,8 +263,10 @@ that need it).
 - `GET /directory/chunks` — the same listing one row per chunk
 (`list_chunks`): keys sharing a chunk hash, model, cache salt and tags,
 whatever their rank, object group or world size. Each row carries the
-world sizes stored, placements merged per instance/tier/backend
-(`num_keys`, summed `size_bytes`), `num_tokens`, and the highest
+world sizes stored, each instance/tier/backend holding any of its keys
+(once each; a chunk's keys may be spread, e.g. each node holding its own
+ranks, so a place need not hold the whole chunk -- per-key detail is
+`/directory/lookup`'s), `num_tokens`, and the highest
 `access_count` of its keys (one access reaches every rank's key, so
 counts are not summed). A chunk's keys need not be adjacent in the
 directory, so the scan groups every matching key before cutting the

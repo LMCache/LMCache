@@ -89,23 +89,20 @@ class Placement:
 
 @dataclass(frozen=True)
 class ChunkPlacement:
-    """A chunk's keys held in one place, as returned by chunk listings.
+    """A place holding some of a chunk's keys, as returned by chunk
+    listings. A chunk's keys may be spread over several places, such as
+    each node holding its own ranks' shares.
 
     Attributes:
-        instance_id: The emitter that reported the placements.
+        instance_id: The emitter that reported the placement.
         tier: Tier the bytes live on (``l1`` or ``l2``).
         backend: Backend within the tier.
-        num_keys: The chunk's keys held there (one per stored rank, object
-            group and world size).
-        size_bytes: Their total size, as the owner reported at store time.
         shared: ``True`` when the backend is a fleet-shared pool.
     """
 
     instance_id: str
     tier: Tier
     backend: str
-    num_keys: int
-    size_bytes: int
     shared: bool = False
 
 
@@ -121,8 +118,8 @@ class DirectoryChunk:
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the chunk was stored.
         world_sizes: The world sizes the chunk is stored at, ascending.
-        placements: Where its keys are held, one entry per instance, tier
-            and backend, in first-seen order.
+        placements: Each place any of its keys is held, once per
+            instance, tier and backend, in first-seen order.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
             keys; one access reaches every rank's key, so the counts are
@@ -216,12 +213,12 @@ class _KeyRecord:
 @dataclass
 class _ChunkTally:
     """A chunk's matching keys, gathered while listing chunks: their world
-    sizes, highest access count, and ``[num_keys, size_bytes, shared]``
-    per ``(instance_id, tier, backend)``."""
+    sizes, highest access count, and whether each ``(instance_id, tier,
+    backend)`` holding them is a shared pool."""
 
     world_sizes: set[int] = field(default_factory=set)
     access_count: int = 0
-    placements: dict[tuple[str, Tier, str], list] = field(default_factory=dict)
+    placements: dict[tuple[str, Tier, str], bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -712,12 +709,8 @@ class KeyDirectory(View):
                 tally.world_sizes.add(ObjectKey.WorldSizeFromKVRank(key.kv_rank))
                 tally.access_count = max(tally.access_count, record.access_count)
                 for p in placements:
-                    held = tally.placements.setdefault(
-                        (p.instance_id, p.tier, p.backend), [0, 0, False]
-                    )
-                    held[0] += 1
-                    held[1] += p.size_bytes
-                    held[2] = held[2] or p.shared
+                    where = (p.instance_id, p.tier, p.backend)
+                    tally.placements[where] = tally.placements.get(where) or p.shared
             page = [
                 DirectoryChunk(
                     chunk_hash=chunk_hash,
@@ -727,16 +720,16 @@ class KeyDirectory(View):
                     world_sizes=tuple(sorted(tally.world_sizes)),
                     placements=tuple(
                         ChunkPlacement(
-                            instance_id=where[0],
-                            tier=where[1],
-                            backend=where[2],
-                            num_keys=num_keys,
-                            size_bytes=size_bytes,
+                            instance_id=where_instance,
+                            tier=where_tier,
+                            backend=where_backend,
                             shared=shared,
                         )
-                        for where, (num_keys, size_bytes, shared) in (
-                            tally.placements.items()
-                        )
+                        for (
+                            where_instance,
+                            where_tier,
+                            where_backend,
+                        ), shared in tally.placements.items()
                     ),
                     num_tokens=len(binding.token_ids)
                     if (binding := self._token_bindings.get(chunk_hash)) is not None

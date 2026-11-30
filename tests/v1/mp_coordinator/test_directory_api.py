@@ -443,8 +443,8 @@ def test_list_keys_endpoint_filters_and_paginates():
 
 def _stored_at_two_world_sizes() -> list[dict]:
     """Chunk ``aa`` stored at TP=2 (both ranks, object groups 0 and 1) and
-    at TP=1 on node-a's L1, plus once in L2; the same hash for another
-    tenant; and chunk ``bb``."""
+    at TP=1 on node-a's L1, plus once in L2, with rank 1 of TP=2 also on
+    node-b; the same hash for another tenant; and chunk ``bb``."""
     tp2 = [
         {**_key(h="aa", rank=rank, world_size=2), "object_group_id": group}
         for group in (0, 1)
@@ -466,14 +466,19 @@ def _stored_at_two_world_sizes() -> list[dict]:
             backend="fs",
             entries=[{"key": _key(h="aa"), "size_bytes": 5}],
         ),
+        _batch(
+            instance_id="node-b",
+            entries=[{"key": _key(h="aa", rank=1, world_size=2), "size_bytes": 10}],
+        ),
     ]
 
 
 def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
     """A chunk's keys on every rank, object group and world size are one
-    row, with their placements merged per instance, tier and backend; the
-    same hash for another tenant is another chunk. The row's hash names
-    every copy in the chunk-hash form."""
+    row, listing each place any of them is held once -- keys of one chunk
+    may sit in different places, such as each node's ranks; the same hash
+    for another tenant is another chunk. The row's hash names every copy in
+    the chunk-hash form."""
     with _client() as client:
         _post_events(client, _stored_at_two_world_sizes())
 
@@ -487,24 +492,17 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
         assert aa["tags"] == {}
         assert aa["world_sizes"] == [1, 2]
         assert aa["num_tokens"] == 2
-        assert aa["placements"] == [
-            {
-                "instance_id": "node-a",
-                "tier": "l1",
-                "backend": "dram",
-                "num_keys": 5,
-                "size_bytes": 45,
-                "shared": False,
-            },
-            {
-                "instance_id": "node-a",
-                "tier": "l2",
-                "backend": "fs",
-                "num_keys": 1,
-                "size_bytes": 5,
-                "shared": False,
-            },
-        ]
+        places = {
+            (p["instance_id"], p["tier"], p["backend"], p["shared"])
+            for p in aa["placements"]
+        }
+        assert len(aa["placements"]) == len(places) == 3
+        assert places == {
+            ("node-a", "l1", "dram", False),
+            ("node-a", "l2", "fs", False),
+            ("node-b", "l1", "dram", False),
+        }
+        assert all(len(p) == 4 for p in aa["placements"])
         lookup = client.post(
             "/directory/lookup",
             json={"chunk_hashes": [aa["chunk_hash_hex"]], "model_name": MODEL},
@@ -532,7 +530,7 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
         assert [len(page["chunks"]) for page in pages] == [1, 1, 1]
         first = pages[0]["chunks"][0]
         assert (first["chunk_hash_hex"], first["cache_salt"]) == ("aa", "")
-        assert sum(p["num_keys"] for p in first["placements"]) == 6
+        assert len(first["placements"]) == 3
         assert client.get("/directory/chunks", params={"limit": 0}).status_code == 422
 
 

@@ -1096,8 +1096,6 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
               "instance_id": "server-1",
               "tier": "l1",
               "backend": "dram",
-              "num_keys": 3,
-              "size_bytes": 3145728,
               "shared": false
             }
           ],
@@ -1110,9 +1108,12 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
 ``total`` counts every chunk with at least one placement matching the filters,
 and ``chunks`` is the requested page; a page holds whole chunks, so a chunk's
 keys are never split across pages. ``world_sizes`` are the world sizes the
-chunk is stored at. ``placements`` merges the chunk's **matching** placements
-per instance, tier and backend: ``num_keys`` keys (one per stored rank, object
-group and world size) of ``size_bytes`` in total. ``num_tokens`` is as for
+chunk is stored at. ``placements`` lists each place any of the chunk's keys is
+held, once per instance, tier and backend, counting only **matching**
+placements. A chunk's keys may be spread over several places -- with tensor
+parallelism across nodes, each node holds its own ranks' shares -- so a listed
+place need not hold the whole chunk; ``POST /directory/lookup`` with the hash
+gives each key's placements. ``num_tokens`` is as for
 ``GET /directory/keys``. ``access_count`` is the highest count of any one of the
 chunk's keys: one request reads every rank's key, so the counts are not added.
 Pages of a changing directory may skip or repeat chunks.
