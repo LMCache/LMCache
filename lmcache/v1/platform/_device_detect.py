@@ -20,7 +20,7 @@ cached process-wide.
 from collections.abc import Mapping
 from functools import lru_cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Union
 import importlib.metadata
 import os
 
@@ -157,9 +157,9 @@ def _build_device_registry() -> "dict[str, tuple[DeviceSpec, ...]]":
 def _build_ipc_wire_registry() -> "dict[type[msgspec.Struct], type[DeviceIPCWrapper]]":
     """Index every registered spec's IPC wrappers by their wire type.
 
-    Like a broken plugin spec, a spec whose wrappers cannot be imported or
-    lack a tagged wire type is skipped, so it cannot break IPC for the
-    other devices.
+    Like a broken plugin spec, a spec whose wrappers fail to load, lack a
+    tagged wire type, or use a wire type msgspec cannot decode in one union
+    with the others is skipped, so it cannot break IPC for the other devices.
     """
     # Third Party
     import msgspec
@@ -169,7 +169,9 @@ def _build_ipc_wire_registry() -> "dict[type[msgspec.Struct], type[DeviceIPCWrap
     for spec in _build_backend_registry().values():
         try:
             spec_wrappers = spec.ipc_wrapper_types
-        except ImportError:
+        # Same isolation as entry-point loading: a vendor library loaded
+        # through ctypes raises OSError, not ImportError.
+        except Exception:
             logger.exception(
                 "Ignoring the IPC wrappers of DeviceSpec %s", type(spec).__qualname__
             )
@@ -198,6 +200,19 @@ def _build_ipc_wire_registry() -> "dict[type[msgspec.Struct], type[DeviceIPCWrap
                     type(spec).__qualname__,
                     tag,
                     owner.__qualname__,
+                )
+                continue
+            # msgspec decodes the union only when every member shares one
+            # tag_field and array_like setting.
+            try:
+                msgspec.msgpack.Decoder(Union[(*wrappers, wire_type)])
+            except TypeError:
+                del tag_owners[tag]
+                logger.exception(
+                    "Ignoring IPC wrapper %s from DeviceSpec %s: wire_type cannot "
+                    "be decoded together with the registered wire types",
+                    wrapper.__qualname__,
+                    type(spec).__qualname__,
                 )
                 continue
             wrappers[wire_type] = wrapper

@@ -141,8 +141,10 @@ Each external entry point has an independent failure boundary. Load,
 validation, and construction exceptions produce a warning and skip only that
 plugin. This keeps CLI and CPU fallback behavior available when an optional
 vendor runtime or shared library is absent. The same holds for IPC wrappers: a
-spec whose `ipc_wrapper_types` fails to import, or whose wrapper lacks a tagged
-`wire_type`, loses only its own wrappers. Exceptions from `is_available()`
+spec whose `ipc_wrapper_types` raises, or whose wrapper lacks a tagged
+`wire_type` or uses one msgspec cannot decode in one union with the registered
+descriptors (a different `tag_field` or `array_like`), loses only its own
+wrappers. Exceptions from `is_available()`
 remain the plugin's responsibility: implementations should catch vendor probe
 errors and return `False`.
 

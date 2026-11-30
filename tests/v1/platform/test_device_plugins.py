@@ -165,6 +165,44 @@ class _MissingRuntimeDeviceSpec(_ExternalDeviceSpec):
         raise ImportError("vendor runtime is not installed")
 
 
+class _MissingLibraryDeviceSpec(_ExternalDeviceSpec):
+    """External spec whose vendor library fails to load through ctypes."""
+
+    @property
+    def ipc_wrapper_types(self) -> tuple[type[DeviceIPCWrapper], ...]:
+        """Fail the vendor library load."""
+        raise OSError("libvendor.so: cannot open shared object file")
+
+
+class _TagFieldIPCData(_PluginIPCData, tag="tag_field_ipc", tag_field="kind"):
+    """Plugin descriptor whose tag field differs from the built-ins."""
+
+
+class _ArrayLikeIPCData(_PluginIPCData, tag="array_like_ipc", array_like=True):
+    """Plugin descriptor encoded as an array instead of a map."""
+
+
+class _TagFieldIPCWrapper(_PluginIPCWrapper):
+    """Plugin wrapper with a differently tagged descriptor."""
+
+    wire_type = _TagFieldIPCData
+
+
+class _ArrayLikeIPCWrapper(_PluginIPCWrapper):
+    """Plugin wrapper with an array-like descriptor."""
+
+    wire_type = _ArrayLikeIPCData
+
+
+class _IncompatibleIPCDeviceSpec(_ExternalDeviceSpec):
+    """External spec whose descriptors cannot share a union with the built-ins."""
+
+    @property
+    def ipc_wrapper_types(self) -> tuple[type[DeviceIPCWrapper], ...]:
+        """Return wrappers whose descriptors msgspec cannot decode together."""
+        return (_TagFieldIPCWrapper, _ArrayLikeIPCWrapper)
+
+
 class _FakeEntryPoint:
     """Small importlib.metadata.EntryPoint stand-in."""
 
@@ -583,7 +621,15 @@ def test_plugin_cannot_take_over_builtin_wire_tag(
         DeviceIPCWrapper.Serialize(_ShadowIPCWrapper(b"shadow"))
 
 
-@pytest.mark.parametrize("spec_cls", [_UntypedIPCDeviceSpec, _MissingRuntimeDeviceSpec])
+@pytest.mark.parametrize(
+    "spec_cls",
+    [
+        _UntypedIPCDeviceSpec,
+        _MissingRuntimeDeviceSpec,
+        _MissingLibraryDeviceSpec,
+        _IncompatibleIPCDeviceSpec,
+    ],
+)
 def test_broken_plugin_wrappers_do_not_break_builtin_ipc(
     monkeypatch: pytest.MonkeyPatch, spec_cls: type[DeviceSpec]
 ) -> None:
