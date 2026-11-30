@@ -125,10 +125,34 @@ queue at once, so without them a burst fills L1 with locked data for requests
 minutes from running, and later prefetches fail. Condition (2) keeps a request from
 starting when L1, full of resident data, could not hold its loads.
 
-**Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
-prefix leg) waits in its own queue, and no `NORMAL` request starts while one
-waits. It passes the same checks; its prefix leg was charged at the worst case
-of the whole prompt, so it fits once in-flight lookups settle.
+**Priority.** `PrefetchPriority.HIGH` is a later leg of a lookup that was
+already admitted (the CacheBlend sparse leg after its prefix leg). It starts
+ahead of every `NORMAL` request and skips both conditions: it never waits.
+
+It cannot wait safely. The lookup holds the read locks of its earlier legs
+until the engine retrieves them, and it cannot retrieve before its last leg
+has run. Those objects are part of `prefetch_locked_bytes`, so a leg that
+waits for condition (1) waits for bytes only its own lookup can release: it
+would sit in the queue until the read locks expire, and the retrieve would
+then miss the expired objects.
+
+A `HIGH` request is best effort instead. After planning, its L2 loads are cut
+to what L1 can take (`_fit_l2_plan_to_l1_capacity`): chunks are kept in
+request order while their loads fit, per L1 manager, in the smaller of
+
+```
+inflight_watermark * total_bytes - (staging_bytes + lookup_bytes + prefetch_locked_bytes)
+total_bytes - used_bytes - lookup_bytes
+```
+
+From the first chunk that does not fit on, nothing is loaded from L2: the L2
+locks are returned and the request is planned again, so a `whole_chunk` chunk
+that is no longer complete also gives back its L1 hits. Cells already in L1
+cost nothing and stay. Dropped cells remain in `found_cells` (found, not hit),
+so the caller does not take them for evicted. The caller lists the chunks it
+wants most first, and submits only chunks it will use: CacheBlend resolves
+overlapping matches to the ones it will scatter before it submits, as loading
+every candidate can ask for several times the prompt.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by

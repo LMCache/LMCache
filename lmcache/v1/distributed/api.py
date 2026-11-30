@@ -698,8 +698,11 @@ class PrefetchPriority(enum.Enum):
     ``NORMAL`` -- waits in arrival order under the in-flight watermark.
 
     ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
-    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
-    new lookups cannot take the budget an admitted lookup needs to finish.
+    sparse leg). It starts ahead of every ``NORMAL`` request and never waits
+    for the watermark: its lookup holds the read locks of its earlier legs
+    and cannot release them before this leg has run. It is best effort
+    instead: it loads from L2 only the leading chunks that still fit in L1,
+    and reports the rest as found but not hit.
     """
 
     NORMAL = enum.auto()

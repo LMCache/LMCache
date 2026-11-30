@@ -20,6 +20,7 @@ import time
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import CBMatchResult
 from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed.api import PrefetchPriority
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.blend.lookup import _CBUnifiedJob
@@ -418,6 +419,43 @@ class TestLookupOnlyRequestEnds:
             EventType.CB_REQUEST_END,
         ]
 
+    def test_sparse_leg_prefetches_only_the_chunks_it_will_reuse(self):
+        """Overlapping matches are resolved before the sparse prefetch, so it
+        never loads a chunk the request cannot use."""
+        rid = "req-overlap"
+
+        def match(cur_st, chunk_hash):
+            return CBMatchResult(
+                old_st=0,
+                old_ed=_CHUNK,
+                cur_st=cur_st,
+                cur_ed=cur_st + _CHUNK,
+                hash=chunk_hash,
+            )
+
+        covered = match(0, b"covered")  # inside the prefix
+        first = match(_CHUNK, b"first")
+        overlapping = match(_CHUNK + 10, b"overlapping")  # loses to ``first``
+        later = match(3 * _CHUNK, b"later")
+        job = _CBUnifiedJob(
+            matches=[later, overlapping, covered, first],
+            num_tokens=5 * _CHUNK,
+            prefix_chunks=1,
+            prefix_handle=MagicMock(),
+        )
+        eng = self._engine_with_finished_job(rid, job)
+        eng._non_overlapping_after_prefix = BlendModule._non_overlapping_after_prefix
+        handle = MagicMock(total_requested_keys=0)
+        eng._sparse_prefetch_submit.return_value = (handle, {}, {})
+        eng._ctx.storage_manager.query_prefetch_status.return_value = None
+
+        assert _bind(eng, "cb_unified_lookup")(self._key(rid, 5), 2) is None
+
+        submit = eng._sparse_prefetch_submit.call_args
+        assert submit.args[2] == [first, later]
+        assert submit.args[3] is PrefetchPriority.HIGH
+        assert job.non_prefix == [first, later]
+
     def test_lookup_with_retrievable_matches_leaves_request_open(self):
         """A retrieve will follow, and it owns CB_REQUEST_END (per rank at TP>1)."""
         rid = "req-hit"
@@ -435,7 +473,6 @@ class TestLookupOnlyRequestEnds:
         )
         eng = self._engine_with_finished_job(rid, job)
         eng._sparse_classify.return_value = [match]
-        eng._non_overlapping_after_prefix.return_value = [match]
 
         result = _bind(eng, "cb_unified_lookup")(self._key(rid, 3), 2)
 

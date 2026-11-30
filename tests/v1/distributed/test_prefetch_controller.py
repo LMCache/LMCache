@@ -2501,16 +2501,7 @@ def watermark_for(l1_manager: DramL1Manager, num_objects: float) -> float:
 
 
 class TestPrefetchLockedBudget:
-    @pytest.mark.parametrize(
-        "priority, queue",
-        [
-            (PrefetchPriority.NORMAL, "pending_queue_size"),
-            (PrefetchPriority.HIGH, "high_priority_queue_size"),
-        ],
-    )
-    def test_unconsumed_loads_hold_back_new_requests(
-        self, monkeypatch, priority, queue
-    ):
+    def test_unconsumed_loads_hold_back_new_requests(self, monkeypatch):
         """Loaded-but-unconsumed objects count against the watermark:
         once they fill it, a new request waits with nothing in flight, and it
         starts as soon as the earlier reader releases its objects."""
@@ -2542,12 +2533,10 @@ class TestPrefetchLockedBudget:
             assert row_bits(first) == [0, 1] and row_bits(second) == [0, 1]
             assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
 
-            third_id = ctrl.submit_prefetch_request(
-                single_row_spec(keys[4:6], priority=priority)
-            )
-            assert wait_for_condition(lambda: ctrl.report_status()[queue] == 1), (
-                ctrl.report_status()
-            )
+            third_id = ctrl.submit_prefetch_request(single_row_spec(keys[4:6]))
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["pending_queue_size"] == 1
+            ), ctrl.report_status()
             assert ctrl.report_status()["in_flight_request_count"] == 0
             assert ctrl.query_prefetch_result(third_id) is None
 
@@ -2581,6 +2570,161 @@ class TestPrefetchLockedBudget:
         finally:
             ctrl.stop()
             adapter.close()
+
+    def test_high_priority_request_loads_what_fits_instead_of_waiting(
+        self, monkeypatch
+    ):
+        """A HIGH request (a later leg of a lookup that already holds read
+        locks) starts although the watermark is nearly full, and loads only
+        the leading chunks the budget still has room for. Waiting would be
+        for locks its own lookup holds until this leg has run."""
+        # No periodic retry and nothing is released: the request must start
+        # on its own submission.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(8)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            first = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:4]))
+            )
+            assert row_bits(first) == [0, 1, 2, 3]
+            assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
+
+            # 4 objects are held and the budget is 5.5: room for one more.
+            second = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec(
+                        keys[4:8],
+                        fetching_policy="whole_chunk",
+                        priority=PrefetchPriority.HIGH,
+                    )
+                ),
+            )
+            assert row_bits(second) == [0]
+            assert hit_counts(second) == (0, 1)
+            assert second is not None and second.found_cells is not None
+            assert second.found_cells[0].get_indices_list() == [0, 1, 2, 3]
+            assert l1_manager.get_prefetch_locked_bytes() == 5 * OBJECT_BYTES
+            assert_absent(l1_manager, keys[5:8])
+            assert_l2_unlocked(adapter)
+            assert l1_manager.get_staging_memory_usage() == 0
+            l1_manager.finish_read(keys[0:5])
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_high_priority_request_with_no_room_loads_nothing(self):
+        """With the budget used up, a HIGH request still finishes at once: it
+        keeps its L1 hits and loads nothing from L2."""
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        held, resident, in_l2 = (
+            [make_object_key(i) for i in range(4)],
+            [make_object_key(10)],
+            [make_object_key(11), make_object_key(12)],
+        )
+        store_keys_in_l2(adapter, held + in_l2, layout)
+        write_keys_to_l1(l1_manager, resident, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 4.5),
+        )
+        ctrl.start()
+        try:
+            assert row_bits(
+                wait_for_result(
+                    ctrl, ctrl.submit_prefetch_request(single_row_spec(held))
+                )
+            ) == [0, 1, 2, 3]
+
+            result = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec(
+                        resident + in_l2,
+                        fetching_policy="whole_chunk",
+                        priority=PrefetchPriority.HIGH,
+                    )
+                ),
+            )
+            assert row_bits(result) == [0]
+            assert hit_counts(result) == (1, 0)
+            assert result is not None and result.found_cells is not None
+            assert result.found_cells[0].get_indices_list() == [0, 1, 2]
+            assert_absent(l1_manager, in_l2)
+            assert_l2_unlocked(adapter)
+            l1_manager.finish_read(held + resident)
+            assert l1_manager.get_prefetch_locked_bytes() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_high_priority_whole_chunk_keeps_complete_leading_chunks(self):
+        """The cut is by chunk: a chunk whose rows do not all fit is dropped
+        in every row, and its L1 hit is released."""
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        held = [make_object_key(i) for i in range(100, 102)]
+        rows = [[make_object_key(i, kv_rank=rank) for i in range(3)] for rank in (0, 1)]
+        # Chunk 2 of rank 0 is already in L1; everything else is in L2.
+        in_l1 = [rows[0][2]]
+        store_keys_in_l2(adapter, held + rows[0][0:2] + rows[1], layout)
+        write_keys_to_l1(l1_manager, in_l1, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 6.5),
+        )
+        ctrl.start()
+        try:
+            assert row_bits(
+                wait_for_result(
+                    ctrl, ctrl.submit_prefetch_request(single_row_spec(held))
+                )
+            ) == [0, 1]
+
+            # 2 objects are held, the L1 hit makes 3: room for 3 more loads,
+            # i.e. chunk 0 (2 loads) but not chunk 1 (2 loads).
+            result = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    make_spec(
+                        [make_group(row) for row in rows],
+                        fetching_policy="whole_chunk",
+                        priority=PrefetchPriority.HIGH,
+                    )
+                ),
+            )
+            assert row_bits(result, 0) == [0] and row_bits(result, 1) == [0]
+            assert hit_counts(result) == (0, 2)
+            assert_absent(l1_manager, [rows[0][1], rows[1][1], rows[1][2]])
+            assert l1_manager.is_key_evictable(rows[0][2]) is True
+            assert_l2_unlocked(adapter)
+            l1_manager.finish_read(held + [rows[0][0], rows[1][0]])
+            assert l1_manager.get_prefetch_locked_bytes() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
 
     def test_high_priority_starts_ahead_of_waiting_normal_request(self):
         """A HIGH-priority request that fits starts while an earlier NORMAL

@@ -188,8 +188,11 @@ class LookupMixin:
         The caller polls ``query_prefetch_status(handle)`` then calls
         :meth:`_sparse_classify` with the found rows.
 
-        ``priority`` is ``HIGH`` when the prefix leg already admitted this
-        lookup.
+        ``matches`` are the chunks the request will reuse, non-overlapping
+        and in ``cur_st`` order: the prefetch loads every one that fits in
+        L1. ``priority`` is ``HIGH`` when the prefix leg already admitted this
+        lookup; the prefetch then starts at once and, when L1 is short of
+        space, loads the leading chunks only.
 
         Returns:
             The prefetch handle, per-hash object keys (one per blend read
@@ -622,9 +625,16 @@ class LookupMixin:
                     for c in candidates
                     if c.old_st != c.cur_st or (c.cur_st // chunk_size) not in retained
                 ]
-            # Prefix-filter only; the overlap dedup runs AFTER the prefetch,
-            # so the winner is chosen among chunks that can actually be fetched.
-            job.non_prefix = [c for c in candidates if c.cur_st >= prefix_tokens]
+            # Resolve to the chunks the request will reuse BEFORE the
+            # prefetch: matches overlap (a sub-sequence probe can return
+            # several times the prompt's chunks), and two that write the same
+            # request range cannot both scatter. Loading every candidate and
+            # choosing afterwards costs L1 space and L2 reads for chunks that
+            # are then dropped. Ascending cur_st, so a prefetch that runs
+            # short of L1 space keeps the leading chunks.
+            job.non_prefix = self._non_overlapping_after_prefix(
+                candidates, prefix_tokens
+            )
             if job.non_prefix:
                 resolved = self._resolve_cb_read_layouts(key.model_name, key.world_size)
                 if resolved is not None:
@@ -696,18 +706,9 @@ class LookupMixin:
                 job.avail_rows,
                 l1_owners=job.l1_owners,
             )
-            # Overlap dedup over the retrievable candidates; dropped
-            # candidates' keys are released by the retrieve's orphan sweep.
-            found = self._non_overlapping_after_prefix(
-                fetched, prefix_chunks * chunk_size
-            )
-            if len(found) != len(fetched):
-                logger.debug(
-                    "CB kept %d of %d retrievable matches after overlap dedup (req=%s)",
-                    len(found),
-                    len(fetched),
-                    rid,
-                )
+            # Already non-overlapping and in cur_st order (resolved before
+            # the prefetch).
+            found = fetched
         else:
             found = []
 
