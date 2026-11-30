@@ -224,6 +224,7 @@ def _make_connector() -> _Harness:
     connector._pending_writebacks = {}
     connector._queued_writebacks = []
     connector._writeback_supported = False
+    connector._attention_coverage = False
     connector._gpu_block_pool = None
     connector._delay_free_req_ids = set()
     connector._group_tokens_per_block = [TOKENS_PER_BLOCK]
