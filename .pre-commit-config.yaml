@@ -107,7 +107,7 @@ repos:
     #args: [--ignore-missing-imports]
     additional_dependencies:
       - tokenize-rt==6.1.0 # For better dynamic analysis performance
-      - msgspec[mypy]
+      - msgspec[mypy]==0.22.0
       - types-requests
       - types-PyYAML
       - types-aiofiles
