@@ -63,8 +63,8 @@ class GHACodecConfig:
     precond: bool = False
     num_threads: int = 8
     precond_seed: int = 42
-    MAGIC_QUANT: ClassVar[bytes] = b"GHA3"
-    MAGIC_QUANT_FUSED: ClassVar[bytes] = b"GHA4"
+    MAGIC_QUANT: ClassVar[bytes] = b"GHA5"
+    MAGIC_QUANT_FUSED: ClassVar[bytes] = b"GHA6"
     DTYPE_TO_CODE: ClassVar[dict[torch.dtype, int]] = {
         torch.float16: 0,
         torch.bfloat16: 1,
@@ -114,7 +114,7 @@ class GHACodecConfig:
 
     def rh_precond_tensors(self, size: int) -> tuple[torch.Tensor, torch.Tensor]:
         if size <= 0 or size & (size - 1):
-            raise ValueError(f"rh requires a power-of-2 transform length, got {size}")
+            raise ValueError(f"rh requires a power of 2 transform length, got {size}")
         signs, perm = self.get_pd_matrix(size)
         return (
             torch.as_tensor(signs, dtype=torch.float32).contiguous(),

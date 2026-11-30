@@ -753,14 +753,17 @@ class _GHACodec:
         method: str,
         per_head_scales: bool = False,
     ) -> int:
-        if per_head_scales:
-            return head_dim if method == "per_token" else tokens
+        """Length of the RH transform the native kernels run for this chunk.
+
+        per_channel rotates every token row along the channel axis (one native
+        unit of ``head_dim``), as per_token does with per-unit scales; per_token
+        without per-unit scales rotates the whole row and per_tensor the whole
+        plane.
+        """
+        if method == "per_channel" or (per_head_scales and method == "per_token"):
+            return head_dim
         if method == "per_token":
             return hidden
-        if method == "per_channel":
-            if hidden % head_dim:
-                raise ValueError("fused hidden size must divide by head_dim")
-            return tokens * (hidden // head_dim)
         return tokens * hidden
 
     def _normalize(self, tensor: torch.Tensor) -> _KVShape:
@@ -851,9 +854,10 @@ class _GHACodec:
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return the (signs, perm) P/D pair for the attention path, if any.
 
-        The transform length is the quantization chunk size of one layer plane
-        (same rule as the fused-K/V path). Serialize and deserialize must derive
-        it identically; the header's precond flag is only set when this applies.
+        The transform length follows the fused-K/V rule (per_channel: one
+        native unit row of ``head_dim``; per_token: the token row). Serialize
+        and deserialize must derive it identically; the header's precond flag
+        is only set when this applies.
         """
         if not (rh and precond):
             return None, None

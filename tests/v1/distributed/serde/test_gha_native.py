@@ -409,7 +409,7 @@ def test_fused_direct_matches_split_heads(device, dtype, qbit, rh, precond, asym
     exactly and stays within the per_channel accuracy bound."""
     native = _native(device)
     x = _data((_LAYERS, _TOKENS, _HEAD_NUM * _HEAD_DIM), dtype)
-    signs, perm = _precond(_TOKENS) if precond else (None, None)
+    signs, perm = _precond(_HEAD_DIM) if precond else (None, None)
     units = _LAYERS * _HEAD_NUM
     kwargs = _state_kwargs(qbit, "per_channel", rh, asym, signs, perm)
 
@@ -443,6 +443,46 @@ def test_fused_direct_matches_split_heads(device, dtype, qbit, rh, precond, asym
     assert (dst.float() - x.float()).abs().mean().item() < _MEAN_ERR[(qbit, False)]
 
 
+def _hadamard(n: int) -> torch.Tensor:
+    h = torch.ones(1, 1, dtype=torch.float64)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h / n**0.5
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("qbit", [4, 8])
+def test_per_channel_rh_rotates_along_the_channel_axis(device, qbit):
+    """per_channel + RH rotates every token row of a unit along head_dim
+    (y = H (x[perm] * signs)) and then takes plain per-channel statistics: the
+    codes equal those of RH-off quantization of the pre-rotated rows."""
+    native = _native(device)
+    x = _data((_LAYERS, _TOKENS, _HEAD_NUM * _HEAD_DIM), torch.float32)
+    signs, perm = _precond(_HEAD_DIM)
+    rows = x.view(_LAYERS, _TOKENS, _HEAD_NUM, _HEAD_DIM).double()
+    rotated = (rows[..., perm.long()] * signs.double()) @ _hadamard(_HEAD_DIM).T
+    rotated = rotated.reshape_as(x).float()
+
+    with_rh = bytes(_direct(native, x, qbit, True, True, signs, perm))
+    pre_rotated = bytes(_direct(native, rotated, qbit, False, True, None, None))
+    assert len(with_rh) == len(pre_rotated)
+    _, q_rh = _split_state_payload(with_rh)
+    _, q_ref = _split_state_payload(pre_rotated)
+    # The kernels' float rotation may round a few codes differently.
+    assert (_q(q_rh) != _q(q_ref)).float().mean().item() < 1e-2
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_per_channel_rh_table_length_is_head_dim(device):
+    """The per_channel RH preconditioner covers one row of head_dim; a
+    token-length table (the old token-axis rotation) is rejected."""
+    native = _native(device)
+    x = _data((_LAYERS, _TOKENS, _HEAD_NUM * _HEAD_DIM))
+    signs, perm = _precond(_TOKENS)
+    with pytest.raises(ValueError, match="RH transform length"):
+        _direct(native, x, 4, True, True, signs, perm)
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 def test_fused_direct_buffer_contract(device):
     """``out=`` writes exactly the returned bytes and nothing past them,
@@ -450,7 +490,7 @@ def test_fused_direct_buffer_contract(device):
     ignored on decode and a truncated payload is rejected."""
     native = _native(device)
     x = _data((_LAYERS, _TOKENS, _HEAD_NUM * _HEAD_DIM))
-    signs, perm = _precond(_TOKENS)
+    signs, perm = _precond(_HEAD_DIM)
     expected = bytes(_direct(native, x, 4, True, True, signs, perm))
 
     out = torch.full((len(expected) + 77,), 0xAB, dtype=torch.uint8)
@@ -624,9 +664,9 @@ def test_avx512_split_chunk_matches_avx2(dtype, qbit, scaling):
     build decodes the other's payload: L2 data written on an AVX-512 host may
     be read on an AVX2 host and vice versa."""
     x = _data((2, _LAYERS, _TOKENS, _HIDDEN), dtype)
-    # The RH transform runs over the hidden axis for per_token and over the
-    # tokens for per_channel; the preconditioner must match that length.
-    signs, perm = _precond(_TOKENS if scaling == "per_channel" else _HIDDEN)
+    # The RH transform runs along the channel axis (the hidden axis of a split
+    # plane) for both scalings; the preconditioner must match that length.
+    signs, perm = _precond(_HIDDEN)
     args = (qbit, scaling, True, True, signs, perm)
     ref = _encode_chunk(gha_quant, x, *args)
     got = _encode_chunk(gha_quant_avx512, x, *args)
@@ -668,7 +708,7 @@ def test_avx512_fused_direct_matches_avx2(dtype, qbit, rh, precond):
     """The AVX-512 build encodes fused chunks like the AVX2 build, and each
     build decodes the other's payload."""
     x = _data((_LAYERS, _TOKENS, _HEAD_NUM * _HEAD_DIM), dtype)
-    signs, perm = _precond(_TOKENS) if precond else (None, None)
+    signs, perm = _precond(_HEAD_DIM) if precond else (None, None)
     units = _LAYERS * _HEAD_NUM
     ref = bytes(_direct(gha_quant, x, qbit, rh, True, signs, perm))
     got = bytes(_direct(gha_quant_avx512, x, qbit, rh, True, signs, perm))

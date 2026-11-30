@@ -67,15 +67,19 @@ void attach_precond(quantization_args& args, int64_t plane_numel,
           "element count is not divisible by the number of quantization "
           "chunks (check blocks_num/block_size/head_dim/num_layers)");
     }
-    const int64_t transform_len = plane_numel / chunks;
+    // per_channel rotates along head_dim (the channel axis); the other
+    // methods rotate each quantization chunk.
+    const int64_t transform_len = args.scaling_method == "per_channel"
+                                      ? static_cast<int64_t>(args.head_dim)
+                                      : plane_numel / chunks;
     if (has_signs && signs_t.numel() != transform_len) {
       throw std::invalid_argument(
-          "signs length must equal the quantization chunk size");
+          "signs length must equal the RH transform length");
     }
     if (has_perm) {
       if (perm_t.numel() != transform_len) {
         throw std::invalid_argument(
-            "perm length must equal the quantization chunk size");
+            "perm length must equal the RH transform length");
       }
       const int32_t* perm = perm_t.data_ptr<int32_t>();
       for (int64_t i = 0; i < transform_len; ++i) {
@@ -1343,7 +1347,9 @@ pybind11::object gha_serialize_fused_chunk_direct_py(
   params.asym = asym;
   params.num_threads = num_threads;
 
-  const int64_t transform_len = tokens;
+  // The Hadamard always runs along the channel axis (one token row of
+  // head_dim).
+  const int64_t transform_len = head_dim;
   if (rh && (transform_len & (transform_len - 1)) != 0) {
     throw std::invalid_argument(
         "rh (Hadamard) requires the transform length to be a power of 2");
@@ -1530,7 +1536,9 @@ void gha_dequantize_fused_chunk_direct_py(
   params.asym = asym;
   params.num_threads = num_threads;
 
-  const int64_t transform_len = tokens;
+  // The Hadamard always runs along the channel axis (one token row of
+  // head_dim).
+  const int64_t transform_len = head_dim;
   if (rh && (transform_len & (transform_len - 1)) != 0) {
     throw std::invalid_argument(
         "rh (Hadamard) requires the transform length to be a power of 2");
