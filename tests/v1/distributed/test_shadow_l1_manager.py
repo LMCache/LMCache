@@ -2,7 +2,7 @@
 """Shadow L1: staging placeholders a borrower binds, without owning any payload."""
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import cast
 from unittest.mock import MagicMock
 import time
@@ -74,7 +74,7 @@ class _Read:
     def __init__(self) -> None:
         self.started: list[tuple[int, int]] = []
 
-    def read_many(self, region_id: int, targets: list) -> "_Read":
+    def read_many(self, region_id: int, targets: Sequence) -> "_Read":
         self.started.extend((region_id, offset) for _, offset in targets)
         return self
 

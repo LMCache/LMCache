@@ -2,7 +2,7 @@
 """A borrowing peer adapter over an in-memory fake owner (``borrowing_mock``)."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Optional, cast
 from unittest.mock import MagicMock, patch
 import threading
@@ -75,7 +75,7 @@ class _DoneRead:
 class _DoneReader:
     """Reads the fake owner's bytes; every read has already landed."""
 
-    def read_many(self, region_id: int, targets: list) -> _DoneRead:
+    def read_many(self, region_id: int, targets: Sequence) -> _DoneRead:
         return _DoneRead()
 
 
