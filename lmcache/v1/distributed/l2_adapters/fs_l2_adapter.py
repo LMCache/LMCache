@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Optional, Union
 import asyncio
 import ctypes
 import errno
-import hashlib
 import os
 import threading
 
@@ -42,7 +41,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.distributed.key_codec import decode_fs_filename, encode_fs_filename
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -159,40 +158,6 @@ async def _async_readinto_full(
             break
         total += n
     return total
-
-
-#: NAME_MAX is bytes, not characters, and the legacy key encoding reaches it
-#: once a long model path, a real 32-byte chunk hash, a salt and identity tags
-#: meet. Such a key still has to be storable, so it gets a digest name.
-_NAME_MAX_BYTES = 255
-_LONG_NAME_PREFIX = "l-"
-
-
-def _object_key_to_filename(key: ObjectKey) -> str:
-    """Return the filename shared by Python and native FS.
-
-    A name that would exceed ``NAME_MAX`` is replaced by a digest, because the
-    key encoding is reversible only while it fits: a 32-byte hash costs 64 hex
-    characters, and the salt plus identity tags can push a previously valid
-    path over the limit. The digest keeps key -> path deterministic for
-    store/load/delete; :func:`_filename_to_object_key` returns ``None`` for
-    those names, so directory-wide tooling must use the key, not the name.
-    """
-    name = encode_fs_filename(key)
-    if len(name.encode()) <= _NAME_MAX_BYTES:
-        return name
-    digest = hashlib.sha256(name.encode()).hexdigest()
-    return f"{_LONG_NAME_PREFIX}{digest}.data"
-
-
-def _filename_to_object_key(
-    filename: str,
-) -> Optional[ObjectKey]:
-    """Recover an ObjectKey, or return None for a foreign/invalid filename."""
-    try:
-        return decode_fs_filename(filename)
-    except ValueError:
-        return None
 
 
 class FSL2AdapterConfig(L2AdapterConfigBase):
@@ -544,7 +509,7 @@ class FSL2Adapter(L2AdapterInterface):
         return tid
 
     def _key_to_path(self, key: ObjectKey) -> Path:
-        return self._base_path / _object_key_to_filename(key)
+        return self._base_path / encode_fs_filename(key)
 
     async def _key_exists_on_disk(
         self,
@@ -567,7 +532,7 @@ class FSL2Adapter(L2AdapterInterface):
         ``FSConnector._get_file_and_tmp_path``).  Otherwise a
         ``.tmp`` suffix is used.
         """
-        fname = _object_key_to_filename(key)
+        fname = encode_fs_filename(key)
         final = self._base_path / fname
         if self._relative_tmp_dir is not None:
             tmp = self._base_path / self._relative_tmp_dir / fname

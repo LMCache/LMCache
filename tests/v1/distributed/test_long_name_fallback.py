@@ -16,8 +16,10 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
-from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_storage_key
-from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import _object_key_to_filename
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_storage_key,
+)
 
 
 def _long_key() -> ObjectKey:
@@ -68,7 +70,7 @@ def test_native_and_python_pick_the_same_digest(tmp_path: Path) -> None:
     native = subprocess.check_output(
         [str(executable), encode_storage_key(key)], text=True
     ).strip()
-    python = _object_key_to_filename(key)
+    python = encode_fs_filename(key)
 
     assert native == python
     assert len(native.encode()) <= 255
@@ -89,7 +91,7 @@ def test_a_normal_name_is_still_the_legacy_encoding(tmp_path: Path) -> None:
     ).strip()
 
     assert native == encode_fs_filename(key)
-    assert native == _object_key_to_filename(key)
+    assert native == encode_fs_filename(key)
 
 
 def test_sharding_keeps_the_same_digest(tmp_path: Path) -> None:
@@ -100,7 +102,7 @@ def test_sharding_keeps_the_same_digest(tmp_path: Path) -> None:
     native = subprocess.check_output(
         [str(executable), encode_storage_key(key), "shard"], text=True
     ).strip()
-    digest = _object_key_to_filename(key)
+    digest = encode_fs_filename(key)
     chunk_hex = key.chunk_hash.hex()
 
     assert native == f"{chunk_hex[:2]}/{chunk_hex[2:4]}/{digest}"
@@ -124,5 +126,5 @@ def test_a_non_ascii_model_hashes_the_same_bytes(tmp_path: Path) -> None:
         [str(executable), encode_storage_key(key)], text=True
     ).strip()
 
-    assert native == _object_key_to_filename(key)
+    assert native == encode_fs_filename(key)
     assert native.startswith("l-")

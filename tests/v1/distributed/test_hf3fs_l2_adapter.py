@@ -39,9 +39,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
-    _object_key_to_filename,
-)
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.hf3fs_l2_adapter import Hf3fsL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     _object_key_to_string,
@@ -234,7 +232,7 @@ def _wait_for_load(adapter, timeout: float = 10.0):
 def _sharded_path(base_path: Path, key: ObjectKey) -> Path:
     """Expected on-disk path of ``key`` under the two-level shard layout."""
     chunk_hex = key.chunk_hash.hex()
-    return base_path / chunk_hex[:2] / chunk_hex[2:4] / _object_key_to_filename(key)
+    return base_path / chunk_hex[:2] / chunk_hex[2:4] / encode_fs_filename(key)
 
 
 def _make_client(
@@ -830,7 +828,7 @@ class TestHf3fsNativeConnector:
         client.submit_batch_get([key], [memoryview(result)])
         assert _wait_for_completions(client)[0][3] == [True]
         assert bytes(result) in payloads
-        path = Path(base_path) / _object_key_to_filename(object_key)
+        path = Path(base_path) / encode_fs_filename(object_key)
         assert list(Path(base_path).iterdir()) == [path]
 
     def test_single_put_get_roundtrip(self, hf3fs_native_client):
@@ -1152,7 +1150,7 @@ class TestHf3fsNativeConnector:
             filename encoding. Files are written straight into each path
             (bypassing hash-based placement) so the constructor scan must
             discover them in every base_path."""
-            (directory / _object_key_to_filename(key)).write_bytes(b"\x00")
+            (directory / encode_fs_filename(key)).write_bytes(b"\x00")
 
         mp = Path(_HF3FS_MOUNT_POINT)
         n_paths = 5
@@ -1249,7 +1247,7 @@ class TestHf3fsShardDirs:
             assert _wait_for_completions(client)[0][1]
             shard = base / "ab" / "cd"
             assert sorted(p.name for p in shard.iterdir()) == sorted(
-                _object_key_to_filename(k) for k in object_keys
+                encode_fs_filename(k) for k in object_keys
             )
         finally:
             client.close()
