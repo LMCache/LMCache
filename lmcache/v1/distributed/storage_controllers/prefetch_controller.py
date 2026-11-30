@@ -1223,10 +1223,6 @@ class PrefetchController(StorageControllerInterface):
         regardless, so a request that can never fit does not block the
         queue.
 
-        ``spec.held_bytes`` are left out of the prefetch-locked bytes: the
-        request's own lookup keeps them locked until it has run, so waiting
-        for them would deadlock.
-
         Args:
             spec: The request at the head of the pending queue.
 
