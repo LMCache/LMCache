@@ -525,6 +525,60 @@ def _store_tails(
     return [meta for meta, _block_ids in stores]
 
 
+def test_writeback_waits_for_async_load_recovery_before_pinning_source():
+    """An allocated external claim is not committed regenerated KV."""
+    from vllm import SamplingParams
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.request import Request
+
+    request = Request(
+        request_id="pending-load",
+        prompt_token_ids=list(range(3 * CHUNK)),
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+    )
+    pool = BlockPool(8, enable_caching=False, hash_block_size=CHUNK)
+    blocks = pool.get_new_blocks(3)
+    tracker = LMCacheMPRequestTracker(request)
+    tracker.append_block_ids((list(b.block_id for b in blocks),))
+    tracker.writeback.observe(CHUNK, 2 * CHUNK)
+    connector, adapter = _connector(0)
+    adapter.world_size = 1
+    connector._writeback_supported = connector._can_store = True
+    connector._gpu_block_pool = pool
+    connector._group_tokens_per_block = [CHUNK]
+    connector._pending_writebacks = {}
+    connector._queued_writebacks = []
+
+    # Async allocation advances the external claim before delivery has been
+    # judged. Failure bookkeeping can arrive before the terminal report.
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    request.num_computed_tokens = 3 * CHUNK
+    connector._queue_recomputed_writebacks(tracker)
+    assert not connector._queued_writebacks
+    assert not connector._pending_writebacks
+    assert blocks[1].ref_cnt == 1
+
+    # Rewinding and scheduling the repair still does not commit its writes.
+    request.status = RequestStatus.RUNNING
+    request.num_computed_tokens = 2 * CHUNK
+    request.num_in_flight_tokens = CHUNK
+    connector._queue_recomputed_writebacks(tracker)
+    assert not connector._queued_writebacks
+    assert blocks[1].ref_cnt == 1
+
+    request.num_in_flight_tokens = 0
+    connector._queue_recomputed_writebacks(tracker)
+    (store,) = connector._queued_writebacks
+    assert (store.op.start, store.op.end) == (CHUNK, 2 * CHUNK)
+    assert store.op.flat_block_ids == [blocks[1].block_id]
+    assert blocks[1].ref_cnt == 2
+    connector._complete_recomputed_writebacks(
+        {store.request_configs["recomputed_writeback_id"]: True}
+    )
+    assert blocks[1].ref_cnt == 1
+
+
 def test_hybrid_writeback_targets_only_attention_after_block_adoption():
     tracker = _tracker()
     tracker.writeback.observe(CHUNK, 2 * CHUNK, group_id=0)
