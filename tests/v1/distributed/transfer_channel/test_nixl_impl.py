@@ -440,62 +440,47 @@ def nixl_logs() -> Iterator[list[logging.LogRecord]]:
         lg.removeHandler(handler)
 
 
-def _peer_lines(records: list[logging.LogRecord], peer_url: str) -> list:
-    return [
-        r for r in records if "peer" in r.getMessage() and peer_url in r.getMessage()
-    ]
+def _transport_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.getMessage().startswith("NIXL transfer channel:")]
 
 
-def test_new_peer_logs_expected_transport_once_on_each_side(fresh_contexts, nixl_logs):
-    ctx_a, _, ctx_b, _ = fresh_contexts
-    expected = "RDMA" if check_ucx_rdma(os.environ).rdma_usable else "TCP"
+def _make_context() -> tuple[NixlTransferChannelContext, torch.Tensor]:
+    """A context and its L1 buffer; keep the buffer alive while the context is."""
+    buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    url = _next_url()
+    ctx = NixlTransferChannelContext(
+        L1MemoryDesc(ptr=buf.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
+        listen_url=url,
+        advertise_url=url,
+    )
+    return ctx, buf
 
-    ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
-    ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
 
-    for peer_url in (ctx_b.advertise_url, ctx_a.advertise_url):
-        lines = _peer_lines(nixl_logs, peer_url)
-        assert len(lines) == 1
-        assert lines[0].levelno == logging.INFO
-        assert expected in lines[0].getMessage()
+def test_startup_logs_the_expected_transport_once(nixl_logs):
+    status = check_ucx_rdma(os.environ)
+    fallback = bool(status.rdma_devices) and not status.rdma_usable
+
+    ctx, _buf = _make_context()
+    try:
+        (line,) = _transport_lines(nixl_logs)
+        assert line.levelno == (logging.WARNING if fallback else logging.INFO)
+    finally:
+        ctx.close()
 
 
 @pytest.mark.skipif(
     not check_ucx_rdma(os.environ).rdma_usable,
     reason="needs a host where UCX can use RDMA",
 )
-def test_peer_without_rdma_is_reported_as_tcp_with_a_warning(monkeypatch, nixl_logs):
-    buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
-    buf_b = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
-    url_a, url_b = _next_url(), _next_url()
-    ctx_a = NixlTransferChannelContext(
-        L1MemoryDesc(ptr=buf_a.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
-        listen_url=url_a,
-        advertise_url=url_a,
-    )
-    # B's UCX reads this when B's agent is created, so only B loses RDMA.
+def test_tcp_only_settings_warn_at_startup(monkeypatch, nixl_logs):
+    # UCX reads this when the agent is created.
     monkeypatch.setenv("UCX_TLS", "tcp,self,cuda_copy")
-    ctx_b = NixlTransferChannelContext(
-        L1MemoryDesc(ptr=buf_b.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
-        listen_url=url_b,
-        advertise_url=url_b,
-    )
+
+    ctx, _buf = _make_context()
     try:
-        startup_warnings = [
-            r
-            for r in nixl_logs
-            if r.levelno == logging.WARNING and "UCX_TLS" in r.getMessage()
-        ]
-        assert len(startup_warnings) == 1
-
-        ctx_a.get_transfer_channel_client(url_b)
-
-        (a_about_b,) = _peer_lines(nixl_logs, url_b)
-        assert a_about_b.levelno == logging.WARNING
-        assert "TCP" in a_about_b.getMessage()
-        (b_about_a,) = _peer_lines(nixl_logs, url_a)
-        assert b_about_a.levelno == logging.INFO
-        assert "TCP" in b_about_a.getMessage()
+        (line,) = _transport_lines(nixl_logs)
+        assert line.levelno == logging.WARNING
+        assert "UCX_TLS" in line.getMessage()
+        assert "TCP" in line.getMessage()
     finally:
-        ctx_a.close()
-        ctx_b.close()
+        ctx.close()

@@ -214,12 +214,9 @@ points:
   devices under `/sys/class/infiniband`, `UCX_TLS`, `UCX_NET_DEVICES`, access to
   `/dev/infiniband/uverbs*`, and the port states. If RDMA is usable it logs
   INFO; if RDMA devices exist but none is usable it logs one WARNING with the
-  cause. Each side sends the result as the optional `rdma_usable` field of
-  `MemRegReq` / `MemRegResp` (`None` = not reported, so older peers still
-  decode). `register_client` logs one line per new peer with the expected
-  network transport: RDMA only when both sides can use it. It is a WARNING when
-  this node can use RDMA and the peer reports it cannot. This is a prediction
-  from configuration, not UCX's choice; `UCX_PROTO_INFO=y` prints the latter.
+  cause. Nothing is sent to peers and the data path is unchanged. This is a
+  prediction from configuration, not UCX's choice; `UCX_PROTO_INFO=y` prints
+  the latter.
 
 ## Extending: add a new transfer channel implementation
 
