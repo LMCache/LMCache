@@ -80,7 +80,7 @@ def test_lazy_cuda_staging_preserves_stream_order(
         staging = torch.full((chunk_bytes,), 17, dtype=torch.uint8, device="cuda")
         previous_batch = torch.empty_like(staging)
         previous_batch.copy_(staging)
-        host.fill_(51)
+        host.fill_(0 if direction == TransferDirection.D2H else 51)
         torch.cuda._sleep(1)
         torch.cuda.synchronize()
 
