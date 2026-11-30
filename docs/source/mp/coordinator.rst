@@ -1128,6 +1128,19 @@ below.
       ]
     }
 
+**Request body** (chunk-hash form; omit ``world_size`` to match every world
+size):
+
+.. code-block:: json
+
+    {
+      "chunk_hashes": ["aa12..."],
+      "model_name": "meta-llama/Llama-3.1-8B-Instruct",
+      "world_size": 1,
+      "cache_salt": "",
+      "tags": {"adapter_revision": "abc123"}
+    }
+
 **Response** (``200 OK``):
 
 .. code-block:: json
@@ -1727,6 +1740,19 @@ sequence returns ``status`` ``"noop"``.
             "force": false
         }'
     # -> {"instance_id": "server-1", "requested": 12, "affected": 24, "skipped": 0, "status": "deleted"}
+
+    # Chunk-hash form: one mid-prompt chunk, every stored copy in any world size.
+    curl -s -X POST http://localhost:9300/cache/delete \
+        -H 'Content-Type: application/json' \
+        -d '{
+            "instance_id": "server-1",
+            "chunk_hashes": ["aa12..."],
+            "model_name": "Qwen/Qwen3-8B",
+            "cache_salt": "user-a",
+            "tags": {"adapter_revision": "abc123"},
+            "tier": "all"
+        }'
+    # -> {"instance_id": "server-1", "requested": 1, "affected": 2, "skipped": 0, "status": "deleted"}
 
 Fleet memory
 ------------

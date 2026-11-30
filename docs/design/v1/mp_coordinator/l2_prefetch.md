@@ -45,6 +45,34 @@ reactively and releases nothing; see the warm-prefetch endpoint reference in
 lifecycle. There is no background polling on either side: the submit and
 status calls are quick and the client drives completion on demand.
 
+## Request body
+
+Exactly one of three forms. Tokens form, from position 0:
+
+```json
+{"instance_id": "server-1", "model_name": "Qwen/Qwen3-8B", "world_size": 1,
+ "token_ids": [101, 102, 103], "cache_salt": "user-a"}
+```
+
+Keys form, one key per chunk (as `GET /directory/keys` returns it):
+
+```json
+{"instance_id": "server-1",
+ "keys": [{"chunk_hash_hex": "aa12...", "model_name": "Qwen/Qwen3-8B",
+           "kv_rank": 16777472, "object_group_id": 0, "cache_salt": "user-a"}]}
+```
+
+Chunk-hash form, the setup stated once. `world_size` is required here (unlike
+pin, unpin and delete), since the server loads one layout:
+
+```json
+{"instance_id": "server-1", "chunk_hashes": ["aa12..."],
+ "model_name": "Qwen/Qwen3-8B", "world_size": 1, "cache_salt": "user-a"}
+```
+
+The coordinator forwards the chunk-hash form as the keys form: one rank-0,
+group-0 key per distinct hash.
+
 ## Components
 
 - **`schemas.py`** — `PrefetchRequest {instance_id, keys | model_name,
