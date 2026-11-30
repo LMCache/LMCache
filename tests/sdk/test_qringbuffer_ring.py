@@ -159,7 +159,7 @@ def test_get_tensor_prefers_the_first_matching_name() -> None:
 def _attention_spec() -> object:
     """Build an attention spec for layer selection across vLLM versions."""
     kv_iface = pytest.importorskip("vllm.v1.kv_cache_interface")
-    return kv_iface.AttentionSpec(
+    return kv_iface.FullAttentionSpec(
         block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16
     )
 
