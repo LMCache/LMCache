@@ -97,7 +97,10 @@ class NvmeDmaEngine:
         A missing object on retrieve raises ValueError. A failed I/O raises
         RuntimeError after cleanup of the accepted slots.
         """
-        if not isinstance(cache_context, SlotStreamContext):
+        if (
+            not isinstance(cache_context, SlotStreamContext)
+            or not cache_context.slot_streams_enabled
+        ):
             return False
         chunk_size = cache_context.lmcache_tokens_per_chunk
         start, end = chunk_range

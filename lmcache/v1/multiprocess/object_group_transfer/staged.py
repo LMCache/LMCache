@@ -21,16 +21,15 @@ from lmcache.v1.mp_observability.event_bus import (
     is_observability_enabled,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    OverlappedStager,
     TransferEngine,
-    get_nvme_dma_engine,
-    stage,
+    get_engine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.platform.base.slot_streams import SlotStreamContext
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -357,7 +356,7 @@ def run_staged_loop(
     block_ids_host: Sequence[Sequence[int]] = (),
     chunk_range: tuple[int, int] | None = None,
 ) -> None:
-    """Stage and transfer chunks one batch at a time, with any engine.
+    """Offer a run to the engine for overlap, then stage ordered batches if needed.
 
     Args:
         cache_context: Cache context of the KV cache.
@@ -395,11 +394,8 @@ def run_staged_loop(
     start_chunk, end_chunk = resolve_chunk_range(
         len(memory_objs), chunk_range, num_objects_to_skip
     )
-    if (
-        engine is TransferEngine.NVME_DMA
-        and isinstance(cache_context, SlotStreamContext)
-        and cache_context.slot_streams_enabled
-    ):
+    engine_impl = get_engine(engine)
+    if isinstance(engine_impl, OverlappedStager):
 
         def launch_kernels(index: int, skip: int, slot: int) -> None:
             _launch_batch_kernels(
@@ -413,7 +409,7 @@ def run_staged_loop(
                 slot,
             )
 
-        if get_nvme_dma_engine().stage_overlapped(
+        if engine_impl.stage_overlapped(
             cache_context,
             memory_objs,
             object_group_id,
@@ -464,7 +460,7 @@ def run_staged_loop(
         ]
 
         if is_h2d:
-            stage(engine, staged_objs, staged_buffers, direction)
+            engine_impl.stage(staged_objs, staged_buffers, direction)
 
         _launch_batch_kernels(
             cache_context,
@@ -477,4 +473,4 @@ def run_staged_loop(
         )
 
         if not is_h2d:
-            stage(engine, staged_objs, staged_buffers, direction)
+            engine_impl.stage(staged_objs, staged_buffers, direction)

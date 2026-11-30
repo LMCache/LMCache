@@ -8,8 +8,8 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 |---|---|
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
-| `staged.py` | Block-ID slicing, kernel launches and scatter destination checks. Offers aligned NVMe runs a slot-local kernel callback before using the ordered batch loop. |
-| `engines.py` | Engine selection and registry, consecutive same-engine runs, ordered `stage` dispatch, and access to the NVMe engine. |
+| `staged.py` | Block-ID slicing, kernel launches and scatter destination checks. Offers the selected engine a full-chunk run when it implements the overlap capability. |
+| `engines.py` | Engine selection and registry, consecutive same-engine runs, ordered staging and the optional `OverlappedStager` protocol. |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
 | `nvme_dma.py` | Ordered slab reads/writes and the optional full-chunk FIFO scheduler, including slot ownership and completion checks. |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError` |
@@ -27,10 +27,17 @@ Every engine implements `DMAEngine.stage(objects, buffers, direction)` for
 ordered transfers. On retrieve the caller queues its kernels after staging.
 On store it queues them first. Partial chunks use this contract too.
 
-Eligible full-chunk NVMe runs use `NvmeDmaEngine.stage_overlapped`. The
-staged caller supplies the absolute chunk range, a kernel callback for one
-object in one slot, and a check for aliased scatter destinations. The NVMe
-engine owns the slab lease, slot streams, cuFile submissions and byte checks.
+For a full-chunk run, the staged loop looks up the engine with `get_engine`.
+An engine implementing `OverlappedStager.stage_overlapped` receives the
+absolute chunk range, a callback to launch kernels for one object in one
+slot, and a lazy check for aliased scatter destinations. Returning true
+completes the run. Returning false must leave it untouched so the loop
+can use ordered staging. Engines implementing only `stage` go straight
+to the ordered loop.
+
+`NvmeDmaEngine` implements this capability. It checks whether the context
+has enabled slot streams and owns the slab lease, cuFile submissions and
+byte checks.
 
 Concurrency zero selects the ordered path. Overlap requires a slot-capable
 context, an aligned buffer plan and one cuFile slab owner for the run.
@@ -104,7 +111,7 @@ flowchart TD
     G1 -->|no| G2
     G2 -->|yes| GP
     G2 -->|no| L
-    L -->|eligible NVMe| F
+    L -->|engine accepts overlap| F
     F --> E
     L -->|ordered| ST
     ST --> K
@@ -302,7 +309,7 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   and the unimplemented NIC engine (CPU-backed tests).
 - `tests/v1/multiprocess/test_staged_loop.py`: the per-batch loop's chunk
   range, block-id slices, skipped chunks, missing objects and the order of
-  staging and kernels (CPU only, fakes).
+  staging and kernels, including a peer engine accepting or declining overlap (CPU only, fakes).
 - `tests/v1/multiprocess/test_direct_copy_planner_gpu.py`: a group split
   across engines gives the same bytes as one engine moving it whole, with
   the skipped prefix in a direct or a staged run and host runs on the

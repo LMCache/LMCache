@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Transfer engines: which one moves an object, decided from its L1 type.
 
-An engine only moves bytes between objects and staging regions; what the
-regions hold (a full chunk, an unfull chunk) is the caller's business.
+Ordered staging moves bytes between objects and staging regions. Engines can
+also implement overlapped staging for full-chunk runs.
 """
 
 # Standard
-from typing import Protocol, Sequence, cast
+from collections.abc import Callable, Sequence
+from typing import Protocol, runtime_checkable
 import enum
 
 # Third Party
@@ -21,6 +22,7 @@ from lmcache.v1.memory_management import (
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -55,8 +57,8 @@ def select_engine(memory_obj: MemoryObj) -> TransferEngine:
 class DMAEngine(Protocol):
     """What every transfer engine implements.
 
-    An engine only moves bytes between objects and staging regions; it
-    knows nothing about chunks, block ids or kernels.
+    Ordered staging moves bytes between objects and staging regions.
+    The caller queues the corresponding kernel launches.
     """
 
     def stage(
@@ -75,6 +77,32 @@ class DMAEngine(Protocol):
         ...
 
 
+@runtime_checkable
+class OverlappedStager(Protocol):
+    """Optional engine operation for a full-chunk run."""
+
+    def stage_overlapped(
+        self,
+        cache_context: BaseCacheContext,
+        memory_objs: Sequence[MemoryObj | None],
+        object_group_id: int,
+        chunk_range: tuple[int, int],
+        skip_first_n_tokens: int,
+        direction: "lmcache_native.TransferDirection",
+        *,
+        launch_kernels: Callable[[int, int, int], None],
+        scatter_is_order_free: Callable[[], bool],
+    ) -> bool:
+        """Handle the run, or return False before submitting any work.
+
+        The caller supplies an absolute chunk range and a kernel callback
+        taking (absolute object index, tokens to skip, staging slot).
+        An engine reordering scatters must first check scatter_is_order_free().
+        Errors after submission propagate to the caller without an ordered retry.
+        """
+        ...
+
+
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
@@ -82,9 +110,9 @@ _ENGINES: dict[TransferEngine, DMAEngine] = {
 }
 
 
-def get_nvme_dma_engine() -> NvmeDmaEngine:
-    """Return the registered NVMe engine for its optional full-chunk operation."""
-    return cast(NvmeDmaEngine, _ENGINES[TransferEngine.NVME_DMA])
+def get_engine(engine: TransferEngine) -> DMAEngine:
+    """Return the registered implementation for this transfer engine."""
+    return _ENGINES[engine]
 
 
 def stage(
@@ -108,7 +136,7 @@ def stage(
         ValueError: If a host-memory object and its region differ in size.
         NotImplementedError: If an object is owned by a peer.
     """
-    _ENGINES[engine].stage(memory_objs, buffers, direction)
+    get_engine(engine).stage(memory_objs, buffers, direction)
 
 
 def split_into_runs(

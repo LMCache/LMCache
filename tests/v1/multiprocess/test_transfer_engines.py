@@ -280,3 +280,26 @@ def test_disabled_owner_declines_before_second_object_and_scatter_check(monkeypa
         scatter_is_order_free=pytest.fail,
     )
     slab.transfer_async.assert_not_called()
+
+
+def test_disabled_slot_context_declines_before_owner_lookup():
+    # First Party
+    from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+    from lmcache.v1.platform.devices.cuda.cache_context import GPUCacheContext
+
+    cc = MagicMock(spec=GPUCacheContext, slot_streams_enabled=False)
+    cc.lmcache_tokens_per_chunk = 16
+    obj = _storage()
+    obj.get_l1_manager.side_effect = AssertionError(
+        "looked up owner with slots disabled"
+    )
+    assert not NvmeDmaEngine().stage_overlapped(
+        cc,
+        [obj],
+        0,
+        (0, 1),
+        0,
+        lmcache_native.TransferDirection.H2D,
+        launch_kernels=pytest.fail,
+        scatter_is_order_free=pytest.fail,
+    )

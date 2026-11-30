@@ -12,9 +12,14 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer import staged
+from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer import (
+    staged,
+    transfer_kv_per_object_group,
+)
 from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
+from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     resolve_chunk_range,
 )
@@ -53,7 +58,7 @@ def harness(monkeypatch):
     ops = MagicMock()
     ops.multi_layer_block_kv_transfer.side_effect = fake_kernel
     monkeypatch.setattr(staged, "device_ops", ops)
-    monkeypatch.setattr(staged, "stage", fake_stage)
+    monkeypatch.setattr(NvmeDmaEngine, "stage", fake_stage)
     return cc, log
 
 
@@ -78,6 +83,58 @@ def _run(cc, objs, direction, skip_first_n_tokens=0, chunk_range=None) -> None:
         engine=TransferEngine.NVME_DMA,
         chunk_range=chunk_range,
     )
+
+
+@pytest.mark.parametrize("aliased", [False, True])
+def test_peer_engine_can_accept_or_decline_overlap(harness, monkeypatch, aliased):
+    cc, log = harness
+    peers = [MagicMock(spec=BorrowedMemoryObj) for _ in range(2)]
+    ids = list(range(2 * BLOCKS_PER_CHUNK))
+    if aliased:
+        ids[-1] = ids[-2]
+
+    def overlap(
+        self,
+        context,
+        objects,
+        group,
+        chunk_range,
+        skip,
+        direction,
+        *,
+        launch_kernels,
+        scatter_is_order_free,
+    ):
+        first, end = chunk_range
+        log.append(("offer", first, end))
+        if not scatter_is_order_free():
+            return False
+        launch_kernels(end - 1, skip - CHUNK, 1)
+        return True
+
+    monkeypatch.setattr(NicDmaEngine, "stage_overlapped", overlap, raising=False)
+
+    def transfer():
+        transfer_kv_per_object_group(
+            cc,
+            [torch.tensor(ids)],
+            peers,
+            0,
+            SLOTS,
+            CHUNK + BLOCK,
+            H2D,
+            transfer_key="peer",
+            block_ids_host=[ids],
+        )
+
+    if aliased:
+        with pytest.raises(NotImplementedError):
+            transfer()
+        assert log == [("offer", 0, 2)]
+    else:
+        transfer()
+        assert log == [("offer", 0, 2), ("kernel", ids[BLOCKS_PER_CHUNK:], 1)]
+        cc.get_temp_kernel_group_buffer.assert_called_once_with(1, 0)
 
 
 def test_retrieve_stages_each_batch_before_its_kernel(harness):
