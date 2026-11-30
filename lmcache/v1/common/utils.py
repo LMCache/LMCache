@@ -7,7 +7,7 @@
 # callers keep working unchanged.
 # mypy: disable-error-code="union-attr,call-overload"
 # Standard
-from collections.abc import Hashable, Sequence
+from collections.abc import Collection, Hashable, Sequence
 from dataclasses import dataclass
 from typing import Optional, Union
 import hashlib
@@ -250,6 +250,7 @@ def normalize_and_discover_per_layer_formats(
     layer_index_groups: "Sequence[Sequence[int]]",
     serving_engine: EngineType,
     layout_hints: "LayoutHints | None" = None,
+    non_attention_layers: Collection[int] = (),
 ) -> "tuple[DiscoverableKVCache, list[lmcache_native.EngineKVFormat]]":
     """Normalize the KV caches and return one Engine KV format per layer.
 
@@ -266,6 +267,9 @@ def normalize_and_discover_per_layer_formats(
             sequence per group). Empty means a single non-hybrid group.
         serving_engine: Which serving engine produced the caches.
         layout_hints: See :class:`LayoutHints`.
+        non_attention_layers: Layers that hold no attention KV (recurrent
+            state, connector aux pools). Their groups are detected without
+            ``head_packing``, which describes attention KV only.
 
     Returns:
         ``(normalized_kv_caches, engine_kv_formats)``: the canonical KV cache
@@ -273,12 +277,21 @@ def normalize_and_discover_per_layer_formats(
         ready for :func:`lmcache.v1.common.kv_layer_groups.group_layers_by_identity`.
     """
 
+    attention_hints = layout_hints
+    other_hints: "LayoutHints | None" = layout_hints
+    if layout_hints and "head_packing" in layout_hints:
+        other_hints = {  # type: ignore[assignment]
+            key: value for key, value in layout_hints.items() if key != "head_packing"
+        }
+
     # Detect the whole structure once. A format that isn't a per-layer list (a
     # cross-layer tensor, or a K/V-split) is single-format -- return it whole.
     extracted_shapes = extract_kv_cache_shapes(kv_caches)
     if len(extracted_shapes) == 1:
         whole_format, whole_normalized = detect_format(
-            kv_caches, serving_engine, layout_hints
+            kv_caches,
+            serving_engine,
+            other_hints if non_attention_layers else attention_hints,
         )
         if not lmcache_native.is_layer_list(whole_format):
             return whole_normalized, [whole_format] * get_num_layers(
@@ -294,6 +307,11 @@ def normalize_and_discover_per_layer_formats(
         int, tuple[DiscoverableKVCache, "lmcache_native.EngineKVFormat"]
     ] = {}
     for indices in groups:
+        group_hints = (
+            other_hints
+            if any(i in non_attention_layers for i in indices)
+            else attention_hints
+        )
         layers_by_shape: dict[Hashable, list[int]] = {}
         for i in indices:
             layers_by_shape.setdefault(structure_keys[i], []).append(i)
@@ -301,7 +319,7 @@ def normalize_and_discover_per_layer_formats(
             fmt, normalized = detect_format(
                 [kv_caches[i] for i in same_shape_indices],
                 serving_engine,
-                layout_hints,
+                group_hints,
             )
             for sub_idx, layer_idx in enumerate(same_shape_indices):
                 detected[layer_idx] = (normalized[sub_idx], fmt)

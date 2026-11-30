@@ -152,7 +152,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         connector_mod, "LMCacheMPSchedulerAdapter", lambda **kw: scheduler
     )
     monkeypatch.setattr(connector_mod, "print_banner_once", MagicMock())
-    monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda config: {})
+    monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda *args, **kwargs: {})
     monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", MagicMock())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 4)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())

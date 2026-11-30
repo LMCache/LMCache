@@ -5,6 +5,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.common.memory_management import MemoryObjMetadata
 from lmcache.v1.memory_management import TensorMemoryObj
@@ -13,6 +14,9 @@ from lmcache.v1.multiprocess.object_group_transfer.dispatch import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     downsample_and_stage_block_ids,
+)
+from lmcache.v1.multiprocess.object_group_transfer.staged import (
+    native_plan_available,
 )
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
@@ -147,6 +151,11 @@ def test_vllm_cpu_head_packing_hint_selects_format(hints, expected):
             shm_unlink(wrapper.shm_name)
 
 
+@pytest.mark.skipif(
+    native_plan_available(),
+    reason="transfer_kv_per_object_group sends host-memory runs to the native "
+    "plan, which on a CUDA build cannot copy CPU tensors (for any format)",
+)
 def test_vllm_cpu_kt_v_store_and_load_through_cache_context():
     """LMCache-driven copies of vLLM CPU KV store [K | V] rows and load the
     K-transposed packing back, bit-exact."""
@@ -175,6 +184,44 @@ def test_vllm_cpu_kt_v_store_and_load_through_cache_context():
             _transfer(ctx, objs, lmcache_native.TransferDirection.H2D)
             for got, want in zip(ctx.kv_tensors, _kt_v_caches(k, v), strict=True):
                 assert torch.equal(got, want)
+        finally:
+            ctx.close()
+    finally:
+        for wrapper in wrappers:
+            shm_unlink(wrapper.shm_name)
+
+
+@pytest.mark.parametrize(
+    "other_group",
+    [
+        EngineGroupInfo(1, (1,), tokens_per_block=BS, recurrent_state=True),
+        EngineGroupInfo(1, (1,), tokens_per_block=BS, extra_object_group_tag=1),
+    ],
+    ids=["recurrent_state", "aux_pool"],
+)
+def test_vllm_cpu_kt_v_applies_only_to_attention_groups(other_group):
+    """head_packing describes vLLM's CPU attention caches. A hybrid model's
+    state pages can be re-viewed with the same 4-D shape, but they are plain
+    rows and must keep the unpacked format."""
+    shape = (NB, NH, BS, 2 * HS)
+    tensors = [torch.zeros(shape, dtype=torch.bfloat16) for _ in range(2)]
+    wrappers = [migrate_to_shm_and_wrap(t) for t in tensors]
+    try:
+        ctx = CPUCacheContext(
+            wrappers,
+            lmcache_tokens_per_chunk=CHUNK,
+            layout_hints=KT_V_HINTS,
+            engine_group_infos=[
+                EngineGroupInfo(0, (0,), tokens_per_block=BS),
+                other_group,
+            ],
+            engine_type=EngineType.VLLM,
+        )
+        try:
+            assert ctx.engine_kv_format_per_layer() == [
+                F.NL_X_NB_NH_KT_V,
+                F.NL_X_NB_NH_BS_CS,
+            ]
         finally:
             ctx.close()
     finally:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any, Tuple
 import functools
 import hashlib
@@ -38,6 +38,7 @@ def is_false(value: str) -> bool:
 def vllm_layout_hints(
     vllm_config: "VllmConfig | None" = None,
     kv_caches: Mapping[str, torch.Tensor] | None = None,
+    non_attention_layers: Collection[str] = (),
 ) -> "LayoutHints":
     """Build layout_hints dict by querying vLLM at runtime.
 
@@ -46,6 +47,9 @@ def vllm_layout_hints(
         kv_caches: The engine's KV caches, by layer name. On CPU they are
             needed to declare ``head_packing`` (see
             :func:`vllm_cpu_head_packing`); without them it is not declared.
+        non_attention_layers: Names of ``kv_caches`` entries that hold no
+            attention KV (e.g. Mamba state). ``head_packing`` describes the
+            attention caches only, so these are not inspected.
 
     Returns:
         The hints to pass at KV cache registration.
@@ -61,7 +65,12 @@ def vllm_layout_hints(
     if kv_layout is not None:
         hints["kv_layout"] = kv_layout
     if torch_device_type == "cpu" and kv_caches is not None:
-        head_packing = vllm_cpu_head_packing(vllm_config, kv_caches)
+        attention_caches = {
+            name: cache
+            for name, cache in kv_caches.items()
+            if name not in non_attention_layers
+        }
+        head_packing = vllm_cpu_head_packing(vllm_config, attention_caches)
         if head_packing is not None:
             hints["head_packing"] = head_packing
     return hints  # type: ignore[return-value]
@@ -88,8 +97,9 @@ def vllm_cpu_head_packing(
 
     Args:
         vllm_config: The engine's config; the ambient one when ``None``.
-        kv_caches: The engine's KV caches, by layer name. Only 4-D fused
-            ``[NB, NH, BS, 2 * HS]`` caches are vLLM CPU attention caches.
+        kv_caches: The engine's attention KV caches, by layer name. Only 4-D
+            fused ``[NB, NH, BS, 2 * HS]`` caches are vLLM CPU attention
+            caches; other entries are skipped.
 
     Returns:
         The packing of those caches, or ``None`` when there are none.
@@ -99,7 +109,18 @@ def vllm_cpu_head_packing(
             cannot convert (another ISA, or a quantized KV cache), or if this
             vLLM version cannot be asked. Storing those bytes as ``[K | V]``
             rows would hand other engines KV they misread.
+        AssertionError: From vLLM, if ``vllm_config`` is ``None`` and no
+            vLLM config is current.
     """
+    # Other entries (e.g. hybrid models' state tuples) aren't CPU attention.
+    attention_caches = {
+        name: cache
+        for name, cache in kv_caches.items()
+        if isinstance(cache, torch.Tensor) and cache.dim() == 4
+    }
+    if not attention_caches:
+        return None
+
     try:
         # Third Party
         from vllm.v1.attention.backends.cpu_attn import _get_attn_isa
@@ -127,10 +148,7 @@ def vllm_cpu_head_packing(
     # LayoutHints holds one packing per engine. Every supported ISA maps to
     # "kt_v" today; adding an ISA with another packing needs a per-layer check.
     head_packing: KVHeadPacking | None = None
-    for name, cache in kv_caches.items():
-        # Other entries (e.g. hybrid models' state tuples) aren't CPU attention.
-        if not isinstance(cache, torch.Tensor) or cache.dim() != 4:
-            continue
+    for name, cache in attention_caches.items():
         block_size, head_size = int(cache.shape[2]), int(cache.shape[3]) // 2
         isa = _get_attn_isa(dtype, block_size, head_size, cache_dtype)
         if isa not in _VLLM_CPU_ISA_HEAD_PACKING:

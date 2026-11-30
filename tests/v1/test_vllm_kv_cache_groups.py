@@ -13,6 +13,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     get_tokens_per_block,
     is_scratch_spec,
     is_windowed_group,
+    non_attention_layer_names,
     vllm_mamba_cache_mode,
 )
 from lmcache.v1.common.group_view import (
@@ -959,3 +960,45 @@ def test_windowed_group_matches_vllm_offloading_sliding_window_groups(
     """Prefix-cacheable sliding-window, chunked-local and Mamba groups are
     windowed, in both vLLM group forms; full attention and scratch are not."""
     assert is_windowed_group(group) is expected
+
+
+def test_cpu_head_packing_is_not_applied_to_mamba_state():
+    """vLLM CPU's head_packing hint describes its attention caches only; a
+    hybrid model's Mamba state keeps its own format (#6748)."""
+    infos = create_engine_group_infos_from_vllm(
+        MockKVCacheConfig(
+            kv_cache_groups=[
+                MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
+                MockKVCacheGroup(["layer.1"], MambaSpec(block_size=16)),
+            ]
+        ),
+        {
+            "layer.0": torch.zeros(8, 2, 16, 128, dtype=torch.bfloat16),
+            # A state plane no packed format matches: with the hint applied,
+            # detection would refuse it.
+            "layer.1": torch.zeros(8, 16, 64, dtype=torch.bfloat16),
+        },
+        layout_hints={"kv_layout": "HND", "head_packing": "kt_v"},
+    )
+
+    assert [(g.layer_indices, g.recurrent_state) for g in infos] == [
+        ((0,), False),
+        ((1,), True),
+    ]
+
+
+def test_non_attention_layer_names():
+    """Mamba state and scratch groups are not attention KV."""
+    config = MockKVCacheConfig(
+        kv_cache_groups=[
+            MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
+            MockKVCacheGroup(["layer.1"], MambaSpec(block_size=16)),
+            MockKVCacheGroup(
+                ["layer.2"], SimpleNamespace(block_size=16, prefix_cacheable=False)
+            ),
+        ]
+    )
+    caches = _same_shape_caches(["layer.0", "layer.1", "layer.2"])
+
+    assert non_attention_layer_names(config, caches) == {"layer.1", "layer.2"}
+    assert non_attention_layer_names(None, caches) == set()
