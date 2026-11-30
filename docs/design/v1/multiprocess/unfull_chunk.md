@@ -118,7 +118,8 @@ Server:
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |
 | `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. |
-| `StorePolicy` | `select_store_targets` and `select_l1_deletions` are replaced by one method, `get_store_actions(keys, adapters) -> list[StoreAction]`; a `StoreAction` names the keys, an adapter index or `None`, and whether the keys leave L1. `StoreController` offers L1-only keys to it in a call of their own with no adapters and carries out only destination-less actions for them: `skip_l1` deletes them, `default` and `p2p` keep them. See [`store_policy.md`](../distributed/storage_controllers/store_policy.md). |
+| `MPCacheServerContext` | New `stores_unfull_chunks`: `False` under the `skip_l1` store policy, where `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
+| `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
 | `group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
 | `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_and_stage_unfull_chunk_block_ids`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`. The CUDA copy kernel is **unchanged**. |
@@ -390,15 +391,15 @@ multiple of `T`.)
   (`CircularBufferSpec`) that LMCache does not store (#5042). Storing the ring
   is a follow-up.
 - Tails are served from L1 only, so they are never offloaded to L2: their
-  keys are marked `L1_ONLY_ATTRIBUTE` and the store controller never sends an
-  L1-only key to an adapter (#6747). Under `default` and `p2p`, a tail stays
-  in L1 until eviction removes it like any other object. `skip_l1` (meant for
-  `noop` eviction, which never evicts) deletes a tail right after its write.
-  Tails are not shared over P2P L1 either. Tails an older version already
-  copied to L2 are not read by the tail lookup; only L2 eviction, where
-  configured, removes them. Looking
-  tails up in L2, and P2P lookup of tails for LMCache-native PD, are
-  follow-ups.
+  keys are marked `L1_ONLY_ATTRIBUTE` and the store controller never queues an
+  L1-only key for an adapter (#6747). Under `default` and `p2p`, a tail stays
+  in L1 until eviction removes it like any other object. Under `skip_l1`, L1
+  is only a write buffer that the L2 store empties, so nothing would free a
+  tail: the server does not write tails at all, and tail lookups miss. Tails
+  are not shared over P2P L1 either. Tails an older version already copied to
+  L2 are not read by the tail lookup; only L2 eviction, where configured,
+  removes them. Looking tails up in L2 (which would let `skip_l1` store them
+  again), and P2P lookup of tails for LMCache-native PD, are follow-ups.
 - A lookup tries up to `C / g` tail lengths, one L1-only prefetch (and one
   hash) each. The count is in `MP_LOOKUP_PREFETCH_END` (`unfull_chunk_probes`).
 - Requests with `max_tokens == 1` always store an exact tail. Without PD

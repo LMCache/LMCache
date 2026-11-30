@@ -9,6 +9,7 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -23,6 +24,8 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
+
+logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -430,6 +433,12 @@ class MPCacheServerContext:
         self._requires_global_chunk_size = requires_global_chunk_size
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
+        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
+        if not self._stores_unfull_chunks:
+            logger.info(
+                "Store policy 'skip_l1': unfull chunks (tails) are not stored, "
+                "so lmcache.mp.save_unfull_chunk has no effect"
+            )
 
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
@@ -450,6 +459,16 @@ class MPCacheServerContext:
         """
         self._session_manager.close()
         self._storage_manager.close()
+
+    @property
+    def stores_unfull_chunks(self) -> bool:
+        """Whether a STORE also writes the key's unfull chunk (its tail).
+
+        False under the ``skip_l1`` store policy: there L1 is only a write
+        buffer that the L2 store empties, and tails never go to L2, so nothing
+        would free them. The full chunks of the same STORE are still written.
+        """
+        return self._stores_unfull_chunks
 
     @property
     def default_chunk_size(self) -> int:

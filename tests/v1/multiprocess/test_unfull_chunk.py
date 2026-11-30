@@ -173,6 +173,26 @@ def _resolving_context() -> MPCacheServerContext:
     return ctx
 
 
+@pytest.mark.parametrize(
+    ("store_policy", "stores"),
+    [("default", True), ("p2p", True), ("skip_l1", False)],
+)
+def test_server_stores_unfull_chunks_unless_l1_is_only_a_write_buffer(
+    store_policy: str, stores: bool
+):
+    """Under ``skip_l1`` a tail would neither reach L2 nor be freed from L1, so
+    the server does not store tails at all."""
+    with (
+        mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
+        mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
+    ):
+        ctx = MPCacheServerContext(
+            mock.MagicMock(store_policy=store_policy), chunk_size=CHUNK_SIZE
+        )
+
+    assert ctx.stores_unfull_chunks is stores
+
+
 def _store_key(
     tokens: list[int], request_configs: dict[str, object] | None = None
 ) -> IPCCacheServerKey:
@@ -218,7 +238,7 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
 def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2(request_configs):
     """#6747: the tail mark survives the store's commit (the keys go through
     the host-func dispatcher's msgpack round-trip, L1's finish_write and the
-    StoreListener) and the default store policy keeps the tail out of L2."""
+    StoreListener) and the store controller keeps the tail out of L2."""
     ctx = _resolving_context()
     key = _store_key(list(range(2 * CHUNK_SIZE + 5)), request_configs)
     full_keys = ctx.resolve_obj_keys(key, [0])[0]
