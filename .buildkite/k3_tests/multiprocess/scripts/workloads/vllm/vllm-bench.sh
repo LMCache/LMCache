@@ -382,7 +382,7 @@ verify_single_instance_result() {
     VERIFIED_LMCACHE_TP="$lmcache_throughput"
     VERIFIED_BASELINE_TP="null"
     VERIFIED_SLOWDOWN_PCT="null"
-    if [ "$lmcache_completed" -ne "$EXPECTED_COMPLETED" ] 2>/dev/null; then
+    if ! [ "$lmcache_completed" -eq "$EXPECTED_COMPLETED" ] 2>/dev/null; then
         echo "LMCache completed: $lmcache_completed (expected: $EXPECTED_COMPLETED) FAIL"
         save_comparison_manifest "FAIL" "$lmcache_throughput" "null" "null"
         return 1
@@ -443,7 +443,7 @@ send_cache_hit_request() {
 
     echo "--- Sending ${label} cache-hit validation request ---"
     local http_code
-    http_code=$(curl -s -o "$output_file" -w "%{http_code}" \
+    if ! http_code=$(curl -s -o "$output_file" -w "%{http_code}" \
         -X POST "http://localhost:${VLLM_PORT}/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d "{
@@ -451,11 +451,24 @@ send_cache_hit_request() {
             \"messages\": [{\"role\": \"user\", \"content\": $(python3 -c "import json; print(json.dumps('$LONG_CACHE_HIT_CONTENT'))")}],
             \"max_tokens\": 1,
             \"kv_transfer_params\": {\"cached_token_stats\": true}
-        }")
+        }"); then
+        echo "${label} request failed (curl error)"
+        return 1
+    fi
+
+    if [[ ! "$http_code" =~ ^[0-9]{3}$ ]]; then
+        echo "${label} request returned an invalid HTTP status: '${http_code}'"
+        return 1
+    fi
 
     if [ "$http_code" -ne 200 ]; then
         echo "${label} request returned HTTP $http_code"
         cat "$output_file" 2>/dev/null || true
+        return 1
+    fi
+
+    if [ ! -s "$output_file" ]; then
+        echo "${label} request produced no response file: $output_file"
         return 1
     fi
     echo "${label} request completed (HTTP 200)"
@@ -563,23 +576,49 @@ verify_cache_hit_replay() {
     echo "=== Cache Hit Replay Validation ==="
     echo "============================================"
 
-    retrieve_before=$(count_retrieve_log_lines)
-    send_cache_hit_request "Cold" "$cold_file"
-    validate_cache_hit_response "Cold" "$cold_file"
+    mkdir -p "$CACHE_HIT_DIR"
+
+    if ! retrieve_before=$(count_retrieve_log_lines); then
+        return 1
+    fi
+
+    if ! send_cache_hit_request "Cold" "$cold_file"; then
+        return 1
+    fi
+
+    if ! validate_cache_hit_response "Cold" "$cold_file"; then
+        return 1
+    fi
 
     # Allow the asynchronous store path to commit objects before replaying the
     # same prompt. Without this short delay the second request can race the
     # offload and spuriously observe a cold cache.
     sleep 2
 
-    send_cache_hit_request "Warm" "$warm_file"
-    validate_cache_hit_response "Warm" "$warm_file"
+    if ! send_cache_hit_request "Warm" "$warm_file"; then
+        return 1
+    fi
+
+    if ! validate_cache_hit_response "Warm" "$warm_file"; then
+        return 1
+    fi
+
     sleep 2
 
-    retrieve_after=$(count_retrieve_log_lines)
-    validate_cache_hit_progression "$cold_file" "$warm_file"
-    validate_retrieve_log_growth "$retrieve_before" "$retrieve_after"
+    if ! retrieve_after=$(count_retrieve_log_lines); then
+        return 1
+    fi
+
+    if ! validate_cache_hit_progression "$cold_file" "$warm_file"; then
+        return 1
+    fi
+
+    if ! validate_retrieve_log_growth "$retrieve_before" "$retrieve_after"; then
+        return 1
+    fi
+
     echo ""
+    return 0
 }
 
 echo "Using random seed: $RANDOM_SEED"
