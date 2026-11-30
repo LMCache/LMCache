@@ -142,10 +142,8 @@ class HeartbeatThread(PeriodicThread):
         )
 
     def _publish_unhealthy(self) -> None:
-        try:
-            self._unhealthy_callback()
-        finally:
-            self._health_event.clear()
+        self._health_event.clear()
+        self._unhealthy_callback()
 
     def _execute(self) -> ThreadRunSummary:
         was_healthy = self._health_event.is_set()
