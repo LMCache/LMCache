@@ -10,7 +10,7 @@ This module provides GPU-side KV cache management functionality, including:
 # Standard
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import array
 import threading
 
@@ -46,6 +46,7 @@ from lmcache.v1.common.utils import (
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.base.slot_streams import SlotStreamContext
 
 logger = init_logger(__name__)
 
@@ -394,7 +395,7 @@ class _OwnedCUDAStream(torch.cuda.ExternalStream):
             return stream
 
 
-class GPUCacheContext(BaseCacheContext):
+class GPUCacheContext(BaseCacheContext, SlotStreamContext):
     """
     Manages the shape and pointers to vLLM GPU KV cache tensors.
 
@@ -422,10 +423,10 @@ class GPUCacheContext(BaseCacheContext):
         self._kv_wrappers: KVCache = list(kv_caches)
         self._buffer_registration: BufferRegistration | None = None
         self._staging_alignment = staging_alignment
-        self._gds_streams: dict[int, torch.cuda.Stream] = {}
-        self._gds_ready_event: torch.cuda.Event | None = None
-        self._gds_transfer_lock = threading.Lock()
-        self._gds_closed = False
+        self._slot_streams: dict[int, torch.cuda.Stream] = {}
+        self._slot_ready_event: torch.cuda.Event | None = None
+        self._slot_transfer_lock = threading.Lock()
+        self._slots_closed = False
         try:
             self._init_impl(
                 kv_caches,
@@ -598,8 +599,8 @@ class GPUCacheContext(BaseCacheContext):
         afterwards -- the caller (``_release_entries``) drops the context
         right after this call.
         """
-        with self._gds_transfer_lock:
-            self._gds_closed = True
+        with self._slot_transfer_lock:
+            self._slots_closed = True
             registration = self._buffer_registration
             try:
                 try:
@@ -607,12 +608,12 @@ class GPUCacheContext(BaseCacheContext):
                 except RuntimeError:
                     logger.exception("Could not synchronize the main CUDA stream")
                 if isinstance(registration, SlottedBufferRegistration):
-                    for stream in self._gds_streams.values():
+                    for stream in self._slot_streams.values():
                         try:
                             registration.deregister_stream(self.device_, stream)
                         except RuntimeError:
                             logger.exception("Could not deregister a CUDA slot stream")
-                    self._gds_streams.clear()
+                    self._slot_streams.clear()
             finally:
                 try:
                     if registration is not None:
@@ -640,7 +641,11 @@ class GPUCacheContext(BaseCacheContext):
         """
         return self.cuda_stream_
 
-    def get_gds_transfer_stream(self, slot: int) -> torch.cuda.Stream:
+    @property
+    def slot_streams_enabled(self) -> bool:
+        return bool(self._staging_alignment)
+
+    def get_slot_stream(self, slot: int) -> torch.cuda.Stream:
         """Return a persistent stream for one existing staging slot.
 
         Args:
@@ -656,37 +661,50 @@ class GPUCacheContext(BaseCacheContext):
         dispatching slot work. No new staging allocation is made.
         """
         if not 0 <= slot < self.max_batch_size:
-            raise ValueError("GDS slot is outside the staging buffer")
-        if slot not in self._gds_streams:
-            self._gds_streams[slot] = _OwnedCUDAStream.create(self.device_)
-        return self._gds_streams[slot]
+            raise ValueError("Slot is outside the staging buffer")
+        if slot not in self._slot_streams:
+            self._slot_streams[slot] = _OwnedCUDAStream.create(self.device_)
+        return self._slot_streams[slot]
+
+    # Preserve the concrete CUDA accessor used by existing registration clients.
+    get_gds_transfer_stream = get_slot_stream
 
     @contextmanager
-    def gds_transfer_scope(self) -> Iterator[None]:
+    def use_slot_stream(
+        self, stream: object, ready: object | None = None
+    ) -> Iterator[None]:
+        slot_stream = cast(torch.cuda.Stream, stream)
+        with torch_dev.stream(slot_stream):
+            if ready is not None:
+                slot_stream.wait_event(cast(torch.cuda.Event, ready))
+            yield
+
+    @contextmanager
+    def slot_transfer_scope(self) -> Iterator[None]:
         """Lease staging and engine mappings until all slot streams drain.
 
         Serializes concurrent transfers with unregister/reaping. Raises RuntimeError
         if close has already started; the caller must not submit slot work then.
         """
-        with self._gds_transfer_lock:
-            if self._gds_closed:
+        with self._slot_transfer_lock:
+            if self._slots_closed:
                 raise RuntimeError("GPU cache context is closed")
             yield
 
-    def record_gds_transfer_ready(self) -> torch.cuda.Event:
+    def record_slot_inputs_ready(self) -> torch.cuda.Event:
         """Record the persistent input event on this context's original stream.
 
         Returns:
             The recorded event for the current slot-work generation.
 
-        The caller holds ``gds_transfer_scope`` until all slot waits finish.
+        The caller holds ``slot_transfer_scope`` until all slot waits finish.
         That lease makes re-recording safe and keeps the event out of the engine
         IPC handoff protocol, which continues to use its own recorded events.
         """
-        if self._gds_ready_event is None:
-            self._gds_ready_event = torch.cuda.Event()
-        self._gds_ready_event.record(self.cuda_stream_)
-        return self._gds_ready_event
+        if self._slot_ready_event is None:
+            self._slot_ready_event = torch.cuda.Event()
+        self._slot_ready_event.record(self.cuda_stream_)
+        return self._slot_ready_event
 
     @property
     def cupy_stream(self) -> "cupy.cuda.Stream":

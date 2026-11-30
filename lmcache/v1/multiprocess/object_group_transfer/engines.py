@@ -6,7 +6,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 """
 
 # Standard
-from typing import Protocol, Sequence
+from typing import Protocol, Sequence, cast
 import enum
 
 # Third Party
@@ -80,6 +80,11 @@ _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
     TransferEngine.NIC_DMA: NicDmaEngine(),
 }
+
+
+def get_nvme_dma_engine() -> NvmeDmaEngine:
+    """Return the registered NVMe engine for its optional full-chunk operation."""
+    return cast(NvmeDmaEngine, _ENGINES[TransferEngine.NVME_DMA])
 
 
 def stage(

@@ -157,3 +157,126 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         transfer_key="test",
     )
     assert calls == [("gpu_dma", (0, 2))]
+
+
+@pytest.mark.parametrize("short_io", [False, True])
+@pytest.mark.parametrize(
+    "direction",
+    [lmcache_native.TransferDirection.H2D, lmcache_native.TransferDirection.D2H],
+)
+def test_gds_slots_complete_in_order(monkeypatch, direction, short_io):
+    """Full-chunk reads and writes wait, finish, and reuse the oldest slot."""
+    # Standard
+    from contextlib import contextmanager
+
+    # First Party
+    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
+    from lmcache.v1.platform.devices.cuda.cache_context import GPUCacheContext
+
+    run = nvme_dma.NvmeDmaEngine().stage_overlapped
+    cc = MagicMock(spec=GPUCacheContext)
+    cc.max_batch_size = 4
+    cc.lmcache_tokens_per_chunk = 16
+    cc.get_slot_stream.side_effect = lambda slot: slot
+    cc.get_temp_object_group_buffer.side_effect = lambda slot, group: slot
+    events = []
+    slab = MagicMock(io_concurrency=4)
+    monkeypatch.setattr(nvme_dma, "get_l1_gds_context", lambda owner: slab)
+    read = direction == lmcache_native.TransferDirection.H2D
+
+    @contextmanager
+    def use_stream(stream, ready=None):
+        if ready is not None:
+            events.append(("wait", stream))
+        yield
+
+    cc.use_slot_stream.side_effect = use_stream
+
+    def check(device, stream):
+        events.append(("check", stream))
+        if short_io and slab.synchronize_and_check.call_count == 1:
+            raise RuntimeError("short I/O")
+
+    slab.synchronize_and_check.side_effect = check
+
+    def io(obj, slot, operation):
+        assert operation == (
+            nvme_dma.SlabDirection.READ if read else nvme_dma.SlabDirection.WRITE
+        )
+        events.append(("io", slot))
+
+    slab.transfer_async.side_effect = io
+    monkeypatch.setattr(
+        nvme_dma.platform_stream,
+        "synchronize_stream",
+        lambda device, slot: events.append(("ready", slot)),
+    )
+    objects = [_storage() for _ in range(5)]
+    for obj in objects:
+        obj.get_l1_manager.return_value = 1
+
+    def transfer(order_free=True):
+        return run(
+            cc,
+            objects,
+            0,
+            (0, 5),
+            0,
+            direction,
+            launch_kernels=lambda index, skip, slot: events.append(("kernel", slot)),
+            scatter_is_order_free=lambda: order_free,
+        )
+
+    if read:
+        assert not transfer(False)
+        assert events == []
+    if short_io:
+        with pytest.raises(RuntimeError, match="short I/O"):
+            transfer()
+        if read:
+            assert all(kind != "kernel" for kind, slot in events)
+        assert {slot for kind, slot in events if kind == "check"} == {0, 1, 2, 3}
+    else:
+        assert transfer()
+        first_check = next(i for i, event in enumerate(events) if event[0] == "check")
+        assert [slot for kind, slot in events[:first_check] if kind == "io"] == [
+            0,
+            1,
+            2,
+            3,
+        ]
+        assert [slot for kind, slot in events if kind == "check"] == [0, 1, 2, 3, 0]
+        for slot in range(4):
+            per_slot = [kind for kind, item in events if item == slot]
+            expected = (
+                ["wait", "io", "check", "kernel", "ready"]
+                if read
+                else ["wait", "kernel", "io", "check"]
+            )
+            assert per_slot == expected * per_slot.count("io")
+
+
+def test_disabled_owner_declines_before_second_object_and_scatter_check(monkeypatch):
+    # First Party
+    from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
+    from lmcache.v1.platform.devices.cuda.cache_context import GPUCacheContext
+
+    run = nvme_dma.NvmeDmaEngine().stage_overlapped
+    cc = MagicMock(spec=GPUCacheContext)
+    cc.lmcache_tokens_per_chunk = 16
+    first, second = _storage(), _storage()
+    first.get_l1_manager.return_value = 1
+    second.get_l1_manager.side_effect = AssertionError("scanned past disabled owner")
+    slab = MagicMock(io_concurrency=0)
+    monkeypatch.setattr(nvme_dma, "get_l1_gds_context", lambda owner: slab)
+    assert not run(
+        cc,
+        [first, second],
+        0,
+        (0, 2),
+        0,
+        lmcache_native.TransferDirection.H2D,
+        launch_kernels=pytest.fail,
+        scatter_is_order_free=pytest.fail,
+    )
+    slab.transfer_async.assert_not_called()
