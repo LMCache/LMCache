@@ -169,7 +169,13 @@ def test_init_grpc_otel_metrics_is_idempotent(monkeypatch):
     init_grpc_otel_metrics(object())
 
 
-def test_init_grpc_otel_metrics_skips_mismatched_grpcio(monkeypatch):
+@pytest.mark.parametrize("plugin_version", ["1.78.0", None])
+def test_init_grpc_otel_metrics_skips_unverified_plugin(monkeypatch, plugin_version):
+    def version(name):
+        if plugin_version is None:
+            raise metadata.PackageNotFoundError(name)
+        return plugin_version
+
     plugin_cls = MagicMock()
     module = ModuleType("grpc_observability")
     module.OpenTelemetryPlugin = plugin_cls
@@ -177,7 +183,7 @@ def test_init_grpc_otel_metrics_skips_mismatched_grpcio(monkeypatch):
     monkeypatch.setattr(otel_init.sys, "platform", "linux")
     monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", None)
     monkeypatch.setattr(grpc, "__version__", "1.81.1")
-    monkeypatch.setattr(metadata, "version", lambda name: "1.78.0")
+    monkeypatch.setattr(metadata, "version", version)
 
     with patch("lmcache.v1.mp_observability.otel_init.logger.warning") as mock_warning:
         init_grpc_otel_metrics(object())

@@ -319,13 +319,18 @@ def init_grpc_otel_metrics(meter_provider: "MeterProvider") -> None:
     # Third Party
     import grpc
 
-    observability_version: str | None
     try:
         observability_version = metadata.version("grpcio-observability")
     except metadata.PackageNotFoundError:
-        observability_version = None
+        logger.warning(
+            "grpcio-observability is not installed or its version is unknown; "
+            "gRPC runtime metrics will not be exported. Install "
+            "grpcio-observability on Linux or pass --disable-grpc-metrics to "
+            "suppress this warning."
+        )
+        return
     # A plugin built for another grpcio can crash the process on the first RPC.
-    if observability_version not in (None, grpc.__version__):
+    if observability_version != grpc.__version__:
         logger.warning(
             "grpcio-observability %s does not match grpcio %s; gRPC runtime "
             "metrics will not be exported. Install grpcio-observability==%s "
