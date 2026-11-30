@@ -2,6 +2,7 @@
 """Unit tests for the ``start_http_server`` flag in OTel metrics init."""
 
 # Standard
+from importlib import metadata
 from types import ModuleType
 from unittest.mock import MagicMock, patch
 import os
@@ -10,6 +11,7 @@ import threading
 
 # Third Party
 from prometheus_client.parser import text_string_to_metric_families
+import grpc
 import pytest
 
 # First Party
@@ -35,6 +37,12 @@ def _mock_otel_provider(monkeypatch):
     monkeypatch.setattr(otel_init, "_GRPC_METRICS_ENABLED", False)
     monkeypatch.setattr(otel_init, "_METRICS_RESOURCE", None)
     monkeypatch.setattr(otel_init, "_METRICS_SOURCES", [])
+
+
+@pytest.fixture(autouse=True)
+def _matching_grpcio_observability(monkeypatch):
+    """Keep the installed grpcio-observability version out of these tests."""
+    monkeypatch.setattr(metadata, "version", lambda name: grpc.__version__)
 
 
 def test_init_otel_metrics_starts_http_server_by_default():
@@ -159,6 +167,23 @@ def test_init_grpc_otel_metrics_is_idempotent(monkeypatch):
     monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", object())
 
     init_grpc_otel_metrics(object())
+
+
+def test_init_grpc_otel_metrics_skips_mismatched_grpcio(monkeypatch):
+    plugin_cls = MagicMock()
+    module = ModuleType("grpc_observability")
+    module.OpenTelemetryPlugin = plugin_cls
+    monkeypatch.setitem(sys.modules, "grpc_observability", module)
+    monkeypatch.setattr(otel_init.sys, "platform", "linux")
+    monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", None)
+    monkeypatch.setattr(grpc, "__version__", "1.81.1")
+    monkeypatch.setattr(metadata, "version", lambda name: "1.78.0")
+
+    with patch("lmcache.v1.mp_observability.otel_init.logger.warning") as mock_warning:
+        init_grpc_otel_metrics(object())
+
+    plugin_cls.assert_not_called()
+    mock_warning.assert_called_once()
 
 
 def test_init_grpc_otel_metrics_skips_non_linux_without_warning(monkeypatch):
