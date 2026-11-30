@@ -32,7 +32,7 @@ import numpy as np
 from lmcache.v1.distributed.api import EncodedObjectKey  # noqa: F401  re-exported
 from lmcache.v1.distributed.api import ObjectKey, Tier, validate_identity_tags
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
-from lmcache.v1.mp_coordinator.views.key_directory import Placement
+from lmcache.v1.mp_coordinator.views.key_directory import ChunkPlacement, Placement
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     MAX_KEYS_PER_REQUEST,
     named_chunks_of_keys,
@@ -710,6 +710,45 @@ class DirectoryListResponse(BaseModel):
 
     total: int = 0
     keys: list[DirectoryKeyInfo] = Field(default_factory=list)
+
+
+class DirectoryChunkInfo(BaseModel):
+    """One listed directory chunk.
+
+    Attributes:
+        chunk_hash_hex: The chunk's hash, as the ``chunk_hashes`` form of
+            lookup, pin, delete and prefetch takes it.
+        model_name: Model the chunk was stored for.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the chunk was stored.
+        world_sizes: The world sizes the chunk is stored at, ascending.
+        placements: Where its keys are held that matched the listing
+            filters, one entry per instance, tier and backend.
+        num_tokens: Token ids known for the chunk (``0`` = unknown).
+        access_count: The most ``ACCESS`` entries applied to any one of its
+            keys.
+    """
+
+    chunk_hash_hex: str
+    model_name: str
+    cache_salt: str = ""
+    tags: dict[str, str] = Field(default_factory=dict)
+    world_sizes: list[int] = Field(default_factory=list)
+    placements: list[ChunkPlacement] = Field(default_factory=list)
+    num_tokens: int = 0
+    access_count: int = 0
+
+
+class DirectoryChunkListResponse(BaseModel):
+    """Reply to ``GET /directory/chunks``.
+
+    Attributes:
+        total: Chunks with at least one placement matching the filters.
+        chunks: The requested page of them.
+    """
+
+    total: int = 0
+    chunks: list[DirectoryChunkInfo] = Field(default_factory=list)
 
 
 class BlendLookupRequest(BaseModel):

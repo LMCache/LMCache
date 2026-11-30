@@ -1065,6 +1065,75 @@ repeat keys (snapshot semantics).
     # Everything on server-1's L1:
     curl -s "http://localhost:9300/directory/keys?tier=l1&instance_id=server-1&limit=100"
 
+``GET /directory/chunks``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+List cached chunks and where they are held, one page at a time. A chunk is
+every key sharing its chunk hash, model, ``cache_salt`` and ``tags``, on any
+rank, object group or world size, so ``GET /directory/keys`` shows it once per
+key while this lists it once. Each row's ``chunk_hash_hex`` goes straight into
+the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
+
+**Query parameters:** the same as ``GET /directory/keys`` (``tier``,
+``instance_id``, ``backend``, ``offset``, ``limit``), with ``offset`` and
+``limit`` counting chunks.
+
+**Response** (``200 OK``):
+
+.. code-block:: json
+
+    {
+      "total": 1,
+      "chunks": [
+        {
+          "chunk_hash_hex": "aa12...",
+          "model_name": "meta-llama/Llama-3.1-8B-Instruct",
+          "cache_salt": "",
+          "tags": {},
+          "world_sizes": [1, 2],
+          "placements": [
+            {
+              "instance_id": "server-1",
+              "tier": "l1",
+              "backend": "dram",
+              "num_keys": 3,
+              "size_bytes": 3145728,
+              "shared": false
+            }
+          ],
+          "num_tokens": 256,
+          "access_count": 7
+        }
+      ]
+    }
+
+``total`` counts every chunk with at least one placement matching the filters,
+and ``chunks`` is the requested page; a page holds whole chunks, so a chunk's
+keys are never split across pages. ``world_sizes`` are the world sizes the
+chunk is stored at. ``placements`` merges the chunk's **matching** placements
+per instance, tier and backend: ``num_keys`` keys (one per stored rank, object
+group and world size) of ``size_bytes`` in total. ``num_tokens`` is as for
+``GET /directory/keys``. ``access_count`` is the highest count of any one of the
+chunk's keys: one request reads every rank's key, so the counts are not added.
+Pages of a changing directory may skip or repeat chunks.
+
+**HTTP status codes:**
+
+- ``200``: page returned (an empty directory returns
+  ``{"total": 0, "chunks": []}``).
+- ``422``: invalid parameter (negative ``offset``, ``limit`` out of range,
+  unknown ``tier``).
+
+**Example:**
+
+.. code-block:: bash
+
+    # Chunks in server-1's L1, then pin the first one in every world size:
+    curl -s "http://localhost:9300/directory/chunks?tier=l1&instance_id=server-1&limit=100"
+    curl -s -X POST http://localhost:9300/cache/pins \
+        -H 'Content-Type: application/json' \
+        -d '{"chunk_hashes": ["aa12..."], "model_name": "meta-llama/Llama-3.1-8B-Instruct"}'
+
 ``POST /directory/lookup``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

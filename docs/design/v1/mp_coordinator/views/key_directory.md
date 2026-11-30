@@ -260,6 +260,16 @@ cheap indicator of whether the chunk's tokens are known. Full token ids
 are deliberately not inlined (a page repeats each chunk across its
 ranks/groups; fetch content via `/directory/lookup` for exactly the keys
 that need it).
+- `GET /directory/chunks` — the same listing one row per chunk
+(`list_chunks`): keys sharing a chunk hash, model, cache salt and tags,
+whatever their rank, object group or world size. Each row carries the
+world sizes stored, placements merged per instance/tier/backend
+(`num_keys`, summed `size_bytes`), `num_tokens`, and the highest
+`access_count` of its keys (one access reaches every rank's key, so
+counts are not summed). A chunk's keys need not be adjacent in the
+directory, so the scan groups every matching key before cutting the
+page; pages hold whole chunks, and their hashes feed the `chunk_hashes`
+form directly.
 - `GET /directory/stats` — key/placement counts, per-tier placement counts and
 reported logical bytes, per-instance L1 key counts (the fencing index), and the
 blend-index counts; per-key L2 detail lives on the keys listing endpoint.

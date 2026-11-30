@@ -3,7 +3,7 @@
 
 The ``/directory`` surface, thin over the :class:`KeyDirectory` carried
 on the typed :class:`CoordinatorContext`: placement lookup, fragment
-(blend) lookup, key/token-id listing, and stats — all read-only. The
+(blend) lookup, key, chunk and token-id listing, and stats — all read-only. The
 directory is written by the cache-event stream, which arrives on
 ``POST /events`` (see :mod:`events_api`). See
 ``docs/design/v1/mp_coordinator/views/key_directory.md``.
@@ -23,6 +23,8 @@ from lmcache.v1.mp_coordinator.schemas import (
     BlendLookupRequest,
     BlendLookupResponse,
     BlendMatchModel,
+    DirectoryChunkInfo,
+    DirectoryChunkListResponse,
     DirectoryKeyInfo,
     DirectoryKeyPlacements,
     DirectoryListResponse,
@@ -244,6 +246,62 @@ async def list_directory_keys(
         )
 
     # ``total`` walks every matching record — keep the scan off the event loop.
+    return await asyncio.to_thread(_scan)
+
+
+@router.get("/directory/chunks")
+async def list_directory_chunks(
+    request: Request,
+    tier: Tier = Tier.ALL,
+    instance_id: str = "",
+    backend: str = "",
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=1000, ge=1, le=10000),
+) -> DirectoryChunkListResponse:
+    """List directory chunks and where they are held, one page at a time.
+
+    One entry per chunk -- every key sharing its hash, model, cache salt
+    and tags, on any rank, object group or world size -- so a caller gets
+    the ``chunk_hash_hex`` values the ``chunk_hashes`` form takes without
+    grouping ``GET /directory/keys`` rows itself. A snapshot for
+    inspection: pages of a changing directory may skip or repeat chunks.
+
+    Args:
+        request: The FastAPI request carrying the coordinator context.
+        tier: Keep placements on this tier (``all`` keeps every tier).
+        instance_id: Keep placements reported by this instance (empty
+            keeps every instance).
+        backend: Keep placements on this backend (empty keeps every
+            backend).
+        offset: Matching chunks to skip.
+        limit: Maximum chunks to return.
+
+    Returns:
+        The number of chunks matching the filters plus the requested page.
+    """
+    directory = get_context(request).views.get(KeyDirectory)
+
+    def _scan() -> DirectoryChunkListResponse:
+        """Page the directory's chunks and shape the rows for the wire."""
+        total, page = directory.list_chunks(tier, instance_id, backend, offset, limit)
+        return DirectoryChunkListResponse(
+            total=total,
+            chunks=[
+                DirectoryChunkInfo(
+                    chunk_hash_hex=chunk.chunk_hash.hex(),
+                    model_name=chunk.model_name,
+                    cache_salt=chunk.cache_salt,
+                    tags=chunk.tags,
+                    world_sizes=list(chunk.world_sizes),
+                    placements=list(chunk.placements),
+                    num_tokens=chunk.num_tokens,
+                    access_count=chunk.access_count,
+                )
+                for chunk in page
+            ],
+        )
+
+    # ``total`` walks every matching record -- keep the scan off the event loop.
     return await asyncio.to_thread(_scan)
 
 

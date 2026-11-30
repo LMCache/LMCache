@@ -441,6 +441,128 @@ def test_list_keys_endpoint_filters_and_paginates():
         assert client.get("/directory/keys", params={"offset": -1}).status_code == 422
 
 
+def _stored_at_two_world_sizes() -> list[dict]:
+    """Chunk ``aa`` stored at TP=2 (both ranks, object groups 0 and 1) and
+    at TP=1 on node-a's L1, plus once in L2; the same hash for another
+    tenant; and chunk ``bb``."""
+    tp2 = [
+        {**_key(h="aa", rank=rank, world_size=2), "object_group_id": group}
+        for group in (0, 1)
+        for rank in (0, 1)
+    ]
+    return [
+        _batch(
+            seq=1,
+            entries=[
+                *({"key": key, "size_bytes": 10} for key in tp2),
+                {"key": _key(h="aa"), "size_bytes": 5, "token_ids": [1, 2]},
+                {"key": _key(h="aa", salt="bob"), "size_bytes": 5},
+                {"key": _key(h="bb"), "size_bytes": 5},
+            ],
+        ),
+        _batch(
+            seq=2,
+            tier="l2",
+            backend="fs",
+            entries=[{"key": _key(h="aa"), "size_bytes": 5}],
+        ),
+    ]
+
+
+def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
+    """A chunk's keys on every rank, object group and world size are one
+    row, with their placements merged per instance, tier and backend; the
+    same hash for another tenant is another chunk. The row's hash names
+    every copy in the chunk-hash form."""
+    with _client() as client:
+        _post_events(client, _stored_at_two_world_sizes())
+
+        data = client.get("/directory/chunks").json()
+
+        assert data["total"] == 3
+        rows = {(c["chunk_hash_hex"], c["cache_salt"]): c for c in data["chunks"]}
+        assert set(rows) == {("aa", ""), ("aa", "bob"), ("bb", "")}
+        aa = rows[("aa", "")]
+        assert aa["model_name"] == MODEL
+        assert aa["tags"] == {}
+        assert aa["world_sizes"] == [1, 2]
+        assert aa["num_tokens"] == 2
+        assert aa["placements"] == [
+            {
+                "instance_id": "node-a",
+                "tier": "l1",
+                "backend": "dram",
+                "num_keys": 5,
+                "size_bytes": 45,
+                "shared": False,
+            },
+            {
+                "instance_id": "node-a",
+                "tier": "l2",
+                "backend": "fs",
+                "num_keys": 1,
+                "size_bytes": 5,
+                "shared": False,
+            },
+        ]
+        lookup = client.post(
+            "/directory/lookup",
+            json={"chunk_hashes": [aa["chunk_hash_hex"]], "model_name": MODEL},
+        ).json()
+        assert len(lookup["results"]) == 5
+
+
+def test_list_chunks_filters_placements_and_pages_whole_chunks():
+    """Filters keep only matching placements and drop chunks left with
+    none; a page holds whole chunks, so paging never splits one."""
+    with _client() as client:
+        _post_events(client, _stored_at_two_world_sizes())
+
+        l2 = client.get("/directory/chunks", params={"tier": "l2"}).json()
+        assert l2["total"] == 1
+        [row] = l2["chunks"]
+        assert (row["chunk_hash_hex"], row["world_sizes"]) == ("aa", [1])
+        assert [p["backend"] for p in row["placements"]] == ["fs"]
+
+        pages = [
+            client.get("/directory/chunks", params={"offset": i, "limit": 1}).json()
+            for i in range(3)
+        ]
+        assert [page["total"] for page in pages] == [3, 3, 3]
+        assert [len(page["chunks"]) for page in pages] == [1, 1, 1]
+        first = pages[0]["chunks"][0]
+        assert (first["chunk_hash_hex"], first["cache_salt"]) == ("aa", "")
+        assert sum(p["num_keys"] for p in first["placements"]) == 6
+        assert client.get("/directory/chunks", params={"limit": 0}).status_code == 422
+
+
+def test_list_chunks_counts_accesses_once_per_chunk():
+    """One request reads every rank's key, so a chunk's access count is its
+    most-accessed key's, not their sum."""
+    rank0, rank1 = (_key(h="aa", rank=rank, world_size=2) for rank in (0, 1))
+
+    def _access(seq: int, *keys: dict) -> dict:
+        return _batch(
+            seq=seq,
+            event_type="access",
+            backend="",
+            entries=[{"key": key} for key in keys],
+        )
+
+    with _client() as client:
+        _post_events(
+            client,
+            [
+                _batch(seq=1, entries=[{"key": rank0}, {"key": rank1}]),
+                _access(2, rank0, rank1),
+                _access(3, rank0),
+            ],
+        )
+
+        [row] = client.get("/directory/chunks").json()["chunks"]
+        assert row["access_count"] == 2
+
+
 def test_lookup_keys_form_returns_placements_and_tokens():
     with _client() as client:
         entry = {"key": _key(h="aa"), "size_bytes": 1, "token_ids": [1, 2, 3]}
