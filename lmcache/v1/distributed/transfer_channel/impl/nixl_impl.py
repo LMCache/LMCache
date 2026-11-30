@@ -393,8 +393,20 @@ class NixlTransferChannelContext(TransferChannelContext):
         # Report once whether UCX can use RDMA, read from the same environment
         # UCX read when the agent was created. UCX falls back to TCP silently,
         # so this log line is the only sign of it. Skipped for other backends.
+        # The check only reads files; if one can't be read, say so and go on,
+        # because a log line must never stop P2P from starting.
         if "UCX" in backends:
-            self._log_rdma_status(check_ucx_rdma(os.environ))
+            try:
+                status = check_ucx_rdma(os.environ)
+            except OSError as e:
+                logger.info(
+                    "NIXL transfer channel: could not check whether UCX can use "
+                    "RDMA (%s). Set UCX_PROTO_INFO=y to print the transport UCX "
+                    "picks for each operation.",
+                    e,
+                )
+            else:
+                self._log_rdma_status(status)
 
         # Local regions by id. L1 is registered first and is the only one
         # peers see.

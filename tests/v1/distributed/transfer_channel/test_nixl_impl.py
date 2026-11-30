@@ -484,3 +484,21 @@ def test_tcp_only_settings_warn_at_startup(monkeypatch, nixl_logs):
         assert "TCP" in line.getMessage()
     finally:
         ctx.close()
+
+
+def test_startup_continues_when_the_check_cannot_read_a_file(monkeypatch, nixl_logs):
+    def unreadable(env):
+        raise PermissionError("cannot read /sys/class/infiniband")
+
+    monkeypatch.setattr(
+        "lmcache.v1.distributed.transfer_channel.impl.nixl_impl.check_ucx_rdma",
+        unreadable,
+    )
+
+    ctx, _buf = _make_context()
+    try:
+        (line,) = _transport_lines(nixl_logs)
+        assert line.levelno == logging.INFO
+        assert "could not check" in line.getMessage()
+    finally:
+        ctx.close()
