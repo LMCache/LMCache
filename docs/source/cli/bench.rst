@@ -1262,7 +1262,7 @@ Fields:
 * ``HS`` -- head size (in elements).
 * ``dtype`` -- element dtype (e.g. ``float16``, ``bfloat16``, ``float32``,
   ``uint8``). The full set matches the keys of ``DTYPE_MAP`` in
-  ``lmcache/v1/kv_layer_groups.py``.
+  ``lmcache/v1/common/kv_layer_groups.py``.
 * ``layers`` -- number of layers in this group.
 
 Multi-group specs let you model heterogeneous layers (for example, MLA
@@ -1349,7 +1349,7 @@ Replicated readers use their writer's KV identity for deterministic filling.
 The bench verifies retrieved data on every rank and reports the rank and
 chunk for checksum mismatches.
 
-See ``parse_kvcache_shape_spec`` in ``lmcache/v1/kv_layer_groups.py``
+See ``parse_kvcache_shape_spec`` in ``lmcache/v1/common/kv_layer_groups.py``
 for the authoritative parsing rules and validation errors.
 
 
@@ -1374,6 +1374,13 @@ The summary adds ``Concurrency``, ``Elapsed (s)``, and ``Requests / s``.
 Use ``--interval 0`` when comparing throughput, otherwise the delay
 dominates. ``Requests / s`` counts cold/warm sequence pairs, matching
 ``Total requests``.
+
+In ``lmcache_driven`` mode a STORE reply can arrive before the stored objects
+are visible to lookups. The bench retries a warm LOOKUP that fully misses, or
+hits only a prefix, right after a successful cold STORE for up to 0.5 s, and
+logs ``LOOKUP retried N time(s)``. A miss or partial hit that outlasts the
+retries is a real one (for example a dropped store) and lowers the checksum
+pass rate.
 
 Size the server's L1 to hold the whole run. If stores arrive faster than
 the eviction controller frees memory, the server drops them, and the
@@ -2694,7 +2701,9 @@ hashes (the trailing partial chunk is never cached):
   kept. Evicted chunks are removed from the matcher. Only matched tokens
   are reported; CacheBlend's recompute is not modelled.
 
-Capacity is a token budget, since the trace carries no KV shape.
+Capacity is a token budget, since the trace carries no KV shape. Only whole
+chunks fit. A budget smaller than one chunk yields zero prefix and non-prefix
+hits.
 
 
 Quick start

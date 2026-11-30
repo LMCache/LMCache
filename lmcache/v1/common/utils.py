@@ -270,7 +270,7 @@ def normalize_and_discover_per_layer_formats(
     Returns:
         ``(normalized_kv_caches, engine_kv_formats)``: the canonical KV cache
         structure and one format per layer (length equals the layer count),
-        ready for :func:`lmcache.v1.kv_layer_groups.group_layers_by_identity`.
+        ready for :func:`lmcache.v1.common.kv_layer_groups.group_layers_by_identity`.
     """
 
     # Detect the whole structure once. A format that isn't a per-layer list (a
@@ -871,6 +871,11 @@ def _get_head_size_view(
         raise ValueError(f"k/v shape mismatch after decode: {k.shape} vs {v.shape}")
 
     return k.view(nb * bs, nh * hs), v.view(nb * bs, nh * hs)
+
+
+def cdiv(a: int, b: int) -> int:
+    """Ceiling division."""
+    return -(a // -b)
 
 
 def round_down(x: int, y: int) -> int:
