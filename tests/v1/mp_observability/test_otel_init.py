@@ -2,7 +2,6 @@
 """Unit tests for the ``start_http_server`` flag in OTel metrics init."""
 
 # Standard
-from importlib import metadata
 from types import ModuleType
 from unittest.mock import MagicMock, patch
 import os
@@ -26,6 +25,9 @@ from lmcache.v1.mp_observability.otel_init import (
     init_otel_metrics,
 )
 
+# Saved before the autouse fixture below replaces it.
+_grpc_observability_version = otel_init._grpc_observability_version
+
 
 @pytest.fixture(autouse=True)
 def _mock_otel_provider(monkeypatch):
@@ -42,7 +44,9 @@ def _mock_otel_provider(monkeypatch):
 @pytest.fixture(autouse=True)
 def _matching_grpcio_observability(monkeypatch):
     """Keep the installed grpcio-observability version out of these tests."""
-    monkeypatch.setattr(metadata, "version", lambda name: grpc.__version__)
+    monkeypatch.setattr(
+        otel_init, "_grpc_observability_version", lambda: grpc.__version__
+    )
 
 
 def test_init_otel_metrics_starts_http_server_by_default():
@@ -171,11 +175,6 @@ def test_init_grpc_otel_metrics_is_idempotent(monkeypatch):
 
 @pytest.mark.parametrize("plugin_version", ["1.78.0", None])
 def test_init_grpc_otel_metrics_skips_unverified_plugin(monkeypatch, plugin_version):
-    def version(name):
-        if plugin_version is None:
-            raise metadata.PackageNotFoundError(name)
-        return plugin_version
-
     plugin_cls = MagicMock()
     module = ModuleType("grpc_observability")
     module.OpenTelemetryPlugin = plugin_cls
@@ -183,13 +182,25 @@ def test_init_grpc_otel_metrics_skips_unverified_plugin(monkeypatch, plugin_vers
     monkeypatch.setattr(otel_init.sys, "platform", "linux")
     monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", None)
     monkeypatch.setattr(grpc, "__version__", "1.81.1")
-    monkeypatch.setattr(metadata, "version", version)
+    monkeypatch.setattr(
+        otel_init, "_grpc_observability_version", lambda: plugin_version
+    )
 
     with patch("lmcache.v1.mp_observability.otel_init.logger.warning") as mock_warning:
         init_grpc_otel_metrics(object())
 
     plugin_cls.assert_not_called()
     mock_warning.assert_called_once()
+
+
+def test_grpc_observability_version_rejects_a_shadowing_copy(monkeypatch, tmp_path):
+    package = tmp_path / "grpc_observability"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)
+
+    assert _grpc_observability_version() is None
 
 
 def test_init_grpc_otel_metrics_skips_non_linux_without_warning(monkeypatch):

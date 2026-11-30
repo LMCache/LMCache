@@ -16,7 +16,9 @@ from __future__ import annotations
 # Standard
 from collections.abc import Callable, Iterable
 from importlib import metadata
+from pathlib import Path
 from typing import TYPE_CHECKING
+import importlib.util
 import os
 import sys
 
@@ -319,9 +321,8 @@ def init_grpc_otel_metrics(meter_provider: "MeterProvider") -> None:
     # Third Party
     import grpc
 
-    try:
-        observability_version = metadata.version("grpcio-observability")
-    except metadata.PackageNotFoundError:
+    observability_version = _grpc_observability_version()
+    if observability_version is None:
         logger.warning(
             "grpcio-observability is not installed or its version is unknown; "
             "gRPC runtime metrics will not be exported. Install "
@@ -366,6 +367,26 @@ def init_grpc_otel_metrics(meter_provider: "MeterProvider") -> None:
 
     _GRPC_OTEL_PLUGIN = plugin
     logger.info("gRPC OpenTelemetry runtime metrics are enabled")
+
+
+def _grpc_observability_version() -> str | None:
+    """Return the version of the grpc_observability that import would load.
+
+    Returns:
+        The grpcio-observability version, or None when it is not installed or
+        its metadata belongs to a different copy than the importable one.
+    """
+    try:
+        dist = metadata.distribution("grpcio-observability")
+        spec = importlib.util.find_spec("grpc_observability")
+    except (metadata.PackageNotFoundError, ValueError):
+        return None
+    if spec is None or spec.origin is None:
+        return None
+    installed = Path(str(dist.locate_file("grpc_observability/__init__.py")))
+    if Path(spec.origin).resolve() != installed.resolve():
+        return None
+    return dist.version
 
 
 def shutdown_grpc_otel_metrics() -> None:
