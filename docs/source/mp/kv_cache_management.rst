@@ -31,7 +31,7 @@ adapter conservatively removes its already-stored assumption for the failed
 range; lower cache layers retain their normal miss and deduplication behavior.
 
 Tensor-parallel vLLM repair
---------------------------
+---------------------------
 
 With the companion vLLM TP repair implementation, eligible attention-only
 models can retain healthy shards across a rank-local external-cache failure.
@@ -47,6 +47,11 @@ steps; a missing or duplicate rank result cannot release another rank's source
 pin. Failure keeps the range eligible under existing STORE behavior. The
 ordinary packed KV-rank key already includes world size, so this does not add
 a storage-key format or storage-protocol version.
+
+Selective repair currently accepts one logical missing span per request. If
+different TP ranks lose different block positions, the companion scheduler
+falls back to suffix recompute from the earliest missing position. Same-position
+loss on multiple ranks remains eligible for selective repair.
 
 Hybrid TP, replicated-head layouts, multiple MP servers and PP repair are not
 enabled by this change. Same-topology numerical and CMX traces are required
