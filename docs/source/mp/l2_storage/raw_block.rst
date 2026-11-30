@@ -31,6 +31,11 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   power of two.
 - ``header_bytes``: Per-slot header reservation (default ``4096``).
 - ``meta_total_bytes``: Reserved metadata checkpoint region (default ``256MiB``).
+  The region holds two checkpoint copies, and each copy must fit the whole
+  index. A checkpoint larger than one copy is skipped, so newer entries are
+  lost on restart; the core logs a warning when a checkpoint passes 80% of a
+  copy. Changing this value changes the device layout, so the existing cache
+  is not recovered.
 - ``meta_magic`` / ``meta_version``: Metadata checkpoint identity/version knobs.
 - ``meta_checkpoint_interval_sec`` / ``meta_idle_quiet_ms`` /
   ``meta_enable_periodic`` / ``meta_verify_on_load``: Checkpoint and recovery
@@ -88,9 +93,11 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
 - ``raw_block`` owns on-device slot allocation, checkpointing, and recovery
   through ``RawBlockCore``. Slot reclamation is driven by the shared/global
   L2 eviction controller or explicit ``delete()`` calls.
-- POSIX restart recovery validates slot headers with an internal pool of 8
-  reader threads. Both regular ``io_uring`` and ``io_uring_cmd`` batch header
-  reads up to ``iouring_queue_depth``.
+- header recovery dispatches by the engine's ``max_batch_size``. Engines with
+  ``max_batch_size == 1`` (such as posix) validate per-slot headers with an
+  internal pool of 8 reader threads, while engines with ``max_batch_size > 1``
+  (such as io_uring including ``io_uring_cmd``) read the same headers through
+  the shared batched path in ``max_batch_size``-sized chunks.
 - ``slot_bytes``, ``header_bytes``, and ``meta_total_bytes`` must be multiples
   of ``block_align``.
 - If ``use_odirect`` or ``use_uring_cmd`` is enabled, the server's

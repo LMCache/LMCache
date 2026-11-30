@@ -48,13 +48,23 @@ environment:
 
    git clone https://github.com/LMCache/LMCache.git
    cd LMCache
-   pip install -v --no-build-isolation -e .
+   pip install -r requirements/build.txt
+   TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip install -v --no-build-isolation -e .
    cd ..
 
    git clone --recurse-submodules \
        https://github.com/LMCache/LMCache-Ascend.git
    cd LMCache-Ascend
    pip install -v --no-build-isolation -e .
+
+``--no-build-isolation`` builds inside the current environment, so the LMCache
+step needs ``requirements/build.txt`` installed first: its ``grpcio-tools``
+generates the gRPC bindings that ``lmcache server`` needs, and an editable
+build only warns when it has to skip them, leaving ``lmcache server`` unable
+to load its runtime. ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` keeps ``torch_npu``
+out of the build: ``setup.py`` imports torch to detect the device, and with
+the CANN runtime loaded the protoc embedded in ``grpcio-tools`` crashes
+inside ``build_py``.
 
 The ``third_party/hcomm`` submodule must match the container's CANN version.
 Check the installed CANN version, switch the submodule to the matching tag
@@ -131,6 +141,21 @@ it resolves to ``lmcache_driven``. Each worker logs the resolved mode:
 
 For environment preparation, container setup, and a DeepSeek-V4 walkthrough,
 see the full guide in :doc:`lmcache_driven`.
+
+Multiprocess event IPC
+----------------------
+
+The ``lmcache_driven`` transfer mode requires NPU interprocess events. The
+presence of ``torch.npu.Event`` and ``Event.from_ipc_handle`` alone does not
+guarantee that the installed torch_npu, CANN and driver support them.
+
+During KV-cache registration, LMCache checks the event API and attempts to
+construct ``Event(interprocess=True)`` on the target device. If construction
+fails, registration raises ``RuntimeError`` with the target device and the
+original runtime error. No ordinary-event fallback is used.
+
+This capability check does not record or export the temporary event, or verify
+cross-process handle import and synchronization.
 
 Engine-driven mode
 ------------------
