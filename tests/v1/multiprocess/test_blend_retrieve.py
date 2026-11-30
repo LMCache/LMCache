@@ -8,6 +8,7 @@ Moved from test_blend_load_store_opts.py in the blend package split."""
 # Standard
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import threading
 
 # Third Party
 import pytest
@@ -18,15 +19,10 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
-    ObjectKey,
     ShardReplicationDesc,
 )
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
-from lmcache.v1.multiprocess.modules.blend.request_state import (
-    BlendRequestState,
-    SparseReadLocks,
-)
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
 import lmcache.lmcache_native as lmcache_native
 
@@ -65,7 +61,6 @@ def _build_plan_engine_and_context(
     import torch
 
     eng = MagicMock(spec=BlendModule)
-    eng._request_state = BlendRequestState()
     for name in (
         "_build_cb_retrieve_plan_flat",
         "_resolve_cb_plan_invariants",
@@ -475,75 +470,6 @@ def test_reason_table():
 # ---------------------------------------------------------------------------
 
 
-def _fake_obj_key(chunk_hash: bytes, worker_id: int) -> ObjectKey:
-    return ObjectKey(
-        chunk_hash=chunk_hash, model_name="model", kv_rank=worker_id, object_group_id=0
-    )
-
-
-def test_obj_keys_cache_round_trip_tp1():
-    """At world_size=1, retrieve can rebuild from the feature-owned stash exactly."""
-    state = BlendRequestState()
-
-    # Simulate what the lookup's classify stores.
-    chunk_hashes = [b"h1", b"h2", b"h3"]
-    obj_keys_per_chunk = {h: [_fake_obj_key(h, 0)] for h in chunk_hashes}
-    state.replace_locks(
-        SparseReadLocks(
-            IPCCacheServerKey.from_token_ids("model", 1, None, [], request_id="req-1"),
-            obj_keys_per_chunk,
-            {},
-        )
-    )
-
-    # Simulate retrieve consuming the stash (take-once).
-    matches_sorted = [
-        SimpleNamespace(hash=h, cur_st=i) for i, h in enumerate(chunk_hashes)
-    ]
-    stash = state.take_locks("req-1")
-    cached = stash.per_hash if stash else None
-
-    assert cached is not None
-    assert all(r.hash in cached for r in matches_sorted)
-    rebuilt = [k for r in matches_sorted for k in cached[r.hash]]
-    assert len(rebuilt) == 3
-    assert [k.chunk_hash for k in rebuilt] == chunk_hashes
-    # Stash is now empty: a second take (the session destroy listener after
-    # a successful retrieve) releases nothing twice.
-    assert state.take_locks("req-1") is None
-
-
-def test_obj_keys_cache_round_trip_tp_expanded():
-    """world_size>1: cached entry per hash is a list of length world_size,
-    rebuilt list is flat chunk-major."""
-    state = BlendRequestState()
-
-    ws = 4
-    chunk_hashes = [b"h1", b"h2"]
-    per_hash = {h: [_fake_obj_key(h, w) for w in range(ws)] for h in chunk_hashes}
-    state.replace_locks(
-        SparseReadLocks(
-            IPCCacheServerKey.from_token_ids("model", 4, None, [], request_id="req-tp"),
-            per_hash,
-            {},
-        )
-    )
-
-    matches_sorted = [
-        SimpleNamespace(hash=h, cur_st=i) for i, h in enumerate(chunk_hashes)
-    ]
-    stash = state.take_locks("req-tp")
-    cached = stash.per_hash if stash else None
-    assert cached is not None
-    rebuilt = [k for r in matches_sorted for k in cached[r.hash]]
-    # Length = 2 chunks × 4 workers.
-    assert len(rebuilt) == 8
-    # Chunk-major: first 4 entries are h1's workers 0..3, then h2's.
-    assert [k.chunk_hash for k in rebuilt[:4]] == [b"h1"] * 4
-    assert [k.kv_rank for k in rebuilt[:4]] == [0, 1, 2, 3]
-    assert [k.chunk_hash for k in rebuilt[4:]] == [b"h2"] * 4
-
-
 def test_obj_keys_cache_miss_falls_back():
     """If the cache doesn't contain every match's hash, retrieve must
     fall back to recompute (handled in the engine; this test just pins
@@ -644,7 +570,7 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
 # ---------------------------------------------------------------------------
 #
 # The unified lookup read-locks every found chunk's object keys and stashes
-# them in ``BlendRequestState`` for the retrieve. A client that
+# them in ``BlendModule`` for the retrieve. A client that
 # drops all its matches -- e.g. every match falls inside vLLM's local prefix
 # cache coverage -- never sends ``CB_RETRIEVE_PRE_COMPUTED``, and before this
 # fix nothing released those locks: the retrieve's orphan sweep never ran, and
@@ -756,7 +682,6 @@ def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
     every chunk once per rank sharing it (``tp_replicas``). Returns the
     lookup key."""
     # First Party
-    from lmcache.v1.common.custom_types import IPCCacheServerKey
 
     blend._ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
         ShardReplicationDesc(group_tp_replicas=(tp_replicas,))
@@ -855,9 +780,9 @@ def test_retrieve_take_prevents_double_release_at_session_end():
     # Emulate the retrieve's consumption + release of the taken keys.
     session = ctx.session_manager.get("req-retrieved")
     assert session is not None
-    stash = blend._request_state.take_locks("req-retrieved")
+    stash = blend._cb_unretrieved_locks.pop("req-retrieved", None)
     assert stash is not None and len(stash.per_hash) == _UNRETRIEVED_N_CHUNKS
-    assert blend._request_state.get_owners("req-retrieved") == stash.owners
+    assert blend._cb_sparse_owners.get("req-retrieved") == stash.owners
     storage.finish_read_prefetched(
         [key for keys in stash.per_hash.values() for key in keys], read_locks=1
     )
@@ -866,7 +791,7 @@ def test_retrieve_take_prevents_double_release_at_session_end():
     # Session end must not release again.
     ctx.session_manager.remove("req-retrieved")
     assert storage.outstanding() == 0
-    assert blend._request_state.get_owners("req-retrieved") is None
+    assert blend._cb_sparse_owners.get("req-retrieved") is None
 
 
 def test_ttl_cleanup_releases_unretrieved_sparse_locks():
@@ -879,10 +804,10 @@ def test_ttl_cleanup_releases_unretrieved_sparse_locks():
     _run_unretrieved_lookup(blend, "req-abandoned")
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS
 
-    blend._request_state.set_cached_chunks("req-abandoned", {1})
+    blend._cb_cached_chunks["req-abandoned"] = {1}
     assert ctx.session_manager.cleanup_expired() == 1
     assert storage.outstanding() == 0
-    assert blend._request_state.get_cached_chunks("req-abandoned") == set()
+    assert blend._cb_cached_chunks.get("req-abandoned", set()) == set()
 
 
 def test_close_unregisters_the_destroy_listener():
@@ -923,10 +848,11 @@ def test_destroy_listener_failure_does_not_break_removal():
 def _classify_engine():
     """Engine with the real ``_sparse_classify`` bound over mocked state."""
     # Standard
-    import threading
 
     eng = MagicMock(spec=BlendModule)
-    eng._request_state = BlendRequestState()
+    eng._cb_jobs_lock = threading.Lock()
+    eng._cb_unretrieved_locks = {}
+    eng._cb_sparse_owners = {}
     eng._sparse_classify = BlendModule._sparse_classify.__get__(eng)
     eng._STALE_STRIKE_THRESHOLD = 2
     eng._pending_fp_lock = threading.Lock()
@@ -946,7 +872,6 @@ class _Key(str):
 
 def _classify_key(request_id: str = "req-classify"):
     # First Party
-    from lmcache.v1.common.custom_types import IPCCacheServerKey
 
     return IPCCacheServerKey(
         model_name="m",

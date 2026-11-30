@@ -9,10 +9,12 @@ import time
 if TYPE_CHECKING:
     # Standard
     from collections import OrderedDict
+    import threading
     import weakref
 
     # First Party
     from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+    from lmcache.v1.multiprocess.modules.blend.lookup import SparseReadLocks
     from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
         LMCacheDrivenTransferModule,
     )
@@ -37,7 +39,6 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _cb_chunk_major_object_keys,
     _classify_cb_read_groups,
 )
-from lmcache.v1.multiprocess.modules.blend.request_state import BlendRequestState
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
@@ -106,7 +107,9 @@ class RetrieveMixin:
 
     if TYPE_CHECKING:
         # State owned by BlendModule.__init__; declared so the mixin type-checks.
-        _request_state: BlendRequestState
+        _cb_unretrieved_locks: dict[str, SparseReadLocks]
+        _cb_sparse_owners: dict[str, dict[ObjectKey, int] | None]
+        _cb_jobs_lock: threading.Lock
         _ctx: "MPCacheServerContext"
         _event_bus: Any
         _transfer_module: "LMCacheDrivenTransferModule"
@@ -773,11 +776,10 @@ class RetrieveMixin:
                     f"slot_bound={slot_bound}",
                 )
         # Take once; owners remain available to later TP ranks and retrieves.
-        _stash = self._request_state.take_locks(key.request_id)
+        with self._cb_jobs_lock:
+            _stash = self._cb_unretrieved_locks.pop(key.request_id, None)
+            l1_owners = self._cb_sparse_owners.get(key.request_id)
         cached = _stash.per_hash if _stash else None
-        l1_owners = (
-            _stash.owners if _stash else self._request_state.get_owners(key.request_id)
-        )
         # One key per (hash, read group), chunk-major; the stash holds every
         # rank's keys only so the unretrieved ones can be released below.
         all_obj_keys = _cb_chunk_major_object_keys(

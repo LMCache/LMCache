@@ -49,10 +49,6 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
     _classify_cb_read_groups,
 )
-from lmcache.v1.multiprocess.modules.blend.request_state import (
-    BlendRequestState,
-    SparseReadLocks,
-)
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 logger = init_logger(__name__)
@@ -63,6 +59,15 @@ logger = init_logger(__name__)
 _PrefixLegSubmit = tuple[
     PrefetchHandle | None, tuple[int, ...], tuple[int, ...], int, bool
 ]
+
+
+@dataclass
+class SparseReadLocks:
+    """Sparse lookup reservation across TP ranks, with retained L1 owners."""
+
+    key: IPCCacheServerKey
+    per_hash: dict[bytes, list[ObjectKey]]
+    owners: dict[ObjectKey, int] | None
 
 
 @dataclass
@@ -106,7 +111,9 @@ class LookupMixin:
 
     if TYPE_CHECKING:
         # State owned by BlendModule.__init__ and the sibling mixins.
-        _request_state: BlendRequestState
+        _cb_unretrieved_locks: dict[str, SparseReadLocks]
+        _cb_sparse_owners: dict[str, dict[ObjectKey, int] | None]
+        _cb_cached_chunks: dict[str, set[int]]
         _ctx: "MPCacheServerContext"
         _event_bus: Any
         _cb_jobs: dict[str, "_CBUnifiedJob"]
@@ -332,9 +339,12 @@ class LookupMixin:
             self._ctx.session_manager.get_or_create(key.request_id)
             # A repeated lookup must release the superseded reservation;
             # otherwise only the replacement can be reached at session end.
-            prev = self._request_state.replace_locks(
-                SparseReadLocks(key, cache_entry, l1_owners)
-            )
+            with self._cb_jobs_lock:
+                prev = self._cb_unretrieved_locks.get(key.request_id)
+                self._cb_unretrieved_locks[key.request_id] = SparseReadLocks(
+                    key, cache_entry, l1_owners
+                )
+                self._cb_sparse_owners[key.request_id] = l1_owners
             if prev:
                 finish_lookup_read(
                     self._ctx,
@@ -771,9 +781,9 @@ class LookupMixin:
             # Chunk indices whose tokens are all already cached (verified
             # loadable by the sparse/segmented legs); the store skips them.
             self._ctx.session_manager.get_or_create(rid)
-            self._request_state.set_cached_chunks(
-                rid, covered_chunks(found + segmented_tail, chunk_size)
-            )
+            cached_chunks = covered_chunks(found + segmented_tail, chunk_size)
+            with self._cb_jobs_lock:
+                self._cb_cached_chunks[rid] = cached_chunks
         return CBUnifiedLookupResult(
             prefix_coverage_tokens=prefix_tokens,
             non_prefix_segments=found,

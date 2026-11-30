@@ -802,16 +802,15 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     key, instance_id, chunk_start, end, window_keys, window_firsts
                 )
             raise
-        if chunk_start == 0:
-            if response.success:
-                self._start_transfer(
-                    key,
-                    instance_id,
-                    entry,
-                    EventType.MP_RETRIEVE_START,
-                    response.context,
-                    window_keys,
-                )
+        if chunk_start == 0 and response.success:
+            self._start_transfer(
+                key,
+                instance_id,
+                entry,
+                EventType.MP_RETRIEVE_START,
+                response.context,
+                window_keys,
+            )
         if whole:
             return response
         if not (response.success and response.data):

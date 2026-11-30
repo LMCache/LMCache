@@ -146,7 +146,7 @@ A chunk missing **any** rank's or **any** read group's key is dropped whole
 and takes a stale strike (evicted from the matcher at the strike threshold;
 see [Fingerprint eviction](#fingerprint-eviction));
 the rest of the request proceeds. The found set's object keys are stashed in
-`BlendRequestState` for the retrieve; whatever no retrieve consumes is released
+`BlendModule` for the retrieve; whatever no retrieve consumes is released
 by the session-destroy listener. Retained L1 owners stay available to later TP
 ranks after the first retrieve takes the reservation. Content-dedup coverage
 lives in the same feature state and is removed on session destruction.

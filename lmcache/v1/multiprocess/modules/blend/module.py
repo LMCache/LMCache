@@ -13,6 +13,7 @@ import weakref
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.mp_coordinator.blend_client import BlendCoordinatorClient
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
@@ -31,11 +32,11 @@ from lmcache.v1.multiprocess.modules.blend.fingerprint_eviction import (
 )
 from lmcache.v1.multiprocess.modules.blend.lookup import (
     LookupMixin,
+    SparseReadLocks,
     _CBUnifiedJob,
 )
 from lmcache.v1.multiprocess.modules.blend.matcher import BlendTokenRangeMatcher
 from lmcache.v1.multiprocess.modules.blend.registration import RegistrationMixin
-from lmcache.v1.multiprocess.modules.blend.request_state import BlendRequestState
 from lmcache.v1.multiprocess.modules.blend.retrieve import (
     RetrieveMixin,
     _DeviceEvent,
@@ -158,10 +159,6 @@ class BlendModule(
         self._event_bus = ctx.event_bus
         self._cb_rope_state: dict[int, _CBRopeState] = {}
 
-        self._request_state = BlendRequestState()
-        # Backstop for locks the retrieve never consumed.
-        ctx.session_manager.destroy_listeners.append(self._release_unretrieved_locks)
-
         # vLLM may call retrieve twice per request; already-scattered ranges
         # are skipped. Bounded LRU keyed by (request id, WORKER id): at TP>1
         # each worker scatters into its own KV buffers, so the key must
@@ -195,7 +192,14 @@ class BlendModule(
         # Non-blocking cb_unified_lookup poll state (submit-once, poll-on-recall)
         # so the handler never holds a worker thread across the L2->L1 loads.
         self._cb_jobs: dict[str, _CBUnifiedJob] = {}
+        # Also guards request-owned reservations and coverage. Stored values
+        # are replaced or removed, never mutated after publication.
         self._cb_jobs_lock = threading.Lock()
+        self._cb_unretrieved_locks: dict[str, SparseReadLocks] = {}
+        # Owners survive the first take for later TP ranks and retrieves.
+        self._cb_sparse_owners: dict[str, dict[ObjectKey, int] | None] = {}
+        self._cb_cached_chunks: dict[str, set[int]] = {}
+        ctx.session_manager.destroy_listeners.append(self._release_unretrieved_locks)
 
         # Async fingerprint registration: store enqueues (stream-ordered via
         # the device host-func dispatcher), worker drains. The request_id is
@@ -297,7 +301,10 @@ class BlendModule(
         would pin its sparse-prefetched chunks in L1 forever. Session
         destruction is the safe release point: no retrieve can arrive after.
         """
-        stash = self._request_state.remove(session.request_id)
+        with self._cb_jobs_lock:
+            stash = self._cb_unretrieved_locks.pop(session.request_id, None)
+            self._cb_sparse_owners.pop(session.request_id, None)
+            self._cb_cached_chunks.pop(session.request_id, None)
         if not stash:
             return
         keys = [key for hash_keys in stash.per_hash.values() for key in hash_keys]
