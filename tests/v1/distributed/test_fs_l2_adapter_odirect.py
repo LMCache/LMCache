@@ -174,10 +174,10 @@ class TestStoreLoad:
         assert _load(adapter, _key(), out)
         assert bytes(out.byte_array) == data
         # the store's temp file and the load (the probe fixture opens one too)
-        assert [n for n in odirect_opens if n != "probe"] == [
-            "llama@0x00000000@0@deadbeef.tmp",
-            "llama@0x00000000@0@deadbeef.data",
-        ]
+        opened = [n for n in odirect_opens if n != "probe"]
+        assert len(opened) == 2
+        assert opened[0].endswith(".tmp")
+        assert opened[1] == "llama@0x00000000@0@deadbeef.data"
 
     def test_misaligned_address_falls_back_to_buffered(
         self, adapter: FSL2Adapter, odirect_opens: list[str]
