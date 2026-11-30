@@ -266,6 +266,12 @@ class FSL2Adapter(L2AdapterInterface):
 
     _DELETE_CONCURRENCY = 64
 
+    # One executor job stores up to this many keys or bytes, whichever comes
+    # first, so a batch cannot monopolise a worker while large objects are
+    # written and small-object batches still amortise the handoff.
+    _STORE_JOB_MAX_KEYS = 32
+    _STORE_JOB_MAX_BYTES = 8 * 1024 * 1024
+
     def __init__(self, config: FSL2AdapterConfig):
         super().__init__()
         self._config = config
@@ -655,6 +661,54 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- store ----------------------------------------------------------
 
+    def _store_keys_sync(
+        self,
+        pairs: list[tuple[ObjectKey, Union[bytes, memoryview]]],
+    ) -> tuple[list[ObjectKey], list[int], bool]:
+        """Store a bounded batch in one executor job.
+
+        Runs on the executor thread: one open/write/replace per key, with the
+        same skip-existing and failure-isolation rules as the per-key path.
+        Returns the stored keys, their sizes, and whether any key failed.
+        """
+        stored: list[ObjectKey] = []
+        sizes: list[int] = []
+        failed = False
+        for key, buf in pairs:
+            file_path, tmp_path = self._key_to_file_and_tmp_path(key)
+            if os.path.exists(file_path):
+                continue
+            size = len(buf)
+            try:
+                if self._use_odirect:
+                    self._write_with_odirect(tmp_path, buf)
+                else:
+                    fd = os.open(
+                        tmp_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o644,
+                    )
+                    try:
+                        _write_full(fd, buf)
+                    finally:
+                        os.close(fd)
+                os.replace(tmp_path, file_path)
+            except Exception:
+                logger.exception("FSL2Adapter failed to store %s", file_path)
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    # Best-effort cleanup: the temp path may not exist, or a
+                    # pre-existing directory may occupy it. Never let cleanup
+                    # abort the rest of the batch.
+                    pass
+                failed = True
+                continue
+            stored.append(key)
+            sizes.append(size)
+            logger.debug("FSL2Adapter stored key %s (%d bytes)", file_path.name, size)
+        return stored, sizes, failed
+
     async def _execute_store(
         self,
         keys: list[ObjectKey],
@@ -665,50 +719,43 @@ class FSL2Adapter(L2AdapterInterface):
         bytes_written = 0
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
+        batch: list[tuple[ObjectKey, Union[bytes, memoryview]]] = []
+        batch_bytes = 0
+
+        async def flush() -> None:
+            nonlocal batch, batch_bytes, success, bytes_written
+            if not batch:
+                return
+            try:
+                stored, sizes, failed = await self._loop.run_in_executor(
+                    None, self._store_keys_sync, batch
+                )
+            except Exception:
+                logger.exception("FSL2Adapter store task %s failed", task_id)
+                success = False
+                batch = []
+                batch_bytes = 0
+                return
+            stored_keys.extend(stored)
+            stored_sizes.extend(sizes)
+            bytes_written += sum(sizes)
+            success = success and not failed
+            batch = []
+            batch_bytes = 0
+
         try:
             for key, obj in zip(keys, objects, strict=True):
-                file_path, tmp_path = self._key_to_file_and_tmp_path(key)
-
-                # Skip if already stored on disk
-                if await aiofiles.os.path.exists(file_path):
-                    continue
                 buf = obj.byte_array
-                size = len(buf)
-
-                try:
-                    if self._use_odirect:
-                        await self._loop.run_in_executor(
-                            None,
-                            self._write_with_odirect,
-                            tmp_path,
-                            buf,
-                        )
-                    else:
-                        async with aiofiles.open(tmp_path, "wb") as f:
-                            await f.write(buf)
-
-                    await aiofiles.os.replace(tmp_path, file_path)
-                    bytes_written += size
-                    stored_keys.append(key)
-                    stored_sizes.append(size)
-                    logger.debug(
-                        "FSL2Adapter stored key %s (%d bytes)",
-                        file_path.name,
-                        size,
-                    )
-                except Exception:
-                    logger.exception(
-                        "FSL2Adapter failed to store %s",
-                        file_path,
-                    )
-                    if await aiofiles.os.path.exists(tmp_path):
-                        await aiofiles.os.unlink(tmp_path)
-                    success = False
+                batch.append((key, buf))
+                batch_bytes += len(buf)
+                if (
+                    len(batch) >= self._STORE_JOB_MAX_KEYS
+                    or batch_bytes >= self._STORE_JOB_MAX_BYTES
+                ):
+                    await flush()
+            await flush()
         except Exception:
-            logger.exception(
-                "FSL2Adapter store task %s failed",
-                task_id,
-            )
+            logger.exception("FSL2Adapter store task %s failed", task_id)
             success = False
 
         if stored_keys:
@@ -747,7 +794,7 @@ class FSL2Adapter(L2AdapterInterface):
         for i, key in enumerate(keys):
             file_path = self._key_to_path(key)
             try:
-                dst_buf = objects[i].byte_array
+                dst_buf: Union[bytes, memoryview] = objects[i].byte_array
                 expected = len(dst_buf)
                 num_read: Optional[int] = None
 
