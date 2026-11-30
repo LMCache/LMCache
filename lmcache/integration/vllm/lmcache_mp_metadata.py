@@ -811,6 +811,10 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             remain independent; this does not acknowledge storage persistence.
         writeback_results: Missing-range operation identities mapped to normal
             STORE admission outcomes. These do not acknowledge L2 persistence.
+        writeback_rank_results: TP STORE admission outcomes, retaining each
+            engine rank so partial completions cannot release shared source pins.
+        failed_rank_load_ranges: Request-specific ``(rank, group, start, end,
+            storage_generation)`` failures for rank-targeted ordinary STORE.
     """
 
     completed_store_requests: dict[str, int]
@@ -819,6 +823,10 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
         default_factory=dict
     )
     writeback_results: dict[str, bool] = field(default_factory=dict)
+    writeback_rank_results: dict[str, dict[int, bool]] = field(default_factory=dict)
+    failed_rank_load_ranges: dict[str, list[tuple[int, int, int, int, str]]] = field(
+        default_factory=dict
+    )
     failed_group_load_ranges: dict[str, list[tuple[int, int, int, str]]] = field(
         default_factory=dict
     )
@@ -864,11 +872,26 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
         results = dict(self.writeback_results)
         for identity, success in other.writeback_results.items():
             results[identity] = results.get(identity, True) and success
+        rank_results = {
+            identity: dict(ranks)
+            for identity, ranks in self.writeback_rank_results.items()
+        }
+        for identity, ranks in other.writeback_rank_results.items():
+            merged_ranks = rank_results.setdefault(identity, {})
+            for rank, success in ranks.items():
+                merged_ranks[rank] = merged_ranks.get(rank, True) and success
+        rank_loads = {
+            rid: list(spans) for rid, spans in self.failed_rank_load_ranges.items()
+        }
+        for rid, spans in other.failed_rank_load_ranges.items():
+            rank_loads.setdefault(rid, []).extend(spans)
         return LMCacheMPWorkerMetadata(
             failed_load_ranges=loads,
             failed_group_load_ranges=grouped,
             preserved_store_frontiers=frontiers,
             writeback_results=results,
+            writeback_rank_results=rank_results,
+            failed_rank_load_ranges=rank_loads,
             completed_store_requests=merged,
             failed_store_requests=(
                 self.failed_store_requests | other.failed_store_requests

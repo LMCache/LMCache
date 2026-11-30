@@ -23,6 +23,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
 )
+from lmcache.integration.vllm.vllm_multi_process_adapter import ParallelStrategy  # noqa: E402
 
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     LoadStoreOp,
@@ -650,6 +651,7 @@ def test_hybrid_delivery_reports_attention_hole_and_healthy_checkpoint(
         ],
     )
     worker = connector.worker_adapter = MagicMock()
+    worker.parallel_strategy = ParallelStrategy(1, 0, 1, 1, 1)
     worker.lmcache_tokens_per_chunk = 128
     worker.get_finished.return_value = (set(), {"req"})
     worker.get_failed_request_ids.return_value = {"req"}
@@ -815,6 +817,7 @@ def test_attention_delivery_uses_single_group_recovery_and_keeps_the_suffix(
         groups=[RetrieveGroupCoverage(0, [0], "attention", 0, [0, 2], [1])],
     )
     worker = connector.worker_adapter = MagicMock()
+    worker.parallel_strategy = ParallelStrategy(1, 0, 1, 1, 1)
     worker.lmcache_tokens_per_chunk = 128
     worker.get_finished.return_value = (set(), {"req"})
     worker.get_failed_request_ids.return_value = set()
@@ -852,3 +855,41 @@ def test_attention_lookup_coverage_is_enabled_only_for_selective_repair(
     connector.get_num_new_matched_tokens(_request(), 0)
     configs = adapter.maybe_submit_lookup_request.call_args.kwargs["request_configs"]
     assert configs["holemiss_coverage"] is repair_policy
+
+
+def test_writeback_rank_results_preserve_missing_and_failed_shards():
+    """Independent rank completions cannot acknowledge a different shard."""
+    from lmcache.integration.vllm.lmcache_mp_metadata import LMCacheMPWorkerMetadata
+
+    rank0 = LMCacheMPWorkerMetadata({}, writeback_rank_results={"store-a": {0: True}})
+    rank1 = LMCacheMPWorkerMetadata(
+        {}, writeback_rank_results={"store-a": {1: False}, "store-b": {1: True}}
+    )
+    merged = rank0.aggregate(rank1)
+    assert merged.writeback_rank_results == {
+        "store-a": {0: True, 1: False},
+        "store-b": {1: True},
+    }
+    assert rank0.writeback_rank_results == {"store-a": {0: True}}
+
+
+def test_targeted_writeback_waits_for_every_target_rank():
+    """A partial or duplicate ACK cannot settle another rank's STORE."""
+    from lmcache.integration.vllm.lmcache_mp_connector import _PendingWriteback
+    from lmcache.v1.common.recomputed_writeback import RecomputedWriteback
+    from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
+
+    ledger = RecomputedWriteback()
+    ledger.observe(0, 128)
+    ticket = ledger.begin(0, 128)
+    metadata = LMCacheMPRequestMetadata(
+        request_id="repair",
+        direction="STORE",
+        op=LoadStoreOp(token_bytes=b"\0" * 512, block_ids=[[7]], start=0, end=128),
+        request_configs={"recomputed_writeback_ranks": (0, 1)},
+    )
+    pending = _PendingWriteback(ledger, ticket, metadata)
+    assert pending.record_rank_results({0: True}) is None
+    assert pending.record_rank_results({0: True, 9: True}) is None
+    assert pending.record_rank_results({1: False}) is False
+    assert ledger.has_pending

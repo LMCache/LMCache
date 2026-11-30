@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from typing import TYPE_CHECKING, Any
 import math
@@ -598,6 +598,25 @@ class _PendingWriteback:
     ledger: RecomputedWriteback
     ticket: WritebackTicket
     metadata: LMCacheMPRequestMetadata
+    rank_results: dict[int, bool] = field(default_factory=dict)
+
+    def record_rank_results(self, results: dict[int, bool]) -> bool | None:
+        """Accumulate ordinary STORE outcomes without acknowledging missing ranks.
+
+        Args:
+            results: Engine ranks and their ordinary STORE admission outcomes.
+
+        Returns:
+            None until every targeted rank has settled, then whether all of
+            them succeeded. Duplicate results cannot turn failure into success.
+        """
+        expected = set(self.metadata.request_configs["recomputed_writeback_ranks"])
+        for rank, success in results.items():
+            if rank in expected:
+                self.rank_results[rank] = self.rank_results.get(rank, True) and success
+        if set(self.rank_results) == expected:
+            return all(self.rank_results.values())
+        return None
 
 
 class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
@@ -761,7 +780,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             len(groups) == 1
             and 0 in self._hybrid_attention_layers
             and not self._hybrid_recurrent_groups
-            and vllm_config.parallel_config.world_size == 1
+            and (
+                vllm_config.parallel_config.world_size == 1
+                or (
+                    vllm_config.parallel_config.pipeline_parallel_size == 1
+                    and vllm_config.parallel_config.data_parallel_size == 1
+                    and vllm_config.parallel_config.decode_context_parallel_size == 1
+                    and vllm_config.parallel_config.prefill_context_parallel_size == 1
+                    and vllm_config.parallel_config.tensor_parallel_size
+                    <= vllm_config.model_config.get_total_num_kv_heads()
+                )
+            )
             and vllm_config.speculative_config is None
             and not self._save_unfull_chunk
         )
@@ -883,6 +912,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         parallel_strategy = build_parallel_strategy_from_vllm_config(
             vllm_config, n_servers
         )
+        self._attention_coverage = self._attention_coverage and n_servers == 1
 
         self.dispatcher = None
 
@@ -922,8 +952,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
             self._writeback_backlog: dict[tuple[str, bytes], RecomputedWriteback] = {}
+            self._writeback_targets: dict[
+                tuple[tuple[str, bytes], int, int, int], set[int]
+            ] = {}
             self._writeback_supported = (
-                parallel_strategy.vllm_world_size == 1
+                (parallel_strategy.vllm_world_size == 1 or self._attention_coverage)
                 and (
                     self._hybrid_coverage
                     or (
@@ -1419,10 +1452,23 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         for meta in metadata.requests:
             if meta.direction != "STORE":
                 continue
+            ranks = (meta.request_configs or {}).get("recomputed_writeback_ranks")
+            if ranks is not None and (
+                self.worker_adapter.parallel_strategy.vllm_worker_id not in ranks
+            ):
+                continue
             request_ids.append(meta.request_id)
             ops.append(meta.op)
             cache_salts.append(meta.cache_salt)
-            request_configs_list.append(meta.request_configs)
+            request_configs_list.append(
+                {
+                    k: v
+                    for k, v in meta.request_configs.items()
+                    if k != "recomputed_writeback_ranks"
+                }
+                if ranks is not None
+                else meta.request_configs
+            )
 
         if len(request_ids) == 0:
             if self.dispatcher is not None:
@@ -1554,6 +1600,23 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 else:
                     start, end, generation, gid = span
                     grouped.setdefault(rid, []).append((gid, start, end, generation))
+        ranked, rank_writebacks = {}, {}
+        if self.worker_adapter.parallel_strategy.vllm_world_size > 1:
+            rank = self.worker_adapter.parallel_strategy.vllm_worker_id
+            for rid, spans in loads.items():
+                ranked.setdefault(rid, []).extend(
+                    (rank, 0, start, end, generation)
+                    for start, end, generation in spans
+                )
+            for rid, spans in grouped.items():
+                ranked.setdefault(rid, []).extend(
+                    (rank, gid, start, end, generation)
+                    for gid, start, end, generation in spans
+                )
+            rank_writebacks = {
+                identity: {rank: ok} for identity, ok in writebacks.items()
+            }
+            loads, grouped, writebacks = {}, {}, {}
         if not self.lazy_offload:
             return (
                 LMCacheMPWorkerMetadata(
@@ -1562,8 +1625,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     failed_group_load_ranges=grouped,
                     preserved_store_frontiers=frontiers,
                     writeback_results=writebacks,
+                    writeback_rank_results=rank_writebacks,
+                    failed_rank_load_ranges=ranked,
                 )
-                if loads or grouped or writebacks or frontiers
+                if loads
+                or grouped
+                or writebacks
+                or frontiers
+                or ranked
+                or rank_writebacks
                 else None
             )
         completed_store_requests = self.worker_adapter.get_completed_store_requests()
@@ -1575,12 +1645,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             or grouped
             or writebacks
             or frontiers
+            or ranked
+            or rank_writebacks
         ):
             return LMCacheMPWorkerMetadata(
                 failed_load_ranges=loads,
                 failed_group_load_ranges=grouped,
                 preserved_store_frontiers=frontiers,
                 writeback_results=writebacks,
+                writeback_rank_results=rank_writebacks,
+                failed_rank_load_ranges=ranked,
                 completed_store_requests=completed_store_requests or {},
                 failed_store_requests=failed_store_requests or set(),
             )
@@ -2092,7 +2166,21 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                             self._writeback_backlog[
                                 self._writeback_content_key(tracker)
                             ] = tracker.writeback
+            for rid, spans in meta.failed_rank_load_ranges.items():
+                tracker = self.request_trackers.get(rid)
+                if tracker is None or not self._writeback_supported:
+                    continue
+                for rank, gid, start, end, generation in spans:
+                    if generation != tracker.writeback_generation:
+                        continue
+                    tracker.writeback.observe(start, end, group_id=gid)
+                    content = self._writeback_content_key(tracker)
+                    self._writeback_backlog[content] = tracker.writeback
+                    self._writeback_targets.setdefault(
+                        (content, gid, start, end), set()
+                    ).add(rank)
             self._complete_recomputed_writebacks(meta.writeback_results)
+            self._complete_rank_writebacks(meta.writeback_rank_results)
         if not self.lazy_offload:
             return
         meta = connector_output.kv_connector_worker_meta
@@ -2715,8 +2803,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             or tracker.internal_replay
         ):
             return
-        if self.scheduler_adapter.world_size != 1:
-            return
         for group_id in tracker.writeback.group_ids:
             self._queue_group_writebacks(tracker, group_id)
 
@@ -2731,6 +2817,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             store, ticket = LMCacheMPRequestMetadata.GetWritebackMetadata(
                 tracker, span, self._group_tokens_per_block, group_id=group_id
             )
+            if self.scheduler_adapter.world_size > 1:
+                content = self._writeback_content_key(tracker)
+                ranks = self._writeback_targets[(content, group_id, *span)]
+                store.request_configs["recomputed_writeback_ranks"] = tuple(
+                    sorted(ranks)
+                )
             identity = store.request_configs["recomputed_writeback_id"]
             pool.touch(
                 [pool.blocks[bid] for bid in store.op.flat_block_ids if bid != 0]
@@ -2746,6 +2838,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 *span,
             )
 
+    def _complete_rank_writebacks(self, results: dict[str, dict[int, bool]]) -> None:
+        """Keep source pins until all targeted ordinary STOREs have settled."""
+        settled = {}
+        for identity, ranks in results.items():
+            pending = self._pending_writebacks.get(identity)
+            if pending is None:
+                continue
+            success = pending.record_rank_results(ranks)
+            if success is not None:
+                settled[identity] = success
+        self._complete_recomputed_writebacks(settled)
+
     def _complete_recomputed_writebacks(self, results: dict[str, bool]) -> None:
         pool = self._gpu_block_pool
         for identity, success in results.items():
@@ -2758,6 +2862,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 for content, saved in list(self._writeback_backlog.items()):
                     if saved is ledger:
                         del self._writeback_backlog[content]
+                        if self.scheduler_adapter.world_size > 1:
+                            self._writeback_targets = {
+                                key: ranks
+                                for key, ranks in self._writeback_targets.items()
+                                if key[0] != content
+                            }
             logger.info(
                 "KV_WRITEBACK_ACK id=%s request=%s range=%d:%d success=%s",
                 identity,
