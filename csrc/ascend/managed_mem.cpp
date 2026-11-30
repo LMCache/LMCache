@@ -334,7 +334,7 @@ void hal_host_unregister_ptr(void* ptr) {
     }
     auto mret = munmap(reinterpret_cast<void*>(ptr), bufferSize);
     if (mret != 0) {
-      std::cout << "Unable to unmap memory: " << ret << std::endl;
+      std::cout << "Unable to unmap memory: " << mret << std::endl;
     }
   }
 }
