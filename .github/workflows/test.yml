@@ -52,14 +52,14 @@ jobs:
           node-version: "22"
       - name: Install browser test dependencies
         run: |
-          python -m pip install pytest playwright
+          python -m pip install pytest playwright fastapi httpx uvicorn
           python -m playwright install --with-deps chrome
       - name: Run Node regressions
         run: node --test tests/lmcache_frontend/test_*.cjs
       - name: Run browser regressions without optional dependency skips
         run: |
           python -c "import playwright.sync_api"
-          python -m pytest --confcutdir=tests/lmcache_frontend -q -o log_cli=false tests/lmcache_frontend/test_node_management_browser.py
+          python -m pytest --confcutdir=tests/lmcache_frontend -q -o log_cli=false tests/lmcache_frontend/test_node_management_browser.py tests/lmcache_frontend/test_node_management_api.py
 
   changes:
     name: Detect changes
