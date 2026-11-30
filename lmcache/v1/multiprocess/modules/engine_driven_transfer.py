@@ -12,7 +12,6 @@ import time
 import torch
 
 # First Party
-from lmcache.v1.client.transfer_context.base import EngineDrivenContextMetadata
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
@@ -27,6 +26,7 @@ from lmcache.v1.common.periodic_thread import (
     ThreadRunSummary,
     create_periodic_thread,
 )
+from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -96,7 +96,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "lmcache_driven":
             return None
-        return cls(build_ctx.engine_context)
+        module = cls(build_ctx.engine_context)
+        build_ctx.registration_targets["register_kv_cache_engine_driven_context"] = (
+            module
+        )
+        return module
 
     def __init__(self, ctx: MPCacheServerContext) -> None:
         self._ctx = ctx
@@ -171,13 +175,16 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for event, _ in pending:
             self._publish_transfer_end(event, False)
 
-    def touch_instance(self, instance_id: int) -> None:
+    def touch_instance(self, instance_id: int) -> bool:
         """Refresh the worker's last-seen time and mark it ping-proven.
 
         A no-op if the instance is not tracked.
 
         Args:
             instance_id: The worker instance ID.
+
+        Returns:
+            True if the registration exists, otherwise False.
         """
         now = time.monotonic()
         with self._lock:
@@ -185,6 +192,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if entry is not None:
                 entry.last_seen = now
                 entry.has_liveness_signal = True
+            return entry is not None
 
     def tracked_instance_count(self) -> int:
         """Return the number of currently registered non-GPU instances."""

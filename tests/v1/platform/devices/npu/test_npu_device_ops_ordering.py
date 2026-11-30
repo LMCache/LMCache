@@ -12,8 +12,6 @@ import pytest
 from lmcache.v1.platform.devices.npu import device_ops as npu_device_ops_module
 from lmcache.v1.platform.devices.npu.device_ops import NpuDeviceOps
 
-pytestmark = pytest.mark.no_shared_allocator
-
 
 def _unexpected_block_kernel(*_args: object) -> None:
     raise AssertionError("block kernel must not run in this test")

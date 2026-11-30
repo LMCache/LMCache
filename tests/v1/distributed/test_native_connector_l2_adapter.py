@@ -1426,6 +1426,49 @@ class TestUsageTracking:
         assert usage.usage_fraction == pytest.approx(0.2)
         assert usage.total_bytes_used == 400
 
+    def test_store_notifier_signals_after_usage_is_updated(self, monkeypatch):
+        key = ObjectKey(
+            chunk_hash=ObjectKey.IntHash2Bytes(1),
+            model_name="test_model",
+            kv_rank=0,
+            cache_salt="tenant",
+        )
+        usage_at_notify = []
+
+        class ObservedNotifier:
+            def __init__(self) -> None:
+                self._notifier = create_event_notifier()
+
+            def fileno(self) -> int:
+                return self._notifier.fileno()
+
+            def notify(self) -> None:
+                if self.fileno() == store_fd:
+                    # Capture usage before the demux thread wakes the consumer.
+                    usage_at_notify.append(adp.get_usage())
+                self._notifier.notify()
+
+            def close(self) -> None:
+                self._notifier.close()
+
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter"
+            ".create_event_notifier",
+            ObservedNotifier,
+        )
+        adp = NativeConnectorL2Adapter(
+            MockNativeConnector(), _MEMORY_TAGS, max_capacity_gb=2000 / (1024**3)
+        )
+        try:
+            store_fd = adp.get_store_event_fd()
+            adp.submit_store_task([key], [create_memory_obj(size=100)])
+            assert wait_for_event_fd(store_fd)
+            (usage,) = usage_at_notify
+            assert usage.total_bytes_used == 400
+            assert usage.bytes_by_cache_salt == {"tenant": 400}
+        finally:
+            adp.close()
+
     def test_get_usage_after_delete(self, adapter_with_capacity):
         adp = adapter_with_capacity
         store_fd = adp.get_store_event_fd()
