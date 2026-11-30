@@ -405,7 +405,6 @@ def _build_request(
         lock_mode=spec.lock_mode,
         allowed_l1_memory_tags=spec.allowed_l1_memory_tags,
         allowed_l2_memory_tags=spec.allowed_l2_memory_tags,
-        priority=spec.priority,
     )
 
 
@@ -472,9 +471,6 @@ class InFlightPrefetchRequest:
     # to use; None allows all (immutable)
     allowed_l1_memory_tags: frozenset[MemoryTags] | None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None
-
-    # See PrefetchPriority (immutable)
-    priority: PrefetchPriority = PrefetchPriority.NORMAL
 
     # The locked and reserved keys during the prefetch lifecycle.
     key_states: PrefetchKeyState = field(default_factory=PrefetchKeyState)
@@ -655,8 +651,7 @@ class PrefetchController(StorageControllerInterface):
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
         self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
-        # HIGH-priority requests: they start ahead of the NORMAL ones and
-        # never wait for the watermark.
+        # HIGH-priority requests: none of the NORMAL ones starts while one waits.
         self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
             deque()
         )
@@ -1198,7 +1193,8 @@ class PrefetchController(StorageControllerInterface):
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
-        order, then ``NORMAL`` ones.
+        order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
+        waits.
         """
         while self._high_priority_queue or self._pending_queue:
             queue = self._high_priority_queue or self._pending_queue
@@ -1227,10 +1223,9 @@ class PrefetchController(StorageControllerInterface):
         regardless, so a request that can never fit does not block the
         queue.
 
-        A ``HIGH`` request always starts. Its lookup holds the read locks of
-        its earlier legs, so the prefetch-locked bytes it would wait for are
-        partly its own and stay until it has run; its loads are fitted to
-        what L1 has left instead (see ``_fit_l2_plan_to_l1_capacity``).
+        A ``HIGH`` request always starts: the prefetch-locked bytes it would
+        wait for include those of its own lookup's earlier legs, which stay
+        locked until it has run.
 
         Args:
             spec: The request at the head of the pending queue.
@@ -1483,8 +1478,6 @@ class PrefetchController(StorageControllerInterface):
             if self._is_l2_eligible(request, l2_idx)
         }
         self._plan_load(request, active_l2_descs)
-        if request.priority == PrefetchPriority.HIGH:
-            self._fit_l2_plan_to_l1_capacity(request, active_l2_descs)
 
         # Step 3: reserve L1 write buffers for the planned L2 keys
         # with L1-L2 affinity.
@@ -1546,103 +1539,6 @@ class PrefetchController(StorageControllerInterface):
 
         # Step 6: submit the load tasks to L2 adapters
         self._submit_load_tasks(request, reserved_objs)
-
-    def _fit_l2_plan_to_l1_capacity(
-        self,
-        request: InFlightPrefetchRequest,
-        active_l2_descs: dict[int, L2AdapterDescriptor],
-    ) -> None:
-        """Cut the L2 plan of a ``HIGH`` request down to what L1 can take.
-
-        A ``HIGH`` request is not held back by the watermark, so it is held
-        to it here: chunks are kept in request order while their L2 loads
-        fit, per L1 manager, in the smaller of
-
-        1. ``inflight_watermark`` * capacity - (staging + lookup +
-           prefetch-locked bytes), and
-        2. free bytes - lookup bytes,
-
-        the two conditions of ``_can_admit_new_prefetch``. From the first
-        chunk that does not fit on, no L2 cell is loaded: their L2 locks are
-        returned and the request is planned again, which also releases the
-        L1 hits of a ``whole_chunk`` chunk that is no longer complete. Cells
-        L1 already holds cost nothing and are kept.
-
-        Args:
-            request: The request, planned and not yet reserved.
-            active_l2_descs: The L2 adapters the plan may load from.
-        """
-        states = request.key_states
-        lookup_bytes = sum(
-            other.get_max_load_bytes()
-            for other in self._in_flight_requests.values()
-            if other is not request and other.phase == PrefetchPhase.LOOKUP
-        )
-        available: dict[int, float] = {}
-        for l2_idx, _cells in states.l2_locked_keys.items():
-            l1_idx = self._get_l2_affinity_manager(l2_idx)
-            if l1_idx in available:
-                continue
-            l1_manager = self._l1_managers[l1_idx]
-            used_bytes, total_bytes = l1_manager.get_memory_usage()
-            if total_bytes == 0:
-                available[l1_idx] = float("inf")  # a shadow L1: views are free
-                continue
-            held_bytes = (
-                l1_manager.get_staging_memory_usage()
-                + lookup_bytes
-                + l1_manager.get_prefetch_locked_bytes()
-            )
-            available[l1_idx] = min(
-                self._inflight_watermark * total_bytes - held_bytes,
-                total_bytes - used_bytes - lookup_bytes,
-            )
-
-        row_bytes = [
-            get_size_bytes(group.layout_desc.shapes, group.layout_desc.dtypes)
-            for group in request.key_groups
-        ]
-        num_cols = len(request.key_groups[0].keys)
-        num_kept_cols = num_cols
-        for col in range(num_cols):
-            needed: dict[int, int] = defaultdict(int)
-            for l2_idx, cells in states.l2_locked_keys.items():
-                l1_idx = self._get_l2_affinity_manager(l2_idx)
-                for row_id, row in enumerate(cells):
-                    if row.test(col):
-                        needed[l1_idx] += row_bytes[row_id]
-            if any(size > available[l1_idx] for l1_idx, size in needed.items()):
-                num_kept_cols = col
-                break
-            for l1_idx, size in needed.items():
-                available[l1_idx] -= size
-        if num_kept_cols == num_cols:
-            return
-
-        num_dropped = 0
-        for l2_idx, cells in list(states.l2_locked_keys.items()):
-            dropped = cells.zeros_like()
-            for row_id, row in enumerate(cells):
-                for col in row.get_indices_list():
-                    if col >= num_kept_cols:
-                        dropped[row_id].set(col)
-            keys = _gather_keys(request.key_groups, dropped)
-            if not keys:
-                continue
-            num_dropped += len(keys)
-            self._l2_adapters[l2_idx].submit_unlock(keys)
-            states.l2_locked_keys[l2_idx] = cells - dropped
-        if num_dropped == 0:
-            return
-        logger.info(
-            "Prefetch request %d: L1 has no room for %d found objects "
-            "(chunk %d of %d onwards); not loading them from L2",
-            request.request_id,
-            num_dropped,
-            num_kept_cols,
-            num_cols,
-        )
-        self._plan_load(request, active_l2_descs)
 
     def _submit_load_tasks(
         self,

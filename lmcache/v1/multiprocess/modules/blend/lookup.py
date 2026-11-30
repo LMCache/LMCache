@@ -189,10 +189,9 @@ class LookupMixin:
         :meth:`_sparse_classify` with the found rows.
 
         ``matches`` are the chunks the request will reuse, non-overlapping
-        and in ``cur_st`` order: the prefetch loads every one that fits in
-        L1. ``priority`` is ``HIGH`` when the prefix leg already admitted this
-        lookup; the prefetch then starts at once and, when L1 is short of
-        space, loads the leading chunks only.
+        and in ``cur_st`` order. ``priority`` is ``HIGH`` when the prefix leg
+        already admitted this lookup; the prefetch then starts at once and
+        loads what L1 can stage.
 
         Returns:
             The prefetch handle, per-hash object keys (one per blend read
@@ -630,8 +629,7 @@ class LookupMixin:
             # several times the prompt's chunks), and two that write the same
             # request range cannot both scatter. Loading every candidate and
             # choosing afterwards costs L1 space and L2 reads for chunks that
-            # are then dropped. Ascending cur_st, so a prefetch that runs
-            # short of L1 space keeps the leading chunks.
+            # are then dropped.
             job.non_prefix = self._non_overlapping_after_prefix(
                 candidates, prefix_tokens
             )

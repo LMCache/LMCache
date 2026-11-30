@@ -701,8 +701,8 @@ class PrefetchPriority(enum.Enum):
     sparse leg). It starts ahead of every ``NORMAL`` request and never waits
     for the watermark: its lookup holds the read locks of its earlier legs
     and cannot release them before this leg has run. It is best effort
-    instead: it loads from L2 only the leading chunks that still fit in L1,
-    and reports the rest as found but not hit.
+    instead: what L1 cannot stage is not loaded, and is reported as found
+    but not hit. Submit only what the lookup will use.
     """
 
     NORMAL = enum.auto()
