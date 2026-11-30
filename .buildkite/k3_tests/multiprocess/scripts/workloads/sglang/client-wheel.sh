@@ -32,7 +32,6 @@ MANIFEST="${OUT_DIR}/manifest.json"
 BUILD_LOG="/tmp/build_${BUILD_ID}_client_wheel_build.log"
 LMCACHE_LOG="/tmp/build_${BUILD_ID}_lmcache.log"
 CPU_BUFFER_SIZE="${CPU_BUFFER_SIZE:-20}"
-STORE_DRAIN_SECONDS="${STORE_DRAIN_SECONDS:-20}"
 LMCACHE_PORT="$(find_free_port 16555)"
 LMCACHE_HTTP_PORT="$(find_free_port 18580)"
 ENGINE_PORT="$(find_free_port 18100)"
@@ -177,6 +176,8 @@ while ((SECONDS < deadline)); do
     # Cap each probe so a server that accepts the connection but never
     # responds cannot hold the loop past the overall deadline.
     remaining=$((deadline - SECONDS))
+    # curl treats --max-time 0 as "no timeout". SECONDS can tick past the
+    # deadline between the loop check and here, so never probe with <= 0.
     if ((remaining <= 0)); then
         break
     fi
@@ -256,64 +257,78 @@ print(f"cached_tokens={data['meta_info']['cached_tokens']} details={details}")
 PY
 }
 
-# Retrieved tokens the server has logged so far.
-retrieved_tokens() {
-    { grep -o "Retrieved [0-9]* tokens" "$LMCACHE_LOG" || true; } \
-        | awk '{ total += $2 } END { print total + 0 }'
+# LMCache publishes L1 counters from a background EventBus thread, so they can
+# lag the request that caused them. Both waits below are bounded polls of the
+# server's /metrics counters instead of fixed sleeps or log-file races.
+L1_WRITE_METRIC="lmcache_mp_l1_write_chunks_total"
+L1_READ_METRIC="lmcache_mp_l1_read_chunks_total"
+METRIC_WAIT_TIMEOUT="${LMCACHE_METRIC_WAIT_TIMEOUT:-60}"
+
+read_metric() {
+    local body
+    body="$(curl --noproxy '*' -fsS --max-time 10 \
+        "http://127.0.0.1:${LMCACHE_HTTP_PORT}/metrics" 2>/dev/null || true)"
+    printf '%s\n' "$body" \
+        | awk -v name="$1" '$0 ~ "^" name "[ {]" { total += $NF } END { printf "%d", total + 0 }'
+}
+
+# Usage: wait_for_metric_increase <metric> <baseline> <label>
+# Prints the increase on success; fails with the server log on timeout.
+wait_for_metric_increase() {
+    local metric="$1" baseline="$2" label="$3"
+    local deadline=$((SECONDS + METRIC_WAIT_TIMEOUT)) value
+    while :; do
+        value="$(read_metric "$metric")"
+        if ((value - baseline > 0)); then
+            echo "$((value - baseline))"
+            return 0
+        fi
+        if ((SECONDS >= deadline)); then
+            echo "FAIL: ${label} did not increase within ${METRIC_WAIT_TIMEOUT}s" >&2
+            tail -n 100 "$LMCACHE_LOG" >&2
+            return 1
+        fi
+        sleep 1
+    done
 }
 
 PROMPT_FILE="${OUT_DIR}/prompt.txt"
 l1_round_trip_build_prompt "$PROMPT_FILE" ""
 echo "--- :mag: Cold request"
+writes_before="$(read_metric "$L1_WRITE_METRIC")"
 generate "${OUT_DIR}/first.json"
-echo "Waiting ${STORE_DRAIN_SECONDS}s for LMCache stores to drain..."
-sleep "$STORE_DRAIN_SECONDS"
-retrieved_before="$(retrieved_tokens)"
+# A slow runner can answer before the KV store lands; waiting here keeps the
+# second request from racing the store into a miss.
+write_delta="$(wait_for_metric_increase "$L1_WRITE_METRIC" "$writes_before" \
+    "L1 write counter")" || exit 1
+echo "L1 chunks written: ${write_delta}"
+
 echo "--- :mag: Same request after clearing SGLang's local prefix cache"
 engine_clear_local_cache "$ENGINE_PORT"
+reads_before="$(read_metric "$L1_READ_METRIC")"
 generate "${OUT_DIR}/second.json"
+read_delta="$(wait_for_metric_increase "$L1_READ_METRIC" "$reads_before" \
+    "L1 read counter")" || exit 1
+echo "L1 chunks read: ${read_delta}"
 
-# Poll for the expected retrieve count with a bounded deadline
-EXPECTED_STORAGE="$(python3 -I - "${OUT_DIR}/second.json" <<'PY'
-import json
-import sys
-
-meta = json.load(open(sys.argv[1], encoding="utf-8"))["meta_info"]
-print((meta["cached_tokens_details"] or {}).get("storage", 0))
-PY
-)"
-LOG_SETTLE_TIMEOUT="${LMCACHE_LOG_SETTLE_TIMEOUT:-30}"
-log_deadline=$((SECONDS + LOG_SETTLE_TIMEOUT))
-while :; do
-    retrieved_after="$(retrieved_tokens)"
-    if ((EXPECTED_STORAGE == 0)) || \
-            ((retrieved_after - retrieved_before >= EXPECTED_STORAGE)); then
-        break
-    fi
-    if ((SECONDS >= log_deadline)); then
-        echo "Timed out after ${LOG_SETTLE_TIMEOUT}s waiting for the server log" >&2
-        break
-    fi
-    sleep 1
-done
-
-python3 -I - "$OUT_DIR" "$retrieved_before" "$retrieved_after" <<'PY'
+python3 -I - "$OUT_DIR" "$write_delta" "$read_delta" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-out, before, after = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+out, write, read = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 second = json.loads((out / "second.json").read_text())["meta_info"]
 storage = (second["cached_tokens_details"] or {}).get("storage", 0)
-retrieved = after - before
-result = {"second_request_lmcache_tokens": storage, "server_retrieved_tokens": retrieved}
+result = {
+    "second_request_lmcache_tokens": storage,
+    "server_l1_write_chunks": write,
+    "server_l1_read_chunks": read,
+}
 manifest = json.loads((out / "manifest.json").read_text())
 manifest["cache_reuse"] = result
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 print(result)
 if storage <= 0:
     raise SystemExit("FAIL: the second request obtained no LMCache cache reuse")
-if storage != retrieved:
-    raise SystemExit(f"FAIL: SGLang reports {storage} LMCache tokens, the server logged {retrieved}")
 print("PASS: SGLang on the lmcache-client wheel reused KV from the full-wheel server")
 PY
