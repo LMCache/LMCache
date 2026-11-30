@@ -272,9 +272,30 @@ retrieved_before="$(retrieved_tokens)"
 echo "--- :mag: Same request after clearing SGLang's local prefix cache"
 engine_clear_local_cache "$ENGINE_PORT"
 generate "${OUT_DIR}/second.json"
-# Engine metrics and the server log can lag the HTTP response.
-sleep 2
-retrieved_after="$(retrieved_tokens)"
+
+# Poll for the expected retrieve count with a bounded deadline
+EXPECTED_STORAGE="$(python3 -I - "${OUT_DIR}/second.json" <<'PY'
+import json
+import sys
+
+meta = json.load(open(sys.argv[1], encoding="utf-8"))["meta_info"]
+print((meta["cached_tokens_details"] or {}).get("storage", 0))
+PY
+)"
+LOG_SETTLE_TIMEOUT="${LMCACHE_LOG_SETTLE_TIMEOUT:-30}"
+log_deadline=$((SECONDS + LOG_SETTLE_TIMEOUT))
+while :; do
+    retrieved_after="$(retrieved_tokens)"
+    if ((EXPECTED_STORAGE == 0)) || \
+            ((retrieved_after - retrieved_before >= EXPECTED_STORAGE)); then
+        break
+    fi
+    if ((SECONDS >= log_deadline)); then
+        echo "Timed out after ${LOG_SETTLE_TIMEOUT}s waiting for the server log" >&2
+        break
+    fi
+    sleep 1
+done
 
 python3 -I - "$OUT_DIR" "$retrieved_before" "$retrieved_after" <<'PY'
 import json
