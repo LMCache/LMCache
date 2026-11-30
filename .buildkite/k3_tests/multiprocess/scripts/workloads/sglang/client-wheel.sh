@@ -92,19 +92,27 @@ else
     WHEEL_VERSION="0.0.0+ci.g${REVISION:0:12}"
     echo "--- :package: Building lmcache-client and lmcache ${WHEEL_VERSION}"
     uv pip install build -r requirements/build.txt
-    {
+    # Each build step checks its own status. Wrapping the whole block in a
+    # || handler would suppress errexit inside it, letting a failed client
+    # build be followed by a successful full build and go unreported.
+    build_wheels() {
         # Against the pod's torch, which SGLang just installed. The client
         # wheel is the CPU build; the server needs the full wheel's CUDA ops.
         CLIENT_VERSION="$WHEEL_VERSION" .github/scripts/build_client_wheel.sh \
-            "$WHEEL_DIR" --no-isolation --skip-dependency-check
-        full_src="${WORK_DIR}/full-src"
-        mkdir -p "$full_src"
-        git archive HEAD | tar -x -C "$full_src"
+            "$WHEEL_DIR" --no-isolation --skip-dependency-check || return 1
+        local full_src="${WORK_DIR}/full-src"
+        mkdir -p "$full_src" || return 1
+        git archive HEAD | tar -x -C "$full_src" || return 1
         (cd "$full_src" && \
             SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="$WHEEL_VERSION" \
             python3 -m build --wheel --no-isolation --skip-dependency-check \
-                --outdir "$WHEEL_DIR")
-    } > "$BUILD_LOG" 2>&1 || { tail -n 100 "$BUILD_LOG"; exit 1; }
+                --outdir "$WHEEL_DIR") || return 1
+    }
+    if ! build_wheels > "$BUILD_LOG" 2>&1; then
+        echo "FAIL: building the lmcache wheels; last 100 lines of ${BUILD_LOG}:" >&2
+        tail -n 100 "$BUILD_LOG" >&2
+        exit 1
+    fi
 fi
 
 # Exactly one wheel of each distribution, carrying one version, before either
@@ -156,16 +164,32 @@ env "${DEVICE_AFFINITY_VAR}=${GPU_FOR_ENGINE}" LMCACHE_TRACK_USAGE=false \
         --supported-transfer-mode lmcache_driven > "$LMCACHE_LOG" 2>&1 &
 server_pid=$!
 echo "$server_pid" >> "$PID_FILE"
-for _ in $(seq 120); do
-    curl --noproxy '*' -sf "http://127.0.0.1:${LMCACHE_HTTP_PORT}/healthcheck" > /dev/null && break
+SERVER_READY_TIMEOUT="${LMCACHE_SERVER_READY_TIMEOUT:-120}"
+health_url="http://127.0.0.1:${LMCACHE_HTTP_PORT}/healthcheck"
+deadline=$((SECONDS + SERVER_READY_TIMEOUT))
+healthy=0
+while ((SECONDS < deadline)); do
     if ! kill -0 "$server_pid" 2>/dev/null; then
-        tail -n 100 "$LMCACHE_LOG"
+        echo "FAIL: LMCache server exited before becoming healthy" >&2
+        tail -n 100 "$LMCACHE_LOG" >&2
         exit 1
+    fi
+    # Cap each probe so a server that accepts the connection but never
+    # responds cannot hold the loop past the overall deadline.
+    remaining=$((deadline - SECONDS))
+    remaining=$((remaining > 5 ? 5 : remaining))
+    if curl --noproxy '*' -sf --connect-timeout 2 --max-time "$remaining" \
+            "$health_url" > /dev/null; then
+        healthy=1
+        break
     fi
     sleep 1
 done
-curl --noproxy '*' -sf "http://127.0.0.1:${LMCACHE_HTTP_PORT}/healthcheck" > /dev/null \
-    || { echo "FAIL: LMCache server not healthy after 120s"; tail -n 100 "$LMCACHE_LOG"; exit 1; }
+if ((healthy == 0)); then
+    echo "FAIL: LMCache server not healthy after ${SERVER_READY_TIMEOUT}s" >&2
+    tail -n 100 "$LMCACHE_LOG" >&2
+    exit 1
+fi
 
 echo "--- :rocket: SGLang from the lmcache-client environment"
 engine_write_lmcache_config
