@@ -703,6 +703,8 @@ class MessageQueueServer(RequestServer):
     def close(self) -> None:
         self.is_finished.set()
         if self.worker_thread.is_alive():
+            # Wake an idle poller so shutdown need not wait for its timeout.
+            self._output_efd.notify()
             self.worker_thread.join()
         for stream, _, _ in list(self.streams.values()):
             stream.close()
