@@ -1871,8 +1871,16 @@ class PrefetchController(StorageControllerInterface):
     def _publish_result(
         self, request: InFlightPrefetchRequest, result: PrefetchResult
     ) -> None:
-        """Store the request's result and wake any waiter; an abandoned
-        request stores nothing and returns the read locks its hit retained."""
+        """Store the request's result and wake any waiter.
+
+        If the request was abandoned, nothing is stored and, under ``LOCK``,
+        the read locks its hit retained are released here, since no caller
+        will release them.
+
+        Args:
+            request: The request whose result is ready.
+            result: The result to publish.
+        """
         with self._prefetch_results_lock:
             abandoned = request.request_id not in self._requests_awaiting_result
             if not abandoned:
