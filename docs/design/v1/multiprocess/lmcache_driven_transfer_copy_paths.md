@@ -8,10 +8,10 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 |---|---|
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
-| `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol and `stage`, which calls the engine |
+| `staged.py` | Block-ID slicing, kernel launches and scatter destination checks. Offers aligned NVMe runs a slot-local kernel callback before using the ordered batch loop. |
+| `engines.py` | Engine selection and registry, consecutive same-engine runs, ordered `stage` dispatch, and access to the NVMe engine. |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
-| `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
+| `nvme_dma.py` | Ordered slab reads/writes and the optional full-chunk FIFO scheduler, including slot ownership and completion checks. |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError` |
 | `dispatch.py` | `transfer_kv_per_object_group`: picks each run's copy path |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
@@ -23,30 +23,39 @@ Callers import the public names from the package itself.
 The engine is chosen per object, from its L1 type, so one storage-backed
 chunk does not move its whole object group off the fast path.
 
-An engine does one thing: `stage(objects, staging regions, direction)` moves
-bytes between objects and staging regions. It
-does not know whether a region holds a full chunk or the unfull chunk, nor
-which blocks it maps to; the caller owns the kernels. So the full-chunk loop
-and `transfer_unfull_chunk` use the same engines:
+Every engine implements `DMAEngine.stage(objects, buffers, direction)` for
+ordered transfers. On retrieve the caller queues its kernels after staging.
+On store it queues them first. Partial chunks use this contract too.
 
-```
-retrieve:  stage(engine, objects -> regions)   then the caller's kernels
-store:     the caller's kernels                then stage(engine, regions -> objects)
-```
+Eligible full-chunk NVMe runs use `NvmeDmaEngine.stage_overlapped`. The
+staged caller supplies the absolute chunk range, a kernel callback for one
+object in one slot, and a check for aliased scatter destinations. The NVMe
+engine owns the slab lease, slot streams, cuFile submissions and byte checks.
 
-Every engine implements the `DMAEngine` protocol, which has that one method,
-so the three keep the same interface. Each is a class in its own module:
-`GpuDmaEngine` queues host/GPU copies and `NvmeDmaEngine` queues GDS slab
-reads and writes, both on the stream. `engines.stage(engine, ...)` looks the
-engine up and calls it. They are separate because their tuning and failure handling differ,
-even where the code is short today. `nic_dma.py` is a placeholder: objects a
-peer owns select `NicDmaEngine`, whose `stage` raises
-`NotImplementedError` until the engine is added.
+Concurrency zero selects the ordered path. Overlap requires a slot-capable
+context, an aligned buffer plan and one cuFile slab owner for the run.
+Retrieve also requires host block IDs and unique scatter destinations within
+each active kernel group. The engine declines before submission if these
+conditions fail. One configured slot enables aligned I/O; two or four slots
+allow overlap when the staging buffer has enough slots. hipFile uses ordered I/O.
+
+On retrieve, each slot waits for the producer event, reads, checks the byte
+count, scatters, and waits for scatter to finish before reuse. On store it
+waits, gathers, writes and checks the byte count before reuse. Slots retire in
+submission order. After a partial failure cleanup attempts to drain every
+pending slot.
+
+A short I/O reported after stream synchronization means the stream drained.
+If synchronization itself fails, completion is unconfirmed. Both failures
+currently surface as `RuntimeError`. In the latter case a handler can queue a
+release on the main stream while slot DMA is still pending. Separate error
+types and holding the affected write reservation or read lock until completion
+is established are follow-up work.
 
 | L1 object | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
 | Host memory (DRAM, DevDAX) | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
-| Storage-backed (`GDSMemoryObject`) | NVMe DMA | file read or write on the stream | `kernel`, per batch |
+| Storage-backed (`GDSMemoryObject`) | NVMe DMA | File read or write on the current stream | Eligible full chunks use FIFO slots; other runs use ordered per-batch kernels. |
 | Owned by a peer (`BorrowedMemoryObj`) | NIC DMA | not implemented; raises `NotImplementedError` | none |
 
 `split_into_runs` cuts the group's chunks into consecutive runs of one engine
@@ -58,7 +67,7 @@ joins the next object's run.
 
 ```
 objects:  host host | storage storage | host host
-runs:     GPU DMA [0,2) -> NVMe DMA [2,4) -> GPU DMA [4,6)   (in order, one stream)
+runs:     GPU DMA [0,2) -> NVMe DMA [2,4) -> GPU DMA [4,6)   (dispatch order)
 ```
 
 A group whose objects are all of one type is a single run, which is what
@@ -80,11 +89,12 @@ flowchart TD
     G2{"host memory and native<br/>plan executor available?"}
     GD["run_direct_transfer<br/>one batched copy per chunk,<br/>host memory to or from the pages"]
     GP["run_object_group_transfer_plan<br/>staging copies and kernels<br/>in one native call"]
-    L["run_staged_loop, per batch"]
+    L["run_staged_loop"]
+    F["NvmeDmaEngine.stage_overlapped<br/>slot-local I/O, byte checks and caller kernels"]
     ST["stage: the run's engine<br/>GPU DMA: host copy<br/>NVMe DMA: file read or write<br/>NIC DMA: not implemented"]
     K["block transfer kernel<br/>staging slots to or from the pages"]
     E{"more runs?"}
-    Q["work is queued on the context's stream"]
+    Q["full-chunk runs issued"]
     U["transfer_unfull_chunk<br/>select_engine on its object"]
     UK["unfull-chunk kernels"]
 
@@ -94,7 +104,9 @@ flowchart TD
     G1 -->|no| G2
     G2 -->|yes| GP
     G2 -->|no| L
-    L --> ST
+    L -->|eligible NVMe| F
+    F --> E
+    L -->|ordered| ST
     ST --> K
     GD --> E
     GP --> E
@@ -110,8 +122,8 @@ flowchart TD
   the staging buffer is never used by two runs at once.
 - **Host memory** is decided per run, not per group: a run of host-memory
   chunks next to a storage-backed run still takes the direct path.
-- **NVMe DMA** always uses the per-batch loop: its staging step is a file
-  read or write, which the native plan cannot issue.
+- **NVMe DMA.** Eligible full chunks use FIFO slot streams. The ordered
+  fallback stages file reads or writes one batch at a time.
 - **Skipped chunks.** On retrieve the loop does not stage the chunks of a
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
 - **Store.** The loop queues the kernels, then stages out.
@@ -286,7 +298,8 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   dispatch (CPU only).
 - `tests/v1/multiprocess/test_transfer_engines.py`: object type to engine,
   the split into runs (including missing entries), the routing of each
-  run with its chunk range, and the unimplemented NIC engine (CPU only).
+  run with its chunk range, FIFO slot ordering, disabled-owner early exit,
+  and the unimplemented NIC engine (CPU-backed tests).
 - `tests/v1/multiprocess/test_staged_loop.py`: the per-batch loop's chunk
   range, block-id slices, skipped chunks, missing objects and the order of
   staging and kernels (CPU only, fakes).
