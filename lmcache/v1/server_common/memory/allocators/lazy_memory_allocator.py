@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from typing import List, Optional, Union
+from typing import ClassVar, List, Optional, Union
 import ctypes
 import os
 import threading
@@ -86,6 +86,7 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
     - Once everything is registered, the background thread stops
     """
 
+    uses_native_pinned_dma: ClassVar[bool] = True
     PIN_CHUNK_SIZE = 1 << 26  # 64 MB pin chunk
     COMMIT_SIZE = 1 << 30  # Do a commit every 1 GB
     LOG_INTERVAL = 10 << 30  # Log expansion progress every 10 GB

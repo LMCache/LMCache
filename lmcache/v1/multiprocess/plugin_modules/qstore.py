@@ -30,7 +30,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.storage_manager import l1_owners_of
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj, uses_native_pinned_dma
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
@@ -102,7 +102,7 @@ def _copy_object(
     # The lazy allocator pins L1 in separately registered chunks, and one
     # cudaMemcpy cannot span two: copy through the native helper, which splits
     # at their boundaries (as lmcache_memcpy_async_h2d/d2h do).
-    lazy = isinstance(memory_obj.parent(), LazyMemoryAllocator)
+    lazy = uses_native_pinned_dma(memory_obj.parent())
     raw = memory_obj.raw_tensor
     if raw is None:
         raise RuntimeError("memory object has no backing memory")

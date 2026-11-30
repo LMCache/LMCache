@@ -15,7 +15,12 @@ import os
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import L1BackendType, MemorySegment
+from lmcache.v1.distributed.api import (
+    L1BackendType,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     L2AdaptersConfig,
@@ -245,6 +250,21 @@ def _check_hugepage_availability(size_in_bytes: int) -> None:
         )
 
 
+def _env_l1_numa_sharding() -> bool:
+    """Parse ``LMCACHE_L1_NUMA_SHARDING`` for CLI resolution (default ``False``)."""
+    raw = os.environ.get("LMCACHE_L1_NUMA_SHARDING", "").strip().lower()
+    if not raw:
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid LMCACHE_L1_NUMA_SHARDING={raw!r}; expected a boolean "
+        "(1/0, true/false, yes/no, on/off)"
+    )
+
+
 @dataclass
 class L1MemoryManagerConfig:
     """
@@ -279,6 +299,9 @@ class L1MemoryManagerConfig:
 
     mlock: bool = False
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
+
+    use_numa_sharding: bool = False
+    """ Opt-in per-NUMA sharding for pinned DRAM L1 (default False). """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -330,6 +353,18 @@ class L1MemoryManagerConfig:
                         "l1-mlock requires sysctl vm.compact_unevictable_allowed=0 "
                         "on the node."
                     )
+
+        if self.use_numa_sharding:
+            if not self.use_lazy:
+                raise ValueError(
+                    "--l1-numa-sharding requires --l1-use-lazy "
+                    "(pinned DRAM L1 without hugepages or Device-DAX)."
+                )
+            if not current_device_spec.is_pin_supported:
+                raise ValueError(
+                    "--l1-numa-sharding requires a backend that supports "
+                    "memory pinning."
+                )
 
         # LazyMemoryAllocator requires pinned memory support.
         # Auto-disable on platforms that don't support it to avoid a RuntimeError.
@@ -844,8 +879,10 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     Raises:
         ValueError: If mutually exclusive L1 tiers are both configured, DRAM
             managers share a shared-memory name, a ``dax`` L2 adapter maps
-            the device range of a Device-DAX L1, or more than one shared
-            Device-DAX L1 or an unsupported one is configured.
+            the device range of a Device-DAX L1, more than one shared
+            Device-DAX L1 or an unsupported one is configured, or L1 NUMA
+            sharding is combined with an incompatible single-region or
+            non-DRAM L1 feature.
     """
     by_tag = {c.tag: c for c in config.l1_manager_configs}
     shared = [
@@ -888,6 +925,79 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
                     "Device-DAX overflow is gone: give the DAX L1 its own "
                     "--l1-manager entry and keep the adapter on another range."
                 )
+    validate_l1_numa_sharding_compatibility(config)
+
+
+def _l1_config_memory_tags(config: L1ManagerConfig) -> MemoryTags:
+    if isinstance(config, ShadowL1ManagerConfig):
+        return MemoryTags(segment=config.segment, residency=MemoryResidency.SHADOW)
+    if config.gds_l1_config is not None:
+        return MemoryTags(segment=MemorySegment.GDS, residency=MemoryResidency.LOCAL)
+    if config.memory_config.devdax_path:
+        return MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
+    return MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
+
+
+def validate_l1_numa_sharding_compatibility(
+    config: StorageManagerConfig,
+    *,
+    p2p_enabled: bool = False,
+    transfer_mode: str = "lmcache_driven",
+) -> None:
+    """Validate L1 NUMA sharding against single-region and non-DRAM constraints.
+
+    Args:
+        config: Storage manager configuration to validate.
+        p2p_enabled: Whether MP P2P peer transfers are enabled.
+        transfer_mode: Active MP transfer mode.
+
+    Raises:
+        ValueError: If ``use_numa_sharding`` is combined with any feature
+            requiring a single contiguous L1 memory region or non-DRAM L1 tier.
+    """
+    if not any(c.memory_config.use_numa_sharding for c in config.l1_manager_configs):
+        return
+
+    by_tag = {c.tag: c for c in config.l1_manager_configs}
+    tags_by_l1 = {c.tag: _l1_config_memory_tags(c) for c in config.l1_manager_configs}
+    single_region_reasons: dict[str, list[str]] = {tag: [] for tag in by_tag}
+
+    for adapter_config in config.l2_adapter_config.adapters:
+        adapter_name = requires_single_l1_memory_region(adapter_config)
+        if not adapter_name:
+            continue
+        matched_tag: str | None = None
+        for wanted in adapter_config.get_wanted_l1_memory_tags():
+            for tag, l1_tags in tags_by_l1.items():
+                if l1_tags == wanted:
+                    matched_tag = tag
+                    break
+            if matched_tag is not None:
+                break
+        if matched_tag is not None:
+            single_region_reasons[matched_tag].append(f"L2 adapter {adapter_name!r}")
+
+    if p2p_enabled:
+        for reasons in single_region_reasons.values():
+            reasons.append("P2P (--p2p-advertise-url)")
+    if transfer_mode != "lmcache_driven":
+        for reasons in single_region_reasons.values():
+            reasons.append(f"supported_transfer_mode={transfer_mode!r}")
+
+    for tag, l1_cfg in by_tag.items():
+        if not l1_cfg.memory_config.use_numa_sharding:
+            continue
+        reasons = list(single_region_reasons[tag])
+        if l1_cfg.gds_l1_config is not None:
+            reasons.append("GDS L1 (--gds-l1-path)")
+        if not reasons:
+            continue
+        joined = ", ".join(reasons)
+        raise ValueError(
+            "--l1-numa-sharding splits L1 across multiple pinned buffers and "
+            f"is incompatible with: {joined}. Disable --l1-numa-sharding "
+            "(or pass --no-l1-numa-sharding)."
+        )
 
 
 def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
@@ -898,7 +1008,7 @@ def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
 
     Returns:
         ``True`` if L1 is a single registerable memory region, ``False`` for
-        GDS L1 or Device-DAX L1.
+        GDS L1, Device-DAX L1, or NUMA-sharded L1.
     """
     if len(config.l1_manager_configs) != 1:
         return False
@@ -906,6 +1016,8 @@ def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
     if l1_config.gds_l1_config is not None:
         return False
     if l1_config.memory_config.devdax_path:
+        return False
+    if l1_config.memory_config.use_numa_sharding:
         return False
     return True
 
@@ -1019,6 +1131,21 @@ def add_storage_manager_args(
             "ROCm and XPU only: mlock the L1 buffer so memory compaction cannot "
             "migrate it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
             "unlimited memlock ulimit (or CAP_IPC_LOCK)."
+        ),
+    )
+    memory_group.add_argument(
+        "--l1-numa-sharding",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Opt-in NUMA-aware sharding for pinned DRAM L1. When enabled, "
+            "synchronously pins the full --l1-size-gb across process-accessible "
+            "NUMA nodes using MemFree water-filling (--l1-init-size-gb has no "
+            "effect on this path). Incompatible with --l1-manager JSON, P2P "
+            "(--p2p-advertise-url), single-region L2 adapters (nixl_store, "
+            "nixl_store_dynamic, mooncake_store RDMA), non-lmcache_driven "
+            "transfer modes, GDS L1, and --no-l1-use-lazy / hugepages / DevDAX. "
+            "Default is False. Env: LMCACHE_L1_NUMA_SHARDING."
         ),
     )
 
@@ -1224,8 +1351,15 @@ def parse_args_to_config(
             args.l1_size_gb is not None
             or args.gds_l1_path is not None
             or args.l1_devdax_path is not None
+            or getattr(args, "l1_numa_sharding", None) is not None
         ):
             raise ValueError("Use either --l1-manager or legacy L1 flags")
+        if _env_l1_numa_sharding():
+            raise ValueError(
+                "LMCACHE_L1_NUMA_SHARDING is not supported with --l1-manager "
+                "JSON; use legacy --l1-size-gb flags or unset "
+                "LMCACHE_L1_NUMA_SHARDING."
+            )
         classes: dict[
             str,
             type[DRAML1ManagerConfig]
@@ -1292,6 +1426,12 @@ def parse_args_to_config(
             logger.error("Hugepage availability check failed: %s", e)
             raise
 
+    raw_numa_sharding = getattr(args, "l1_numa_sharding", None)
+    use_numa_sharding = (
+        bool(raw_numa_sharding)
+        if raw_numa_sharding is not None
+        else _env_l1_numa_sharding()
+    )
     devdax_offset = int(getattr(args, "l1_devdax_offset_gb", 0.0) * (1 << 30))
     if shm_name is None:
         memory_config = L1MemoryManagerConfig(
@@ -1303,6 +1443,7 @@ def parse_args_to_config(
             devdax_path=args.l1_devdax_path,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
+            use_numa_sharding=use_numa_sharding,
         )
     else:
         memory_config = L1MemoryManagerConfig(
@@ -1315,6 +1456,7 @@ def parse_args_to_config(
             devdax_path=args.l1_devdax_path,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
+            use_numa_sharding=use_numa_sharding,
         )
 
     gds_l1_config: GdsL1Config | None = None
