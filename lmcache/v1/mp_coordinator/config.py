@@ -94,11 +94,6 @@ class MPCoordinatorConfig:
         timeout_keep_alive: Seconds the HTTP server keeps idle connections
             open before closing them. Must be greater than the heartbeat
             interval of MP servers to avoid race-condition disconnects.
-        http_log_level: Log level of the HTTP server (uvicorn), including
-            its access log; one of ``HTTP_LOG_LEVELS``. ``LMCACHE_LOG_LEVEL``
-            does not affect it.
-        http_access_log: Whether the HTTP server logs one line per request,
-            including heartbeats and polled endpoints.
         public_endpoints: Exact HTTP paths the coordinator serves without
             credentials when API-key authentication is on. ``None`` keeps the
             default, which is ``/healthz`` alone: the liveness probe must not
@@ -129,6 +124,11 @@ class MPCoordinatorConfig:
             envelope per record, the same body ``POST /events`` accepts --
             and ``POST /events`` then answers 404. Kafka needs the
             ``lmcache[kafka]`` extra.
+        http_log_level: Log level of the HTTP server (uvicorn), including
+            its access log; one of ``HTTP_LOG_LEVELS``. ``LMCACHE_LOG_LEVEL``
+            does not affect it.
+        http_access_log: Whether the HTTP server logs one line per request,
+            including heartbeats and polled endpoints.
     """
 
     host: str = "127.0.0.1"
@@ -148,13 +148,13 @@ class MPCoordinatorConfig:
     public_endpoints: tuple[str, ...] | None = None
     extra_config: Mapping[str, object] = field(default_factory=dict)
     timeout_keep_alive: int = 10
-    http_log_level: str = "info"
-    http_access_log: bool = True
     metrics_enabled: bool = True
     otlp_endpoint: str | None = None
     event_source_config: HttpCacheEventSourceConfig | KafkaCacheEventSourceConfig = (
         field(default_factory=HttpCacheEventSourceConfig)
     )
+    http_log_level: str = "info"
+    http_access_log: bool = True
 
     def __post_init__(self) -> None:
         """Validate timing parameters.
