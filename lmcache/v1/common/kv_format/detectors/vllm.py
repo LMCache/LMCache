@@ -76,7 +76,7 @@ class VLLM_Detector(EngineDetector):
         layout_hints: LayoutHints,
     ) -> "tuple[Optional[lmcache_native.EngineKVFormat], DiscoverableKVCache]":
         kv_layout = resolve_vllm_kv_layout(layout_hints)
-        resolve_vllm_head_packing(layout_hints)
+        head_packing = resolve_vllm_head_packing(layout_hints)
         is_hnd = kv_layout in ("HND", "BLHNC")
 
         # Fused K/V is the only rank-4 vLLM layout, so its raw rank
@@ -105,13 +105,27 @@ class VLLM_Detector(EngineDetector):
                     lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS,
                     [t.squeeze(head_axis) for t in kv_caches],
                 )
-            if is_hnd:
-                return lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS, kv_caches
-            return lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS, kv_caches
+            # Same shape as NL_X_NB_NH_BS_CS; only the declared packing says the
+            # bytes inside each (block, head) region differ.
+            if head_packing == "kt_v" and is_hnd:
+                return lmcache_native.EngineKVFormat.NL_X_NB_NH_KT_V, kv_caches
+            if head_packing is None:
+                if is_hnd:
+                    return lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS, kv_caches
+                return lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS, kv_caches
 
         list_depth, tensor_ndim, first_tensor = measure_list_depth_until_tensor(
             kv_caches
         )
+
+        # A declared packing that no format above matched would otherwise be
+        # copied as [K | V] rows, which is the misread it exists to prevent.
+        if head_packing is not None:
+            raise ValueError(
+                f"head_packing hint {head_packing!r} with kv_layout {kv_layout!r} "
+                f"does not match a KV cache of shape {tuple(first_tensor.shape)}; "
+                "it applies to HND fused K/V caches [NB, NH, BS, 2 * HS]."
+            )
 
         if list_depth == 0:
             return lmcache_native.EngineKVFormat.NB_NL_TWO_BS_NH_HS, kv_caches
