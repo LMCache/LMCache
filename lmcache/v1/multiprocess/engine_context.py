@@ -9,7 +9,6 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -24,8 +23,6 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
-
-logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -434,11 +431,6 @@ class MPCacheServerContext:
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
         self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
-        if not self._stores_unfull_chunks:
-            logger.info(
-                "Store policy 'skip_l1': unfull chunks (tails) are not stored, "
-                "so lmcache.mp.save_unfull_chunk has no effect"
-            )
 
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
