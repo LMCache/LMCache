@@ -132,15 +132,18 @@ class _FakeLegacyMooncakeEngine:
 class _FakeModernMooncakeEngine(_FakeLegacyMooncakeEngine):
     """Stand-in for Mooncake TE with PR #5674 whole-batch status polling.
 
-    Exposes ``batch_transfer_check_status(batch_ids) -> list[int]`` which
-    checks all tasks in each batch (non-blocking) and frees a batch handle once
-    all tasks reach a terminal state.
+    Capability detection checks ``batch_transfer_check_status`` at submit time,
+    while polling invokes ``transfer_check_status(batch_id)``. Models real
+    Mooncake ``checkSingleBatchStatus`` behavior:
+    - Releases the batch handle and returns ``-2`` on any timeout (``-2``) or
+      when a failed task (``-1``) has sibling tasks still in flight (``0``).
+    - Releases the batch handle and returns ``-1`` only when every task in the
+      batch has drained cleanly.
     """
 
     def __init__(self) -> None:
         super().__init__(support_free_batch_id=True)
         self.batch_check_calls: list[list[int]] = []
-        self.override_batch_check_result: list[int] | None = None
 
     def _evaluate_whole_batch(self, batch_id: int) -> int:
         batch = self.batches[batch_id]
@@ -151,20 +154,22 @@ class _FakeModernMooncakeEngine(_FakeLegacyMooncakeEngine):
                 batch.freed = True
                 self.freed_batches.append(batch_id)
                 return status
+        if any(status == -2 for status in statuses):
+            batch.freed = True
+            self.freed_batches.append(batch_id)
+            return -2
+        if any(status == -1 for status in statuses):
+            batch.freed = True
+            self.freed_batches.append(batch_id)
+            return -2 if any(status == 0 for status in statuses) else -1
         if any(status == 0 for status in statuses):
             return 0
         batch.freed = True
         self.freed_batches.append(batch_id)
-        if all(status == 1 for status in statuses):
-            return 1
-        if any(status == -2 for status in statuses):
-            return -2
-        return -1
+        return 1
 
     def batch_transfer_check_status(self, batch_ids: list[int]) -> list[int]:
         self.batch_check_calls.append(list(batch_ids))
-        if self.override_batch_check_result is not None:
-            return list(self.override_batch_check_result)
         return [self._evaluate_whole_batch(bid) for bid in batch_ids]
 
     def transfer_check_status(self, batch_id: int) -> int:
@@ -371,13 +376,13 @@ def test_legacy_engine_first_submit_failure_raises(fail_return_value: int) -> No
 
 
 # =========================================================
-# Modern Mooncake TE (with batch_transfer_check_status)
+# Modern Mooncake TE (whole-batch transfer_check_status)
 # =========================================================
 @pytest.mark.parametrize("operation", ["READ", "WRITE"])
 def test_modern_engine_submits_single_batch_and_waits_for_all_tasks(
     operation: str,
 ) -> None:
-    """Modern engines keep single-batch submission and poll whole-batch status."""
+    """Modern engines keep single-batch submit and poll transfer_check_status."""
     engine = _FakeModernMooncakeEngine()
     client = _make_client(engine)
     local, remote = _sample_addresses(3)
@@ -397,26 +402,32 @@ def test_modern_engine_submits_single_batch_and_waits_for_all_tasks(
     engine.set_object_status(0, 1)
     result = client.query_status(task_id)
     assert result.is_finished() is False
-    assert engine.batch_check_calls == [[batch_id]]
-    assert engine.check_calls == []
+    assert engine.batch_check_calls == []
+    assert engine.check_calls == [batch_id]
 
-    # All tasks finish -> whole batch completes.
+    # All tasks finish -> whole batch completes with no undrained buffers.
     engine.set_object_status(1, 1)
     engine.set_object_status(2, 1)
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [True, True, True]
-    assert engine.batch_check_calls == [[batch_id], [batch_id]]
+    assert result.undrained_mask == [False, False, False]
+    assert engine.batch_check_calls == []
+    assert engine.check_calls == [batch_id, batch_id]
 
     with pytest.raises(KeyError):
         client.query_status(task_id)
 
 
-@pytest.mark.parametrize("error_code", [-1, -2], ids=["failed", "timeout"])
+@pytest.mark.parametrize(
+    ("error_code", "expected_undrained"),
+    [(-1, [False, False, False]), (-2, [True, True, True])],
+    ids=["failed_drained", "timeout_undrained"],
+)
 def test_modern_engine_partial_failure_surfaces_as_unsuccessful(
-    error_code: int,
+    error_code: int, expected_undrained: list[bool]
 ) -> None:
-    """When task 0 succeeds but task 1 fails/times out, the batch is not successful."""
+    """Drained failure (-1) leaves undrained_mask False; timeout (-2) marks True."""
     engine = _FakeModernMooncakeEngine()
     client = _make_client(engine)
     local, remote = _sample_addresses(3)
@@ -429,6 +440,50 @@ def test_modern_engine_partial_failure_surfaces_as_unsuccessful(
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [False, False, False]
+    assert result.undrained_mask == expected_undrained
+
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+
+
+def test_modern_engine_one_failed_one_inflight_returns_undrained() -> None:
+    """Mooncake returns -2 and frees the batch handle when a sibling is in flight."""
+    engine = _FakeModernMooncakeEngine()
+    client = _make_client(engine)
+    local, remote = _sample_addresses(2)
+
+    task_id = client.submit_read(local, remote)
+    batch_id = engine.submit_order[0]
+    engine.set_object_status(0, -1)
+    # Buffer 1 remains in flight (0); Mooncake frees batch_id and returns -2.
+    result = client.query_status(task_id)
+    assert result.is_finished() is True
+    assert result.succeeded_mask == [False, False]
+    assert result.undrained_mask == [True, True]
+    assert engine.freed_batches == [batch_id]
+    assert engine.batch_check_calls == []
+    assert engine.check_calls == [batch_id]
+
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+
+
+def test_legacy_engine_one_failed_one_inflight_marks_only_timeout_undrained() -> None:
+    """Split batches isolate an undrained sibling to only the timed-out index."""
+    engine = _FakeLegacyMooncakeEngine()
+    client = _make_client(engine)
+    local, remote = _sample_addresses(2)
+
+    task_id = client.submit_read(local, remote)
+    engine.set_object_status(0, -1)
+    result = client.query_status(task_id)
+    assert result.is_finished() is False
+
+    engine.set_object_status(1, -2)
+    result = client.query_status(task_id)
+    assert result.is_finished() is True
+    assert result.succeeded_mask == [False, False]
+    assert result.undrained_mask == [False, True]
 
     with pytest.raises(KeyError):
         client.query_status(task_id)
@@ -451,19 +506,36 @@ def test_modern_engine_unexpected_status_raises_and_removes_task() -> None:
         client.query_status(task_id)
 
 
-def test_modern_engine_mismatched_status_list_length_raises() -> None:
-    engine = _FakeModernMooncakeEngine()
+def test_legacy_engine_exception_during_poll_preserves_freed_handle_state() -> None:
+    """Already-polled terminal handles must not be re-polled after a poll error."""
+    engine = _FakeLegacyMooncakeEngine()
     client = _make_client(engine)
     local, remote = _sample_addresses(2)
 
     task_id = client.submit_read(local, remote)
-    engine.override_batch_check_result = [1, 1]
+    batch0, batch1 = engine.submit_order
+    engine.set_object_status(0, 1)
 
-    with pytest.raises(RuntimeError, match="expected 1"):
+    orig_check = engine.transfer_check_status
+
+    def flaky_check(bid: int) -> int:
+        if bid == batch1:
+            raise RuntimeError("transient poll failure")
+        return orig_check(bid)
+
+    engine.transfer_check_status = flaky_check  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="transient poll failure"):
         client.query_status(task_id)
 
-    with pytest.raises(KeyError):
-        client.query_status(task_id)
+    engine.transfer_check_status = orig_check  # type: ignore[method-assign]
+    engine.check_calls.clear()
+    engine.set_object_status(1, 1)
+    result = client.query_status(task_id)
+    assert result.is_finished() is True
+    assert result.succeeded_mask == [True, True]
+    assert result.undrained_mask == [False, False]
+    # batch0 was freed on the first call and was not polled again.
+    assert engine.check_calls == [batch1]
 
 
 # =========================================================

@@ -104,6 +104,7 @@ class _PendingTransferTask:
     object_count: int
     pending_batches: dict[int, int | None]
     succeeded_mask: list[bool]
+    undrained_mask: list[bool]
 
 
 ############################################################
@@ -211,8 +212,12 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                     batch_id,
                 )
             elif status == -2:
+                if obj_idx is None:
+                    task.undrained_mask = [True] * task.object_count
+                else:
+                    task.undrained_mask[obj_idx] = True
                 logger.error(
-                    "Transfer timed out %s batch_id %s",
+                    "Transfer timed out or left sibling DMA in flight %s batch_id %s",
                     self._remote_session_id,
                     batch_id,
                 )
@@ -241,34 +246,25 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             if not task.pending_batches:
                 self._tasks.pop(task_id, None)
                 return TransferChannelTransferResult(
-                    finished=True, succeeded_mask=list(task.succeeded_mask)
+                    finished=True,
+                    succeeded_mask=list(task.succeeded_mask),
+                    undrained_mask=list(task.undrained_mask),
                 )
             pending_ids = list(task.pending_batches.keys())
 
         engine = self._ctx.mooncake_te_engine
-        if _supports_whole_batch_status_check(engine):
-            statuses = engine.batch_transfer_check_status(pending_ids)
-            if len(statuses) != len(pending_ids):
+        polled: list[tuple[int, int]] = []
+        try:
+            for batch_id in pending_ids:
+                polled.append((batch_id, engine.transfer_check_status(batch_id)))
+        except Exception:
+            # Never re-poll batch handles that already returned a terminal
+            # status (Mooncake frees handles immediately on terminal check).
+            if polled:
                 with self._lock:
-                    self._tasks.pop(task_id, None)
-                raise RuntimeError(
-                    "batch_transfer_check_status returned "
-                    f"{len(statuses)} statuses, expected {len(pending_ids)}"
-                )
-            polled = list(zip(pending_ids, statuses, strict=True))
-        else:
-            polled = []
-            try:
-                for batch_id in pending_ids:
-                    polled.append((batch_id, engine.transfer_check_status(batch_id)))
-            except Exception:
-                # Never re-poll batch handles that already returned a terminal
-                # status (Mooncake frees handles immediately on terminal check).
-                if polled:
-                    with self._lock:
-                        if self._tasks.get(task_id) is task:
-                            self._apply_polled_statuses(task, polled)
-                raise
+                    if self._tasks.get(task_id) is task:
+                        self._apply_polled_statuses(task, polled)
+            raise
 
         with self._lock:
             if self._tasks.get(task_id) is not task:
@@ -283,7 +279,9 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                 return TransferChannelTransferResult(finished=False, succeeded_mask=[])
             self._tasks.pop(task_id, None)
             return TransferChannelTransferResult(
-                finished=True, succeeded_mask=list(task.succeeded_mask)
+                finished=True,
+                succeeded_mask=list(task.succeeded_mask),
+                undrained_mask=list(task.undrained_mask),
             )
 
     def close(self) -> None:
@@ -352,6 +350,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                 object_count=0,
                 pending_batches={},
                 succeeded_mask=[],
+                undrained_mask=[],
             )
             with self._lock:
                 task_id = self._task_counter
@@ -422,6 +421,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             object_count=object_count,
             pending_batches=pending_batches,
             succeeded_mask=[False] * object_count,
+            undrained_mask=[False] * object_count,
         )
         with self._lock:
             task_id = self._task_counter

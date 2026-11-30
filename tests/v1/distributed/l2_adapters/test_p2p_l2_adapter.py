@@ -1177,3 +1177,201 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
         assert not pending
         assert all(adapter.query_lookup_and_lock_result(t) is None for t in task_ids)
         assert adapter.report_status()["in_flight_lookups"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Regression: Mooncake -2 undrained DMA buffer quarantine
+# ---------------------------------------------------------------------------
+
+
+def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
+    """Build a real BaseL1Manager backed by a CPU TensorMemoryAllocator."""
+    from lmcache.v1.distributed.api import L1BackendType
+    from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+    from lmcache.v1.distributed.error import L1Error
+    from lmcache.v1.distributed.internal_api import L1MemoryDesc
+    from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
+    from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+        TensorMemoryAllocator,
+    )
+    from lmcache.v1.memory_management import MemoryFormat
+
+    class _CpuPoolMemoryManager:
+        def __init__(self) -> None:
+            self._pool = torch.empty(total_bytes, dtype=torch.uint8)
+            self._alloc = TensorMemoryAllocator(self._pool, align_bytes=align_bytes)
+            self._desc = L1MemoryDesc(
+                ptr=self._pool.data_ptr(), size=total_bytes, align_bytes=align_bytes
+            )
+
+        def allocate(self, layout_desc: MemoryLayoutDesc, count: int):
+            objs = self._alloc.batched_allocate(
+                layout_desc.shapes,
+                layout_desc.dtypes,
+                count,
+                fmt=MemoryFormat.KV_2LTD,
+            )
+            if objs is None:
+                return L1Error.OUT_OF_MEMORY, []
+            return L1Error.SUCCESS, objs
+
+        def free(self, mem_objs) -> L1Error:
+            self._alloc.batched_free(mem_objs)
+            return L1Error.SUCCESS
+
+        def get_memory_usage(self) -> tuple[int, int]:
+            free = self._alloc.address_manager.get_free_size()
+            total = self._alloc.address_manager.get_heap_size()
+            return total - free, total
+
+        def get_l1_memory_desc(self) -> L1MemoryDesc:
+            return self._desc
+
+        def close(self) -> None:
+            pass
+
+        def memcheck(self) -> bool:
+            return self._alloc.memcheck()
+
+    class _CpuL1Manager(BaseL1Manager):
+        @property
+        def backend_type(self) -> L1BackendType:
+            return L1BackendType.DRAM
+
+        def get_memory_tags(self) -> MemoryTags:
+            return MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+
+    l1_cfg = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=total_bytes,
+            use_lazy=False,
+            align_bytes=align_bytes,
+        ),
+    )
+    return _CpuL1Manager(l1_cfg, _CpuPoolMemoryManager())
+
+
+def test_load_undrained_minus_two_keeps_buffers_out_of_allocator() -> None:
+    """Mooncake status -2 (1 failed + 1 in flight) must quarantine L1 buffers."""
+    from lmcache.v1.distributed.error import L1Error
+    from lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl import (
+        MooncakeTeTransferChannelClient,
+    )
+
+    class _FakeMooncakeOneFailedOneInFlight:
+        def __init__(self) -> None:
+            self.freed_batches: list[int] = []
+            self.check_calls: list[int] = []
+
+        def batch_transfer_check_status(self, batch_ids: list[int]) -> list[int]:
+            raise AssertionError("query_status must poll via transfer_check_status")
+
+        def batch_transfer_async_read(
+            self, _peer: str, _local: list[int], _remote: list[int], _lens: list[int]
+        ) -> int:
+            return 701
+
+        def transfer_check_status(self, batch_id: int) -> int:
+            self.check_calls.append(batch_id)
+            assert batch_id not in self.freed_batches
+            self.freed_batches.append(batch_id)
+            # Models real Mooncake when one task failed (-1) and one is in flight (0).
+            return -2
+
+    l1_mgr = _make_cpu_l1_manager(1024, 256)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    keys = [_key(0), _key(1)]
+    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-1")
+    reserved_objs = [res[k][1] for k in keys]
+    assert all(obj is not None for obj in reserved_objs)
+    non_null_objs = [obj for obj in reserved_objs if obj is not None]
+    quarantined_offsets = {obj.shm_offset for obj in non_null_objs}
+
+    engine = _FakeMooncakeOneFailedOneInFlight()
+    tc_ctx_for_client = MagicMock()
+    tc_ctx_for_client.l1_memory_desc = l1_mgr.get_l1_memory_desc()
+    tc_ctx_for_client.mooncake_te_engine = engine
+    real_tc_client = MooncakeTeTransferChannelClient(
+        context=tc_ctx_for_client,
+        remote_session_id="peer:7600",
+        remote_buffer_ptr=0x2000_0000,
+    )
+
+    try:
+        with _adapter() as (adapter, _mq, _tc_ctx, tc_mock, _notifier):
+            tc_mock.submit_read.side_effect = real_tc_client.submit_read
+            tc_mock.query_status.side_effect = real_tc_client.query_status
+            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
+                offset=100, size=256
+            )
+            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
+                offset=400, size=256
+            )
+
+            task_id = adapter.submit_load_task(keys, non_null_objs)
+            bitmap = adapter.query_load_result(task_id)
+            assert bitmap is not None
+            assert bitmap.popcount() == 0
+            assert engine.check_calls == [701]
+            assert all(obj.is_pinned for obj in non_null_objs)
+
+            del_res = l1_mgr.finish_write_and_delete(keys, tag="prefetch-1")
+            assert del_res == {keys[0]: L1Error.SUCCESS, keys[1]: L1Error.SUCCESS}
+            assert l1_mgr.get_staging_memory_usage() == 0
+            assert l1_mgr.memcheck() is True
+
+            # Quarantine: destination slots must stay out of the allocator.
+            used_bytes, total_bytes = l1_mgr.get_memory_usage()
+            assert used_bytes == 512
+            assert total_bytes == 1024
+
+            next_keys = [_key(2), _key(3)]
+            next_res = l1_mgr.reserve_write(
+                next_keys, [False, False], layout, tag="prefetch-2"
+            )
+            next_offsets = {next_res[k][1].shm_offset for k in next_keys}  # type: ignore[union-attr]
+            assert next_offsets.isdisjoint(quarantined_offsets)
+            # Subsequent clean drained allocation can still be freed normally.
+            l1_mgr.finish_write_and_delete(next_keys, tag="prefetch-2")
+            assert l1_mgr.get_memory_usage() == (512, 1024)
+            assert l1_mgr.memcheck() is True
+    finally:
+        l1_mgr.close()
+
+
+def test_load_drained_minus_one_returns_buffers_to_allocator() -> None:
+    """Clean drained -1 failure releases destination buffers back to L1."""
+    l1_mgr = _make_cpu_l1_manager(1024, 256)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    keys = [_key(0), _key(1)]
+    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-clean")
+    reserved_objs = [res[k][1] for k in keys]
+    assert all(obj is not None for obj in reserved_objs)
+    non_null_objs = [obj for obj in reserved_objs if obj is not None]
+
+    try:
+        with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+            tc_client.submit_read.return_value = 9
+            tc_client.query_status.return_value = TransferChannelTransferResult(
+                finished=True,
+                succeeded_mask=[False, False],
+                undrained_mask=[False, False],
+            )
+            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
+                offset=100, size=256
+            )
+            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
+                offset=400, size=256
+            )
+
+            task_id = adapter.submit_load_task(keys, non_null_objs)
+            bitmap = adapter.query_load_result(task_id)
+            assert bitmap is not None
+            assert bitmap.popcount() == 0
+            assert not any(obj.is_pinned for obj in non_null_objs)
+
+            l1_mgr.finish_write_and_delete(keys, tag="prefetch-clean")
+            assert l1_mgr.get_memory_usage() == (0, 1024)
+            assert l1_mgr.memcheck() is True
+    finally:
+        l1_mgr.close()

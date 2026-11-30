@@ -88,6 +88,7 @@ class _LoadTask:
     keys: list[ObjectKey]
     read_task_id: int
     deadline: float
+    objects: list[MemoryObj] = field(default_factory=list)
     failed: bool = False
 
 
@@ -614,6 +615,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # runs the region hook so nothing is acquired after it returns.
         self._load_tasks: dict[L2TaskId, _LoadTask] = {}
         self._remote_addresses: dict[ObjectKey, TransferChannelAddress] = {}
+        # Destination objects whose transfer returned -2 (handle freed while DMA
+        # may still be running); held pinned so L1 does not free/reuse them.
+        self._quarantined_objects: list[MemoryObj] = []
         # Stores in flight to the peer. With writes enabled this, the store
         # task-id counter and the completed stores are shared between the
         # store loop thread and the request client's receive thread.
@@ -730,6 +734,26 @@ class P2PL2Adapter(PeerL2AdapterBase):
     # Load Interface
     # --------------------
 
+    def _quarantine_objects(
+        self,
+        task_id: L2TaskId,
+        objects: list[MemoryObj],
+        reason: str,
+    ) -> None:
+        """Pin and retain destination buffers so L1 does not free them mid-DMA."""
+        if not objects:
+            return
+        for obj in objects:
+            obj.pin()
+            self._quarantined_objects.append(obj)
+        logger.error(
+            "P2P load task %d %s; quarantining %d destination buffer(s) out of "
+            "the L1 allocator",
+            task_id,
+            reason,
+            len(objects),
+        )
+
     def submit_load_task(
         self,
         keys: list[ObjectKey],
@@ -765,6 +789,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             keys=keys,
             read_task_id=read_task_id,
             deadline=time.monotonic() + self._config.load_timeout_s,
+            objects=list(objects),
         )
         return task_id
 
@@ -776,6 +801,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             del self._load_tasks[task_id]
             return Bitmap(len(task.keys))
         if time.monotonic() > task.deadline:
+            self._quarantine_objects(task_id, task.objects, "timed out")
             del self._load_tasks[task_id]
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
@@ -783,6 +809,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
         result = self._tc_client.query_status(task.read_task_id)
         if not result.is_finished():
             return None
+
+        if result.undrained_mask:
+            undrained = [
+                obj
+                for obj, is_undrained in zip(
+                    task.objects, result.undrained_mask, strict=True
+                )
+                if is_undrained
+            ]
+            self._quarantine_objects(task_id, undrained, "left DMA undrained")
 
         bitmap = Bitmap(len(task.keys))
         for i, succeeded in enumerate(result.succeeded_mask):

@@ -222,6 +222,9 @@ class BaseL1Manager(L1ManagerInterface):
         # Objects a prefetch read-locked for a request that has not consumed
         # them yet.
         self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
+        # Staging objects whose transfer left DMA potentially in flight (pinned);
+        # withheld from the allocator until manager teardown.
+        self._quarantined_objects: list[MemoryObj] = []
 
         self._memory_manager = memory_manager
 
@@ -858,12 +861,7 @@ class BaseL1Manager(L1ManagerInterface):
             ret[key] = err
             if err != L1Error.SUCCESS or entry is None:
                 continue
-            logger.debug(
-                "L1Manager: discarding staging object for key %s (tag %r)",
-                key,
-                tag,
-            )
-            discarded.append(entry.memory_obj)
+            self._discard_or_quarantine_staging(key, tag, entry.memory_obj, discarded)
             if key not in self._objects and key not in self._staging:
                 gone_keys.append(key)
 
@@ -1096,11 +1094,13 @@ class BaseL1Manager(L1ManagerInterface):
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             for per_tag in self._staging.values():
                 all_memory_objs.extend(staged.memory_obj for staged in per_tag.values())
+            all_memory_objs.extend(self._quarantined_objects)
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
             self._staging.clear()
             self._staging_bytes = 0
             self._prefetch_locked.clear()
+            self._quarantined_objects.clear()
 
         self._memory_manager.close()
         with BaseL1Manager._gauge_lock:
@@ -1252,6 +1252,33 @@ class BaseL1Manager(L1ManagerInterface):
         staged.write_lock.unlock()
         return L1Error.SUCCESS, self._pop_staging(key, tag)
 
+    def _discard_or_quarantine_staging(
+        self,
+        key: ObjectKey,
+        tag: str,
+        memory_obj: MemoryObj,
+        discarded: list[MemoryObj],
+        *,
+        log_discard: bool = True,
+    ) -> None:
+        """Queue an unpinned staging object for free, or quarantine a pinned one."""
+        if memory_obj.is_pinned:
+            logger.error(
+                "L1Manager: keeping pinned staging object for key %s (tag %r) "
+                "out of allocator due to undrained transfer",
+                key,
+                tag,
+            )
+            self._quarantined_objects.append(memory_obj)
+            return
+        if log_discard:
+            logger.debug(
+                "L1Manager: discarding staging object for key %s (tag %r)",
+                key,
+                tag,
+            )
+        discarded.append(memory_obj)
+
     def _reclaim_staging(self, key: ObjectKey, force: bool) -> int:
         """Free ``key``'s staging objects whose write lock expired.
 
@@ -1261,12 +1288,13 @@ class BaseL1Manager(L1ManagerInterface):
                 too, with a warning.
 
         Returns:
-            The number of staging objects freed.
+            The number of staging objects reclaimed.
         """
         per_tag = self._staging.get(key, None)
         if per_tag is None:
             return 0
         freed: list[MemoryObj] = []
+        reclaimed = 0
         for tag, staged in list(per_tag.items()):
             if staged.write_lock.is_locked():
                 if not force:
@@ -1282,9 +1310,13 @@ class BaseL1Manager(L1ManagerInterface):
                     key,
                     tag,
                 )
-            freed.append(self._pop_staging(key, tag).memory_obj)
+            staged_obj = self._pop_staging(key, tag).memory_obj
+            self._discard_or_quarantine_staging(
+                key, tag, staged_obj, freed, log_discard=False
+            )
+            reclaimed += 1
         self._memory_manager.free(freed)
-        return len(freed)
+        return reclaimed
 
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
         """Notify listeners and the event bus that ``keys`` got read locks."""
