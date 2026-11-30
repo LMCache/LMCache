@@ -267,8 +267,12 @@ world sizes stored, each instance/tier/backend holding any of its keys
 (once each; a chunk's keys may be spread, e.g. each node holding its own
 ranks, so a place need not hold the whole chunk -- per-key detail is
 `/directory/lookup`'s), `num_tokens`, and the highest
-`access_count` of its keys (one access reaches every rank's key, so
-counts are not summed). A chunk's keys need not be adjacent in the
+`access_count` of its keys -- a heuristic for how often the chunk was
+read in its busiest setup. Keys are counted apart and can differ: other
+world sizes serve other requests, a windowed group skips out-of-window
+chunks, an L2 load adds an access, a re-stored key restarts at 0, and a
+node's event gap undercounts its ranks. Summing would count one read once
+per rank. A chunk's keys need not be adjacent in the
 directory, so the scan groups every matching key before cutting the
 page; pages hold whole chunks, and their hashes feed the `chunk_hashes`
 form directly.

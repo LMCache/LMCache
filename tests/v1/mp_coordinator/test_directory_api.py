@@ -535,8 +535,8 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
 
 
 def test_list_chunks_counts_accesses_once_per_chunk():
-    """One request reads every rank's key, so a chunk's access count is its
-    most-accessed key's, not their sum."""
+    """A chunk's access count is its most-accessed key's: adding them would
+    count one read once per rank."""
     rank0, rank1 = (_key(h="aa", rank=rank, world_size=2) for rank in (0, 1))
 
     def _access(seq: int, *keys: dict) -> dict:

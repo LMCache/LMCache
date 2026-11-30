@@ -726,7 +726,8 @@ class DirectoryChunkInfo(BaseModel):
             listing filters, once per instance, tier and backend.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
-            keys.
+            keys, a heuristic for how often the chunk was read in its
+            busiest setup (see :class:`DirectoryChunk`).
     """
 
     chunk_hash_hex: str

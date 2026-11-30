@@ -122,8 +122,12 @@ class DirectoryChunk:
             instance, tier and backend, in first-seen order.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
-            keys; one access reaches every rank's key, so the counts are
-            not added.
+            keys -- roughly how often the chunk was read in its busiest
+            setup. A heuristic: keys are counted apart and can differ (other
+            world sizes serve other requests, a windowed group skips
+            out-of-window chunks, an L2 load adds an access, a re-stored key
+            starts again from 0), and adding them would count one read once
+            per rank.
     """
 
     chunk_hash: bytes

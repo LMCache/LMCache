@@ -1115,7 +1115,12 @@ parallelism across nodes, each node holds its own ranks' shares -- so a listed
 place need not hold the whole chunk; ``POST /directory/lookup`` with the hash
 gives each key's placements. ``num_tokens`` is as for
 ``GET /directory/keys``. ``access_count`` is the highest count of any one of the
-chunk's keys: one request reads every rank's key, so the counts are not added.
+chunk's keys, a rough measure of how often the chunk was read in its busiest
+setup. The keys are counted separately and can differ: other world sizes serve
+other requests, a sliding-window group skips chunks outside its window, a load
+from L2 adds an access, a key stored again after eviction restarts at ``0``,
+and a gap in one node's events undercounts its ranks. Adding the counts would
+count one read once per rank.
 Pages of a changing directory may skip or repeat chunks.
 
 **HTTP status codes:**
