@@ -62,8 +62,8 @@ Keys form, one key per chunk (as `GET /directory/keys` returns it):
            "kv_rank": 16777472, "object_group_id": 0, "cache_salt": "user-a"}]}
 ```
 
-Chunk-hash form, the setup stated once. `world_size` is required here (unlike
-pin, unpin and delete), since the server loads one layout:
+Chunk-hash form, the setup stated once. `world_size` is optional, as for pin,
+unpin and delete:
 
 ```json
 {"instance_id": "server-1", "chunk_hashes": ["aa12..."],
@@ -71,7 +71,11 @@ pin, unpin and delete), since the server loads one layout:
 ```
 
 The coordinator forwards the chunk-hash form as the keys form: one rank-0,
-group-0 key per distinct hash.
+group-0 key per distinct hash. Without a world size (omitted, `null` or `0`)
+the key's `kv_rank` is `0`, which packs no world size, and the server warms
+the chunk in every world size it has registered for the model. The
+coordinator does not track which layouts a server holds, so the server, which
+does, expands it.
 
 ## Components
 
@@ -100,7 +104,13 @@ a 400 -- and the coordinator's `PrefetchRequest` runs the same check, so a
 caller's mismatch is a 422 there rather than a relayed 502. It then rebuilds
 one row per registered `(object group, kv rank)` from the distinct chunk
 hashes. So one key per chunk warms the whole chunk, and every row has the same
-length, which the `full` fetch needs. Every row gets no sliding window: the
+length, which the `full` fetch needs. Keys whose `kv_rank` is `0` pack no
+world size: the server builds those rows for every world size the model has
+registered (`LayoutDescRegistry.find_world_sizes`), or answers 503 when it has
+none. Each world size is its own storage-manager task, since a task's L2
+lookup takes one layout per object group and the setups' layouts differ; the
+tasks share one `request_id`, whose poll completes once all of them have and
+sums their keys. Every row gets no sliding window: the
 named chunks need not be a contiguous prefix, so there is no trailing window
 to keep, and `full` refuses windowed rows. The tokens form keeps the windows
 and so plans nothing for a sliding-window model; making it load the

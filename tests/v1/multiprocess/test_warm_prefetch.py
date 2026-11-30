@@ -90,7 +90,7 @@ def test_submit_uses_retain_and_poll_completes_without_release():
     jobs = WarmPrefetchJobs()
 
     request_id = jobs.submit(
-        sm, [GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=object())]
+        sm, [[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=object())]]
     )
     assert sm.submit_args is not None
     assert sm.submit_args["keys"] == keys
@@ -109,6 +109,63 @@ def test_submit_uses_retain_and_poll_completes_without_release():
     assert sm.finish_called is False
 
     # Exactly-once: the completing poll consumed the job.
+    assert jobs.poll(sm, request_id).state == UNKNOWN
+
+
+class _TaskHandle:
+    def __init__(self, total: int, polls_left: int) -> None:
+        self.total_requested_keys = total
+        self.polls_left = polls_left
+
+
+class _ManyTaskStorageManager:
+    """Runs each task for its own number of polls; a completed task's result
+    is handed out once, like the real controller's."""
+
+    def __init__(self, polls_per_task: list[int]) -> None:
+        self._polls_per_task = list(polls_per_task)
+        self.specs: list = []
+
+    def submit_prefetch_task(self, spec):
+        self.specs.append(spec)
+        total = sum(len(row.keys) for row in spec.key_groups)
+        return _TaskHandle(total, self._polls_per_task.pop(0))
+
+    def query_prefetch_status(self, handle):
+        assert handle.polls_left >= 0, "a finished task was polled again"
+        handle.polls_left -= 1
+        if handle.polls_left >= 0:
+            return None
+        # First Party
+        from lmcache.v1.distributed.api import PrefetchResult
+
+        found = _FakeBitmap(handle.total_requested_keys)
+        return PrefetchResult(
+            hit_cells=[found], l1_hit_cells=[_FakeBitmap(0)], l2_hit_cells=[found]
+        )
+
+
+def test_a_job_of_several_tasks_completes_once_every_task_has():
+    """One request id can cover several storage tasks (one per world size,
+    each with its own layouts). It stays pending until the slowest task
+    finishes, and then reports the keys of all of them."""
+    rows = [
+        [GroupedObjectKeys(keys=[_key(0)], object_group_id=0, layout_desc=object())],
+        [
+            GroupedObjectKeys(keys=[_key(1)], object_group_id=0, layout_desc=object()),
+            GroupedObjectKeys(keys=[_key(2)], object_group_id=0, layout_desc=object()),
+        ],
+    ]
+    sm = _ManyTaskStorageManager(polls_per_task=[0, 2])
+    jobs = WarmPrefetchJobs()
+
+    request_id = jobs.submit(sm, rows)
+
+    assert [spec.key_groups for spec in sm.specs] == rows
+    assert jobs.poll(sm, request_id).state == PENDING
+    assert jobs.poll(sm, request_id).state == PENDING
+    status = jobs.poll(sm, request_id)
+    assert (status.state, status.found_keys, status.total_keys) == (COMPLETED, 3, 3)
     assert jobs.poll(sm, request_id).state == UNKNOWN
 
 

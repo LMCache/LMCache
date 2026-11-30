@@ -974,7 +974,9 @@ configured L2 adapters, so there is no ``?adapter=`` selector.
      - Keys form. Each ``{"chunk_hash_hex", "model_name", "kv_rank",
        "object_group_id", "cache_salt", "tags"}``; they must agree on model,
        world size (packed in ``kv_rank``), ``cache_salt`` and ``tags``; at
-       most 10,000 keys. The token-form fields below are then ignored.
+       most 10,000 keys. A ``kv_rank`` that packs no world size (such as ``0``) warms
+       each chunk in every world size registered for the model on this node,
+       under one ``request_id``. The token-form fields below are then ignored.
    * - ``model_name``
      - string
      - Tokens form, required. The served model id, exactly as registered
@@ -1014,12 +1016,13 @@ no ``request_id`` to poll:
 - ``202``: submitted (or a ``noop`` as above).
 - ``400``: ``token_ids`` exceeds the per-request cap, ``cache_salt``
   violates its invariants, or ``keys`` disagree on model, world size,
-  ``cache_salt`` or ``tags`` or pack no world size in ``kv_rank``.
+  ``cache_salt`` or ``tags``.
 - ``422``: request body fails field-level validation, supplies both or
   neither of ``keys`` / ``token_ids``, omits ``model_name`` or
   ``world_size`` in the tokens form, or carries more than 10,000 keys.
 - ``503``: engine not initialized, or no layout registered for
-  ``(model_name, world_size)`` — the model has not allocated KV cache on this
+  ``(model_name, world_size)`` (keys with ``kv_rank`` ``0``: for the model in
+  any world size) — the model has not allocated KV cache on this
   node yet (start vLLM first).
 
 .. note::

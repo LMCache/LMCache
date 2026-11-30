@@ -294,7 +294,8 @@ class NamedChunks:
 
     Attributes:
         model_name: Model the keys belong to.
-        world_size: World size packed in the keys' ``kv_rank``.
+        world_size: World size packed in the keys' ``kv_rank``; ``0`` when
+            it packs none, which names the chunks in every world size.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the content was stored.
         chunk_hashes: The distinct chunk hashes, in first-named order.
@@ -311,8 +312,9 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
     """Split keys naming chunks of one parallel setup into that setup and the
     chunks' hashes, ignoring each key's object group and rank.
 
-    A key-addressed prefetch warms one model's layout, so its keys must share
-    one setup.
+    A key-addressed prefetch warms one model's content for one tenant, so its
+    keys must share one setup. A ``kv_rank`` that packs no world size (``0``)
+    names the chunks in every world size; the caller expands it.
 
     Args:
         keys: Keys naming the chunks.
@@ -322,7 +324,7 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
 
     Raises:
         ValueError: The keys disagree on model, world size, cache salt or
-            tags, or their ``kv_rank`` packs no world size.
+            tags.
     """
     setups = {
         (
@@ -338,11 +340,6 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
             "keys must name the same model, world size, cache_salt and tags"
         )
     [(model_name, world_size, cache_salt, tags)] = setups
-    if world_size < 1:
-        raise ValueError(
-            "the keys' kv_rank packs no world size; pass keys as the "
-            "directory lists them"
-        )
     return NamedChunks(
         model_name=model_name,
         world_size=world_size,

@@ -1260,16 +1260,18 @@ server. Supply exactly one of ``keys`` / ``token_ids`` / ``chunk_hashes``.
      - list[string]
      - Chunk-hash form. Hex chunk hashes (a key's ``chunk_hash_hex``), each
        warmed like a key of the setup the fields below name; at most 10,000,
-       and a repeated hash counts once.
+       and a repeated hash counts once. Without a ``world_size`` each chunk is
+       warmed in every world size the target has registered for the model.
    * - ``model_name``
      - string
      - Tokens and chunk-hash forms, required. Model whose layout sizes the
        target's L1 buffers.
    * - ``world_size``
      - int
-     - Tokens and chunk-hash forms, required. World size (``>= 1``) selecting
-       the KV layout and the per-rank fan-out (``1`` for a single-GPU, TP=1
-       deployment).
+     - Tokens form, required (``>= 1``). World size selecting the KV layout
+       and the per-rank fan-out (``1`` for a single-GPU, TP=1 deployment).
+       Chunk-hash form, optional: omitted, ``null`` or ``0`` warms every
+       world size the target has registered for the model.
    * - ``token_ids``
      - list[int]
      - Tokens form. Prompt tokens whose complete ``chunk_size`` chunks are
@@ -1306,13 +1308,15 @@ submitted to warm (keys and chunk-hash forms: the distinct chunks named).
 - ``400``: a chunk-hash form's ``cache_salt`` or ``tags`` violate their
   invariants.
 - ``404``: unknown ``instance_id`` (not registered).
-- ``502``: the target server was unreachable or rejected the submit.
+- ``502``: the target server was unreachable or rejected the submit. A
+  chunk-hash prefetch without a ``world_size`` is rejected by a target that
+  has no layout for the model, or that predates warming every world size.
 - ``422``: request body fails field-level validation, supplies not exactly one
-  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` or
-  ``world_size`` in the tokens or chunk-hash form, carries more than 10,000
-  keys or hashes, has a hash that is empty or not hex, or has keys that disagree on
-  model, world size, ``cache_salt`` or ``tags`` (or whose ``kv_rank`` packs no
-  world size).
+  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` in the
+  tokens or chunk-hash form or ``world_size`` in the tokens form, carries more
+  than 10,000 keys or hashes, has a hash that is empty or not hex, or has keys
+  that disagree on model, world size, ``cache_salt`` or ``tags`` (or whose
+  ``kv_rank`` packs no world size).
 
 .. note::
 
@@ -1360,7 +1364,8 @@ submitted to warm (keys and chunk-hash forms: the distinct chunks named).
         }'
     # -> {"instance_id": "server-1", "request_id": "def456", "chunks": 1, "status": "submitted"}
 
-    # Chunk-hash form: the same chunk, with the setup stated once.
+    # Chunk-hash form: the same chunk, with the setup stated once. Omit
+    # world_size to warm it in every world size server-1 serves the model at.
     curl -s -X POST http://localhost:9300/cache/prefetches \
         -H 'Content-Type: application/json' \
         -d '{

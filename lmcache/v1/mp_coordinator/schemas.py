@@ -813,7 +813,9 @@ class PrefetchRequest(CacheContentRequest):
     either form of :class:`CacheContentRequest`. The coordinator forwards
     the supplied form alone to that server's own ``POST /cache/prefetches``,
     which resolves it against its registered layouts. A key names its chunk:
-    the server warms that chunk in every object group and rank.
+    the server warms that chunk in every object group and rank. Chunk hashes
+    without a world size warm their chunks in every world size the target
+    has registered for the model.
 
     Attributes:
         instance_id: Identifier of the target MP server (must be registered).
@@ -825,24 +827,19 @@ class PrefetchRequest(CacheContentRequest):
     def _validate_one_setup(self) -> "PrefetchRequest":
         """Reject content no single parallel setup holds (surfaced as 422).
 
-        One prefetch warms one model's layout on the target, which would
-        reject such keys itself; checking here reports the caller's error
-        as a 422 rather than a relayed 502.
+        One prefetch warms one model's content for one tenant on the target,
+        which would reject such keys itself; checking here reports the
+        caller's error as a 422 rather than a relayed 502.
 
         Returns:
             The unchanged request.
 
         Raises:
             ValueError: The keys disagree on model, world size, cache salt or
-                tags, or their ``kv_rank`` packs no world size; or the
-                chunk-hash form names no world size.
+                tags.
         """
         if self.keys:
             named_chunks_of_keys([encoded.to_object_key() for encoded in self.keys])
-        if self.chunk_hashes and not self.world_size:
-            raise ValueError(
-                "'world_size' is required with 'chunk_hashes' for a prefetch"
-            )
         return self
 
 

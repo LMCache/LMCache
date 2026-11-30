@@ -149,7 +149,9 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
     rejects a keys request rather than reading empty token fields as a
     sub-chunk sequence and answering noop. The chunk-hash form goes as the
     keys form, one rank-0 key per distinct chunk: the server warms a chunk by
-    any one of its keys, and one per rank could exceed its key cap.
+    any one of its keys, and one per rank could exceed its key cap. Without a
+    world size the keys' ``kv_rank`` packs none (``0``), and the server warms
+    each chunk in every world size it has registered for the model.
 
     Raises:
         HTTPException: 400 if a chunk-hash form's key field (e.g.
@@ -159,8 +161,8 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
         return {"keys": [asdict(key) for key in body.keys]}
     if body.chunk_hashes:
         try:
-            # World size 0 gives one key per chunk; rank 0 of the requested
-            # world size then names each chunk in the target's layout.
+            # World size 0 gives one key per chunk, with kv_rank 0; rank 0
+            # of a requested world size then names each chunk in that layout.
             chunk_keys, _ = resolve_chunk_object_keys(
                 body.chunk_hashes,
                 body.model_name,
@@ -170,6 +172,8 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        if not body.world_size:
+            return {"keys": [asdict(key.to_encoded_object_key()) for key in chunk_keys]}
         kv_rank = ObjectKey.ComputeKVRank(body.world_size, 0, body.world_size, 0)
         return {
             "keys": [

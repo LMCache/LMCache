@@ -1258,17 +1258,36 @@ def test_a_forced_delete_without_a_world_size_drops_the_pin_it_named():
 
 
 @pytest.mark.parametrize("world_size", _EVERY_WORLD_SIZE)
-def test_a_prefetch_by_chunk_hash_needs_a_world_size(world_size):
-    """A prefetch warms one layout on its target, so it cannot span world
-    sizes."""
+def test_a_prefetch_by_chunk_hash_without_a_world_size_forwards_keys_of_none(
+    world_size,
+):
+    """Without a world size the target warms each chunk in every layout it
+    has for the model, so each hash goes as a key whose ``kv_rank`` packs no
+    world size."""
+    forwarded: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(
+            202, json={"request_id": "abc", "chunks": 1, "status": "submitted"}
+        )
+
     with _pin_client() as client:
-        body = {
-            "instance_id": "mp-1",
-            "chunk_hashes": ["aa"],
-            "model_name": "m",
-            **world_size,
-        }
-        assert client.post("/cache/prefetches", json=body).status_code == 422
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        body = _chunk_body([b"\x01" * 8], instance_id="mp-1")
+        del body["world_size"]
+
+        resp = client.post("/cache/prefetches", json={**body, **world_size})
+
+        assert resp.status_code == 200, resp.text
+        [sent] = forwarded
+        assert [key["kv_rank"] for key in sent["keys"]] == [0]
 
 
 @pytest.mark.parametrize(

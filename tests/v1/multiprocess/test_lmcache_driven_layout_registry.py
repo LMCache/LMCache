@@ -329,6 +329,25 @@ def test_registry_keeps_hashing_metadata_until_last_unregister() -> None:
     assert registry.get_chunk_size("m", 2) == 512
 
 
+def test_registry_lists_a_models_world_sizes_until_unregistered() -> None:
+    """A warm prefetch with no world size covers every layout the model has
+    on this node, and none of another model's."""
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    for world_size in (4, 1):
+        registry.register(
+            "m", world_size, _layout(), chunk_size=256, hash_algorithm="blake3"
+        )
+    registry.register("other", 2, _layout(), chunk_size=256, hash_algorithm="blake3")
+
+    assert registry.find_world_sizes("m") == [1, 4]
+    registry.unregister("m", 4)
+    assert registry.find_world_sizes("m") == [1]
+    assert registry.find_world_sizes("absent") == []
+
+
 def test_registry_shard_replication_roundtrip_and_default() -> None:
     """register stores the shard replication descriptor;
     find_shard_replication_desc reads it, and a registration that replicates
