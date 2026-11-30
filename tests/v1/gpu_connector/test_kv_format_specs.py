@@ -56,6 +56,7 @@ def _build(name: str):
         "NL_X_NB_NH_BS_TWO_HS": lambda: [_t(NB, NH, BS, 2, HS) for _ in range(NL)],
         "NL_X_NB_BS_NH_TWO_HS": lambda: [_t(NB, BS, NH, 2, HS) for _ in range(NL)],
         "NL_X_NB_NH_BS_CS": lambda: [_t(NB, NH, BS, 2 * HS) for _ in range(NL)],
+        "NL_X_NB_NH_KT_V": lambda: [_t(NB, NH, BS, 2 * HS) for _ in range(NL)],
         "NL_X_NB_BS_NH_CS": lambda: [_t(NB, BS, NH, 2 * HS) for _ in range(NL)],
         "NL_X_NB_BS_NH_HS": lambda: [_t(NB, BS, NH, HS) for _ in range(NL)],
     }
@@ -251,6 +252,21 @@ GOLDEN = {
     # CS formats: head_size is the raw trailing content dim (CS == 2 * HS),
     # so hidden_dim == num_heads * head_size holds.
     "NL_X_NB_NH_BS_CS": dict(
+        shape_desc="NL x [NB, NH, BS, CS]",
+        num_layers=NL,
+        num_blocks=NB,
+        block_size=BS,
+        page_buffer_size=PBS,
+        num_heads=NH,
+        hidden_dim=NH * HS * 2,
+        head_size=HS * 2,
+        tokens_per_layer=PBS,
+        elements_per_layer=NB * NH * BS * HS * 2,
+        concrete="5 x [7, 2, 3, 8]",
+    ),
+    # Same registered shape and geometry as NL_X_NB_NH_BS_CS; only the
+    # packing inside each (block, head) region differs.
+    "NL_X_NB_NH_KT_V": dict(
         shape_desc="NL x [NB, NH, BS, CS]",
         num_layers=NL,
         num_blocks=NB,

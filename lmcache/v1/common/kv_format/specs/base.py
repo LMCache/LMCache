@@ -44,6 +44,10 @@ _LABELS = {
     # symbolically; the logical per-layer tensor is [NB, BS, HS(=132)].
     "BSV": "BSxVALS",
     "BSS": "BSxSCALES",
+    # vLLM CPU K-transposed packing: the tensor is [NB, NH, BS, CS]; the KT_V
+    # tokens name how each (block, head) region is packed inside it.
+    "KT": "BS",
+    "V": "CS",
 }
 _ACCESSORS = {
     "NB": "num_blocks",
@@ -106,12 +110,13 @@ class KVFormatSpec(ABC):
     true) plus the ``is_mla`` / ``is_hnd`` / ``is_fused_packed`` /
     ``is_two_major`` / ``is_pbs_fused`` / ``is_kv_second_tuple`` /
     ``is_single_kv`` / ``requires_blocked_scale_repacking`` /
-    ``supports_dim0_padding`` modifiers. They default to ``False``, so a spec
-    only declares what applies to it, and every consumer reads them through
-    ``get_spec_class(fmt)`` -- no format lists at call sites. Kernel-relevant
-    facts are mirrored in ``csrc/engine_kv_format.h``; facts read only by
-    Python call sites (e.g. ``is_single_kv``,
-    ``requires_blocked_scale_repacking``, ``supports_dim0_padding``) are not.
+    ``is_k_transposed`` / ``supports_dim0_padding`` modifiers. They default to
+    ``False``, so a spec only declares what applies to it, and every consumer
+    reads them through ``get_spec_class(fmt)`` -- no format lists at call
+    sites. Kernel-relevant facts are mirrored in ``csrc/engine_kv_format.h``;
+    facts read only by Python call sites (e.g. ``is_single_kv``,
+    ``requires_blocked_scale_repacking``, ``is_k_transposed``,
+    ``supports_dim0_padding``) are not.
 
     Method usage by mode -- every spec is consumed through the ``get_*``
     facade in ``common.utils``:
@@ -173,6 +178,10 @@ class KVFormatSpec(ABC):
     # token-major chunk needs the two regions repacked rather than the block
     # copied whole.
     requires_blocked_scale_repacking: ClassVar[bool] = False
+    # Each (block, head) region of a fused-K/V cache stores K transposed
+    # (``[head_size, block_size]``) then V (``[block_size, head_size]``), so a
+    # token-major chunk needs K transposed back rather than the rows copied.
+    is_k_transposed: ClassVar[bool] = False
     # Dim-0 is the per-block axis and downstream kernels honor ``stride(0)``
     # even when it exceeds the tight per-block payload (dim-0 padding).
     # Explicit opt-in: only set it for layouts verified end to end.
