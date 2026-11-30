@@ -665,10 +665,9 @@ class UnifiedLMCacheMPConnector:
             cache_salt=cache_salt,
         )
         aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
-        locally_covered = operation.local_hit_tokens >= aligned_end
-        if aligned_end > 0 and (self.tp_size > 1 or self.pp_size > 1):
-            locally_covered = self._sync_success(locally_covered)
-        if aligned_end == 0 or locally_covered:
+        if aligned_end == 0 or (
+            self.kv_world_size == 1 and operation.local_hit_tokens >= aligned_end
+        ):
             operation.total_hit_tokens = 0
             return operation
 

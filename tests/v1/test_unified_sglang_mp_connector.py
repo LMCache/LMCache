@@ -150,20 +150,26 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
             _,
             _,
         ):
-            covered = connector.submit_lookup(
-                "covered", list(range(20)), local_hit_tokens=16, cache_salt=""
-            )
-            assert connector.poll_lookup(covered) == 0
-            connector.finish_request("covered")
-            client.lookup.assert_not_called()
+            for request_id, local_hit_tokens in (
+                ("covered", 16),
+                ("mixed", 16 - 4 * rank),
+                ("cold", 0),
+            ):
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                    lookup = connector.submit_lookup(
+                        request_id,
+                        list(range(20)),
+                        local_hit_tokens=local_hit_tokens,
+                        cache_salt="",
+                    )
 
-            mixed = connector.submit_lookup(
-                "mixed", list(range(20)), local_hit_tokens=16 - 4 * rank, cache_salt=""
-            )
-            assert connector.poll_lookup(mixed) is None
-            assert connector.poll_lookup(mixed) == 16
-            assert client.lookup.call_count == int(rank == 0)
-            connector.finish_request("mixed")
+                assert connector.poll_lookup(lookup) is None
+                assert connector.poll_lookup(lookup) == 16
+                assert client.lookup.call_count == int(rank == 0)
+                # Submission needs one collective to share the leader's status.
+                reduce.assert_called_once()
+                connector.finish_request(request_id)
+                client.lookup.reset_mock()
     finally:
         dist.destroy_process_group()
 
@@ -284,6 +290,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._closed = False
     connector.tp_size = 1
     connector.pp_size = 1
+    connector.kv_world_size = 1
     connector.tp_group = None
     connector.pp_group = None
     return connector
@@ -1567,10 +1574,10 @@ class TestSGLangLocallyCoveredLookup:
         reason="requires CPU Gloo process groups",
     )
     @pytest.mark.parametrize("parallel_axis", ["tp", "pp"])
-    def test_parallel_hybrid_lookup_agrees_on_coverage(
+    def test_parallel_hybrid_lookup_preserves_leader_submission(
         self, tmp_path: Path, parallel_axis: str
     ) -> None:
-        """All ranks agree whether to skip the lookup or use the leader's result."""
+        """All ranks use the leader's lookup result for any GPU coverage."""
         mp.spawn(
             _run_parallel_lookup,
             args=((tmp_path / "lookup").as_uri(), parallel_axis),
