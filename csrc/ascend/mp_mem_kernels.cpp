@@ -34,8 +34,8 @@ namespace {
 // DataCopy granularity on the GM side: segment base addresses and segment
 // byte lengths must both be multiples of 32B.
 constexpr int64_t kGmAlignBytes = 32;
-// Single UB segment budget: the depth-2 queue must hold two segments, so one
-// segment may use at most half of the total budget.
+// Single UB segment budget: the kernel's queue holds kBlockTransferQueueDepth
+// segments, so one segment gets that share of the total budget.
 constexpr int64_t kUbSegmentBytes =
     kvcache_ops::kBlockTransferUbBytes / kvcache_ops::kBlockTransferQueueDepth;
 // DataCopyPad GM-side gap fields are uint32.
@@ -60,17 +60,24 @@ int64_t checked_add(int64_t a, int64_t b, const char* what) {
   return a + b;
 }
 
-// Usable per-AIV UB staging budget, queried from the platform: GetCoreMemSize
-// reports the PHYSICAL UB size. Returns 0 on failure -- callers then use
-// the kernel's built-in 128KB default.
-int64_t query_ub_budget_bytes() {
+// The AscendC platform singleton for the current SoC. Null when CANN does not
+// know the SoC (a wrong SOC_VERSION); every launch needs it, so fail here with
+// a message instead of dereferencing it later.
+platform_ascendc::PlatformAscendC* ascendc_platform() {
   auto* platform =
       platform_ascendc::PlatformAscendCManager::GetInstance(aclrtGetSocName());
-  if (platform == nullptr) {
-    return 0;
-  }
+  TORCH_CHECK(platform != nullptr, "AscendC platform for SoC ",
+              aclrtGetSocName(), " is unavailable");
+  return platform;
+}
+
+// Usable per-AIV UB staging budget, queried from the platform: GetCoreMemSize
+// reports the PHYSICAL UB size. Returns 0 when no size is reported -- callers
+// then use the kernel's built-in 128KB default.
+int64_t query_ub_budget_bytes() {
   uint64_t ub_size = 0;
-  platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub_size);
+  ascendc_platform()->GetCoreMemSize(platform_ascendc::CoreMemType::UB,
+                                     ub_size);
   return ub_size == 0 ? 0 : static_cast<int64_t>(ub_size);
 }
 
@@ -542,10 +549,7 @@ void multi_layer_block_kv_transfer(
 
   // Direct launch (CUDA cudaLaunchKernel style): the kernel + staging memcpys
   // below are enqueued on the calling thread, no OpCommand / queue-thread hop.
-  const char* socName = aclrtGetSocName();
-  auto ascendcPlatform =
-      platform_ascendc::PlatformAscendCManager::GetInstance(socName);
-  const uint32_t aiv_num = ascendcPlatform->GetCoreNumAiv();
+  const uint32_t aiv_num = ascendc_platform()->GetCoreNumAiv();
   const int ret =
       enqueue_block_transfer(stream, aiv_num, paged_buffer_ptrs, group,
                              prepared, block_ids_base, launch, to_engine);
@@ -663,10 +667,7 @@ void execute_object_group_transfer(
     prepared_steps.push_back(std::move(launches));
   }
 
-  const char* socName = aclrtGetSocName();
-  auto ascendcPlatform =
-      platform_ascendc::PlatformAscendCManager::GetInstance(socName);
-  const uint32_t aiv_num = ascendcPlatform->GetCoreNumAiv();
+  const uint32_t aiv_num = ascendc_platform()->GetCoreNumAiv();
   const aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
   // Direct launch (CUDA cudaLaunchKernel style): .stream() above drains
