@@ -239,10 +239,11 @@ def _caches_from_vllm_kernel(k: torch.Tensor, v: torch.Tensor) -> list[torch.Ten
 
 
 @requires_vllm_cpu
+@pytest.mark.parametrize("bs", BLOCK_SIZES)
 @pytest.mark.parametrize("hs", HEAD_SIZES)
-def test_helper_matches_vllm_kernel(hs: int) -> None:
+def test_helper_matches_vllm_kernel(hs: int, bs: int) -> None:
     """The CPU layout the tests above build by hand is what vLLM writes."""
-    k, v = _kv_per_block(hs, 32)
+    k, v = _kv_per_block(hs, bs)
     for got, want in zip(
         _caches_from_vllm_kernel(k, v), _caches_in_cpu_layout(k, v), strict=True
     ):
@@ -250,11 +251,12 @@ def test_helper_matches_vllm_kernel(hs: int) -> None:
 
 
 @requires_vllm_cpu
+@pytest.mark.parametrize("bs", BLOCK_SIZES)
 @pytest.mark.parametrize("hs", HEAD_SIZES)
-def test_gather_vllm_kernel_caches_gives_standard_rows(hs: int) -> None:
+def test_gather_vllm_kernel_caches_gives_standard_rows(hs: int, bs: int) -> None:
     """Bit-exact against vLLM's kernel: KV written by vLLM's CPU attention is
     stored as LMCache's standard rows."""
-    k, v = _kv_per_block(hs, 32)
+    k, v = _kv_per_block(hs, bs)
     chunks = _gather(_caches_from_vllm_kernel(k, v), CPU_HINTS)
     for chunk, want in zip(chunks, _standard_chunks(k, v), strict=True):
         assert _same_values(chunk, want)
