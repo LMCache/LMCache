@@ -1556,6 +1556,30 @@ class TestSGLangRecovery:
 class TestSGLangModelRevision(unittest.TestCase):
     """Exercise revision isolation through public cache operations."""
 
+    def test_free_lookup_locks_uses_lookup_revision(self) -> None:
+        """Lock release uses the revision of the lookup that acquired the locks."""
+        revision = "a" * 40
+        tokens = list(range(16))
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(True, len(tokens))
+        client.free_lookup_locks.return_value = _ResultFuture(True, None)
+
+        with _store_connector(revision=revision, client=client) as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "request", tokens, local_hit_tokens=8, cache_salt="tenant"
+            )
+            self.assertIsNone(connector.poll_lookup(lookup))
+            self.assertEqual(connector.poll_lookup(lookup), len(tokens))
+            connector.free_lookup_locks("request", start=0, end=8)
+
+        client.free_lookup_locks.assert_called_once()
+        lookup_key = client.lookup.call_args.args[0]
+        release_key = client.free_lookup_locks.call_args.args[0]
+        tag = "lmcache.tag.revision"
+        self.assertEqual((lookup_key.request_configs or {}).get(tag), revision)
+        self.assertEqual((release_key.request_configs or {}).get(tag), revision)
+
     def test_model_revision_partitions_cache_objects(self) -> None:
         """Lookup and store agree on the namespace of each model revision."""
         tokens = list(range(8))
