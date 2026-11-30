@@ -952,9 +952,10 @@ def test_auto_server_mode_follows_pygrpc_native(
         worker.close(wait=True)
 
 
+@pytest.mark.parametrize("failure", ["read", "encode"])
 @pytest.mark.parametrize("grpc_server_mode", _GRPC_SERVER_MODES)
 def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
-    grpc_server_mode: str,
+    grpc_server_mode: str, failure: str
 ) -> None:
     subscriptions = 0
 
@@ -974,6 +975,8 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
                     sent = True
                     return KVEventBatch(True, attempt, attempt, False, [])
                 if attempt == 1:
+                    if failure == "encode":
+                        return cast(KVEventBatch, object())
                     raise RuntimeError("event bus failed")
                 closed.wait()
                 raise StopIteration
