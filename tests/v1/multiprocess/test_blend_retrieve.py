@@ -857,6 +857,7 @@ def test_retrieve_take_prevents_double_release_at_session_end():
     assert session is not None
     stash = blend._request_state.take_locks("req-retrieved")
     assert stash is not None and len(stash.per_hash) == _UNRETRIEVED_N_CHUNKS
+    assert blend._request_state.get_owners("req-retrieved") == stash.owners
     storage.finish_read_prefetched(
         [key for keys in stash.per_hash.values() for key in keys], read_locks=1
     )
@@ -865,6 +866,7 @@ def test_retrieve_take_prevents_double_release_at_session_end():
     # Session end must not release again.
     ctx.session_manager.remove("req-retrieved")
     assert storage.outstanding() == 0
+    assert blend._request_state.get_owners("req-retrieved") is None
 
 
 def test_ttl_cleanup_releases_unretrieved_sparse_locks():
@@ -877,8 +879,10 @@ def test_ttl_cleanup_releases_unretrieved_sparse_locks():
     _run_unretrieved_lookup(blend, "req-abandoned")
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS
 
+    blend._request_state.set_cached_chunks("req-abandoned", {1})
     assert ctx.session_manager.cleanup_expired() == 1
     assert storage.outstanding() == 0
+    assert blend._request_state.get_cached_chunks("req-abandoned") == set()
 
 
 def test_close_unregisters_the_destroy_listener():
