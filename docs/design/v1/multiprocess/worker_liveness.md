@@ -179,8 +179,11 @@ replacement. Failure leaves the worker unhealthy and retries on the next
 reachable probe. During sleep, the worker uses ordinary PING and recovery
 respects `unregister_kv_caches()` until `restore_kv_caches()` re-backs the KV.
 The primary probe does not detect independent loss of optional QStore state.
-Upgrade client and server together to provide the new RPC; this change does
-not add reaper fencing or alter the timeout/grace policy.
+After a registration probe RPC failure, the worker checks `get_experimental`.
+If the server responds without advertising `ping_registered`, the worker uses
+ordinary PING for that heartbeat. This lets an upgraded worker use a server
+that still supports the ordinary PING payload. Ordinary PING refreshes
+liveness without checking for a missing registration.
 
 ```
 T0        outage begins; pings time out -> health_event cleared, traffic stops

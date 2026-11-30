@@ -85,7 +85,7 @@ class ManagementModule(DiscoverableModule):
         self._registration_targets = dict(registration_targets or {})
         self._reap_timeout = worker_reap_timeout_seconds
         self._reap_grace = worker_registration_grace_seconds
-        self._experimental = tuple(experimental)
+        self._experimental = tuple(dict.fromkeys((*experimental, "ping_registered")))
 
         # Periodic reaper, started only when reaping is enabled and there is
         # something to scan. Scans every reap_timeout/4, so an instance is

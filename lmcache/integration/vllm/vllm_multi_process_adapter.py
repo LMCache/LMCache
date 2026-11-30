@@ -1821,7 +1821,19 @@ class LMCacheMPWorkerAdapter:
             ).result(timeout=self._heartbeat_interval)
         except REQUEST_FAILURES:
             logger.debug("Worker registration probe failed", exc_info=True)
+
+        try:
+            features = self.req_client.get_experimental().result(
+                timeout=self._heartbeat_interval
+            )
+        except REQUEST_FAILURES:
+            logger.debug("Worker heartbeat capability check failed", exc_info=True)
             return None
+        if "ping_registered" in features:
+            return None
+        if send_ping(self.req_client, self._heartbeat_interval, self.instance_id):
+            return True
+        return None
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
