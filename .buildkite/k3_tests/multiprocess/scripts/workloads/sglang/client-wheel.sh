@@ -177,6 +177,9 @@ while ((SECONDS < deadline)); do
     # Cap each probe so a server that accepts the connection but never
     # responds cannot hold the loop past the overall deadline.
     remaining=$((deadline - SECONDS))
+    if ((remaining <= 0)); then
+        break
+    fi
     remaining=$((remaining > 5 ? 5 : remaining))
     if curl --noproxy '*' -sf --connect-timeout 2 --max-time "$remaining" \
             "$health_url" > /dev/null; then
