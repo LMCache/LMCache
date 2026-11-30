@@ -49,6 +49,10 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
     _classify_cb_read_groups,
 )
+from lmcache.v1.multiprocess.modules.blend.request_state import (
+    BlendRequestState,
+    SparseReadLocks,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 logger = init_logger(__name__)
@@ -102,8 +106,7 @@ class LookupMixin:
 
     if TYPE_CHECKING:
         # State owned by BlendModule.__init__ and the sibling mixins.
-        UNRETRIEVED_KEYS_EXTRA: str
-        CACHED_CHUNKS_EXTRA: str
+        _request_state: BlendRequestState
         _ctx: "MPCacheServerContext"
         _event_bus: Any
         _cb_jobs: dict[str, "_CBUnifiedJob"]
@@ -326,23 +329,19 @@ class LookupMixin:
                 for r in found_cb_match_result
                 if r.hash in per_hash_obj_keys
             }
-            session = self._ctx.session_manager.get_or_create(key.request_id)
-            # A repeat lookup replaces the stash; release the superseded
-            # reservation first or its locks leak.
-            prev = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
+            self._ctx.session_manager.get_or_create(key.request_id)
+            # A repeated lookup must release the superseded reservation;
+            # otherwise only the replacement can be reached at session end.
+            prev = self._request_state.replace_locks(
+                SparseReadLocks(key, cache_entry, l1_owners)
+            )
             if prev:
                 finish_lookup_read(
                     self._ctx,
-                    key,
-                    [k for ks in prev["per_hash"].values() for k in ks],
-                    prev.get("l1_owners"),
+                    prev.key,
+                    [k for ks in prev.per_hash.values() for k in ks],
+                    prev.owners,
                 )
-            session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
-                "key": key,
-                "per_hash": cache_entry,
-                "l1_owners": l1_owners,
-            }
-            session.extras["cb.sparse_l1_owners"] = l1_owners
 
         return found_cb_match_result
 
@@ -428,7 +427,7 @@ class LookupMixin:
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
         session = self._ctx.session_manager.get_or_create(rid)
         session.update_from_key(key)
-        session.begin_lookup(key)
+        self._ctx.lookup_ledger.begin_lookup(key)
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
             external_request_id=rid,
@@ -478,8 +477,9 @@ class LookupMixin:
             leading, retained = 0, ([] if segmented else None)
         # Publish the lock model so free_lookup_locks releases exactly what
         # this leg locked.
-        session = self._ctx.session_manager.get_or_create(rid)
-        session.record_prefetch_result(leading, job.prefix_lock_gids, owners)
+        self._ctx.lookup_ledger.record_prefetch_result(
+            rid, leading, job.prefix_lock_gids, owners
+        )
         self._event_bus.publish(
             Event(
                 event_type=EventType.CB_PREFIX_LOOKUP_END,
@@ -770,9 +770,9 @@ class LookupMixin:
         if getattr(self, "_dedup_content_kv", False) and (found or segmented_tail):
             # Chunk indices whose tokens are all already cached (verified
             # loadable by the sparse/segmented legs); the store skips them.
-            session = self._ctx.session_manager.get_or_create(rid)
-            session.extras[self.CACHED_CHUNKS_EXTRA] = covered_chunks(
-                found + segmented_tail, chunk_size
+            self._ctx.session_manager.get_or_create(rid)
+            self._request_state.set_cached_chunks(
+                rid, covered_chunks(found + segmented_tail, chunk_size)
             )
         return CBUnifiedLookupResult(
             prefix_coverage_tokens=prefix_tokens,

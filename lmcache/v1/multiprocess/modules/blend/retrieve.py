@@ -37,6 +37,7 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _cb_chunk_major_object_keys,
     _classify_cb_read_groups,
 )
+from lmcache.v1.multiprocess.modules.blend.request_state import BlendRequestState
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
@@ -105,7 +106,7 @@ class RetrieveMixin:
 
     if TYPE_CHECKING:
         # State owned by BlendModule.__init__; declared so the mixin type-checks.
-        UNRETRIEVED_KEYS_EXTRA: str
+        _request_state: BlendRequestState
         _ctx: "MPCacheServerContext"
         _event_bus: Any
         _transfer_module: "LMCacheDrivenTransferModule"
@@ -771,22 +772,11 @@ class RetrieveMixin:
                     f"/{len(cb_match_result)} match(es) beyond "
                     f"slot_bound={slot_bound}",
                 )
-        # L2 opt: take the lookup's obj_keys stash (once; later calls
-        # re-resolve). ``get``, not ``get_or_create``: a retrieve after
-        # session end must not recreate ownership state.
-        session = self._ctx.session_manager.get(key.request_id)
-        _stash = (
-            session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
-            if session is not None
-            else None
-        )
-        cached = _stash["per_hash"] if _stash else None
+        # Take once; owners remain available to later TP ranks and retrieves.
+        _stash = self._request_state.take_locks(key.request_id)
+        cached = _stash.per_hash if _stash else None
         l1_owners = (
-            _stash.get("l1_owners")
-            if _stash
-            else session.extras.get("cb.sparse_l1_owners")
-            if session
-            else None
+            _stash.owners if _stash else self._request_state.get_owners(key.request_id)
         )
         # One key per (hash, read group), chunk-major; the stash holds every
         # rank's keys only so the unretrieved ones can be released below.

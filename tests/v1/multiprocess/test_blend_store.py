@@ -51,6 +51,7 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _classify_cb_read_groups,
     _per_rank_read_groups,
 )
+from lmcache.v1.multiprocess.modules.blend.request_state import BlendRequestState
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -858,10 +859,11 @@ def _skip_store_engine(chunks, enabled=True, num_chunks=4):
     whose lookup stashed covered chunk indices ``chunks`` (None: nothing)."""
     eng = _store_hook_engine([True] * num_chunks)
     eng._dedup_content_kv = enabled
-    eng.CACHED_CHUNKS_EXTRA = BlendModule.CACHED_CHUNKS_EXTRA
-    session = MagicMock()
-    session.extras = {} if chunks is None else {BlendModule.CACHED_CHUNKS_EXTRA: chunks}
-    eng._ctx.session_manager.get.return_value = session
+    eng._request_state = BlendRequestState()
+    if chunks is not None:
+        eng._request_state.set_cached_chunks(
+            _store_hook_key(num_chunks).request_id, chunks
+        )
     return eng
 
 
@@ -963,10 +965,8 @@ def test_store_skipped_chunk_stays_unregistered_with_only_shared_groups():
         ("attention",), ShardReplicationDesc((8,), (1,)), num_chunks=3
     )
     eng._dedup_content_kv = True
-    eng.CACHED_CHUNKS_EXTRA = BlendModule.CACHED_CHUNKS_EXTRA
-    eng._ctx.session_manager.get.return_value = SimpleNamespace(
-        extras={BlendModule.CACHED_CHUNKS_EXTRA: {1}}
-    )
+    eng._request_state = BlendRequestState()
+    eng._request_state.set_cached_chunks(_store_hook_key(3).request_id, {1})
 
     eng.store(
         _store_hook_key(3), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""

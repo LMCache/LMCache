@@ -352,7 +352,7 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
-        session.begin_lookup(key)
+        self._ctx.lookup_ledger.begin_lookup(key)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
             model_name, world_size
@@ -588,7 +588,7 @@ class LookupModule(DiscoverableModule):
         group's :meth:`ShardReplicationDesc.num_kv_readers`).
 
         The release is derived from the lookup result recorded on the
-        session (hit length, lock model, L1 owners). If that result has not
+        ledger (hit length, lock model, L1 owners). If that result has not
         been consumed yet it is handed over here first. While the prefetch
         is still running nothing is released: its locks still belong to the
         prefetch controller and expire with the read-lock TTL.
@@ -617,8 +617,10 @@ class LookupModule(DiscoverableModule):
             key.model_name, key.world_size
         )
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
-        if session.prefetch_hit_chunks < 0:
-            # The lookup result has not reached the session yet (no
+        ledger = self._ctx.lookup_ledger
+        state = ledger.lock_state(key.request_id)
+        if state is None or state.hit_chunks < 0:
+            # The lookup result has not reached the ledger yet (no
             # QUERY/WAIT_PREFETCH_STATUS consumed it). Hand it over now so
             # the release below sees the real hit length, lock model and L1
             # owners. While the prefetch is still running its locks belong
@@ -635,8 +637,8 @@ class LookupModule(DiscoverableModule):
                 )
                 return
 
-        hit_chunks = session.prefetch_hit_chunks
-        if hit_chunks < 0:
+        state = ledger.lock_state(key.request_id)
+        if state is None or state.hit_chunks < 0:
             # No lookup result exists (never looked up, or the session was
             # recreated after END_SESSION). L1 locks are anonymous refcounts:
             # guessing a range could strip a concurrent reader's lock.
@@ -649,8 +651,8 @@ class LookupModule(DiscoverableModule):
         # Release exactly the groups the prefetch locked (std lookup: all;
         # CB prefix leg: its prefix set) -- releasing an unlocked group
         # would drop another request's lock on the shared object key.
-        lookup_key = session.lookup_ipc_key
-        lock_floor = lookup_key.start if lookup_key is not None else 0
+        hit_chunks = state.hit_chunks
+        lock_floor = state.key.start
         obj_keys: list[ObjectKey] = []
         if key.start < key.end:
             # The lookup never locked below its own ``start``.
@@ -659,7 +661,7 @@ class LookupModule(DiscoverableModule):
                     self._ctx,
                     replace(key, start=max(key.start, lock_floor)),
                     hit_chunks,
-                    session.prefetch_locked_gids,
+                    state.locked_gids,
                 )
             )
         for range_start, range_end in extra_ranges:
@@ -673,7 +675,7 @@ class LookupModule(DiscoverableModule):
                     self._ctx,
                     replace(key, start=range_start, end=range_end),
                     range_end // chunk_size,
-                    session.prefetch_locked_gids,
+                    state.locked_gids,
                 )
             )
         # A key ending at the unfull chunk the lookup locked releases it too.
@@ -685,7 +687,7 @@ class LookupModule(DiscoverableModule):
                 [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))],
                 chunk_size,
             )
-            locked_keys = session.get_prefetch_owners()
+            locked_keys = state.owners
             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
                 obj_keys.extend(unfull_obj_keys)
         if not obj_keys:
@@ -708,6 +710,7 @@ class LookupModule(DiscoverableModule):
                 metadata={"request_id": request_id},
             )
         )
+        state = self._ctx.lookup_ledger.release(request_id)
         session = self._ctx.session_manager.remove(request_id)
         self._ctx.event_bus.publish(
             Event(
@@ -718,7 +721,7 @@ class LookupModule(DiscoverableModule):
         if session is None:
             logger.warning("Session %s not found, skipping touch", request_id)
             return
-        if session.lookup_ipc_key is None:
+        if state is None:
             logger.warning(
                 "Session %s has no lookup ipc key, skipping touch",
                 request_id,
@@ -726,7 +729,7 @@ class LookupModule(DiscoverableModule):
             return
 
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
-        obj_keys = self._all_object_keys(session.lookup_ipc_key, chunk_hashes)
+        obj_keys = self._all_object_keys(state.key, chunk_hashes)
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
         #  and will be deleted after finish_read_prefetched, when we touch all keys,
@@ -892,7 +895,8 @@ class LookupModule(DiscoverableModule):
             if job.unfull_chunk_lookup_key is not None
             else (0, 0, {})
         )
-        session.record_prefetch_result(
+        self._ctx.lookup_ledger.record_prefetch_result(
+            job.request_id,
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
             {**result.l1_owners, **unfull_chunk_owners},

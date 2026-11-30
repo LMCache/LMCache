@@ -21,7 +21,8 @@ from lmcache.v1.distributed.config import StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
-from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.multiprocess.lookup_ledger import LookupLockLedger
+from lmcache.v1.multiprocess.session import Session, SessionManager
 
 
 class ShmPoolInfo(TypedDict):
@@ -440,6 +441,8 @@ class MPCacheServerContext:
         self._session_manager = SessionManager(
             self._default_token_hasher, ttl=session_ttl_seconds
         )
+        self._lookup_ledger = LookupLockLedger()
+        self._session_manager.destroy_listeners.append(self._drop_lookup_record)
         self._event_bus = get_event_bus()
         self._layout_desc_registry = LayoutDescRegistry()
 
@@ -511,19 +514,24 @@ class MPCacheServerContext:
             request_id: Request whose lookup acquired the read locks.
 
         Raises:
-            ValueError: A multi-L1 retrieve has no live lookup session.
+            ValueError: A multi-L1 retrieve has no live lookup record.
         """
         if not self._storage_manager.is_multi_l1:
             return None
-        session = self._session_manager.get(request_id)
-        if session is None:
-            raise ValueError("Multi-L1 retrieve requires a live prefetch session")
-        return session.get_prefetch_owners()
+        state = self._lookup_ledger.lock_state(request_id)
+        if state is None:
+            raise ValueError("Multi-L1 retrieve requires a live prefetch record")
+        return state.owners
 
     @property
     def default_token_hasher(self) -> TokenHasher:
         """Return the token hasher built from the server defaults."""
         return self._default_token_hasher
+
+    @property
+    def lookup_ledger(self) -> LookupLockLedger:
+        """Return request lookup ownership, separate from token/hash state."""
+        return self._lookup_ledger
 
     @property
     def session_manager(self) -> SessionManager:
@@ -575,8 +583,7 @@ class MPCacheServerContext:
         )
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.update_from_key(key)
-        if session.lookup_ipc_key is None:
-            session.lookup_ipc_key = key.no_worker_id_version()
+        self._lookup_ledger.ensure(key)
         # A partial chunk past the last chunk boundary is not a full chunk;
         # an unfull chunk's key comes from resolve_unfull_chunk_obj_keys.
         full_chunk_end = key.end - key.end % chunk_size
@@ -656,3 +663,6 @@ class MPCacheServerContext:
         if not bare.startswith("lmcache_l1_pool_"):
             shm_name = f"lmcache_l1_pool_{bare}"
         return {"shm_name": shm_name, "pool_size": mem_cfg.size_in_bytes}
+
+    def _drop_lookup_record(self, session: Session) -> None:
+        self._lookup_ledger.release(session.request_id)

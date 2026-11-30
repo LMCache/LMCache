@@ -42,6 +42,7 @@ from lmcache.v1.multiprocess.engine_context import (
     LayoutDescRegistry,
     MPCacheServerContext,
 )
+from lmcache.v1.multiprocess.lookup_ledger import LookupLockLedger
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.object_group_transfer import (
     get_unfull_chunk_layout_desc,
@@ -460,6 +461,7 @@ def lookup_module(storage_manager):
     ctx.storage_manager = storage_manager
     ctx.default_token_hasher = hasher
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
+    ctx.lookup_ledger = LookupLockLedger()
     ctx.get_read_owners.return_value = None
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.find.return_value = LAYOUT

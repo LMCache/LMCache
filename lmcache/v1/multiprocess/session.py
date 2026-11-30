@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-Session and SessionManager for tracking per-request state
+Session and SessionManager for tracking per-request token state
 in the multiprocess cache server.
+
+Sessions retain token/hash state only. Lookup ownership and feature state live
+with their producers; SessionManager owns creation times and TTL expiry.
 """
 
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import Any, overload
 import threading
 import time
 
@@ -23,7 +26,6 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
 
 logger = init_logger(__name__)
 
@@ -49,12 +51,6 @@ class Session:
     #: Tokens covered by client-computed chunk hashes (see ``update_from_key``);
     #: hashes for them are available without the tokens.
     client_hashed_tokens: int = 0
-    created_at: float = field(default_factory=time.time)
-    lookup_ipc_key: Optional[IPCCacheServerKey] = None
-    prefetch_hit_chunks: int = -1
-    prefetch_locked_gids: tuple = ()
-    _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
-    extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
@@ -226,30 +222,13 @@ class Session:
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
 
-    def begin_lookup(self, key: IPCCacheServerKey) -> None:
-        """Record a new lookup and reset the previous lookup's result."""
-        with self._lock:
-            self.lookup_ipc_key = key
-            self.prefetch_hit_chunks = -1
-            self.prefetch_locked_gids = ()
-            self._prefetch_owners.clear()
 
-    def record_prefetch_result(
-        self,
-        hit_chunks: int,
-        locked_gids: tuple[int, ...],
-        l1_owners: dict[ObjectKey, int] | None = None,
-    ) -> None:
-        """Record the lock set acquired by the current lookup."""
-        with self._lock:
-            self.prefetch_hit_chunks = hit_chunks
-            self.prefetch_locked_gids = locked_gids
-            self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
+@dataclass
+class _SessionEntry:
+    """Session plus its manager-owned creation time for TTL expiry."""
 
-    def get_prefetch_owners(self) -> dict[ObjectKey, int]:
-        """Snapshot the L1 owners whose read locks this session's lookup retained."""
-        with self._lock:
-            return self._prefetch_owners.copy()
+    session: Session
+    created_at: float = field(default_factory=time.time)
 
 
 class SessionManager:
@@ -266,11 +245,11 @@ class SessionManager:
     ) -> None:
         self._default_hasher = hasher
         self._ttl = ttl
-        self._sessions: dict[str, Session] = {}
+        self._entries: dict[str, _SessionEntry] = {}
         self._lock = threading.Lock()
         #: Callbacks invoked for every destroyed session, so owners of
-        #: per-request state (e.g. entries in ``Session.extras``) can release
-        #: it however the request ended. See :meth:`_notify_destroyed`.
+        #: per-request state can release it however the request ended.
+        #: See :meth:`_notify_destroyed`.
         self.destroy_listeners: list[Callable[[Session], None]] = []
         self._cleanup_interval = cleanup_interval
         self._cleanup_thread: PeriodicThread | None = None
@@ -292,19 +271,24 @@ class SessionManager:
             The Session for this request_id.
         """
         with self._lock:
-            if request_id not in self._sessions:
-                self._sessions[request_id] = Session(
-                    request_id=request_id, hasher=hasher or self._default_hasher
+            entry = self._entries.get(request_id)
+            if entry is None:
+                entry = _SessionEntry(
+                    Session(
+                        request_id=request_id, hasher=hasher or self._default_hasher
+                    )
                 )
+                self._entries[request_id] = entry
                 logger.debug("Created session for request_id=%s", request_id)
-            return self._sessions[request_id]
+            return entry.session
 
-    def get(self, request_id: str) -> Optional[Session]:
+    def get(self, request_id: str) -> Session | None:
         """Return an existing session without creating ownership state."""
         with self._lock:
-            return self._sessions.get(request_id)
+            entry = self._entries.get(request_id)
+            return entry.session if entry is not None else None
 
-    def remove(self, request_id: str) -> Optional[Session]:
+    def remove(self, request_id: str) -> Session | None:
         """Remove a session by request_id.
 
         Args:
@@ -314,10 +298,10 @@ class SessionManager:
             The removed session, or None if no session was found.
         """
         with self._lock:
-            if request_id not in self._sessions:
+            entry = self._entries.pop(request_id, None)
+            if entry is None:
                 return None
-            session = self._sessions[request_id]
-            del self._sessions[request_id]
+            session = entry.session
             logger.debug("Removed session for request_id=%s", request_id)
         self._notify_destroyed(session)
         return session
@@ -331,11 +315,10 @@ class SessionManager:
         now = time.time()
         expired: list[Session] = []
         with self._lock:
-            for session in self._sessions.values():
-                if now - session.created_at > self._ttl:
-                    expired.append(session)
-            for session in expired:
-                del self._sessions[session.request_id]
+            for rid, entry in list(self._entries.items()):
+                if now - entry.created_at > self._ttl:
+                    expired.append(entry.session)
+                    del self._entries[rid]
 
         for session in expired:
             self._notify_destroyed(session)
@@ -369,7 +352,7 @@ class SessionManager:
             Number of currently tracked sessions.
         """
         with self._lock:
-            return len(self._sessions)
+            return len(self._entries)
 
     def close(self) -> None:
         """Stop the background cleanup thread and unregister it."""

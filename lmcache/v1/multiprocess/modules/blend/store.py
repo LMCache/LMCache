@@ -29,6 +29,7 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _classify_cb_read_groups,
     _per_rank_read_groups,
 )
+from lmcache.v1.multiprocess.modules.blend.request_state import BlendRequestState
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
@@ -59,7 +60,7 @@ class StoreMixin:
         _pending_fp_lock: "threading.Lock"
         _prompt_store: Any
         _dedup_content_kv: bool
-        CACHED_CHUNKS_EXTRA: str
+        _request_state: BlendRequestState
 
     @request_handler(
         HandlerType.BLOCKING,
@@ -86,8 +87,7 @@ class StoreMixin:
         extra: dict[str, Any] = {}
         if getattr(self, "_dedup_content_kv", False):
             # Skip chunks the lookup found already cached under another prefix.
-            session = self._ctx.session_manager.get(key.request_id)
-            covered = session.extras.get(self.CACHED_CHUNKS_EXTRA) if session else None
+            covered = self._request_state.get_cached_chunks(key.request_id)
             if covered:
                 cs = self._ctx.default_chunk_size
                 extra["skip_chunks"] = [

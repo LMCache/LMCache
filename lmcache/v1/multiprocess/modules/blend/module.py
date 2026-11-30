@@ -35,6 +35,7 @@ from lmcache.v1.multiprocess.modules.blend.lookup import (
 )
 from lmcache.v1.multiprocess.modules.blend.matcher import BlendTokenRangeMatcher
 from lmcache.v1.multiprocess.modules.blend.registration import RegistrationMixin
+from lmcache.v1.multiprocess.modules.blend.request_state import BlendRequestState
 from lmcache.v1.multiprocess.modules.blend.retrieve import (
     RetrieveMixin,
     _DeviceEvent,
@@ -121,14 +122,6 @@ class BlendModule(
             enable_dedup_content_kv=build_ctx.mp_config.enable_dedup_content_kv,
         )
 
-    #: ``Session.extras`` key: ``{"key": lookup key, "per_hash": {hash: keys}}``
-    #: — the sparse lookup's read-lock reservation, consumed by exactly one
-    #: ``extras.pop`` (the retrieve, or :meth:`_release_unretrieved_locks`).
-    UNRETRIEVED_KEYS_EXTRA = "cb.unretrieved_read_locked_keys"
-    #: Session extra (``--enable-dedup-content-kv``): request token ranges
-    #: ``(start, end)`` whose KV the lookup found cached under another prefix.
-    CACHED_CHUNKS_EXTRA = "cb.cached_chunks"
-
     def __init__(
         self,
         ctx: MPCacheServerContext,
@@ -165,6 +158,7 @@ class BlendModule(
         self._event_bus = ctx.event_bus
         self._cb_rope_state: dict[int, _CBRopeState] = {}
 
+        self._request_state = BlendRequestState()
         # Backstop for locks the retrieve never consumed.
         ctx.session_manager.destroy_listeners.append(self._release_unretrieved_locks)
 
@@ -303,12 +297,12 @@ class BlendModule(
         would pin its sparse-prefetched chunks in L1 forever. Session
         destruction is the safe release point: no retrieve can arrive after.
         """
-        stash = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
+        stash = self._request_state.remove(session.request_id)
         if not stash:
             return
-        keys = [key for hash_keys in stash["per_hash"].values() for key in hash_keys]
+        keys = [key for hash_keys in stash.per_hash.values() for key in hash_keys]
         # No retrieve consumed anything, so the full reservation is still held.
-        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"))
+        finish_lookup_read(self._ctx, stash.key, keys, stash.owners)
         logger.info(
             "Released %d unretrieved read lock(s) for ended request %s",
             len(keys),

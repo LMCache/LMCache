@@ -37,6 +37,7 @@ from lmcache.v1.multiprocess.engine_context import (
     LayoutDescRegistry,
     MPCacheServerContext,
 )
+from lmcache.v1.multiprocess.lookup_ledger import LookupLockLedger
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import all_null_chunk_masks
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
@@ -248,6 +249,7 @@ def _lookup(
         default_token_hasher=hasher,
         layout_desc_registry=registry,
         session_manager=SessionManager(hasher, cleanup_interval=None),
+        lookup_ledger=LookupLockLedger(),
         event_bus=MagicMock(),
         default_chunk_size=CHUNK,
     )
