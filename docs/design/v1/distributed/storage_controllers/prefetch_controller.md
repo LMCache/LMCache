@@ -125,18 +125,18 @@ queue at once, so without them a burst fills L1 with locked data for requests
 minutes from running, and later prefetches fail. Condition (2) keeps a request from
 starting when L1, full of resident data, could not hold its loads.
 
-**Priority.** `PrefetchPriority.HIGH` is a later leg of an admitted lookup
-(the CacheBlend sparse leg after its prefix leg). It starts ahead of every
-`NORMAL` request and skips both conditions.
+**Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
+prefix leg) waits in its own queue, and no `NORMAL` request starts while one
+waits. It passes the same checks, except that `spec.held_bytes` are left out of
+`prefetch_locked_bytes`: the bytes its lookup's earlier legs hold read-locked.
+The lookup releases them only after this leg has run, so counting them would
+make the leg wait for its own locks until the read TTL expires, and the
+retrieve would then miss the expired objects. Locks of other lookups still
+count, so a burst stays inside the budget.
 
-It cannot wait safely: its lookup keeps the earlier legs read-locked until the
-engine retrieves, which happens only after this leg has run. Those objects are
-in `prefetch_locked_bytes`, so the leg would wait for its own locks until the
-read TTL expires, and the retrieve would then miss the expired objects.
-
-It is best effort instead: cells L1 cannot stage are not loaded (`l1_oom`) and
-stay in `found_cells`. The caller submits only what it will use; CacheBlend
-resolves overlapping matches before it submits.
+Its prefix leg was charged at the worst case of the whole prompt, so it fits
+once in-flight lookups settle, provided the caller submits only what it will
+use: CacheBlend resolves overlapping matches before it submits.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by

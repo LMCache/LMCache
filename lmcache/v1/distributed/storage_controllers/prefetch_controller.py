@@ -1223,9 +1223,9 @@ class PrefetchController(StorageControllerInterface):
         regardless, so a request that can never fit does not block the
         queue.
 
-        A ``HIGH`` request skips both conditions. An earlier leg of the same
-        lookup already holds read locks in L1, and they are released only
-        after this request finishes, so waiting for them would deadlock.
+        ``spec.held_bytes`` are left out of the prefetch-locked bytes: the
+        request's own lookup keeps them locked until it has run, so waiting
+        for them would deadlock.
 
         Args:
             spec: The request at the head of the pending queue.
@@ -1233,8 +1233,6 @@ class PrefetchController(StorageControllerInterface):
         Returns:
             True if ``spec`` may start.
         """
-        if spec.priority == PrefetchPriority.HIGH:
-            return True
         request_bytes = _get_max_load_bytes(spec.key_groups)
         lookup_bytes = sum(
             request.get_max_load_bytes()
@@ -1252,7 +1250,9 @@ class PrefetchController(StorageControllerInterface):
             used_bytes, total_bytes = l1_manager.get_memory_usage()
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
-            locked_bytes = l1_manager.get_prefetch_locked_bytes()
+            locked_bytes = max(
+                0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+            )
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (

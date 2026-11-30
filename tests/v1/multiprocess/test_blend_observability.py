@@ -16,6 +16,9 @@ import inspect
 import threading
 import time
 
+# Third Party
+import torch
+
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import CBMatchResult
@@ -454,6 +457,21 @@ class TestLookupOnlyRequestEnds:
         assert submit.args[2] == [first, later]
         assert submit.args[3] is PrefetchPriority.HIGH
         assert job.non_prefix == [first, later]
+
+    def test_prefix_held_bytes_sums_the_locked_prefix_cells(self):
+        """Rows are group-major / rank-minor; each counts at its group's size."""
+        layouts = {
+            0: SimpleNamespace(shapes=[torch.Size([2, 8])], dtypes=[torch.int16]),
+            3: SimpleNamespace(shapes=[torch.Size([4, 8])], dtypes=[torch.int16]),
+        }
+        read = SimpleNamespace(prefix_gids=(0, 3))
+        job = _CBUnifiedJob(matches=[], prefix_hit_counts=(5, 5, 2, 1))
+
+        held = BlendModule._prefix_held_bytes(job, (read, layouts, None))
+
+        assert held == (5 + 5) * 32 + (2 + 1) * 64
+        no_prefix = _CBUnifiedJob(matches=[])
+        assert BlendModule._prefix_held_bytes(no_prefix, (read, layouts, None)) == 0
 
     def test_lookup_with_retrievable_matches_leaves_request_open(self):
         """A retrieve will follow, and it owns CB_REQUEST_END (per rank at TP>1)."""

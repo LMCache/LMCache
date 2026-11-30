@@ -698,9 +698,8 @@ class PrefetchPriority(enum.Enum):
     ``NORMAL`` -- waits in arrival order under the in-flight watermark.
 
     ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
-    sparse leg). Starts ahead of ``NORMAL`` requests and never waits for the
-    watermark, since its lookup holds read locks until it has run. Best
-    effort: what L1 cannot stage is not loaded.
+    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
+    new lookups cannot take the budget an admitted lookup needs to finish.
     """
 
     NORMAL = enum.auto()
@@ -764,6 +763,9 @@ class PrefetchTaskSpec:
             load from. ``None`` allows every L2 adapter; an empty set allows
             none.
         priority: See :class:`PrefetchPriority`.
+        held_bytes: L1 bytes the caller's lookup already holds read-locked
+            from an earlier leg. They are not counted against this request,
+            since they stay locked until it has run.
 
     Note:
         Every key group holds the same number of keys (``group_size``). The
@@ -781,6 +783,7 @@ class PrefetchTaskSpec:
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     priority: PrefetchPriority = PrefetchPriority.NORMAL
+    held_bytes: int = 0
 
     def __post_init__(self) -> None:
         if not self.key_groups:

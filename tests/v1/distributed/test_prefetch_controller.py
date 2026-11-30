@@ -142,6 +142,7 @@ def make_spec(
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
     priority: PrefetchPriority = PrefetchPriority.NORMAL,
+    held_bytes: int = 0,
 ) -> PrefetchTaskSpec:
     """Build a request over the given rows."""
     return PrefetchTaskSpec(
@@ -151,6 +152,7 @@ def make_spec(
         allowed_l1_memory_tags=allowed_l1_memory_tags,
         allowed_l2_memory_tags=allowed_l2_memory_tags,
         priority=priority,
+        held_bytes=held_bytes,
     )
 
 
@@ -2501,7 +2503,16 @@ def watermark_for(l1_manager: DramL1Manager, num_objects: float) -> float:
 
 
 class TestPrefetchLockedBudget:
-    def test_unconsumed_loads_hold_back_new_requests(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "priority, queue",
+        [
+            (PrefetchPriority.NORMAL, "pending_queue_size"),
+            (PrefetchPriority.HIGH, "high_priority_queue_size"),
+        ],
+    )
+    def test_unconsumed_loads_hold_back_new_requests(
+        self, monkeypatch, priority, queue
+    ):
         """Loaded-but-unconsumed objects count against the watermark:
         once they fill it, a new request waits with nothing in flight, and it
         starts as soon as the earlier reader releases its objects."""
@@ -2533,10 +2544,12 @@ class TestPrefetchLockedBudget:
             assert row_bits(first) == [0, 1] and row_bits(second) == [0, 1]
             assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
 
-            third_id = ctrl.submit_prefetch_request(single_row_spec(keys[4:6]))
-            assert wait_for_condition(
-                lambda: ctrl.report_status()["pending_queue_size"] == 1
-            ), ctrl.report_status()
+            third_id = ctrl.submit_prefetch_request(
+                single_row_spec(keys[4:6], priority=priority)
+            )
+            assert wait_for_condition(lambda: ctrl.report_status()[queue] == 1), (
+                ctrl.report_status()
+            )
             assert ctrl.report_status()["in_flight_request_count"] == 0
             assert ctrl.query_prefetch_result(third_id) is None
 
@@ -2571,9 +2584,9 @@ class TestPrefetchLockedBudget:
             ctrl.stop()
             adapter.close()
 
-    def test_high_priority_request_does_not_wait_for_the_watermark(self, monkeypatch):
-        """A HIGH request starts although its load does not fit under the
-        watermark."""
+    def test_held_bytes_do_not_hold_back_the_next_leg(self, monkeypatch):
+        """The second leg of a lookup starts although the objects its first
+        leg holds, plus its own, exceed the watermark."""
         # No periodic retry: the request must start on its own submission.
         monkeypatch.setattr(
             "lmcache.v1.distributed.storage_controllers.prefetch_controller."
@@ -2596,17 +2609,21 @@ class TestPrefetchLockedBudget:
                 ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:4]))
             )
             assert row_bits(first) == [0, 1, 2, 3]
-            assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
+            held_bytes = l1_manager.get_prefetch_locked_bytes()
+            assert held_bytes == 4 * OBJECT_BYTES
 
             # 4 objects held + 2 requested > the 5.5 budget.
             second = wait_for_result(
                 ctrl,
                 ctrl.submit_prefetch_request(
-                    single_row_spec(keys[4:6], priority=PrefetchPriority.HIGH)
+                    single_row_spec(
+                        keys[4:6],
+                        priority=PrefetchPriority.HIGH,
+                        held_bytes=held_bytes,
+                    )
                 ),
             )
             assert row_bits(second) == [0, 1]
-            assert l1_manager.get_prefetch_locked_bytes() == 6 * OBJECT_BYTES
             l1_manager.finish_read(keys)
         finally:
             ctrl.stop()
