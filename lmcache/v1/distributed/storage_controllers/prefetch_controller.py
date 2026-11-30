@@ -668,8 +668,9 @@ class PrefetchController(StorageControllerInterface):
         self._prefetch_results_lock = threading.Lock()
         self._prefetch_results_cv = threading.Condition(self._prefetch_results_lock)
         self._completed_results: dict[PrefetchRequestId, PrefetchResult] = {}
-        # Unpublished requests not abandoned; guarded by the results lock.
-        self._awaited_requests: set[PrefetchRequestId] = set()
+        # Requests whose result is not yet published and is still wanted by a
+        # caller (not abandoned).  Guarded by the results lock.
+        self._requests_awaiting_result: set[PrefetchRequestId] = set()
 
         # Map eventfds to adapter indices for quick lookup in poll.
         # Relies on the L2AdapterInterface contract that every adapter
@@ -758,7 +759,7 @@ class PrefetchController(StorageControllerInterface):
             request_id = self._next_request_id
             self._next_request_id += 1
         with self._prefetch_results_lock:
-            self._awaited_requests.add(request_id)
+            self._requests_awaiting_result.add(request_id)
 
         allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
         if allows_no_l2 or not self._l2_adapters:
@@ -835,7 +836,7 @@ class PrefetchController(StorageControllerInterface):
             the id of the L1 manager holding it; empty when there are none.
         """
         with self._prefetch_results_lock:
-            self._awaited_requests.discard(request_id)
+            self._requests_awaiting_result.discard(request_id)
             result = self._completed_results.pop(request_id, None)
         return result.l1_owners if result is not None else {}
 
@@ -1873,9 +1874,9 @@ class PrefetchController(StorageControllerInterface):
         """Store the request's result and wake any waiter; an abandoned
         request stores nothing and returns the read locks its hit retained."""
         with self._prefetch_results_lock:
-            abandoned = request.request_id not in self._awaited_requests
+            abandoned = request.request_id not in self._requests_awaiting_result
             if not abandoned:
-                self._awaited_requests.remove(request.request_id)
+                self._requests_awaiting_result.remove(request.request_id)
                 self._completed_results[request.request_id] = result
                 # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
                 self._prefetch_results_cv.notify_all()
