@@ -1155,8 +1155,8 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - ``10.0``
      - Interval (seconds) between periodic heartbeat pings sent from the
        connector to the server. The vLLM worker also checks that its KV
-       registration still exists. If it was reaped while the server stayed
-       reachable, cache operations degrade until re-registration succeeds.
+       registration still exists. Once a heartbeat probe detects a missing
+       registration, cache operations degrade until re-registration succeeds.
        Sleep-released KV caches are not re-registered until wake-up.
    * - ``lmcache.mp.nonblocking_lookup_status``
      - ``true``

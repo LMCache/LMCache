@@ -195,8 +195,10 @@ A shorter outage hits the NOOP register path, which refreshes `last_seen` and
 builds nothing — the server never asks a worker to re-register.
 
 A paused worker can also miss its reap window without observing a failed PING.
-After it resumes, ordinary PING still succeeds. The registration-aware probe
-returns `False`, triggering the same recovery before cache work resumes.
+After it resumes, ordinary PING still succeeds, and the worker may send cache
+requests before its next heartbeat. Once the registration-aware probe returns
+`False`, the heartbeat clears health and gates new cache work until
+re-registration succeeds.
 
 ### 6.3 Shutdown
 
