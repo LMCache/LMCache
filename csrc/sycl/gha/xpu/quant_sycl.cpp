@@ -2576,6 +2576,243 @@ static sycl::event merge_fused_heads_sycl(
 }
 
 // ---------------------------------------------------------------------------
+// rh with per_channel scaling: the Hadamard runs along the channel axis (one
+// token row of head_dim), then the per-channel statistics run over the rotated
+// rows. Quantize rotates into an fp32 split [unit, token, head_dim] scratch and
+// runs the plain per_channel kernel on it; dequantize runs the plain kernel
+// into the scratch and rotates back into the destination layout (split or
+// fused).
+// ---------------------------------------------------------------------------
+// Where row `row` of the rotation lives in the external (split / fused) layout.
+struct RotateGeom {
+  int64_t hd, tokens, fused_heads, hidden;
+
+  RotateGeom(const sycl_quantization_args& args, int64_t tokens_, bool inverse)
+      : hd(args.head_dim),
+        tokens(tokens_),
+        fused_heads(inverse ? args.fused_dst_head_num
+                            : args.fused_src_head_num),
+        hidden(fused_heads * args.head_dim) {}
+
+  template <typename T>
+  T* row_ptr(T* flat, int64_t row) const {
+    if (fused_heads == 0) return flat + row * hd;
+    const int64_t unit = row / tokens;
+    const int64_t t = row % tokens;
+    const int64_t layer = unit / fused_heads;
+    const int64_t head = unit % fused_heads;
+    return flat + (layer * tokens + t) * hidden + head * hd;
+  }
+};
+
+template <typename KVType, bool Inverse>
+class RotateRowsKernel;
+template <typename KVType, bool Inverse, int E>
+class RotateRowsSgKernel;
+
+// Rotation of every row of head_dim along the channel axis between the
+// external layout (`ext_src` for the forward direction, `ext_dst` for the
+// inverse) and the split fp32 `scratch` rows: forward is
+// out[i] = in[perm[i]] * signs[i] then the Hadamard; the inverse is the
+// Hadamard then x[perm[i]] = y[i] * signs[i]. head_dim of 64..1024 runs one
+// sub-group per row (E = head_dim / 32 elements per lane: the low stages in
+// registers, the last five over xor shuffles, no SLM); other head_dims take
+// the SLM kernel with one work-group per row.
+template <typename KVType, bool Inverse, int E>
+static sycl::event rotate_rows_sg(sycl::queue& q, const KVType* ext_src,
+                                  KVType* ext_dst, float* scratch,
+                                  int64_t rows, const RotateGeom& g,
+                                  const int32_t* perm, const float* signs,
+                                  const std::vector<sycl::event>& deps) {
+  constexpr int kRowsPerGroup = 4;
+  const int64_t hd = g.hd;
+  const float inv_sqrt_n = 1.0f / sycl::sqrt(static_cast<float>(hd));
+  const int64_t groups = (rows + kRowsPerGroup - 1) / kRowsPerGroup;
+  return q.submit([&](sycl::handler& cgh) {
+    cgh.depends_on(deps);
+    cgh.parallel_for<RotateRowsSgKernel<KVType, Inverse, E>>(
+        sycl::nd_range<1>(
+            static_cast<size_t>(groups * kRowsPerGroup * kSgLanes),
+            static_cast<size_t>(kRowsPerGroup * kSgLanes)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+          auto sg = item.get_sub_group();
+          const int lane = static_cast<int>(sg.get_local_id()[0]);
+          const int64_t row =
+              static_cast<int64_t>(item.get_group(0)) * kRowsPerGroup +
+              static_cast<int64_t>(sg.get_group_id()[0]);
+          if (row >= rows) return;  // uniform per sub-group
+          KVType* ext =
+              g.row_ptr(Inverse ? ext_dst : const_cast<KVType*>(ext_src), row);
+          float* rot = scratch + row * hd;
+          const int64_t k0 = static_cast<int64_t>(lane) * E;
+          float x[E];
+          if constexpr (!Inverse) {
+            if (perm == nullptr) {
+              sg_load_lane_row<KVType, E>(ext + k0, x);
+            } else {
+#pragma unroll
+              for (int j = 0; j < E; ++j)
+                x[j] = static_cast<float>(ext[perm[k0 + j]]);
+            }
+            if (signs != nullptr) {
+#pragma unroll
+              for (int j = 0; j < E; ++j) x[j] *= signs[k0 + j];
+            }
+          } else {
+            sg_load_lane_row<float, E>(rot + k0, x);
+          }
+#pragma unroll
+          for (int h = 1; h < E; h <<= 1) {
+#pragma unroll
+            for (int j = 0; j < E; ++j) {
+              if ((j & h) == 0) {
+                const float a = x[j], b = x[j | h];
+                x[j] = a + b;
+                x[j | h] = a - b;
+              }
+            }
+          }
+#pragma unroll
+          for (int mask = 1; mask < kSgLanes; mask <<= 1) {
+            const bool upper = (lane & mask) != 0;
+#pragma unroll
+            for (int j = 0; j < E; ++j) {
+              const float u = sycl::permute_group_by_xor(
+                  sg, x[j], static_cast<uint32_t>(mask));
+              x[j] = upper ? (u - x[j]) : (x[j] + u);
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < E; ++j) x[j] *= inv_sqrt_n;
+          if constexpr (!Inverse) {
+            sg_store_lane_row<float, E>(rot + k0, x);
+          } else if (perm == nullptr && signs == nullptr) {
+            sg_store_lane_row<KVType, E>(ext + k0, x);
+          } else {
+#pragma unroll
+            for (int j = 0; j < E; ++j) {
+              ext[perm != nullptr ? perm[k0 + j] : k0 + j] = static_cast<KVType>(
+                  signs != nullptr ? x[j] * signs[k0 + j] : x[j]);
+            }
+          }
+        });
+  });
+}
+
+template <typename KVType, bool Inverse>
+static sycl::event rotate_rows_slm(sycl::queue& q, const KVType* ext_src,
+                                   KVType* ext_dst, float* scratch,
+                                   int64_t rows, const RotateGeom& g,
+                                   const int32_t* perm, const float* signs,
+                                   const std::vector<sycl::event>& deps) {
+  const int64_t hd = g.hd;
+  int log_hd = 0;
+  while ((int64_t{1} << log_hd) < hd) ++log_hd;
+  const float inv_sqrt_n = 1.0f / sycl::sqrt(static_cast<float>(hd));
+  // The loops below stride by the work-group size, so it is capped at the
+  // device limit (L2 fused units can be wider than 2 * max_work_group_size).
+  const int64_t max_wg = static_cast<int64_t>(
+      q.get_device().get_info<sycl::info::device::max_work_group_size>());
+  const int64_t wg = std::max<int64_t>(std::min<int64_t>(hd / 2, max_wg), 1);
+  return q.submit([&](sycl::handler& cgh) {
+    cgh.depends_on(deps);
+    sycl::local_accessor<float, 1> slm(sycl::range<1>(static_cast<size_t>(hd)),
+                                       cgh);
+    cgh.parallel_for<RotateRowsKernel<KVType, Inverse>>(
+        sycl::nd_range<1>(static_cast<size_t>(rows * wg),
+                          static_cast<size_t>(wg)),
+        [=](sycl::nd_item<1> item) {
+          const int64_t row = static_cast<int64_t>(item.get_group(0));
+          const int64_t tid = static_cast<int64_t>(item.get_local_id(0));
+          KVType* ext =
+              g.row_ptr(Inverse ? ext_dst : const_cast<KVType*>(ext_src), row);
+          for (int64_t i = tid; i < hd; i += wg) {
+            if constexpr (!Inverse) {
+              float v = static_cast<float>(ext[perm != nullptr ? perm[i] : i]);
+              slm[static_cast<size_t>(i)] =
+                  signs != nullptr ? v * signs[i] : v;
+            } else {
+              slm[static_cast<size_t>(i)] = scratch[row * hd + i];
+            }
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+          for (int s = 0; s < log_hd; ++s) {
+            const int64_t lo_mask = (int64_t{1} << s) - 1;
+            for (int64_t p = tid; p < hd / 2; p += wg) {
+              const size_t i0 = static_cast<size_t>(((p >> s) << (s + 1)) |
+                                                    (p & lo_mask));
+              const size_t i1 = i0 + (size_t{1} << s);
+              const float a = slm[i0];
+              const float b = slm[i1];
+              slm[i0] = a + b;
+              slm[i1] = a - b;
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+          }
+          for (int64_t i = tid; i < hd; i += wg) {
+            const float v = slm[static_cast<size_t>(i)] * inv_sqrt_n;
+            if constexpr (!Inverse) {
+              scratch[row * hd + i] = v;
+            } else {
+              ext[perm != nullptr ? perm[i] : i] =
+                  static_cast<KVType>(signs != nullptr ? v * signs[i] : v);
+            }
+          }
+        });
+  });
+}
+
+template <typename KVType, bool Inverse>
+static sycl::event rotate_rows_sycl(sycl::queue& q, const KVType* ext_src,
+                                    KVType* ext_dst, float* scratch,
+                                    int64_t units, int64_t tokens,
+                                    const sycl_quantization_args& args,
+                                    const std::vector<sycl::event>& deps) {
+  const RotateGeom g(args, tokens, Inverse);
+  const int64_t rows = units * tokens;
+  const int64_t hd = args.head_dim;
+  const bool sg_ok = hd >= 2 * kSgLanes && hd <= 32 * kSgLanes &&
+                     device_supports_sub_group_32(q);
+  auto launch_sg = [&](auto e) {
+    return rotate_rows_sg<KVType, Inverse, decltype(e)::value>(
+        q, ext_src, ext_dst, scratch, rows, g, args.perm, args.signs, deps);
+  };
+  if (sg_ok) {
+    switch (hd) {
+      case 64:
+        return launch_sg(std::integral_constant<int, 2>{});
+      case 128:
+        return launch_sg(std::integral_constant<int, 4>{});
+      case 256:
+        return launch_sg(std::integral_constant<int, 8>{});
+      case 512:
+        return launch_sg(std::integral_constant<int, 16>{});
+      case 1024:
+        return launch_sg(std::integral_constant<int, 32>{});
+      default:
+        break;
+    }
+  }
+  return rotate_rows_slm<KVType, Inverse>(q, ext_src, ext_dst, scratch, rows,
+                                          g, args.perm, args.signs, deps);
+}
+
+// Args for the plain per_channel kernel that runs on the rotated split fp32
+// scratch.
+static sycl_quantization_args rotated_plain_args(
+    const sycl_quantization_args& args) {
+  sycl_quantization_args plain = args;
+  plain.rh = false;
+  plain.fused_src_head_num = 0;
+  plain.fused_dst_head_num = 0;
+  plain.perm = nullptr;
+  plain.signs = nullptr;
+  plain.inv_perm = nullptr;
+  plain.signs_reordered = nullptr;
+  return plain;
+}
+
+// ---------------------------------------------------------------------------
 // Top-level quantize dispatch (handles qbit=4 packing)
 // ---------------------------------------------------------------------------
 template <typename KVType, typename QType>
@@ -2584,6 +2821,28 @@ sycl::event quantize_kvcache_sycl(sycl::queue& q, const KVType* src, QType* dst,
                                   int64_t element_count,
                                   const sycl_quantization_args& args,
                                   const std::vector<sycl::event>& deps) {
+  if (args.rh && args.scaling_method == "per_channel") {
+    const int64_t units = args.num_layers > 0 ? args.num_layers : 1;
+    if (args.head_dim <= 0 || element_count % (units * args.head_dim) != 0) {
+      throw std::invalid_argument(
+          "per_channel rh needs whole head_dim rows per layer");
+    }
+    const int64_t tokens = element_count / (units * args.head_dim);
+    float* rotated =
+        sycl::malloc_device<float>(static_cast<size_t>(element_count), q);
+    DeviceScratch<float> rotated_guard(rotated, q);
+    auto rotate_event = rotate_rows_sycl<KVType, false>(
+        q, src, nullptr, rotated, units, tokens, args, deps);
+    auto quant_event = quantize_kvcache_sycl<float, QType>(
+        q, rotated, dst, scales_out, zps_out, element_count,
+        rotated_plain_args(args), {rotate_event});
+    rotated_guard.release();
+    q.submit([&](sycl::handler& cgh) {
+      cgh.depends_on(quant_event);
+      cgh.host_task([=, &q]() { sycl::free(rotated, q); });
+    });
+    return quant_event;
+  }
   if (args.fused_src_head_num > 0) {
     const int64_t num_layers = args.num_layers > 0 ? args.num_layers : 1;
     const int64_t tokens = element_count / (num_layers * args.head_dim);
@@ -2667,6 +2926,28 @@ sycl::event dequantize_kvcache_sycl(sycl::queue& q, const QType* src,
                                     const float* zps_in, int64_t element_count,
                                     const sycl_quantization_args& args,
                                     const std::vector<sycl::event>& deps) {
+  if (args.rh && args.scaling_method == "per_channel") {
+    const int64_t units = args.num_layers > 0 ? args.num_layers : 1;
+    if (args.head_dim <= 0 || element_count % (units * args.head_dim) != 0) {
+      throw std::invalid_argument(
+          "per_channel rh needs whole head_dim rows per layer");
+    }
+    const int64_t tokens = element_count / (units * args.head_dim);
+    float* rotated =
+        sycl::malloc_device<float>(static_cast<size_t>(element_count), q);
+    DeviceScratch<float> rotated_guard(rotated, q);
+    auto dequant_event = dequantize_kvcache_sycl<float, QType>(
+        q, src, rotated, scales_in, zps_in, element_count,
+        rotated_plain_args(args), deps);
+    auto rotate_event = rotate_rows_sycl<KVType, true>(
+        q, nullptr, dst, rotated, units, tokens, args, {dequant_event});
+    rotated_guard.release();
+    q.submit([&](sycl::handler& cgh) {
+      cgh.depends_on(rotate_event);
+      cgh.host_task([=, &q]() { sycl::free(rotated, q); });
+    });
+    return rotate_event;
+  }
   if (args.fused_dst_head_num > 0) {
     const int64_t num_layers = args.num_layers > 0 ? args.num_layers : 1;
     const int64_t tokens = element_count / (num_layers * args.head_dim);

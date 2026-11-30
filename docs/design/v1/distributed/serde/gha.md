@@ -42,11 +42,16 @@ serde uses only scalings whose grouping does not depend on the head split:
 
 | `per_tensor` | split `[2,L,T,H]` | fused `[L,T,H]` |
 |---|---|---|
-| `false` | `per_token`: one scale per token over the whole hidden axis; RH over `H` | `per_channel`: one scale per hidden column; RH over the chunk's tokens |
+| `false` | `per_token`: one scale per token over the whole hidden axis; RH over `H` | `per_channel`: one scale per hidden column; RH along each token row of the K half and of the V half (`H/2` channels), before the per-column statistics |
 | `true` | `per_tensor`: one scale per plane, no RH | `per_tensor`: one scale, no RH |
 
-The quantized values are bit-identical to configuring the true head geometry
-for these combinations.
+Without RH the quantized values are bit-identical to configuring the true head
+geometry for these combinations. RH is a rotation along the channel axis, so its
+transform length is the hidden width (split) or the K / V half width (fused)
+and must be a power of two (see below). Payloads use the magics `GHA5` / `GHA6`
+since the per_channel rotation moved from the token axis to the channel axis;
+`GHA3` / `GHA4` payloads written by older builds are rejected, not decoded with
+the new rotation.
 
 ## What a chunk is: per-group routing
 

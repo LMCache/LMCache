@@ -1235,6 +1235,90 @@ void dequantize_block(qtype* src, kvtype* dst, int64_t element_count,
 #endif
 }
 
+// per_channel with rh: the Hadamard runs along head_dim of every token row (the
+// channel axis, as for per_token); the per-channel min/max then run over the
+// rotated rows. src/dst are viewed as [element_count / head_dim, head_dim].
+template <typename kvtype, typename qtype>
+void quantize_block_rh_channel(kvtype* src, qtype* dst, int64_t element_count,
+                               int64_t scale_id, quantization_args& args) {
+  const int64_t hd = args.head_dim;
+  const int64_t rows = element_count / hd;
+  std::vector<float> rotated(static_cast<size_t>(element_count));
+#ifdef USE_MULTITHREADING
+  const int nthreads =
+      (args.num_threads > 0) ? args.num_threads : omp_get_max_threads();
+  #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && rows > 1)
+#endif
+  {
+    std::vector<float> row(static_cast<size_t>(hd));
+#ifdef USE_MULTITHREADING
+  #pragma omp for schedule(static)
+#endif
+    for (int64_t r = 0; r < rows; ++r) {
+      for (int64_t i = 0; i < hd; ++i) {
+        row[static_cast<size_t>(i)] = static_cast<float>(src[r * hd + i]);
+      }
+      fast_walsh_hadamard_transform_fused(row.data(), rotated.data() + r * hd,
+                                          hd, args.perm, args.signs);
+    }
+  }
+  quantize_block<float, qtype>(rotated.data(), dst, element_count, scale_id,
+                               args);
+}
+
+template <typename kvtype, typename qtype>
+void dequantize_block_rh_channel(qtype* src, kvtype* dst,
+                                 int64_t element_count, int64_t scale_id,
+                                 quantization_args& args) {
+  const int64_t hd = args.head_dim;
+  const int64_t rows = element_count / hd;
+  std::vector<float> rotated(static_cast<size_t>(element_count));
+  dequantize_block<float, qtype>(src, rotated.data(), element_count, scale_id,
+                                 args);
+#ifdef USE_MULTITHREADING
+  const int nthreads =
+      (args.num_threads > 0) ? args.num_threads : omp_get_max_threads();
+  #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && rows > 1)
+#endif
+  {
+    std::vector<float> row(static_cast<size_t>(hd));
+#ifdef USE_MULTITHREADING
+  #pragma omp for schedule(static)
+#endif
+    for (int64_t r = 0; r < rows; ++r) {
+      fast_walsh_hadamard_inverse_fused(rotated.data() + r * hd, row.data(),
+                                        hd, args.perm, args.signs);
+      for (int64_t i = 0; i < hd; ++i) {
+        dst[r * hd + i] = static_cast<kvtype>(row[static_cast<size_t>(i)]);
+      }
+    }
+  }
+}
+
+// rh quantize / dequantize for any scaling method.
+template <typename kvtype, typename qtype>
+void quantize_rh(kvtype* src, qtype* dst, int64_t element_count,
+                 int64_t scale_id, quantization_args& args) {
+  if (args.scaling_method == "per_channel") {
+    quantize_block_rh_channel<kvtype, qtype>(src, dst, element_count, scale_id,
+                                             args);
+  } else {
+    quantize_block_rh<kvtype, qtype>(src, dst, element_count, scale_id, args);
+  }
+}
+
+template <typename kvtype, typename qtype>
+void dequantize_rh(qtype* src, kvtype* dst, int64_t element_count,
+                   int64_t scale_id, quantization_args& args) {
+  if (args.scaling_method == "per_channel") {
+    dequantize_block_rh_channel<kvtype, qtype>(src, dst, element_count,
+                                               scale_id, args);
+  } else {
+    dequantize_block_rh<kvtype, qtype>(src, dst, element_count, scale_id,
+                                       args);
+  }
+}
+
 // Validate runtime args before dispatch; the kernels do no internal checks (OOB
 // / divide-by-zero otherwise).
 inline void validate_quant_args(int64_t element_count,
@@ -1258,10 +1342,14 @@ inline void validate_quant_args(int64_t element_count,
         "element_count must be divisible by num_chunks");
   }
   if (args.rh) {
-    int64_t chunk_size = element_count / num_chunks;
-    if (chunk_size < 1 || (chunk_size & (chunk_size - 1)) != 0) {
+    // per_channel rotates along head_dim (the channel axis); the other methods
+    // rotate each chunk.
+    const int64_t transform_len = (args.scaling_method == "per_channel")
+                                      ? args.head_dim
+                                      : element_count / num_chunks;
+    if (transform_len < 1 || (transform_len & (transform_len - 1)) != 0) {
       throw std::invalid_argument(
-          "rh (Hadamard) requires chunk_size to be a power of 2");
+          "rh (Hadamard) requires the transform length to be a power of 2");
     }
   }
 }
@@ -1297,7 +1385,7 @@ void quantize_kvcache(kvtype* src, qtype* dst, int64_t element_count,
     if (args.qbit == 4) {
       std::vector<int8_t> logical(static_cast<size_t>(element_count));
       if (args.rh) {
-        quantize_block_rh<kvtype, int8_t>(src, logical.data(), element_count,
+        quantize_rh<kvtype, int8_t>(src, logical.data(), element_count,
                                           scale_id, args);
       } else {
         quantize_block<kvtype, int8_t>(src, logical.data(), element_count,
@@ -1309,7 +1397,7 @@ void quantize_kvcache(kvtype* src, qtype* dst, int64_t element_count,
   }
 
   if (args.rh) {
-    quantize_block_rh<kvtype, qtype>(src, dst, element_count, scale_id, args);
+    quantize_rh<kvtype, qtype>(src, dst, element_count, scale_id, args);
   } else {
     quantize_block<kvtype, qtype>(src, dst, element_count, scale_id, args);
   }
@@ -1335,8 +1423,8 @@ void dequantize_kvcache(qtype* src, kvtype* dst, int64_t element_count,
       std::vector<int8_t> logical(static_cast<size_t>(element_count));
       q4_detail::unpack_buffer(src, logical.data(), element_count);
       if (args.rh) {
-        dequantize_block_rh<kvtype, int8_t>(logical.data(), dst, element_count,
-                                            scale_id, args);
+        dequantize_rh<kvtype, int8_t>(logical.data(), dst, element_count,
+                                      scale_id, args);
       } else {
         dequantize_block<kvtype, int8_t>(logical.data(), dst, element_count,
                                          scale_id, args);
@@ -1346,7 +1434,7 @@ void dequantize_kvcache(qtype* src, kvtype* dst, int64_t element_count,
   }
 
   if (args.rh) {
-    dequantize_block_rh<kvtype, qtype>(src, dst, element_count, scale_id, args);
+    dequantize_rh<kvtype, qtype>(src, dst, element_count, scale_id, args);
   } else {
     dequantize_block<kvtype, qtype>(src, dst, element_count, scale_id, args);
   }
@@ -1427,105 +1515,6 @@ inline void scale_and_zeropoint(float min_val, float max_val, bool asym,
 
 // One (layer, head) unit, columns [c0, c0+cb): every column is its own scale
 // group over tokens.
-// The folded 1/sqrt(n) multiply must round on its own, exactly as the separate
-// normalization pass did: forbid FMA contraction / reassociation where it is
-// combined with other arithmetic (icpx defaults to a fast fp-model).
-#if defined(__clang__)
-  #define GHA_STRICT_FP _Pragma("clang fp contract(off) reassociate(off)")
-#else
-  #define GHA_STRICT_FP
-#endif
-
-// Unnormalized Walsh-Hadamard transform along the row axis of a row-major
-// [rows, cb] block (rows a power of two). Stages are applied three at a time
-// (eight rows held per column), so each element is loaded and stored once per
-// three stages instead of once per stage. Every butterfly pairs the same rows
-// in the same order as the stage-by-stage loop, so the result is bit-identical.
-inline void fwht_rows_radix8(float* buf, int64_t rows, int64_t cb, int64_t h) {
-  for (int64_t blk = 0; blk < rows; blk += 8 * h) {
-    for (int64_t o = 0; o < h; ++o) {
-      float* __restrict p0 = buf + (blk + o) * cb;
-      float* __restrict p1 = p0 + h * cb;
-      float* __restrict p2 = p1 + h * cb;
-      float* __restrict p3 = p2 + h * cb;
-      float* __restrict p4 = p3 + h * cb;
-      float* __restrict p5 = p4 + h * cb;
-      float* __restrict p6 = p5 + h * cb;
-      float* __restrict p7 = p6 + h * cb;
-      for (int64_t c = 0; c < cb; ++c) {
-        // stage h
-        float a0 = p0[c] + p1[c], a1 = p0[c] - p1[c];
-        float a2 = p2[c] + p3[c], a3 = p2[c] - p3[c];
-        float a4 = p4[c] + p5[c], a5 = p4[c] - p5[c];
-        float a6 = p6[c] + p7[c], a7 = p6[c] - p7[c];
-        // stage 2h
-        float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3;
-        float b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
-        // stage 4h
-        p0[c] = b0 + b4;
-        p4[c] = b0 - b4;
-        p1[c] = b1 + b5;
-        p5[c] = b1 - b5;
-        p2[c] = b2 + b6;
-        p6[c] = b2 - b6;
-        p3[c] = b3 + b7;
-        p7[c] = b3 - b7;
-      }
-    }
-  }
-}
-
-inline void fwht_rows_radix4(float* buf, int64_t rows, int64_t cb, int64_t h) {
-  for (int64_t blk = 0; blk < rows; blk += 4 * h) {
-    for (int64_t o = 0; o < h; ++o) {
-      float* __restrict p0 = buf + (blk + o) * cb;
-      float* __restrict p1 = p0 + h * cb;
-      float* __restrict p2 = p1 + h * cb;
-      float* __restrict p3 = p2 + h * cb;
-      for (int64_t c = 0; c < cb; ++c) {
-        float a0 = p0[c] + p1[c], a1 = p0[c] - p1[c];
-        float a2 = p2[c] + p3[c], a3 = p2[c] - p3[c];
-        p0[c] = a0 + a2;
-        p2[c] = a0 - a2;
-        p1[c] = a1 + a3;
-        p3[c] = a1 - a3;
-      }
-    }
-  }
-}
-
-inline void fwht_rows_radix2(float* buf, int64_t rows, int64_t cb, int64_t h) {
-  for (int64_t blk = 0; blk < rows; blk += 2 * h) {
-    for (int64_t o = 0; o < h; ++o) {
-      float* __restrict p0 = buf + (blk + o) * cb;
-      float* __restrict p1 = p0 + h * cb;
-      for (int64_t c = 0; c < cb; ++c) {
-        const float x = p0[c];
-        const float y = p1[c];
-        p0[c] = x + y;
-        p1[c] = x - y;
-      }
-    }
-  }
-}
-
-inline void fwht_rows(float* buf, int64_t rows, int64_t cb) {
-  int64_t h = 1;
-  while (h < rows) {
-    const int64_t left = rows / h;  // 2^(stages left)
-    if (left >= 8) {
-      fwht_rows_radix8(buf, rows, cb, h);
-      h *= 8;
-    } else if (left >= 4) {
-      fwht_rows_radix4(buf, rows, cb, h);
-      h *= 4;
-    } else {
-      fwht_rows_radix2(buf, rows, cb, h);
-      h *= 2;
-    }
-  }
-}
-
 template <typename kvtype>
 void per_channel_block(const kvtype* unit_src, int64_t row_stride, int64_t c0,
                        int64_t cb, const fused_direct_params& p,
@@ -1533,35 +1522,32 @@ void per_channel_block(const kvtype* unit_src, int64_t row_stride, int64_t c0,
                        int8_t* qrow, float* scales, float* zps,
                        int8_t* unit_dst, bool exact_division = false) {
   const int64_t tokens = p.tokens;
-  const int32_t* perm = p.rh ? p.perm : nullptr;
-  const float* signs = p.rh ? p.signs : nullptr;
-
+  // With rh the tile spans the whole row (cb == head_dim, c0 == 0): every token
+  // row is rotated along the channel axis first, then the plain per-channel
+  // statistics run over the rotated rows (same arithmetic as quantize_block on
+  // the rotated data, so the payload matches the split path bit for bit).
+  std::vector<float> row_in(p.rh ? static_cast<size_t>(cb) : 0);
   for (int64_t t = 0; t < tokens; ++t) {
-    const int64_t src_t = perm ? static_cast<int64_t>(perm[t]) : t;
-    const kvtype* row = unit_src + src_t * row_stride + c0;
+    const kvtype* row = unit_src + t * row_stride + c0;
     float* out = buf + t * cb;
-    for (int64_t c = 0; c < cb; ++c) {
-      out[c] = static_cast<float>(row[c]);
-    }
-    if (signs) {
-      const float s = signs[t];
+    if (p.rh) {
       for (int64_t c = 0; c < cb; ++c) {
-        out[c] *= s;
+        row_in[static_cast<size_t>(c)] = static_cast<float>(row[c]);
+      }
+      fast_walsh_hadamard_transform_fused(row_in.data(), out, cb, p.perm,
+                                          p.signs);
+    } else {
+      for (int64_t c = 0; c < cb; ++c) {
+        out[c] = static_cast<float>(row[c]);
       }
     }
   }
 
-  // The 1/sqrt(n) normalization is folded into the min/max and the quantize
-  // step below (x * s is monotonic for s > 0, so min/max commute with it).
-  if (p.rh) {
-    fwht_rows(buf, tokens, cb);
-  }
-  const float norm = p.rh ? 1.0f / std::sqrt(static_cast<float>(tokens)) : 1.0f;
-
-  float min_vals[kMaxColumnBlock];
-  float max_vals[kMaxColumnBlock];
-  float zero_points[kMaxColumnBlock];
-  float inv_scales[kMaxColumnBlock];
+  std::vector<float> stats(static_cast<size_t>(4 * cb));
+  float* min_vals = stats.data();
+  float* max_vals = min_vals + cb;
+  float* zero_points = max_vals + cb;
+  float* inv_scales = zero_points + cb;
   for (int64_t c = 0; c < cb; ++c) {
     min_vals[c] = buf[c];
     max_vals[c] = buf[c];
@@ -1573,18 +1559,11 @@ void per_channel_block(const kvtype* unit_src, int64_t row_stride, int64_t c0,
       max_vals[c] = std::max(max_vals[c], row[c]);
     }
   }
-  if (p.rh) {
-    GHA_STRICT_FP
-    for (int64_t c = 0; c < cb; ++c) {
-      min_vals[c] *= norm;
-      max_vals[c] *= norm;
-    }
-  }
   for (int64_t c = 0; c < cb; ++c) {
     float scale = 0.0f;
     float zeropoint = 0.0f;
     scale_and_zeropoint(min_vals[c], max_vals[c], p.asym, qmin_float,
-                        qmax_float, scale, zeropoint, exact_division, p.rh);
+                        qmax_float, scale, zeropoint, exact_division);
     scales[c0 + c] = scale;
     zps[c0 + c] = zeropoint;
     zero_points[c] = zeropoint;
@@ -1593,20 +1572,10 @@ void per_channel_block(const kvtype* unit_src, int64_t row_stride, int64_t c0,
 
   for (int64_t t = 0; t < tokens; ++t) {
     const float* row = buf + t * cb;
-    if (p.rh) {
-      GHA_STRICT_FP
-      for (int64_t c = 0; c < cb; ++c) {
-        const float v = row[c] * norm;
-        qrow[c] = static_cast<int8_t>(
-            std::clamp(round_half_away((v - zero_points[c]) * inv_scales[c]),
-                       qmin_float, qmax_float));
-      }
-    } else {
-      for (int64_t c = 0; c < cb; ++c) {
-        qrow[c] = static_cast<int8_t>(
-            std::clamp(std::round((row[c] - zero_points[c]) * inv_scales[c]),
-                       qmin_float, qmax_float));
-      }
+    for (int64_t c = 0; c < cb; ++c) {
+      qrow[c] = static_cast<int8_t>(
+          std::clamp(std::round((row[c] - zero_points[c]) * inv_scales[c]),
+                     qmin_float, qmax_float));
     }
     store_logical(qrow, unit_dst, t * p.head_dim + c0, cb, p.qbit);
   }
@@ -1635,7 +1604,8 @@ void quantize_fused_direct(const kvtype* src, int8_t* q_dst, float* scales,
       (p.num_threads > 0) ? p.num_threads : omp_get_max_threads();
 #endif
 
-  const int64_t cb = column_block(head_dim);
+  // With rh every tile is a whole row (the rotation runs along head_dim).
+  const int64_t cb = p.rh ? head_dim : column_block(head_dim);
   const int64_t blocks_per_unit = head_dim / cb;
   const int64_t tasks = p.layers * head_num * blocks_per_unit;
 #ifdef USE_MULTITHREADING
@@ -1681,10 +1651,9 @@ void dequant_per_channel_block(const int8_t* unit_q, kvtype* unit_dst,
                                const float* scales, const float* zps,
                                float* buf, int8_t* qrow) {
   const int64_t tokens = p.tokens;
-  const int32_t* perm = p.rh ? p.perm : nullptr;
-  const float* signs = p.rh ? p.signs : nullptr;
-  float col_scale[kMaxColumnBlock];
-  float col_zp[kMaxColumnBlock];
+  std::vector<float> col_params(static_cast<size_t>(2 * cb));
+  float* col_scale = col_params.data();
+  float* col_zp = col_scale + cb;
   for (int64_t c = 0; c < cb; ++c) {
     col_scale[c] = scales[c0 + c];
     col_zp[c] = p.asym ? zps[c0 + c] : 0.0f;
@@ -1697,27 +1666,19 @@ void dequant_per_channel_block(const int8_t* unit_q, kvtype* unit_dst,
     }
   }
 
-  if (p.rh) {
-    fwht_rows(buf, tokens, cb);
-  }
-  // 1/sqrt(n) is applied in the write (same multiply order as before).
-  const float norm = p.rh ? 1.0f / std::sqrt(static_cast<float>(tokens)) : 1.0f;
-
-  // Forward gathered row perm[t] into slot t; the inverse scatters slot t back.
+  // With rh the tile spans the whole row (cb == head_dim): undo the
+  // channel-axis rotation of every token row.
+  std::vector<float> row_out(p.rh ? static_cast<size_t>(cb) : 0);
   for (int64_t t = 0; t < tokens; ++t) {
-    const int64_t dst_t = perm ? static_cast<int64_t>(perm[t]) : t;
-    const float s = signs ? signs[t] : 1.0f;
     const float* row = buf + t * cb;
-    kvtype* out = unit_dst + dst_t * row_stride + c0;
+    kvtype* out = unit_dst + t * row_stride + c0;
     if (p.rh) {
-      GHA_STRICT_FP
-      for (int64_t c = 0; c < cb; ++c) {
-        out[c] = static_cast<kvtype>((row[c] * norm) * s);
-      }
-    } else {
-      for (int64_t c = 0; c < cb; ++c) {
-        out[c] = static_cast<kvtype>(row[c] * s);
-      }
+      fast_walsh_hadamard_inverse_fused(row, row_out.data(), cb, p.perm,
+                                        p.signs);
+      row = row_out.data();
+    }
+    for (int64_t c = 0; c < cb; ++c) {
+      out[c] = static_cast<kvtype>(row[c]);
     }
   }
 }
@@ -1742,7 +1703,8 @@ void dequantize_fused_direct(const int8_t* q_src, kvtype* dst,
       (p.num_threads > 0) ? p.num_threads : omp_get_max_threads();
 #endif
 
-  const int64_t cb = column_block(head_dim);
+  // With rh every tile is a whole row (the rotation runs along head_dim).
+  const int64_t cb = p.rh ? head_dim : column_block(head_dim);
   const int64_t blocks_per_unit = head_dim / cb;
   const int64_t tasks = p.layers * head_num * blocks_per_unit;
 #ifdef USE_MULTITHREADING
