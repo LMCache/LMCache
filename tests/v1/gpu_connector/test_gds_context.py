@@ -719,3 +719,91 @@ def test_factory_registers_and_releases_aligned_slots(monkeypatch, backend):
         wrapper.close.assert_called_once()
     finally:
         slab.close()
+
+
+def test_driver_close_failure_retires_owner_and_keeps_unreleased_stream(
+    backend, monkeypatch
+):
+    # Standard
+    import weakref
+
+    class Stream:
+        raw_handle = 17
+
+    monkeypatch.setattr(gds_context, "_owner_contexts", {})
+    monkeypatch.setattr(gds_context, "create_backend", lambda _: backend)
+    _use_fake_stream(monkeypatch, 17)
+    backend.name = "cufile"
+    cfg = GdsL1Config("/test", 1 << 20, io_concurrency=4)
+    owner = 9002
+    gds_context.initialize_l1_gds_context(owner, cfg)
+    ctx = gds_context.get_l1_gds_context(owner)
+    stream = Stream()
+    ref = weakref.ref(stream)
+    ctx.register_stream(torch.device("cpu"), stream)
+    del stream
+    backend.deregister_stream.side_effect = RuntimeError("deregister failed")
+    backend.close_driver.side_effect = RuntimeError("driver close failed")
+    gds_context.close_l1_gds_context(owner)
+    assert not ctx.initialized and ctx.io_concurrency == 0
+    with pytest.raises(RuntimeError, match="closed"), ctx.io_scope():
+        pytest.fail("closed slab admitted a transfer")
+    with pytest.raises(ValueError, match="Unknown"):
+        gds_context.get_l1_gds_context(owner)
+    del ctx
+    assert ref() is not None
+    backend.close_driver.side_effect = None
+    gds_context.initialize_l1_gds_context(owner, cfg)
+    gds_context.close_l1_gds_context(owner)
+
+
+def test_close_device_sync_failure_preserves_owner_for_retry(backend, monkeypatch):
+    backend.name = "cufile"
+    monkeypatch.setattr(gds_context, "_owner_contexts", {})
+    monkeypatch.setattr(gds_context, "create_backend", lambda _: backend)
+    _use_fake_stream(monkeypatch, 9)
+    owner = 9003
+    gds_context.initialize_l1_gds_context(owner, GdsL1Config("/test", 1 << 20))
+    ctx = gds_context.get_l1_gds_context(owner)
+    ctx.register_gpu_buffer(torch.empty(4096, dtype=torch.uint8))
+    sync = Mock(side_effect=RuntimeError("device sync failed"))
+    monkeypatch.setattr(gds_context.platform_stream, "synchronize_device", sync)
+    with pytest.raises(RuntimeError, match="device sync failed"):
+        gds_context.close_l1_gds_context(owner)
+    assert gds_context.get_l1_gds_context(owner) is ctx and ctx.initialized
+    backend.deregister_buffer.assert_not_called()
+    sync.side_effect = None
+    gds_context.close_l1_gds_context(owner)
+    backend.deregister_buffer.assert_called_once()
+
+
+def test_deregister_unknown_view_preserves_aligned_slots(backend, monkeypatch):
+    ctx = GDSContext(backend)
+    backend.name = "cufile"
+    ctx.initialize(GdsL1Config("/test", 1 << 20, io_concurrency=4))
+    _use_fake_stream(monkeypatch, 1)
+    raw = torch.empty(4 * 65536, dtype=torch.uint8)
+    start = -raw.data_ptr() % 65536 + 65536
+    buf = raw[start : start + 65536]
+    ctx.register_gpu_buffer(buf, object_sizes=(4096,))
+    sync = Mock()
+    monkeypatch.setattr(gds_context.platform_stream, "synchronize_stream", sync)
+    for unknown in (raw[start - 4096 : start + 4096], buf[:4096]):
+        ctx.deregister_gpu_buffer(unknown)
+        assert ctx.has_aligned_slot(buf)
+    sync.assert_not_called()
+    backend.deregister_buffer.assert_not_called()
+    backend.deregister_stream.assert_not_called()
+    ctx.deregister_gpu_buffer(buf)
+    backend.deregister_buffer.assert_called_once()
+    assert not ctx.has_aligned_slot(buf)
+
+
+def test_slot_deregistration_visits_all_slab_contexts(monkeypatch):
+    first, second = Mock(), Mock()
+    first.deregister_stream.side_effect = RuntimeError("slot failed")
+    monkeypatch.setattr(gds_context, "get_gds_context", lambda: first)
+    monkeypatch.setattr(gds_context, "_owner_contexts", {1: second})
+    device, stream = torch.device("cpu"), _fake_stream(2)
+    gds_context.GDSBufferRegistration().deregister_stream(device, stream)
+    second.deregister_stream.assert_called_once_with(device, stream)

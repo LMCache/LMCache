@@ -63,5 +63,8 @@ class SlottedBufferRegistration(BufferRegistration, ABC):
 
     @abstractmethod
     def deregister_stream(self, device: object, stream: object) -> None:
-        """Drain and release a slot stream before its owning context closes."""
+        """Drain and release one slot stream; keep other registrations independent.
+
+        A RuntimeError on this stream must not prevent teardown of other slots.
+        """
         ...

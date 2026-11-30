@@ -119,3 +119,59 @@ def test_factory_closes_ipc_owners_after_registration_failure(
             cast(KVCache, [_Wrapper()]), buffer_registration=_Registration()
         )
     assert calls == ["register.failed", "synchronize", "wrapper.close"]
+
+
+@pytest.mark.parametrize("failure", ["slot", "main", "buffer"])
+def test_close_finishes_teardown_after_stream_or_buffer_failure(
+    context, monkeypatch, failure
+):
+    # First Party
+    from lmcache.v1.common.buffer_registration import SlottedBufferRegistration
+
+    template, calls, active = context
+
+    class Wrapper:
+        def close(self) -> None:
+            calls.append("wrapper.close")
+
+    cache = type(template)(cast(KVCache, [Wrapper(), Wrapper()]))
+    monkeypatch.setattr(cache, "device_", torch.device("cpu"), raising=False)
+    slots = [StubStream(), StubStream()]
+    monkeypatch.setattr(cuda_context._OwnedCUDAStream, "create", lambda _: slots.pop(0))
+
+    class Registration(SlottedBufferRegistration):
+        def slot_alignment(self, device_type):
+            return 0
+
+        def register(self, buffer, **kwargs):
+            pass
+
+        def deregister_stream(self, device, stream):
+            calls.append("slot0" if stream is first else "slot1")
+            if failure == "slot" and stream is first:
+                raise RuntimeError("slot failed")
+
+        def deregister(self, buffer):
+            assert active[0]
+            calls.append("buffer")
+            if failure == "buffer":
+                raise RuntimeError("buffer failed")
+
+    def synchronize():
+        calls.append("synchronize")
+        raise RuntimeError("main failed")
+
+    if failure == "main":
+        monkeypatch.setattr(cache.stream, "synchronize", synchronize)
+    cache.register_staging_buffer(Registration())
+    first = cache.get_gds_transfer_stream(0)
+    cache.get_gds_transfer_stream(1)
+    cache.close()
+    assert calls == [
+        "synchronize",
+        "slot0",
+        "slot1",
+        "buffer",
+        "wrapper.close",
+        "wrapper.close",
+    ]

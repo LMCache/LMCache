@@ -56,6 +56,9 @@ _SUBMISSION_CHECKPOINT_EVERY = 64
 # L1 topology is established before GPU cache contexts register their buffers.
 _owner_contexts: dict[int, "GDSContext"] = {}
 _owner_contexts_lock = threading.Lock()
+# If both native deregistration and driver close fail, the driver may still
+# reference these handles. Keep their CUDA owners alive for the process lifetime.
+_unreleased_stream_owners: list[object] = []
 
 
 def initialize_l1_gds_context(owner: int, config: GdsL1Config) -> None:
@@ -100,7 +103,10 @@ def get_l1_gds_context(owner: int | None) -> "GDSContext":
 
 
 def close_l1_gds_context(owner: int) -> None:
-    """Drain and close an L1's slab before unregistering its owner.
+    """Drain the device, then retire the slab and remove its owner.
+
+    A failed initial device synchronization leaves the owner live for retry.
+    Native teardown errors after the drain are logged and the owner is removed.
 
     Args:
         owner: Process-local L1 identity. Repeated closes are harmless.
@@ -111,8 +117,11 @@ def close_l1_gds_context(owner: int) -> None:
     with _owner_contexts_lock:
         entry = _owner_contexts.get(owner)
         if entry is not None:
-            entry.close()
-            del _owner_contexts[owner]
+            try:
+                entry.close()
+            finally:
+                if not entry.initialized:
+                    del _owner_contexts[owner]
 
 
 def register_gds_gpu_buffer(
@@ -175,7 +184,10 @@ class GDSBufferRegistration(SlottedBufferRegistration):
         with _owner_contexts_lock:
             contexts = [get_gds_context(), *_owner_contexts.values()]
         for context in contexts:
-            context.deregister_stream(device, stream)
+            try:
+                context.deregister_stream(device, stream)
+            except RuntimeError:
+                logger.exception("Could not release slot stream on GDS slab")
 
 
 class SlabDirection(enum.Enum):
@@ -241,6 +253,7 @@ class GDSContext:
         # Registry of GDS-registered GPU regions and the streams they run on
         self._registry_lock = threading.Lock()
         self._buffers: list[torch.Tensor] = []
+        self._registered_allocations: set[tuple[int, int]] = set()
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
         self._main_streams: dict[int, object | None] = {}
@@ -356,7 +369,7 @@ class GDSContext:
         allowing other drained resources to be released.
 
         Raises:
-            RuntimeError: Synchronization or deferred I/O validation failed; the
+            RuntimeError: The slot drain or its deferred byte check failed; the
                 caller must retain buffers whose completion is not established.
         """
         with self._io_lock:
@@ -452,6 +465,7 @@ class GDSContext:
                     self._register_region_locked(region)
                     registered_regions.append(region)
                 self._slot_io.update(plans)
+                self._registered_allocations.add((buffer.data_ptr(), buffer.nbytes))
             except BaseException:
                 for region in reversed(registered_regions):
                     try:
@@ -465,33 +479,38 @@ class GDSContext:
                 raise
 
     def deregister_gpu_buffer(self, buffer: torch.Tensor) -> None:
-        """Reverse of :meth:`register_gpu_buffer`: deregister its regions + stream.
+        """Deregister a whole staging allocation and its stream.
+
+        Unknown allocations are warned about and leave registrations intact.
 
         Args:
             buffer: The buffer passed to :meth:`register_gpu_buffer`.
         """
         if not self.initialized:
             return
-        stream = platform_stream.current_stream(buffer.device)
-        raw_stream = platform_stream.stream_handle(buffer.device, stream)
-        # No in-flight DMA on this stream may still reference the buffer.
-        platform_stream.synchronize_stream(buffer.device, stream)
-        with self._registry_lock:
-            lo = buffer.data_ptr()
-            for ptr in list(self._slot_io):
-                if lo <= ptr < lo + buffer.nbytes:
-                    del self._slot_io[ptr]
-            start = bisect.bisect_left(self._base_ptrs, lo)
-            end = bisect.bisect_left(self._base_ptrs, lo + buffer.nbytes)
-            if buffer.nbytes and (start == end or self._base_ptrs[start] != lo):
-                raise ValueError(f"GDS buffer at 0x{lo:x} is not registered")
-            for region in self._buffers[start:end]:
-                self._deregister_region_locked(region)
-            if raw_stream in self._main_streams:
-                self._deregister_main_stream_locked(raw_stream)
-        # Stream is synced above, so its submissions' DMAs are done -- drop them.
-        with self._submissions_lock:
-            self._submissions.pop(raw_stream, None)
+        span = (buffer.data_ptr(), buffer.nbytes)
+        with self._io_lock:
+            with self._registry_lock:
+                if span not in self._registered_allocations:
+                    logger.warning("GDS buffer at 0x%x is not registered", span[0])
+                    return
+            stream = platform_stream.current_stream(buffer.device)
+            raw_stream = platform_stream.stream_handle(buffer.device, stream)
+            platform_stream.synchronize_stream(buffer.device, stream)
+            with self._registry_lock:
+                lo, size = span
+                self._registered_allocations.remove(span)
+                for ptr in list(self._slot_io):
+                    if lo <= ptr < lo + size:
+                        del self._slot_io[ptr]
+                start = bisect.bisect_left(self._base_ptrs, lo)
+                end = bisect.bisect_left(self._base_ptrs, lo + size)
+                for region in self._buffers[start:end]:
+                    self._deregister_region_locked(region)
+                if raw_stream in self._main_streams:
+                    self._deregister_main_stream_locked(raw_stream)
+            with self._submissions_lock:
+                self._submissions.pop(raw_stream, None)
 
     def transfer_async(
         self,
@@ -564,16 +583,28 @@ class GDSContext:
             pos += seg_len
 
     def close(self) -> None:
-        """Wait for the active group before deregistering buffers and the slab."""
+        """Drain the device before dismantling native registrations and the slab.
+
+        A device synchronization error propagates before teardown and leaves
+        the context live for retry. After the drain, native cleanup is best
+        effort, including driver close, and the context ends closed.
+        """
         with self._io_lock:
-            self._close_slab()
+            devices = {buffer.device for buffer in self._buffers}
+            for device in devices:
+                platform_stream.synchronize_device(device)
+            try:
+                self._close_slab()
+            finally:
+                self._main_streams.clear()
+                self._slot_streams.clear()
+                self.initialized = False
+                self._io_concurrency = 0
 
     def _close_slab(self) -> None:
-        devices = {str(buffer.device): buffer.device for buffer in self._buffers}
-        for device in devices.values():
-            platform_stream.synchronize_device(device)
         with self._submissions_lock:
             self._submissions.clear()
+        unreleased: list[object] = []
         # Deregister any regions/streams still live (per-instance teardown via
         # ``deregister_gpu_buffer`` normally clears these first; this is the
         # shutdown sweep for anything left).
@@ -584,6 +615,7 @@ class GDSContext:
                 except Exception as e:
                     logger.warning("GDSContext.close: deregister_buffer: %s", e)
             self._buffers.clear()
+            self._registered_allocations.clear()
             self._base_ptrs.clear()
             self._nbytes.clear()
             for raw_stream in (*self._slot_streams, *self._main_streams):
@@ -591,6 +623,11 @@ class GDSContext:
                     self.backend.deregister_stream(raw_stream)
                 except Exception as e:
                     logger.warning("GDSContext.close: deregister_stream: %s", e)
+                    owner = self._slot_streams.get(
+                        raw_stream, self._main_streams.get(raw_stream)
+                    )
+                    if owner is not None:
+                        unreleased.append(owner)
             self._slot_io.clear()
         if self._slab_handle is not None:
             try:
@@ -603,12 +640,7 @@ class GDSContext:
                 self.backend.close_driver()
             except Exception as e:
                 logger.warning("GDSContext.close: driver close failed: %s", e)
-                if self.io_concurrency:
-                    raise
-        self._main_streams.clear()
-        self._slot_streams.clear()
-        self.initialized = False
-        self._io_concurrency = 0
+                _unreleased_stream_owners.extend(unreleased)
 
     # --- Internal -----------------------------------------------------
 

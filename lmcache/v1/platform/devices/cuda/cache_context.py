@@ -600,17 +600,29 @@ class GPUCacheContext(BaseCacheContext):
         """
         with self._gds_transfer_lock:
             self._gds_closed = True
-            self.cuda_stream_.synchronize()
             registration = self._buffer_registration
-            if isinstance(registration, SlottedBufferRegistration):
-                for stream in self._gds_streams.values():
-                    registration.deregister_stream(self.device_, stream)
-                self._gds_streams.clear()
-            if registration is not None:
-                with torch_dev.stream(self.cuda_stream_):
-                    registration.deregister(self._temp_buffer.buffer)
-                self._buffer_registration = None
-            self._close_kv_wrappers()
+            try:
+                try:
+                    self.cuda_stream_.synchronize()
+                except RuntimeError:
+                    logger.exception("Could not synchronize the main CUDA stream")
+                if isinstance(registration, SlottedBufferRegistration):
+                    for stream in self._gds_streams.values():
+                        try:
+                            registration.deregister_stream(self.device_, stream)
+                        except RuntimeError:
+                            logger.exception("Could not deregister a CUDA slot stream")
+                    self._gds_streams.clear()
+            finally:
+                try:
+                    if registration is not None:
+                        with torch_dev.stream(self.cuda_stream_):
+                            registration.deregister(self._temp_buffer.buffer)
+                        self._buffer_registration = None
+                except RuntimeError:
+                    logger.exception("Could not deregister the CUDA staging buffer")
+                finally:
+                    self._close_kv_wrappers()
 
     def _close_kv_wrappers(self) -> None:
         """Close every KV wrapper, continuing past per-wrapper failures."""
