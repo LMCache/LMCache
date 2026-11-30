@@ -16,7 +16,7 @@ import torch
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.v1.common.kv_format.types import KVLayoutName
+from lmcache.v1.common.kv_format.types import KVHeadPacking, KVLayoutName
 from lmcache.v1.common.logging import init_logger
 
 # Kept for LMCache_inprocess and LMCache-Ascend, which import it from this module.
@@ -35,15 +35,113 @@ def is_false(value: str) -> bool:
     return value.lower() in ("false", "0", "no", "n", "off")
 
 
-def vllm_layout_hints(vllm_config: "VllmConfig | None" = None) -> "LayoutHints":
-    """Build layout_hints dict by querying vLLM at runtime."""
+def vllm_layout_hints(
+    vllm_config: "VllmConfig | None" = None,
+    kv_caches: Mapping[str, torch.Tensor] | None = None,
+) -> "LayoutHints":
+    """Build layout_hints dict by querying vLLM at runtime.
+
+    Args:
+        vllm_config: The engine's config; the ambient one when ``None``.
+        kv_caches: The engine's KV caches, by layer name. On CPU they are
+            needed to declare ``head_packing`` (see
+            :func:`vllm_cpu_head_packing`); without them it is not declared.
+
+    Returns:
+        The hints to pass at KV cache registration.
+
+    Raises:
+        NotImplementedError: On CPU, if vLLM's attention kernel stores KV in
+            a layout LMCache cannot convert.
+    """
     hints: dict[str, str] = {}
     kv_layout = try_get_vllm_kv_cache_layout(vllm_config)
     if kv_layout is None and torch_device_type == "cpu":
         kv_layout = "HND"
     if kv_layout is not None:
         hints["kv_layout"] = kv_layout
+    if torch_device_type == "cpu" and kv_caches is not None:
+        head_packing = vllm_cpu_head_packing(vllm_config, kv_caches)
+        if head_packing is not None:
+            hints["head_packing"] = head_packing
     return hints  # type: ignore[return-value]
+
+
+# vLLM CPU attention ISA -> how its kernel lays out each (block, head) region
+# (vllm/csrc/cpu/cpu_attn_*.hpp, reshape_and_cache). vec16 reuses vec's write.
+# Other ISAs (amx, neon, rvv, vxe, vsx) pack KV differently or are unverified.
+_VLLM_CPU_ISA_HEAD_PACKING: dict[str, KVHeadPacking] = {
+    "vec": "kt_v",
+    "vec16": "kt_v",
+}
+
+
+def vllm_cpu_head_packing(
+    vllm_config: "VllmConfig | None",
+    kv_caches: Mapping[str, torch.Tensor],
+) -> KVHeadPacking | None:
+    """Declare how vLLM's CPU attention kernel lays out the fused KV caches.
+
+    vLLM picks the CPU kernel (ISA) per KV cache group from the model dtype,
+    block size, head size and KV cache dtype. This asks vLLM the same
+    question, with the block and head size read from the registered caches.
+
+    Args:
+        vllm_config: The engine's config; the ambient one when ``None``.
+        kv_caches: The engine's KV caches, by layer name. Only 4-D fused
+            ``[NB, NH, BS, 2 * HS]`` caches are vLLM CPU attention caches.
+
+    Returns:
+        The packing of those caches, or ``None`` when there are none.
+
+    Raises:
+        NotImplementedError: If vLLM's kernel stores KV in a layout LMCache
+            cannot convert (another ISA, or a quantized KV cache), or if this
+            vLLM version cannot be asked. Storing those bytes as ``[K | V]``
+            rows would hand other engines KV they misread.
+    """
+    try:
+        # Third Party
+        from vllm.v1.attention.backends.cpu_attn import _get_attn_isa
+        from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+    except ImportError as e:
+        raise NotImplementedError(
+            "Cannot tell which KV layout this vLLM version's CPU attention "
+            "uses, so LMCache cannot store it safely. Run this engine without "
+            "LMCache."
+        ) from e
+
+    if vllm_config is None:
+        # Third Party
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+    dtype = vllm_config.model_config.dtype
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if is_quantized_kv_cache(cache_dtype):
+        raise NotImplementedError(
+            f"LMCache cannot convert vLLM's CPU KV cache layout for "
+            f"kv_cache_dtype={cache_dtype!r}. Run this engine without LMCache."
+        )
+
+    # LayoutHints holds one packing per engine. Every supported ISA maps to
+    # "kt_v" today; adding an ISA with another packing needs a per-layer check.
+    head_packing: KVHeadPacking | None = None
+    for name, cache in kv_caches.items():
+        # Other entries (e.g. hybrid models' state tuples) aren't CPU attention.
+        if not isinstance(cache, torch.Tensor) or cache.dim() != 4:
+            continue
+        block_size, head_size = int(cache.shape[2]), int(cache.shape[3]) // 2
+        isa = _get_attn_isa(dtype, block_size, head_size, cache_dtype)
+        if isa not in _VLLM_CPU_ISA_HEAD_PACKING:
+            raise NotImplementedError(
+                f"vLLM's CPU attention kernel {isa!r} (layer {name}) stores KV "
+                "in a layout LMCache cannot convert yet (supported: "
+                f"{', '.join(_VLLM_CPU_ISA_HEAD_PACKING)}). Run this engine "
+                "without LMCache."
+            )
+        head_packing = _VLLM_CPU_ISA_HEAD_PACKING[isa]
+    return head_packing
 
 
 def translate_vllm_kv_cache_layout(kv_cache_layout: str) -> KVLayoutName:

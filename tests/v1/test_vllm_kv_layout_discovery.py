@@ -13,11 +13,13 @@ import sys
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.integration.vllm.utils import (
     translate_vllm_kv_cache_layout,
     try_get_vllm_kv_cache_layout,
+    vllm_cpu_head_packing,
     vllm_layout_hints,
 )
 
@@ -213,3 +215,115 @@ class TestResolveVllmKVLayout:
     def test_unsupported_hint_rejected(self, resolve):
         with pytest.raises(ValueError, match="LHBNC"):
             resolve({"kv_layout": "LHBNC"})
+
+
+def make_cpu_vllm_config(cache_dtype: str = "auto") -> SimpleNamespace:
+    """Fake CPU-engine config: resolved HND layout, bf16 model."""
+    config = make_vllm_config("LBHNC")
+    config.cache_config.cache_dtype = cache_dtype
+    config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    return config
+
+
+def cpu_kv_caches(block_size: int = 32, head_size: int = 64) -> dict:
+    """vLLM CPU attention caches as registered: ``[NB, NH, BS, 2 * HS]``."""
+    shape = (4, 2, block_size, 2 * head_size)
+    return {f"model.layers.{i}.self_attn.attn": torch.zeros(shape) for i in range(2)}
+
+
+def stub_cpu_attention(
+    monkeypatch: pytest.MonkeyPatch, isa: str, calls: list | None = None
+) -> None:
+    """Fake vLLM's CPU kernel choice; record what it was asked."""
+
+    def get_attn_isa(dtype, block_size, head_size=None, kv_cache_dtype=None):
+        if calls is not None:
+            calls.append((dtype, block_size, head_size, kv_cache_dtype))
+        return isa
+
+    stub_module(
+        monkeypatch, "vllm.v1.attention.backends.cpu_attn", _get_attn_isa=get_attn_isa
+    )
+    stub_module(
+        monkeypatch,
+        "vllm.v1.kv_cache_interface",
+        is_quantized_kv_cache=lambda d: d.startswith("fp8"),
+    )
+    monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cpu")
+
+
+class TestVllmCpuHeadPacking:
+    @pytest.mark.parametrize("isa", ("vec", "vec16"))
+    def test_converted_kernels_declare_kt_v(
+        self, monkeypatch: pytest.MonkeyPatch, isa: str
+    ) -> None:
+        stub_cpu_attention(monkeypatch, isa)
+        hints = vllm_layout_hints(make_cpu_vllm_config(), cpu_kv_caches())
+        assert hints == {"kv_layout": "HND", "head_packing": "kt_v"}
+
+    def test_asks_vllm_with_the_registered_geometry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Block and head size come from the caches, as vLLM's kernel sees them."""
+        calls: list = []
+        stub_cpu_attention(monkeypatch, "vec16", calls)
+        vllm_cpu_head_packing(make_cpu_vllm_config(), cpu_kv_caches(16, 80))
+        assert set(calls) == {(torch.bfloat16, 16, 80, "auto")}
+
+    @pytest.mark.parametrize("isa", ("amx", "neon", "rvv", "vxe", "vsx"))
+    def test_other_kernels_are_refused(
+        self, monkeypatch: pytest.MonkeyPatch, isa: str
+    ) -> None:
+        stub_cpu_attention(monkeypatch, isa)
+        with pytest.raises(NotImplementedError, match=isa):
+            vllm_layout_hints(make_cpu_vllm_config(), cpu_kv_caches())
+
+    def test_every_layer_is_checked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Layers with different head sizes can get different kernels; one
+        unconvertible layer refuses the engine, even if it is not the first."""
+
+        def isa_by_head_size(dtype, block_size, head_size=None, kv_cache_dtype=None):
+            return "vec" if head_size == 64 else "amx"
+
+        stub_cpu_attention(monkeypatch, "vec")
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends.cpu_attn",
+            _get_attn_isa=isa_by_head_size,
+        )
+        caches = {
+            "model.layers.0.self_attn.attn": torch.zeros(4, 2, 32, 2 * 64),
+            "model.layers.1.self_attn.attn": torch.zeros(4, 2, 32, 2 * 128),
+        }
+        with pytest.raises(
+            NotImplementedError, match=r"'amx' \(layer model\.layers\.1"
+        ):
+            vllm_layout_hints(make_cpu_vllm_config(), caches)
+
+    def test_quantized_kv_cache_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub_cpu_attention(monkeypatch, "vec")
+        with pytest.raises(NotImplementedError, match="fp8"):
+            vllm_layout_hints(make_cpu_vllm_config("fp8"), cpu_kv_caches())
+
+    def test_unaskable_vllm_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cpu")
+        monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.cpu_attn", None)
+        with pytest.raises(NotImplementedError, match="without LMCache"):
+            vllm_layout_hints(make_cpu_vllm_config(), cpu_kv_caches())
+
+    def test_non_attention_entries_are_skipped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only 4-D fused caches are CPU attention; nothing else is asked about."""
+        calls: list = []
+        stub_cpu_attention(monkeypatch, "amx", calls)
+        caches = {"state": (torch.zeros(2, 3),), "other": torch.zeros(4, 32, 128)}
+        assert vllm_cpu_head_packing(make_cpu_vllm_config(), caches) is None
+        assert calls == []
+
+    def test_gpu_declares_no_packing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cuda")
+        hints = vllm_layout_hints(make_vllm_config("LBHNC"), cpu_kv_caches())
+        assert hints == {"kv_layout": "HND"}
