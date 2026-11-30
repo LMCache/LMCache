@@ -13,6 +13,7 @@ import os
 import select
 import shutil
 import tempfile
+import threading
 
 # Third Party
 import pytest
@@ -212,6 +213,7 @@ def create_adapter_for_path(
     *,
     persist_enabled: bool = False,
     shard_dirs: bool = False,
+    shared: bool = False,
 ) -> tuple[
     DynamicNixlStoreL2Adapter,
     L1MemoryDesc,
@@ -233,6 +235,7 @@ def create_adapter_for_path(
         },
     )
     config.persist_config = PersistConfig(persist_enabled=persist_enabled)
+    config.shared = shared
     return DynamicNixlStoreL2Adapter(config, l1_memory), l1_memory, config
 
 
@@ -1278,6 +1281,79 @@ class TestPersistAndSecondaryLookup:
             assert not os.path.exists(data_file)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @pytest.mark.parametrize("shared", [False, True], ids=["not_shared", "shared"])
+    def test_close_removes_temp_files_only_when_not_shared(
+        self, tmp_path: Path, shared: bool
+    ):
+        """close() deletes leftover temp files only in an unshared directory.
+
+        In a shared directory a ``*.tmp.*`` file may be another server's
+        in-flight store, so close() must leave it alone.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(
+            tmp_path, buffer, persist_enabled=True, shared=shared
+        )
+        temp_file = tmp_path / f"{_object_key_to_filename(create_object_key(1))}.tmp.0"
+        temp_file.write_bytes(b"\0" * PAGE_SIZE)
+
+        adpt.close()
+
+        assert temp_file.exists() == shared
+
+    def test_shared_close_keeps_peer_inflight_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Closing one shared adapter does not fail a peer's in-flight store.
+
+        The peer's store is held just before its rename, after the temp file
+        is fully written, while the other adapter closes.
+        """
+        closing_buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        peer_buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        closing, _, _ = create_adapter_for_path(
+            tmp_path, closing_buffer, persist_enabled=True, shared=True
+        )
+        peer, _, _ = create_adapter_for_path(
+            tmp_path, peer_buffer, persist_enabled=True, shared=True
+        )
+        reached = threading.Event()
+        release = threading.Event()
+        real_rename = os.rename
+
+        def held_rename(src: str, dst: str) -> None:
+            reached.set()
+            assert release.wait(timeout=5.0)
+            real_rename(src, dst)
+
+        monkeypatch.setattr(os, "rename", held_rename)
+        key = create_object_key(1)
+        try:
+            task_id = peer.submit_store_task(
+                [key], [create_memory_obj(peer_buffer, page_index=0)]
+            )
+            assert reached.wait(timeout=5.0)
+            closing.close()
+        finally:
+            release.set()
+
+        assert wait_for_event_fd(peer.get_store_event_fd())
+        assert peer.pop_completed_store_tasks()[task_id].is_successful()
+        assert list_data_files(tmp_path) == [_object_key_to_filename(key)]
+        peer.close()
+
+    def test_shared_without_persist_is_rejected(self, tmp_path: Path):
+        """``shared`` with ``persist_enabled=False`` raises ValueError.
+
+        Deleting data files at shutdown would remove files that other servers
+        sharing the directory still use.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        with pytest.raises(ValueError, match="persist_enabled"):
+            create_adapter_for_path(
+                tmp_path, buffer, persist_enabled=False, shared=True
+            )
 
 
 # ---- 2-level hex hash-prefix subdir layout (shard_dirs) ----
