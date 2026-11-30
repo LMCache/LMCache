@@ -1815,23 +1815,31 @@ class LMCacheMPWorkerAdapter:
             if isinstance(context, EngineDrivenTransferContext)
             else "register_kv_cache"
         )
+        deadline = time.monotonic() + self._heartbeat_interval
         try:
-            return self.req_client.ping_registered(
-                self.instance_id, registration_type
-            ).result(timeout=self._heartbeat_interval)
+            probe = self.req_client.ping_registered(self.instance_id, registration_type)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            return probe.result(timeout=remaining)
         except REQUEST_FAILURES:
             logger.debug("Worker registration probe failed", exc_info=True)
 
+        if time.monotonic() >= deadline:
+            return None
         try:
-            features = self.req_client.get_experimental().result(
-                timeout=self._heartbeat_interval
-            )
+            capabilities = self.req_client.get_experimental()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            features = capabilities.result(timeout=remaining)
         except REQUEST_FAILURES:
             logger.debug("Worker heartbeat capability check failed", exc_info=True)
             return None
         if "ping_registered" in features:
             return None
-        if send_ping(self.req_client, self._heartbeat_interval, self.instance_id):
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
             return True
         return None
 
