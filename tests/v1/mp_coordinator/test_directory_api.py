@@ -219,18 +219,6 @@ def test_lookup_tokens_selects_only_the_requested_tags():
         assert untagged_result["placements"] == []
 
 
-@pytest.mark.parametrize("world_size", [0, None])
-def test_lookup_tokens_without_a_world_size_resolves_a_single_gpu_setup(world_size):
-    with _client() as client:
-        explicit = client.post("/directory/lookup", json=_lookup_tokens_body(256))
-        body = {**_lookup_tokens_body(256), "world_size": world_size}
-
-        resp = client.post("/directory/lookup", json=body)
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json() == explicit.json()
-
-
 def test_lookup_tokens_invalid_model_name_is_400():
     with _client() as client:
         resp = client.post(
@@ -477,8 +465,8 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
     """A chunk's keys on every rank, object group and world size are one
     row, listing each place any of them is held once -- keys of one chunk
     may sit in different places, such as each node's ranks; the same hash
-    for another tenant is another chunk. The row's hash names every copy in
-    the chunk-hash form."""
+    for another tenant is another chunk. The row's hash and world sizes
+    name every copy in the chunk-hash form, one request per world size."""
     with _client() as client:
         _post_events(client, _stored_at_two_world_sizes())
 
@@ -503,11 +491,19 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
             ("node-b", "l1", "dram", False),
         }
         assert all(len(p) == 4 for p in aa["placements"])
-        lookup = client.post(
-            "/directory/lookup",
-            json={"chunk_hashes": [aa["chunk_hash_hex"]], "model_name": MODEL},
-        ).json()
-        assert len(lookup["results"]) == 5
+        copies = [
+            result
+            for world_size in aa["world_sizes"]
+            for result in client.post(
+                "/directory/lookup",
+                json={
+                    "chunk_hashes": [aa["chunk_hash_hex"]],
+                    "model_name": MODEL,
+                    "world_size": world_size,
+                },
+            ).json()["results"]
+        ]
+        assert len(copies) == 5
 
 
 def test_list_chunks_filters_placements_and_pages_whole_chunks():
@@ -610,31 +606,6 @@ def test_lookup_by_chunk_hash_reports_every_rank_and_group_of_that_chunk():
         assert all(len(r["placements"]) == 1 for r in body["results"])
 
 
-def test_lookup_by_chunk_hash_without_a_world_size_reports_every_world_size():
-    """Without a world size a hash resolves to every stored copy of its
-    chunk, whatever the world size; a chunk stored nowhere has no results."""
-    with _client() as client:
-        stored = [
-            _key(h="aa", rank=rank, world_size=world_size)
-            for world_size in (1, 2)
-            for rank in range(world_size)
-        ]
-        entries = [{"key": key, "size_bytes": 1} for key in stored]
-        _post_events(client, [_batch(entries=entries)])
-
-        resp = client.post(
-            "/directory/lookup",
-            json={"chunk_hashes": ["aa", "ff"], "model_name": MODEL},
-        )
-
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["chunks"] == 2
-        assert sorted(r["key"]["kv_rank"] for r in body["results"]) == sorted(
-            key["kv_rank"] for key in stored
-        )
-
-
 def test_lookup_and_listing_report_access_counts():
     def _access(seq: int) -> dict:
         return _batch(
@@ -688,6 +659,15 @@ def test_lookup_requires_exactly_one_form():
     "body",
     [
         pytest.param({"chunk_hashes": ["aa"], "world_size": 1}, id="no-model"),
+        pytest.param({"chunk_hashes": ["aa"], "model_name": "m"}, id="no-world-size"),
+        pytest.param(
+            {"chunk_hashes": ["aa"], "model_name": "m", "world_size": None},
+            id="null-world-size",
+        ),
+        pytest.param(
+            {"chunk_hashes": ["aa"], "model_name": "m", "world_size": 0},
+            id="zero-world-size",
+        ),
         pytest.param(
             {"chunk_hashes": ["zz"], "model_name": "m", "world_size": 1},
             id="not-hex",
@@ -717,8 +697,9 @@ def test_lookup_requires_exactly_one_form():
     ],
 )
 def test_lookup_rejects_a_malformed_chunk_hash_form(body: dict):
-    """The chunk form needs model_name and excludes the other forms; each
-    hash must be non-empty hex."""
+    """The chunk form names one parallel setup, so it needs model_name and a
+    world_size of at least 1, and it excludes the other forms; each hash
+    must be non-empty hex."""
     with _client() as client:
         assert client.post("/directory/lookup", json=body).status_code == 422
 

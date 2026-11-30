@@ -370,6 +370,18 @@ def test_pin_by_keys_pins_only_the_named_mid_prompt_chunk():
             {"chunk_hashes": ["aa"], "world_size": 1}, id="chunk-hashes-without-model"
         ),
         pytest.param(
+            {"chunk_hashes": ["aa"], "model_name": "m"},
+            id="chunk-hashes-without-world-size",
+        ),
+        pytest.param(
+            {"chunk_hashes": ["aa"], "model_name": "m", "world_size": None},
+            id="chunk-hashes-with-null-world-size",
+        ),
+        pytest.param(
+            {"chunk_hashes": ["aa"], "model_name": "m", "world_size": 0},
+            id="chunk-hashes-with-zero-world-size",
+        ),
+        pytest.param(
             {"chunk_hashes": ["zz"], "model_name": "m", "world_size": 1},
             id="chunk-hash-not-hex",
         ),
@@ -395,12 +407,11 @@ def test_key_controls_reject_request_without_exactly_one_form(
     method: str, path: str, body: dict | str
 ):
     """Pin, delete and prefetch bodies carry exactly one of keys / token_ids /
-    chunk_hashes; the tokens and chunk-hash forms need model_name, and the
-    tokens form a world_size -- a defaulted one would resolve another parallel
+    chunk_hashes; the tokens and chunk-hash forms need model_name and a
+    world_size of at least 1 -- a defaulted one would resolve another parallel
     setup's keys and report success -- each hash is non-empty hex, each key's
-    kv_rank packs a world size (one that packs none would act on every world
-    size), and the keys and chunk-hash forms are capped at
-    MAX_KEYS_PER_REQUEST. Anything else is a 422."""
+    kv_rank packs a world size, and the keys and chunk-hash forms are capped
+    at MAX_KEYS_PER_REQUEST. Anything else is a 422."""
     with _pin_client() as client:
         key = _wire_key(_resolve(client.app.state.ctx)[0])
         if body == "both-forms":
@@ -1138,156 +1149,6 @@ def test_prefetch_by_chunk_hash_forwards_each_chunk_once_as_a_key():
             assert key["cache_salt"] == "alice"
             assert key["tags"] == {"adapter": "A"}
             assert ObjectKey.WorldSizeFromKVRank(key["kv_rank"]) == 2
-
-
-def _stored_in_two_setups(ctx) -> tuple[list[ObjectKey], list[ObjectKey]]:
-    """Store TOKENS at TP=1 and TP=2 (two object groups each); return the
-    stored keys and the copies of the second chunk among them."""
-    tp1, _ = resolve_object_keys(ctx.token_hasher, "m", 1, TOKENS, "alice")
-    tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
-    stored = [
-        replace(k, identity=replace(k.identity, object_group_id=g))
-        for g in (0, 1)
-        for k in tp1 + tp2
-    ]
-    _store(ctx, stored)
-    second = tp1[1].chunk_hash
-    return stored, [k for k in stored if k.chunk_hash == second]
-
-
-_EVERY_WORLD_SIZE = [
-    pytest.param({}, id="omitted"),
-    pytest.param({"world_size": None}, id="null"),
-    pytest.param({"world_size": 0}, id="zero"),
-]
-
-
-@pytest.mark.parametrize("world_size", _EVERY_WORLD_SIZE)
-def test_a_chunk_hash_pin_without_a_world_size_covers_every_world_size(world_size):
-    """Without a world size the pin is one entry that covers the chunk in
-    every parallel setup, stored or not: eviction and a non-force delete
-    leave every copy, and an unpin the same way releases them."""
-    deletes: list = []
-    with _registered_delete_client(deletes) as client:
-        ctx = client.app.state.ctx
-        eviction = ctx.controllers.get(FleetEvictionController)
-        client.put("/quota/config", json={"default_limit_gb": 0})
-        chunk_hash_body = {
-            "chunk_hashes": [_resolve(ctx)[1].chunk_hash.hex()],
-            "model_name": "m",
-            "cache_salt": "alice",
-            **world_size,
-        }
-
-        pinned = client.post("/cache/pins", json=chunk_hash_body)
-        stored, second_chunk = _stored_in_two_setups(ctx)
-
-        assert pinned.status_code == 200, pinned.text
-        assert pinned.json() == {"requested": 1, "affected": 1, "status": "pinned"}
-        assert set(eviction.compute_eviction_plan()["alice"]) == set(stored) - set(
-            second_chunk
-        )
-        held = client.post(
-            "/cache/delete",
-            json={**chunk_hash_body, "instance_id": "mp-1", "tier": "l2"},
-        )
-        assert held.json()["skipped"] == len(second_chunk)
-        assert deletes == []
-
-        unpinned = client.request("DELETE", "/cache/pins", json=chunk_hash_body)
-
-        assert unpinned.json() == {"requested": 1, "affected": 1, "status": "unpinned"}
-        assert set(eviction.compute_eviction_plan()["alice"]) == set(stored)
-
-
-@pytest.mark.parametrize("world_size", _EVERY_WORLD_SIZE)
-def test_a_delete_by_chunk_hash_without_a_world_size_reaches_every_world_size(
-    world_size,
-):
-    deletes: list = []
-    with _registered_delete_client(deletes) as client:
-        ctx = client.app.state.ctx
-        _, second_chunk = _stored_in_two_setups(ctx)
-        body = {
-            "instance_id": "mp-1",
-            "chunk_hashes": [second_chunk[0].chunk_hash.hex()],
-            "model_name": "m",
-            "cache_salt": "alice",
-            "tier": "l2",
-            **world_size,
-        }
-
-        resp = client.post("/cache/delete", json=body)
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["requested"] == 1
-        [call] = deletes
-        assert sorted(
-            (k["kv_rank"], k["object_group_id"]) for k in call["keys"]
-        ) == sorted((k.kv_rank, k.object_group_id) for k in second_chunk)
-
-
-def test_a_forced_delete_without_a_world_size_drops_the_pin_it_named():
-    """The every-world-size pin matches no stored copy, so a forced delete by
-    the same hashes must drop it along with the copies it removes."""
-    deletes: list = []
-    with _registered_delete_client(deletes) as client:
-        ctx = client.app.state.ctx
-        _, second_chunk = _stored_in_two_setups(ctx)
-        chunk_hash_body = {
-            "chunk_hashes": [second_chunk[0].chunk_hash.hex()],
-            "model_name": "m",
-            "cache_salt": "alice",
-        }
-        client.post("/cache/pins", json=chunk_hash_body)
-
-        resp = client.post(
-            "/cache/delete",
-            json={
-                **chunk_hash_body,
-                "instance_id": "mp-1",
-                "tier": "l2",
-                "force": True,
-            },
-        )
-
-        assert resp.status_code == 200, resp.text
-        [call] = deletes
-        assert len(call["keys"]) == len(second_chunk)
-        assert client.get("/cache/pins").json() == {"total": 0, "pins": []}
-
-
-@pytest.mark.parametrize("world_size", _EVERY_WORLD_SIZE)
-def test_a_prefetch_by_chunk_hash_without_a_world_size_forwards_keys_of_none(
-    world_size,
-):
-    """Without a world size the target warms each chunk in every layout it
-    has for the model, so each hash goes as a key whose ``kv_rank`` packs no
-    world size."""
-    forwarded: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        forwarded.append(json.loads(request.content))
-        return httpx.Response(
-            202, json={"request_id": "abc", "chunks": 1, "status": "submitted"}
-        )
-
-    with _pin_client() as client:
-        client.post(
-            "/instances",
-            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
-        )
-        client.app.state.outbound_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler)
-        )
-        body = _chunk_body([b"\x01" * 8], instance_id="mp-1")
-        del body["world_size"]
-
-        resp = client.post("/cache/prefetches", json={**body, **world_size})
-
-        assert resp.status_code == 200, resp.text
-        [sent] = forwarded
-        assert [key["kv_rank"] for key in sent["keys"]] == [0]
 
 
 @pytest.mark.parametrize(

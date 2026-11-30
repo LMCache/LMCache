@@ -139,22 +139,16 @@ def resolve_chunk_object_keys(
     without its prefix. Each distinct hash expands into one key per rank in
     object group ``0``, in first-named order.
 
-    A ``world_size`` of ``0`` names each chunk without a parallel setup: it
-    resolves to one key per chunk in object group ``0`` whose ``kv_rank`` is
-    ``0``, which packs no world size and so matches no stored key.
-
     Args:
         chunk_hashes: The chunks' hashes; a repeated hash counts once.
         model_name: Model whose rank fan-out to use.
-        world_size: Tensor-parallel world size selecting the per-rank fan-out,
-            or ``0`` for every world size.
+        world_size: Tensor-parallel world size selecting the per-rank fan-out.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the content was stored.
 
     Returns:
-        ``(obj_keys, chunk_count)``: one key per (distinct chunk, rank), or
-        per distinct chunk for world size ``0``, and the number of distinct
-        chunks.
+        ``(obj_keys, chunk_count)``: one key per (distinct chunk, rank), and
+        the number of distinct chunks.
 
     Raises:
         ValueError: A key field (e.g. ``cache_salt``) is invalid.
@@ -163,18 +157,6 @@ def resolve_chunk_object_keys(
     ipc_key = _lookup_ipc_key(model_name, world_size, [], cache_salt, tags=tags)
     if not unique_chunk_hashes:
         return [], 0
-    if world_size == 0:
-        all_world_sizes_identity = ObjectKeyIdentity(
-            chunk_hash=b"",
-            kv_rank=0,
-            model_name=model_name,
-            cache_salt=cache_salt,
-            tags=tags or {},
-        )
-        return [
-            ObjectKey(identity=replace(all_world_sizes_identity, chunk_hash=chunk_hash))
-            for chunk_hash in unique_chunk_hashes
-        ], len(unique_chunk_hashes)
     # The coordinator holds no KV registration, so this resolves the
     # per-rank layout of object group 0 only.
     obj_keys = ipc_key_to_object_keys(
@@ -294,8 +276,7 @@ class NamedChunks:
 
     Attributes:
         model_name: Model the keys belong to.
-        world_size: World size packed in the keys' ``kv_rank``; ``0`` when
-            it packs none, which names the chunks in every world size.
+        world_size: World size packed in the keys' ``kv_rank``.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the content was stored.
         chunk_hashes: The distinct chunk hashes, in first-named order.
@@ -312,9 +293,8 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
     """Split keys naming chunks of one parallel setup into that setup and the
     chunks' hashes, ignoring each key's object group and rank.
 
-    A key-addressed prefetch warms one model's content for one tenant, so its
-    keys must share one setup. A ``kv_rank`` that packs no world size (``0``)
-    names the chunks in every world size; the caller expands it.
+    A key-addressed prefetch warms one model's layout, so its keys must share
+    one setup.
 
     Args:
         keys: Keys naming the chunks.
@@ -324,7 +304,7 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
 
     Raises:
         ValueError: The keys disagree on model, world size, cache salt or
-            tags.
+            tags, or their ``kv_rank`` packs no world size.
     """
     setups = {
         (
@@ -340,6 +320,11 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
             "keys must name the same model, world size, cache_salt and tags"
         )
     [(model_name, world_size, cache_salt, tags)] = setups
+    if world_size < 1:
+        raise ValueError(
+            "the keys' kv_rank packs no world size; pass keys as the "
+            "directory lists them"
+        )
     return NamedChunks(
         model_name=model_name,
         world_size=world_size,

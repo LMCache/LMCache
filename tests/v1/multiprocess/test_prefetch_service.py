@@ -47,28 +47,20 @@ class _StorageManager:
     """Records what a prefetch asked for; nothing is loaded."""
 
     rows: list = field(default_factory=list)
-    tasks: list = field(default_factory=list)
 
     def submit_prefetch_task(self, spec):
-        self.tasks.append(list(spec.key_groups))
-        self.rows = [row for task in self.tasks for row in task]
-        return _Handle(sum(len(row.keys) for row in spec.key_groups))
+        self.rows = list(spec.key_groups)
+        return _Handle(sum(len(row.keys) for row in self.rows))
 
 
 class _Registry:
     """The node's per-(model, world size) layouts and windows."""
 
-    def __init__(
-        self, layouts, windows, attn_raises: bool = False, world_sizes=(2,)
-    ) -> None:
+    def __init__(self, layouts, windows, attn_raises: bool = False) -> None:
         self._layouts = layouts
         self._windows = windows
         self._attn_raises = attn_raises
-        self._world_sizes = list(world_sizes) if layouts else []
         self._token_hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-
-    def find_world_sizes(self, model_name):
-        return self._world_sizes
 
     def find_group_layout_descs(self, model_name, world_size):
         return self._layouts
@@ -218,39 +210,16 @@ def test_a_prefetch_by_keys_of_different_tenants_is_a_bad_request():
     assert storage.rows == []
 
 
-def _key_of_every_world_size(chunk: int) -> ObjectKey:
-    """A key whose ``kv_rank`` packs no world size (``0``), naming its chunk
-    in every world size."""
-    key = _chunk_keys(chunk)[0]
-    return ObjectKey(chunk_hash=key.chunk_hash, model_name=key.model_name, kv_rank=0)
+def test_a_prefetch_by_a_key_with_no_world_size_is_a_bad_request():
+    """A ``kv_rank`` that packs no world size (``0``) is the caller's error,
+    not a missing layout."""
+    windows = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=1)
+    service, storage = _service(_Registry({0: _layout(8)}, windows))
+    key = _chunk_keys(0)[0]
+    malformed = ObjectKey(
+        chunk_hash=key.chunk_hash, model_name=key.model_name, kv_rank=0
+    )
 
-
-def test_a_prefetch_by_a_key_with_no_world_size_warms_every_registered_one():
-    """A chunk is stored once per parallel setup, so a key with no world
-    size warms it in every world size the model registered here. Each world
-    size goes to the storage manager as its own task: the L2 lookup takes
-    one layout per object group, and the setups' layouts differ."""
-    layouts = {0: _layout(8), 1: _layout(16)}
-    windows = AttnWindowDesc(num_chunks_in_sw=[-1, -1], world_size=1)
-    service, storage = _service(_Registry(layouts, windows, world_sizes=(1, 2)))
-    key = _key_of_every_world_size(1)
-
-    reply = service.submit_keys([key, key], Tier.L2, Tier.L1)
-
-    assert reply["chunks"] == 1
-    assert reply["status"] == "submitted"
-    world_sizes_per_task = [
-        {ObjectKey.WorldSizeFromKVRank(k.kv_rank) for row in task for k in row.keys}
-        for task in storage.tasks
-    ]
-    assert world_sizes_per_task == [{1}, {2}]
-    assert [len(task) for task in storage.tasks] == [2, 4]  # groups * ranks
-    assert {k.chunk_hash for row in storage.rows for k in row.keys} == {key.chunk_hash}
-
-
-def test_a_prefetch_by_a_key_with_no_world_size_of_a_model_absent_here_is_unavailable():
-    service, storage = _service(_Registry(None, None))
-
-    with pytest.raises(Unavailable, match="no layout registered"):
-        service.submit_keys([_key_of_every_world_size(0)], Tier.L2, Tier.L1)
-    assert storage.tasks == []
+    with pytest.raises(InvalidRequest, match="world size"):
+        service.submit_keys([malformed], Tier.L2, Tier.L1)
+    assert storage.rows == []

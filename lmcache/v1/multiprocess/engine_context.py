@@ -298,23 +298,6 @@ class LayoutDescRegistry:
         with self._lock:
             return self._registered_entry(model_name, world_size).token_hasher
 
-    def find_world_sizes(self, model_name: str) -> list[int]:
-        """List the world sizes a model has registered layouts for.
-
-        Args:
-            model_name: The model name.
-
-        Returns:
-            The registered world sizes in ascending order; empty when the
-            model has registered none.
-        """
-        with self._lock:
-            return sorted(
-                world_size
-                for registered_model, world_size in self._registry
-                if registered_model == model_name
-            )
-
     def find_group_layout_descs(
         self, model_name: str, world_size: int
     ) -> dict[int, MemoryLayoutDesc] | None:

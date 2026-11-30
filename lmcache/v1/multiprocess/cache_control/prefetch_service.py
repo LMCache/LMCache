@@ -16,7 +16,6 @@ from typing import Any
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.distributed.api import (
-    GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -28,7 +27,6 @@ from lmcache.v1.multiprocess.cache_control.errors import (
     Unavailable,
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
-    NamedChunks,
     named_chunks_of_keys,
     resolve_grouped_chunk_keys,
     resolve_grouped_object_keys,
@@ -99,7 +97,7 @@ class PrefetchService:
             raise InvalidRequest(str(exc)) from None
         if not chunks:
             return {"chunks": 0, "status": "noop"}
-        request_id = self._jobs.submit(self._engine.storage_manager, [key_groups])
+        request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
         return {"request_id": request_id, "chunks": chunks, "status": "submitted"}
 
     def submit_keys(
@@ -110,10 +108,8 @@ class PrefetchService:
         A key names its chunk: the chunk is warmed in every object group and
         rank, whichever group and rank the key carries, so a caller holding
         one key per chunk (from the directory, say) warms the whole chunk.
-        Keys whose ``kv_rank`` packs no world size (``0``) name their chunks
-        in every world size the model registered on this node, and warm each
-        of them. The named chunks need not be a contiguous prefix -- this
-        reaches a chunk in the middle of a prompt without its prefix chunks.
+        The named chunks need not be a contiguous prefix -- this reaches a
+        chunk in the middle of a prompt without its prefix chunks.
 
         Args:
             keys: Keys naming the chunks, in the order to load them. They
@@ -126,8 +122,8 @@ class PrefetchService:
 
         Raises:
             InvalidRequest: unsupported direction, keys that disagree on
-                model, world size, cache salt or tags, or a registered group
-                without a layout.
+                model, world size, cache salt or tags, keys whose ``kv_rank``
+                packs no world size, or a registered group without a layout.
             Unavailable: no layout registered for the model (not on this node).
         """
         _check_direction(source_tier, target_tier)
@@ -135,23 +131,23 @@ class PrefetchService:
             chunks_to_warm = named_chunks_of_keys(keys)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
-        world_sizes = [chunks_to_warm.world_size]
-        if not chunks_to_warm.world_size:
-            registry = self._engine.context.layout_desc_registry
-            world_sizes = registry.find_world_sizes(chunks_to_warm.model_name)
-            if not world_sizes:
-                raise Unavailable(
-                    f"no layout registered for "
-                    f"model_name={chunks_to_warm.model_name!r} in any world "
-                    f"size; the model has not allocated KV cache on this node yet"
-                )
-        # One task per world size: a task's L2 lookup takes one layout per
-        # object group, and the setups' layouts differ.
-        tasks = [
-            self._chunk_key_rows(chunks_to_warm, world_size)
-            for world_size in world_sizes
-        ]
-        request_id = self._jobs.submit(self._engine.storage_manager, tasks)
+        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
+            chunks_to_warm.model_name, chunks_to_warm.world_size
+        )
+        try:
+            key_groups = resolve_grouped_chunk_keys(
+                chunks_to_warm.chunk_hashes,
+                chunks_to_warm.model_name,
+                chunks_to_warm.world_size,
+                chunks_to_warm.cache_salt,
+                group_layout_descs,
+                attn_desc,
+                shard_replication_desc,
+                tags=chunks_to_warm.tags,
+            )
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from None
+        request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
         return {
             "request_id": request_id,
             "chunks": len(chunks_to_warm.chunk_hashes),
@@ -183,32 +179,6 @@ class PrefetchService:
                 "total_keys": status.total_keys,
             }
         return {"request_id": request_id, "status": status.state}
-
-    def _chunk_key_rows(
-        self, chunks_to_warm: NamedChunks, world_size: int
-    ) -> list[GroupedObjectKeys]:
-        """Expand named chunks into prefetch rows for one world size.
-
-        Raises:
-            InvalidRequest: a registered group without a layout.
-            Unavailable: no layout registered for the model at ``world_size``.
-        """
-        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
-            chunks_to_warm.model_name, world_size
-        )
-        try:
-            return resolve_grouped_chunk_keys(
-                chunks_to_warm.chunk_hashes,
-                chunks_to_warm.model_name,
-                world_size,
-                chunks_to_warm.cache_salt,
-                group_layout_descs,
-                attn_desc,
-                shard_replication_desc,
-                tags=chunks_to_warm.tags,
-            )
-        except ValueError as exc:
-            raise InvalidRequest(str(exc)) from None
 
     def _registered_descs(
         self, model_name: str, world_size: int
