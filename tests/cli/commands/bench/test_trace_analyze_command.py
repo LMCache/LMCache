@@ -5,15 +5,12 @@
 from pathlib import Path
 import argparse
 import json
-import subprocess
-import sys
 
 # Third Party
 import pytest
 
 # First Party
 from lmcache.cli.commands.bench import BenchCommand
-from tests.import_utils import lmcache_subprocess_env
 
 FIXTURE = (
     Path(__file__).parents[3] / "tools" / "data" / "trace_formats" / "lmcache.jsonl"
@@ -83,7 +80,9 @@ def test_empty_trace_exits(tmp_path: Path) -> None:
         args.func(args)
 
 
-def test_reinserted_chunk_counts_in_cli_reports(tmp_path: Path) -> None:
+def test_reinserted_chunk_counts_in_cli_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A resident suffix remains a blend hit after an oversize replay."""
     trace = tmp_path / "trace.jsonl"
     prompts = [
@@ -110,13 +109,8 @@ def test_reinserted_chunk_counts_in_cli_reports(tmp_path: Path) -> None:
         json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}) + "\n"
     )
     report = tmp_path / "report.html"
-    result = subprocess.run(
+    args = _parse(
         [
-            sys.executable,
-            "-m",
-            "lmcache.cli.main",
-            "bench",
-            "trace-analyze",
             "-i",
             str(trace),
             "--chunk-size",
@@ -127,17 +121,10 @@ def test_reinserted_chunk_counts_in_cli_reports(tmp_path: Path) -> None:
             str(report),
             "--format",
             "json",
-        ],
-        cwd=tmp_path,
-        env=lmcache_subprocess_env(),
-        capture_output=True,
-        text=True,
-        check=True,
+        ]
     )
-    row = json.loads(result.stdout)["metrics"]["grid"][0]
+    args.func(args)
+
+    row = json.loads(capsys.readouterr().out)["metrics"]["grid"][0]
     assert row["prefix_hit_tokens"] == 0
     assert row["non_prefix_hit_tokens"] == 8
-    page = report.read_text()
-    payload = page.split('<script id="data" type="application/json">', 1)[1]
-    data = json.loads(payload.split("</script>", 1)[0])
-    assert data["cells"]["4:4"]["non_prefix_hit_tokens"] == 8

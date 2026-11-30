@@ -492,7 +492,8 @@ def replay(
                 if evicted is not None:
                     matcher.remove_chunks([evicted])
 
-            # Sequential LRU admission retains the last capacity_chunks chunks.
+            # Chained hashes are distinct within a request, so touching or
+            # inserting each once in order retains its capacity-sized suffix.
             # Register after eviction so a reinserted chunk keeps its fingerprint.
             retained_start = max(0, len(chunk_hashes) - capacity_chunks)
             token_offset = retained_start * chunk_size
