@@ -193,14 +193,22 @@ def test_init_grpc_otel_metrics_skips_unverified_plugin(monkeypatch, plugin_vers
     mock_warning.assert_called_once()
 
 
-def test_grpc_observability_version_rejects_a_shadowing_copy(monkeypatch, tmp_path):
-    package = tmp_path / "grpc_observability"
-    package.mkdir()
-    (package / "__init__.py").write_text("")
-    monkeypatch.syspath_prepend(str(tmp_path))
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_grpc_observability_version_checks_the_imported_copy(
+    monkeypatch, tmp_path, shadowed
+):
+    imported = tmp_path / "imported"
+    (imported / "grpc_observability").mkdir(parents=True)
+    (imported / "grpc_observability" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(imported))
     monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)
+    dist = MagicMock(version="1.85.4")
+    dist.locate_file.side_effect = lambda name: (
+        (tmp_path / "installed" if shadowed else imported) / name
+    )
+    monkeypatch.setattr(otel_init.metadata, "distribution", lambda name: dist)
 
-    assert _grpc_observability_version() is None
+    assert _grpc_observability_version() == (None if shadowed else "1.85.4")
 
 
 def test_init_grpc_otel_metrics_skips_non_linux_without_warning(monkeypatch):
