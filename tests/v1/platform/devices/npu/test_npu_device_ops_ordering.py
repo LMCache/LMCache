@@ -135,7 +135,8 @@ def test_ensure_native_raises_when_plugin_fails_to_import(
     """An installed plugin that fails to import is an error, not a no-op.
 
     Its hardware-specific patches would otherwise be missing without any
-    indication.
+    indication. The error names the plugin; the plugin's own missing
+    dependency stays on the chain as the cause.
     """
 
     class _BrokenPluginFinder(importlib.abc.MetaPathFinder):
@@ -152,5 +153,7 @@ def test_ensure_native_raises_when_plugin_fails_to_import(
     monkeypatch.delitem(sys.modules, "lmcache_ascend", raising=False)
     monkeypatch.setattr(sys, "meta_path", [_BrokenPluginFinder(), *sys.meta_path])
     ops = NpuDeviceOps()
-    with pytest.raises(ModuleNotFoundError, match="No module named 'dep'"):
+    with pytest.raises(ImportError, match="lmcache_ascend plugin") as excinfo:
         ops.ensure_native()
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+    assert excinfo.value.__cause__.name == "dep"

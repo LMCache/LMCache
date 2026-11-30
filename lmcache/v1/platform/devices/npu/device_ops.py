@@ -77,7 +77,8 @@ class NpuDeviceOps(DeviceOps):
 
         Raises:
             ImportError: If ``lmcache.npu_ops`` was not built, or the plugin
-                is installed but fails to import.
+                is installed but fails to import (for example because one of
+                its own dependencies is missing).
         """
         if self._native_bound:
             return
@@ -87,7 +88,11 @@ class NpuDeviceOps(DeviceOps):
             import lmcache_ascend  # noqa: F401
         except ModuleNotFoundError as exc:
             if exc.name != "lmcache_ascend":
-                raise
+                raise ImportError(
+                    "The installed lmcache_ascend plugin failed to import; "
+                    "fix or uninstall it, its hardware patches are required "
+                    "whenever it is present."
+                ) from exc
         try:
             # First Party
             import lmcache.npu_ops as native
