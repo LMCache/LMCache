@@ -222,7 +222,8 @@ class KVLayoutDescriptor:
     Raises:
         ValueError: If the structure is inconsistent (duplicate axes, axes
             that the grouping or packing forbids in ``dims``, out-of-range
-            ``dim_strides`` keys, non-positive extents).
+            ``dim_strides`` keys, non-positive extents, a bound ``KV`` extent
+            other than 2 on a layout that carries the KV axis).
     """
 
     extents: Mapping[Axis, int]
@@ -297,6 +298,12 @@ class KVLayoutDescriptor:
                 raise ValueError(f"extents keys must be Axis, got {axis!r}")
             if extent <= 0:
                 raise ValueError(f"extent of {axis.name} must be positive: {extent}")
+        kv_extent = self.extents.get(Axis.KV)
+        if has_kv and kv_extent is not None and kv_extent != 2:
+            raise ValueError(
+                f"the KV axis describes a K/V pair, so a bound KV extent "
+                f"must be 2: {kv_extent}"
+            )
 
     # ── Structure accessors ────────────────────────────────────────────
 

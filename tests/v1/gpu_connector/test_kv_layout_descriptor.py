@@ -262,6 +262,20 @@ def test_validation_rejects_inconsistent_structures():
     # Extents must be positive.
     with pytest.raises(ValueError, match="positive"):
         build(extents={Axis.B: 0})
+    # A present KV axis describes a K/V pair: a bound KV extent must be 2,
+    # unbound stays legal. SHARED binds KV: 1 without carrying the axis
+    # (the canonical MLA entries), which this rule leaves alone.
+    build(extents={Axis.KV: 2})
+    build()
+    with pytest.raises(ValueError, match="must be 2"):
+        build(extents={Axis.KV: 3})
+    # The axis can be present at a list level rather than in dims.
+    with pytest.raises(ValueError, match="must be 2"):
+        build(
+            extents={Axis.KV: 3},
+            grouping=Grouping.KV_LISTS,
+            dims=((Axis.B,), (Axis.N,), (Axis.H,), (Axis.C,)),
+        )
 
 
 def test_unknown_structure_raises():
