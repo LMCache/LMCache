@@ -91,13 +91,3 @@ The tests below used the [filesystem implementation at `5180a5ba`](https://githu
 | Negative controls | Exact-size mode missed all three records for each codec because every file was shorter than its reserved capacity. All 21 malformed-record cases missed. For the 15 nvCOMP cases, the filesystem rejected over-capacity files and the test adapter validated the remaining records against its authenticated frame before GPU decode. |
 
 These results cover the buffered storage path using registered test adapters. Serving latency, GPU↔L1 transfer and mapped UMA restore have separate acceptance checks.
-
-### Compressed L1 and device codecs — planned
-
-| Stage | Acceptance check |
-|---|---|
-| P0 registration and identity | Register compatible fixed-size layouts for two ranks in either order. A mismatch must fail before prefetch. After a same-width profile change on one rank, incompatible records must miss. Store and restore replacements after restart, and verify that all required shards match before advertising a hit. |
-| P0 transfer and lifecycle | Exercise legacy FP8/AES-GCM, an identity codec and calibrated GPU compression. Verify positions through split stores and partial retrieves, concurrent contexts, buffer lifetime on teardown and an injected failure. Compare lossless output byte-for-byte and lossy reconstruction with the direct implementation. |
-| Unequal-rank follow-up | With per-rank registry entries and per-rank prefetch destinations in place, restart with two different encoded widths in both registration orders. Verify L2 hit counters, exact source lengths and restored KV for **each** shard. A completed inference request can also result from recomputation. |
-| Deferred compression and layer readiness | A raw-to-encoded swap preserves lookup and emits no chunk removal while the chunk remains servable. Whole-object readiness is sufficient for P0. A later progressive decoder must signal each layer only when its restored data is safe for inference. |
-| Serving and UMA | Compare direct and shared-interface paths at matched retrieved-token counts, then compare capacity under equal CPU-cache and GPU-KV budgets. Record hit rate, TTFT, throughput, L1 bytes, valid payload and peak workspace on dense TP1, hybrid TP4 and single-device UMA workloads. For physical-capacity claims on UMA, compare under the same measured total-node allowance with an explicit OS reserve. Include staged raw and native prefix-caching controls. Record node headroom and swap/OOM activity. Exercise eviction and worker restart. Qualify mapped access separately with the same correctness, completion and teardown checks and require both a measured reduction in copies or workspace and acceptable serving cost. |
