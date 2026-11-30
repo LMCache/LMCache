@@ -268,9 +268,12 @@ world sizes serve other requests, a windowed group skips out-of-window
 chunks, an L2 load adds an access, a re-stored key restarts at 0, and a
 node's event gap undercounts its ranks. Summing would count one read once
 per rank. A chunk's keys need not be adjacent in the
-directory, so the scan groups every matching key before cutting the
-page; pages hold whole chunks, and their hashes feed the `chunk_hashes`
-form directly.
+directory, so `list_chunks` groups every matching key before cutting the
+page and returns each chunk as `{key: placements}`, like `list_keys`;
+the endpoint shapes the row, reading tokens and access counts through
+`get_token_ids` / `get_access_counts` as `/directory/keys` does. Pages
+hold whole chunks, and each row's hash and world sizes feed the
+`chunk_hashes` form, one request per world size.
 - `GET /directory/stats` — key/placement counts, per-tier placement counts and
 reported logical bytes, per-instance L1 key counts (the fencing index), and the
 blend-index counts; per-key L2 detail lives on the keys listing endpoint.

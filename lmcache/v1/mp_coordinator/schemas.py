@@ -32,7 +32,7 @@ import numpy as np
 from lmcache.v1.distributed.api import EncodedObjectKey  # noqa: F401  re-exported
 from lmcache.v1.distributed.api import ObjectKey, Tier, validate_identity_tags
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
-from lmcache.v1.mp_coordinator.views.key_directory import ChunkPlacement, Placement
+from lmcache.v1.mp_coordinator.views.key_directory import Placement
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     MAX_KEYS_PER_REQUEST,
     named_chunks_of_keys,
@@ -697,6 +697,24 @@ class DirectoryListResponse(BaseModel):
     keys: list[DirectoryKeyInfo] = Field(default_factory=list)
 
 
+class DirectoryChunkPlacement(BaseModel):
+    """A place holding some of a listed chunk's keys. A chunk's keys may be
+    spread over several places, such as each node holding its own ranks'
+    shares, so a place need not hold the whole chunk.
+
+    Attributes:
+        instance_id: The emitter that reported the placement.
+        tier: Tier the bytes live on (``l1`` or ``l2``).
+        backend: Backend within the tier.
+        shared: ``True`` when the backend is a fleet-shared pool.
+    """
+
+    instance_id: str
+    tier: Tier
+    backend: str
+    shared: bool = False
+
+
 class DirectoryChunkInfo(BaseModel):
     """One listed directory chunk.
 
@@ -711,8 +729,12 @@ class DirectoryChunkInfo(BaseModel):
             listing filters, once per instance, tier and backend.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
-            keys, a heuristic for how often the chunk was read in its
-            busiest setup (see :class:`DirectoryChunk`).
+            keys -- roughly how often the chunk was read in its busiest
+            setup. A heuristic: keys are counted apart and can differ (other
+            world sizes serve other requests, a windowed group skips
+            out-of-window chunks, an L2 load adds an access, a re-stored key
+            starts again from 0), and adding them would count one read once
+            per rank.
     """
 
     chunk_hash_hex: str
@@ -720,7 +742,7 @@ class DirectoryChunkInfo(BaseModel):
     cache_salt: str = ""
     tags: dict[str, str] = Field(default_factory=dict)
     world_sizes: list[int] = Field(default_factory=list)
-    placements: list[ChunkPlacement] = Field(default_factory=list)
+    placements: list[DirectoryChunkPlacement] = Field(default_factory=list)
     num_tokens: int = 0
     access_count: int = 0
 

@@ -87,59 +87,6 @@ class Placement:
     shared: bool = False
 
 
-@dataclass(frozen=True)
-class ChunkPlacement:
-    """A place holding some of a chunk's keys, as returned by chunk
-    listings. A chunk's keys may be spread over several places, such as
-    each node holding its own ranks' shares.
-
-    Attributes:
-        instance_id: The emitter that reported the placement.
-        tier: Tier the bytes live on (``l1`` or ``l2``).
-        backend: Backend within the tier.
-        shared: ``True`` when the backend is a fleet-shared pool.
-    """
-
-    instance_id: str
-    tier: Tier
-    backend: str
-    shared: bool = False
-
-
-@dataclass(frozen=True)
-class DirectoryChunk:
-    """One chunk of the directory: every stored key sharing a chunk hash,
-    model, cache salt and tags, whatever its rank, object group or world
-    size.
-
-    Attributes:
-        chunk_hash: The chunk's hash.
-        model_name: Model the chunk was stored for.
-        cache_salt: Per-tenant isolation salt.
-        tags: Matching tags supplied when the chunk was stored.
-        world_sizes: The world sizes the chunk is stored at, ascending.
-        placements: Each place any of its keys is held, once per
-            instance, tier and backend, in first-seen order.
-        num_tokens: Token ids known for the chunk (``0`` = unknown).
-        access_count: The most ``ACCESS`` entries applied to any one of its
-            keys -- roughly how often the chunk was read in its busiest
-            setup. A heuristic: keys are counted apart and can differ (other
-            world sizes serve other requests, a windowed group skips
-            out-of-window chunks, an L2 load adds an access, a re-stored key
-            starts again from 0), and adding them would count one read once
-            per rank.
-    """
-
-    chunk_hash: bytes
-    model_name: str
-    cache_salt: str
-    tags: dict[str, str]
-    world_sizes: tuple[int, ...]
-    placements: tuple[ChunkPlacement, ...]
-    num_tokens: int
-    access_count: int
-
-
 LookupType = Literal["prefix", "non_prefix"]
 
 
@@ -212,17 +159,6 @@ class _KeyRecord:
     placements: list[Placement] = field(default_factory=list)
     last_access: float = 0.0
     access_count: int = 0
-
-
-@dataclass
-class _ChunkTally:
-    """A chunk's matching keys, gathered while listing chunks: their world
-    sizes, highest access count, and whether each ``(instance_id, tier,
-    backend)`` holding them is a shared pool."""
-
-    world_sizes: set[int] = field(default_factory=set)
-    access_count: int = 0
-    placements: dict[tuple[str, Tier, str], bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -652,7 +588,7 @@ class KeyDirectory(View):
         backend: str = "",
         offset: int = 0,
         limit: int = 1000,
-    ) -> tuple[int, list[DirectoryChunk]]:
+    ) -> tuple[int, list[dict[ObjectKey, list[Placement]]]]:
         """List chunks with a placement matching the filters, one page at a
         time.
 
@@ -674,8 +610,9 @@ class KeyDirectory(View):
         Returns:
             ``(total, page)``: the number of chunks with at least one
             matching placement, and the ``[offset, offset + limit)`` slice
-            of them in the order their first key entered the directory,
-            each counting only its matching placements.
+            of them in the order their first key entered the directory. Each
+            chunk is an ordered mapping of its matching keys to their
+            matching placements, as :meth:`list_keys` returns keys.
 
         Raises:
             ValueError: If ``offset`` or ``limit`` is negative.
@@ -687,7 +624,7 @@ class KeyDirectory(View):
         with self._lock:
             # A chunk's keys need not be adjacent in the directory, so every
             # matching chunk is gathered before the page is cut.
-            tallies: dict[tuple[bytes, str, str, tuple], _ChunkTally] = {}
+            chunks: dict[tuple, dict[ObjectKey, list[Placement]]] = {}
             for key, record in self._directory.items():
                 placements = [
                     p
@@ -704,42 +641,8 @@ class KeyDirectory(View):
                     key.cache_salt,
                     tuple(sorted(key.identity.tags.items())),
                 )
-                tally = tallies.setdefault(chunk_id, _ChunkTally())
-                tally.world_sizes.add(ObjectKey.WorldSizeFromKVRank(key.kv_rank))
-                tally.access_count = max(tally.access_count, record.access_count)
-                for p in placements:
-                    where = (p.instance_id, p.tier, p.backend)
-                    tally.placements[where] = tally.placements.get(where) or p.shared
-            page = [
-                DirectoryChunk(
-                    chunk_hash=chunk_hash,
-                    model_name=model_name,
-                    cache_salt=cache_salt,
-                    tags=dict(tags),
-                    world_sizes=tuple(sorted(tally.world_sizes)),
-                    placements=tuple(
-                        ChunkPlacement(
-                            instance_id=where_instance,
-                            tier=where_tier,
-                            backend=where_backend,
-                            shared=shared,
-                        )
-                        for (
-                            where_instance,
-                            where_tier,
-                            where_backend,
-                        ), shared in tally.placements.items()
-                    ),
-                    num_tokens=len(binding.token_ids)
-                    if (binding := self._token_bindings.get(chunk_hash)) is not None
-                    else 0,
-                    access_count=tally.access_count,
-                )
-                for (chunk_hash, model_name, cache_salt, tags), tally in list(
-                    tallies.items()
-                )[offset : offset + limit]
-            ]
-            return len(tallies), page
+                chunks.setdefault(chunk_id, {})[key] = placements
+            return len(chunks), list(chunks.values())[offset : offset + limit]
 
     def fence_instance(self, instance_id: str) -> None:
         """Remove every **L1** placement reported by ``instance_id``.

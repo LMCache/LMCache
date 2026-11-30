@@ -16,7 +16,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException, Query, Request
 
 # First Party
-from lmcache.v1.distributed.api import Tier
+from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import BlendMatch, BlendNamespace
 from lmcache.v1.mp_coordinator.http_apis.dependencies import get_context
 from lmcache.v1.mp_coordinator.schemas import (
@@ -25,6 +25,7 @@ from lmcache.v1.mp_coordinator.schemas import (
     BlendMatchModel,
     DirectoryChunkInfo,
     DirectoryChunkListResponse,
+    DirectoryChunkPlacement,
     DirectoryKeyInfo,
     DirectoryKeyPlacements,
     DirectoryListResponse,
@@ -32,7 +33,11 @@ from lmcache.v1.mp_coordinator.schemas import (
     DirectoryLookupResponse,
     decode_tokens,
 )
-from lmcache.v1.mp_coordinator.views.key_directory import DirectoryStats, KeyDirectory
+from lmcache.v1.mp_coordinator.views.key_directory import (
+    DirectoryStats,
+    KeyDirectory,
+    Placement,
+)
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     resolve_chunk_object_keys,
     resolve_object_keys,
@@ -277,20 +282,17 @@ async def list_directory_chunks(
     def _scan() -> DirectoryChunkListResponse:
         """Page the directory's chunks and shape the rows for the wire."""
         total, page = directory.list_chunks(tier, instance_id, backend, offset, limit)
+        token_ids = directory.get_token_ids(
+            [next(iter(chunk)).chunk_hash for chunk in page]
+        )
+        access_counts = iter(
+            directory.get_access_counts([key for chunk in page for key in chunk])
+        )
         return DirectoryChunkListResponse(
             total=total,
             chunks=[
-                DirectoryChunkInfo(
-                    chunk_hash_hex=chunk.chunk_hash.hex(),
-                    model_name=chunk.model_name,
-                    cache_salt=chunk.cache_salt,
-                    tags=chunk.tags,
-                    world_sizes=list(chunk.world_sizes),
-                    placements=list(chunk.placements),
-                    num_tokens=chunk.num_tokens,
-                    access_count=chunk.access_count,
-                )
-                for chunk in page
+                _chunk_info(chunk, len(tokens), [next(access_counts) for _ in chunk])
+                for chunk, tokens in zip(page, token_ids, strict=True)
             ],
         )
 
@@ -309,6 +311,47 @@ async def directory_stats(request: Request) -> DirectoryStats:
         exposed yet.
     """
     return get_context(request).views.get(KeyDirectory).stats()
+
+
+def _chunk_info(
+    chunk: dict[ObjectKey, list[Placement]],
+    num_tokens: int,
+    access_counts: list[int],
+) -> DirectoryChunkInfo:
+    """Shape one listed chunk for the wire.
+
+    Args:
+        chunk: The chunk's matching keys and their matching placements.
+        num_tokens: Token ids known for the chunk.
+        access_counts: Each key's access count, in ``chunk`` order.
+
+    Returns:
+        The row: the chunk's identity from its first key, the world sizes
+        its keys pack, each place any of them is held once (first-seen
+        order), and the highest access count. Counts are not added, since
+        one read reaches every rank's key.
+    """
+    first = next(iter(chunk))
+    # ``shared`` belongs to the backend, so one place reports one value.
+    places: dict[tuple[str, Tier, str], bool] = {}
+    for placements in chunk.values():
+        for p in placements:
+            places.setdefault((p.instance_id, p.tier, p.backend), p.shared)
+    return DirectoryChunkInfo(
+        chunk_hash_hex=first.chunk_hash.hex(),
+        model_name=first.model_name,
+        cache_salt=first.cache_salt,
+        tags=dict(first.identity.tags),
+        world_sizes=sorted({ObjectKey.WorldSizeFromKVRank(k.kv_rank) for k in chunk}),
+        placements=[
+            DirectoryChunkPlacement(
+                instance_id=instance, tier=tier, backend=backend, shared=shared
+            )
+            for (instance, tier, backend), shared in places.items()
+        ],
+        num_tokens=num_tokens,
+        access_count=max(access_counts),
+    )
 
 
 def _covered_chunks(matches: list[BlendMatch], chunk_size: int) -> int:
