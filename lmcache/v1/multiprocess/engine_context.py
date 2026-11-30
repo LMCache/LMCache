@@ -23,6 +23,7 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.transport.errors import InvalidRequestError
 
 
 class ShmPoolInfo(TypedDict):
@@ -118,6 +119,30 @@ def finish_lookup_read(
         )
 
 
+def validate_shard_geometry(world_size: int, tp_replicas: int, dcp_shards: int) -> None:
+    """Validate the rank grouping and the number of token shards per group."""
+    if (
+        world_size <= 0
+        or not 1 <= dcp_shards <= tp_replicas
+        or world_size % tp_replicas
+        or tp_replicas % dcp_shards
+    ):
+        raise InvalidRequestError(
+            f"Invalid shard geometry: world_size={world_size}, "
+            f"tp_replicas={tp_replicas}, dcp_shards={dcp_shards}. "
+            "World size must be positive and divisible by the replica count, "
+            "which must be positive and divisible by the positive shard count."
+        )
+
+
+def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
+    groups = tuple(
+        (desc.tp_replicas(group_id), desc.dcp_shards(group_id))
+        for group_id in range(desc.num_object_groups)
+    )
+    return groups if any(group != (1, 1) for group in groups) else ()
+
+
 class LayoutDescRegistry:
     """Registry of layouts and hashing metadata keyed by model and world size.
 
@@ -148,7 +173,7 @@ class LayoutDescRegistry:
         """Register a layout descriptor for a (model_name, world_size) pair.
 
         Re-registering the same pair increments the active registration
-        count. The latest descriptor is retained for lookups.
+        count if the shard geometry matches the active registration.
 
         Args:
             model_name: The model name.
@@ -170,9 +195,9 @@ class LayoutDescRegistry:
                 describes every object group of ``attn_desc``.
 
         Raises:
-            ValueError: If the chunk size or hash algorithm conflicts with an
-                existing registration, or ``shard_replication_desc`` describes
-                a different number of object groups than ``attn_desc``.
+            ValueError: If the chunk size, hash algorithm, or shard geometry
+                conflicts with an active registration, or the shard geometry
+                is invalid for the world size and object groups.
         """
         key = (model_name, world_size)
         attn_desc = replace(attn_desc, world_size=world_size)
@@ -185,6 +210,16 @@ class LayoutDescRegistry:
                 f"{shard_replication_desc.num_object_groups} object groups but "
                 f"attn_desc has {attn_desc.num_object_groups}"
             )
+        for group_id in range(attn_desc.num_object_groups):
+            validate_shard_geometry(
+                world_size,
+                shard_replication_desc.tp_replicas(group_id),
+                shard_replication_desc.dcp_shards(group_id),
+            )
+        geometry = _shard_geometry(shard_replication_desc)
+        if not geometry:
+            shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+
         if group_layout_descs is None:
             group_layout_descs = {
                 gid: layout_desc for gid in range(attn_desc.num_object_groups)
@@ -218,11 +253,16 @@ class LayoutDescRegistry:
                     f"hash algorithm {hash_algorithm!r}"
                 )
 
+            if _shard_geometry(entry.shard_replication_desc) != geometry:
+                raise InvalidRequestError(
+                    f"KV cache registration {key!r} conflicts with the active "
+                    "shard geometry"
+                )
+
             entry.layout_desc = layout_desc
             entry.attn_desc = attn_desc
             entry.group_layout_descs = group_layout_descs
             entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
-            entry.shard_replication_desc = shard_replication_desc
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:
