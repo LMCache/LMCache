@@ -250,6 +250,10 @@ section returns an empty object. HTTP errors, including 404, appear as failures.
 Configuration writes still use the legacy API and are not supported
 on MP servers.
 
+The environment filter's **Clear** button resets the proxy and target selection,
+node badge, and diagnostic tab contents. Select a proxy and target again before
+requesting diagnostics.
+
 
 - **Node tree view** — shows all proxies and their child nodes in a
   collapsible tree.

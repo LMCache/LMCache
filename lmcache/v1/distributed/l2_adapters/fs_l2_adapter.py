@@ -41,7 +41,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.distributed.key_codec import decode_fs_filename, encode_fs_filename
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -158,21 +158,6 @@ async def _async_readinto_full(
             break
         total += n
     return total
-
-
-def _object_key_to_filename(key: ObjectKey) -> str:
-    """Return the filename shared by Python and native FS."""
-    return encode_fs_filename(key)
-
-
-def _filename_to_object_key(
-    filename: str,
-) -> Optional[ObjectKey]:
-    """Recover an ObjectKey, or return None for a foreign/invalid filename."""
-    try:
-        return decode_fs_filename(filename)
-    except ValueError:
-        return None
 
 
 class FSL2AdapterConfig(L2AdapterConfigBase):
@@ -524,7 +509,7 @@ class FSL2Adapter(L2AdapterInterface):
         return tid
 
     def _key_to_path(self, key: ObjectKey) -> Path:
-        return self._base_path / _object_key_to_filename(key)
+        return self._base_path / encode_fs_filename(key)
 
     async def _key_exists_on_disk(
         self,
@@ -547,7 +532,7 @@ class FSL2Adapter(L2AdapterInterface):
         ``FSConnector._get_file_and_tmp_path``).  Otherwise a
         ``.tmp`` suffix is used.
         """
-        fname = _object_key_to_filename(key)
+        fname = encode_fs_filename(key)
         final = self._base_path / fname
         if self._relative_tmp_dir is not None:
             tmp = self._base_path / self._relative_tmp_dir / fname
