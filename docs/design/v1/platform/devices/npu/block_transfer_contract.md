@@ -2,7 +2,8 @@
 
 This document is the host/device contract for the MP block-level KV transfer:
 
-- device kernel: `multi_layer_block_mem_kernels.cpp` 
+- device kernel:
+  `csrc/ascend/kernels/kernels/multi_layer/multi_layer_block_mem_kernels.cpp`
 - host parser/validator: `csrc/ascend/mp_mem_kernels.cpp`
   (`prepare_group` + `validate_launch` are the single admission authority)
 

@@ -492,7 +492,7 @@ use the resolved `lmcache.device_ops` object instead of a compiled module name.
 Ascend keeps the same layout with `csrc/ascend/`, but only the MP core lives
 there: the block-transfer host layer, the stream recorders, pinned allocation
 and the Ascend C block-transfer kernel (its contract is
-`csrc/ascend/kernels/kernels/multi_layer/block_transfer_contract.md`). The
+`docs/design/v1/platform/devices/npu/block_transfer_contract.md`). The
 in-process kernels and the HCCL/HIXL transfer channels stay in the
 LMCache-Ascend plugin. `lmcache.npu_ops` registers no plan type of its own
 beyond the staged-plan structs (`StagingCopy`, `LaunchVar`, `BatchStep`); it

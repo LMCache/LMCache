@@ -28,7 +28,8 @@ constexpr int kMaxPlanes = 4;
 
 // Per-AIV UB staging budget, a conservative cross-SoC floor (950 has 248KB
 // physical UB per vector core). Bounds one token row, not a whole block;
-// full budget contract in block_transfer_contract.md section 3.
+// full budget contract in
+// docs/design/v1/platform/devices/npu/block_transfer_contract.md section 3.
 constexpr int64_t kBlockTransferUbBytes = 128 * 1024;
 
 constexpr int32_t kBlockTransferQueueDepth = 1;

@@ -36,3 +36,6 @@ and are registered by `lmcache_native`, which the server uses to build its
 plans; the module is therefore compiled against torch's bundled pybind11, the
 headers `lmcache_native` is built with, so both share one pybind11 type
 registry.
+
+The block-transfer kernel's contract -- supported formats, the host-side
+launch gate, the UB budget -- is [`block_transfer_contract.md`](block_transfer_contract.md).

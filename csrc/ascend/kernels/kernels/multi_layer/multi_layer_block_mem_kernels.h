@@ -10,7 +10,8 @@ namespace kvcache_ops {
 // Host-side launcher for the block-level multi-layer KV transfer kernel.
 // One launch moves one LMCache memory object
 //
-// Layout semantics per engine KV format (see block_transfer_contract.md):
+// Layout semantics per engine KV format (see
+// docs/design/v1/platform/devices/npu/block_transfer_contract.md):
 //   2  (NL_X_NB_TWO_BS_NH_HS): one [NB, 2, BS, NH, HS] tensor per layer.
 //       The pointer table is one base data_ptr() per layer. Plane p is
 //       base + plane.engine_base_offset_bytes. The planes are axis-1 slabs
