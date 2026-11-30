@@ -125,24 +125,18 @@ queue at once, so without them a burst fills L1 with locked data for requests
 minutes from running, and later prefetches fail. Condition (2) keeps a request from
 starting when L1, full of resident data, could not hold its loads.
 
-**Priority.** `PrefetchPriority.HIGH` is a later leg of a lookup that was
-already admitted (the CacheBlend sparse leg after its prefix leg). It starts
-ahead of every `NORMAL` request and skips both conditions: it never waits.
+**Priority.** `PrefetchPriority.HIGH` is a later leg of an admitted lookup
+(the CacheBlend sparse leg after its prefix leg). It starts ahead of every
+`NORMAL` request and skips both conditions.
 
-It cannot wait safely. The lookup holds the read locks of its earlier legs
-until the engine retrieves them, and it cannot retrieve before its last leg
-has run. Those objects are part of `prefetch_locked_bytes`, so a leg that
-waits for condition (1) waits for bytes only its own lookup can release: it
-would sit in the queue until the read locks expire, and the retrieve would
-then miss the expired objects.
+It cannot wait safely: its lookup keeps the earlier legs read-locked until the
+engine retrieves, which happens only after this leg has run. Those objects are
+in `prefetch_locked_bytes`, so the leg would wait for its own locks until the
+read TTL expires, and the retrieve would then miss the expired objects.
 
-A `HIGH` request is best effort instead: it is bounded by what L1 can stage,
-not by the watermark. Cells whose staging buffer cannot be reserved are not
-loaded (`l1_oom`) and stay in `found_cells` (found, not hit), so the caller
-does not take them for evicted. The caller keeps the request small by
-submitting only what it will use: CacheBlend resolves overlapping matches to
-the chunks it will scatter before it submits, as loading every candidate can
-ask for several times the prompt.
+It is best effort instead: cells L1 cannot stage are not loaded (`l1_oom`) and
+stay in `found_cells`. The caller submits only what it will use; CacheBlend
+resolves overlapping matches before it submits.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by

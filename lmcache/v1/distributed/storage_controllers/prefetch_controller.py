@@ -1223,9 +1223,8 @@ class PrefetchController(StorageControllerInterface):
         regardless, so a request that can never fit does not block the
         queue.
 
-        A ``HIGH`` request always starts: the prefetch-locked bytes it would
-        wait for include those of its own lookup's earlier legs, which stay
-        locked until it has run.
+        A ``HIGH`` request always starts: waiting would be for bytes its own
+        lookup keeps locked until it has run.
 
         Args:
             spec: The request at the head of the pending queue.

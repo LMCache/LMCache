@@ -2572,12 +2572,9 @@ class TestPrefetchLockedBudget:
             adapter.close()
 
     def test_high_priority_request_does_not_wait_for_the_watermark(self, monkeypatch):
-        """A HIGH request (a later leg of a lookup that already holds read
-        locks) starts although its load does not fit under the watermark.
-        Waiting would be for locks its own lookup holds until this leg has
-        run."""
-        # No periodic retry and nothing is released: the request must start
-        # on its own submission.
+        """A HIGH request starts although its load does not fit under the
+        watermark."""
+        # No periodic retry: the request must start on its own submission.
         monkeypatch.setattr(
             "lmcache.v1.distributed.storage_controllers.prefetch_controller."
             "PREFETCH_LOOP_POLL_TIMEOUT_MS",

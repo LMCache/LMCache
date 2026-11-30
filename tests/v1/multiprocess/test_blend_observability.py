@@ -420,8 +420,7 @@ class TestLookupOnlyRequestEnds:
         ]
 
     def test_sparse_leg_prefetches_only_the_chunks_it_will_reuse(self):
-        """Overlapping matches are resolved before the sparse prefetch, so it
-        never loads a chunk the request cannot use."""
+        """Overlapping matches are resolved before the sparse prefetch."""
         rid = "req-overlap"
 
         def match(cur_st, chunk_hash):

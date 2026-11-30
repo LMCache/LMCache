@@ -188,10 +188,9 @@ class LookupMixin:
         The caller polls ``query_prefetch_status(handle)`` then calls
         :meth:`_sparse_classify` with the found rows.
 
-        ``matches`` are the chunks the request will reuse, non-overlapping
-        and in ``cur_st`` order. ``priority`` is ``HIGH`` when the prefix leg
-        already admitted this lookup; the prefetch then starts at once and
-        loads what L1 can stage.
+        ``matches`` are the non-overlapping chunks the request will reuse.
+        ``priority`` is ``HIGH`` when the prefix leg already admitted this
+        lookup.
 
         Returns:
             The prefetch handle, per-hash object keys (one per blend read
@@ -624,12 +623,8 @@ class LookupMixin:
                     for c in candidates
                     if c.old_st != c.cur_st or (c.cur_st // chunk_size) not in retained
                 ]
-            # Resolve to the chunks the request will reuse BEFORE the
-            # prefetch: matches overlap (a sub-sequence probe can return
-            # several times the prompt's chunks), and two that write the same
-            # request range cannot both scatter. Loading every candidate and
-            # choosing afterwards costs L1 space and L2 reads for chunks that
-            # are then dropped.
+            # Resolve overlaps BEFORE the prefetch, so only chunks the
+            # request will reuse are loaded.
             job.non_prefix = self._non_overlapping_after_prefix(
                 candidates, prefix_tokens
             )
@@ -704,13 +699,8 @@ class LookupMixin:
                 job.avail_rows,
                 l1_owners=job.l1_owners,
             )
-            # Resolve again over what actually landed in L1. The chunks were
-            # resolved before the prefetch, so this drops nothing today: a
-            # subset of a non-overlapping set does not overlap. It keeps the
-            # result correct should the prefetch ever return more than the
-            # resolved set. A winner that did not land (stale, or cut for L1
-            # space) leaves a gap the engine recomputes: the matches it beat
-            # were never loaded.
+            # Resolve again over what actually landed (a safety net: the
+            # set was already resolved before the prefetch).
             found = self._non_overlapping_after_prefix(
                 fetched, prefix_chunks * chunk_size
             )
