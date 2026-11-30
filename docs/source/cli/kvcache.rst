@@ -17,7 +17,7 @@ server.
 
    subcommands:
      clear          Clear all cached KV data in L1 (CPU)
-  delete         Delete specific cached objects by key (L1, L2, or both)
+     delete         Delete specific cached objects by key (L1, L2, or both)
 
    options:
      -h, --help       show this help message and exit
@@ -161,8 +161,16 @@ script without a stdin dance.
    lmcache kvcache -q delete --url http://localhost:8000 \
        --keys-file /tmp/keys.json --tier all --force
 
-A response with ``ok: false`` (an adapter rejected part of the batch) exits
-``1``, so ``delete ... && next-step`` cannot mistake it for success.
+An L1 delete reports the exact number of objects removed. For ``l2`` and
+``all``, the server counts one deletion per key even when an adapter's
+``delete`` is a no-op, and with ``all`` it counts the same key in both tiers;
+the CLI therefore reports ``Requested objects`` for those tiers instead of
+claiming how much was removed.
+
+A response with ``ok: false`` (the L2 adapter raised; with ``--tier all`` the
+L1 deletions have already been applied) exits ``1``, so
+``delete ... && next-step`` cannot mistake it for success. Retrying
+``--tier all`` is safe for L2, but the L1 objects are already gone.
 
 Common Patterns
 ---------------

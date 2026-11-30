@@ -121,6 +121,39 @@ class TestGuards:
         assert captured == []
 
 
+class TestDeletedCount:
+    """Only L1 can claim a deletion count; L2/all report what was requested."""
+
+    def test_l1_reports_deleted_objects(self, captured, capsys):
+        KVCacheCommand().execute(
+            _args(keys=[json.dumps(KEY)], quiet=False, format="terminal")
+        )
+
+        out = capsys.readouterr().out
+        assert "Deleted objects" in out
+        assert "1" in out
+        assert "Requested objects" not in out
+
+    def test_l2_reports_requested_objects(self, captured, capsys):
+        KVCacheCommand().execute(
+            _args(keys=[json.dumps(KEY)], tier="l2", quiet=False, format="terminal")
+        )
+
+        out = capsys.readouterr().out
+        assert "Requested objects" in out
+        assert "1" in out
+        assert "Deleted objects" not in out
+
+    def test_all_reports_requested_objects(self, captured, capsys):
+        KVCacheCommand().execute(
+            _args(keys=[json.dumps(KEY)], tier="all", quiet=False, format="terminal")
+        )
+
+        out = capsys.readouterr().out
+        assert "Requested objects" in out
+        assert "Deleted objects" not in out
+
+
 class TestServerSideFailure:
     """A 200 response with ``ok: false`` means the deletion failed."""
 

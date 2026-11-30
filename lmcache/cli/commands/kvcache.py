@@ -265,8 +265,14 @@ class KVCacheCommand(BaseCommand):
         if not getattr(args, "quiet", False):
             metrics = self.create_metrics("KV Cache Delete", args)
             metrics.add("status", "Status", "OK" if succeeded else "FAIL")
-            metrics.add("deleted", "Deleted objects", result.get("deleted", 0))
-            metrics.add("skipped", "Skipped objects", result.get("skipped", 0))
+            if tier == "l1":
+                metrics.add("deleted", "Deleted objects", result.get("deleted", 0))
+            else:
+                # The server counts one deletion per key for L2 even when the
+                # adapter's delete is the base-class no-op, and with --tier all
+                # it counts the same key in both tiers. Report what the CLI
+                # asked for instead of claiming how much was removed.
+                metrics.add("requested", "Requested objects", len(keys))
             if result.get("error"):
                 metrics.add("error", "Error", result["error"])
             metrics.emit()
