@@ -18,6 +18,7 @@ from lmcache.v1.common.kv_format.types import (
     KV_HEAD_PACKINGS,
     KV_LAYOUT_NAMES,
     DiscoverableKVCache,
+    KVHeadPacking,
     LayoutHints,
 )
 from lmcache.v1.common.logging import init_logger
@@ -39,7 +40,7 @@ def resolve_vllm_kv_layout(layout_hints: LayoutHints) -> str:
     return kv_layout
 
 
-def resolve_vllm_head_packing(layout_hints: LayoutHints) -> str | None:
+def resolve_vllm_head_packing(layout_hints: LayoutHints) -> KVHeadPacking | None:
     """Validate the engine's ``head_packing`` hint.
 
     Args:
