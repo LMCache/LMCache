@@ -387,8 +387,8 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   its engine with its own copy of the block ids, and `flush` reports
   each case (CPU only).
 - `tests/v1/multiprocess/test_lmcache_driven_off_stream_steps.py`: the
-  handler completes a retrieve once, with the right result, whether its
-  steps ran on the stream, off it, or had no engine (CPU only).
+  handler completes a retrieve once, with False and no tokens, when a
+  context fails at the flush or the step has no engine (CPU only).
 - `tests/v1/multiprocess/test_staged_loop.py`: the per-batch loop's chunk
   range, block-id slices, skipped chunks, missing objects and the order of
   staging and kernels (CPU only, fakes).

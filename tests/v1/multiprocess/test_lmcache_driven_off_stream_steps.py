@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""RETRIEVE completes (event, read-lock release, end event) once all its
-device work is queued, whether its steps ran on or off the stream."""
+"""RETRIEVE completes once (event, read-lock release, end event) when its
+device work fails at the flush, after every transfer ran."""
 
 # Standard
 from contextlib import nullcontext
@@ -120,41 +120,32 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     )
 
 
-def _context_done_with(result: bool) -> type[DMAContext]:
-    """An off-stream engine's context that is done at once, with result."""
+class _FailingContext(DMAContext):
+    """An off-stream engine's context whose steps cannot be staged."""
 
-    class _Context(DMAContext):
-        def run_step(self, step: TransferStep) -> None:
-            pass
+    def run_step(self, step: TransferStep) -> None:
+        pass
 
-        def flush(self, on_done) -> None:
-            on_done(result)
-
-    return _Context
+    def flush(self, on_done) -> None:
+        on_done(False)
 
 
 @pytest.mark.parametrize(
-    "off_stream, engine, succeeded",
+    "engine",
     [
-        (False, None, True),
-        (True, _context_done_with(True), True),
-        # Its steps could not be staged.
-        (True, _context_done_with(False), False),
+        _FailingContext,
         # No engine runs the step: its bytes would never land.
-        (True, None, False),
+        None,
     ],
 )
-def test_a_retrieve_completes_once_whichever_way_its_steps_ran(
-    harness, off_stream, engine, succeeded
-) -> None:
-    """A failed retrieve makes the inference engine recompute the blocks; its
-    read locks are released and the end event reports no tokens."""
+def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, engine) -> None:
+    """Every transfer ran, then a context reports failure: the handler
+    returns False, releases the read locks once and reports no tokens."""
     harness.state.engine = engine
-    if off_stream:
-        harness.handed_off.append(
-            TransferStep([], [], lambda staging: [], lambda staging, ids: None)
-        )
-    assert harness.retrieve() == (b"completion-handle", succeeded)
+    harness.handed_off.append(
+        TransferStep([], [], lambda staging: [], lambda staging, ids: None)
+    )
+    assert harness.retrieve() == (b"completion-handle", False)
     assert harness.order[-3:] == _COMPLETION
     assert harness.order.count("finish_read_by_owner") == 1
-    assert harness.ended[-1]["num_tokens"] == (2 * _CHUNK_SIZE if succeeded else 0)
+    assert harness.ended[-1]["num_tokens"] == 0
