@@ -1853,7 +1853,7 @@ class TestHf3fsEviction:
     def _seed_data_files(self, directory: Path, keys: list[ObjectKey], size: int):
         """Write ``.data`` files as if another instance had stored them."""
         for key in keys:
-            (directory / _object_key_to_filename(key)).write_bytes(b"\x00" * size)
+            (directory / encode_fs_filename(key)).write_bytes(b"\x00" * size)
 
     def test_hydrated_usage_and_delete_debits_real_size(
         self,
