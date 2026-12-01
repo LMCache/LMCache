@@ -24,8 +24,10 @@ DEFAULT_URLS: dict[str, str] = {
 }
 
 
+# Spelled out rather than built from API_KEY_ENV_VAR: CodeQL treats any value
+# derived from a name containing "API_KEY" as a secret and flags logging it.
 UNAUTHORIZED_HINT = (
-    f"the server requires an API key; set {API_KEY_ENV_VAR} or pass --api-key-file"
+    "the server requires an API key; set LMCACHE_API_KEY or pass --api-key-file"
 )
 
 

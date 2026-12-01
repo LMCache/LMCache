@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 import json
+import logging
 
 # Third Party
 import pytest
@@ -109,6 +110,44 @@ def no_ambient_key(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+class _LogRecorder(logging.Handler):
+    """Keep the message of every record logged to the LMCache loggers."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def lmcache_logs() -> Iterator[_LogRecorder]:
+    """Record what the command logs, whatever the test order.
+
+    ``init_logger`` disables propagation and binds its handler to the
+    ``sys.stderr`` of the moment the module was first imported, which in a
+    full run can be an earlier test's capture stream. Neither ``caplog`` nor
+    ``capfd`` then sees the message, so a handler is attached directly.
+
+    Yields:
+        The recorder holding each logged message.
+    """
+    recorder = _LogRecorder()
+    loggers = [
+        candidate
+        for name, candidate in logging.root.manager.loggerDict.items()
+        if name.startswith("lmcache") and isinstance(candidate, logging.Logger)
+    ]
+    for lmcache_logger in loggers:
+        lmcache_logger.addHandler(recorder)
+    try:
+        yield recorder
+    finally:
+        for lmcache_logger in loggers:
+            lmcache_logger.removeHandler(recorder)
+
+
 def _run(argv: list[str], url: str) -> int:
     """Run the CLI and return its exit status."""
     try:
@@ -118,10 +157,10 @@ def _run(argv: list[str], url: str) -> int:
     return 0
 
 
-def _output(capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture) -> str:
+def _output(capfd: pytest.CaptureFixture[str], lmcache_logs: _LogRecorder) -> str:
     """Everything the command reported, whether printed or logged."""
     captured = capfd.readouterr()
-    return captured.out + captured.err + caplog.text
+    return "\n".join([captured.out, captured.err, *lmcache_logs.messages])
 
 
 @pytest.mark.parametrize("argv", LMCACHE_COMMANDS)
@@ -153,13 +192,13 @@ def test_unauthorized_names_how_to_supply_a_key(
     argv: list[str],
     auth_server: _AuthServer,
     capfd: pytest.CaptureFixture[str],
-    caplog: pytest.LogCaptureFixture,
+    lmcache_logs: _LogRecorder,
 ) -> None:
     """Without a key nothing is sent, and the 401 says how to configure one."""
     assert _run(argv, auth_server.url) == 1
     assert set(auth_server.authorizations) == {None}
 
-    output = _output(capfd, caplog)
+    output = _output(capfd, lmcache_logs)
     assert "LMCACHE_API_KEY" in output
     assert "--api-key-file" in output
 
@@ -170,14 +209,14 @@ def test_unreadable_api_key_file_is_a_usage_error(
     auth_server: _AuthServer,
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
-    caplog: pytest.LogCaptureFixture,
+    lmcache_logs: _LogRecorder,
 ) -> None:
     """A missing key file stops the command before any request is sent."""
     missing = tmp_path / "missing.txt"
 
     assert _run([*argv, "--api-key-file", str(missing)], auth_server.url) == 2
     assert auth_server.authorizations == []
-    assert "No such file" in _output(capfd, caplog)
+    assert "No such file" in _output(capfd, lmcache_logs)
 
 
 def test_engine_requests_never_carry_the_lmcache_key(
