@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 # Standard
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, call, patch
@@ -20,11 +20,13 @@ import types
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.raw_block import (
     RawBlockCore,
     RawBlockCoreConfig,
+    RawBlockPutManyResult,
     encode_object_key,
     normalize_raw_block_placement_ids,
 )
@@ -40,6 +42,7 @@ from tests.v1.distributed.raw_block.test_utils import (
     RAW_BLOCK_CI_HEADER_BYTES,
     RAW_BLOCK_CI_META_TOTAL_BYTES,
     RAW_BLOCK_CI_SLOT_BYTES,
+    _RecordingRawDevice,
     is_skip_safe_io_error,
     make_aligned_memory_obj,
     make_empty_memory_obj,
@@ -51,8 +54,6 @@ from tests.v1.distributed.raw_block.test_utils import (
 )
 import lmcache.v1.distributed.l2_adapters.raw_block.core as raw_block_core
 import lmcache.v1.distributed.l2_adapters.raw_block.io_engine as raw_block_io_engine
-
-Buffer = bytes | bytearray | memoryview
 
 requires_rust_raw_block_io = pytest.mark.skipif(
     importlib.util.find_spec("lmcache_rust_raw_block_io") is None,
@@ -443,158 +444,6 @@ def test_raw_block_core_rejects_checkpoint_layout_mismatch(
         core.close()
 
 
-@dataclass
-class _BatchedWriteCall:
-    """Recorded arguments of one fake ``batched_write`` invocation."""
-
-    offsets: list[int]
-    buffer_byte_lens: list[int]
-    total_lens: list[int]
-    placement_ids: list[int | None]
-    payload_lens: list[int]
-
-
-@dataclass
-class _RecordingRawDevice:
-    """In-memory raw device that records io_uring batched submissions.
-
-    The fake mirrors the subset of the Rust raw-device interface that
-    ``RawBlockCore`` uses for both the io_uring and posix write/read paths.
-    Stored bytes are keyed by device offset so round-trip reads return what
-    was written.
-    """
-
-    size: int
-    store: dict[int, bytes] = field(default_factory=dict)
-    batched_write_calls: list[_BatchedWriteCall] = field(default_factory=list)
-    batched_read_buffer_lens: list[list[int]] = field(default_factory=list)
-    wait_iouring_count: int = 0
-    pwrite_count: int = 0
-    write_uring_count: int = 0
-    fail_batched_write: bool = False
-    fail_after_write_entries: int | None = None
-    fail_completion_entries: set[int] = field(default_factory=set)
-    batch_results: dict[int, list[bool]] = field(default_factory=dict)
-    next_batch_id: int = 0
-    terminal_error: str | None = None
-
-    def worker_error(self) -> str | None:
-        """Return the terminal worker failure independently of per-I/O errors."""
-        return self.terminal_error
-
-    def size_bytes(self) -> int:
-        return self.size
-
-    def fixed_buffer_status(self) -> tuple[bool, int]:
-        """Return the unregistered state of this recording device."""
-        return False, 0
-
-    def _submit_batch(self, count: int) -> int:
-        """Register an accepted batch and its per-entry completion results.
-
-        Entry indices listed in ``fail_completion_entries`` complete with a
-        failure, which models the device accepting the submission and only
-        then reporting an error for individual I/Os.
-        """
-        self.next_batch_id += 1
-        self.batch_results[self.next_batch_id] = [
-            index not in self.fail_completion_entries for index in range(count)
-        ]
-        return self.next_batch_id
-
-    def batched_write(
-        self,
-        offsets: Sequence[int],
-        buffers: Sequence[Buffer],
-        total_lens: Sequence[int],
-        placement_ids: Sequence[int | None] | None = None,
-        payload_lens: Sequence[int] | None = None,
-    ) -> int:
-        resolved_payload_lens = (
-            [int(p) for p in payload_lens]
-            if payload_lens is not None
-            else [int(total) for total in total_lens]
-        )
-        self.batched_write_calls.append(
-            _BatchedWriteCall(
-                offsets=[int(off) for off in offsets],
-                buffer_byte_lens=[len(bytes(buf)) for buf in buffers],
-                total_lens=[int(total) for total in total_lens],
-                placement_ids=list(placement_ids or [None] * len(offsets)),
-                payload_lens=resolved_payload_lens,
-            )
-        )
-        if self.fail_batched_write:
-            raise RuntimeError("injected batched_write failure")
-        for i, (off, buf, total, payload) in enumerate(
-            zip(offsets, buffers, total_lens, resolved_payload_lens, strict=True)
-        ):
-            if (
-                self.fail_after_write_entries is not None
-                and i >= self.fail_after_write_entries
-            ):
-                raise RuntimeError("injected partial batched_write failure")
-            # Mirror the Rust bounce: store only the valid payload, zero-padded
-            # up to total so round-trip reads observe the padded transfer.
-            self.store[int(off)] = bytes(buf)[: int(payload)].ljust(int(total), b"\x00")
-        return self._submit_batch(len(offsets))
-
-    def wait_iouring(self, batch_id: int) -> tuple[list[bool], list[tuple[int, str]]]:
-        self.wait_iouring_count += 1
-        results = self.batch_results.pop(batch_id)
-        errors = [
-            (index, "injected completion failure")
-            for index, succeeded in enumerate(results)
-            if not succeeded
-        ]
-        return results, errors
-
-    def batched_read(
-        self,
-        offsets: Sequence[int],
-        buffers: Sequence[Buffer],
-        total_lens: Sequence[int],
-    ) -> int:
-        self.batched_read_buffer_lens.append(
-            [len(memoryview(buf).cast("B")) for buf in buffers]
-        )
-        for off, buf, total in zip(offsets, buffers, total_lens, strict=True):
-            self._copy_into(int(off), buf, int(total))
-        return self._submit_batch(len(offsets))
-
-    def pwrite_from_buffer(
-        self, offset: int, buf: Buffer, payload_len: int, total_len: int
-    ) -> None:
-        self.pwrite_count += 1
-        self.store[int(offset)] = bytes(buf)[: int(total_len)]
-
-    def write_uring(
-        self,
-        offset: int,
-        buf: Buffer,
-        payload_len: int,
-        total_len: int,
-        placement_id: int | None = None,
-    ) -> None:
-        self.write_uring_count += 1
-        self.store[int(offset)] = bytes(buf)[: int(total_len)]
-
-    def pread_into(
-        self, offset: int, buf: Buffer, payload_len: int, total_len: int
-    ) -> None:
-        self._copy_into(int(offset), buf, int(total_len))
-
-    def close(self) -> None:
-        pass
-
-    def _copy_into(self, offset: int, buf: Buffer, total_len: int) -> None:
-        data = self.store.get(offset, b"")
-        view = memoryview(buf).cast("B")
-        n = min(len(data), total_len, len(view))
-        if n:
-            view[:n] = data[:n]
-
-
 def _make_core_with_fake(
     path: Path,
     fake: _RecordingRawDevice,
@@ -602,6 +451,7 @@ def _make_core_with_fake(
     capacity_bytes: int | None = None,
     use_odirect: bool = False,
     enable_zero_copy: bool = False,
+    **config_overrides: Any,
 ) -> RawBlockCore:
     """Build a RawBlockCore wired to a fake raw device for a given engine.
 
@@ -609,7 +459,8 @@ def _make_core_with_fake(
     test can constrain the number of allocatable slots. When ``use_odirect``
     is set, writes are padded to ``block_align`` so payload_len < total_len.
     ``enable_zero_copy`` lets aligned memory objects be handed to the device
-    directly, as the MP adapter does by default.
+    directly, as the MP adapter does by default. Any ``config_overrides``
+    are applied to the core config last, after those conveniences.
 
     The fake device is injected into the io_engine as it is constructed so
     ``RawBlockCore``'s capacity/layout pass never opens a real Rust raw-device
@@ -624,6 +475,8 @@ def _make_core_with_fake(
     )
     if capacity_bytes is not None:
         config = replace(config, capacity_bytes=capacity_bytes)
+    if config_overrides:
+        config = replace(config, **config_overrides)
 
     def _seed_engine(engine_cls: type) -> Any:
         """Return a factory that builds ``engine_cls`` from a config and injects the
@@ -668,7 +521,6 @@ def _available_slots(status: Mapping[str, int]) -> int:
     return status["free_slot_count"] + (status["max_slots"] - status["next_slot"])
 
 
-@pytest.mark.no_shared_allocator
 def test_raw_block_core_rejects_work_after_terminal_worker_failure(
     tmp_path: Path,
 ) -> None:
@@ -691,8 +543,12 @@ def test_raw_block_core_rejects_work_after_terminal_worker_failure(
         assert core.contains_key(key.encoded) is False
         with pytest.raises(RuntimeError, match="worker submission failed"):
             core.put_many([key], [memory_obj])
-        with pytest.raises(RuntimeError, match="worker submission failed"):
-            core.load_many_into([key.encoded], [make_empty_memory_obj(14)])
+        # A latched worker reports misses instead of raising so the serving
+        # engine recomputes.
+        assert core.load_many_into([key.encoded], [make_empty_memory_obj(14)]) == [
+            False
+        ]
+        assert core.get_metadata_prefix([key.encoded], lock=True) == []
         with pytest.raises(RuntimeError, match="worker submission failed"):
             assert core._io_engine is not None
             core._io_engine._raw_device()  # type: ignore[attr-defined]
@@ -708,7 +564,165 @@ def test_raw_block_core_rejects_work_after_terminal_worker_failure(
     assert core.report_status()["is_healthy"] is False
 
 
-@pytest.mark.no_shared_allocator
+@requires_rust_raw_block_io
+def test_raw_block_core_uecc_quarantines_only_the_failed_payload_slot(
+    tmp_path: Path,
+) -> None:
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    capacity = RAW_BLOCK_CI_META_TOTAL_BYTES + 3 * RAW_BLOCK_CI_SLOT_BYTES
+    with patch.object(IoUringBlockIO, "validate_uring_cmd_device"):
+        core = _make_core_with_fake(
+            tmp_path / "raw-block",
+            fake,
+            "io_uring",
+            capacity_bytes=capacity,
+            use_uring_cmd=True,
+            max_data_transfer_size=4096,
+        )
+    a, b, c = [encode_object_key(make_object_key(i)) for i in (710, 711, 712)]
+    payloads = [b"a" * 16384, b"b" * 4096]
+    targets = [make_empty_memory_obj(len(data)) for data in payloads]
+    try:
+        assert core.put_many(
+            [a, b], [make_memory_obj(p) for p in payloads]
+        ).results == [True, True]
+        old_offset = core.entry_offset(a.encoded)
+        assert old_offset is not None
+        assert core.exists_many([a.encoded, b.encoded], lock=True) == [True, True]
+        fake.uecc_on_next_wait_batch = True
+        assert core.load_many_into([a.encoded, b.encoded], targets) == [False, True]
+        assert memory_obj_bytes(targets[1]) == payloads[1]
+        assert core.exists_many([a.encoded, b.encoded]) == [False, True]
+        assert core.get_metadata_prefix([a.encoded, b.encoded]) == []
+        assert len(core.get_metadata_prefix([b.encoded, a.encoded])) == 1
+        assert core.lock_refcount(a.encoded) == core.lock_refcount(b.encoded) == 1
+        core.unlock_many([a.encoded, b.encoded])
+        assert core.lock_refcount(a.encoded) == core.lock_refcount(b.encoded) == 0
+        assert core.load_many_into([b.encoded], targets[1:]) == [True]
+        status = core.report_status()
+        assert status["is_healthy"] and status["worker_error"] is None
+        assert status["quarantined_slot_count"] == 1
+        assert status["usable_capacity_bytes"] == 2 * core.slot_bytes
+        assert (
+            f"offset={old_offset + core.header_bytes + 8192} len=4096 status=0x0281"
+            in status["last_payload_uecc"]
+        )
+        assert core.put_many([a], [make_memory_obj(payloads[0])]).results == [True]
+        assert core.entry_offset(a.encoded) not in (None, old_offset)
+        assert core.load_many_into([a.encoded], targets[:1]) == [True]
+        assert core.put_many([c], [make_memory_obj(b"c")]).results == [False]
+        assert core.delete_many([a.encoded, b.encoded]) == [True, True]
+        assert core.put_many([c], [make_memory_obj(b"c")]).results == [True]
+        assert core.entry_offset(c.encoded) not in (None, old_offset)
+        assert core._checkpoint_once(force=False)
+        assert core.inflight_io_count() == 0
+    finally:
+        core.close()
+
+
+@requires_rust_raw_block_io
+@pytest.mark.parametrize(
+    "typed", [False, True], ids=["message-only-wheel", "typed-wheel"]
+)
+def test_uecc_text_alone_does_not_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, typed: bool
+) -> None:
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    with patch.object(IoUringBlockIO, "validate_uring_cmd_device"):
+        core = _make_core_with_fake(
+            tmp_path / "raw-block",
+            fake,
+            "io_uring",
+            use_uring_cmd=True,
+            max_data_transfer_size=4096,
+        )
+    key = encode_object_key(make_object_key(715))
+    target = make_empty_memory_obj(4096)
+    wait = fake.wait_iouring_exceptions
+    message = "NvmeUnrecoveredReadError: offset=4096 len=4096 status=0x0281"
+
+    def fail_read(
+        batch_id: int,
+    ) -> tuple[list[bool], list[tuple[int, BaseException | str]]]:
+        hits, _ = wait(batch_id)
+        hits[0] = False
+        return hits, [(0, RuntimeError(message) if typed else message)]
+
+    try:
+        assert core.put_many([key], [make_memory_obj(b"x" * 4096)]).results == [True]
+        with monkeypatch.context() as m:
+            m.setattr(fake, "wait_iouring_exceptions", fail_read if typed else None)
+            if not typed:
+                m.setattr(fake, "wait_iouring", fail_read)
+            assert core.load_many_into([key.encoded], [target]) == [False]
+        assert not fake.batch_results
+        assert core.report_status()["quarantined_slot_count"] == 0
+        assert core.load_many_into([key.encoded], [target]) == [True]
+    finally:
+        core.close()
+
+
+@requires_rust_raw_block_io
+def test_uecc_after_slot_reuse_removes_current_owner(tmp_path: Path) -> None:
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    with patch.object(IoUringBlockIO, "validate_uring_cmd_device"):
+        core = _make_core_with_fake(
+            tmp_path / "raw-block",
+            fake,
+            "io_uring",
+            use_uring_cmd=True,
+            max_data_transfer_size=4096,
+        )
+    old_key, new_key = [encode_object_key(make_object_key(i)) for i in (713, 714)]
+    obj = make_memory_obj(b"x" * 4096)
+    wait = fake.wait_iouring_exceptions
+
+    def finish_after_reuse(
+        batch_id: int,
+    ) -> tuple[list[bool], list[tuple[int, BaseException]]]:
+        result = wait(batch_id)
+        if result[1]:
+            assert core.delete_many([old_key.encoded]) == [True]
+            assert core.put_many([new_key, old_key], [obj, obj]).results == [True, True]
+            assert core.entry_offset(new_key.encoded) == failed_offset
+        return result
+
+    try:
+        assert core.put_many([old_key], [obj]).results == [True]
+        failed_offset = core.entry_offset(old_key.encoded)
+        fake.uecc_on_next_wait_batch = True
+        with patch.object(
+            fake, "wait_iouring_exceptions", side_effect=finish_after_reuse
+        ):
+            assert core.load_many_into(
+                [old_key.encoded], [make_empty_memory_obj(4096)]
+            ) == [False]
+        assert core.exists_many([old_key.encoded, new_key.encoded]) == [True, False]
+        assert core.report_status()["quarantined_slot_count"] == 1
+        assert core.load_many_into(
+            [old_key.encoded], [make_empty_memory_obj(4096)]
+        ) == [True]
+    finally:
+        core.close()
+
+    with patch.object(IoUringBlockIO, "validate_uring_cmd_device"):
+        reopened = _make_core_with_fake(
+            tmp_path / "raw-block",
+            fake,
+            "io_uring",
+            use_uring_cmd=True,
+            max_data_transfer_size=4096,
+            load_checkpoint_on_init=True,
+        )
+    try:
+        assert reopened.report_status()["quarantined_slot_count"] == 0
+        assert reopened.exists_many([old_key.encoded, new_key.encoded]) == [True, False]
+        assert reopened.put_many([new_key], [obj]).results == [True]
+        assert reopened.entry_offset(new_key.encoded) == failed_offset
+    finally:
+        reopened.close()
+
+
 def test_raw_block_core_request_error_does_not_mark_worker_failed(
     tmp_path: Path,
 ) -> None:
@@ -1342,16 +1356,37 @@ def test_raw_block_core_posix_put_many_uses_sequential_pwrite(tmp_path: Path) ->
         core.close()
 
 
+def test_raw_block_core_put_many_dispatches_by_capability_not_engine_name() -> None:
+    core = object.__new__(RawBlockCore)
+    core.io_engine = "posix"
+    core._io_engine = Mock(max_batch_size=4, worker_error=Mock(return_value=None))
+    batch_result = RawBlockPutManyResult(results=[True, True], stored_keys=["a", "b"])
+    batch_io = Mock(return_value=batch_result)
+    keys = [Mock(), Mock()]
+    objs = [Mock(), Mock()]
+
+    # A posix-named engine that reports batching capability must still batch.
+    with patch.object(core, "_put_many_batch_io", batch_io):
+        assert core.put_many(keys, objs) is batch_result
+
+    batch_io.assert_called_once_with(keys, objs, [None, None])
+
+
 @requires_rust_raw_block_io
 def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
     path = make_raw_block_file(tmp_path)
     config = make_raw_block_core_config(path)
-    spec = encode_object_key(make_object_key(31))
-    payload = b"recoverable-raw-block-payload"
+    spec = encode_object_key(
+        make_object_key(31, model_name="model-模型", cache_salt="résumé")
+    )
+    payload = bytes(range(48))
+    obj = make_memory_obj(payload)
+    obj.metadata.shape = torch.Size([2, 3, 8])
+    obj.metadata.cached_positions = torch.tensor([1, 7, 11])
 
     core = RawBlockCore(config)
     try:
-        put_result = core.put_many([spec], [make_memory_obj(payload)])
+        put_result = core.put_many([spec], [obj])
         assert put_result.results == [True]
         core.checkpoint_now()
     finally:
@@ -1360,6 +1395,13 @@ def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
     recovered = RawBlockCore(config)
     try:
         assert recovered.contains_key(spec.encoded) is True
+        (meta,) = recovered.get_metadata_many([spec.encoded])
+        assert meta is not None
+        assert meta.shape == obj.metadata.shape
+        assert meta.dtype == obj.metadata.dtype
+        assert meta.fmt == obj.metadata.fmt
+        assert meta.cached_positions is not None
+        assert torch.equal(meta.cached_positions, obj.metadata.cached_positions)
         loaded = make_empty_memory_obj(len(payload))
         assert recovered.load_many_into([spec.encoded], [loaded]) == [True]
         assert memory_obj_bytes(loaded) == payload
@@ -1472,7 +1514,9 @@ def test_raw_block_core_uses_bounded_posix_recovery_read_tasks(monkeypatch):
     }
     core._lock_refcnt = {}
     core._meta_dirty_total = 0
-    core.io_engine = "posix"
+    # ``io_engine`` is deliberately unset: dispatch must use the engine's batch
+    # capability, not its name.
+    core._io_engine = Mock(max_batch_size=1)
     core._recovery_read_threads = 3
     core._read_slot_header = lambda offset: (
         specs[(offset // 4096) - 1].slot_identity,
@@ -1522,7 +1566,9 @@ def test_raw_block_core_iouring_recovery_does_not_use_posix_threads(monkeypatch)
     }
     core._lock_refcnt = {}
     core._meta_dirty_total = 0
-    core.io_engine = "io_uring"
+    # ``io_engine`` is deliberately unset: dispatch must use the engine's batch
+    # capability, not its name.
+    core._io_engine = Mock(max_batch_size=4)
     core.use_uring_cmd = False
     core._recovery_read_threads = 8
     core._read_slot_header = lambda offset: (
@@ -1546,6 +1592,36 @@ def test_raw_block_core_iouring_recovery_does_not_use_posix_threads(monkeypatch)
     core._validate_loaded_entries()
 
     assert list(core._index) == [spec.encoded for spec in specs]
+
+
+def test_read_slot_headers_dispatches_by_max_batch_size_not_engine_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    specs = [encode_object_key(make_object_key(i)) for i in range(61, 64)]
+    expected = [(spec.slot_identity, 64) for spec in specs]
+    offsets = [4096, 8192, 12288]
+
+    # A posix-named engine that reports batching capability still batches.
+    batching = _make_recovery_core(specs, io_engine="posix", max_batch_size=4)
+    batched = Mock(return_value=expected)
+    threaded = Mock(return_value=expected)
+    monkeypatch.setattr(batching, "_read_slot_headers_batched", batched)
+    monkeypatch.setattr(batching, "_read_slot_headers_parallel", threaded)
+
+    assert batching._read_slot_headers(offsets) == expected
+    batched.assert_called_once_with(offsets)
+    threaded.assert_not_called()
+
+    # An io_uring-named engine that reports no batching capability threads.
+    blocking = _make_recovery_core(specs, io_engine="io_uring", max_batch_size=1)
+    batched = Mock(return_value=expected)
+    threaded = Mock(return_value=expected)
+    monkeypatch.setattr(blocking, "_read_slot_headers_batched", batched)
+    monkeypatch.setattr(blocking, "_read_slot_headers_parallel", threaded)
+
+    assert blocking._read_slot_headers(offsets) == expected
+    threaded.assert_called_once_with(offsets)
+    batched.assert_not_called()
 
 
 @requires_rust_raw_block_io
@@ -2275,8 +2351,18 @@ def _make_recovery_core(
     *,
     io_engine: str = "io_uring",
     use_uring_cmd: bool = False,
+    max_batch_size: int | None = None,
 ) -> RawBlockCore:
-    """Build a minimal RawBlockCore for recovery dispatch tests."""
+    """Build a minimal RawBlockCore for recovery dispatch tests.
+
+    Args:
+        specs: Key specs whose entries populate the in-memory index.
+        io_engine: Engine name recorded on the core. Dispatch ignores it, so
+            tests can pair a name with a different batching capability.
+        use_uring_cmd: Whether the core reports NVMe passthrough mode.
+        max_batch_size: Engine batching capability. Derived from ``io_engine``
+            when omitted.
+    """
     core = object.__new__(RawBlockCore)
     core._lock = threading.Lock()
     core._index = {
@@ -2286,6 +2372,9 @@ def _make_recovery_core(
     core._lock_refcnt = {}
     core._meta_dirty_total = 0
     core.io_engine = io_engine
+    if max_batch_size is None:
+        max_batch_size = 1 if io_engine == "posix" else 4
+    core._io_engine = Mock(max_batch_size=max_batch_size)
     core.use_uring_cmd = use_uring_cmd
     core._recovery_read_threads = 1
     return core
