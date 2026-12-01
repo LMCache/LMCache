@@ -1273,7 +1273,9 @@ class PrefetchController(StorageControllerInterface):
             used_bytes, total_bytes = l1_manager.get_memory_usage()
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
-            locked_bytes = l1_manager.get_prefetch_locked_bytes()
+            locked_bytes = max(
+                0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+            )
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (
