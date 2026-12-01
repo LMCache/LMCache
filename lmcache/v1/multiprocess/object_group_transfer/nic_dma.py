@@ -18,10 +18,10 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     DMAEngine,
-    KeptSteps,
+    PendingSteps,
 )
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    Staging,
+    StagingBuffer,
     TransferStep,
 )
 import lmcache.lmcache_native as lmcache_native
@@ -57,14 +57,14 @@ class NicDmaEngine:
 class NicDmaContext(DMAContext):
     """Off-stream placeholder: keeps the steps and fails at the flush."""
 
-    def __init__(self, engine: DMAEngine, staging: Staging) -> None:
+    def __init__(self, engine: DMAEngine, staging: StagingBuffer) -> None:
         """
         Args:
             engine: Stages the objects.
             staging: Where steps are staged.
         """
         super().__init__(engine, staging)
-        self._kept = KeptSteps()
+        self._pending = PendingSteps()
 
     def run_step(self, step: TransferStep) -> None:
         """Keep the step.
@@ -72,7 +72,7 @@ class NicDmaContext(DMAContext):
         Args:
             step: A step of objects a peer owns.
         """
-        self._kept.keep(step)
+        self._pending.add(step)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
         """Drop the kept steps and report failure.
@@ -83,6 +83,6 @@ class NicDmaContext(DMAContext):
         logger.error(
             "Cannot retrieve: the NIC DMA engine is not implemented, so %d "
             "steps of objects a peer owns were not run",
-            len(self._kept.take()),
+            len(self._pending.drain()),
         )
         on_done(False)

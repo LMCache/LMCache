@@ -11,7 +11,7 @@ import torch
 # First Party
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    Staging,
+    StagingBuffer,
     TransferStep,
 )
 import lmcache.lmcache_native as lmcache_native
@@ -39,7 +39,7 @@ class DMAEngine(Protocol):
 class DMAContext:
     """Runs one engine's retrieve steps. The base class is on-stream."""
 
-    def __init__(self, engine: DMAEngine, staging: Staging) -> None:
+    def __init__(self, engine: DMAEngine, staging: StagingBuffer) -> None:
         """
         Args:
             engine: Stages the objects.
@@ -59,10 +59,10 @@ class DMAContext:
         """
         self._engine.stage(
             step.memory_objs,
-            step.targets(self._staging),
+            step.staging_regions(self._staging),
             lmcache_native.TransferDirection.H2D,
         )
-        step.launch(self._staging, step.block_ids)
+        step.launch_kernels(self._staging, step.block_ids)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
         """Report when every step's kernels are queued; once per retrieve.
@@ -76,8 +76,8 @@ class DMAContext:
         on_done(True)
 
 
-class KeptSteps:
-    """Steps kept until a flush, each with a copy of its block ids: the
+class PendingSteps:
+    """Steps waiting for a flush, each with a copy of its block ids: the
     next transfer restages their buffer."""
 
     def __init__(self) -> None:
@@ -85,8 +85,8 @@ class KeptSteps:
         # The staged block ids last kept, and their copy.
         self._block_id_copy: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
 
-    def keep(self, step: TransferStep) -> None:
-        """Keep a step.
+    def add(self, step: TransferStep) -> None:
+        """Add a step.
 
         Args:
             step: A step not yet staged or launched.
@@ -97,8 +97,8 @@ class KeptSteps:
             self._block_id_copy = copied
         self._steps.append(replace(step, block_ids=copied[1]))
 
-    def take(self) -> list[TransferStep]:
-        """Return the kept steps and forget them.
+    def drain(self) -> list[TransferStep]:
+        """Return the pending steps and forget them.
 
         Returns:
             The steps, in order.

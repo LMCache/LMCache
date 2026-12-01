@@ -24,7 +24,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     DMAEngine,
-    KeptSteps,
+    PendingSteps,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
@@ -36,7 +36,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    Staging,
+    StagingBuffer,
     TransferStep,
     retrieve_dma_contexts,
 )
@@ -87,14 +87,14 @@ def _step(
 ) -> TransferStep:
     """A step that records what it is asked, with one region per object."""
 
-    def targets(staging: object) -> list:
+    def staging_regions(staging: object) -> list:
         calls.append(("targets", staging))
         return [f"region-{index}" for index in range(len(memory_objs))]
 
-    def launch(staging: object, ids: list[torch.Tensor]) -> None:
+    def launch_kernels(staging: object, ids: list[torch.Tensor]) -> None:
         calls.append(("launch", staging, ids))
 
-    return TransferStep(memory_objs, block_ids, targets, launch)
+    return TransferStep(memory_objs, block_ids, staging_regions, launch_kernels)
 
 
 class _OffStreamEngine:
@@ -103,20 +103,20 @@ class _OffStreamEngine:
     def __init__(self) -> None:
         self.submitted: list[tuple] = []
 
-    def context(self, engine: DMAEngine, staging: Staging) -> DMAContext:
+    def context(self, engine: DMAEngine, staging: StagingBuffer) -> DMAContext:
         """A context that keeps its steps and submits them at its flush."""
         submitted = self.submitted
 
         class _Context(DMAContext):
             def __init__(self) -> None:
                 super().__init__(engine, staging)
-                self._kept = KeptSteps()
+                self._pending = PendingSteps()
 
             def run_step(self, step: TransferStep) -> None:
-                self._kept.keep(step)
+                self._pending.add(step)
 
             def flush(self, on_done) -> None:
-                submitted.append((staging, self._kept.take(), on_done))
+                submitted.append((staging, self._pending.drain(), on_done))
 
         return _Context()
 
@@ -125,7 +125,7 @@ class _OffStreamEngine:
 def nic_engine(monkeypatch) -> _OffStreamEngine:
     """An off-stream engine for objects a peer owns."""
     engine = _OffStreamEngine()
-    monkeypatch.setitem(engines.DMA_CONTEXT_TYPES, NIC, engine.context)
+    monkeypatch.setitem(engines.DMA_CONTEXT_FACTORIES, NIC, engine.context)
     return engine
 
 

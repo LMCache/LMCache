@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 
 
-class Staging(Protocol):
+class StagingBuffer(Protocol):
     """Where a step is staged; chunk i is in slot i. A cache context is one."""
 
     def get_temp_object_group_buffer(
@@ -51,17 +51,17 @@ class TransferStep:
     Attributes:
         memory_objs: Objects to stage, in chunk order; all of one engine.
         block_ids: Block ids for the kernels.
-        targets: staging -> one region per object.
-        launch: (staging, block_ids) -> queues the kernels.
-        skipped: Leading chunks the kernels skip.
+        staging_regions: staging -> one region per object.
+        launch_kernels: (staging, block_ids) -> queues the kernels.
+        skipped_chunks: Leading chunks the kernels skip.
         spans_slots: The object may run past its slot.
     """
 
     memory_objs: Sequence[MemoryObj]
     block_ids: list[torch.Tensor]
-    targets: Callable[[Staging], list[torch.Tensor]]
-    launch: Callable[[Staging, list[torch.Tensor]], None]
-    skipped: int = 0
+    staging_regions: Callable[[StagingBuffer], list[torch.Tensor]]
+    launch_kernels: Callable[[StagingBuffer, list[torch.Tensor]], None]
+    skipped_chunks: int = 0
     spans_slots: bool = False
 
 

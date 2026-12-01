@@ -232,9 +232,9 @@ class _RetrieveCompletion:
         read_completion: Releases the read locks of retained_keys.
         retained_keys: Keys whose read locks the retrieve holds.
         session_id: The request id.
-        end_metadata: Static MP_RETRIEVE_END metadata.
-        expected_retained: Keys a complete retrieve transfers.
-        tokens_if_complete: Tokens a complete retrieve reports.
+        end_event_metadata: Static MP_RETRIEVE_END metadata.
+        expected_num_keys: Keys a complete retrieve transfers.
+        full_num_tokens: Tokens a complete retrieve reports.
         prefetched_keys: Keys transferred so far.
         total_bytes: Bytes transferred so far.
         succeeded: Result given to finish.
@@ -248,9 +248,9 @@ class _RetrieveCompletion:
     read_completion: L1WriteCompletion
     retained_keys: list[ObjectKey]
     session_id: str
-    end_metadata: dict[str, Any]
-    expected_retained: int
-    tokens_if_complete: int
+    end_event_metadata: dict[str, Any]
+    expected_num_keys: int
+    full_num_tokens: int
     prefetched_keys: list[ObjectKey] = field(default_factory=list)
     total_bytes: int = 0
     succeeded: bool = False
@@ -270,15 +270,15 @@ class _RetrieveCompletion:
                 "finish_read_by_owner",
                 self.read_completion,
             )
-        if succeeded and len(self.prefetched_keys) == self.expected_retained:
-            self.num_tokens = self.tokens_if_complete
+        if succeeded and len(self.prefetched_keys) == self.expected_num_keys:
+            self.num_tokens = self.full_num_tokens
         self.event_bus.publish_on_stream(
             self.cache_context.cupy_stream,
             Event(
                 event_type=EventType.MP_RETRIEVE_END,
                 session_id=self.session_id,
                 metadata={
-                    **self.end_metadata,
+                    **self.end_event_metadata,
                     "retrieved_count": len(self.prefetched_keys),
                     "total_bytes": self.total_bytes,
                     "num_tokens": self.num_tokens,
@@ -1357,7 +1357,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 for group, obj_key in enumerate(unfull_obj_keys)
                 if group not in skipped_groups
             ]
-            expected_retained = len(unfull_retained_keys) + sum(
+            expected_num_keys = len(unfull_retained_keys) + sum(
                 num_chunks - skip
                 for g, skip in enumerate(group_skips)
                 if g not in skipped_groups
@@ -1383,15 +1383,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 ),
                 retained_keys=retained_keys,
                 session_id=key.request_id,
-                end_metadata={
+                end_event_metadata={
                     "device": str(cache_context.device),
                     "engine_id": instance_id,
                     "model_name": model_name,
                     "cache_salt": key.cache_salt,
                     "transfer_key": transfer_key,
                 },
-                expected_retained=expected_retained,
-                tokens_if_complete=num_chunks * chunk_size
+                expected_num_keys=expected_num_keys,
+                full_num_tokens=num_chunks * chunk_size
                 + (key.end % chunk_size if unfull_obj_keys else 0),
             )
             transfers_ran = True

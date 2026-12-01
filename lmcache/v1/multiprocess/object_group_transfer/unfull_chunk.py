@@ -18,7 +18,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     stage,
 )
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    Staging,
+    StagingBuffer,
     TransferStep,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -174,7 +174,7 @@ def trim_and_stage_unfull_chunk_block_ids(
 def get_unfull_chunk_staging_buffer(
     cache_context: BaseCacheContext,
     object_group_id: int,
-    staging: Staging | None = None,
+    staging: StagingBuffer | None = None,
 ) -> torch.Tensor | None:
     """Return the staging region an object group's unfull-chunk object uses.
 
@@ -248,7 +248,7 @@ def transfer_unfull_chunk(
     is_h2d = direction == lmcache_native.TransferDirection.H2D
     engine = select_engine(memory_obj)
 
-    def targets(staging: Staging) -> list[torch.Tensor]:
+    def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
         # The caller resolved the context's own region already.
         if staging is cache_context:
             return [object_buffer]
@@ -259,14 +259,14 @@ def transfer_unfull_chunk(
             raise ValueError("The unfull chunk does not fit its staging slots")
         return [region]
 
-    def launch(staging: Staging, block_ids: list[torch.Tensor]) -> None:
+    def launch_kernels(staging: StagingBuffer, block_ids: list[torch.Tensor]) -> None:
         _launch_unfull_chunk_kernels(
             cache_context,
             block_ids,
             skip_blocks,
             lead_blocks,
             object_group_id,
-            targets(staging)[0],
+            staging_regions(staging)[0],
             direction,
             staging,
         )
@@ -276,11 +276,15 @@ def transfer_unfull_chunk(
             engine,
             cache_context,
             TransferStep(
-                [memory_obj], block_ids_gpu, targets, launch, spans_slots=True
+                [memory_obj],
+                block_ids_gpu,
+                staging_regions,
+                launch_kernels,
+                spans_slots=True,
             ),
         )
         return
-    launch(cache_context, block_ids_gpu)
+    launch_kernels(cache_context, block_ids_gpu)
     stage(engine, [memory_obj], [object_buffer], direction)
 
 
@@ -292,7 +296,7 @@ def _launch_unfull_chunk_kernels(
     object_group_id: int,
     object_buffer: torch.Tensor,
     direction: "lmcache_native.TransferDirection",
-    staging: Staging,
+    staging: StagingBuffer,
 ) -> None:
     """Launch the unfull chunk's kernels for an object in staging."""
     kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[

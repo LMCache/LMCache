@@ -30,7 +30,7 @@ from lmcache.v1.multiprocess.object_group_transfer.planning import (
     resolve_chunk_range,
 )
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    Staging,
+    StagingBuffer,
     TransferStep,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -251,7 +251,7 @@ def _launch_batch_kernels(
     batch_len: int,
     skip_tokens_in_chunk: int,
     direction: "lmcache_native.TransferDirection",
-    staging: Staging,
+    staging: StagingBuffer,
 ) -> None:
     """Launch the block kernel for one staged batch, once per kernel group.
 
@@ -334,13 +334,13 @@ def _batch_step(
 ) -> TransferStep:
     """Describe one retrieve batch (chunks first to batch_len)."""
 
-    def targets(staging: Staging) -> list[torch.Tensor]:
+    def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
         return [
             staging.get_temp_object_group_buffer(chunk_idx, object_group_id)
             for chunk_idx in range(first, batch_len)
         ]
 
-    def launch(staging: Staging, block_ids: list[torch.Tensor]) -> None:
+    def launch_kernels(staging: StagingBuffer, block_ids: list[torch.Tensor]) -> None:
         _launch_batch_kernels(
             cache_context,
             block_ids,
@@ -352,7 +352,13 @@ def _batch_step(
             staging,
         )
 
-    return TransferStep(memory_objs, block_ids_gpu, targets, launch, skipped=first)
+    return TransferStep(
+        memory_objs,
+        block_ids_gpu,
+        staging_regions,
+        launch_kernels,
+        skipped_chunks=first,
+    )
 
 
 def run_staged_loop(

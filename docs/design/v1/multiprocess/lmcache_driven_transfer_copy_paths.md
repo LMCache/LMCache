@@ -9,9 +9,9 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
 | `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, `stage`, which calls the engine; `run_step`, which gives a retrieve step to the engine's context (`DMA_CONTEXT_TYPES`) |
-| `dma_context.py` | the `DMAEngine` protocol; `DMAContext`, which runs one engine's retrieve steps (`run_step`, `flush`), and `KeptSteps` for a context that defers them |
-| `transfer_step.py` | `TransferStep` (one retrieve step), the `Staging` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
+| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, `stage`, which calls the engine; `run_step`, which gives a retrieve step to the engine's context (`DMA_CONTEXT_FACTORIES`) |
+| `dma_context.py` | the `DMAEngine` protocol; `DMAContext`, which runs one engine's retrieve steps (`run_step`, `flush`), and `PendingSteps` for a context that defers them |
+| `transfer_step.py` | `TransferStep` (one retrieve step), the `StagingBuffer` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, which keeps retrieve steps and fails the retrieve at its flush |
@@ -55,12 +55,13 @@ a `TransferStep` and give it to `engines.run_step(engine, context, step)`:
 TransferStep(
     memory_objs,   # the objects to stage, all of one engine
     block_ids,     # the block ids the kernels use
-    targets,       # staging -> one region per object
-    launch,        # (staging, block_ids) -> queues the kernels
+    staging_regions,  # staging -> one region per object
+    launch_kernels,   # (staging, block_ids) -> queues the kernels
 )
 ```
 
-`targets` and `launch` take the `Staging` the step lands in, so the same
+`staging_regions` and `launch_kernels` take the `StagingBuffer` the step
+lands in, so the same
 step works for the context's own buffer and for a buffer an engine owns.
 
 `run_step` names no engine kind. It gives the step to the engine's
@@ -70,8 +71,10 @@ step works for the context's own buffer and for a buffer an engine owns.
 class DMAContext:                    # the on-stream default
     def __init__(self, engine, staging): ...
     def run_step(self, step):        # stage, then queue the kernels
-        self._engine.stage(step.memory_objs, step.targets(self._staging), H2D)
-        step.launch(self._staging, step.block_ids)
+        self._engine.stage(
+            step.memory_objs, step.staging_regions(self._staging), H2D
+        )
+        step.launch_kernels(self._staging, step.block_ids)
     def flush(self, on_done):        # once per retrieve; nothing is pending
         on_done(True)
 ```
@@ -79,9 +82,9 @@ class DMAContext:                    # the on-stream default
 | Engine | When its bytes are in the staging | Its context |
 |---|---|---|
 | GPU DMA, NVMe DMA (on-stream) | The copy is queued on the context's stream, which orders the kernels after it. | `DMAContext` as it is: staged and launched in `run_step`, as before. |
-| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: `run_step` keeps the step (`KeptSteps`, which gives it its own copy of the block ids), and `flush` is where one batched read and the kernels will be submitted. The engine is not implemented yet, so `flush` calls `on_done(False)`. |
+| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: `run_step` keeps the step (`PendingSteps`, which gives it its own copy of the block ids), and `flush` is where one batched read and the kernels will be submitted. The engine is not implemented yet, so `flush` calls `on_done(False)`. |
 
-`engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to what makes its
+`engines.DMA_CONTEXT_FACTORIES` maps each `TransferEngine` to what makes its
 context; it is the only place that pairs an engine with its behaviour. A new
 off-stream engine subclasses `DMAContext`, overrides `run_step` and `flush`,
 and is listed there.

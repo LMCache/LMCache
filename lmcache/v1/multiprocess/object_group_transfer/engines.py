@@ -29,7 +29,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    Staging,
+    StagingBuffer,
     TransferStep,
     current_dma_contexts,
 )
@@ -95,7 +95,9 @@ def stage(
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
 
-DMA_CONTEXT_TYPES: dict[TransferEngine, Callable[[DMAEngine, Staging], DMAContext]] = {
+DMA_CONTEXT_FACTORIES: dict[
+    TransferEngine, Callable[[DMAEngine, StagingBuffer], DMAContext]
+] = {
     TransferEngine.GPU_DMA: DMAContext,
     TransferEngine.NVME_DMA: DMAContext,
     TransferEngine.NIC_DMA: NicDmaContext,
@@ -122,7 +124,7 @@ def run_step(
     """
 
     def create() -> DMAContext:
-        return DMA_CONTEXT_TYPES[engine](_ENGINES[engine], cache_context)
+        return DMA_CONTEXT_FACTORIES[engine](_ENGINES[engine], cache_context)
 
     contexts = current_dma_contexts()
     if contexts is not None:

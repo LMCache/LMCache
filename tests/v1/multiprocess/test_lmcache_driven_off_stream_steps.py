@@ -78,7 +78,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     def transfer_object_group(*args: Any, **kwargs: Any) -> None:
         if state.engine is not None:
             monkeypatch.setitem(
-                engines.DMA_CONTEXT_TYPES, TransferEngine.NIC_DMA, state.engine
+                engines.DMA_CONTEXT_FACTORIES, TransferEngine.NIC_DMA, state.engine
             )
         for step in handed_off:
             run_step(TransferEngine.NIC_DMA, cast(Any, cache_context), step)
