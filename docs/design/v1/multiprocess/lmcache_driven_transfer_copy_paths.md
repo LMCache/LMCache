@@ -106,7 +106,9 @@ on that engine's first step with the cache context as its staging.
 | had a failed transfer (`succeeded` False) | flushes nothing and calls `on_done(False)` now; the kept steps are dropped with the contexts |
 
 A context that defers takes a completion callback and knows nothing about
-requests or responses. `on_done` runs on the thread that called `flush`.
+requests or responses. It calls `on_done` once, during `flush` or later,
+always on the thread that called `flush`, so `when_queued` needs no lock.
+`flush` does not raise: a failure is `on_done(False)`.
 
 The retrieve reaches `run_step` through a context variable and not as an
 argument: a transfer runs as the cache context's `transfer_object_group`
@@ -121,8 +123,8 @@ after them, on the stream, with an on-stream engine.
 **The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
 either kind. Its transfers run inside `retrieve_transfer()`, and the code
 that completes a retrieve (record the completion event, queue the read-lock
-release, publish `MP_RETRIEVE_END`) is one method, `_RetrieveCompletion.finish(succeeded)`,
-which it passes to `when_queued`.
+release, publish `MP_RETRIEVE_END`) is one method,
+`_RetrieveCompletion.finish(succeeded)`, which it passes to `when_queued`.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
 object fails (`finish(False)`: no tokens reported, read locks released, the

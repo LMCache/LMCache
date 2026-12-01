@@ -83,7 +83,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         for step in handed_off:
             run_step(TransferEngine.NIC_DMA, cast(Any, cache_context), step)
 
-    backend.record_event = record_event  # type: ignore[method-assign]
+    monkeypatch.setattr(backend, "record_event", record_event)
     cache_context = SimpleNamespace(
         device=torch.device("cpu"),
         stream="stream",
