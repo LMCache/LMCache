@@ -237,8 +237,8 @@ class _RetrieveCompletion:
         full_num_tokens: Tokens a complete retrieve reports.
         prefetched_keys: Keys transferred so far.
         total_bytes: Bytes transferred so far.
-        succeeded: Result given to finish.
-        num_tokens: Tokens reported by finish.
+        succeeded: Whether the retrieve succeeded; set by finish.
+        num_tokens: Tokens the retrieve reports; set by finish.
     """
 
     cache_context: BaseCacheContext

@@ -55,7 +55,8 @@ class NicDmaEngine:
 
 
 class NicDmaContext(DMAContext):
-    """Off-stream placeholder: keeps the steps and fails at the flush."""
+    """Context for objects a peer owns. Not implemented yet: a retrieve
+    that uses it fails at the flush."""
 
     def __init__(self, engine: DMAEngine, staging: StagingBuffer) -> None:
         """
@@ -67,7 +68,7 @@ class NicDmaContext(DMAContext):
         self._pending = PendingSteps()
 
     def run_step(self, step: TransferStep) -> None:
-        """Keep the step.
+        """Accept the step; its kernels are not queued.
 
         Args:
             step: A step of objects a peer owns.
@@ -75,7 +76,7 @@ class NicDmaContext(DMAContext):
         self._pending.add(step)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Drop the kept steps and report failure.
+        """Report that the steps were not run.
 
         Args:
             on_done: Called with False.

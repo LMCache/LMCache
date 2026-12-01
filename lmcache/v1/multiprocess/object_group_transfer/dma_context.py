@@ -37,7 +37,11 @@ class DMAEngine(Protocol):
 
 
 class DMAContext:
-    """Runs one engine's retrieve steps. The base class is on-stream."""
+    """Runs one engine's retrieve steps.
+
+    Default: on-stream, a step's kernels are queued when run_step returns.
+    An off-stream engine overrides run_step and flush.
+    """
 
     def __init__(self, engine: DMAEngine, staging: StagingBuffer) -> None:
         """
@@ -49,7 +53,7 @@ class DMAContext:
         self._staging = staging
 
     def run_step(self, step: TransferStep) -> None:
-        """Stage the step's objects, then queue its kernels.
+        """Run one retrieve step.
 
         Args:
             step: A step of this engine's objects.
@@ -77,8 +81,8 @@ class DMAContext:
 
 
 class PendingSteps:
-    """Steps waiting for a flush, each with a copy of its block ids: the
-    next transfer restages their buffer."""
+    """Steps waiting for a flush. They stay valid after the buffer of
+    their block ids is restaged."""
 
     def __init__(self) -> None:
         self._steps: list[TransferStep] = []

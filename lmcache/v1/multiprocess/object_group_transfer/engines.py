@@ -110,8 +110,6 @@ def run_step(
 ) -> None:
     """Run one retrieve step with its engine's context.
 
-    Outside retrieve_dma_contexts the context is flushed at once.
-
     Args:
         engine: The engine of the step's objects.
         cache_context: The cache context; also the staging.

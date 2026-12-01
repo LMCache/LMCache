@@ -117,7 +117,11 @@ _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(
 @contextmanager
 def retrieve_dma_contexts() -> Iterator[RetrieveDMAContexts]:
     """Open the contexts of one retrieve; its transfers run inside, on this
-    thread."""
+    thread.
+
+    Yields:
+        The retrieve's contexts.
+    """
     contexts = RetrieveDMAContexts()
     token = _current_dma_contexts.set(contexts)
     try:

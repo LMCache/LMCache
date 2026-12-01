@@ -242,8 +242,7 @@ def transfer_unfull_chunk(
             retrieve outside retrieve_dma_contexts.
 
     Notes:
-        Always staged, by the engine memory_obj selects. A retrieve is
-        one :class:`TransferStep`.
+        Always staged, by the engine memory_obj selects.
     """
     is_h2d = direction == lmcache_native.TransferDirection.H2D
     engine = select_engine(memory_obj)

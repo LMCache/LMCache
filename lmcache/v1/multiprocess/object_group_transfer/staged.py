@@ -332,7 +332,7 @@ def _batch_step(
     first: int,
     memory_objs: Sequence[MemoryObj],
 ) -> TransferStep:
-    """Describe one retrieve batch (chunks first to batch_len)."""
+    """Return the step of one retrieve batch: chunks first to batch_len."""
 
     def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
         return [
