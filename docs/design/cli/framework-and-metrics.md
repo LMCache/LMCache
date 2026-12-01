@@ -399,3 +399,31 @@ flag as needed.
 
 Commands print errors to stderr and return exit code 1. The dispatcher catches
 exceptions from `args.func(args)` and prints a clean error message.
+
+### Authenticating to LMCache services
+
+An MP server or coordinator started with an API key answers `401` on every
+route except its liveness check. A command that calls one of them registers
+`--api-key-file` and sends the key on every request:
+
+```python
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
+
+def add_arguments(self, parser):
+    parser.add_argument("--url", ...)
+    add_api_key_file_arg(parser)
+
+def execute(self, args):
+    headers = lmcache_auth_headers(args)  # {} when no key is configured
+    fetch_json(f"{url}/status", headers=headers)
+```
+
+`lmcache_auth_headers` reads `--api-key-file`, then `LMCACHE_API_KEY_FILE` /
+`LMCACHE_API_KEY`, through `lmcache.v1.transport.auth.request_client_auth_headers`,
+the same loader the server and coordinator use to call each other. An
+unreadable key file exits `2` before any request. Use `UNAUTHORIZED_HINT` in
+the `401` error so users learn how to supply the key.
+
+Commands that call an inference engine (`describe engine`, `query engine`,
+`ping engine`, `bench engine`) must not register the option: the LMCache key
+is a credential for LMCache only.
