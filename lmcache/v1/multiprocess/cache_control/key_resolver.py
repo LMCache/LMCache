@@ -165,6 +165,38 @@ def resolve_chunk_object_keys(
     return obj_keys, len(unique_chunk_hashes)
 
 
+def resolve_chunk_object_keys_by_world_size(
+    hashes_by_world_size: Mapping[int, list[bytes]],
+    model_name: str,
+    cache_salt: str,
+    *,
+    tags: Mapping[str, str] | None = None,
+) -> list[ObjectKey]:
+    """Resolve chunks named by hash, each group at its own world size.
+
+    Args:
+        hashes_by_world_size: ``{world_size: chunk hashes}``, such as the
+            world sizes the directory holds each chunk at.
+        model_name: Model whose rank fan-out to use.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the content was stored.
+
+    Returns:
+        :func:`resolve_chunk_object_keys`'s keys for each group, in the
+        mapping's order.
+
+    Raises:
+        ValueError: A key field (e.g. ``cache_salt``) is invalid.
+    """
+    return [
+        key
+        for world_size, chunk_hashes in hashes_by_world_size.items()
+        for key in resolve_chunk_object_keys(
+            chunk_hashes, model_name, world_size, cache_salt, tags=tags
+        )[0]
+    ]
+
+
 def resolve_grouped_object_keys(
     token_hasher: TokenHasher,
     model_name: str,

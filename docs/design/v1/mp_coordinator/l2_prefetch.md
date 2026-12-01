@@ -62,8 +62,12 @@ Keys form, one key per chunk (as `GET /directory/keys` returns it):
            "kv_rank": 16777472, "object_group_id": 0, "cache_salt": "user-a"}]}
 ```
 
-Chunk-hash form, the setup stated once (`model_name` and `world_size` are
-required, as in every chunk-hash request):
+Chunk-hash form, the setup stated once. `world_size` is optional: when
+omitted, the coordinator uses the world size at which the directory shows
+the target itself stored these chunks, since it had that layout then. It
+answers 422 when the target holds them at no world size or at several,
+since one prefetch warms one layout. The MP server sees an ordinary keys
+form either way:
 
 ```json
 {"instance_id": "server-1", "chunk_hashes": ["aa12..."],

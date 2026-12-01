@@ -19,7 +19,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Mapping
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 # Third Party
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -30,6 +30,7 @@ import httpx
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.mp_coordinator.http_apis.dependencies import (
+    CoordinatorContext,
     get_context,
     get_outbound_client,
 )
@@ -56,13 +57,13 @@ from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     resolve_chunk_object_keys,
+    resolve_chunk_object_keys_by_world_size,
     resolve_object_keys,
 )
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.common.token_hasher import TokenHasher
     from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
         FleetEvictionController,
     )
@@ -357,9 +358,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is invalid.
         """
-        resolved, chunks = _resolve_request_keys(
-            body, get_context(request).token_hasher
-        )
+        resolved, chunks = _resolve_request_keys(body, get_context(request))
         before = controller.capture()
         controller.pin(resolved)
         _save_or_undo(request, controller, before)
@@ -387,9 +386,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is invalid.
         """
-        resolved, chunks = _resolve_request_keys(
-            body, get_context(request).token_hasher
-        )
+        resolved, chunks = _resolve_request_keys(body, get_context(request))
         before = controller.capture()
         controller.unpin(resolved)
         _save_or_undo(request, controller, before)
@@ -470,7 +467,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status_code=404,
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
-        resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
+        resolved, chunks = _resolve_request_keys(body, ctx)
         resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(resolved)
 
         if not chunks:
@@ -557,11 +554,15 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
 
 def _resolve_request_keys(
-    body: CacheContentRequest, token_hasher: TokenHasher
+    body: CacheContentRequest, ctx: CoordinatorContext
 ) -> tuple[list[ObjectKey], int]:
     """Return a pin or delete body's keys and the count reported as
     ``requested``: whole chunks, so for the keys form the distinct chunks the
     keys name (one chunk's keys on several ranks or groups count once).
+
+    Chunk hashes without a world size resolve at each world size the
+    directory holds their chunks at; a chunk stored nowhere resolves to no
+    keys but still counts.
 
     Raises:
         HTTPException: 400 if the token cap is exceeded or a key field is
@@ -572,6 +573,18 @@ def _resolve_request_keys(
         return keys, len({key.chunk_hash for key in keys})
     try:
         if body.chunk_hashes:
+            if body.world_size is None:
+                directory = ctx.views.get(KeyDirectory)
+                hashes_by_world_size = directory.get_stored_world_sizes(
+                    body.chunk_hashes, body.model_name, body.cache_salt, body.tags
+                )
+                keys = resolve_chunk_object_keys_by_world_size(
+                    hashes_by_world_size,
+                    body.model_name,
+                    body.cache_salt,
+                    tags=body.tags,
+                )
+                return keys, len(set(body.chunk_hashes))
             return resolve_chunk_object_keys(
                 body.chunk_hashes,
                 body.model_name,
@@ -580,9 +593,10 @@ def _resolve_request_keys(
                 tags=body.tags,
             )
         return resolve_object_keys(
-            token_hasher,
+            ctx.token_hasher,
             body.model_name,
-            body.world_size,
+            # The schema requires a world size with token_ids.
+            cast(int, body.world_size),
             body.token_ids,
             body.cache_salt,
             tags=body.tags,

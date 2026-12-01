@@ -14,7 +14,7 @@ controller's state, so that controller brings them itself
 
 # Standard
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 
 # Third Party
 from fastapi import APIRouter, HTTPException, Request
@@ -33,6 +33,7 @@ from lmcache.v1.mp_coordinator.schemas import (
     PrefetchResponse,
 )
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     resolve_chunk_object_keys,
 )
@@ -63,8 +64,10 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
 
     Raises:
         HTTPException: 400 if a chunk-hash form's key field is invalid; 404
-            if ``instance_id`` is not registered; 502 if the target server
-            is unreachable or rejects the submit.
+            if ``instance_id`` is not registered; 422 if a chunk-hash form
+            names no world size and the target did not store the chunks at
+            exactly one; 502 if the target server is unreachable or rejects
+            the submit.
     """
     ctx = get_context(request)
     prefetch = ctx.controllers.get(PrefetchManager)
@@ -74,6 +77,11 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
         raise HTTPException(
             status_code=404,
             detail=f"no MP server registered with instance_id={body.instance_id!r}",
+        )
+
+    if body.chunk_hashes and body.world_size is None:
+        body = body.model_copy(
+            update={"world_size": _target_world_size(body, ctx.views.get(KeyDirectory))}
         )
 
     try:
@@ -142,6 +150,36 @@ async def get_prefetch_status(
     return JSONResponse(status_code=code, content=payload)
 
 
+def _target_world_size(body: PrefetchRequest, directory: KeyDirectory) -> int:
+    """The world size to prefetch chunk hashes at when ``body`` names none.
+
+    The target stored the chunks at it, so it had that layout; a prefetch
+    warms one layout, so any other count needs the caller's choice.
+
+    Raises:
+        HTTPException: 422 unless the target's own copies of the chunks are
+            at exactly one world size.
+    """
+    world_sizes = list(
+        directory.get_stored_world_sizes(
+            body.chunk_hashes,
+            body.model_name,
+            body.cache_salt,
+            body.tags,
+            instance_id=body.instance_id,
+        )
+    )
+    if len(world_sizes) != 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{body.instance_id!r} stored these chunks at world sizes "
+                f"{world_sizes}; pass 'world_size' to choose one"
+            ),
+        )
+    return world_sizes[0]
+
+
 def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
     """The MP server's ``POST /cache/prefetches`` body for ``body``.
 
@@ -158,17 +196,19 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
     if body.keys:
         return {"keys": [asdict(key) for key in body.keys]}
     if body.chunk_hashes:
+        # The handler fills in a world size the chunk-hash form omitted.
+        world_size = cast(int, body.world_size)
         try:
             chunk_keys, _ = resolve_chunk_object_keys(
                 body.chunk_hashes,
                 body.model_name,
-                body.world_size,
+                world_size,
                 body.cache_salt,
                 tags=body.tags,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        rank0 = ObjectKey.ComputeKVRank(body.world_size, 0, body.world_size, 0)
+        rank0 = ObjectKey.ComputeKVRank(world_size, 0, world_size, 0)
         return {
             "keys": [
                 asdict(key.to_encoded_object_key())

@@ -1135,14 +1135,11 @@ Pages of a changing directory may skip or repeat chunks.
 .. code-block:: bash
 
     # Chunks in server-1's L1, then pin the first one in each world size
-    # its row lists (here [1, 2]), one request per world size:
+    # it is stored at (no world_size):
     curl -s "http://localhost:9300/directory/chunks?tier=l1&instance_id=server-1&limit=100"
-    for ws in 1 2; do
-      curl -s -X POST http://localhost:9300/cache/pins \
-          -H 'Content-Type: application/json' \
-          -d '{"chunk_hashes": ["aa12..."], "world_size": '"$ws"',
-               "model_name": "meta-llama/Llama-3.1-8B-Instruct"}'
-    done
+    curl -s -X POST http://localhost:9300/cache/pins \
+        -H 'Content-Type: application/json' \
+        -d '{"chunk_hashes": ["aa12..."], "model_name": "meta-llama/Llama-3.1-8B-Instruct"}'
 
 ``POST /directory/lookup``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1159,9 +1156,10 @@ forms -- supply exactly one:
   "world_size": ..., "cache_salt": ..., "tags": ...}``: resolve chunks named by
   hash (the ``chunk_hash_hex`` of a key) exactly as the tokens form resolves
   the chunks it hashes, so a chunk in the middle of a prompt is reached without
-  its prefix. ``model_name`` and ``world_size`` are required. At most 10,000
-  hashes, and a repeated hash counts once. ``GET /directory/chunks`` lists each
-  chunk's world sizes; look up one world size per request.
+  its prefix. ``model_name`` is required. Without a ``world_size`` each hash
+  resolves at every world size the directory holds its chunk at; a chunk
+  stored nowhere then has no results. At most 10,000 hashes, and a repeated
+  hash counts once.
 
 In the tokens form, ``world_size`` defaults to ``1``. A key's ``kv_rank`` packs its world size and ranks
 (``world_size << 24 | global_rank << 16 | local_world_size << 8 |
@@ -1205,8 +1203,8 @@ below.
       ]
     }
 
-**Request body** (chunk-hash form; omit ``world_size`` to match every world
-size):
+**Request body** (chunk-hash form; omit ``world_size`` to resolve at each
+world size the chunk is stored at):
 
 .. code-block:: json
 
@@ -1260,9 +1258,9 @@ namespace. Tag names must be nonempty strings and values must be strings.
 - ``400``: the token sequence exceeds the per-request cap, or a resolution
   parameter is invalid (e.g. ``model_name`` contains ``@``).
 - ``422``: not exactly one form supplied, ``model_name`` missing with
-  ``token_ids`` or ``chunk_hashes``, ``world_size`` missing with
-  ``chunk_hashes`` or below 1, more than 10,000 hashes, or a key or hash is
-  malformed (e.g. not hex, or an empty hash).
+  ``token_ids`` or ``chunk_hashes``, a ``world_size`` below 1, more than
+  10,000 hashes, or a key or hash is malformed (e.g. not hex, or an empty
+  hash).
 
 **Examples:**
 
@@ -1345,9 +1343,11 @@ server. Supply exactly one of ``keys`` / ``token_ids`` / ``chunk_hashes``.
        target's L1 buffers.
    * - ``world_size``
      - int
-     - Tokens and chunk-hash forms, required. World size (``>= 1``) selecting
-       the KV layout and the per-rank fan-out (``1`` for a single-GPU, TP=1
-       deployment).
+     - Tokens form, required. World size (``>= 1``) selecting the KV layout
+       and the per-rank fan-out (``1`` for a single-GPU, TP=1 deployment).
+       Chunk-hash form, optional: when omitted, the coordinator uses the
+       world size the target stored these chunks at, and answers ``422`` if
+       the target holds them at none or at more than one.
    * - ``token_ids``
      - list[int]
      - Tokens form. Prompt tokens whose complete ``chunk_size`` chunks are
@@ -1386,11 +1386,12 @@ submitted to warm (keys and chunk-hash forms: the distinct chunks named).
 - ``404``: unknown ``instance_id`` (not registered).
 - ``502``: the target server was unreachable or rejected the submit.
 - ``422``: request body fails field-level validation, supplies not exactly one
-  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` or
-  ``world_size`` in the tokens or chunk-hash form, carries more than 10,000
-  keys or hashes, has a hash that is empty or not hex, or has keys that disagree on
-  model, world size, ``cache_salt`` or ``tags`` (or whose ``kv_rank`` packs no
-  world size).
+  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` in the
+  tokens or chunk-hash form or ``world_size`` in the tokens form, names chunk
+  hashes without a ``world_size`` that the target stored at none or more than
+  one world size, carries more than 10,000 keys or hashes, has a hash that is
+  empty or not hex, or has keys that disagree on model, world size,
+  ``cache_salt`` or ``tags`` (or whose ``kv_rank`` packs no world size).
 
 .. note::
 
@@ -1520,9 +1521,11 @@ supply exactly one:
   "world_size": ..., "cache_salt": ..., "tags": ...}``: pin the chunks these
   hashes name (a key's ``chunk_hash_hex``), with the setup that stores them
   stated once rather than per key. Each hash acts exactly as a key of that
-  setup would. ``world_size`` is required; to pin a chunk in several world
-  sizes, send one request per world size (``GET /directory/chunks`` lists
-  them).
+  setup would. Without a ``world_size`` a hash is pinned in each world size
+  its chunk is stored at now, as one request per world size would pin it: a
+  world size stored later is not covered, and a chunk stored nowhere pins
+  nothing. An unpin without a world size releases one pin in each world size
+  stored at that time.
 
 Local resolution requires the coordinator's ``chunk_size`` and
 ``hash_algorithm`` (see `Configuration`_) to match the MP servers' ``--chunk-size``
@@ -1572,8 +1575,9 @@ Pin keys in the L2 eviction plan.
        when resolving keys.
    * - ``world_size``
      - int
-     - Tokens and chunk-hash forms, required (``>= 1``). World size
-       selecting the per-rank fan-out.
+     - Tokens form, required (``>= 1``). World size selecting the per-rank
+       fan-out. Chunk-hash form, optional: omitted means each world size the
+       chunk is stored at.
    * - ``cache_salt``
      - string
      - Tokens and chunk-hash forms. Optional (default ``""``). Per-tenant
@@ -1603,8 +1607,8 @@ delete and prefetch count chunks.
 - ``400``: ``token_ids`` exceeds the per-request cap, or ``cache_salt`` violates
   its invariants.
 - ``422``: request body fails field-level validation, supplies not exactly one
-  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` or
-  ``world_size`` in the tokens or chunk-hash form, carries
+  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` in the
+  tokens or chunk-hash form or ``world_size`` in the tokens form, carries
   more than 10,000 keys or hashes, has an undecodable key or hash, or has a
   key whose ``kv_rank`` packs no world size (such as ``0``).
 - ``503``: the metadata file (``--metadata-path``) could not be written; the
@@ -1770,7 +1774,9 @@ anyway (L1 read/write locks on the node and the coordinator's L2 pin set).
 forms: the distinct chunks named). A key or hash names its chunk: it is expanded to every copy the
 coordinator's directory holds of that chunk in the key's parallel setup -- every
 object group and every kv rank of the same world size -- so any one of the
-chunk's keys removes the whole chunk, not one rank's share. If any copy is
+chunk's keys removes the whole chunk, not one rank's share. Chunk hashes
+without a ``world_size`` are expanded at each world size the chunk is stored
+at. If any copy is
 pinned, a non-force delete holds back every copy. The expanded keys are sent to
 the server in batches of at most 10,000, the most it accepts per request.
 ``affected`` and
@@ -1786,8 +1792,8 @@ sequence returns ``status`` ``"noop"``.
 - ``200``: deleted (or a ``noop``).
 - ``404``: no server is registered under ``instance_id``.
 - ``422``: request body fails field-level validation, supplies not exactly one
-  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` or
-  ``world_size`` in the tokens or chunk-hash form, carries
+  of ``keys`` / ``token_ids`` / ``chunk_hashes``, omits ``model_name`` in the
+  tokens or chunk-hash form or ``world_size`` in the tokens form, carries
   more than 10,000 keys or hashes, or has a key whose ``kv_rank`` packs no
   world size (such as ``0``).
 - ``502``: the target server was unreachable or rejected a batch. Earlier

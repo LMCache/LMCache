@@ -10,6 +10,7 @@ directory is written by the cache-event stream, which arrives on
 """
 
 # Standard
+from typing import cast
 import asyncio
 
 # Third Party
@@ -40,6 +41,7 @@ from lmcache.v1.mp_coordinator.views.key_directory import (
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     resolve_chunk_object_keys,
+    resolve_chunk_object_keys_by_world_size,
     resolve_object_keys,
 )
 
@@ -59,7 +61,8 @@ async def lookup_placements(
     request's full sequence from position 0; trailing incomplete chunks
     are ignored. The chunk-hash form expands each named chunk the same
     way, so a chunk in the middle of a prompt is reached without its
-    prefix. Both then reach every object group the directory holds.
+    prefix; without a world size, at each world size the directory holds
+    the chunk at. Both then reach every object group the directory holds.
 
     Args:
         body: The keys to resolve, or the token sequence or chunk hashes
@@ -83,11 +86,25 @@ async def lookup_placements(
         chunks = len(obj_keys)
     else:
         try:
-            if body.chunk_hashes:
+            if body.chunk_hashes and body.world_size is None:
+                obj_keys = resolve_chunk_object_keys_by_world_size(
+                    directory.get_stored_world_sizes(
+                        body.chunk_hashes,
+                        body.model_name,
+                        body.cache_salt,
+                        body.tags,
+                    ),
+                    body.model_name,
+                    body.cache_salt,
+                    tags=body.tags,
+                )
+                chunks = len(set(body.chunk_hashes))
+            elif body.chunk_hashes:
                 obj_keys, chunks = resolve_chunk_object_keys(
                     body.chunk_hashes,
                     body.model_name,
-                    body.world_size,
+                    # The branch above takes chunk hashes without one.
+                    cast(int, body.world_size),
                     body.cache_salt,
                     tags=body.tags,
                 )
@@ -95,7 +112,8 @@ async def lookup_placements(
                 obj_keys, chunks = resolve_object_keys(
                     token_hasher=ctx.token_hasher,
                     model_name=body.model_name,
-                    world_size=body.world_size,
+                    # The tokens form defaults to a single-GPU setup.
+                    world_size=body.world_size or 1,
                     token_ids=body.token_ids,
                     cache_salt=body.cache_salt,
                     tags=body.tags,

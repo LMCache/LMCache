@@ -370,14 +370,6 @@ def test_pin_by_keys_pins_only_the_named_mid_prompt_chunk():
             {"chunk_hashes": ["aa"], "world_size": 1}, id="chunk-hashes-without-model"
         ),
         pytest.param(
-            {"chunk_hashes": ["aa"], "model_name": "m"},
-            id="chunk-hashes-without-world-size",
-        ),
-        pytest.param(
-            {"chunk_hashes": ["aa"], "model_name": "m", "world_size": None},
-            id="chunk-hashes-with-null-world-size",
-        ),
-        pytest.param(
             {"chunk_hashes": ["aa"], "model_name": "m", "world_size": 0},
             id="chunk-hashes-with-zero-world-size",
         ),
@@ -407,11 +399,12 @@ def test_key_controls_reject_request_without_exactly_one_form(
     method: str, path: str, body: dict | str
 ):
     """Pin, delete and prefetch bodies carry exactly one of keys / token_ids /
-    chunk_hashes; the tokens and chunk-hash forms need model_name and a
-    world_size of at least 1 -- a defaulted one would resolve another parallel
-    setup's keys and report success -- each hash is non-empty hex, each key's
-    kv_rank packs a world size, and the keys and chunk-hash forms are capped
-    at MAX_KEYS_PER_REQUEST. Anything else is a 422."""
+    chunk_hashes; the tokens and chunk-hash forms need model_name, the tokens
+    form a world_size -- a defaulted one would resolve another parallel
+    setup's keys and report success -- and a world_size given is at least 1;
+    each hash is non-empty hex, each key's kv_rank packs a world size, and the
+    keys and chunk-hash forms are capped at MAX_KEYS_PER_REQUEST. Anything
+    else is a 422."""
     with _pin_client() as client:
         key = _wire_key(_resolve(client.app.state.ctx)[0])
         if body == "both-forms":
@@ -836,11 +829,11 @@ def _keys_in_groups(ctx, tokens=TOKENS, salt="alice", groups=GROUPS):
     return [replace(key, object_group_id=g) for g in groups for key in keys]
 
 
-def _store(ctx, keys, tier=Tier.L2, first_seq=1):
+def _store(ctx, keys, tier=Tier.L2, first_seq=1, instance_id="mp-1"):
     for seq, key in enumerate(keys, start=first_seq):
         ctx.event_gate.ingest(
             CacheEventBatch(
-                instance_id="mp-1",
+                instance_id=instance_id,
                 incarnation=1,
                 seq=seq,
                 event_type=CacheEventType.STORE,
@@ -1108,6 +1101,162 @@ def test_a_delete_by_chunk_hash_reaches_only_that_chunk_of_the_named_setup():
             for k in tp2_in_groups
             if k.chunk_hash == second
         }
+
+
+def _stored_in_two_setups(ctx) -> tuple[list[ObjectKey], list[ObjectKey]]:
+    """Store TOKENS at TP=1 and TP=2 (two object groups each) on mp-1; return
+    the stored keys and the copies of the second chunk among them."""
+    tp1, _ = resolve_object_keys(ctx.token_hasher, "m", 1, TOKENS, "alice")
+    tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+    stored = [
+        replace(k, identity=replace(k.identity, object_group_id=g))
+        for g in (0, 1)
+        for k in tp1 + tp2
+    ]
+    _store(ctx, stored)
+    second = tp1[1].chunk_hash
+    return stored, [k for k in stored if k.chunk_hash == second]
+
+
+def _no_world_size_body(chunk_hash: bytes, **extra) -> dict:
+    """A chunk-hash body that names no world size."""
+    return {
+        "chunk_hashes": [chunk_hash.hex()],
+        "model_name": "m",
+        "cache_salt": "alice",
+        **extra,
+    }
+
+
+def test_a_chunk_hash_pin_without_a_world_size_pins_each_stored_world_size():
+    """Without a world size the hash is pinned in each world size its chunk
+    is stored at, as one pin per world size would be: eviction and a
+    non-force delete keep every copy, and an unpin the same way releases
+    them."""
+    deletes: list = []
+    with _registered_delete_client(deletes) as client:
+        ctx = client.app.state.ctx
+        eviction = ctx.controllers.get(FleetEvictionController)
+        client.put("/quota/config", json={"default_limit_gb": 0})
+        stored, second_chunk = _stored_in_two_setups(ctx)
+        body = _no_world_size_body(second_chunk[0].chunk_hash)
+
+        pinned = client.post("/cache/pins", json=body)
+
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json() == {"requested": 1, "affected": 3, "status": "pinned"}
+        assert set(eviction.compute_eviction_plan()["alice"]) == set(stored) - set(
+            second_chunk
+        )
+        held = client.post(
+            "/cache/delete", json={**body, "instance_id": "mp-1", "tier": "l2"}
+        )
+        assert held.json()["skipped"] == len(second_chunk)
+        assert deletes == []
+
+        unpinned = client.request("DELETE", "/cache/pins", json=body)
+
+        assert unpinned.json() == {"requested": 1, "affected": 3, "status": "unpinned"}
+        assert set(eviction.compute_eviction_plan()["alice"]) == set(stored)
+
+
+def test_a_chunk_hash_pin_without_a_world_size_of_a_chunk_stored_nowhere_pins_nothing():
+    """With no stored copy there is no world size to pin in."""
+    with _pin_client() as client:
+        resp = client.post("/cache/pins", json=_no_world_size_body(b"\x01" * 8))
+
+        assert resp.json() == {"requested": 1, "affected": 0, "status": "pinned"}
+        assert client.get("/cache/pins").json() == {"total": 0, "pins": []}
+
+
+def test_a_delete_by_chunk_hash_without_a_world_size_reaches_each_stored_world_size():
+    deletes: list = []
+    with _registered_delete_client(deletes) as client:
+        ctx = client.app.state.ctx
+        _, second_chunk = _stored_in_two_setups(ctx)
+        body = _no_world_size_body(
+            second_chunk[0].chunk_hash, instance_id="mp-1", tier="l2"
+        )
+
+        resp = client.post("/cache/delete", json=body)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["requested"] == 1
+        [call] = deletes
+        assert sorted(
+            (k["kv_rank"], k["object_group_id"]) for k in call["keys"]
+        ) == sorted((k.kv_rank, k.object_group_id) for k in second_chunk)
+
+
+def _prefetch_without_world_size(
+    world_sizes_on_target: tuple[int, ...], other_instance: bool = False
+) -> tuple[httpx.Response, list[dict]]:
+    """Store TOKENS on the prefetch target mp-1 at each of
+    ``world_sizes_on_target`` (or on mp-2 alone when ``other_instance``), then
+    prefetch the second chunk on mp-1 by hash with no world size."""
+    forwarded: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(
+            202, json={"request_id": "abc", "chunks": 1, "status": "submitted"}
+        )
+
+    with _pin_client() as client:
+        ctx = client.app.state.ctx
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        seq = 1
+        for world_size in world_sizes_on_target:
+            keys, _ = resolve_object_keys(
+                ctx.token_hasher, "m", world_size, TOKENS, "alice"
+            )
+            seq = _store(
+                ctx,
+                keys,
+                first_seq=seq,
+                instance_id="mp-2" if other_instance else "mp-1",
+            )
+        second = keys[-1].chunk_hash
+        resp = client.post(
+            "/cache/prefetches",
+            json=_no_world_size_body(second, instance_id="mp-1"),
+        )
+    return resp, forwarded
+
+
+def test_a_prefetch_by_chunk_hash_without_a_world_size_uses_the_targets_one():
+    """The target stored the chunk at one world size, so it has that layout:
+    the prefetch goes out as that world size's rank-0 key."""
+    resp, forwarded = _prefetch_without_world_size((2,))
+
+    assert resp.status_code == 200, resp.text
+    [sent] = forwarded
+    assert [k["kv_rank"] for k in sent["keys"]] == [ObjectKey.ComputeKVRank(2, 0, 2, 0)]
+
+
+@pytest.mark.parametrize(
+    "world_sizes, other_instance",
+    [
+        pytest.param((1, 2), False, id="target-holds-two-world-sizes"),
+        pytest.param((2,), True, id="only-another-instance-holds-it"),
+    ],
+)
+def test_a_prefetch_by_chunk_hash_without_a_world_size_needs_exactly_one(
+    world_sizes, other_instance
+):
+    """A prefetch warms one layout; without exactly one world size the
+    target stored the chunks at, the caller must name it."""
+    resp, forwarded = _prefetch_without_world_size(world_sizes, other_instance)
+
+    assert resp.status_code == 422, resp.text
+    assert "world_size" in resp.json()["detail"]
+    assert forwarded == []
 
 
 def test_prefetch_by_chunk_hash_forwards_each_chunk_once_as_a_key():

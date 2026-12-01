@@ -221,6 +221,16 @@ reach the rest without the coordinator knowing how many groups there are:
   world size, including copies not stored yet, so neither eviction nor a
   delete can take part of a pinned chunk.
 
+Chunk hashes sent without a world size use `get_stored_world_sizes`, which
+groups the hashes by the world sizes the chunk-hash index holds their
+chunks at (optionally only copies one instance reported). Lookup, pin,
+unpin and delete then resolve each group at its world size
+(`resolve_chunk_object_keys_by_world_size`), exactly as one request per
+world size would; the pin table needs nothing new, but a pin taken this
+way covers only the world sizes stored at the time. A prefetch warms one
+layout, so it uses the world size of the target's own copies and needs
+the caller's choice when there is not exactly one.
+
 Blend matching also omits `object_group_id` from its fleet namespace. After a
 content match, the serving Blend instance expands the chunk into the object
 groups selected by its per-leg read set (see
@@ -242,8 +252,8 @@ since key identity includes them — and the sequence must be the
 request's whole prefix, since chunk hashes are prefix-chained), or
 `chunk_hashes` (the same fan-out and group expansion for chunks named by
 hash, so a mid-prompt chunk resolves without its prefix; `model_name`
-required; without a `world_size` a hash resolves to every stored copy of its
-chunk, whatever the world size, through `get_stored_keys_of_chunks`). One
+required; without a `world_size` a hash resolves at each world size its
+chunk is stored at). One
 result per resolved key, request order, with placements, token ids,
 and `access_count`. Unknown keys get empty lists and `0`.
 Position-independent token matching arrives with the content index
@@ -272,8 +282,7 @@ directory, so `list_chunks` groups every matching key before cutting the
 page and returns each chunk as `{key: placements}`, like `list_keys`;
 the endpoint shapes the row, reading tokens and access counts through
 `get_token_ids` / `get_access_counts` as `/directory/keys` does. Pages
-hold whole chunks, and each row's hash and world sizes feed the
-`chunk_hashes` form, one request per world size.
+hold whole chunks, and each row's hash feeds the `chunk_hashes` form.
 - `GET /directory/stats` — key/placement counts, per-tier placement counts and
 reported logical bytes, per-instance L1 key counts (the fencing index), and the
 blend-index counts; per-key L2 detail lives on the keys listing endpoint.

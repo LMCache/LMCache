@@ -450,11 +450,12 @@ class DirectoryLookupRequest(BaseModel):
       prefix-chained, so this must be the request's **full** token
       sequence from position 0; a mid-request slice resolves to
       different keys. Trailing incomplete chunks are ignored.
-    * ``chunk_hashes`` (with ``model_name`` and ``world_size``) — resolve
-      chunks named by hash exactly as the tokens form resolves the chunks
-      it hashes, so a chunk in the middle of a prompt is reached without
-      its prefix. At most ``MAX_KEYS_PER_REQUEST`` hashes; a repeated hash
-      counts once.
+    * ``chunk_hashes`` (with ``model_name``) — resolve chunks named by hash
+      exactly as the tokens form resolves the chunks it hashes, so a chunk
+      in the middle of a prompt is reached without its prefix. Without a
+      ``world_size`` each hash resolves at every world size the directory
+      holds its chunk at. At most ``MAX_KEYS_PER_REQUEST`` hashes; a
+      repeated hash counts once.
 
     Attributes:
         keys: The keys to resolve (keys form).
@@ -463,8 +464,8 @@ class DirectoryLookupRequest(BaseModel):
         model_name: Model whose rank fan-out to use (tokens and chunk-hash
             forms).
         world_size: World size selecting the per-rank fan-out (tokens and
-            chunk-hash forms; defaults to ``1`` in the tokens form, required
-            in the chunk-hash form).
+            chunk-hash forms). ``None``: ``1`` in the tokens form, every
+            stored world size in the chunk-hash form.
         cache_salt: Per-tenant isolation salt applied to produced keys
             (tokens and chunk-hash forms).
         tags: Matching tags supplied when the content was stored (tokens and
@@ -477,7 +478,7 @@ class DirectoryLookupRequest(BaseModel):
         default_factory=list, max_length=MAX_KEYS_PER_REQUEST
     )
     model_name: str = ""
-    world_size: int = Field(default=1, ge=1)
+    world_size: int | None = Field(default=None, ge=1)
     cache_salt: str = ""
     tags: MatchingTags = Field(default_factory=dict)
 
@@ -508,16 +509,13 @@ class DirectoryLookupRequest(BaseModel):
 
         Raises:
             ValueError: If not exactly one of ``keys`` / ``token_ids`` /
-                ``chunk_hashes`` is supplied, the tokens or chunk-hash form
-                omits ``model_name``, or the chunk-hash form omits
-                ``world_size``.
+                ``chunk_hashes`` is supplied, or the tokens or chunk-hash
+                form omits ``model_name``.
         """
         _require_one_form(self.keys, self.token_ids, self.chunk_hashes)
         if (self.token_ids or self.chunk_hashes) and not self.model_name:
             form = "token_ids" if self.token_ids else "chunk_hashes"
             raise ValueError(f"'model_name' is required with '{form}'")
-        if self.chunk_hashes and "world_size" not in self.model_fields_set:
-            raise ValueError("'world_size' is required with 'chunk_hashes'")
         return self
 
 
@@ -548,12 +546,15 @@ class CacheContentRequest(BaseModel):
       another parallel setup's keys, and the request would report success
       having touched nothing.
 
-    * ``chunk_hashes`` (with ``model_name`` and ``world_size``) — name chunks
-      by hash, in the hex form the directory and chunk listings return, with
-      the setup that stores them stated once rather than per key. Like the
-      keys form it reaches a chunk in the middle of a prompt, and each hash
-      names its whole chunk exactly as a key of that setup does. At most
-      ``MAX_KEYS_PER_REQUEST`` hashes; a repeated hash counts once.
+    * ``chunk_hashes`` (with ``model_name``) — name chunks by hash, in the
+      hex form the directory and chunk listings return, with the setup that
+      stores them stated once rather than per key. Like the keys form it
+      reaches a chunk in the middle of a prompt, and each hash names its
+      whole chunk exactly as a key of that setup does. Without a
+      ``world_size`` the request acts at each world size the directory holds
+      the chunk at (a prefetch: the one world size the target stored the
+      chunks at). At most ``MAX_KEYS_PER_REQUEST`` hashes; a repeated hash
+      counts once.
 
     Attributes:
         keys: Keys naming the chunks (keys form).
@@ -561,8 +562,9 @@ class CacheContentRequest(BaseModel):
         chunk_hashes: Chunk hashes, hex-encoded on the wire (chunk-hash form).
         model_name: Model whose rank fan-out to use (tokens and chunk-hash
             forms).
-        world_size: World size selecting the per-rank fan-out (tokens and
-            chunk-hash forms, required in both).
+        world_size: World size selecting the per-rank fan-out: required in
+            the tokens form; in the chunk-hash form, ``None`` means each
+            stored world size.
         cache_salt: Per-tenant isolation salt applied to produced keys
             (tokens and chunk-hash forms).
         tags: Matching tags supplied when the content was stored (tokens and
@@ -575,7 +577,7 @@ class CacheContentRequest(BaseModel):
         default_factory=list, max_length=MAX_KEYS_PER_REQUEST
     )
     model_name: str = ""
-    world_size: int = Field(default=1, ge=1)
+    world_size: int | None = Field(default=None, ge=1)
     cache_salt: str = ""
     tags: MatchingTags = Field(default_factory=dict)
 
@@ -619,19 +621,18 @@ class CacheContentRequest(BaseModel):
 
         Raises:
             ValueError: If not exactly one of ``keys`` / ``token_ids`` /
-                ``chunk_hashes`` is supplied, or the tokens or chunk-hash
-                form omits ``model_name`` or ``world_size``.
+                ``chunk_hashes`` is supplied, the tokens or chunk-hash form
+                omits ``model_name``, or the tokens form omits
+                ``world_size``.
         """
         _require_one_form(self.keys, self.token_ids, self.chunk_hashes)
-        if self.token_ids or self.chunk_hashes:
+        if (self.token_ids or self.chunk_hashes) and not self.model_name:
             form = "token_ids" if self.token_ids else "chunk_hashes"
-            if not self.model_name:
-                raise ValueError(f"'model_name' is required with '{form}'")
-            # A defaulted world size would resolve another parallel setup's
-            # keys, and the request would report success having touched
-            # nothing.
-            if "world_size" not in self.model_fields_set:
-                raise ValueError(f"'world_size' is required with '{form}'")
+            raise ValueError(f"'model_name' is required with '{form}'")
+        # A defaulted world size would resolve another parallel setup's keys,
+        # and the request would report success having touched nothing.
+        if self.token_ids and self.world_size is None:
+            raise ValueError("'world_size' is required with 'token_ids'")
         return self
 
 
