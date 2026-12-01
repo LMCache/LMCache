@@ -3,7 +3,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -59,18 +59,30 @@ def decode_key(record):
 
 
 @dataclass
+class RetainedLayerMappings:
+    """Independent CUDA mapping leases shared by entries from the one source."""
+
+    leases: list = field(default_factory=list)
+    views: list = field(default_factory=list)
+    metadata: list = field(default_factory=list)
+    block_capacity: int = 0
+
+
+@dataclass
 class RetainedEntry:
     key: ObjectKey
     index: int
     generation: int
     blocks: tuple
-    leases: list
-    views: list
-    layers: list
+    mappings: RetainedLayerMappings
     nbytes: int = 36 * 1024 * 1024
 
+    @property
+    def layers(self):
+        return self.mappings.metadata
+
     def planes(self, layer):
-        return self.views[layer]
+        return self.mappings.views[layer]
 
     def descriptor(self):
         return dict(
@@ -90,7 +102,7 @@ def hash_entry(entry):
 
     digest = hashlib.sha256()
     size = 0
-    for layer in range(len(entry.views)):
+    for layer in range(len(entry.layers)):
         planes = entry.planes(layer)
         for plane in planes.unbind(0):
             data = plane[list(entry.blocks)].contiguous().view(torch.uint8).cpu()
@@ -225,27 +237,39 @@ class RetainedStore:
                 )
                 self.cv.notify_all()
 
-    def release(self, entry):
-        entry.views.clear()
-        while entry.leases:
-            lease = entry.leases[-1]
+    def release_mappings(self, mappings, key):
+        mappings.views.clear()
+        while mappings.leases:
+            lease = mappings.leases[-1]
             identity = dict(creation_id=lease.creation_id, export_id=lease.export_id)
             lease.close()
-            entry.leases.pop()
-            self.event("lease_release_returned", key=encode_key(entry.key), **identity)
+            mappings.leases.pop()
+            self.event("lease_release_returned", key=encode_key(key), **identity)
 
     def capture(self, key, index, instance, ctx, blocks):
         wrappers = ctx._kv_wrappers
         tensors = ctx.kv_tensors
         if len(wrappers) != 36 or len(tensors) != 36 or len(set(blocks)) != 16:
             raise ValueError("expected 36 registered layers and 16 distinct blocks")
-        entry = RetainedEntry(key, index, instance, tuple(blocks), [], [], [])
+        if min(blocks) <= 0:
+            raise ValueError("invalid source block")
+        # publish holds cv and accepts chunks from a single source registration.
+        # Only committed entries keep the independent mappings alive.
+        if self.entries:
+            owner = next(iter(self.entries.values()))
+            if owner.generation != instance:
+                raise ValueError("retained mappings belong to a different registration")
+            if max(blocks) >= owner.mappings.block_capacity:
+                raise ValueError("invalid source block")
+            return RetainedEntry(key, index, instance, tuple(blocks), owner.mappings)
+
+        mappings = RetainedLayerMappings()
         try:
             for layer, (wrapper, normalized) in enumerate(
                 zip(wrappers, tensors, strict=True)
             ):
                 lease = wrapper.acquire_mapping_lease()
-                entry.leases.append(lease)
+                mappings.leases.append(lease)
                 raw = lease.tensor
                 if (
                     raw.data_ptr() != normalized.data_ptr()
@@ -256,9 +280,7 @@ class RetainedStore:
                     )
                 normalized_alias = raw.as_strided(normalized.shape, normalized.stride())
                 planes = canonical_planes(normalized_alias, ctx.get_engine_kv_format(0))
-                if min(blocks) <= 0 or max(blocks) >= planes.size(1):
-                    raise ValueError("invalid source block")
-                entry.views.append(planes)
+                mappings.views.append(planes)
                 meta = dict(
                     layer=layer,
                     creation_id=lease.creation_id,
@@ -269,11 +291,14 @@ class RetainedStore:
                     strides=list(planes.stride()),
                     dtype=str(planes.dtype),
                 )
-                entry.layers.append(meta)
+                mappings.metadata.append(meta)
                 self.event("lease_acquired", key=encode_key(key), **meta)
-            return entry
+            mappings.block_capacity = min(view.size(1) for view in mappings.views)
+            if max(blocks) >= mappings.block_capacity:
+                raise ValueError("invalid source block")
+            return RetainedEntry(key, index, instance, tuple(blocks), mappings)
         except BaseException:
-            self.release(entry)
+            self.release_mappings(mappings, key)
             raise
 
     def publish(
@@ -432,7 +457,10 @@ class RetainedStore:
                 for key in keys:
                     entry = self.entries.get(key)
                     if entry is not None:
-                        self.release(entry)
+                        # Key removal and publication both hold cv. The reader
+                        # drain above makes the last removal safe to unmap.
+                        if len(self.entries) == 1:
+                            self.release_mappings(entry.mappings, key)
                         del self.entries[key], self.chunks[entry.index]
                     self.dropping.discard(key)
                 self.event("drop_complete", keys=[encode_key(k) for k in keys])
