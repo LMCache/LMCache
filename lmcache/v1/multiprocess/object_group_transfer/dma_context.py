@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DMAContext: runs one engine's retrieve steps and says when their kernels
-are queued. The base class is the on-stream default; an off-stream engine
-overrides run_step and flush.
-"""
+"""DMAContext: runs one engine's retrieve steps."""
 
 # Standard
 from dataclasses import replace
@@ -21,11 +18,7 @@ import lmcache.lmcache_native as lmcache_native
 
 
 class DMAEngine(Protocol):
-    """What every transfer engine implements.
-
-    An engine only moves bytes between objects and staging regions; it
-    knows nothing about chunks, block ids or kernels.
-    """
+    """A transfer engine: moves bytes between objects and staging regions."""
 
     def stage(
         self,
@@ -44,15 +37,13 @@ class DMAEngine(Protocol):
 
 
 class DMAContext:
-    """Runs one engine's retrieve steps. On-stream default: each step is
-    staged and its kernels queued at once, so flush has nothing pending.
-    """
+    """Runs one engine's retrieve steps. The base class is on-stream."""
 
     def __init__(self, engine: DMAEngine, staging: Staging) -> None:
         """
         Args:
-            engine: Moves the bytes of this context's objects.
-            staging: Where the steps are staged.
+            engine: Stages the objects.
+            staging: Where steps are staged.
         """
         self._engine = engine
         self._staging = staging
@@ -61,10 +52,10 @@ class DMAContext:
         """Stage the step's objects, then queue its kernels.
 
         Args:
-            step: A step whose objects are all of this context's engine.
+            step: A step of this engine's objects.
 
         Raises:
-            ValueError: If a host-memory object and its region differ in size.
+            ValueError: If an object and its region differ in size.
         """
         self._engine.stage(
             step.memory_objs,
@@ -74,23 +65,17 @@ class DMAContext:
         step.launch(self._staging, step.block_ids)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Report when the kernels of the steps run so far are queued.
-
-        Called once per retrieve, after its last transfer.
+        """Report when every step's kernels are queued; once per retrieve.
 
         Args:
-            on_done: Called once, on the calling thread: True when the last
-                kernels are queued, False if a step could not be staged.
+            on_done: Called once: True if all were queued.
         """
         on_done(True)
 
 
 class KeptSteps:
-    """Steps a context keeps until its flush.
-
-    Each gets a copy of its block ids, because the next transfer restages
-    their buffer. Steps passing the same block_ids list share one copy.
-    """
+    """Steps kept until a flush, each with a copy of its block ids: the
+    next transfer restages their buffer."""
 
     def __init__(self) -> None:
         self._steps: list[TransferStep] = []
@@ -98,10 +83,10 @@ class KeptSteps:
         self._block_id_copy: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
 
     def keep(self, step: TransferStep) -> None:
-        """Keep a step that was neither staged nor launched.
+        """Keep a step.
 
         Args:
-            step: The step.
+            step: A step not yet staged or launched.
         """
         copied = self._block_id_copy
         if copied is None or copied[0] is not step.block_ids:
@@ -110,10 +95,10 @@ class KeptSteps:
         self._steps.append(replace(step, block_ids=copied[1]))
 
     def take(self) -> list[TransferStep]:
-        """Return the kept steps in order and forget them.
+        """Return the kept steps and forget them.
 
         Returns:
-            The steps, with the copied block ids.
+            The steps, in order.
         """
         steps, self._steps = self._steps, []
         self._block_id_copy = None

@@ -100,7 +100,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, Callable[[DMAEngine, Staging], DMAContex
     TransferEngine.NVME_DMA: DMAContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
-"""What makes each engine's context, from its engine and staging."""
+"""Builds each engine's context."""
 
 
 def run_step(
@@ -108,18 +108,17 @@ def run_step(
 ) -> None:
     """Run one retrieve step with its engine's context.
 
-    Inside retrieve_transfer the context is the retrieve's, flushed by
-    when_queued. Outside, the step gets its own context, flushed at once.
+    Outside retrieve_transfer the context is flushed at once.
 
     Args:
-        engine: The engine of every object of the step.
-        cache_context: The retrieve's context, used as the staging.
+        engine: The engine of the step's objects.
+        cache_context: The cache context; also the staging.
         step: The step.
 
     Raises:
-        ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: Outside retrieve_transfer, if the step's
-            kernels are not queued on return.
+        ValueError: If an object and its region differ in size.
+        NotImplementedError: Outside retrieve_transfer, if the kernels
+            are not queued on return.
     """
 
     def create() -> DMAContext:

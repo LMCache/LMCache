@@ -55,34 +55,30 @@ class NicDmaEngine:
 
 
 class NicDmaContext(DMAContext):
-    """Placeholder off-stream context for objects a peer owns.
-
-    Steps are kept for one batched read at the flush; until that exists,
-    the flush fails the retrieve.
-    """
+    """Off-stream placeholder: keeps the steps and fails at the flush."""
 
     def __init__(self, engine: DMAEngine, staging: Staging) -> None:
         """
         Args:
-            engine: Moves the bytes of objects a peer owns.
-            staging: Where the steps are staged.
+            engine: Stages the objects.
+            staging: Where steps are staged.
         """
         super().__init__(engine, staging)
         self._kept = KeptSteps()
 
     def run_step(self, step: TransferStep) -> None:
-        """Keep the step; nothing is staged or queued.
+        """Keep the step.
 
         Args:
-            step: A step whose objects a peer owns.
+            step: A step of objects a peer owns.
         """
         self._kept.keep(step)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Drop the kept steps and report that they were not queued.
+        """Drop the kept steps and report failure.
 
         Args:
-            on_done: Called now with False.
+            on_done: Called with False.
         """
         logger.error(
             "Cannot retrieve: the NIC DMA engine is not implemented, so %d "

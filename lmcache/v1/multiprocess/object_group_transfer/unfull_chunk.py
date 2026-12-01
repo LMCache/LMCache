@@ -181,7 +181,7 @@ def get_unfull_chunk_staging_buffer(
     Args:
         cache_context: The GPU cache context containing the KV cache information.
         object_group_id: Index of the object group being copied.
-        staging: Where the object is staged; the context's own buffer if None.
+        staging: Where the object is staged; default: the cache context.
 
     Returns:
         The object group's first (batch, object-group) slot when no kernel

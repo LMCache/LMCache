@@ -1,20 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Retrieve steps and when their kernels run.
+"""Retrieve steps: one staged copy plus the kernels that follow it.
 
-A retrieve copies chunks into a staging buffer, then runs kernels that move
-them into the paged KV cache. One copy with its kernels is a
-:class:`TransferStep`.
-
-When the kernels can be queued depends on how the bytes reach the staging:
-
-- **On-stream**: the copy is queued on the GPU stream, so the kernels are
-  queued right behind it.
-- **Off-stream**: the bytes arrive in GPU memory outside the stream, so the
-  kernels wait until the bytes landed.
-
-Each engine's DMAContext (dma_context.py) decides which. A caller
-does not tell the two apart: it runs its transfers inside
-:func:`retrieve_transfer` and gets one callback when everything is queued.
+On-stream: the copy is queued on the GPU stream, the kernels right behind.
+Off-stream: the bytes arrive outside the stream, so the kernels wait.
+Each engine's DMAContext decides which.
 """
 
 # Standard
@@ -36,10 +25,7 @@ if TYPE_CHECKING:
 
 
 class Staging(Protocol):
-    """The buffer a step is staged in; chunk i of the step is in slot i.
-
-    A cache context is one; an off-stream engine may use a view of its own.
-    """
+    """Where a step is staged; chunk i is in slot i. A cache context is one."""
 
     def get_temp_object_group_buffer(
         self, batch_idx: int, object_group_idx: int
@@ -63,12 +49,12 @@ class TransferStep:
     """One retrieve step: objects to stage and the kernels that follow.
 
     Attributes:
-        memory_objs: The objects to stage, in chunk order; all of one engine.
-        block_ids: The block ids the kernels use.
-        targets: staging -> regions: where each object lands.
-        launch: (staging, block_ids) -> None: queues the kernels.
-        skipped: Leading chunks the kernels skip; they need no slot.
-        spans_slots: The object may run past its slot into the next ones.
+        memory_objs: Objects to stage, in chunk order; all of one engine.
+        block_ids: Block ids for the kernels.
+        targets: staging -> one region per object.
+        launch: (staging, block_ids) -> queues the kernels.
+        skipped: Leading chunks the kernels skip.
+        spans_slots: The object may run past its slot.
     """
 
     memory_objs: Sequence[MemoryObj]
@@ -92,25 +78,22 @@ class RetrieveTransfer:
 
         Args:
             engine: The engine kind.
-            create: Makes the context on the first call for that engine.
+            create: Makes the context on first use.
 
         Returns:
-            The same context on every call for that engine.
+            The context, the same on every call.
         """
         if engine not in self._contexts:
             self._contexts[engine] = create()
         return self._contexts[engine]
 
     def when_queued(self, succeeded: bool, on_done: Callable[[bool], None]) -> None:
-        """Flush the contexts; call on_done once all of them called back.
-
-        Call once, after the last transfer.
+        """Flush the contexts, then call on_done once. Call after the last
+        transfer.
 
         Args:
-            succeeded: Whether every transfer ran; if not, nothing is
-                flushed and kept steps are dropped.
-            on_done: Called once: True if the blocks will hold the cached
-                bytes.
+            succeeded: Whether every transfer ran; if not, nothing is flushed.
+            on_done: Called once: True if every step was queued.
         """
         contexts = list(self._contexts.values())
         if not succeeded or not contexts:
@@ -134,11 +117,7 @@ _current_retrieve: ContextVar[RetrieveTransfer | None] = ContextVar(
 
 @contextmanager
 def retrieve_transfer() -> Iterator[RetrieveTransfer]:
-    """Scope the transfers of one retrieve, on this thread.
-
-    A context variable carries the retrieve because transfer_object_group
-    returns nothing on every platform.
-    """
+    """Scope one retrieve's transfers on this thread."""
     transfer = RetrieveTransfer()
     token = _current_retrieve.set(transfer)
     try:
@@ -151,6 +130,6 @@ def current_retrieve() -> RetrieveTransfer | None:
     """Return this thread's retrieve.
 
     Returns:
-        The retrieve of the enclosing retrieve_transfer, or None.
+        The retrieve, or None outside retrieve_transfer.
     """
     return _current_retrieve.get()
