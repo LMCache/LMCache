@@ -447,3 +447,21 @@ def test_shadow_publishes_no_l1_events(fake_pinned_memory: None) -> None:
         assert manager.config.tag not in tags
     finally:
         init_event_bus(EventBusConfig(enabled=False))
+
+
+def test_reserve_write_duplicate_resident_key_stays_writable(
+    shadow: ShadowL1Manager,
+) -> None:
+    """Duplicate resident keys in one reserve_write return SUCCESS once without
+    overwriting the result with KEY_NOT_WRITABLE on the second occurrence."""
+    _lend(shadow, Lease(), tag="other")
+
+    reserved = shadow.reserve_write([KEY, KEY], [False, False], LAYOUT, tag=TAG)
+    err, placeholder = reserved[KEY]
+    assert err is L1Error.SUCCESS and isinstance(placeholder, BorrowedMemoryObj)
+
+    lease = Lease()
+    _bind(placeholder, lease)
+    admit_err, admitted = shadow.finish_write_and_reserve_read([KEY], tag=TAG)[KEY]
+    assert admit_err is L1Error.SUCCESS and isinstance(admitted, BorrowedMemoryObj)
+    assert shadow.finish_read([KEY]) == {KEY: L1Error.SUCCESS}
