@@ -79,6 +79,59 @@ def _key_chunk_hashes(
     return hashes[start // hasher.chunk_size : num_complete]
 
 
+def _chunk_major_object_keys(
+    per_group: list[list[ObjectKey]],
+    num_chunks: int,
+) -> list[ObjectKey]:
+    """Flatten per-object-group key rows chunk-major.
+
+    ``ipc_key_to_object_keys`` returns one chunk-ordered row per object group,
+    each holding every object of a chunk before the next chunk. LRU recency
+    follows the touch list's order (its first key ends up most recently used),
+    so a group-major flatten makes eviction drop one whole object group before
+    the next and leaves no complete prefix chunk of a hybrid model. Listing
+    chunk 0 of every group first keeps whole prefix chunks together, the same
+    order the prefetch-completion touch uses.
+
+    Groups can hold different object counts per chunk (a replicated or DCP
+    sharded group stores fewer objects than a per-rank one), so each row is
+    sliced with its own stride rather than an element-wise ``zip``.
+
+    Args:
+        per_group: Key rows, one per object group, as returned by
+            :func:`ipc_key_to_object_keys` for the same chunk hashes.
+        num_chunks: Number of chunks every row was expanded from; must be
+            positive.
+
+    Returns:
+        The keys of chunk 0 of every group, then chunk 1, and so on, keeping
+        the row order within each chunk.
+
+    Raises:
+        ValueError: If ``num_chunks`` is not positive or a row does not hold a
+            whole number of chunks.
+    """
+    if num_chunks <= 0:
+        raise ValueError(
+            f"_chunk_major_object_keys: num_chunks must be positive, got {num_chunks}"
+        )
+    strides: list[int] = []
+    for row in per_group:
+        stride, remainder = divmod(len(row), num_chunks)
+        if remainder:
+            raise ValueError(
+                f"_chunk_major_object_keys: a row of {len(row)} objects does "
+                f"not split into {num_chunks} chunks"
+            )
+        strides.append(stride)
+    return [
+        obj_key
+        for chunk_index in range(num_chunks)
+        for row, stride in zip(per_group, strides, strict=True)
+        for obj_key in row[chunk_index * stride : (chunk_index + 1) * stride]
+    ]
+
+
 def resolve_prefetched_obj_keys(
     ctx: MPCacheServerContext,
     key: IPCCacheServerKey,
@@ -397,18 +450,19 @@ class LookupModule(DiscoverableModule):
 
         # Keep the covered prefix's recency without locking or prefetching
         # it. After the load policy, so a declined lookup leaves no trace.
+        # Chunk-major, so LRU eviction drops trailing chunks of every group
+        # rather than a whole object group (see _chunk_major_object_keys).
         if start_chunk:
             self._ctx.storage_manager.touch_cached_keys(
-                [
-                    obj_key
-                    for group_keys in ipc_key_to_object_keys(
+                _chunk_major_object_keys(
+                    ipc_key_to_object_keys(
                         key,
                         chunk_hashes[:start_chunk],
                         list(range(attn_desc.num_object_groups)),
                         shard_replication_desc,
-                    )
-                    for obj_key in group_keys
-                ]
+                    ),
+                    start_chunk,
+                )
             )
 
         # Prefetch only [start, end); status offsets hits back to absolute.
