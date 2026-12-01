@@ -74,6 +74,7 @@ def _make_ctx(wait_result=True, found=None):
     ctx = mock.Mock()
     ctx.storage_manager = storage_manager
     ctx.event_bus = mock.Mock()
+    ctx.session_manager.destroy_listeners = []
     ctx.default_chunk_size = 256
     return ctx
 

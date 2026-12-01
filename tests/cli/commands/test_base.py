@@ -23,6 +23,7 @@ def _cannot_import_name() -> ImportError:
     )
 
 
+@pytest.mark.usefixtures("source_checkout")
 @pytest.mark.parametrize(
     "error",
     [
@@ -40,6 +41,7 @@ def test_missing_binding_imports_get_the_generator(error: ImportError) -> None:
     assert "_generate.py" in hint
 
 
+@pytest.mark.usefixtures("source_checkout")
 @pytest.mark.parametrize(
     "error",
     [

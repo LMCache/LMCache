@@ -671,6 +671,9 @@ class PrefetchController(StorageControllerInterface):
         self._result_waiters: dict[PrefetchRequestId, list[Future[bool]]] = defaultdict(
             list
         )
+        # Requests whose result is not yet published and is still wanted by a
+        # caller (not abandoned).  Guarded by the results lock.
+        self._requests_awaiting_result: set[PrefetchRequestId] = set()
 
         # Map eventfds to adapter indices for quick lookup in poll.
         # Relies on the L2AdapterInterface contract that every adapter
@@ -758,6 +761,8 @@ class PrefetchController(StorageControllerInterface):
         with self._submission_lock:
             request_id = self._next_request_id
             self._next_request_id += 1
+        with self._prefetch_results_lock:
+            self._requests_awaiting_result.add(request_id)
 
         allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
         if allows_no_l2 or not self._l2_adapters:
@@ -827,6 +832,28 @@ class PrefetchController(StorageControllerInterface):
 
         future.add_done_callback(_unwatch)
         return future
+
+    def abandon_prefetch_request(
+        self, request_id: PrefetchRequestId
+    ) -> dict[ObjectKey, int]:
+        """
+        Give up a prefetch request whose result nobody will retrieve.
+
+        Thread-safe. A finished request loses its result; one in progress
+        releases every lock it holds when it finishes and publishes no
+        result; one already retrieved is left unchanged.
+
+        Args:
+            request_id: The request ID from submit_prefetch_request.
+
+        Returns:
+            The read locks the caller now holds and must release, as key to
+            the id of the L1 manager holding it; empty when there are none.
+        """
+        with self._prefetch_results_lock:
+            self._requests_awaiting_result.discard(request_id)
+            result = self._completed_results.pop(request_id, None)
+        return result.l1_owners if result is not None else {}
 
     def report_status(self) -> dict:
         """Return a status dict for the prefetch controller."""
@@ -1269,7 +1296,9 @@ class PrefetchController(StorageControllerInterface):
             used_bytes, total_bytes = l1_manager.get_memory_usage()
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
-            locked_bytes = l1_manager.get_prefetch_locked_bytes()
+            locked_bytes = max(
+                0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+            )
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (
@@ -1867,14 +1896,30 @@ class PrefetchController(StorageControllerInterface):
     def _publish_result(
         self, request: InFlightPrefetchRequest, result: PrefetchResult
     ) -> None:
-        """Store the request's result and wake any waiter."""
+        """Store the request's result and wake any waiter.
+
+        If the request was abandoned, nothing is stored and, under ``LOCK``,
+        the read locks its hit retained are released here, since no caller
+        will release them. Its waiters still wake and find no result.
+
+        Args:
+            request: The request whose result is ready.
+            result: The result to publish.
+        """
         with self._prefetch_results_lock:
-            self._completed_results[request.request_id] = result
+            abandoned = request.request_id not in self._requests_awaiting_result
+            if not abandoned:
+                self._requests_awaiting_result.remove(request.request_id)
+                self._completed_results[request.request_id] = result
             waiters = self._result_waiters.pop(request.request_id, [])
         # Outside the lock: a done-callback may query the result.
         for future in waiters:
             if future.set_running_or_notify_cancel():
                 future.set_result(True)
+        # Under NO_LOCK the hit keeps no lock, and its map still names the
+        # keys _finish_request already released.
+        if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
+            self._release_all_locks(request)
 
     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
         """Give up on a request after an error: return everything it holds,

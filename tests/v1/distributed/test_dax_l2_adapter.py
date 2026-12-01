@@ -36,7 +36,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
     L2AdaptersConfig,
     get_registered_l2_adapter_types,
 )
-from lmcache.v1.distributed.l2_adapters.dax.core import DaxCore
+from lmcache.v1.distributed.l2_adapters.dax.core import DaxCore, DaxPutFromPtrResult
 from lmcache.v1.distributed.l2_adapters.dax_l2_adapter import (
     DaxDeviceConfig,
     DaxL2Adapter,
@@ -425,6 +425,243 @@ def test_dax_hotplug_remove_migrate_rejects_duplicate_destination_key(tmp_path):
         source_obj.ref_count_down()
         duplicate_obj.ref_count_down()
         target.ref_count_down()
+        adapter.close()
+
+
+def _make_single_device_hotplug_adapter(
+    tmp_path: Path,
+    *,
+    slot_bytes: int = 2048,
+    slots: int = 3,
+) -> tuple[DaxL2Adapter, Path]:
+    source_path = tmp_path / "dax_source.bin"
+    source_path.write_bytes(bytes(slot_bytes * slots))
+    adapter = DaxL2Adapter(
+        DaxL2AdapterConfig(
+            devices=[
+                DaxDeviceConfig(
+                    device_path=str(source_path),
+                    max_dax_size_gb=(slot_bytes * slots) / (1024**3),
+                )
+            ],
+            slot_bytes=slot_bytes,
+            hotplug_enabled=True,
+            num_store_workers=1,
+            num_lookup_workers=1,
+            num_load_workers=1,
+        )
+    )
+    return adapter, source_path
+
+
+def test_dax_hotplug_remove_migrate_insufficient_capacity_preserves_state_and_retry(
+    tmp_path: Path,
+) -> None:
+    slot_bytes = 2048
+    adapter, source_path = _make_single_device_hotplug_adapter(
+        tmp_path, slot_bytes=slot_bytes, slots=3
+    )
+    objs = [create_memory_obj(fill_value=v) for v in (1, 2, 3)]
+    targets = [create_memory_obj(fill_value=0) for _ in range(3)]
+    keys = [create_object_key(180 + i) for i in range(3)]
+    try:
+        for key, obj in zip(keys, objs, strict=True):
+            store_and_wait(adapter, key, obj)
+
+        small_dest = tmp_path / "dax_dest_small.bin"
+        small_dest.write_bytes(bytes(slot_bytes * 2))
+        adapter.hotplug_add_device(str(small_dest), slot_bytes * 2)
+
+        with pytest.raises(L2ReconfigureError) as exc_info:
+            adapter.hotplug_remove_device(str(source_path), "migrate")
+
+        assert exc_info.value.status_code == 507
+        devices = adapter.hotplug_status()["devices"]
+        assert devices[0]["state"] == "active"
+        assert devices[0]["live_slot_count"] == 3
+        assert devices[1]["live_slot_count"] == 0
+        assert adapter.get_usage().total_bytes_used == slot_bytes * 3
+
+        # After adding enough capacity, retrying migration must succeed rather
+        # than failing with HTTP 409 due to leaked destination copies.
+        extra_dest = tmp_path / "dax_dest_extra.bin"
+        extra_dest.write_bytes(bytes(slot_bytes * 4))
+        adapter.hotplug_add_device(str(extra_dest), slot_bytes * 4)
+
+        result = adapter.hotplug_remove_device(str(source_path), "migrate")
+        assert result["status"] == "ok"
+        assert result["moved_keys"] == 3
+        assert result["state"] == "removed"
+        assert adapter.get_usage().total_bytes_used == slot_bytes * 3
+
+        assert lookup_and_wait(adapter, keys) == [True, True, True]
+        assert load_and_wait(adapter, keys, targets) == [True, True, True]
+        for expected, target in zip((1, 2, 3), targets, strict=True):
+            assert target.tensor is not None
+            assert torch.all(target.tensor == expected)
+        adapter.submit_unlock(keys)
+    finally:
+        for obj in objs + targets:
+            obj.ref_count_down()
+        adapter.close()
+
+
+def test_dax_hotplug_remove_migrate_rolls_back_on_mid_migration_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot_bytes = 2048
+    adapter, source_path = _make_single_device_hotplug_adapter(
+        tmp_path, slot_bytes=slot_bytes, slots=2
+    )
+    objs = [create_memory_obj(fill_value=v) for v in (4, 5)]
+    targets = [create_memory_obj(fill_value=0) for _ in range(2)]
+    keys = [create_object_key(190 + i) for i in range(2)]
+    try:
+        for key, obj in zip(keys, objs, strict=True):
+            store_and_wait(adapter, key, obj)
+
+        dest_path = tmp_path / "dax_dest.bin"
+        dest_path.write_bytes(bytes(slot_bytes * 2))
+        adapter.hotplug_add_device(str(dest_path), slot_bytes * 2)
+
+        destination = adapter._devices[1]
+        original_put = destination.core.put_reserved_from_ptr
+        calls = 0
+
+        def fail_second_copy(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return DaxPutFromPtrResult.NO_SPACE
+            return original_put(*args, **kwargs)
+
+        monkeypatch.setattr(destination.core, "put_reserved_from_ptr", fail_second_copy)
+
+        with pytest.raises(L2ReconfigureError) as exc_info:
+            adapter.hotplug_remove_device(str(source_path), "migrate")
+
+        assert exc_info.value.status_code == 507
+        assert calls == 2
+        devices = adapter.hotplug_status()["devices"]
+        assert devices[0]["state"] == "active"
+        assert devices[0]["live_slot_count"] == 2
+        assert devices[1]["live_slot_count"] == 0
+        assert adapter.get_usage().total_bytes_used == slot_bytes * 2
+
+        monkeypatch.setattr(destination.core, "put_reserved_from_ptr", original_put)
+        result = adapter.hotplug_remove_device(str(source_path), "migrate")
+        assert result["moved_keys"] == 2
+        assert lookup_and_wait(adapter, keys) == [True, True]
+        assert load_and_wait(adapter, keys, targets) == [True, True]
+        for expected, target in zip((4, 5), targets, strict=True):
+            assert target.tensor is not None
+            assert torch.all(target.tensor == expected)
+        adapter.submit_unlock(keys)
+    finally:
+        for obj in objs + targets:
+            obj.ref_count_down()
+        adapter.close()
+
+
+def test_dax_hotplug_resize_migrate_insufficient_capacity_rolls_back_and_retry(
+    tmp_path: Path,
+) -> None:
+    slot_bytes = 2048
+    adapter, source_path = _make_single_device_hotplug_adapter(
+        tmp_path, slot_bytes=slot_bytes, slots=3
+    )
+    objs = [create_memory_obj(fill_value=v) for v in (6, 7, 8)]
+    targets = [create_memory_obj(fill_value=0) for _ in range(3)]
+    keys = [create_object_key(200 + i) for i in range(3)]
+    try:
+        for key, obj in zip(keys, objs, strict=True):
+            store_and_wait(adapter, key, obj)
+
+        small_dest = tmp_path / "dax_resize_dest_small.bin"
+        small_dest.write_bytes(bytes(slot_bytes))
+        adapter.hotplug_add_device(str(small_dest), slot_bytes)
+
+        with pytest.raises(L2ReconfigureError) as exc_info:
+            adapter.hotplug_resize_device(str(source_path), slot_bytes, "migrate")
+
+        assert exc_info.value.status_code == 507
+        devices = adapter.hotplug_status()["devices"]
+        assert devices[0]["state"] == "active"
+        assert devices[0]["live_slot_count"] == 3
+        assert devices[1]["live_slot_count"] == 0
+        assert adapter.get_usage().total_bytes_used == slot_bytes * 3
+
+        extra_dest = tmp_path / "dax_resize_dest_extra.bin"
+        extra_dest.write_bytes(bytes(slot_bytes * 2))
+        adapter.hotplug_add_device(str(extra_dest), slot_bytes * 2)
+
+        result = adapter.hotplug_resize_device(str(source_path), slot_bytes, "migrate")
+        assert result["status"] == "ok"
+        assert result["new_size_bytes"] == slot_bytes
+        assert adapter.get_usage().total_bytes_used == slot_bytes * 3
+
+        assert lookup_and_wait(adapter, keys) == [True, True, True]
+        assert load_and_wait(adapter, keys, targets) == [True, True, True]
+        for expected, target in zip((6, 7, 8), targets, strict=True):
+            assert target.tensor is not None
+            assert torch.all(target.tensor == expected)
+        adapter.submit_unlock(keys)
+    finally:
+        for obj in objs + targets:
+            obj.ref_count_down()
+        adapter.close()
+
+
+def test_dax_hotplug_remove_migrate_rolls_back_undeleted_keys_on_delete_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot_bytes = 2048
+    adapter, source_path = _make_single_device_hotplug_adapter(
+        tmp_path, slot_bytes=slot_bytes, slots=2
+    )
+    objs = [create_memory_obj(fill_value=v) for v in (10, 11)]
+    targets = [create_memory_obj(fill_value=0) for _ in range(2)]
+    keys = [create_object_key(210 + i) for i in range(2)]
+    try:
+        for key, obj in zip(keys, objs, strict=True):
+            store_and_wait(adapter, key, obj)
+
+        dest_path = tmp_path / "dax_delete_fail_dest.bin"
+        dest_path.write_bytes(bytes(slot_bytes * 2))
+        adapter.hotplug_add_device(str(dest_path), slot_bytes * 2)
+
+        source = adapter._devices[0]
+        original_delete = source.core.delete_many
+
+        def delete_only_first(batch_keys, *, force=False):
+            first = original_delete([batch_keys[0]], force=force)[0]
+            return [first] + [False] * (len(batch_keys) - 1)
+
+        monkeypatch.setattr(source.core, "delete_many", delete_only_first)
+
+        with pytest.raises(L2ReconfigureError) as exc_info:
+            adapter.hotplug_remove_device(str(source_path), "migrate")
+
+        assert exc_info.value.status_code == 409
+        devices = adapter.hotplug_status()["devices"]
+        assert devices[0]["state"] == "active"
+        # k0 was deleted from source -> lives only on destination;
+        # k1 failed source deletion -> rolled back off destination and kept on source.
+        assert devices[0]["live_slot_count"] == 1
+        assert devices[1]["live_slot_count"] == 1
+        assert adapter.get_usage().total_bytes_used == slot_bytes * 2
+
+        assert lookup_and_wait(adapter, keys) == [True, True]
+        assert load_and_wait(adapter, keys, targets) == [True, True]
+        for expected, target in zip((10, 11), targets, strict=True):
+            assert target.tensor is not None
+            assert torch.all(target.tensor == expected)
+        adapter.submit_unlock(keys)
+    finally:
+        for obj in objs + targets:
+            obj.ref_count_down()
         adapter.close()
 
 
