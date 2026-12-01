@@ -135,8 +135,16 @@ starting when L1, full of resident data, could not hold its loads.
 
 **Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
 prefix leg) waits in its own queue, and no `NORMAL` request starts while one
-waits. It passes the same checks; its prefix leg was charged at the worst case
-of the whole prompt, so it fits once in-flight lookups settle.
+waits. It passes the same checks, except that `spec.held_bytes` are left out of
+`prefetch_locked_bytes`: the bytes its lookup's earlier legs hold read-locked.
+The lookup releases them only after this leg has run, so counting them would
+make the leg wait for its own locks until the read TTL expires, and the
+retrieve would then miss the expired objects. Locks of other lookups still
+count, so a burst stays inside the budget.
+
+Its prefix leg was charged at the worst case of the whole prompt, so it fits
+once in-flight lookups settle, provided the caller submits only what it will
+use: CacheBlend resolves overlapping matches before it submits.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by

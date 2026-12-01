@@ -142,6 +142,7 @@ def make_spec(
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
     priority: PrefetchPriority = PrefetchPriority.NORMAL,
+    held_bytes: int = 0,
 ) -> PrefetchTaskSpec:
     """Build a request over the given rows."""
     return PrefetchTaskSpec(
@@ -151,6 +152,7 @@ def make_spec(
         allowed_l1_memory_tags=allowed_l1_memory_tags,
         allowed_l2_memory_tags=allowed_l2_memory_tags,
         priority=priority,
+        held_bytes=held_bytes,
     )
 
 
@@ -2636,6 +2638,52 @@ class TestPrefetchLockedBudget:
         finally:
             ctrl.stop()
             adapter.close()
+
+    def test_held_bytes_do_not_hold_back_the_next_leg(self, monkeypatch):
+        """The second leg of a lookup starts although the objects its first
+        leg holds, plus its own, exceed the watermark."""
+        # No periodic retry: the request must start on its own submission.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(6)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            first = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:4]))
+            )
+            assert row_bits(first) == [0, 1, 2, 3]
+            held_bytes = l1_manager.get_prefetch_locked_bytes()
+            assert held_bytes == 4 * OBJECT_BYTES
+
+            # 4 objects held + 2 requested > the 5.5 budget.
+            second = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec(
+                        keys[4:6],
+                        priority=PrefetchPriority.HIGH,
+                        held_bytes=held_bytes,
+                    )
+                ),
+            )
+            assert row_bits(second) == [0, 1]
+            l1_manager.finish_read(keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
 
     def test_high_priority_starts_ahead_of_waiting_normal_request(self):
         """A HIGH-priority request that fits starts while an earlier NORMAL
