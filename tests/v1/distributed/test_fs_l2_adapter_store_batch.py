@@ -27,13 +27,19 @@ from lmcache.v1.memory_management import MemoryObj
 
 
 class _Buf:
-    """Minimal MemoryObj stand-in exposing ``byte_array``."""
+    """Minimal MemoryObj stand-in exposing ``get_size`` and ``byte_array``."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, fail_on_byte_array: bool = False) -> None:
         self._data = bytearray(data)
+        self._fail_on_byte_array = fail_on_byte_array
+
+    def get_size(self) -> int:
+        return len(self._data)
 
     @property
     def byte_array(self) -> memoryview:
+        if self._fail_on_byte_array:
+            raise AssertionError("byte_array read despite the file existing")
         return memoryview(self._data)
 
 
@@ -122,6 +128,48 @@ def test_store_batch_does_not_hide_a_failed_key(
     assert len(stored) == len(keys) - 1
     data_files = [p for p in Path(adp._base_path).iterdir() if p.suffix == ".data"]
     assert len(data_files) == len(keys) - 1
+
+
+def test_store_batch_checks_existing_before_byte_array(
+    adapter: tuple[FSL2Adapter, _Listener],
+) -> None:
+    adp, listener = adapter
+    key = _key(0)
+    adp._key_to_file_and_tmp_path(key)[0].write_bytes(b"already here")
+
+    task_id = adp.submit_store_task(
+        [key], cast("list[MemoryObj]", [_Buf(b"new bytes", fail_on_byte_array=True)])
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        done = adp.pop_completed_store_tasks()
+        if task_id in done:
+            assert int(done[task_id]) >= 0
+            break
+        time.sleep(0.005)
+    else:
+        raise AssertionError("store task did not complete within 10s")
+    assert listener.stored == []
+
+
+def test_store_batch_checks_the_byte_limit_before_adding(
+    adapter: tuple[FSL2Adapter, _Listener],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adp, _ = adapter
+    adp._STORE_JOB_MAX_BYTES = 10
+    adp._STORE_JOB_MAX_KEYS = 100
+    calls: list[int] = []
+    original = adp._store_keys_sync
+
+    def wrapped(batch):  # type: ignore[no-untyped-def]
+        calls.append(len(batch))
+        return original(batch)
+
+    monkeypatch.setattr(adp, "_store_keys_sync", wrapped)
+    keys = [_key(i) for i in range(5)]
+    assert _store(adp, keys, [b"x" * 4 for _ in keys])
+    assert calls == [2, 2, 1]
 
 
 def test_store_batch_skips_an_existing_file(

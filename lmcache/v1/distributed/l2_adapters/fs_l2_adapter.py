@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # Standard
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Iterator, Optional, Union
 import asyncio
 import ctypes
 import errno
@@ -663,23 +663,27 @@ class FSL2Adapter(L2AdapterInterface):
 
     def _store_keys_sync(
         self,
-        pairs: list[tuple[ObjectKey, Union[bytes, memoryview]]],
+        pairs: list[tuple[ObjectKey, "MemoryObj"]],
     ) -> tuple[list[ObjectKey], list[int], bool]:
         """Store a bounded batch in one executor job.
 
         Runs on the executor thread: one open/write/replace per key, with the
         same skip-existing and failure-isolation rules as the per-key path.
+        The file-exists check runs before ``byte_array`` is touched, so a key
+        that is already on disk never depends on the source object.
+
         Returns the stored keys, their sizes, and whether any key failed.
         """
         stored: list[ObjectKey] = []
         sizes: list[int] = []
         failed = False
-        for key, buf in pairs:
+        for key, obj in pairs:
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
             if os.path.exists(file_path):
                 continue
-            size = len(buf)
             try:
+                buf = obj.byte_array
+                size = len(buf)
                 if self._use_odirect:
                     self._write_with_odirect(tmp_path, buf)
                 else:
@@ -709,51 +713,53 @@ class FSL2Adapter(L2AdapterInterface):
             logger.debug("FSL2Adapter stored key %s (%d bytes)", file_path.name, size)
         return stored, sizes, failed
 
+    def _store_batches(
+        self,
+        keys: list[ObjectKey],
+        objects: list["MemoryObj"],
+    ) -> Iterator[list[tuple[ObjectKey, "MemoryObj"]]]:
+        """Yield bounded batches, checking the byte limit before each add."""
+        batch: list[tuple[ObjectKey, "MemoryObj"]] = []
+        batch_bytes = 0
+        for key, obj in zip(keys, objects, strict=True):
+            size = obj.get_size()
+            if batch and (
+                len(batch) >= self._STORE_JOB_MAX_KEYS
+                or batch_bytes + size > self._STORE_JOB_MAX_BYTES
+            ):
+                yield batch
+                batch = []
+                batch_bytes = 0
+            batch.append((key, obj))
+            batch_bytes += size
+        if batch:
+            yield batch
+
     async def _execute_store(
         self,
         keys: list[ObjectKey],
-        objects: list[MemoryObj],
+        objects: list["MemoryObj"],
         task_id: L2TaskId,
     ) -> None:
         success = True
         bytes_written = 0
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
-        batch: list[tuple[ObjectKey, Union[bytes, memoryview]]] = []
-        batch_bytes = 0
-
-        async def flush() -> None:
-            nonlocal batch, batch_bytes, success, bytes_written
-            if not batch:
-                return
-            try:
-                stored, sizes, failed = await self._loop.run_in_executor(
-                    None, self._store_keys_sync, batch
-                )
-            except Exception:
-                logger.exception("FSL2Adapter store task %s failed", task_id)
-                success = False
-                batch = []
-                batch_bytes = 0
-                return
-            stored_keys.extend(stored)
-            stored_sizes.extend(sizes)
-            bytes_written += sum(sizes)
-            success = success and not failed
-            batch = []
-            batch_bytes = 0
 
         try:
-            for key, obj in zip(keys, objects, strict=True):
-                buf = obj.byte_array
-                batch.append((key, buf))
-                batch_bytes += len(buf)
-                if (
-                    len(batch) >= self._STORE_JOB_MAX_KEYS
-                    or batch_bytes >= self._STORE_JOB_MAX_BYTES
-                ):
-                    await flush()
-            await flush()
+            for batch in self._store_batches(keys, objects):
+                try:
+                    stored, sizes, failed = await self._loop.run_in_executor(
+                        None, self._store_keys_sync, batch
+                    )
+                except Exception:
+                    logger.exception("FSL2Adapter store task %s failed", task_id)
+                    success = False
+                    continue
+                stored_keys.extend(stored)
+                stored_sizes.extend(sizes)
+                bytes_written += sum(sizes)
+                success = success and not failed
         except Exception:
             logger.exception("FSL2Adapter store task %s failed", task_id)
             success = False
