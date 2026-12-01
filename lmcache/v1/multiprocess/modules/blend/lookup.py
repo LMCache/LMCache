@@ -26,6 +26,7 @@ from lmcache.v1.common.custom_types import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     MemoryLayoutDesc,
@@ -78,6 +79,7 @@ class _CBUnifiedJob:
     prefix_windows: tuple = ()  # per-row cross-chunk windows (fold input)
     prefix_num_chunks: int = 0  # chunks in the submitted prefix key list
     prefix_chunks: int | None = None  # stashed when the prefix poll completes
+    prefix_hit_counts: tuple = ()  # per-row cells the prefix leg holds locked
     retained_chunks: list[int] | None = None  # SEGMENTED_PREFIX: full gapped set
     sparse_started: bool = False  # prefix done -> sparse leg submitted/skipped
     handle: PrefetchHandle | None = None  # sparse handle, None if no sparse leg
@@ -182,14 +184,16 @@ class LookupMixin:
         ),
         matches: list[CBMatchResult],
         priority: PrefetchPriority,
+        held_bytes: int = 0,
     ) -> "tuple[PrefetchHandle, dict[bytes, list], dict[bytes, int]]":
         """Coalesce all matches into one sparse L2->L1 prefetch (non-blocking).
 
         The caller polls ``query_prefetch_status(handle)`` then calls
         :meth:`_sparse_classify` with the found rows.
 
+        ``matches`` are the non-overlapping chunks the request will reuse.
         ``priority`` is ``HIGH`` when the prefix leg already admitted this
-        lookup.
+        lookup; ``held_bytes`` is what that leg holds locked in L1.
 
         Returns:
             The prefetch handle, per-hash object keys (one per blend read
@@ -231,10 +235,34 @@ class LookupMixin:
                 key_groups=key_groups,
                 fetching_policy="whole_chunk",
                 priority=priority,
+                held_bytes=held_bytes,
             ),
             external_request_id=key.request_id,
         )
         return handle, per_hash_obj_keys, hash_to_col
+
+    @staticmethod
+    def _prefix_held_bytes(
+        job: "_CBUnifiedJob",
+        resolved: (
+            "tuple[_BlendReadGroups, dict[int, MemoryLayoutDesc], AttnWindowDesc]"
+        ),
+    ) -> int:
+        """L1 bytes the prefix leg holds read-locked for this lookup."""
+        read, layouts, _attn_desc = resolved
+        counts = job.prefix_hit_counts
+        if not counts or not read.prefix_gids:
+            return 0
+        # Rows are group-major / rank-minor.
+        rows_per_gid = len(counts) // len(read.prefix_gids)
+        return sum(
+            count
+            * get_size_bytes(
+                layouts[read.prefix_gids[i // rows_per_gid]].shapes,
+                layouts[read.prefix_gids[i // rows_per_gid]].dtypes,
+            )
+            for i, count in enumerate(counts)
+        )
 
     def _sparse_classify(
         self,
@@ -459,6 +487,7 @@ class LookupMixin:
                 return None  # still loading
             rows = result.hit_cells
             owners = result.l1_owners
+            job.prefix_hit_counts = tuple(row.popcount() for row in rows)
             # Window-aware fold: a windowed group's out-of-window keys are
             # trimmed from the load (bits legitimately unset), so a plain
             # count_leading_ones would read those bits as a miss.
@@ -622,9 +651,11 @@ class LookupMixin:
                     for c in candidates
                     if c.old_st != c.cur_st or (c.cur_st // chunk_size) not in retained
                 ]
-            # Prefix-filter only; the overlap dedup runs AFTER the prefetch,
-            # so the winner is chosen among chunks that can actually be fetched.
-            job.non_prefix = [c for c in candidates if c.cur_st >= prefix_tokens]
+            # Resolve overlaps BEFORE the prefetch, so only chunks the
+            # request will reuse are loaded.
+            job.non_prefix = self._non_overlapping_after_prefix(
+                candidates, prefix_tokens
+            )
             if job.non_prefix:
                 resolved = self._resolve_cb_read_layouts(key.model_name, key.world_size)
                 if resolved is not None:
@@ -639,6 +670,7 @@ class LookupMixin:
                         PrefetchPriority.HIGH
                         if job.prefix_handle is not None
                         else PrefetchPriority.NORMAL,
+                        self._prefix_held_bytes(job, resolved),
                     )
                     # Trace the span only when the prefetch actually reads L2.
                     job.l2_keys = job.handle.total_requested_keys
@@ -696,8 +728,8 @@ class LookupMixin:
                 job.avail_rows,
                 l1_owners=job.l1_owners,
             )
-            # Overlap dedup over the retrievable candidates; dropped
-            # candidates' keys are released by the retrieve's orphan sweep.
+            # Resolve again over what actually landed (a safety net: the
+            # set was already resolved before the prefetch).
             found = self._non_overlapping_after_prefix(
                 fetched, prefix_chunks * chunk_size
             )

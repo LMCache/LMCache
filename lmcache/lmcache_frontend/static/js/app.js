@@ -274,55 +274,67 @@ async function refreshNodes() {
 }
 
 // ==== Node Management Functions ====
+function managementNodeUrl(name, isProxy, proxyId) {
+    let url = `/api/nodes/${encodeURIComponent(name)}`;
+    if (isProxy !== undefined) {
+        url += `?is_proxy=${isProxy}`;
+        if (!isProxy) url += `&proxy_id=${encodeURIComponent(proxyId)}`;
+    }
+    return url;
+}
+
+function matchesManagementIdentity(input, name, isProxy, proxyId) {
+    return (input.dataset.originalName || input.value) === name
+        && (isProxy === undefined || (input.dataset.originalIsProxy === String(isProxy)
+            && (isProxy || input.dataset.originalProxyId === proxyId)));
+}
+
 async function loadNodeListForManagement() {
     try {
         const response = await fetch('/api/nodes');
         const data = await response.json();
+        const nodes = data.nodes.concat(data.nodes.flatMap(proxy => proxy.children || []));
         
         const tableBody = document.getElementById('nodeListBody');
         tableBody.innerHTML = '';
         
-        data.nodes.forEach(node => {
+        nodes.forEach(node => {
             const row = document.createElement('tr');
-            row.innerHTML = `
-                <td>${node.name}</td>
-                <td>${node.host}</td>
-                <td>${node.port}</td>
-                <td>${node.is_proxy ? 'Yes' : 'No'}</td>
-                <td>${node.proxy_id || '-'}</td>
-                <td>
-                    <button class="btn btn-sm btn-warning edit-node me-1" data-name="${node.name}">Edit</button>
-                    <button class="btn btn-sm btn-danger delete-node" data-name="${node.name}">Delete</button>
-                </td>
-            `;
+            // Discovery supplies these values; keep them out of HTML parsing.
+            for (const value of [node.name, node.host, node.port,
+                node.is_proxy ? 'Yes' : 'No', node.proxy_id || '-']) {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                row.appendChild(cell);
+            }
+            const actions = document.createElement('td');
+            for (const [label, className] of [
+                ['Edit', 'btn btn-sm btn-warning edit-node me-1'],
+                ['Delete', 'btn btn-sm btn-danger delete-node'],
+            ]) {
+                const button = document.createElement('button');
+                button.className = className;
+                button.dataset.name = node.name;
+                button.textContent = label;
+                button.addEventListener('click', () => {
+                    if (label === 'Edit') {
+                        const input = document.getElementById('nodeName');
+                        input.value = node.name;
+                        input.dataset.originalName = node.name;
+                        input.dataset.originalIsProxy = String(node.is_proxy === true);
+                        input.dataset.originalProxyId = node.proxy_id || '';
+                        document.getElementById('nodeHost').value = node.host;
+                        document.getElementById('nodePort').value = node.port;
+                        document.getElementById('isProxyCheck').checked = node.is_proxy || false;
+                        document.getElementById('proxyIdInput').value = node.proxy_id || '';
+                    } else if (confirm(`Are you sure you want to delete node ${node.name}?`)) {
+                        return deleteNode(node.name, node.is_proxy, node.proxy_id);
+                    }
+                });
+                actions.appendChild(button);
+            }
+            row.appendChild(actions);
             tableBody.appendChild(row);
-        });
-        
-        // Add event listeners to edit/delete buttons
-        document.querySelectorAll('.edit-node').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const nodeName = e.target.dataset.name;
-                const node = data.nodes.find(n => n.name === nodeName);
-                if (node) {
-                    document.getElementById('nodeName').value = node.name;
-                    document.getElementById('nodeName').dataset.originalName = node.name;
-                    document.getElementById('nodeHost').value = node.host;
-                    document.getElementById('nodePort').value = node.port;
-                    
-                    // Auto-set proxy fields
-                    document.getElementById('isProxyCheck').checked = node.is_proxy || false;
-                    document.getElementById('proxyIdInput').value = node.proxy_id || '';
-                }
-            });
-        });
-        
-        document.querySelectorAll('.delete-node').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const nodeName = e.target.dataset.name;
-                if (confirm(`Are you sure you want to delete node ${nodeName}?`)) {
-                    deleteNode(nodeName);
-                }
-            });
         });
         
     } catch (error) {
@@ -371,6 +383,8 @@ async function addNode() {
         // Refresh UI
         document.getElementById('nodeName').value = '';
         delete document.getElementById('nodeName').dataset.originalName;
+        delete document.getElementById('nodeName').dataset.originalIsProxy;
+        delete document.getElementById('nodeName').dataset.originalProxyId;
         document.getElementById('nodeHost').value = '';
         document.getElementById('nodePort').value = '';
         
@@ -398,8 +412,12 @@ async function updateNode() {
     }
     
     try {
-        const originalName = document.getElementById('nodeName').dataset.originalName || name;
-        const response = await fetch(`/api/nodes/${encodeURIComponent(originalName)}`, {
+        const input = document.getElementById('nodeName');
+        const originalName = input.dataset.originalName || name;
+        const originalIsProxy = input.dataset.originalIsProxy === undefined
+            ? undefined : input.dataset.originalIsProxy === 'true';
+        const originalProxyId = input.dataset.originalProxyId;
+        const response = await fetch(managementNodeUrl(originalName, originalIsProxy, originalProxyId), {
             method: 'PUT',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
@@ -420,7 +438,9 @@ async function updateNode() {
         loadNodeListForManagement();
         loadNodes(); // Refresh node selector
         
-        document.getElementById('nodeName').dataset.originalName = name;
+        if (matchesManagementIdentity(input, originalName, originalIsProxy, originalProxyId)) {
+            input.dataset.originalName = name;
+        }
         alert('Node updated successfully');
     } catch (error) {
         console.error('Update node error:', error);
@@ -429,9 +449,9 @@ async function updateNode() {
 }
 
 
-async function deleteNode(nodeName) {
+async function deleteNode(nodeName, isProxy, proxyId) {
     try {
-        const response = await fetch(`/api/nodes/${encodeURIComponent(nodeName)}`, {
+        const response = await fetch(managementNodeUrl(nodeName, isProxy, proxyId), {
             method: 'DELETE'
         });
         
@@ -446,8 +466,10 @@ async function deleteNode(nodeName) {
         
         // Clear form if deleting the currently edited node
         const nameInput = document.getElementById('nodeName');
-        if ((nameInput.dataset.originalName || nameInput.value) === nodeName) {
+        if (matchesManagementIdentity(nameInput, nodeName, isProxy, proxyId)) {
             delete nameInput.dataset.originalName;
+            delete nameInput.dataset.originalIsProxy;
+            delete nameInput.dataset.originalProxyId;
             document.getElementById('nodeName').value = '';
             document.getElementById('nodeHost').value = '';
             document.getElementById('nodePort').value = '';
