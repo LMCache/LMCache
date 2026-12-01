@@ -31,7 +31,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
     Staging,
     TransferStep,
-    current_retrieve,
+    current_dma_contexts,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -108,7 +108,7 @@ def run_step(
 ) -> None:
     """Run one retrieve step with its engine's context.
 
-    Outside retrieve_transfer the context is flushed at once.
+    Outside retrieve_dma_contexts the context is flushed at once.
 
     Args:
         engine: The engine of the step's objects.
@@ -117,16 +117,16 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: Outside retrieve_transfer, if the kernels
+        NotImplementedError: Outside retrieve_dma_contexts, if the kernels
             are not queued on return.
     """
 
     def create() -> DMAContext:
         return DMA_CONTEXT_TYPES[engine](_ENGINES[engine], cache_context)
 
-    retrieve = current_retrieve()
-    if retrieve is not None:
-        retrieve.dma_context(engine, create).run_step(step)
+    contexts = current_dma_contexts()
+    if contexts is not None:
+        contexts.get(engine, create).run_step(step)
         return
     context = create()
     context.run_step(step)
@@ -135,7 +135,7 @@ def run_step(
     if queued != [True]:
         raise NotImplementedError(
             "This step's kernels are queued after its transfer returns: call "
-            "the transfer inside retrieve_transfer()"
+            "the transfer inside retrieve_dma_contexts()"
         )
 
 

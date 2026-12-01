@@ -11,7 +11,7 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
 | `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, `stage`, which calls the engine; `run_step`, which gives a retrieve step to the engine's context (`DMA_CONTEXT_TYPES`) |
 | `dma_context.py` | the `DMAEngine` protocol; `DMAContext`, which runs one engine's retrieve steps (`run_step`, `flush`), and `KeptSteps` for a context that defers them |
-| `transfer_step.py` | `TransferStep` (one retrieve step), the `Staging` it lands in, `retrieve_transfer` / `RetrieveTransfer` (the device work of one retrieve) |
+| `transfer_step.py` | `TransferStep` (one retrieve step), the `Staging` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, which keeps retrieve steps and fails the retrieve at its flush |
@@ -87,33 +87,34 @@ off-stream engine subclasses `DMAContext`, overrides `run_step` and `flush`,
 and is listed there.
 
 A caller does not tell the two apart. It runs the transfers of one retrieve
-inside `retrieve_transfer()` and asks to be called back once all of the
+inside `retrieve_dma_contexts()` and asks to be called back once all of the
 retrieve's device work is queued on the stream:
 
 ```python
-with retrieve_transfer() as device_work:
+with retrieve_dma_contexts() as dma_contexts:
     ...  # the retrieve's transfers
-    device_work.when_queued(succeeded, on_done)
+    dma_contexts.flush(transfers_ran, on_done)
 ```
 
-The `RetrieveTransfer` holds one context per engine the retrieve used, made
-on that engine's first step with the cache context as its staging.
+`RetrieveDMAContexts` holds one context per engine the retrieve used, made on
+that engine's first step with the cache context as its staging.
 
-| The retrieve | `when_queued` |
+| The retrieve | `dma_contexts.flush` |
 |---|---|
-| ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `when_queued` returns. |
+| ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `flush` returns. |
 | has a step of objects a peer owns | the same; `NicDmaContext.flush` reports False, so `on_done(False)` |
-| had a failed transfer (`succeeded` False) | flushes nothing and calls `on_done(False)` now; the kept steps are dropped with the contexts |
+| had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now; the kept steps are dropped with the contexts |
 
 A context that defers takes a completion callback and knows nothing about
 requests or responses. It calls `on_done` once, during `flush` or later,
-always on the thread that called `flush`, so `when_queued` needs no lock.
+always on the thread that called `flush`, so `RetrieveDMAContexts.flush`
+needs no lock.
 `flush` does not raise: a failure is `on_done(False)`.
 
 The retrieve reaches `run_step` through a context variable and not as an
 argument: a transfer runs as the cache context's `transfer_object_group`
 callback, which takes no such argument on any platform. A transfer outside
-`retrieve_transfer()` gets a context of its own that is flushed as soon as
+`retrieve_dma_contexts()` gets a context of its own that is flushed as soon as
 the step ran: an on-stream step works as before, and a step whose kernels
 are not queued by then raises `NotImplementedError`.
 
@@ -121,16 +122,17 @@ Stores are not steps: a store queues the kernels first and stages out
 after them, on the stream, with an on-stream engine.
 
 **The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
-either kind. Its transfers run inside `retrieve_transfer()`, and the code
+either kind. Its transfers run inside `retrieve_dma_contexts()`, and the code
 that completes a retrieve (record the completion event, queue the read-lock
 release, publish `MP_RETRIEVE_END`) is one method,
-`_RetrieveCompletion.finish(succeeded)`, which it passes to `when_queued`.
+`_RetrieveCompletion.finish(succeeded)`, which it passes to
+`dma_contexts.flush`.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
 object fails (`finish(False)`: no tokens reported, read locks released, the
 handler returns False). It failed before too, with `NotImplementedError`.
-Every `on_done` therefore runs before `when_queued` returns today; a handler
-that answers after it returned is a follow-up.
+Every `on_done` therefore runs before `dma_contexts.flush` returns today; a
+handler that answers after it returned is a follow-up.
 
 | L1 object | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
@@ -379,7 +381,7 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   the split into runs (including missing entries), the routing of each
   run with its chunk range, the unimplemented NIC engine, and `run_step`:
   an on-stream step is staged then launched, an off-stream step goes to
-  its engine with its own copy of the block ids, and `when_queued` reports
+  its engine with its own copy of the block ids, and `flush` reports
   each case (CPU only).
 - `tests/v1/multiprocess/test_lmcache_driven_off_stream_steps.py`: the
   handler completes a retrieve once, with the right result, whether its

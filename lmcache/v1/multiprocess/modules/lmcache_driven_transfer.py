@@ -44,7 +44,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
-    retrieve_transfer,
+    retrieve_dma_contexts,
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
@@ -1296,7 +1296,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with (
             torch_dev.device(cache_context.device),
             torch_dev.stream(cache_context.stream),
-            retrieve_transfer() as device_work,
+            retrieve_dma_contexts() as dma_contexts,
         ):
             event = event_backend.create_event(cache_context.device)
 
@@ -1446,7 +1446,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 logger.exception("Cannot retrieve keys due to exception")
                 transfers_ran = False
             finally:
-                device_work.when_queued(transfers_ran, completion.finish)
+                dma_contexts.flush(transfers_ran, completion.finish)
         if completion.succeeded:
             ed = time.perf_counter()
             logger.info(

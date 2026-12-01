@@ -65,15 +65,13 @@ class TransferStep:
     spans_slots: bool = False
 
 
-class RetrieveTransfer:
-    """The device work of one retrieve: one DMAContext per engine used."""
+class RetrieveDMAContexts:
+    """The DMAContexts one retrieve uses: one per engine."""
 
     def __init__(self) -> None:
         self._contexts: dict[Hashable, DMAContext] = {}
 
-    def dma_context(
-        self, engine: Hashable, create: Callable[[], "DMAContext"]
-    ) -> "DMAContext":
+    def get(self, engine: Hashable, create: Callable[[], "DMAContext"]) -> "DMAContext":
         """Return this retrieve's context of an engine.
 
         Args:
@@ -87,17 +85,18 @@ class RetrieveTransfer:
             self._contexts[engine] = create()
         return self._contexts[engine]
 
-    def when_queued(self, succeeded: bool, on_done: Callable[[bool], None]) -> None:
+    def flush(self, transfers_ran: bool, on_done: Callable[[bool], None]) -> None:
         """Flush the contexts, then call on_done once. Call after the last
         transfer.
 
         Args:
-            succeeded: Whether every transfer ran; if not, nothing is flushed.
+            transfers_ran: Whether every transfer ran; if not, nothing is
+                flushed.
             on_done: Called once: True if every step was queued.
         """
         contexts = list(self._contexts.values())
-        if not succeeded or not contexts:
-            on_done(succeeded)
+        if not transfers_ran or not contexts:
+            on_done(transfers_ran)
             return
         results: list[bool] = []
 
@@ -110,26 +109,27 @@ class RetrieveTransfer:
             context.flush(context_done)
 
 
-_current_retrieve: ContextVar[RetrieveTransfer | None] = ContextVar(
-    "lmcache_current_retrieve_transfer", default=None
+_current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(
+    "lmcache_current_dma_contexts", default=None
 )
 
 
 @contextmanager
-def retrieve_transfer() -> Iterator[RetrieveTransfer]:
-    """Scope one retrieve's transfers on this thread."""
-    transfer = RetrieveTransfer()
-    token = _current_retrieve.set(transfer)
+def retrieve_dma_contexts() -> Iterator[RetrieveDMAContexts]:
+    """Open the contexts of one retrieve; its transfers run inside, on this
+    thread."""
+    contexts = RetrieveDMAContexts()
+    token = _current_dma_contexts.set(contexts)
     try:
-        yield transfer
+        yield contexts
     finally:
-        _current_retrieve.reset(token)
+        _current_dma_contexts.reset(token)
 
 
-def current_retrieve() -> RetrieveTransfer | None:
-    """Return this thread's retrieve.
+def current_dma_contexts() -> RetrieveDMAContexts | None:
+    """Return the contexts of this thread's retrieve.
 
     Returns:
-        The retrieve, or None outside retrieve_transfer.
+        The contexts, or None outside retrieve_dma_contexts.
     """
-    return _current_retrieve.get()
+    return _current_dma_contexts.get()

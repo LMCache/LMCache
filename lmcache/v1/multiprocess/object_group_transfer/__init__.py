@@ -20,9 +20,9 @@ from lmcache.v1.multiprocess.object_group_transfer.planning import (
     downsample_and_stage_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    RetrieveTransfer,
+    RetrieveDMAContexts,
     TransferStep,
-    retrieve_transfer,
+    retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.unfull_chunk import (
     get_unfull_chunk_layout_desc,
@@ -35,7 +35,7 @@ from lmcache.v1.multiprocess.object_group_transfer.unfull_chunk import (
 
 __all__ = [
     "DMAContext",
-    "RetrieveTransfer",
+    "RetrieveDMAContexts",
     "TransferStep",
     "batched_iteration_with_skip",
     "direct_transfer_supported",
@@ -43,7 +43,7 @@ __all__ = [
     "get_unfull_chunk_layout_desc",
     "get_unfull_chunk_staging_buffer",
     "has_unfull_chunk_lead_block",
-    "retrieve_transfer",
+    "retrieve_dma_contexts",
     "run_direct_transfer",
     "split_unfull_chunk_block_ids",
     "transfer_kv_per_object_group",

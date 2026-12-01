@@ -239,7 +239,7 @@ def transfer_unfull_chunk(
 
     Raises:
         NotImplementedError: For a peer-owned object on a store, or on a
-            retrieve outside retrieve_transfer.
+            retrieve outside retrieve_dma_contexts.
 
     Notes:
         Always staged, by the engine memory_obj selects. A retrieve is

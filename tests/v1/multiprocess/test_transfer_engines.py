@@ -38,7 +38,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
     Staging,
     TransferStep,
-    retrieve_transfer,
+    retrieve_dma_contexts,
 )
 import lmcache.lmcache_native as lmcache_native
 
@@ -146,9 +146,9 @@ def test_an_on_stream_step_is_staged_then_launched_and_queued_at_once(
     )
     context, objs, ids = MagicMock(), [make()], [torch.arange(2)]
     done: list[bool] = []
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(engine, context, _step(objs, ids, calls))
-        device_work.when_queued(True, done.append)
+        dma_contexts.flush(True, done.append)
     assert calls == [
         ("targets", context),
         ("stage", engine, objs, ["region-0"], lmcache_native.TransferDirection.H2D),
@@ -164,10 +164,10 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(nic_engine, result
     calls: list = []
     context, objs = MagicMock(), [_peer()]
     done: list[bool] = []
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, context, _step(objs, [torch.arange(2)], calls))
         assert nic_engine.submitted == []
-        device_work.when_queued(True, done.append)
+        dma_contexts.flush(True, done.append)
     ((submitted_context, steps, on_done),) = nic_engine.submitted
     assert submitted_context is context
     assert [step.memory_objs for step in steps] == [objs]
@@ -177,22 +177,22 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(nic_engine, result
 
 
 def test_an_off_stream_step_without_an_engine_fails_the_retrieve():
-    """Also outside retrieve_transfer, where such a step cannot run at all."""
+    """Also outside retrieve_dma_contexts, where such a step cannot run at all."""
     step = _step([_peer()], [torch.arange(2)], [])
     with pytest.raises(NotImplementedError):
         run_step(NIC, MagicMock(), step)
     done: list[bool] = []
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, MagicMock(), step)
-        device_work.when_queued(True, done.append)
+        dma_contexts.flush(True, done.append)
     assert done == [False]
 
 
 def test_a_failed_retrieve_gives_its_off_stream_steps_to_no_engine(nic_engine):
     done: list[bool] = []
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, MagicMock(), _step([_peer()], [torch.arange(2)], []))
-        device_work.when_queued(False, done.append)
+        dma_contexts.flush(False, done.append)
     assert done == [False]
     assert nic_engine.submitted == []
 
@@ -205,11 +205,11 @@ def test_a_retrieve_is_queued_once_after_every_context_reported(
     monkeypatch.setattr(GpuDmaEngine, "stage", lambda self, *args: None)
     context = MagicMock()
     done: list[bool] = []
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(GPU, context, _step([_host()], [torch.arange(2)], []))
         run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
         run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
-        device_work.when_queued(True, done.append)
+        dma_contexts.flush(True, done.append)
     ((_, steps, on_done),) = nic_engine.submitted
     assert len(steps) == 2 and done == []
     on_done(False)
@@ -231,11 +231,11 @@ def test_steps_of_one_staging_share_one_copy_of_the_block_ids(nic_engine):
     restaging the buffer does not reach the copy."""
     buffer = torch.arange(8)
     staged_ids = [buffer[:4], buffer[4:]]
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, MagicMock(), _handed_off(staged_ids))
         run_step(NIC, MagicMock(), _handed_off(staged_ids))
         buffer.fill_(-1)
-        device_work.when_queued(True, lambda result: None)
+        dma_contexts.flush(True, lambda result: None)
     first, second = _submitted_steps(nic_engine)
     assert first.block_ids is second.block_ids
     assert first.block_ids is not staged_ids
@@ -247,15 +247,15 @@ def test_a_restaged_buffer_gets_its_own_copy_of_the_block_ids(nic_engine):
     steps keep theirs."""
     buffer = torch.arange(4)
     first_staging = [buffer[:]]
-    with retrieve_transfer() as device_work:
+    with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, MagicMock(), _handed_off(first_staging))
         buffer.add_(10)
         run_step(NIC, MagicMock(), _handed_off([buffer[:]]))
-        device_work.when_queued(True, lambda result: None)
-    with retrieve_transfer() as device_work:
+        dma_contexts.flush(True, lambda result: None)
+    with retrieve_dma_contexts() as dma_contexts:
         buffer.add_(10)
         run_step(NIC, MagicMock(), _handed_off(first_staging))
-        device_work.when_queued(True, lambda result: None)
+        dma_contexts.flush(True, lambda result: None)
     assert [step.block_ids[0].tolist() for step in _submitted_steps(nic_engine)] == [
         [0, 1, 2, 3],
         [10, 11, 12, 13],
