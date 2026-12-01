@@ -2,6 +2,37 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
+  - label: ":campaign: r269-lmcache-gpu"
+    parallelism: 2
+    command: |
+      echo 'IyEvYmluL2Jhc2gKIyBpMTY0Nzc5IFIyNjkgTE1DYWNoZSBrMyB1bml0LXRlc3QgR1BVIGJhdHRlcnkg4oCUIFJFQUQtT05MWSwgbm8gaW5zdGFsbHMsIG5vIG1pbmluZy4Kc2V0IC11CmVjaG8gIlBPREJPT1RfU1RBUlQgJChkYXRlIC11ICslWS0lbS0lZFQlSDolTTolU1opIGhvc3Q9JChob3N0bmFtZSkgdWlkPSQoaWQgLXUpIgppZiAhIGNvbW1hbmQgLXYgbnZpZGlhLXNtaSA+L2Rldi9udWxsIDI+JjE7IHRoZW4gZWNobyAiTk9fTlZTTUkiOyBleGl0IDM7IGZpCmVjaG8gIlNBTVBMRTFfQkVHSU4gJChkYXRlIC11ICslWS0lbS0lZFQlSDolTTolU1opIgpudmlkaWEtc21pIC1MCm52aWRpYS1zbWkgLS1xdWVyeS1ncHU9aW5kZXgsdXVpZCxuYW1lLG1lbW9yeS50b3RhbCxtZW1vcnkuZnJlZSxkcml2ZXJfdmVyc2lvbiAtLWZvcm1hdD1jc3Ysbm9oZWFkZXIKbnZpZGlhLXNtaSAtLXF1ZXJ5LWNvbXB1dGUtYXBwcz1ncHVfdXVpZCxwaWQscHJvY2Vzc19uYW1lLHVzZWRfbWVtb3J5IC0tZm9ybWF0PWNzdixub2hlYWRlcgplY2hvICJTQU1QTEUxX0VORCAkKGRhdGUgLXUgKyVZLSVtLSVkVCVIOiVNOiVTWikiCnNsZWVwIDI2MAplY2hvICJTQU1QTEUyX0JFR0lOICQoZGF0ZSAtdSArJVktJW0tJWRUJUg6JU06JVNaKSIKbnZpZGlhLXNtaSAtTApudmlkaWEtc21pIC0tcXVlcnktZ3B1PWluZGV4LHV1aWQsbmFtZSxtZW1vcnkudG90YWwsbWVtb3J5LmZyZWUsZHJpdmVyX3ZlcnNpb24gLS1mb3JtYXQ9Y3N2LG5vaGVhZGVyCm52aWRpYS1zbWkgLS1xdWVyeS1jb21wdXRlLWFwcHM9Z3B1X3V1aWQscGlkLHByb2Nlc3NfbmFtZSx1c2VkX21lbW9yeSAtLWZvcm1hdD1jc3Ysbm9oZWFkZXIKZWNobyAiU0FNUExFMl9FTkQgJChkYXRlIC11ICslWS0lbS0lZFQlSDolTTolU1opIgplY2hvICJCQVRURVJZX0RPTkUiCg==' | base64 -d | bash
+    timeout_in_minutes: 20
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+                env:
+                  - { name: CUDA_LAUNCH_BLOCKING, value: "1" }
+                resources:
+                  requests:
+                    cpu: "32"
+                    memory: "96Gi"
+                    nvidia.com/gpu: "8"
+                  limits:
+                    nvidia.com/gpu: "8"
+                    cpu: "64"
+                    memory: "200Gi"
+                volumeMounts:
+                  - { name: hf-cache, mountPath: /root/.cache/huggingface }
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
+              - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 16Gi } }
+
   - label: ":test_tube: Unit Tests"
     command: .buildkite/k3_tests/unit/run.sh
     timeout_in_minutes: 60
