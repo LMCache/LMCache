@@ -28,7 +28,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     _spec_bytes_per_token,
     create_engine_group_infos_from_vllm,
 )
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     byte_coverage_check_enabled,
@@ -316,6 +316,12 @@ class TestVerifyStoreByteCoverage:
         ]
         manager = _coverage_manager(tensors, infos)
         verify_store_byte_coverage(self._fake_ctx(manager), 0, {}, 256)
+
+    def test_missing_chunk_size_noops(self):
+        # Harness-built contexts bypass __init__ and may lack the
+        # attribute altogether (kv_layer_groups_manager included); the
+        # check skips instead of crashing the store path.
+        verify_store_byte_coverage(SimpleNamespace(), 0, self._reserved(1), None)
 
 
 class TestByteCoverageEnvSwitch:

@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Callable, Mapping
 import base64
+import hashlib
 import urllib.parse
 
 # Third Party
@@ -91,14 +92,32 @@ def format_storage_key(
     return result
 
 
+#: NAME_MAX is bytes, not characters. A 32-byte chunk hash costs 64 hex
+#: characters, so a long model path plus a salt and identity tags can push a
+#: previously valid name over it.
+FS_NAME_MAX_BYTES = 255
+
+#: Prefix of a name that had to be replaced by a digest.
+FS_LONG_NAME_PREFIX = "l-"
+
+
 def encode_fs_filename(key: ObjectKey) -> str:
-    """Return the Python/native FS filename, preserving legacy untagged names."""
-    return format_storage_key(
+    """Return the Python/native FS filename, preserving legacy untagged names.
+
+    A name over :data:`FS_NAME_MAX_BYTES` becomes ``l-<sha256>.data``. The
+    fallback keeps key -> path deterministic for store, load and delete, but
+    the name is no longer reversible; callers that enumerate a directory get
+    no key back for it.
+    """
+    name = format_storage_key(
         key,
         "{model}@{rank}@{group}@{hash}{suffix}.data",
         model_separator="-SEP-",
         rank_format="#010x",
     )
+    if len(name.encode()) <= FS_NAME_MAX_BYTES:
+        return name
+    return f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode()).hexdigest()}.data"
 
 
 def decode_storage_key(
@@ -140,3 +159,11 @@ def decode_fs_filename(filename: str) -> ObjectKey:
     return decode_storage_key(
         filename[:-5], model_decoder=lambda model: model.replace("-SEP-", "/")
     )
+
+
+def try_decode_fs_filename(filename: str) -> ObjectKey | None:
+    """Recover a key, or return None for a foreign or digest name."""
+    try:
+        return decode_fs_filename(filename)
+    except ValueError:
+        return None

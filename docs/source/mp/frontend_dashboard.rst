@@ -239,6 +239,22 @@ using the registered host and port allowlist.
 Dashboard Features
 ------------------
 
+Node Management uses **Is Proxy Node** to register a proxy. To add a child,
+leave that box unchecked and enter its parent proxy's name in **Proxy ID**.
+The table labels the proxy flag and parent ID separately. **Edit** retains
+the original node identity, so changing **Node Name** renames that entry.
+
+The **Config** tab reads MP server configuration from ``GET /config``.
+A configuration key selects a top-level MP configuration section; an unknown
+section returns an empty object. HTTP errors, including 404, appear as failures.
+Configuration writes still use the legacy API and are not supported
+on MP servers.
+
+The environment filter's **Clear** button resets the proxy and target selection,
+node badge, and diagnostic tab contents. Select a proxy and target again before
+requesting diagnostics.
+
+
 - **Node tree view** — shows all proxies and their child nodes in a
   collapsible tree.
 - **Metrics aggregation** — ``GET /metrics`` on the dashboard aggregates
