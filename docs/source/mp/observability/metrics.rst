@@ -817,7 +817,10 @@ against the same OTel ``MeterProvider``. ZMQ mode does not register this plugin,
 existing LMCache EventBus metrics remain unchanged. The plugin is provided by
 ``grpcio-observability`` and is installed only on Linux, which is the platform
 currently supported by that upstream package. On non-Linux developer hosts the
-integration is skipped unless the package is available locally. Use
+integration is skipped unless the package is available locally. It is also
+skipped with a warning when the installed ``grpcio-observability`` version
+differs from ``grpcio`` or cannot be read, since a mismatched pair can crash
+the server. Use
 ``--disable-grpc-metrics`` to suppress the integration explicitly while
 keeping LMCache's EventBus metrics enabled.
 

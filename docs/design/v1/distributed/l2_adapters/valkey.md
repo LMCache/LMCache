@@ -374,13 +374,13 @@ the module fail their keys at runtime. See the user docs'
 
 ## Testing
 
-- `tests/v1/distributed/test_valkey_l2_adapter.py` — unit tests
+- `tests/v1/distributed/l2_adapters/valkey/test_valkey_l2_adapter.py` — unit tests
   against an in-process fake `glide_sync` module. 
-- `tests/v1/distributed/test_valkey_l2_adapter_integration.py` - integration tests running with real local valkey instance
-- `tests/v1/distributed/test_valkey_l2_adapter_blob_tcp.py` — `blob-tcp`
+- `tests/v1/distributed/l2_adapters/valkey/test_valkey_l2_adapter_integration.py` - integration tests running with real local valkey instance
+- `tests/v1/distributed/l2_adapters/valkey/test_valkey_l2_adapter_blob_tcp.py` — `blob-tcp`
   unit tests against a fake `glide_sync` that answers the module's `BLOB.*`
   commands with the error text real glide produces.
-- `tests/v1/distributed/test_valkey_l2_adapter_blob_tcp_integration.py` —
+- `tests/v1/distributed/l2_adapters/valkey/test_valkey_l2_adapter_blob_tcp_integration.py` —
   `blob-tcp` against a real server with the valkey-large-object module and a
   stock `valkey-glide-sync`. Skipped unless `LMCACHE_VALKEY_BLOB_SERVER`
   names a server. The `rdma` integration test's `TestSharedWithBlobTcp`

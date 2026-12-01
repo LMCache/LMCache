@@ -156,8 +156,15 @@ legacy filename.
 **Optional fields (for persist):**
 
 - ``persist_enabled`` (bool, default ``true``): If ``true``, data files
-  are kept on disk at shutdown. If ``false``, all data files are deleted
-  on shutdown.
+  are kept on disk at shutdown. If ``false``, the data files this adapter
+  has indexed are deleted on shutdown, including files written by an
+  earlier run that a lookup found.
+- ``shared`` (bool, default ``false``): Set to ``true`` when several
+  LMCache servers use the same ``file_path``, for example on a shared
+  filesystem. Shutdown then deletes no files: a ``*.tmp.*`` file may be
+  another server's store in progress, and data files are used by every
+  server. ``shared: true`` requires ``persist_enabled: true``; the adapter
+  rejects the combination with ``persist_enabled: false``.
 
 Lookup always checks secondary storage (disk) on miss and lazily
 populates the in-memory index when a file is found.
@@ -175,6 +182,9 @@ populates the in-memory index when a file is found.
     # With eviction
     --l2-adapter '{"type": "nixl_store_dynamic", "backend": "GDS", "backend_params": {"file_path": "/data/nvme/l2", "use_direct_io": "true", "max_capacity_gb": "50"}, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.9, "eviction_ratio": 0.1}}'
 
+    # Directory shared by several LMCache servers
+    --l2-adapter '{"type": "nixl_store_dynamic", "backend": "HF3FS", "backend_params": {"file_path": "/3fs/stage/lmcache/l2", "use_direct_io": "false", "max_capacity_gb": "100"}, "shared": true}'
+
     # Shard data files across a two-level subdirectory tree
     --l2-adapter '{"type": "nixl_store_dynamic", "backend": "POSIX", "backend_params": {"file_path": "/data/lmcache/l2", "use_direct_io": "false", "max_capacity_gb": "10", "shard_dirs": "true"}}'
 
@@ -182,7 +192,9 @@ populates the in-memory index when a file is found.
 
 - On **shutdown**, the adapter keeps data files on disk by default
   (``persist_enabled`` defaults to ``true``). If explicitly set to
-  ``false``, all data files are deleted to avoid orphaned storage.
+  ``false``, indexed data files are deleted to avoid orphaned storage.
+  Unless ``shared`` is set, shutdown also deletes leftover ``*.tmp.*``
+  files from stores that crashed before their rename.
 - On **startup**, the in-memory index is empty. Every lookup miss falls
   through to a secondary lookup on disk: if the deterministic file
   exists, it is treated as a hit and the in-memory index is populated
