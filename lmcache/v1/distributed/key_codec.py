@@ -11,7 +11,11 @@ import urllib.parse
 import msgspec
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey, validate_identity_tags
+from lmcache.v1.distributed.api import (
+    ENGINE_DTYPE_TAG,
+    ObjectKey,
+    validate_identity_tags,
+)
 from lmcache.v1.utils.frozen_dict import freeze_dict
 
 
@@ -70,7 +74,10 @@ def format_storage_key(
     Returns:
         The formatted storage name. Tag order does not affect the result.
     """
-    token = encode_tags(key.identity.tags)
+    tags = dict(key.identity.tags)
+    if key.identity.engine_dtype:
+        tags[ENGINE_DTYPE_TAG] = key.identity.engine_dtype
+    token = encode_tags(tags)
     if not key.cache_salt and not token and template.endswith("@{salt}"):
         template = template[:-7]
     suffix = f"@{key.cache_salt}" if key.cache_salt else ""
@@ -142,13 +149,16 @@ def decode_storage_key(
     if len(parts) != 5:
         raise ValueError("invalid ObjectKey encoding: expected 4, 5 or 6 fields")
     model, rank, group, chunk_hash, salt = parts
+    tags = dict(decode_tags(token))
+    engine_dtype = tags.pop(ENGINE_DTYPE_TAG, "")
     return ObjectKey(
         chunk_hash=bytes.fromhex(chunk_hash),
         kv_rank=int(rank, 16),
         object_group_id=int(group, 16),
         model_name=model_decoder(model),
         cache_salt=salt,
-        tags=decode_tags(token),
+        engine_dtype=engine_dtype,
+        tags=tags,
     )
 
 

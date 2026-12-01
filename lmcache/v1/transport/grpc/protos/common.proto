@@ -18,6 +18,7 @@ message ObjectKeyIdentity {
   string model_name = 3;
   int64 object_group_id = 4;
   string cache_salt = 5;
+  string engine_dtype = 7;
   map<string, string> tags = 6;
 }
 
@@ -36,6 +37,7 @@ message IpcCacheServerKey {
   reserved 10;
   reserved "num_kv_readers";
   // Client-computed chunk hashes of [0, end), sent instead of token_bytes.
+  string engine_dtype = 12;
   bytes chunk_hashes = 11;
 }
 

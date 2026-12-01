@@ -242,6 +242,12 @@ def _get_object_identity_tags(
     return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
 
 
+#: Reserved identity slot for the engine's KV dtype signature. It is ``kv_dtype``
+#: on the wire and in storage names so names written before the field existed
+#: keep the same bytes; the field is the canonical in-memory representation.
+ENGINE_DTYPE_TAG = "kv_dtype"
+
+
 @dataclass(frozen=True)
 class ObjectKeyIdentity:
     """Matching fields shared by local objects and internal wire messages."""
@@ -251,6 +257,12 @@ class ObjectKeyIdentity:
     model_name: str
     object_group_id: int = 0
     cache_salt: str = ""
+    engine_dtype: str = ""
+    """The engine's declared KV dtype compatibility signature.
+
+    Unlike request-scoped tags this changes the bytes the engine stores, so it
+    is a fixed identity field. Empty means the engine did not report one.
+    """
     tags: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -262,8 +274,22 @@ class ObjectKeyIdentity:
             raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
         if len(self.cache_salt) > 128:
             raise ValueError("cache_salt exceeds max length 128")
-        validate_identity_tags(self.tags)
-        object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+        engine_dtype = self.engine_dtype
+        tags = dict(self.tags)
+        legacy = tags.pop(ENGINE_DTYPE_TAG, None)
+        if legacy is not None:
+            if engine_dtype and engine_dtype != legacy:
+                raise ValueError(
+                    f"engine_dtype conflicts with the legacy {ENGINE_DTYPE_TAG} tag"
+                )
+            engine_dtype = legacy
+        if any(char in engine_dtype for char in "@/\\\x00"):
+            raise ValueError("engine_dtype must not contain '@', '/', '\\' or NUL")
+        if len(engine_dtype) > 256:
+            raise ValueError("engine_dtype exceeds max length 256")
+        validate_identity_tags(tags)
+        object.__setattr__(self, "engine_dtype", engine_dtype)
+        object.__setattr__(self, "tags", freeze_dict(tags, sort_keys=True))
 
 
 @dataclass(frozen=True, init=False)
@@ -292,6 +318,7 @@ class ObjectKey:
         object_group_id: int | None = None,
         cache_salt: str | None = None,
         *,
+        engine_dtype: str | None = None,
         identity: ObjectKeyIdentity | None = None,
         extra_attributes: dict[str, object] | None = None,
         tags: Mapping[str, str] | None = None,
@@ -308,6 +335,7 @@ class ObjectKey:
             kv_rank: Packed KV rank; required without ``identity``.
             object_group_id: Object group; defaults to 0 without an identity.
             cache_salt: Isolation salt; defaults to empty without an identity.
+            engine_dtype: Engine KV dtype signature; defaults to empty.
             identity: Immutable identity providing fields not supplied explicitly.
             extra_attributes: Request-scoped metadata exposed to L2 adapters,
                 shallow-copied so the key can be enriched independently.
@@ -326,6 +354,7 @@ class ObjectKey:
                 kv_rank=kv_rank,
                 object_group_id=object_group_id if object_group_id is not None else 0,
                 cache_salt=cache_salt if cache_salt is not None else "",
+                engine_dtype=engine_dtype if engine_dtype is not None else "",
                 tags=tags if tags is not None else {},
             )
         elif (
@@ -334,6 +363,7 @@ class ObjectKey:
             or kv_rank is not None
             or object_group_id is not None
             or cache_salt is not None
+            or engine_dtype is not None
             or tags is not None
         ):
             identity = replace(
@@ -353,6 +383,9 @@ class ObjectKey:
                 cache_salt=cache_salt
                 if cache_salt is not None
                 else identity.cache_salt,
+                engine_dtype=engine_dtype
+                if engine_dtype is not None
+                else identity.engine_dtype,
                 tags=tags if tags is not None else identity.tags,
             )
         object.__setattr__(self, "identity", identity)
@@ -411,6 +444,11 @@ class ObjectKey:
         return self.identity.cache_salt
 
     @property
+    def engine_dtype(self) -> str:
+        """Read the engine KV dtype signature from the identity."""
+        return self.identity.engine_dtype
+
+    @property
     def kv_rank(self) -> int:
         """Read kv_rank from the identity."""
         return self.identity.kv_rank
@@ -428,6 +466,7 @@ class ObjectKey:
             kv_rank=self.kv_rank,
             object_group_id=self.object_group_id,
             cache_salt=self.cache_salt,
+            engine_dtype=self.identity.engine_dtype,
             tags=self.identity.tags,
         )
 
@@ -523,6 +562,8 @@ class EncodedObjectKey:
     deserialize."""
 
     cache_salt: str = ""
+    engine_dtype: str = ""
+    """Engine KV dtype compatibility signature (defaults to empty)."""
     tags: Mapping[str, str] = field(default_factory=dict)
     """Canonical matching tags that participate in object identity."""
 
@@ -543,6 +584,7 @@ class EncodedObjectKey:
             kv_rank=self.kv_rank,
             object_group_id=self.object_group_id,
             cache_salt=self.cache_salt,
+            engine_dtype=self.engine_dtype,
             tags=self.tags,
         )
 
@@ -941,6 +983,7 @@ def ipc_key_to_object_keys(
                 kv_rank=kv_rank,
                 object_group_id=object_group_id,
                 cache_salt=cache_salt,
+                engine_dtype=ipc_key.engine_dtype,
                 extra_attributes=extra_attributes,
                 tags=tags,
             )

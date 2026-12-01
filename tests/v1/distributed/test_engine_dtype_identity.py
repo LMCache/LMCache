@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The engine KV dtype signature is a named identity field, not a tag.
+
+The field is canonical in memory and travels in the reserved ``kv_dtype``
+slot on the wire/storage name, so names written while the dtype lived in the
+tag map keep the same bytes.
+"""
+
+# Third Party
+import pytest
+
+# First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.distributed.api import (
+    DEFAULT_SHARD_REPLICATION_DESC,
+    ENGINE_DTYPE_TAG,
+    ObjectKey,
+    ObjectKeyIdentity,
+    ipc_key_to_object_keys,
+)
+from lmcache.v1.distributed.key_codec import (
+    decode_fs_filename,
+    decode_storage_key,
+    encode_fs_filename,
+    encode_storage_key,
+    encode_tags,
+)
+
+
+def _key(engine_dtype: str = "", tags: dict[str, str] | None = None) -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="org/model",
+        kv_rank=3,
+        object_group_id=7,
+        cache_salt="tenant",
+        engine_dtype=engine_dtype,
+        tags=tags or {},
+    )
+
+
+class TestIdentityField:
+    def test_defaults_to_empty(self):
+        identity = ObjectKeyIdentity(
+            chunk_hash=bytes(range(32)), kv_rank=0, model_name="m"
+        )
+        assert identity.engine_dtype == ""
+
+    def test_clashes_with_legacy_tag(self):
+        with pytest.raises(ValueError, match="conflicts"):
+            ObjectKeyIdentity(
+                chunk_hash=bytes(range(32)),
+                kv_rank=0,
+                model_name="m",
+                engine_dtype="f8pth",
+                tags={ENGINE_DTYPE_TAG: "bf16"},
+            )
+
+    def test_legacy_tag_is_lifted(self):
+        identity = ObjectKeyIdentity(
+            chunk_hash=bytes(range(32)),
+            kv_rank=0,
+            model_name="m",
+            tags={ENGINE_DTYPE_TAG: "f8pth"},
+        )
+        assert identity.engine_dtype == "f8pth"
+        assert dict(identity.tags) == {}
+
+    @pytest.mark.parametrize("value", ["a@b", "a/b", "a\\b", "a\x00b", "x" * 257])
+    def test_rejects_unusable_signature(self, value: str):
+        with pytest.raises(ValueError):
+            ObjectKeyIdentity(
+                chunk_hash=bytes(range(32)),
+                kv_rank=0,
+                model_name="m",
+                engine_dtype=value,
+            )
+
+    def test_flat_constructor_and_replace(self):
+        key = _key("f8pth")
+        assert key.engine_dtype == "f8pth"
+        moved = ObjectKey(chunk_hash=b"x" * 32, model_name="m", kv_rank=0)
+        assert moved.engine_dtype == ""
+        assert (
+            ObjectKey(identity=key.identity, engine_dtype="bf16").engine_dtype == "bf16"
+        )
+
+
+class TestStorageName:
+    def test_roundtrip_keeps_the_field(self):
+        key = _key("fp8_e4m3|skip:3,7|auto:bf16")
+        recovered = decode_storage_key(encode_storage_key(key))
+        assert recovered.engine_dtype == key.engine_dtype
+        assert dict(recovered.identity.tags) == {}
+
+    def test_name_is_byte_identical_to_the_legacy_tag_slot(self):
+        key = _key("f8pth")
+        token = encode_tags({ENGINE_DTYPE_TAG: "f8pth"})
+        expected = f"org/model@00000003@7@{bytes(range(32)).hex()}@tenant@{token}"
+        assert encode_storage_key(key) == expected
+
+    def test_a_legacy_tag_name_decodes_to_the_field(self):
+        token = encode_tags({ENGINE_DTYPE_TAG: "f8pth"})
+        legacy = f"org/model@00000003@7@{bytes(range(32)).hex()}@tenant@{token}"
+        recovered = decode_storage_key(legacy)
+        assert recovered.engine_dtype == "f8pth"
+        assert dict(recovered.identity.tags) == {}
+
+    def test_fs_filename_roundtrip(self):
+        key = _key("f8pth")
+        assert decode_fs_filename(encode_fs_filename(key)) == key
+
+
+class TestIpcPropagation:
+    def test_ipc_key_carries_the_field_into_object_keys(self):
+        ipc = IPCCacheServerKey.from_token_ids(
+            model_name="m",
+            world_size=1,
+            worker_id=0,
+            token_ids=[1, 2, 3],
+            cache_salt="tenant",
+            engine_dtype="f8pth",
+        )
+        out = ipc_key_to_object_keys(
+            ipc, [b"a" * 32], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+        assert len(out) == 1
+        assert out[0].engine_dtype == "f8pth"
+        assert dict(out[0].identity.tags) == {}
+
+    def test_no_worker_id_version_keeps_the_field(self):
+        ipc = IPCCacheServerKey.from_token_ids(
+            model_name="m",
+            world_size=1,
+            worker_id=0,
+            token_ids=[1],
+            engine_dtype="f8pth",
+        )
+        assert ipc.no_worker_id_version().engine_dtype == "f8pth"
+
+    @pytest.mark.parametrize("value", ["a@b", "a/b", "x" * 257])
+    def test_ipc_key_rejects_unusable_signature(self, value: str):
+        with pytest.raises(ValueError):
+            IPCCacheServerKey.from_token_ids(
+                model_name="m",
+                world_size=1,
+                worker_id=0,
+                token_ids=[1],
+                engine_dtype=value,
+            )
