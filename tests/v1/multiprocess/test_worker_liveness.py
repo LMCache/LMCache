@@ -66,9 +66,17 @@ def test_transfer_factories_gate_modules(
         (EngineDrivenTransferModule, ("engine_driven", "auto")),
     ):
         monkeypatch.setattr(module_type, "__init__", MagicMock(return_value=None))
-        assert isinstance(module_type.create(build_ctx), module_type) == (
-            mode in supported
+        module = module_type.create(build_ctx)
+        assert isinstance(module, module_type) == (mode in supported)
+        registration = (
+            "register_kv_cache"
+            if module_type is LMCacheDrivenTransferModule
+            else "register_kv_cache_engine_driven_context"
         )
+        if module is not None:
+            assert build_ctx.registration_targets[registration] is module
+        else:
+            assert registration not in build_ctx.registration_targets
 
 
 def _event_module(
@@ -163,7 +171,9 @@ def test_gpu_register_inserts_unlatched_entry(monkeypatch) -> None:
     monkeypatch.setattr(gpu_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
     module = _bare_gpu_module()
 
-    module.register_kv_cache(1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [])
+    module.register_kv_cache(
+        1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [], event_profile=None
+    )
 
     assert module.tracked_instance_count() == 1
     entry = module.get_and_touch_context_entry(1)
@@ -182,10 +192,14 @@ def test_gpu_noop_register_refreshes_without_latching(monkeypatch) -> None:
     monkeypatch.setattr(gpu_mod, "create_cache_context", create)
     monkeypatch.setattr(gpu_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
     module = _bare_gpu_module()
-    module.register_kv_cache(1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [])
+    module.register_kv_cache(
+        1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [], event_profile=None
+    )
     module._cache_contexts[1].last_seen = 0.0
 
-    module.register_kv_cache(1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [])
+    module.register_kv_cache(
+        1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [], event_profile=None
+    )
 
     assert create.call_count == 1  # not rebuilt
     assert module._cache_contexts[1].last_seen > 0.0  # refreshed
@@ -195,7 +209,7 @@ def test_gpu_noop_register_refreshes_without_latching(monkeypatch) -> None:
 def test_gpu_touch_latches_get_does_not() -> None:
     """touch_instance marks ping-proven; get_and_touch_context_entry only refreshes."""
     module = _bare_gpu_module()
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, last_seen=0.0)
+    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, last_seen=0.0)
 
     module.get_and_touch_context_entry(1)
     assert module._cache_contexts[1].last_seen > 0.0
@@ -211,10 +225,10 @@ def test_gpu_reap_two_tier_windows() -> None:
     until the larger registration grace."""
     module = _bare_gpu_module()
     old = time.monotonic() - 1000.0
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, old, True)
-    module._cache_contexts[2] = ContextEntry(MagicMock(), "m", 1, old, False)
+    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, old, True)
+    module._cache_contexts[2] = ContextEntry(MagicMock(), "m", 1, 256, old, False)
     module._cache_contexts[3] = ContextEntry(
-        MagicMock(), "m", 1, time.monotonic(), True
+        MagicMock(), "m", 1, 256, time.monotonic(), True
     )
 
     reaped = module.reap_stale_instances(120.0, 3600.0)
@@ -229,7 +243,7 @@ def test_gpu_reap_two_tier_windows() -> None:
 def test_gpu_unregister_cleans_up() -> None:
     """unregister_kv_cache pops and releases; missing id is a no-op."""
     module = _bare_gpu_module()
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, time.monotonic())
+    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, time.monotonic())
 
     module.unregister_kv_cache(1)
     assert module.tracked_instance_count() == 0
@@ -246,11 +260,11 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     module = _bare_non_gpu_module()
     old = time.monotonic() - 1000.0
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, old, True
+        MagicMock(), "m", 1, 256, old, True
     )
     module._strategies[1] = MagicMock()
     module._engine_driven_contexts[2] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, old, False
+        MagicMock(), "m", 1, 256, old, False
     )
     module._strategies[2] = MagicMock()
 
@@ -266,7 +280,7 @@ def test_non_gpu_resolve_for_transfer_refreshes_and_raises() -> None:
     last_seen; an unknown id raises ValueError."""
     module = _bare_non_gpu_module()
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 0.0, False
+        MagicMock(), "m", 1, 256, 0.0, False
     )
     strategy = MagicMock()
     module._strategies[1] = strategy
@@ -322,6 +336,60 @@ def test_management_ping_touches_targets() -> None:
     assert mgmt.ping(42) is True
     assert mgmt.ping(None) is True
     assert target.touched == [42]
+
+
+@pytest.mark.parametrize("transport", ["zmq", "grpc"])
+@pytest.mark.parametrize("engine_driven", [False, True])
+def test_registration_probe_detects_reaped_context_on_live_server(
+    transport: Literal["zmq", "grpc"], engine_driven: bool
+) -> None:
+    """A successful ordinary PING must not hide a missing KV registration."""
+    gpu = _bare_gpu_module()
+    engine = _bare_non_gpu_module()
+    gpu._cache_contexts[42] = ContextEntry(MagicMock(), "m", 1, chunk_size=256)
+    engine._engine_driven_contexts[42] = non_gpu_mod.EngineDrivenContextEntry(
+        MagicMock(), "m", 1, chunk_size=256
+    )
+    engine._strategies[42] = MagicMock()
+    management = ManagementModule(
+        gpu.context,
+        liveness_targets=[gpu, engine],
+        registration_targets={
+            "register_kv_cache": gpu,
+            "register_kv_cache_engine_driven_context": engine,
+        },
+    )
+    config = MPServerConfig(transport=transport, host="127.0.0.1", port=0)
+    server: Any = create_request_server([management], config)
+    url = (
+        f"grpc://127.0.0.1:{server.bound_port}"
+        if transport == "grpc"
+        else server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
+    )
+    server.start()
+    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    registration = (
+        "register_kv_cache_engine_driven_context"
+        if engine_driven
+        else "register_kv_cache"
+    )
+    try:
+        assert client.ping_registered(42, registration).result(timeout=5) is True
+        assert client.ping_registered(99, registration).result(timeout=5) is False
+        assert client.ping_registered(42, "unknown").result(timeout=5) is False
+        # Model a pause beyond the reap window without a wall-clock sleep.
+        if engine_driven:
+            engine._engine_driven_contexts[42].last_seen = 0
+            assert engine.reap_stale_instances(30, 30) == [42]
+        else:
+            gpu._cache_contexts[42].last_seen = 0
+            assert gpu.reap_stale_instances(30, 30) == [42]
+        assert client.ping(42).result(timeout=5) is True
+        assert client.ping_registered(42, registration).result(timeout=5) is False
+    finally:
+        client.close()
+        server.close()
+        engine.close()
 
 
 def test_management_clear_defaults_to_non_force() -> None:
