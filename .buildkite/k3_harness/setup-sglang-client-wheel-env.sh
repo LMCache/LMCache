@@ -26,5 +26,6 @@ fi
 # torch's CUDA dependencies live on the PyTorch index, as in setup-env.sh.
 index_args+=(--extra-index-url https://download.pytorch.org/whl/cu130)
 echo "--- :package: SGLang ${PINNED_SGLANG_VERSION} from the nightly wheel"
-uv pip install "sglang==${PINNED_SGLANG_VERSION}" "${index_args[@]}"
+uv pip install "sglang==${PINNED_SGLANG_VERSION}" "${index_args[@]}" \
+    --index-strategy unsafe-best-match
 python -c "import sglang; print(f'sglang={sglang.__version__} from the nightly wheel')"
