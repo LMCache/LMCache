@@ -74,6 +74,14 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
                             size_t batch_chunk_num_bytes) override;
   uint64_t submit_batch_exists(const std::vector<std::string>& keys) override;
 
+  // Read source-file intervals, in order, into each compact destination.
+  // source_sizes are the exact expected full file sizes. The compact buffers
+  // stay owned by the caller until the ordinary completion is drained.
+  uint64_t submit_batch_get_ranges(
+      const std::vector<std::string>& keys, const std::vector<void*>& bufs,
+      const std::vector<size_t>& lens, const std::vector<size_t>& source_sizes,
+      const std::vector<std::vector<std::pair<size_t, size_t>>>& ranges);
+
  protected:
   WorkerFSConn create_connection() override;
   void do_single_get(WorkerFSConn& conn, const std::string& key, void* buf,
@@ -96,6 +104,8 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
     std::vector<void*> buf_ptrs;
     std::vector<size_t> buf_lens;
     size_t batch_chunk_num_bytes = 0;
+    std::vector<size_t> source_sizes;
+    std::vector<std::vector<std::pair<size_t, size_t>>> ranges;
     std::vector<uint8_t> ok;  // per-key result, moved into the Completion
     size_t next_idx = 0;
     size_t remaining = 0;
@@ -125,6 +135,9 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
   // `lk` holding read_mu_.
   void run_lookup(WorkerFSConn& conn, std::unique_lock<std::mutex>& lk);
   void run_read(WorkerFSConn& conn, std::unique_lock<std::mutex>& lk);
+  void read_ranges(WorkerFSConn& conn, const std::string& key, void* buffer,
+                   size_t source_size,
+                   const std::vector<std::pair<size_t, size_t>>& ranges);
   // Claims the next key of the front batch, dequeuing the batch once all its
   // keys are claimed.  Requires read_mu_.
   static std::pair<std::shared_ptr<PoolBatch>, size_t> claim_next_key(

@@ -16,5 +16,36 @@ PYBIND11_MODULE(lmcache_fs, m) {
            &lmcache::connector::FSConnector::read_budget_bytes,
            "Bytes allowed outstanding against the device; 0 when there is "
            "no read pool.")
+      .def(
+          "submit_batch_get_ranges",
+          [](lmcache::connector::FSConnector& self,
+             const std::vector<std::string>& keys, py::list memoryviews,
+             const std::vector<size_t>& source_sizes,
+             const std::vector<std::vector<std::pair<size_t, size_t>>>&
+                 ranges) {
+            if (keys.size() != memoryviews.size()) {
+              throw std::invalid_argument("key/buffer size mismatch");
+            }
+            std::vector<void*> buffers;
+            std::vector<size_t> sizes;
+            buffers.reserve(keys.size());
+            sizes.reserve(keys.size());
+            for (auto view : memoryviews) {
+              auto info =
+                  py::reinterpret_borrow<py::buffer>(view).request(true);
+              if (info.itemsize != 1 || info.ndim != 1 ||
+                  info.strides[0] != 1) {
+                throw std::invalid_argument(
+                    "range destination must be contiguous writable bytes");
+              }
+              buffers.push_back(info.ptr);
+              sizes.push_back(static_cast<size_t>(info.size));
+            }
+            py::gil_scoped_release release;
+            return self.submit_batch_get_ranges(keys, buffers, sizes,
+                                                source_sizes, ranges);
+          },
+          py::arg("keys"), py::arg("memoryviews"), py::arg("source_sizes"),
+          py::arg("ranges"))
           LMCACHE_BIND_CONNECTOR_METHODS(lmcache::connector::FSConnector);
 }

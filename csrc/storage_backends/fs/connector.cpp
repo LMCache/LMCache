@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -284,6 +285,103 @@ uint64_t FSConnector::submit_batch_get(const std::vector<std::string>& keys,
   return future_id;
 }
 
+uint64_t FSConnector::submit_batch_get_ranges(
+    const std::vector<std::string>& keys, const std::vector<void*>& bufs,
+    const std::vector<size_t>& lens, const std::vector<size_t>& source_sizes,
+    const std::vector<std::vector<std::pair<size_t, size_t>>>& ranges) {
+  if (read_max_bytes_in_flight_ == 0) {
+    throw std::invalid_argument("range reads require the filesystem read pool");
+  }
+  validate_batch_inputs(keys, bufs, lens);
+  if (source_sizes.size() != keys.size() || ranges.size() != keys.size()) {
+    throw std::invalid_argument("range metadata size mismatch");
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (source_sizes[i] >
+        static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+      throw std::invalid_argument(
+          "range source size exceeds the file offset limit");
+    }
+    if (ranges[i].empty()) {
+      throw std::invalid_argument("range list must not be empty");
+    }
+    size_t total = 0;
+    for (const auto& [offset, size] : ranges[i]) {
+      if (size == 0 || offset > source_sizes[i] ||
+          size > source_sizes[i] - offset || size > lens[i] - total) {
+        throw std::invalid_argument("range outside source or destination");
+      }
+      total += size;
+    }
+    if (total != lens[i]) {
+      throw std::invalid_argument("ranges must fill the compact destination");
+    }
+  }
+  auto batch = new_pool_batch(keys);
+  batch->buf_ptrs = bufs;
+  batch->buf_lens = lens;
+  batch->source_sizes = source_sizes;
+  batch->ranges = ranges;
+  const auto id = batch->future_id;
+  enqueue_pool_batch(get_queue_, std::move(batch));
+  return id;
+}
+
+void FSConnector::read_ranges(
+    WorkerFSConn& conn, const std::string& key, void* buffer,
+    size_t source_size, const std::vector<std::pair<size_t, size_t>>& ranges) {
+  const auto file_path = conn.base_path / key_to_filename(key);
+  int flags = O_RDONLY;
+#ifdef O_DIRECT
+  if (conn.use_odirect && conn.disk_block_size != 0) {
+    const size_t block = conn.disk_block_size;
+    size_t destination = 0;
+    bool aligned = true;
+    for (const auto& [offset, size] : ranges) {
+      const auto address =
+          reinterpret_cast<std::uintptr_t>(buffer) + destination;
+      if (offset % block != 0 || size % block != 0 || address % block != 0) {
+        aligned = false;
+        break;
+      }
+      destination += size;
+    }
+    if (aligned) flags |= O_DIRECT;
+  }
+#endif
+  int fd = ::open(file_path.c_str(), flags);
+  if (fd < 0) {
+    throw std::runtime_error("open for range read failed: " +
+                             std::string(strerror(errno)));
+  }
+  try {
+    struct stat info;
+    if (::fstat(fd, &info) != 0 || info.st_size < 0 ||
+        static_cast<size_t>(info.st_size) != source_size) {
+      throw std::runtime_error("range source file size mismatch");
+    }
+    size_t destination = 0;
+    for (const auto& [offset, size] : ranges) {
+      size_t completed = 0;
+      while (completed < size) {
+        ssize_t n =
+            ::pread(fd, static_cast<char*>(buffer) + destination + completed,
+                    size - completed, offset + completed);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+          throw std::runtime_error("incomplete filesystem range read");
+        }
+        completed += static_cast<size_t>(n);
+      }
+      destination += size;
+    }
+  } catch (...) {
+    ::close(fd);
+    throw;
+  }
+  ::close(fd);
+}
+
 uint64_t FSConnector::submit_batch_exists(
     const std::vector<std::string>& keys) {
   if (read_max_bytes_in_flight_ == 0) {
@@ -431,8 +529,13 @@ void FSConnector::run_read(WorkerFSConn& conn,
   uint8_t ok = 1;
   const std::string& key = batch->keys[idx];
   try {
-    do_single_get(conn, key, batch->buf_ptrs[idx], len,
-                  batch->batch_chunk_num_bytes);
+    if (batch->ranges.empty()) {
+      do_single_get(conn, key, batch->buf_ptrs[idx], len,
+                    batch->batch_chunk_num_bytes);
+    } else {
+      read_ranges(conn, key, batch->buf_ptrs[idx], batch->source_sizes[idx],
+                  batch->ranges[idx]);
+    }
   } catch (const std::exception& e) {
     ok = 0;
     fprintf(stderr, "[LMCache GET] key %s failed: %s\n", key.c_str(), e.what());
