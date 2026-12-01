@@ -47,10 +47,8 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
 )
 from lmcache.integration.vllm.utils import mm_hash_to_token_values  # noqa: E402
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
-from lmcache.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 from lmcache.v1.common.token_codec import pack_token_ids
-
-pytestmark = pytest.mark.no_shared_allocator
+from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 
 
 def _config(transfer_config: KVTransferConfig) -> VllmConfig:
@@ -135,6 +133,11 @@ def lazy_offload(request: pytest.FixtureRequest) -> bool:
 @pytest.fixture
 def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Stub transport, telemetry and GPU resources, keeping worker logic real."""
+    # Direct connector tests can exercise readiness with the stable vLLM wheel.
+    # Real MultiConnector readiness dispatch is tested only when upstream has it.
+    monkeypatch.setattr(
+        KVConnectorBase_V1, "on_kv_cache_ready", MagicMock(), raising=False
+    )
     scheduler = MagicMock(lmcache_tokens_per_chunk=4)
     scheduler.check_lookup_result.return_value = 0
     transfer = MagicMock()
@@ -143,6 +146,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         submit.return_value.query.return_value = True
         submit.return_value.result.return_value = True
     telemetry = MagicMock()
+    heartbeat = MagicMock()
     pool = MagicMock(blocks=[SimpleNamespace(block_hash=bytes([i])) for i in range(8)])
     monkeypatch.setattr(
         connector_mod, "LMCacheMPSchedulerAdapter", lambda **kw: scheduler
@@ -152,7 +156,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", MagicMock())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 4)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
-    monkeypatch.setattr(adapter_mod, "HeartbeatThread", MagicMock())
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", heartbeat)
     monkeypatch.setattr(adapter_mod, "set_ipc_policy", MagicMock())
     monkeypatch.setattr(
         adapter_mod, "create_transfer_context", lambda *a, **kw: transfer
@@ -164,6 +168,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         scheduler=scheduler,
         transfer=transfer,
         telemetry=telemetry,
+        heartbeat=heartbeat,
         pool=pool,
         kv_caches={"layer": torch.empty(2, 8, 4, 1, 8)},
     )
@@ -190,6 +195,7 @@ def connectors(
     worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
     scheduler.bind_gpu_block_pool(mock_io.pool)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     try:
         yield scheduler, worker
     finally:
@@ -261,6 +267,7 @@ def test_worker_sleep_hooks_drop_and_redo_registration(
     )
     worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     try:
         worker.unregister_kv_caches()
         worker.unregister_kv_caches()
@@ -511,6 +518,7 @@ def test_receive_failure_reporting(
         worker.register_kv_caches(
             {f"layer{i}": mock_io.kv_caches["layer"].clone() for i in range(num_groups)}
         )
+        worker.on_kv_cache_ready()
         future = mock_io.transfer.submit_retrieve.return_value
         future.query.return_value = False
         future.result.return_value = retrieve_success
@@ -687,6 +695,10 @@ def test_delayed_request_is_reported_by_ranks_without_its_store(
 
 @pytest.mark.parametrize("mp_role", ["kv_both", "kv_consumer"])
 @pytest.mark.parametrize("peer_delays_free", [False, True])
+@pytest.mark.skipif(
+    not hasattr(MultiConnector, "on_kv_cache_ready"),
+    reason="Real MultiConnector readiness requires vLLM #66574",
+)
 def test_multi_connector_child_role_and_completion(
     mp_role: str,
     peer_delays_free: bool,
@@ -737,6 +749,7 @@ def test_multi_connector_child_role_and_completion(
     scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, None)
     worker = MultiConnector(config, KVConnectorRole.WORKER, None)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     request = _request()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     scheduler.update_state_after_alloc(
@@ -907,17 +920,13 @@ def test_scheduler_kv_events_preserve_store_remove_store(
 
 
 @pytest.mark.parametrize("replay", [0, 128])
-def test_full_prompt_hit_stays_chunk_aligned_under_prefix_replay(
+def test_full_prompt_hit_retrieves_only_into_the_blocks_vllm_allocates(
     mock_io: SimpleNamespace, replay: int
 ) -> None:
-    """A full-prompt hit must not retrieve past what vLLM allocates.
-
-    With SWA bounded replay vLLM floors the external hit to the scheduler
-    block boundary before allocating, so the classic ``ret - 1`` leaves the
-    retrieve one block past the allocation. Under replay the connector gives
-    back the last chunk instead (retrieve end 8 of 12, lock on [8, 12)
-    released); without replay the ``ret - 1`` rule is unchanged.
-    """
+    """A full-prompt hit must not retrieve past what vLLM allocates. SWA
+    replay floors the hit to a block boundary, so the connector gives back the
+    last chunk ([8, 12) released); otherwise the whole prompt is loaded and
+    vLLM recomputes the last token."""
     config = _config(
         KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
     )
@@ -930,17 +939,16 @@ def test_full_prompt_hit_stays_chunk_aligned_under_prefix_replay(
         need, async_load = scheduler.get_num_new_matched_tokens(request, 0)
         assert need is not None  # the lookup result is ready
         tracker = scheduler.request_trackers[request.request_id]
+        assert (need, async_load) == (8 if replay else 12, True)
         if replay:
-            assert (need, async_load) == (8, True)
             assert tracker.num_lmcache_hit_tokens == 8
             assert tracker.pending_free_ranges == [(8, 12)]
         else:
-            assert (need, async_load) == (11, True)
             assert tracker.num_lmcache_hit_tokens == 12
             assert tracker.pending_free_ranges == []
         # vLLM allocates exactly the blocks it was told about (8 tokens = 2
         # blocks under replay); the retrieve must fit in them.
-        n_blocks = 2 if replay else 3
+        n_blocks = -(-need // 4)
         scheduler.update_state_after_alloc(
             request,
             MagicMock(get_block_ids=lambda: (list(range(1, n_blocks + 1)),)),
@@ -956,6 +964,83 @@ def test_full_prompt_hit_stays_chunk_aligned_under_prefix_replay(
         if replay:
             kwargs = mock_io.scheduler.free_lookup_locks.call_args.kwargs
             assert kwargs["extra_ranges"] == ((8, 12),)
+    finally:
+        scheduler.shutdown()
+
+
+def test_full_prompt_hit_with_a_sliding_window_group_holds_back_the_last_token(
+    mock_io: SimpleNamespace,
+) -> None:
+    """With a sliding-window group in vLLM's KV cache config, a full-prompt
+    hit is reported as P - 1, so vLLM allocates the window of the last
+    token it recomputes; the retrieve still covers the whole prompt."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    layout = {"block_size": 4, "num_kv_heads": 1, "head_size": 8}
+    if hasattr(kv_cache_interface, "KVCacheGroup"):
+        # Third Party
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        # Newer vLLM keeps the window in the group's manager config.
+        group: Any = kv_cache_interface.KVCacheGroup(
+            kv_cache_specs={
+                "layer": kv_cache_interface.AttentionSpec(**layout, dtype=torch.float32)
+            },
+            manager_config=kv_cache_interface.ManagerConfig(
+                SlidingWindowManager, SlidingWindowManager.Params(sliding_window=8)
+            ),
+            block_size=4,
+        )
+    else:
+        spec = kv_cache_interface.SlidingWindowSpec(
+            **layout, dtype=torch.float32, sliding_window=8
+        )
+        group = kv_cache_interface.KVCacheGroupSpec(["layer"], spec)
+    cache_config = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[group]
+    )
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER, cache_config)
+    scheduler.bind_gpu_block_pool(mock_io.pool)
+    try:
+        request = _request()  # 12 prompt tokens, chunk 4
+        mock_io.scheduler.check_lookup_result.return_value = 12
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (11, True)
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 11
+        )
+        metadata = scheduler.build_connector_meta(_schedule())
+        assert isinstance(metadata, LMCacheMPConnectorMetadata)
+        (meta,) = metadata.requests
+        assert meta.direction == "RETRIEVE"
+        assert (meta.op.start, meta.op.end) == (0, 12)
+        assert meta.op.block_ids == [[1, 2, 3]]
+    finally:
+        scheduler.shutdown()
+
+
+def test_full_prompt_hit_one_past_vllms_hit_loads_nothing_and_frees_locks(
+    mock_io: SimpleNamespace,
+) -> None:
+    """vLLM holds P - 1 tokens and recomputes the last one, so the connector
+    loads nothing, as on dev, and frees every lookup lock."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    scheduler.bind_gpu_block_pool(mock_io.pool)
+    try:
+        request = _request()  # 12 prompt tokens, chunk 4
+        mock_io.scheduler.check_lookup_result.return_value = 12
+        assert scheduler.get_num_new_matched_tokens(request, 11) == (0, False)
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 0
+        )
+        kwargs = mock_io.scheduler.free_lookup_locks.call_args.kwargs
+        assert (kwargs["start"], kwargs["end"]) == (0, 12)
+        metadata = scheduler.build_connector_meta(_schedule())
+        assert isinstance(metadata, LMCacheMPConnectorMetadata)
+        assert [meta.direction for meta in metadata.requests] == []
     finally:
         scheduler.shutdown()
 
@@ -1026,3 +1111,77 @@ def test_block_allocation_records_carry_key_token_ids(
         assert records == expected
     finally:
         connector.shutdown()
+
+
+def test_startup_registration_waits_for_ready(mock_io: SimpleNamespace) -> None:
+    """Register and start heartbeat only after vLLM signals readiness."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        worker.register_kv_caches(mock_io.kv_caches)
+        mock_io.transfer.register.assert_not_called()
+        mock_io.heartbeat.assert_not_called()
+        worker.on_kv_cache_ready()
+        worker.on_kv_cache_ready()
+        mock_io.transfer.register.assert_called_once()
+        mock_io.heartbeat.return_value.start.assert_called_once_with()
+    finally:
+        worker.shutdown()
+
+
+def test_startup_registration_failure_does_not_start_heartbeat(
+    mock_io: SimpleNamespace,
+) -> None:
+    """A missing registration ACK fails readiness without starting heartbeat."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    mock_io.transfer.register.side_effect = TimeoutError("registration ACK timed out")
+    try:
+        worker.register_kv_caches(mock_io.kv_caches)
+        with pytest.raises(ConnectionError, match="register_kv_caches"):
+            worker.on_kv_cache_ready()
+        mock_io.heartbeat.assert_not_called()
+        mock_io.transfer.close.assert_called_once_with()
+    finally:
+        worker.shutdown()
+
+
+def test_worker_without_ready_hook_keeps_legacy_registration(
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Old engines warn, register immediately, and start heartbeat on first I/O."""
+    monkeypatch.delattr(KVConnectorBase_V1, "on_kv_cache_ready")
+    monkeypatch.setattr(connector_mod.logger, "handlers", [caplog.handler])
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        assert "on_kv_cache_ready" in caplog.text
+        assert "Upgrade vLLM" in caplog.text
+        mock_io.transfer.register.assert_not_called()
+        worker.register_kv_caches(mock_io.kv_caches)
+        mock_io.transfer.register.assert_called_once()
+        worker.register_kv_caches(mock_io.kv_caches)
+        assert mock_io.transfer.register.call_count == 2
+        mock_io.heartbeat.assert_not_called()
+        worker.worker_adapter.submit_retrieve_request(
+            "request",
+            LoadStoreOp(
+                token_bytes=pack_token_ids([1, 2, 3, 4]),
+                block_ids=[[2]],
+                end=4,
+            ),
+            None,
+        )
+        mock_io.transfer.submit_retrieve.assert_called_once()
+        mock_io.heartbeat.return_value.start.assert_called_once_with()
+        assert worker.get_finished(set()) == (set(), {"request"})
+    finally:
+        worker.shutdown()
