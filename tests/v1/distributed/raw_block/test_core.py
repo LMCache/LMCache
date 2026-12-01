@@ -26,6 +26,7 @@ import torch
 from lmcache.v1.distributed.l2_adapters.raw_block import (
     RawBlockCore,
     RawBlockCoreConfig,
+    RawBlockPutManyResult,
     encode_object_key,
     normalize_raw_block_placement_ids,
 )
@@ -1355,6 +1356,22 @@ def test_raw_block_core_posix_put_many_uses_sequential_pwrite(tmp_path: Path) ->
         core.close()
 
 
+def test_raw_block_core_put_many_dispatches_by_capability_not_engine_name() -> None:
+    core = object.__new__(RawBlockCore)
+    core.io_engine = "posix"
+    core._io_engine = Mock(max_batch_size=4, worker_error=Mock(return_value=None))
+    batch_result = RawBlockPutManyResult(results=[True, True], stored_keys=["a", "b"])
+    batch_io = Mock(return_value=batch_result)
+    keys = [Mock(), Mock()]
+    objs = [Mock(), Mock()]
+
+    # A posix-named engine that reports batching capability must still batch.
+    with patch.object(core, "_put_many_batch_io", batch_io):
+        assert core.put_many(keys, objs) is batch_result
+
+    batch_io.assert_called_once_with(keys, objs, [None, None])
+
+
 @requires_rust_raw_block_io
 def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
     path = make_raw_block_file(tmp_path)
@@ -1497,7 +1514,9 @@ def test_raw_block_core_uses_bounded_posix_recovery_read_tasks(monkeypatch):
     }
     core._lock_refcnt = {}
     core._meta_dirty_total = 0
-    core.io_engine = "posix"
+    # ``io_engine`` is deliberately unset: dispatch must use the engine's batch
+    # capability, not its name.
+    core._io_engine = Mock(max_batch_size=1)
     core._recovery_read_threads = 3
     core._read_slot_header = lambda offset: (
         specs[(offset // 4096) - 1].slot_identity,
@@ -1547,7 +1566,9 @@ def test_raw_block_core_iouring_recovery_does_not_use_posix_threads(monkeypatch)
     }
     core._lock_refcnt = {}
     core._meta_dirty_total = 0
-    core.io_engine = "io_uring"
+    # ``io_engine`` is deliberately unset: dispatch must use the engine's batch
+    # capability, not its name.
+    core._io_engine = Mock(max_batch_size=4)
     core.use_uring_cmd = False
     core._recovery_read_threads = 8
     core._read_slot_header = lambda offset: (
@@ -1571,6 +1592,36 @@ def test_raw_block_core_iouring_recovery_does_not_use_posix_threads(monkeypatch)
     core._validate_loaded_entries()
 
     assert list(core._index) == [spec.encoded for spec in specs]
+
+
+def test_read_slot_headers_dispatches_by_max_batch_size_not_engine_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    specs = [encode_object_key(make_object_key(i)) for i in range(61, 64)]
+    expected = [(spec.slot_identity, 64) for spec in specs]
+    offsets = [4096, 8192, 12288]
+
+    # A posix-named engine that reports batching capability still batches.
+    batching = _make_recovery_core(specs, io_engine="posix", max_batch_size=4)
+    batched = Mock(return_value=expected)
+    threaded = Mock(return_value=expected)
+    monkeypatch.setattr(batching, "_read_slot_headers_batched", batched)
+    monkeypatch.setattr(batching, "_read_slot_headers_parallel", threaded)
+
+    assert batching._read_slot_headers(offsets) == expected
+    batched.assert_called_once_with(offsets)
+    threaded.assert_not_called()
+
+    # An io_uring-named engine that reports no batching capability threads.
+    blocking = _make_recovery_core(specs, io_engine="io_uring", max_batch_size=1)
+    batched = Mock(return_value=expected)
+    threaded = Mock(return_value=expected)
+    monkeypatch.setattr(blocking, "_read_slot_headers_batched", batched)
+    monkeypatch.setattr(blocking, "_read_slot_headers_parallel", threaded)
+
+    assert blocking._read_slot_headers(offsets) == expected
+    threaded.assert_called_once_with(offsets)
+    batched.assert_not_called()
 
 
 @requires_rust_raw_block_io
@@ -2300,8 +2351,18 @@ def _make_recovery_core(
     *,
     io_engine: str = "io_uring",
     use_uring_cmd: bool = False,
+    max_batch_size: int | None = None,
 ) -> RawBlockCore:
-    """Build a minimal RawBlockCore for recovery dispatch tests."""
+    """Build a minimal RawBlockCore for recovery dispatch tests.
+
+    Args:
+        specs: Key specs whose entries populate the in-memory index.
+        io_engine: Engine name recorded on the core. Dispatch ignores it, so
+            tests can pair a name with a different batching capability.
+        use_uring_cmd: Whether the core reports NVMe passthrough mode.
+        max_batch_size: Engine batching capability. Derived from ``io_engine``
+            when omitted.
+    """
     core = object.__new__(RawBlockCore)
     core._lock = threading.Lock()
     core._index = {
@@ -2311,6 +2372,9 @@ def _make_recovery_core(
     core._lock_refcnt = {}
     core._meta_dirty_total = 0
     core.io_engine = io_engine
+    if max_batch_size is None:
+        max_batch_size = 1 if io_engine == "posix" else 4
+    core._io_engine = Mock(max_batch_size=max_batch_size)
     core.use_uring_cmd = use_uring_cmd
     core._recovery_read_threads = 1
     return core

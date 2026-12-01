@@ -49,10 +49,12 @@ BUILD_ID="${BUILD_ID:-local_$$}"
 PID_FILE="/tmp/lmcache_mp_pids_${BUILD_ID}"
 LMCACHE_LOG="/tmp/build_${BUILD_ID}_lmcache.log"
 
+# At TP=2, an MLA page needs about 944 tokens to cover a KDA state page.
+# Use 960 to fit that state and satisfy vLLM's 64-token checkpoint alignment.
 # vLLM block size == LMCache chunk size for this model. 'align' requires
 # block_size <= max_num_batched_tokens < 2*block_size so every prefill step
 # advances exactly one block (one reusable linear-attention snapshot per chunk).
-CHUNK_SIZE="${CHUNK_SIZE:-944}"
+CHUNK_SIZE="${CHUNK_SIZE:-960}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1500}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.8}"
 # Readiness timeout for the vLLM launch. This is owned by the test (a 48B TP-shard
