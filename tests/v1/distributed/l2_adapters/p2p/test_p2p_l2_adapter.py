@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import contextmanager
+from typing import cast
 from unittest.mock import MagicMock, patch
 import logging
 import os
@@ -35,6 +36,7 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterBase,
 )
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
@@ -297,31 +299,93 @@ def test_factory_creates_adapter():
         adapter.close()
 
 
-def test_failed_region_registration_releases_rpc_resources() -> None:
-    """A failed transfer-channel handshake unwinds the RPC client, event fds
-    and notifier registrations acquired before it."""
+def test_configured_peer_connects_when_context_becomes_available() -> None:
+    """An adapter built before the context exists can load after it starts."""
     client = MagicMock(spec=P2PClient)
-    events = [MagicMock() for _ in range(3)]
-    for fd, event in enumerate(events):
-        event.fileno.return_value = fd
-    notifier = MagicMock()
-    context = MagicMock()
-    context.get_transfer_channel_client.side_effect = RuntimeError(
-        "registration failed"
+    keys = [_key(0)]
+    client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    client.p2p_query_lookup_results.return_value = _FakeFuture(
+        [TransferChannelAddress(offset=100, size=10)]
     )
+    context = MagicMock()
+    tc_client = context.get_transfer_channel_client.return_value
+    tc_client.submit_read.return_value = 1
     with (
         patch.object(p2p_mod, "P2PClient", return_value=client),
-        patch.object(p2p_mod, "create_event_notifier", side_effect=events),
+        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
+        patch.object(p2p_mod, "get_transfer_channel_context") as get_context,
+    ):
+        periodic.get.return_value = MagicMock()
+        get_context.side_effect = RuntimeError(
+            "Transfer channel context not initialized."
+        )
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            get_context.side_effect = None
+            get_context.return_value = context
+            lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+            lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
+            assert lookup_result is not None and lookup_result.test(0)
+            adapter.submit_load_task(
+                keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
+            )
+            tc_client.submit_read.assert_called_once()
+        finally:
+            adapter.close()
+        context.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+
+
+def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
+    """A failed first handshake is not retried on every request, and the
+    adapter is unhealthy until a handshake succeeds."""
+    clock = {"now": 0.0}
+    client = MagicMock(spec=P2PClient)
+    keys = [_key(0)]
+    client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    client.p2p_query_lookup_results.return_value = _FakeFuture(
+        [TransferChannelAddress(offset=100, size=10)]
+    )
+    context = MagicMock()
+    tc_client = context.get_transfer_channel_client.return_value
+    context.get_transfer_channel_client.side_effect = [
+        TimeoutError("connect timed out"),
+        tc_client,
+    ]
+    objects = cast(list[MemoryObj], [MagicMock(shm_offset=0, shm_byte_length=10)])
+
+    def load() -> None:
+        lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
+        assert lookup_result is not None and lookup_result.test(0)
+        adapter.submit_load_task(keys, objects)
+
+    with (
+        patch.object(p2p_mod, "P2PClient", return_value=client),
         patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
         patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+        patch.object(p2p_mod.time, "monotonic", side_effect=lambda: clock["now"]),
     ):
-        periodic.get.return_value = notifier
-        with pytest.raises(RuntimeError, match="registration failed"):
-            P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
-    client.close.assert_called_once()
-    for event in events:
-        event.close.assert_called_once()
-    assert {call.args[0] for call in notifier.unregister_fd.call_args_list} == {1, 2}
+        periodic.get.return_value = MagicMock()
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            assert adapter.report_status()["is_healthy"] is True
+
+            with pytest.raises(TimeoutError, match="connect timed out"):
+                load()
+            status = adapter.report_status()
+            assert status["is_healthy"] is False
+            assert status["handshake_failures"] == 1
+
+            with pytest.raises(RuntimeError, match="backed off"):
+                load()
+            assert context.get_transfer_channel_client.call_count == 1
+
+            clock["now"] = 1.1
+            load()
+            tc_client.submit_read.assert_called_once()
+            assert adapter.report_status()["is_healthy"] is True
+        finally:
+            adapter.close()
 
 
 def test_missing_periodic_notifier_unwinds_before_the_region_hook() -> None:
@@ -1101,8 +1165,22 @@ def test_close_unregisters_fds_and_closes_client():
         assert lookup_fd in unregistered
         assert load_fd in unregistered
         req_client.close.assert_called()
-        # The transfer-channel client is dropped from the context on close.
+        # The client is created on the first load, so an unused adapter has
+        # nothing to drop.
+        tc_ctx.get_transfer_channel_client.assert_not_called()
+        tc_ctx.remove_transfer_channel_client.assert_not_called()
+
+
+def test_close_releases_resolved_transfer_channel_once():
+    keys = [_key(0)]
+    with _adapter() as (adapter, req_client, tc_ctx, tc_client, _notifier):
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+        tc_client.submit_read.return_value = 1
+        adapter.submit_load_task(keys, [MagicMock(shm_offset=0, shm_byte_length=10)])
+        adapter.close()
+        adapter.close()
         tc_ctx.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+        req_client.close.assert_called_once()
 
 
 def test_close_is_idempotent():
@@ -1111,12 +1189,15 @@ def test_close_is_idempotent():
         adapter.close()
         # The second close is a no-op: no duplicate teardown of shared resources.
         req_client.close.assert_called_once()
-        tc_ctx.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+        tc_ctx.remove_transfer_channel_client.assert_not_called()
 
 
 def test_region_teardown_failure_keeps_rpc_open_for_retry() -> None:
     """A failed region teardown leaves the adapter open so close can retry."""
     with _adapter() as (adapter, client, context, _tc, notifier):
+        key = _key(0)
+        adapter._remote_addresses[key] = TransferChannelAddress(offset=100, size=10)
+        adapter.submit_load_task([key], [MagicMock(shm_offset=0, shm_byte_length=10)])
         context.remove_transfer_channel_client.side_effect = [
             RuntimeError("busy"),
             None,
