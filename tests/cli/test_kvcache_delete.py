@@ -144,6 +144,23 @@ class TestDeletedCount:
         assert "1" in out
         assert "Deleted objects" not in out
 
+    def test_l1_reports_skipped_objects(self, monkeypatch, capsys):
+        calls = []
+
+        def fake_request(method, url, data=None):
+            calls.append((method, url, data))
+            return {"deleted": 0, "skipped": 2, "ok": True}
+
+        monkeypatch.setattr(kvcache_module, "_http_request", fake_request)
+        KVCacheCommand().execute(
+            _args(keys=[json.dumps(KEY)], quiet=False, format="terminal")
+        )
+
+        out = capsys.readouterr().out
+        assert "Skipped objects" in out
+        assert "2" in out
+        assert len(calls) == 1
+
     def test_all_reports_requested_objects(self, captured, capsys):
         KVCacheCommand().execute(
             _args(keys=[json.dumps(KEY)], tier="all", quiet=False, format="terminal")
