@@ -86,6 +86,26 @@ class TestIdentityField:
         )
 
 
+class TestPositionalCompatibility:
+    def test_identity_tags_stay_the_sixth_positional_argument(self):
+        identity = ObjectKeyIdentity(bytes(range(32)), 0, "m", 0, "", {"a": "b"})
+        assert dict(identity.tags) == {"a": "b"}
+        assert identity.engine_dtype == ""
+
+    def test_ipc_chunk_hashes_stay_the_tenth_positional_argument(self):
+        ipc = IPCCacheServerKey("m", 1, 0, b"", 0, 1, "r", "", None, b"x" * 32)
+        assert ipc.chunk_hashes == b"x" * 32
+        assert ipc.engine_dtype == ""
+
+    def test_encoded_tags_stay_the_sixth_positional_argument(self):
+        # First Party
+        from lmcache.v1.distributed.api import EncodedObjectKey
+
+        encoded = EncodedObjectKey("aa", "m", 0, 0, "", {"a": "b"})
+        assert dict(encoded.tags) == {"a": "b"}
+        assert encoded.engine_dtype == ""
+
+
 class TestStorageName:
     def test_roundtrip_keeps_the_field(self):
         key = _key("fp8_e4m3|skip:3,7|auto:bf16")
@@ -105,6 +125,15 @@ class TestStorageName:
         recovered = decode_storage_key(legacy)
         assert recovered.engine_dtype == "f8pth"
         assert dict(recovered.identity.tags) == {}
+
+    def test_encoded_key_keeps_the_reserved_tag_for_older_readers(self):
+        encoded = _key("f8pth").to_encoded_object_key()
+        assert encoded.engine_dtype == "f8pth"
+        assert dict(encoded.tags)[ENGINE_DTYPE_TAG] == "f8pth"
+        # An older reader ignores engine_dtype and still sees the tag.
+        old_view = encoded.to_object_key()
+        assert old_view.engine_dtype == "f8pth"
+        assert dict(old_view.identity.tags) == {}
 
     def test_fs_filename_roundtrip(self):
         key = _key("f8pth")

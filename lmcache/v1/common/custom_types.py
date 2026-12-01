@@ -98,13 +98,14 @@ class IPCCacheServerKey:
     # It is metadata, not part of cache identity.
     request_configs: dict[str, Any] | None = field(default=None, compare=False)
 
-    # The engine's declared KV dtype compatibility signature. Part of cache
-    # identity; empty when the engine did not report one.
-    engine_dtype: str = ""
-
     # Client-computed chunk hashes of [0, end), CHUNK_HASH_BYTES each, sent
     # instead of token_bytes. Defaulted, so payloads without it decode to b"".
     chunk_hashes: bytes = b""
+
+    # The engine's declared KV dtype compatibility signature. Part of cache
+    # identity; empty when the engine did not report one. Kept after
+    # chunk_hashes so existing positional callers keep their old meaning.
+    engine_dtype: str = ""
 
     # Duplicated from ObjectKey — cannot import ObjectKey here due to
     # circular dependency (api.py imports IPCCacheServerKey).

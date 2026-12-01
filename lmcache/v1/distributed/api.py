@@ -257,13 +257,13 @@ class ObjectKeyIdentity:
     model_name: str
     object_group_id: int = 0
     cache_salt: str = ""
+    tags: Mapping[str, str] = field(default_factory=dict)
     engine_dtype: str = ""
     """The engine's declared KV dtype compatibility signature.
 
     Unlike request-scoped tags this changes the bytes the engine stores, so it
     is a fixed identity field. Empty means the engine did not report one.
     """
-    tags: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if "@" in self.model_name:
@@ -459,15 +459,23 @@ class ObjectKey:
         return self.identity.object_group_id
 
     def to_encoded_object_key(self) -> "EncodedObjectKey":
-        """Return the JSON-safe :class:`EncodedObjectKey` projection."""
+        """Return the JSON-safe :class:`EncodedObjectKey` projection.
+
+        The dtype is repeated in the reserved ``kv_dtype`` tag so an older
+        coordinator reader, which ignores ``engine_dtype``, still tells two
+        engines with different dtypes apart during a mixed-version rollout.
+        """
+        tags = dict(self.identity.tags)
+        if self.identity.engine_dtype:
+            tags[ENGINE_DTYPE_TAG] = self.identity.engine_dtype
         return EncodedObjectKey(
             chunk_hash_hex=self.chunk_hash.hex(),
             model_name=self.model_name,
             kv_rank=self.kv_rank,
             object_group_id=self.object_group_id,
             cache_salt=self.cache_salt,
+            tags=tags,
             engine_dtype=self.identity.engine_dtype,
-            tags=self.identity.tags,
         )
 
     @staticmethod
@@ -562,10 +570,10 @@ class EncodedObjectKey:
     deserialize."""
 
     cache_salt: str = ""
-    engine_dtype: str = ""
-    """Engine KV dtype compatibility signature (defaults to empty)."""
     tags: Mapping[str, str] = field(default_factory=dict)
     """Canonical matching tags that participate in object identity."""
+    engine_dtype: str = ""
+    """Engine KV dtype compatibility signature (defaults to empty)."""
 
     def __post_init__(self) -> None:
         validate_identity_tags(self.tags)
