@@ -137,6 +137,57 @@ def test_cancel_timeout_retries_without_recycling_unfenced_destinations(
     pool.cache_full_blocks.assert_not_called()
 
 
+def test_missing_receipt_cancels_once_and_waits_for_fence(monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(
+        scheduler_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    pool = MagicMock(hash_block_size=16)
+    pool.get_cached_block.return_value = None
+    pool.get_num_free_blocks.return_value = 8
+    pool.get_new_blocks.return_value = [SimpleNamespace(block_id=1)]
+    adapter = MagicMock(model_name="model", world_size=2)
+    actions = []
+    fenced = False
+
+    def submit(op):
+        actions.append(op.action)
+        if op.action == "prepare":
+            result = HistoryResponse(lease="mine", positions=[16], groups=[1])
+        else:
+            result = HistoryResponse(lease="mine", settled=fenced)
+        return SimpleNamespace(query=lambda: True, value=result)
+
+    adapter.submit_recurrent_history.side_effect = submit
+    request = MagicMock(request_id="request", block_hashes=[b"a", b"b"])
+    request.is_finished.return_value = False
+    tracker = MagicMock(num_lmcache_hit_tokens=32, cache_salt="", request_configs=None)
+    tracker.packed_token_ids.return_value = bytes(128)
+    history = RecurrentHistoryScheduler(pool, adapter, [1])
+    start_history(history, adapter, request, tracker)
+    history.worker_finished("request", "mine", 0)
+    now[0] = 14.9
+    history.poll()
+    assert actions == ["prepare"]
+    now[0] = 15.1
+    history.poll()
+    history.poll()
+    assert actions == ["prepare", "cancel"]
+    now[0] += 1
+    history.poll()
+    history.poll()
+    assert actions == ["prepare", "cancel", "status"]
+    pool.free_blocks.assert_not_called()
+    fenced = True
+    now[0] += 1
+    history.poll()
+    history.poll()
+    assert actions == ["prepare", "cancel", "status", "status", "acknowledge"]
+    assert "request" not in history.pending
+    pool.free_blocks.assert_called()
+    pool.cache_full_blocks.assert_not_called()
+
+
 def test_receipt_for_another_lease_cannot_release_private_blocks() -> None:
     pool = MagicMock(hash_block_size=16)
     pool.get_cached_block.return_value = None

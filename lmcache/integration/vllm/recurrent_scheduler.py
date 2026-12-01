@@ -296,23 +296,31 @@ class RecurrentHistoryScheduler:
                     continue
                 pending.canceled = True
             lease = pending.plan.lease
-            action = "cancel" if pending.canceled else "status"
+            action = (
+                "cancel"
+                if pending.canceled and not pending.cancel_confirmed
+                else "status"
+            )
             outcome = self._advance(lease, action)
             if outcome is not None and outcome.lease == lease and not outcome.settled:
                 # A worker can complete with an error before submitting a device copy.
                 # Only the server can confirm that these destinations are safe to free.
                 pending.canceled = True
+                if action == "cancel":
+                    pending.cancel_confirmed = True
             if outcome is not None and pending.settle(outcome):
                 self._forget_owner(rid)
                 del self.pending[rid]
                 self._retire(lease, "acknowledge")
         for lease, action in tuple(self.retiring.items()):
             response = self._advance(lease, action)
-            if response is not None:
+            if response is not None and response.lease == lease:
                 if action == "acknowledge":
                     del self.retiring[lease]
                 elif response.settled:
                     self._retire(lease, "acknowledge")
+                elif action == "cancel":
+                    self._retire(lease, "status")
 
     def _advance(self, lease, action):
         now = time.monotonic()

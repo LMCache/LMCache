@@ -27,6 +27,7 @@ class RecurrentDestinations:
     blocks: "dict[int, dict[int, KVCacheBlock]]"
     local_pins: "list[KVCacheBlock]"
     canceled: bool = False
+    cancel_confirmed: bool = False
     released: bool = False
     receive_completed: bool = False
     receipt_ranks: set[int] = field(default_factory=set)
