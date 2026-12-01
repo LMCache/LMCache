@@ -14,6 +14,7 @@ import msgspec
 from lmcache.v1.distributed.api import (
     ENGINE_DTYPE_TAG,
     ObjectKey,
+    identity_wire_tags,
     validate_identity_tags,
 )
 from lmcache.v1.utils.frozen_dict import freeze_dict
@@ -74,10 +75,7 @@ def format_storage_key(
     Returns:
         The formatted storage name. Tag order does not affect the result.
     """
-    tags = dict(key.identity.tags)
-    if key.identity.engine_dtype:
-        tags[ENGINE_DTYPE_TAG] = key.identity.engine_dtype
-    token = encode_tags(tags)
+    token = encode_tags(identity_wire_tags(key.identity))
     if not key.cache_salt and not token and template.endswith("@{salt}"):
         template = template[:-7]
     suffix = f"@{key.cache_salt}" if key.cache_salt else ""

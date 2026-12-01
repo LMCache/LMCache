@@ -20,7 +20,12 @@ import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, ObjectKeyIdentity
+from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
+    ObjectKey,
+    ObjectKeyIdentity,
+    identity_wire_tags,
+)
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
@@ -78,17 +83,18 @@ def _associated_data(identity: ObjectKeyIdentity) -> bytes:
     Returns:
         The associated-data bytes.
     """
+    tags = identity_wire_tags(identity)
     parts = [
         _AAD_PREFIX,
         _length_prefixed(identity.chunk_hash),
         _length_prefixed(identity.model_name.encode()),
         struct.pack(">qQ", identity.kv_rank, identity.object_group_id),
         _length_prefixed(identity.cache_salt.encode()),
-        struct.pack(">I", len(identity.tags)),
+        struct.pack(">I", len(tags)),
     ]
-    for name in sorted(identity.tags):
+    for name in sorted(tags):
         parts.append(_length_prefixed(name.encode()))
-        parts.append(_length_prefixed(identity.tags[name].encode()))
+        parts.append(_length_prefixed(tags[name].encode()))
     return b"".join(parts)
 
 

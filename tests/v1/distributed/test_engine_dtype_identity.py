@@ -16,6 +16,7 @@ from lmcache.v1.distributed.api import (
     ENGINE_DTYPE_TAG,
     ObjectKey,
     ObjectKeyIdentity,
+    identity_wire_tags,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.key_codec import (
@@ -84,6 +85,60 @@ class TestIdentityField:
         assert (
             ObjectKey(identity=key.identity, engine_dtype="bf16").engine_dtype == "bf16"
         )
+
+
+class TestWireTags:
+    def test_reserved_slot_is_reintroduced(self):
+        assert dict(identity_wire_tags(_key("f8pth").identity)) == {
+            ENGINE_DTYPE_TAG: "f8pth"
+        }
+        assert dict(identity_wire_tags(_key("").identity)) == {}
+
+    def test_aad_binds_the_dtype(self):
+        # First Party
+        from lmcache.v1.distributed.serde.aesgcm import _associated_data
+
+        plain = _associated_data(_key("").identity)
+        typed = _associated_data(_key("f8pth").identity)
+        assert plain != typed
+        assert b"kv_dtype" in typed and b"f8pth" in typed
+
+    def test_blend_namespace_carries_the_dtype(self):
+        # First Party
+        from lmcache.v1.mp_coordinator.api import BlendNamespace
+
+        ns = BlendNamespace.from_object_key(_key("f8pth"))
+        assert dict(ns.tags)[ENGINE_DTYPE_TAG] == "f8pth"
+        assert ns != BlendNamespace.from_object_key(_key("bf16"))
+
+    def test_chunk_key_forks_on_dtype(self):
+        # First Party
+        from lmcache.v1.multiprocess.modules.kv_events import _chunk_key
+
+        assert _chunk_key(_key("f8pth")) != _chunk_key(_key("bf16"))
+        assert _chunk_key(_key("f8pth")) == _chunk_key(_key("f8pth"))
+
+    def test_named_chunks_rejects_a_dtype_mismatch(self):
+        # First Party
+        from lmcache.v1.multiprocess.cache_control.key_resolver import (
+            named_chunks_of_keys,
+        )
+
+        with pytest.raises(ValueError, match="same model"):
+            named_chunks_of_keys([_key("f8pth"), _key("bf16")])
+
+    def test_lookup_ipc_key_keeps_the_dtype(self):
+        # First Party
+        from lmcache.v1.multiprocess.cache_control.key_resolver import (
+            _lookup_ipc_key,
+        )
+
+        ipc = _lookup_ipc_key(
+            "m", 1, [1, 2], "tenant", tags={ENGINE_DTYPE_TAG: "f8pth"}
+        )
+        assert ipc.engine_dtype == "f8pth"
+        assert ipc.request_configs is not None
+        assert ipc.request_configs["lmcache.tag.kv_dtype"] == "f8pth"
 
 
 class TestPositionalCompatibility:

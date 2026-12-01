@@ -21,6 +21,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ObjectKeyIdentity,
     Tier,
+    identity_wire_tags,
 )
 
 # ``token_offset`` value meaning "the emitter did not report a position".
@@ -83,7 +84,7 @@ class BlendNamespace:
             cache_salt=self.cache_salt,
             tags=self.tags,
         )
-        object.__setattr__(self, "tags", identity.tags)
+        object.__setattr__(self, "tags", identity_wire_tags(identity))
 
     def __hash__(self) -> int:
         return hash(
@@ -109,7 +110,7 @@ class BlendNamespace:
             model_name=key.model_name,
             cache_salt=key.cache_salt,
             world_size=ObjectKey.WorldSizeFromKVRank(key.kv_rank),
-            tags=key.identity.tags,
+            tags=identity_wire_tags(key.identity),
         )
 
 

@@ -248,6 +248,20 @@ def _get_object_identity_tags(
 ENGINE_DTYPE_TAG = "kv_dtype"
 
 
+def identity_wire_tags(identity: "ObjectKeyIdentity") -> Mapping[str, str]:
+    """Return the tag map that carries the reserved dtype slot.
+
+    ``engine_dtype`` is a named identity field, but older readers (and the
+    AES-GCM associated data written before it existed) only look at tags. Put
+    the value back into the reserved ``kv_dtype`` slot at the wire boundary so
+    both views describe the same identity.
+    """
+    tags = dict(identity.tags)
+    if identity.engine_dtype:
+        tags[ENGINE_DTYPE_TAG] = identity.engine_dtype
+    return freeze_dict(tags, sort_keys=True)
+
+
 @dataclass(frozen=True)
 class ObjectKeyIdentity:
     """Matching fields shared by local objects and internal wire messages."""
@@ -465,16 +479,13 @@ class ObjectKey:
         coordinator reader, which ignores ``engine_dtype``, still tells two
         engines with different dtypes apart during a mixed-version rollout.
         """
-        tags = dict(self.identity.tags)
-        if self.identity.engine_dtype:
-            tags[ENGINE_DTYPE_TAG] = self.identity.engine_dtype
         return EncodedObjectKey(
             chunk_hash_hex=self.chunk_hash.hex(),
             model_name=self.model_name,
             kv_rank=self.kv_rank,
             object_group_id=self.object_group_id,
             cache_salt=self.cache_salt,
-            tags=tags,
+            tags=identity_wire_tags(self.identity),
             engine_dtype=self.identity.engine_dtype,
         )
 

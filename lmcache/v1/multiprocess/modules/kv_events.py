@@ -16,7 +16,11 @@ from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
 )
-from lmcache.v1.distributed.api import ObjectKey, get_kv_worker_ids
+from lmcache.v1.distributed.api import (
+    ObjectKey,
+    get_kv_worker_ids,
+    identity_wire_tags,
+)
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.config import MPServerConfig
@@ -50,7 +54,7 @@ def _chunk_key(key: ObjectKey) -> _ChunkKey:
         key.model_name,
         ObjectKey.WorldSizeFromKVRank(key.kv_rank),
         key.cache_salt,
-        tuple(key.identity.tags.items()),
+        tuple(identity_wire_tags(key.identity).items()),
         key.chunk_hash,
     )
 
