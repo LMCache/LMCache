@@ -643,8 +643,8 @@ msgstr "带有配置类和工厂自注册的 L2 适配器模块（多进程模�
 #: ../../source/developer_guide/extending_lmcache/native_connectors.rst:615
 msgid ""
 "Unit tests (see "
-"``tests/v1/distributed/l2_adapters/test_native_connector_l2_adapter.py``)"
-msgstr "单元测试（请参见 ``tests/v1/distributed/l2_adapters/test_native_connector_l2_adapter.py``\\ ）"
+"``tests/v1/distributed/test_native_connector_l2_adapter.py``)"
+msgstr "单元测试（请参见 ``tests/v1/distributed/test_native_connector_l2_adapter.py``\\ ）"
 
 #: ../../source/developer_guide/extending_lmcache/native_connectors.rst:616
 msgid "Rebuild with ``pip install -e .`` and verify both modes work"
