@@ -185,6 +185,26 @@ The load path performs:
 The deserializer reconstructs KV tensors for storage reuse. It does not compute
 attention outputs.
 
+## Low-bit layer batching
+
+Low-bit presets batch the layers within one object. Each batch contains at most
+eight layers, reduced further to keep estimated floating-point workspace near
+64 MiB (a single layer is the minimum). This is internal codec execution; it
+does not change the public serde API, object completion, or serialized layout.
+K8V4 retains its separate FP8 path.
+
+Layer rotations retain their absolute layer seeds. Rotations are assembled on
+the CPU and uploaded once per batch; the shared codebook is uploaded once per
+object. Normalization and packing/dequantization can cover multiple layers,
+but each rotation GEMM keeps
+the existing per-layer arithmetic. In particular, decode retains its FP16
+intermediate rounding before writing either FP16 or BF16 output. Partial token
+blocks and the unquantized first/last layers keep their existing representation.
+
+Scratch tensors belong to the individual call and its current stream. There is
+no shared mutable GPU tensor cache. Concurrent serde workers keep independent
+buffers and the existing asynchronous processor completion contract.
+
 ## Device Handling
 
 TurboQuant uses Triton kernels, so tensors participating in one kernel launch

@@ -11,6 +11,7 @@ import tempfile
 import time
 
 # Third Party
+from torch.profiler import ProfilerActivity, profile
 import pytest
 import torch
 
@@ -31,20 +32,58 @@ from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.serde import (
+    AsyncSerdeProcessor,
     SerdeConfig,
     create_serde_processor,
     get_registered_serde_types,
 )
 from lmcache.v1.distributed.serde.turboquant import (
+    TurboQuantDeserializer,
     TurboQuantSerdeConfig,
     TurboQuantSerializer,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj, MemoryObjMetadata, TensorMemoryObj
 from lmcache.v1.platform import current_device_spec
 
 # Test helpers
 from tests.v1.distributed.utils import single_row_spec
+
+
+def _wrap_turboquant_tensor(tensor: torch.Tensor) -> TensorMemoryObj:
+    return TensorMemoryObj(
+        tensor.view(torch.uint8).flatten(),
+        MemoryObjMetadata(
+            shape=tensor.shape,
+            dtype=tensor.dtype,
+            address=tensor.data_ptr(),
+            phy_size=tensor.numel() * tensor.element_size(),
+            ref_count=1,
+        ),
+        parent_allocator=None,
+    )
+
+
+def _turboquant_record(
+    original: torch.Tensor, cfg: TurboQuantSerdeConfig
+) -> tuple[torch.Tensor, torch.Tensor]:
+    serializer = TurboQuantSerializer(cfg)
+    layout = MemoryLayoutDesc(shapes=[original.shape], dtypes=[original.dtype])
+    encoded = torch.full(
+        (serializer.estimate_serialized_size(layout),),
+        0xA5,
+        dtype=torch.uint8,
+        device=original.device,
+    )
+    decoded = torch.empty_like(original)
+    key = _make_turboquant_object_key(0)
+    serializer.serialize(
+        _wrap_turboquant_tensor(original), _wrap_turboquant_tensor(encoded), key
+    )
+    TurboQuantDeserializer(cfg).deserialize(
+        _wrap_turboquant_tensor(encoded), _wrap_turboquant_tensor(decoded), key
+    )
+    return encoded, decoded
 
 
 def test_turboquant_registered() -> None:
@@ -257,11 +296,11 @@ def _make_turboquant_object_key(chunk_id: int) -> ObjectKey:
     )
 
 
-def _make_turboquant_layout() -> MemoryLayoutDesc:
+def _make_turboquant_layout(num_layers: int = 2) -> MemoryLayoutDesc:
     # TurboQuant serde currently expects [2, num_layers, num_tokens, hidden_dim].
     # hidden_dim = num_heads * head_dim = 4 * 128 = 512.
     return MemoryLayoutDesc(
-        shapes=[torch.Size([2, 2, 32, 512])],
+        shapes=[torch.Size([2, num_layers, 32, 512])],
         dtypes=[torch.bfloat16],
     )
 
@@ -435,7 +474,8 @@ def test_turboquant_storage_manager_roundtrip(
     -> SerdeL2AdapterWrapper deserialize -> read_prefetched_results.
     """
     sm = _make_turboquant_storage_manager(preset)
-    layout = _make_turboquant_layout()
+    # Exercise more than one low-bit layer batch; preserve the FP8 control.
+    layout = _make_turboquant_layout(2 if preset == "turboquant_k8v4" else 13)
     keys = [_make_turboquant_object_key(i) for i in range(3)]
     stored_before = sum(
         adapter["stored_object_count"] for adapter in sm.report_status()["l2_adapters"]
@@ -524,6 +564,214 @@ def test_turboquant_storage_manager_roundtrip(
 class _FakeMemoryObj:
     def __init__(self, tensor: torch.Tensor):
         self.tensor = tensor
+
+
+@pytest.mark.skipif(not torch_dev.is_available(), reason="Requires GPU")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("num_tokens", "num_heads", "head_dim"),
+    [(16, 2, 64), (19, 2, 64), (1025, 8, 128)],
+)
+@pytest.mark.parametrize(
+    "preset", ["turboquant_4bit_nc", "turboquant_k3v4_nc", "turboquant_3bit_nc"]
+)
+def test_turboquant_layer_records_are_independent(
+    preset: str, num_tokens: int, num_heads: int, head_dim: int, dtype: torch.dtype
+) -> None:
+    """Batching must preserve each absolute layer's bytes, seeds and rounding."""
+    torch.manual_seed(27)
+    num_layers = 15
+    original = torch.randn(
+        (2, num_layers, num_tokens, num_heads * head_dim),
+        device=torch_device_type,
+        dtype=dtype,
+    )
+    cfg = TurboQuantSerdeConfig(preset=preset, head_dim=head_dim, block_size=16)
+    encoded, decoded = _turboquant_record(original, cfg)
+    raw_layer_bytes = 2 * num_tokens * num_heads * head_dim * dtype.itemsize
+    layer_bytes = ((num_tokens + 15) // 16) * 16 * num_heads * cfg.slot_size_aligned
+
+    assert torch.equal(decoded[:, :2], original[:, :2])
+    assert torch.equal(decoded[:, -2:], original[:, -2:])
+    for layer in range(2, num_layers - 2):
+        single_cfg = TurboQuantSerdeConfig(
+            preset=preset,
+            head_dim=head_dim,
+            block_size=16,
+            skip_first_layers=layer,
+            skip_last_layers=num_layers - layer - 1,
+        )
+        single_encoded, single_decoded = _turboquant_record(original, single_cfg)
+        offset = 2 * raw_layer_bytes + (layer - 2) * layer_bytes
+        single_offset = layer * raw_layer_bytes
+        assert torch.equal(
+            encoded[offset : offset + layer_bytes],
+            single_encoded[single_offset : single_offset + layer_bytes],
+        )
+        assert torch.equal(decoded[:, layer], single_decoded[:, layer])
+
+
+@pytest.mark.skipif(
+    not torch_dev.is_available()
+    or torch_device_type != "cuda"
+    or bool(torch.version.hip),
+    reason="Requires CUDA profiler",
+)
+@pytest.mark.parametrize("operation", ["encode", "decode"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_turboquant_low_bit_batches_parameter_transfers(
+    operation: str, dtype: torch.dtype
+) -> None:
+    """Small KV objects must not upload four parameter tensors for every layer."""
+    cfg = TurboQuantSerdeConfig(head_dim=64, preset="turboquant_4bit_nc")
+    original = torch.randn((2, 28, 32, 128), dtype=dtype, device=torch_device_type)
+    encoded, decoded = _turboquant_record(original, cfg)
+    source = _wrap_turboquant_tensor(original)
+    destination = _wrap_turboquant_tensor(encoded)
+    recovered = _wrap_turboquant_tensor(decoded)
+    key = _make_turboquant_object_key(0)
+    serializer = TurboQuantSerializer(cfg)
+    deserializer = TurboQuantDeserializer(cfg)
+    torch_dev.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        if operation == "encode":
+            serializer.serialize(source, destination, key)
+        else:
+            deserializer.deserialize(destination, recovered, key)
+        torch_dev.synchronize()
+    host_copies = sum(event.name.startswith("Memcpy HtoD") for event in prof.events())
+    assert 0 < host_copies <= 12, (
+        f"Expected batched parameter uploads, got {host_copies}"
+    )
+
+
+@pytest.mark.skipif(not torch_dev.is_available(), reason="Requires GPU")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_turboquant_concurrent_staged_objects(dtype: torch.dtype) -> None:
+    """Async CPU staging must keep differently sized objects' layer data isolated."""
+    cfg = TurboQuantSerdeConfig(
+        preset="turboquant_k3v4_nc", head_dim=64, cuda_device="0"
+    )
+    torch.manual_seed(67)
+    originals = [
+        torch.randn((2, layers, tokens, 128), dtype=dtype).pin_memory()
+        for layers, tokens in [(13, 17), (17, 33), (21, 16)]
+    ]
+    references = [
+        _turboquant_record(original.to(torch_device_type), cfg)
+        for original in originals
+    ]
+    sources = [_wrap_turboquant_tensor(original) for original in originals]
+    encoded = [
+        _wrap_turboquant_tensor(
+            torch.full(ref.shape, 0xA5, dtype=torch.uint8, pin_memory=True)
+        )
+        for ref, _ in references
+    ]
+    decoded = [
+        _wrap_turboquant_tensor(torch.empty_like(original, pin_memory=True))
+        for original in originals
+    ]
+    keys = [_make_turboquant_object_key(i) for i in range(len(originals))]
+    processor = AsyncSerdeProcessor(
+        TurboQuantSerializer(cfg), TurboQuantDeserializer(cfg), max_workers=2
+    )
+    try:
+        for submit, query, inputs, outputs in [
+            (
+                processor.submit_serialize,
+                processor.query_serialize_result,
+                sources,
+                encoded,
+            ),
+            (
+                processor.submit_deserialize,
+                processor.query_deserialize_result,
+                encoded,
+                decoded,
+            ),
+        ]:
+            tasks = [
+                submit([src], [dst], [key])
+                for src, dst, key in zip(inputs, outputs, keys, strict=True)
+            ]
+            for task in tasks:
+                deadline = time.monotonic() + 20
+                result = query(task)
+                while result is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    result = query(task)
+                assert result is True
+        for actual, expected in zip(decoded, references, strict=True):
+            assert torch.equal(actual.tensor, expected[1].cpu())
+        for actual, expected, original in zip(
+            encoded, references, originals, strict=True
+        ):
+            actual_bytes = actual.tensor
+            assert actual_bytes is not None
+            expected_bytes = expected[0].cpu()
+            raw_bytes = original[:, :2].numel() * dtype.itemsize
+            assert torch.equal(actual_bytes[:raw_bytes], expected_bytes[:raw_bytes])
+            assert torch.equal(actual_bytes[-raw_bytes:], expected_bytes[-raw_bytes:])
+            # Staging uses an uninitialized buffer; unused rows of the final
+            # block are not part of the encoded token payload.
+            layers, tokens = original.shape[1:3]
+            payload_shape = (layers - 4, -1, 2, cfg.slot_size_aligned)
+            actual_payload = actual_bytes[raw_bytes:-raw_bytes].view(payload_shape)
+            expected_payload = expected_bytes[raw_bytes:-raw_bytes].view(payload_shape)
+            assert torch.equal(actual_payload[:, :tokens], expected_payload[:, :tokens])
+    finally:
+        processor.close()
+
+
+@pytest.mark.skipif(not torch_dev.is_available(), reason="Requires GPU")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("preset", ["turboquant_4bit_nc", "turboquant_3bit_nc"])
+def test_turboquant_value_decode_preserves_fp16_rounding(
+    preset: str, dtype: torch.dtype
+) -> None:
+    """Direct BF16 stores must retain the FP16 rounding of the legacy decoder."""
+    cfg = TurboQuantSerdeConfig(
+        preset=preset, head_dim=64, skip_first_layers=0, skip_last_layers=0
+    )
+    layers, tokens, heads = 9, 16, 2
+    encoded = torch.zeros(
+        (layers, 1, tokens, heads, cfg.slot_size_aligned),
+        dtype=torch.uint8,
+        device=torch_device_type,
+    )
+    bits = cfg.value_quant_bits
+    codes = [i % (1 << bits) for i in range(cfg.head_dim)]
+    packed = sum(code << (i * bits) for i, code in enumerate(codes))
+    nbytes = cfg.head_dim * bits // 8
+    offset = cfg.key_packed_size
+    encoded[..., offset : offset + nbytes] = torch.tensor(
+        list(packed.to_bytes(nbytes, "little")),
+        dtype=torch.uint8,
+        device=torch_device_type,
+    )
+    # With code=1 the first head rounds down through FP16, but would round
+    # up if the FP32 intermediate were converted directly to BF16.
+    scales = torch.tensor([2**-11, 2**-10], dtype=torch.float16)
+    zeros = torch.tensor([1 + 2**-8, -1 - 2**-8], dtype=torch.float16)
+    metadata = torch.stack((scales, zeros), dim=-1).view(torch.uint8)
+    encoded[..., offset + nbytes : offset + nbytes + 4] = metadata.to(torch_device_type)
+    decoded = torch.empty(
+        (2, layers, tokens, heads * cfg.head_dim),
+        dtype=dtype,
+        device=torch_device_type,
+    )
+    TurboQuantDeserializer(cfg).deserialize(
+        _wrap_turboquant_tensor(encoded.flatten()),
+        _wrap_turboquant_tensor(decoded),
+        _make_turboquant_object_key(0),
+    )
+    expected = (
+        (torch.tensor(codes).float() * scales[:, None].float() + zeros[:, None].float())
+        .half()
+        .to(dtype)
+    )
+    assert torch.equal(decoded[1].cpu(), expected.flatten().expand(layers, tokens, -1))
 
 
 @pytest.mark.skipif(
@@ -671,7 +919,7 @@ def test_turboquant_fs_storage_manager_roundtrip(
 
     try:
         sm = _make_turboquant_fs_storage_manager(base_dir, preset)
-        layout = _make_turboquant_layout()
+        layout = _make_turboquant_layout(2 if preset == "turboquant_k8v4" else 13)
         keys = [_make_turboquant_object_key(i) for i in range(3)]
 
         ret = sm.reserve_write(keys, layout)
