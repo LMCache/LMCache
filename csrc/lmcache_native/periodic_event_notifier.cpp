@@ -18,7 +18,11 @@ PeriodicEventNotifier::PeriodicEventNotifier(int interval_ms, bool use_eventfd)
 }
 
 PeriodicEventNotifier::~PeriodicEventNotifier() {
-  stop_.store(true, std::memory_order_release);
+  {
+    // Publish the stop request under the waiter's mutex to avoid a lost wakeup.
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_.store(true, std::memory_order_release);
+  }
   cv_.notify_all();
   if (thread_.joinable()) {
     thread_.join();
@@ -37,14 +41,6 @@ PeriodicEventNotifier* PeriodicEventNotifier::get() { return instance_.get(); }
 
 void PeriodicEventNotifier::shutdown() {
   std::lock_guard<std::mutex> lock(create_mutex_);
-  if (!instance_) {
-    return;
-  }
-  instance_->stop_.store(true, std::memory_order_release);
-  instance_->cv_.notify_all();
-  if (instance_->thread_.joinable()) {
-    instance_->thread_.join();
-  }
   instance_.reset();
 }
 
