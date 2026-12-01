@@ -177,7 +177,7 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(nic_engine, result
 
 
 def test_an_off_stream_step_without_an_engine_fails_the_retrieve():
-    """Also outside ``retrieve_transfer``, where such a step cannot run at all."""
+    """Also outside retrieve_transfer, where such a step cannot run at all."""
     step = _step([_peer()], [torch.arange(2)], [])
     with pytest.raises(NotImplementedError):
         run_step(NIC, MagicMock(), step)

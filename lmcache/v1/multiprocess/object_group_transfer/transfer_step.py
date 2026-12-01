@@ -12,7 +12,7 @@ When the kernels can be queued depends on how the bytes reach the staging:
 - **Off-stream**: the bytes arrive in GPU memory outside the stream, so the
   kernels wait until the bytes landed.
 
-Each engine's ``DMAContext`` (``dma_context.py``) decides which. A caller
+Each engine's DMAContext (dma_context.py) decides which. A caller
 does not tell the two apart: it runs its transfers inside
 :func:`retrieve_transfer` and gets one callback when everything is queued.
 """
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 
 class Staging(Protocol):
-    """The buffer a step is staged in; chunk ``i`` of the step is in slot ``i``.
+    """The buffer a step is staged in; chunk i of the step is in slot i.
 
     A cache context is one; an off-stream engine may use a view of its own.
     """
@@ -44,17 +44,17 @@ class Staging(Protocol):
     def get_temp_object_group_buffer(
         self, batch_idx: int, object_group_idx: int
     ) -> torch.Tensor:
-        """Flat uint8 region of one object group of chunk ``batch_idx``."""
+        """Flat uint8 region of one object group of chunk batch_idx."""
         ...
 
     def get_temp_kernel_group_buffer(
         self, batch_idx: int, kernel_group_idx: int
     ) -> torch.Tensor:
-        """One kernel group of chunk ``batch_idx``, shaped for the kernel."""
+        """One kernel group of chunk batch_idx, shaped for the kernel."""
         ...
 
     def get_temp_staging_buffer(self, num_bytes: int) -> torch.Tensor | None:
-        """The first ``num_bytes`` bytes as one flat region; None if too many."""
+        """The first num_bytes bytes as one flat region; None if too many."""
         ...
 
 
@@ -65,8 +65,8 @@ class TransferStep:
     Attributes:
         memory_objs: The objects to stage, in chunk order; all of one engine.
         block_ids: The block ids the kernels use.
-        targets: ``staging -> regions``: where each object lands.
-        launch: ``(staging, block_ids) -> None``: queues the kernels.
+        targets: staging -> regions: where each object lands.
+        launch: (staging, block_ids) -> None: queues the kernels.
         skipped: Leading chunks the kernels skip; they need no slot.
         spans_slots: The object may run past its slot into the next ones.
     """
@@ -80,11 +80,7 @@ class TransferStep:
 
 
 class RetrieveTransfer:
-    """The device work of one retrieve.
-
-    Holds one ``DMAContext`` per engine the retrieve's steps used, until
-    :meth:`when_queued` flushes them.
-    """
+    """The device work of one retrieve: one DMAContext per engine used."""
 
     def __init__(self) -> None:
         self._contexts: dict[Hashable, DMAContext] = {}
@@ -92,31 +88,29 @@ class RetrieveTransfer:
     def dma_context(
         self, engine: Hashable, create: Callable[[], "DMAContext"]
     ) -> "DMAContext":
-        """Return this retrieve's context of ``engine``.
+        """Return this retrieve's context of an engine.
 
         Args:
             engine: The engine kind.
-            create: Makes the context the first time the retrieve asks.
+            create: Makes the context on the first call for that engine.
 
         Returns:
-            The same context for every step of ``engine`` in this retrieve.
+            The same context on every call for that engine.
         """
         if engine not in self._contexts:
             self._contexts[engine] = create()
         return self._contexts[engine]
 
     def when_queued(self, succeeded: bool, on_done: Callable[[bool], None]) -> None:
-        """Call ``on_done`` once all the retrieve's device work is queued.
+        """Flush the contexts; call on_done once all of them called back.
 
-        Flushes every context the retrieve used and waits for all of them:
-        now with only on-stream steps, later otherwise. Call once, after the
-        last transfer.
+        Call once, after the last transfer.
 
         Args:
-            succeeded: Whether every transfer ran; if not, no context is
-                flushed and the steps they kept are dropped.
-            on_done: Called exactly once: True if the blocks will hold the
-                cached bytes.
+            succeeded: Whether every transfer ran; if not, nothing is
+                flushed and kept steps are dropped.
+            on_done: Called once: True if the blocks will hold the cached
+                bytes.
         """
         contexts = list(self._contexts.values())
         if not succeeded or not contexts:
@@ -142,7 +136,7 @@ _current_retrieve: ContextVar[RetrieveTransfer | None] = ContextVar(
 def retrieve_transfer() -> Iterator[RetrieveTransfer]:
     """Scope the transfers of one retrieve, on this thread.
 
-    A context variable carries the retrieve because ``transfer_object_group``
+    A context variable carries the retrieve because transfer_object_group
     returns nothing on every platform.
     """
     transfer = RetrieveTransfer()
@@ -154,10 +148,9 @@ def retrieve_transfer() -> Iterator[RetrieveTransfer]:
 
 
 def current_retrieve() -> RetrieveTransfer | None:
-    """Return the retrieve whose transfers run on this thread.
+    """Return this thread's retrieve.
 
     Returns:
-        The retrieve of the enclosing :func:`retrieve_transfer`, or None
-        outside one.
+        The retrieve of the enclosing retrieve_transfer, or None.
     """
     return _current_retrieve.get()

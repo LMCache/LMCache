@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One engine's side of a retrieve: when its steps' kernels are queued.
-
-Each transfer engine has a :class:`DMAContext`. Shared code gives it every
-step of its objects (:meth:`DMAContext.run_step`) and, after the retrieve's
-last transfer, asks it to report when its kernels are queued
-(:meth:`DMAContext.flush`). The base class is the stream-ordered default; an
-engine whose bytes reach GPU memory outside the stream overrides both.
+"""DMAContext: runs one engine's retrieve steps and says when their kernels
+are queued. The base class is the on-stream default; an off-stream engine
+overrides run_step and flush.
 """
 
 # Standard
@@ -48,10 +44,8 @@ class DMAEngine(Protocol):
 
 
 class DMAContext:
-    """Runs one engine's retrieve steps; this class is the on-stream default.
-
-    The engine's copies are queued on the GPU stream, so each step's kernels
-    are queued right behind them and nothing is pending at :meth:`flush`.
+    """Runs one engine's retrieve steps. On-stream default: each step is
+    staged and its kernels queued at once, so flush has nothing pending.
     """
 
     def __init__(self, engine: DMAEngine, staging: Staging) -> None:
@@ -80,24 +74,22 @@ class DMAContext:
         step.launch(self._staging, step.block_ids)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Report when the kernels of every step since the last flush are queued.
+        """Report when the kernels of the steps run so far are queued.
 
         Called once per retrieve, after its last transfer.
 
         Args:
-            on_done: Called exactly once, on the calling thread: True when
-                the last kernels are queued, False if a step could not be
-                staged. The default has nothing pending and calls it now.
+            on_done: Called once, on the calling thread: True when the last
+                kernels are queued, False if a step could not be staged.
         """
         on_done(True)
 
 
 class KeptSteps:
-    """Steps a context keeps until its flush, with their own block ids.
+    """Steps a context keeps until its flush.
 
-    The next transfer restages the buffer a step's block ids live in, so a
-    kept step gets a copy. Steps that pass the same ``block_ids`` list share
-    one copy.
+    Each gets a copy of its block ids, because the next transfer restages
+    their buffer. Steps passing the same block_ids list share one copy.
     """
 
     def __init__(self) -> None:
@@ -106,10 +98,10 @@ class KeptSteps:
         self._block_id_copy: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
 
     def keep(self, step: TransferStep) -> None:
-        """Keep ``step`` with a copy of its block ids.
+        """Keep a step that was neither staged nor launched.
 
         Args:
-            step: A step that was neither staged nor launched.
+            step: The step.
         """
         copied = self._block_id_copy
         if copied is None or copied[0] is not step.block_ids:
@@ -118,10 +110,10 @@ class KeptSteps:
         self._steps.append(replace(step, block_ids=copied[1]))
 
     def take(self) -> list[TransferStep]:
-        """Return the kept steps, in the order kept, and keep none of them.
+        """Return the kept steps in order and forget them.
 
         Returns:
-            The steps; their ``block_ids`` are the copies.
+            The steps, with the copied block ids.
         """
         steps, self._steps = self._steps, []
         self._block_id_copy = None

@@ -38,9 +38,9 @@ class _Storage(_FakeStorageManager):
 
 @pytest.fixture
 def harness(monkeypatch: pytest.MonkeyPatch):
-    """A transfer module whose transfer runs ``handed_off`` as steps of
-    objects a peer owns, with ``engine`` as their context if it is set;
-    ``order`` logs completion calls, ``ended`` the end events' metadata."""
+    """A transfer module whose transfer runs handed_off as steps of
+    objects a peer owns, with engine as their context if it is set;
+    order logs completion calls, ended the end events' metadata."""
     order: list[Any] = []
     ended: list[dict] = []
     handed_off: list[TransferStep] = []
@@ -121,7 +121,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
 
 
 def _context_done_with(result: bool) -> type[DMAContext]:
-    """An off-stream engine's context that is done at once, with ``result``."""
+    """An off-stream engine's context that is done at once, with result."""
 
     class _Context(DMAContext):
         def run_step(self, step: TransferStep) -> None:

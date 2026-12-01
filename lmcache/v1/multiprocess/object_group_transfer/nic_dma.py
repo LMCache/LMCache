@@ -55,11 +55,10 @@ class NicDmaEngine:
 
 
 class NicDmaContext(DMAContext):
-    """Placeholder for retrieving objects a peer owns: off-stream.
+    """Placeholder off-stream context for objects a peer owns.
 
-    The bytes will reach GPU memory outside the stream, so a step's kernels
-    cannot be queued when it runs. The steps are kept for one batched read at
-    the flush; until that exists, the flush fails the retrieve.
+    Steps are kept for one batched read at the flush; until that exists,
+    the flush fails the retrieve.
     """
 
     def __init__(self, engine: DMAEngine, staging: Staging) -> None:

@@ -239,10 +239,10 @@ def transfer_unfull_chunk(
 
     Raises:
         NotImplementedError: For a peer-owned object on a store, or on a
-            retrieve outside ``retrieve_transfer``.
+            retrieve outside retrieve_transfer.
 
     Notes:
-        Always staged, by the engine ``memory_obj`` selects. A retrieve is
+        Always staged, by the engine memory_obj selects. A retrieve is
         one :class:`TransferStep`.
     """
     is_h2d = direction == lmcache_native.TransferDirection.H2D
@@ -294,7 +294,7 @@ def _launch_unfull_chunk_kernels(
     direction: "lmcache_native.TransferDirection",
     staging: Staging,
 ) -> None:
-    """Launch the unfull chunk's kernels for an object in ``staging``."""
+    """Launch the unfull chunk's kernels for an object in staging."""
     kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[
         object_group_id
     ].kernel_group_indices
