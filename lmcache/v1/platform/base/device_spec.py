@@ -62,6 +62,17 @@ class DeviceSpec:
     # Cached DeviceOps singleton instance (lazy-initialized).
     _ops_cache: DeviceOps | None = None
 
+    def supports_vmm_api(self) -> bool:
+        """Return whether this backend can back KV cache with VMM allocations.
+
+        The connector asks this to decide whether it can export the engine's KV
+        cache through POSIX file descriptors (``EXPORTS_FD``). Backends that
+        cannot create driver-mapped allocations answer ``False`` and keep the
+        legacy CUDA IPC path; device contributors override this when their
+        backend gains a VMM implementation.
+        """
+        return False
+
     @property
     def device_type(self) -> str:
         """Device type string (e.g. ``"cuda"``, ``"musa"``, ``"mlu"``).

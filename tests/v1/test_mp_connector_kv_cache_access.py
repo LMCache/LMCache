@@ -67,13 +67,41 @@ def make_config(extra_config: dict[str, Any], module_path: str | None = None) ->
 def test_access_follows_ipc_config(
     connector_module: ModuleType,
     kv_cache_access_cls: Any,
+    monkeypatch: pytest.MonkeyPatch,
     extra_config: dict[str, Any],
     expected: str,
 ) -> None:
+    # This table is about the config precedence; pin the device to a backend
+    # with VMM so the unset case does not depend on the host.
+    monkeypatch.setattr(connector_module, "_device_supports_vmm_api", lambda: True)
     access = connector_module.LMCacheMPConnector.kv_cache_access(
         make_config(extra_config)
     )
     assert access is kv_cache_access_cls[expected]
+
+
+def test_unset_follows_the_device_capability(
+    connector_module: ModuleType,
+    kv_cache_access_cls: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backend without VMM keeps legacy IPC instead of asking for fd import."""
+    monkeypatch.setattr(connector_module, "_device_supports_vmm_api", lambda: False)
+    access = connector_module.LMCacheMPConnector.kv_cache_access(make_config({}))
+    assert access is kv_cache_access_cls.LEGACY_IPC
+
+
+def test_explicit_true_still_wins_without_the_capability(
+    connector_module: ModuleType,
+    kv_cache_access_cls: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit opt-in is the user's call, even on a backend that says no."""
+    monkeypatch.setattr(connector_module, "_device_supports_vmm_api", lambda: False)
+    access = connector_module.LMCacheMPConnector.kv_cache_access(
+        make_config({"lmcache.mp.use_vmm_api": True})
+    )
+    assert access is kv_cache_access_cls.EXPORTS_FD
 
 
 def test_returns_none_without_kv_cache_access(
@@ -86,13 +114,17 @@ def test_returns_none_without_kv_cache_access(
 
 @pytest.mark.parametrize("wrap_in_multi_connector", [False, True])
 def test_vllm_resolves_access_from_module_path(
-    kv_cache_access_cls: Any, wrap_in_multi_connector: bool
+    connector_module: ModuleType,
+    kv_cache_access_cls: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    wrap_in_multi_connector: bool,
 ) -> None:
     """vLLM loads the connector from ``kv_connector_module_path`` and asks
     it, directly or as a MultiConnector child."""
     # Third Party
     from vllm.config import KVTransferConfig
 
+    monkeypatch.setattr(connector_module, "_device_supports_vmm_api", lambda: True)
     extra_config: dict[str, Any] = {}
     if wrap_in_multi_connector:
         config = KVTransferConfig(
