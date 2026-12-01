@@ -142,6 +142,7 @@ def make_spec(
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
     priority: PrefetchPriority = PrefetchPriority.NORMAL,
+    held_bytes: int = 0,
 ) -> PrefetchTaskSpec:
     """Build a request over the given rows."""
     return PrefetchTaskSpec(
@@ -151,6 +152,7 @@ def make_spec(
         allowed_l1_memory_tags=allowed_l1_memory_tags,
         allowed_l2_memory_tags=allowed_l2_memory_tags,
         priority=priority,
+        held_bytes=held_bytes,
     )
 
 
@@ -353,6 +355,46 @@ class TestLifecycle:
         ctrl = make_controller(l1_manager, [])
         ctrl.start()
         ctrl.stop()
+
+    @pytest.mark.parametrize("failure", ["second_manager", "thread_start"])
+    def test_listener_registration_rolls_back(self, l1_manager, failure):
+        second = MagicMock(spec=L1ManagerInterface)
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager, second],
+            l1_manager_descriptors=[
+                L1ManagerDescriptor(index=i, config=make_l1_config()) for i in range(2)
+            ],
+            l2_adapters=[],
+            adapter_descriptors=[],
+            policy=BufferOnlyPrefetchPolicy(),
+        )
+        target, method = (
+            (second, "register_listener")
+            if failure == "second_manager"
+            else (ctrl._thread, "start")
+        )
+
+        def fail(*args):
+            assert len(l1_manager._registered_listeners) == 1
+            raise RuntimeError("startup failed")
+
+        with patch.object(target, method, side_effect=fail):
+            with pytest.raises(RuntimeError, match="startup failed"):
+                ctrl.start()
+        assert not l1_manager._registered_listeners
+        if failure == "thread_start":
+            second.unregister_listener.assert_called_once_with(
+                second.register_listener.call_args.args[0]
+            )
+
+        ctrl.start()
+        try:
+            assert l1_manager._registered_listeners == [
+                second.register_listener.call_args.args[0]
+            ]
+        finally:
+            ctrl.stop()
+        assert not l1_manager._registered_listeners
 
     def test_report_status_keys(self, l1_manager):
         """Status reports health, queue depths, and adapter counts."""
@@ -862,6 +904,61 @@ class TestWaitPrefetchResult:
         assert ctrl.wait_prefetch_result(999999, timeout=0.2) is False
         assert time.monotonic() - start >= 0.2
         ctrl.stop()
+
+
+class TestAbandonPrefetchRequest:
+    def test_finished_request_hands_its_locks_to_the_caller(self, l1_manager):
+        """Abandoning a finished request names the read locks it retained and
+        drops its result; the locks stay held for the caller to release, and
+        abandoning it again changes nothing."""
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        assert ctrl.wait_prefetch_result(req_id, timeout=10.0) is True
+        l1_owners = ctrl.abandon_prefetch_request(req_id)
+
+        assert l1_owners == dict.fromkeys(keys, l1_manager.l1_manager_id)
+        assert ctrl.query_prefetch_result(req_id) is None
+        assert ctrl.abandon_prefetch_request(req_id) == {}
+        assert_read_locked(l1_manager, keys)
+        l1_manager.finish_read(keys)
+        ctrl.stop()
+        adapter.close()
+
+    def test_request_in_progress_releases_its_locks_when_it_finishes(self, l1_manager):
+        """Abandoning a request still loading hands over no lock; when the
+        loads land it keeps no read lock and publishes no result."""
+        adapter = make_adapter(bandwidth_gb=0.001)
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        in_flight = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 1
+        )
+        abandoned = ctrl.abandon_prefetch_request(req_id)
+        finished = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 0,
+            timeout=15.0,
+        )
+
+        assert in_flight and finished
+        assert abandoned == {}
+        assert ctrl.query_prefetch_result(req_id) is None
+        assert ctrl.report_status()["completed_results_count"] == 0
+        # The loaded copies were temporary: with no reader left they are gone.
+        assert_absent(l1_manager, keys)
+        assert_l2_unlocked(adapter)
+        ctrl.stop()
+        adapter.close()
 
 
 # =============================================================================
@@ -1480,6 +1577,8 @@ class AdmissionRacingL1Manager:
 
 _NOT_RACED_L1_CALLS = frozenset(
     {
+        "register_listener",
+        "unregister_listener",
         "get_memory_tags",
         "get_memory_usage",
         "get_staging_memory_usage",
@@ -1512,7 +1611,7 @@ class EvictionRacingL1Manager:
 
     def __getattr__(self, name: str):
         attr = getattr(self._inner, name)
-        # Memory tags are static metadata read when the controller is built,
+        # Listeners and memory tags are controller lifecycle operations,
         # and the usage reads are admission bookkeeping made before the
         # request locks anything: neither is a request-path call for the
         # evictor to race with.
@@ -2459,10 +2558,26 @@ def watermark_for(l1_manager: DramL1Manager, num_objects: float) -> float:
 
 
 class TestPrefetchLockedBudget:
-    def test_unconsumed_loads_hold_back_new_requests(self):
+    @pytest.mark.parametrize(
+        "priority, queue",
+        [
+            (PrefetchPriority.NORMAL, "pending_queue_size"),
+            (PrefetchPriority.HIGH, "high_priority_queue_size"),
+        ],
+    )
+    def test_unconsumed_loads_hold_back_new_requests(
+        self, monkeypatch, priority, queue
+    ):
         """Loaded-but-unconsumed objects count against the watermark:
         once they fill it, a new request waits with nothing in flight, and it
         starts as soon as the earlier reader releases its objects."""
+        # The release itself must wake the queue, independently of the
+        # periodic retry used for silent read-TTL expiry.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
         l1_manager = make_budget_l1()
         adapter = make_adapter()
         layout = make_layout()
@@ -2484,10 +2599,12 @@ class TestPrefetchLockedBudget:
             assert row_bits(first) == [0, 1] and row_bits(second) == [0, 1]
             assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
 
-            third_id = ctrl.submit_prefetch_request(single_row_spec(keys[4:6]))
-            assert wait_for_condition(
-                lambda: ctrl.report_status()["pending_queue_size"] == 1
-            ), ctrl.report_status()
+            third_id = ctrl.submit_prefetch_request(
+                single_row_spec(keys[4:6], priority=priority)
+            )
+            assert wait_for_condition(lambda: ctrl.report_status()[queue] == 1), (
+                ctrl.report_status()
+            )
             assert ctrl.report_status()["in_flight_request_count"] == 0
             assert ctrl.query_prefetch_result(third_id) is None
 
@@ -2521,6 +2638,52 @@ class TestPrefetchLockedBudget:
         finally:
             ctrl.stop()
             adapter.close()
+
+    def test_held_bytes_do_not_hold_back_the_next_leg(self, monkeypatch):
+        """The second leg of a lookup starts although the objects its first
+        leg holds, plus its own, exceed the watermark."""
+        # No periodic retry: the request must start on its own submission.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(6)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            first = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:4]))
+            )
+            assert row_bits(first) == [0, 1, 2, 3]
+            held_bytes = l1_manager.get_prefetch_locked_bytes()
+            assert held_bytes == 4 * OBJECT_BYTES
+
+            # 4 objects held + 2 requested > the 5.5 budget.
+            second = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec(
+                        keys[4:6],
+                        priority=PrefetchPriority.HIGH,
+                        held_bytes=held_bytes,
+                    )
+                ),
+            )
+            assert row_bits(second) == [0, 1]
+            l1_manager.finish_read(keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
 
     def test_high_priority_starts_ahead_of_waiting_normal_request(self):
         """A HIGH-priority request that fits starts while an earlier NORMAL
