@@ -599,7 +599,7 @@ Use this checklist when adding a new native connector:
 3. ``setup.py`` entry for the new ``CppExtension``
 4. Python client inheriting ``ConnectorClientBase`` (non-MP mode)
 5. L2 adapter module with config class + factory self-registration (MP mode)
-6. Unit tests (see ``tests/v1/distributed/test_native_connector_l2_adapter.py``)
+6. Unit tests (see ``tests/v1/distributed/l2_adapters/native_connector/test_native_connector_l2_adapter.py``)
 7. Rebuild with ``pip install -e .`` and verify both modes work
 
 For **external** native connector plugins (``native_plugin``):

@@ -14,7 +14,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.dax.core import DaxCore
-from tests.v1.distributed.test_dax_l2_adapter import create_memory_obj
+from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import create_memory_obj
 
 
 def test_close_does_not_block_status_while_unmapping(

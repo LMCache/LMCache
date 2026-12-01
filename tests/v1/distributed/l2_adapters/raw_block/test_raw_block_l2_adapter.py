@@ -34,7 +34,7 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from tests.v1.distributed.raw_block.test_utils import _RecordingRawDevice
+from tests.v1.distributed.l2_adapters.raw_block.test_utils import _RecordingRawDevice
 import lmcache.v1.distributed.l2_adapters.raw_block.core as raw_block_core
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
