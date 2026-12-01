@@ -438,6 +438,7 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption():
         SimpleNamespace(
             kv_cache_events=None,
             kv_connector_worker_meta=None,
+            finished_recving=set(),
             finished_sending={"req-0"},
         )
     )
