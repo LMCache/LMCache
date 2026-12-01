@@ -526,6 +526,7 @@ def create_engine_group_infos_from_vllm(
     layout_hints: "LayoutHints | None" = None,
     dcp_size: int = 1,
     kv_tp_size: int = 1,
+    rank_local_cache: bool = False,
 ) -> list[EngineGroupInfo]:
     """Build the LMCache engine group infos from vLLM metadata and registered tensors.
 
@@ -551,6 +552,9 @@ def create_engine_group_infos_from_vllm(
             an MLA spec that leaves it unset) is tagged
             ``EngineGroupInfo.tp_replicas = kv_tp_size`` and
             ``dcp_shards = dcp_size``; every other group stays ``(1, 1)``.
+        rank_local_cache: Store every physical rank independently for PCP.
+            Both replica fields remain ``1`` even for replicated layers;
+            token coverage still uses the actual DCP layout.
 
     Note:
         Under DCP each attention group's ``tokens_per_block`` is scaled by
@@ -679,7 +683,9 @@ def create_engine_group_infos_from_vllm(
     ):
         # A group's object is stored once per TP group only if every layer in
         # it is replicated: one sharded layer makes the object differ per rank.
-        replicated = all(per_layer_tp_replicated[idx] for idx in indices)
+        replicated = not rank_local_cache and all(
+            per_layer_tp_replicated[idx] for idx in indices
+        )
         infos.append(
             EngineGroupInfo(
                 engine_group_id=identity.engine_group_idx,

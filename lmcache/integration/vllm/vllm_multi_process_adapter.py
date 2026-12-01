@@ -410,7 +410,9 @@ def _poll_transfer(request_id: str, future: Any) -> tuple[bool, Any]:
 @dataclass
 class ParallelStrategy:
     vllm_world_size: int
-    """Number of workers managed by one vLLM scheduler (TP × PP; excludes DP).
+    """Physical workers managed by one vLLM scheduler (excludes DP).
+
+    PCP-enabled vLLM builds include PCP ranks in this world.
 
     Mirrors ``vllm.parallel_config.world_size``.
     """
@@ -430,6 +432,14 @@ class ParallelStrategy:
     dcp_size: int = 1
     """Decode-context-parallel size: each chunk's KV is split into
     ``dcp_size`` token shards instead of one replicated copy."""
+
+    pcp_size: int = 1
+    """Prefill-context-parallel size; PCP KV is conservatively stored per rank."""
+
+    @property
+    def rank_local_cache(self) -> bool:
+        """Whether group registration must disable replicated-rank folding."""
+        return self.pcp_size > 1
 
     @property
     def kv_world_size(self) -> int:
