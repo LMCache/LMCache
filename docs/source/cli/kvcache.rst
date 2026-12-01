@@ -165,7 +165,9 @@ An L1 delete reports the exact number of objects removed. For ``l2`` and
 ``all``, the server counts one deletion per key even when an adapter's
 ``delete`` is a no-op, and with ``all`` it counts the same key in both tiers;
 the CLI therefore reports ``Requested objects`` for those tiers instead of
-claiming how much was removed.
+claiming how much was removed. If the selected L2 adapter does not implement
+delete at all (for example a read-only peer), the server reports the failure
+and the command exits ``1``; nothing was removed.
 
 A response with ``ok: false`` (the L2 adapter raised; with ``--tier all`` the
 L1 deletions have already been applied) exits ``1``, so

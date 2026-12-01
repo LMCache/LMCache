@@ -546,6 +546,17 @@ class L2AdapterInterface(ABC):
         """
         return self._max_capacity_bytes > 0
 
+    @property
+    def supports_delete(self) -> bool:
+        """Whether this adapter implements :meth:`delete`.
+
+        The base method is a no-op for read-only adapters (P2P peers, some
+        remote stores), so a successful call must not be reported as a
+        deletion. The service layer uses this to avoid claiming keys were
+        removed when nothing was.
+        """
+        return type(self).delete is not L2AdapterInterface.delete
+
     def delete(self, keys: list[ObjectKey]) -> None:
         """
         Delete a batch of objects from L2 storage.

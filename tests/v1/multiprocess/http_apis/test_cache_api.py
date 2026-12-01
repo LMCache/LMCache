@@ -82,6 +82,15 @@ class _FakeAdapter:
 
 
 @dataclass
+class _NoDeleteAdapter(_FakeAdapter):
+    """Adapter that inherits the base no-op delete (read-only peer)."""
+
+    @property
+    def supports_delete(self) -> bool:
+        return False
+
+
+@dataclass
 class _FakeStorageManager:
     """Implements ``l2_adapters()`` and ``delete_l1_keys()``. An empty adapter
     list reproduces the "no L2 adapters configured" condition."""
@@ -240,6 +249,27 @@ class TestDeleteObjectsEndpoint:
         assert resp.json() == {"deleted": 2, "skipped": 0, "ok": True}
         assert sm.l1_delete_calls[0][1] is True  # force forwarded
         assert len(adapter.delete_calls) == 1
+
+    def test_l2_delete_on_a_noop_adapter_is_not_reported_as_deleted(self):
+        """A read-only peer must not look like it removed the keys."""
+        adapter = _NoDeleteAdapter()
+        sm = _sm_with(("p2p", adapter))
+        client = TestClient(_make_app(sm))
+        resp = client.request(
+            "DELETE",
+            "/cache/objects",
+            json={
+                "tier": "l2",
+                "keys": [{"chunk_hash_hex": _hex(1), "model_name": "m", "kv_rank": 0}],
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["ok"] is False
+        assert "does not implement delete" in body["error"]
+        assert body["deleted"] == 0
+        assert adapter.delete_calls == []
 
     def test_tier_l1_needs_no_l2_adapter(self):
         """A pure L1 delete works on a server with no L2 adapters."""

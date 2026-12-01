@@ -273,6 +273,7 @@ class KVCacheCommand(BaseCommand):
                 # it counts the same key in both tiers. Report what the CLI
                 # asked for instead of claiming how much was removed.
                 metrics.add("requested", "Requested objects", len(keys))
+            metrics.add("skipped", "Skipped objects", result.get("skipped", 0))
             if result.get("error"):
                 metrics.add("error", "Error", result["error"])
             metrics.emit()
