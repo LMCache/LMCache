@@ -10,7 +10,6 @@ from typing import Any, Literal, cast
 from unittest.mock import MagicMock
 import argparse
 import threading
-import time
 
 # Third Party
 import grpc
@@ -358,13 +357,17 @@ def client(peer_port: int) -> Iterator[P2PClient]:
 
 
 @pytest.fixture
-def peer(peer_port: int) -> Iterator[tuple[_FakePeer, Any]]:
-    """A fake peer listening on ``peer_port`` once ``start`` is called."""
+def peer(peer_port: int) -> Iterator[tuple[_FakePeer, Callable[[], None]]]:
+    """Yield a fake peer and a callback that binds its port and starts it."""
     fake = _FakePeer()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     p2p_service_pb2_grpc.add_P2PServiceServicer_to_server(fake, server)
-    server.add_insecure_port(f"127.0.0.1:{peer_port}")
-    yield fake, server
+
+    def start() -> None:
+        server.add_insecure_port(f"127.0.0.1:{peer_port}")
+        server.start()
+
+    yield fake, start
     fake.lookups.set()
     fake.queries.set()
     server.stop(None)
@@ -376,31 +379,40 @@ def test_lookup_does_not_wait_for_a_down_peer(client: P2PClient) -> None:
 
 
 def test_lookup_fails_at_the_deadline(
-    short_deadline: float, client: P2PClient, peer: tuple[_FakePeer, Any]
+    short_deadline: float,
+    client: P2PClient,
+    peer: tuple[_FakePeer, Callable[[], None]],
 ) -> None:
-    fake, server = peer
-    server.start()
+    fake, start_peer = peer
     fake.lookups.clear()
+    start_peer()
     with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
         client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
 
 
 def test_query_waits_for_the_peer(
-    short_deadline: float, client: P2PClient, peer: tuple[_FakePeer, Any]
+    short_deadline: float,
+    client: P2PClient,
+    peer: tuple[_FakePeer, Callable[[], None]],
 ) -> None:
+    """Keep a query pending on a failed connection until the peer comes up."""
+    # Establish that the channel sees a connection failure before queuing the query.
+    with pytest.raises(MPServerUnavailableError, match="UNAVAILABLE"):
+        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+    _, start_peer = peer
     query = client.p2p_query_lookup_results(7)
-    time.sleep(2 * short_deadline)
-    assert not query.query()
-    peer[1].start()
+    assert not query.wait(2 * short_deadline)
+    start_peer()
     assert query.result(5) == []
 
 
 def test_probe_completes_once_the_peer_acks_a_lookup(
-    client: P2PClient, peer: tuple[_FakePeer, Any]
+    client: P2PClient, peer: tuple[_FakePeer, Callable[[], None]]
 ) -> None:
-    fake, server = peer
+    fake, start_peer = peer
     fake.queries.clear()
-    server.start()
+    start_peer()
     assert client.probe().result(5) is None
 
 
