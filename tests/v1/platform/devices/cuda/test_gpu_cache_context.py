@@ -19,7 +19,9 @@ Two layers are exercised:
 """
 
 # Standard
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
+import inspect
 
 # Third Party
 import pytest
@@ -576,6 +578,27 @@ class TestGPUCacheContextReportStatus:
             assert group["slots_per_block"] == kernel_group.slots_per_block
             assert group["tokens_per_block"] == kernel_group.tokens_per_block
             assert 0 <= group["object_group_idx"] < manager.num_object_groups
+
+
+def _shape(fn: Callable[..., Any]) -> str:
+    """Parameter names in order, with ``*`` before the keyword-only ones."""
+    parts: list[str] = []
+    for param in inspect.signature(fn).parameters.values():
+        if param.kind is param.KEYWORD_ONLY and "*" not in parts:
+            parts.append("*")
+        parts.append(param.name)
+    return ", ".join(parts)
+
+
+def test_temp_buffer_hook_signature_is_stable():
+    pytest.importorskip("cupy", reason="the CUDA cache context requires cupy")
+    # First Party
+    from lmcache.v1.platform.devices.cuda.cache_context import GPUCacheContext
+
+    assert _shape(GPUCacheContext._make_temp_buffer) == (
+        "self, kv_layer_groups_manager, lmcache_tokens_per_chunk, device, "
+        "max_batch_size, full_sw_kv"
+    )
 
 
 if __name__ == "__main__":
