@@ -14,10 +14,13 @@ import torch
 # First Party
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    TransferStep,
-    hand_off_step,
+from lmcache.v1.multiprocess.object_group_transfer import engines
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    TransferEngine,
+    run_step,
 )
+from lmcache.v1.multiprocess.object_group_transfer.transfer_step import TransferStep
 from tests.v1.multiprocess.test_event_ipc_handle_path import (
     _FakeEventBackend,
     _FakeStorageManager,
@@ -35,7 +38,8 @@ class _Storage(_FakeStorageManager):
 
 @pytest.fixture
 def harness(monkeypatch: pytest.MonkeyPatch):
-    """A transfer module whose transfer hands ``handed_off`` to ``engine``;
+    """A transfer module whose transfer runs ``handed_off`` as steps of
+    objects a peer owns, with ``engine`` as their context if it is set;
     ``order`` logs completion calls, ``ended`` the end events' metadata."""
     order: list[Any] = []
     ended: list[dict] = []
@@ -72,8 +76,12 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         record(event, stream)
 
     def transfer_object_group(*args: Any, **kwargs: Any) -> None:
+        if state.engine is not None:
+            monkeypatch.setitem(
+                engines.DMA_CONTEXT_TYPES, TransferEngine.NIC_DMA, state.engine
+            )
         for step in handed_off:
-            hand_off_step(state.engine, step)
+            run_step(TransferEngine.NIC_DMA, cast(Any, cache_context), step)
 
     backend.record_event = record_event  # type: ignore[method-assign]
     cache_context = SimpleNamespace(
@@ -112,23 +120,26 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     )
 
 
-class _Engine:
-    """An off-stream engine that is done at once, with ``result``."""
+def _context_done_with(result: bool) -> type[DMAContext]:
+    """An off-stream engine's context that is done at once, with ``result``."""
 
-    def __init__(self, result: bool) -> None:
-        self._result = result
+    class _Context(DMAContext):
+        def run_step(self, step: TransferStep) -> None:
+            pass
 
-    def submit(self, cache_context, steps, on_done) -> None:
-        on_done(self._result)
+        def flush(self, on_done) -> None:
+            on_done(result)
+
+    return _Context
 
 
 @pytest.mark.parametrize(
     "off_stream, engine, succeeded",
     [
         (False, None, True),
-        (True, _Engine(True), True),
+        (True, _context_done_with(True), True),
         # Its steps could not be staged.
-        (True, _Engine(False), False),
+        (True, _context_done_with(False), False),
         # No engine runs the step: its bytes would never land.
         (True, None, False),
     ],

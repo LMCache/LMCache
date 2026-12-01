@@ -6,7 +6,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 """
 
 # Standard
-from typing import Protocol, Sequence
+from typing import Callable, Sequence
 import enum
 
 # Third Party
@@ -18,13 +18,20 @@ from lmcache.v1.memory_management import (
     GDSMemoryObject,
     MemoryObj,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAContext,
+    DMAEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
-from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
+    NicDmaContext,
+    NicDmaEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    OffStreamEngine,
+    Staging,
     TransferStep,
-    hand_off_step,
+    current_retrieve,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -55,29 +62,6 @@ def select_engine(memory_obj: MemoryObj) -> TransferEngine:
     if isinstance(memory_obj, BorrowedMemoryObj):
         return TransferEngine.NIC_DMA
     return TransferEngine.GPU_DMA
-
-
-class DMAEngine(Protocol):
-    """What every transfer engine implements.
-
-    An engine only moves bytes between objects and staging regions; it
-    knows nothing about chunks, block ids or kernels.
-    """
-
-    def stage(
-        self,
-        memory_objs: Sequence[MemoryObj],
-        buffers: Sequence[torch.Tensor],
-        direction: "lmcache_native.TransferDirection",
-    ) -> None:
-        """Move objects to or from their staging regions.
-
-        Args:
-            memory_objs: Objects of this engine's type.
-            buffers: One staging region per object.
-            direction: H2D fills the regions, D2H fills the objects.
-        """
-        ...
 
 
 _ENGINES: dict[TransferEngine, DMAEngine] = {
@@ -111,40 +95,51 @@ def stage(
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
 
-OFF_STREAM_ENGINES: dict[TransferEngine, OffStreamEngine | None] = {
-    TransferEngine.NIC_DMA: None,
+DMA_CONTEXT_TYPES: dict[TransferEngine, Callable[[DMAEngine, Staging], DMAContext]] = {
+    TransferEngine.GPU_DMA: DMAContext,
+    TransferEngine.NVME_DMA: DMAContext,
+    TransferEngine.NIC_DMA: NicDmaContext,
 }
-"""Off-stream engine kinds and the engine that runs each one's retrieve
-steps; None if it is not implemented yet."""
+"""What makes each engine's context for a retrieve, from the engine and the
+staging its steps land in."""
 
 
 def run_step(
     engine: TransferEngine, cache_context: BaseCacheContext, step: TransferStep
 ) -> None:
-    """Run one retrieve step with ``engine``.
+    """Run one retrieve step with ``engine``'s context.
 
-    On-stream: stage into the context's buffer and queue the kernels now.
-    Off-stream: hand the step to the current retrieve; nothing is queued yet.
+    Inside ``retrieve_transfer`` the retrieve's context of ``engine`` runs
+    the step, and ``RetrieveTransfer.when_queued`` flushes it. Outside, a
+    context of its own runs the step and is flushed at once.
 
     Args:
         engine: The engine of every object of the step.
-        cache_context: The retrieve's context.
+        cache_context: The retrieve's context; the step is staged in it.
         step: The step.
 
     Raises:
         ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: Off-stream outside ``retrieve_transfer``.
+        NotImplementedError: Outside ``retrieve_transfer``, if the step's
+            kernels are not queued on return.
     """
-    if engine in OFF_STREAM_ENGINES:
-        hand_off_step(OFF_STREAM_ENGINES[engine], step)
+
+    def create() -> DMAContext:
+        return DMA_CONTEXT_TYPES[engine](_ENGINES[engine], cache_context)
+
+    retrieve = current_retrieve()
+    if retrieve is not None:
+        retrieve.dma_context(engine, create).run_step(step)
         return
-    stage(
-        engine,
-        step.memory_objs,
-        step.targets(cache_context),
-        lmcache_native.TransferDirection.H2D,
-    )
-    step.launch(cache_context, step.block_ids)
+    context = create()
+    context.run_step(step)
+    queued: list[bool] = []
+    context.flush(queued.append)
+    if queued != [True]:
+        raise NotImplementedError(
+            "This step's kernels are queued after its transfer returns: call "
+            "the transfer inside retrieve_transfer()"
+        )
 
 
 def split_into_runs(

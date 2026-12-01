@@ -9,11 +9,12 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
 | `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol and `stage`, which calls the engine; `run_step`, which runs a retrieve step on or off the stream |
-| `transfer_step.py` | `TransferStep` (one retrieve step), the `Staging` it lands in, `retrieve_transfer` / `RetrieveTransfer` (the device work of one retrieve), and the `OffStreamEngine` protocol |
+| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, `stage`, which calls the engine; `run_step`, which gives a retrieve step to the engine's context (`DMA_CONTEXT_TYPES`) |
+| `dma_context.py` | the `DMAEngine` protocol; `DMAContext`, which runs one engine's retrieve steps (`run_step`, `flush`), and `KeptSteps` for a context that defers them |
+| `transfer_step.py` | `TransferStep` (one retrieve step), the `Staging` it lands in, `retrieve_transfer` / `RetrieveTransfer` (the device work of one retrieve) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
-| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError` |
+| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, which keeps retrieve steps and fails the retrieve at its flush |
 | `dispatch.py` | `transfer_kv_per_object_group`: picks each run's copy path |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
 
@@ -61,12 +62,29 @@ TransferStep(
 
 `targets` and `launch` take the `Staging` the step lands in, so the same
 step works for the context's own buffer and for a buffer an engine owns.
-Which of the two depends on how the engine's bytes arrive:
 
-| Engine kind | When its bytes are in the staging | `run_step` |
+`run_step` names no engine kind. It gives the step to the engine's
+`DMAContext` (`dma_context.py`), which decides when the kernels are queued:
+
+```python
+class DMAContext:                    # the on-stream default
+    def __init__(self, engine, staging): ...
+    def run_step(self, step):        # stage, then queue the kernels
+        self._engine.stage(step.memory_objs, step.targets(self._staging), H2D)
+        step.launch(self._staging, step.block_ids)
+    def flush(self, on_done):        # once per retrieve; nothing is pending
+        on_done(True)
+```
+
+| Engine | When its bytes are in the staging | Its context |
 |---|---|---|
-| On-stream (GPU DMA, NVMe DMA) | The copy is queued on the context's stream, which orders the kernels after it. | `stage(engine, objs, step.targets(context))`, then `step.launch(context, block_ids)`: staged and launched now, as before. |
-| Off-stream (NIC DMA) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | Hands the step, with its own copy of the block ids, to the retrieve's `RetrieveTransfer`. Nothing is staged or launched yet. |
+| GPU DMA, NVMe DMA (on-stream) | The copy is queued on the context's stream, which orders the kernels after it. | `DMAContext` as it is: staged and launched in `run_step`, as before. |
+| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: `run_step` keeps the step (`KeptSteps`, which gives it its own copy of the block ids), and `flush` is where one batched read and the kernels will be submitted. The engine is not implemented yet, so `flush` calls `on_done(False)`. |
+
+`engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to what makes its
+context; it is the only place that pairs an engine with its behaviour. A new
+off-stream engine subclasses `DMAContext`, overrides `run_step` and `flush`,
+and is listed there.
 
 A caller does not tell the two apart. It runs the transfers of one retrieve
 inside `retrieve_transfer()` and asks to be called back once all of the
@@ -75,36 +93,27 @@ retrieve's device work is queued on the stream:
 ```python
 with retrieve_transfer() as device_work:
     ...  # the retrieve's transfers
-    device_work.when_queued(cache_context, succeeded, on_done)
+    device_work.when_queued(succeeded, on_done)
 ```
 
-| The retrieve has | `when_queued` |
+The `RetrieveTransfer` holds one context per engine the retrieve used, made
+on that engine's first step with the cache context as its staging.
+
+| The retrieve | `when_queued` |
 |---|---|
-| only on-stream steps | calls `on_done(succeeded)` now |
-| off-stream steps | gives each engine its steps (`engine.submit(cache_context, steps, engine_done)`) and calls `on_done` when the last engine is done: True if all of them queued their kernels |
-| an off-stream step without an engine | calls `on_done(False)` now |
-| a failed transfer (`succeeded` False) | drops the off-stream steps and calls `on_done(False)` now |
+| ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `when_queued` returns. |
+| has a step of objects a peer owns | the same; `NicDmaContext.flush` reports False, so `on_done(False)` |
+| had a failed transfer (`succeeded` False) | flushes nothing and calls `on_done(False)` now; the kept steps are dropped with the contexts |
 
-`engines.OFF_STREAM_ENGINES` lists the off-stream `TransferEngine` kinds
-and the engine that runs each one's steps (None until it is implemented).
-An engine implements the `OffStreamEngine` protocol:
+A context that defers takes a completion callback and knows nothing about
+requests or responses. `on_done` runs on the thread that called `flush`.
 
-```python
-engine.submit(cache_context, steps, on_done)  # returns at once
-# later, on the submitting thread: on_done(True) after the last step's
-# kernels are queued, on_done(False) if the steps could not all be staged
-engine.drain(cache_context)                   # before closing the context
-```
-
-It stages each step into slots of its own buffer (`step.targets(view)`),
-and when the bytes landed calls `step.launch(view, step.block_ids)`. It
-takes a completion callback and knows nothing about requests or responses.
-
-The steps reach the `RetrieveTransfer` through a context variable and not as
-a return value: a transfer runs as the cache context's
-`transfer_object_group` callback, which returns nothing on every platform. A
-transfer outside `retrieve_transfer()` gets `NotImplementedError` for an
-off-stream step.
+The retrieve reaches `run_step` through a context variable and not as an
+argument: a transfer runs as the cache context's `transfer_object_group`
+callback, which takes no such argument on any platform. A transfer outside
+`retrieve_transfer()` gets a context of its own that is flushed as soon as
+the step ran: an on-stream step works as before, and a step whose kernels
+are not queued by then raises `NotImplementedError`.
 
 Stores are not steps: a store queues the kernels first and stages out
 after them, on the stream, with an on-stream engine.
@@ -194,7 +203,7 @@ flowchart TD
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
 - **Store.** The loop queues the kernels, then stages out.
 - **NIC DMA** is not implemented: a retrieve step of objects a peer owns is
-  off-stream and has no engine yet, which fails the retrieve; a store
+  kept by `NicDmaContext`, whose flush fails the retrieve; a store
   reaches the placeholder `stage`, which raises `NotImplementedError`.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
@@ -215,8 +224,9 @@ peer DRAM --transfer channel--> engine's staging slot --kernel--> paged KV
 ```
 
 That engine is not part of this package yet. `select_engine` already routes
-peer-owned objects to `NIC_DMA`, which `run_step` treats as off-stream, so
-the copy paths do not change when it arrives (RFC #6399).
+peer-owned objects to `NIC_DMA`, whose `NicDmaContext` already keeps its
+steps for the flush, so the copy paths do not change when it arrives
+(RFC #6399).
 
 ## Problem
 

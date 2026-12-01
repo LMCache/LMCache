@@ -14,12 +14,12 @@ from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
 from lmcache.v1.multiprocess.object_group_transfer.dispatch import (
     transfer_kv_per_object_group,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     downsample_and_stage_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    OffStreamEngine,
     RetrieveTransfer,
     TransferStep,
     retrieve_transfer,
@@ -34,7 +34,7 @@ from lmcache.v1.multiprocess.object_group_transfer.unfull_chunk import (
 )
 
 __all__ = [
-    "OffStreamEngine",
+    "DMAContext",
     "RetrieveTransfer",
     "TransferStep",
     "batched_iteration_with_skip",

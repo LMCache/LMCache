@@ -1397,7 +1397,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
-                device_work.when_queued(cache_context, retrieve_succeeded, finish)
+                device_work.when_queued(retrieve_succeeded, finish)
         if retrieve_succeeded:
             ed = time.perf_counter()
             logger.info(

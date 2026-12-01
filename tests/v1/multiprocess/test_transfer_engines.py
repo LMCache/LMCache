@@ -21,6 +21,11 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     engines,
     transfer_kv_per_object_group,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAContext,
+    DMAEngine,
+    KeptSteps,
+)
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     run_step,
@@ -28,7 +33,10 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     split_into_runs,
     stage,
 )
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
+    Staging,
     TransferStep,
     retrieve_transfer,
 )
@@ -90,40 +98,57 @@ def _step(
 
 
 class _OffStreamEngine:
-    """Records what it is given; a test finishes a submission by hand."""
+    """Records what its contexts flush; a test finishes a submission by hand."""
 
     def __init__(self) -> None:
         self.submitted: list[tuple] = []
 
-    def submit(self, cache_context, steps, on_done) -> None:
-        self.submitted.append((cache_context, list(steps), on_done))
+    def context(self, engine: DMAEngine, staging: Staging) -> DMAContext:
+        """A context that keeps its steps and submits them at its flush."""
+        submitted = self.submitted
+
+        class _Context(DMAContext):
+            def __init__(self) -> None:
+                super().__init__(engine, staging)
+                self._kept = KeptSteps()
+
+            def run_step(self, step: TransferStep) -> None:
+                self._kept.keep(step)
+
+            def flush(self, on_done) -> None:
+                submitted.append((staging, self._kept.take(), on_done))
+
+        return _Context()
 
 
 @pytest.fixture
 def nic_engine(monkeypatch) -> _OffStreamEngine:
     """An off-stream engine for objects a peer owns."""
     engine = _OffStreamEngine()
-    monkeypatch.setitem(engines.OFF_STREAM_ENGINES, NIC, engine)
+    monkeypatch.setitem(engines.DMA_CONTEXT_TYPES, NIC, engine.context)
     return engine
 
 
-@pytest.mark.parametrize("engine, make", [(GPU, _host), (NVME, _storage)])
+@pytest.mark.parametrize(
+    "engine, engine_type, make",
+    [(GPU, GpuDmaEngine, _host), (NVME, NvmeDmaEngine, _storage)],
+)
 def test_an_on_stream_step_is_staged_then_launched_and_queued_at_once(
-    monkeypatch, engine, make
+    monkeypatch, engine, engine_type, make
 ):
     """Staged into the context's buffer, launched with the step's block ids,
     and reported queued right away."""
     calls: list = []
     monkeypatch.setattr(
-        engines,
+        engine_type,
         "stage",
-        lambda *args: calls.append(("stage", *args)),
+        lambda self, *args: calls.append(("stage", engine, *args)),
     )
     context, objs, ids = MagicMock(), [make()], [torch.arange(2)]
     done: list[bool] = []
     with retrieve_transfer() as device_work:
         run_step(engine, context, _step(objs, ids, calls))
-        device_work.when_queued(context, True, done.append)
+        device_work.when_queued(True, done.append)
     assert calls == [
         ("targets", context),
         ("stage", engine, objs, ["region-0"], lmcache_native.TransferDirection.H2D),
@@ -142,7 +167,7 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(nic_engine, result
     with retrieve_transfer() as device_work:
         run_step(NIC, context, _step(objs, [torch.arange(2)], calls))
         assert nic_engine.submitted == []
-        device_work.when_queued(context, True, done.append)
+        device_work.when_queued(True, done.append)
     ((submitted_context, steps, on_done),) = nic_engine.submitted
     assert submitted_context is context
     assert [step.memory_objs for step in steps] == [objs]
@@ -159,7 +184,7 @@ def test_an_off_stream_step_without_an_engine_fails_the_retrieve():
     done: list[bool] = []
     with retrieve_transfer() as device_work:
         run_step(NIC, MagicMock(), step)
-        device_work.when_queued(MagicMock(), True, done.append)
+        device_work.when_queued(True, done.append)
     assert done == [False]
 
 
@@ -167,9 +192,28 @@ def test_a_failed_retrieve_gives_its_off_stream_steps_to_no_engine(nic_engine):
     done: list[bool] = []
     with retrieve_transfer() as device_work:
         run_step(NIC, MagicMock(), _step([_peer()], [torch.arange(2)], []))
-        device_work.when_queued(MagicMock(), False, done.append)
+        device_work.when_queued(False, done.append)
     assert done == [False]
     assert nic_engine.submitted == []
+
+
+def test_a_retrieve_is_queued_once_after_every_context_reported(
+    monkeypatch, nic_engine
+):
+    """An on-stream step and an off-stream one: the retrieve is queued when
+    the off-stream context says so, with what it reported."""
+    monkeypatch.setattr(GpuDmaEngine, "stage", lambda self, *args: None)
+    context = MagicMock()
+    done: list[bool] = []
+    with retrieve_transfer() as device_work:
+        run_step(GPU, context, _step([_host()], [torch.arange(2)], []))
+        run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
+        run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
+        device_work.when_queued(True, done.append)
+    ((_, steps, on_done),) = nic_engine.submitted
+    assert len(steps) == 2 and done == []
+    on_done(False)
+    assert done == [False]
 
 
 def _handed_off(block_ids: list[torch.Tensor]) -> TransferStep:
@@ -191,7 +235,7 @@ def test_steps_of_one_staging_share_one_copy_of_the_block_ids(nic_engine):
         run_step(NIC, MagicMock(), _handed_off(staged_ids))
         run_step(NIC, MagicMock(), _handed_off(staged_ids))
         buffer.fill_(-1)
-        device_work.when_queued(MagicMock(), True, lambda result: None)
+        device_work.when_queued(True, lambda result: None)
     first, second = _submitted_steps(nic_engine)
     assert first.block_ids is second.block_ids
     assert first.block_ids is not staged_ids
@@ -207,11 +251,11 @@ def test_a_restaged_buffer_gets_its_own_copy_of_the_block_ids(nic_engine):
         run_step(NIC, MagicMock(), _handed_off(first_staging))
         buffer.add_(10)
         run_step(NIC, MagicMock(), _handed_off([buffer[:]]))
-        device_work.when_queued(MagicMock(), True, lambda result: None)
+        device_work.when_queued(True, lambda result: None)
     with retrieve_transfer() as device_work:
         buffer.add_(10)
         run_step(NIC, MagicMock(), _handed_off(first_staging))
-        device_work.when_queued(MagicMock(), True, lambda result: None)
+        device_work.when_queued(True, lambda result: None)
     assert [step.block_ids[0].tolist() for step in _submitted_steps(nic_engine)] == [
         [0, 1, 2, 3],
         [10, 11, 12, 13],
