@@ -2477,14 +2477,44 @@ def _p2p_peers(
                     )
                 )
             )
-    try:
-        yield adapters, clients
-    finally:
-        for adapter in adapters:
-            adapter.close()
+        try:
+            yield adapters, clients
+        finally:
+            for adapter in adapters:
+                adapter.close()
 
 
 class TestP2PPeerFailures:
+    def test_first_handshake_failure_releases_peer_locks_and_staging_memory(
+        self, l1_manager
+    ) -> None:
+        """A first-use handshake aborts the request without retrying the load."""
+        keys = [make_object_key(i) for i in range(4)]
+        context = MagicMock()
+        context.get_transfer_channel_client.side_effect = TimeoutError("no handshake")
+        with (
+            _p2p_peers(["holds"], len(keys)) as (
+                adapters,
+                clients,
+            ),
+            patch.object(
+                p2p_mod,
+                "get_transfer_channel_context",
+                return_value=context,
+            ),
+        ):
+            ctrl = make_controller(l1_manager, adapters, DefaultPrefetchPolicy())
+            ctrl.start()
+            try:
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id, timeout=5.0)
+            finally:
+                ctrl.stop()
+        assert row_bits(result) == []
+        context.get_transfer_channel_client.assert_called_once_with("peer0:7600")
+        clients[0].p2p_unlock_objects.assert_called_once_with(keys)
+        assert l1_manager.get_memory_usage()[0] == 0
+
     @pytest.mark.parametrize("behavior", ["never_acks", "ack_fails", "query_fails"])
     def test_a_failing_peer_does_not_lose_a_healthy_peers_hits(
         self, l1_manager, behavior
