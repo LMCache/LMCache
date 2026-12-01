@@ -25,6 +25,7 @@ pytest --maxfail=1 --cov=lmcache \
     --ignore=tests/v1/multiprocess/test_custom_types.py \
     --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper_serialization.py \
     --ignore=tests/v1/multiprocess/test_engine_driven_transfer.py \
+    --ignore=tests/v1/platform/devices/musa/test_musa_engine_driven_transfer.py \
     --ignore=tests/v1/multiprocess/test_free_locks.py \
     --ignore=tests/v1/multiprocess/test_query_lookup_hits.py \
     --deselect="tests/cli/commands/bench/test_server_bench.py::TestUnregisterKVCache::test_data_mode_sends_engine_driven_unregister" \

@@ -35,6 +35,7 @@ pytest --maxfail=1 \
     --ignore=tests/v1/platform/devices/cuda/test_mem_kernels.py \
     --ignore=tests/v1/platform/devices/cuda/test_mp_mem_kernels.py \
     --ignore=tests/v1/platform/devices/cuda/test_raw_cuda_ipc_wrapper.py \
+    --ignore=tests/v1/platform/devices/musa/test_musa_engine_driven_transfer.py \
     --ignore=tests/v1/platform/devices/musa/test_musa_native.py \
     --ignore=tests/v1/platform/devices/musa/test_musa_support.py
 
