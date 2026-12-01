@@ -12,6 +12,7 @@ Happy-path round trips through ``StorageManager`` live in
 
 # Standard
 from collections.abc import Iterator
+from dataclasses import replace
 import select
 import threading
 import time
@@ -34,7 +35,11 @@ from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.l1_manager import DramL1Manager
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.base import (
+    L2AdapterInterface,
+    L2TaskId,
+    ObjectLayout,
+)
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
 from lmcache.v1.memory_management import MemoryObj
@@ -653,3 +658,59 @@ def test_event_fds_are_pairwise_distinct(wrapper: SerdeL2AdapterWrapper) -> None
         wrapper.get_load_event_fd(),
     }
     assert len(fds) == 3
+
+
+class LayoutCheckingInnerAdapter(FakeInnerAdapter):
+    """Inner adapter that checks object layouts and records them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.layout_calls: list[list[ObjectLayout]] = []
+
+    @property
+    def checks_object_layouts(self) -> bool:
+        return True
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        self.layout_calls.append(layouts)
+
+
+def test_layout_check_is_off_unless_the_inner_adapter_checks(
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    assert not wrapper.checks_object_layouts
+
+
+def test_layout_check_forwards_serialized_upper_bounds(
+    l1: DramL1Manager, serde: FakeSerde, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inner = LayoutCheckingInnerAdapter()
+    wrapper = SerdeL2AdapterWrapper(inner, serde, l1)
+    try:
+        assert wrapper.checks_object_layouts
+        layout = ObjectLayout("m", 1, unfull=True, layout=KV_LAYOUT)
+        wrapper.check_object_layouts([layout])
+        serialized = MemoryLayoutDesc([torch.Size([SERIALIZED_BYTES])], [torch.uint8])
+        assert inner.layout_calls == [
+            [ObjectLayout("m", 1, unfull=True, layout=serialized, upper_bound=True)]
+        ]
+
+        def failing_estimate(layout_desc: MemoryLayoutDesc) -> int:
+            if layout_desc is KV_LAYOUT:
+                raise ValueError("unsupported layout")
+            return SERIALIZED_BYTES
+
+        # A failing estimate is skipped; the other layouts are forwarded.
+        monkeypatch.setattr(serde, "estimate_serialized_size", failing_estimate)
+        other = ObjectLayout(
+            "m",
+            2,
+            unfull=False,
+            layout=MemoryLayoutDesc([torch.Size([8])], [torch.uint8]),
+        )
+        wrapper.check_object_layouts([layout, other])
+        assert inner.layout_calls[-1] == [
+            replace(other, layout=serialized, upper_bound=True)
+        ]
+    finally:
+        wrapper.close()

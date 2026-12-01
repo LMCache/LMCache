@@ -15,6 +15,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Optional, ParamSpec, TypeVar, cast
+import math
 import threading
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
     L2TaskId,
+    ObjectLayout,
 )
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -905,6 +907,57 @@ class RawBlockL2Adapter(L2AdapterInterface):
             logger.warning(
                 "RawBlockL2Adapter listener recovery bootstrap failed: %s", e
             )
+
+    @property
+    def checks_object_layouts(self) -> bool:
+        """Whether slot size classes are enabled for this adapter."""
+        return self._slot_size_classes_enabled
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        """Report registered layouts that may exceed the configured segment.
+
+        Args:
+            layouts: Full and distinct unfull object layouts. An exact stride
+                over ``slot_bytes`` means stores will fail. An oversized serde
+                estimate only means fit cannot be confirmed.
+        """
+        if not self.checks_object_layouts:
+            return
+
+        slot_bytes = self._core.slot_bytes
+        for layout in layouts:
+            payload_len = sum(
+                math.prod(shape) * dtype.itemsize
+                for shape, dtype in zip(
+                    layout.layout.shapes, layout.layout.dtypes, strict=True
+                )
+            )
+            stride = self._core.object_stride(payload_len)
+            if stride <= slot_bytes:
+                continue
+
+            name = (
+                f"{layout.model_name} object group {layout.object_group_id} "
+                f"({'unfull' if layout.unfull else 'full'} chunk)"
+            )
+            if layout.upper_bound:
+                logger.warning(
+                    "raw_block %s: %s has estimated stride up to %d bytes "
+                    "with slot_bytes=%d. Fit not confirmed.",
+                    self._core.device_path,
+                    name,
+                    stride,
+                    slot_bytes,
+                )
+            else:
+                logger.error(
+                    "raw_block %s: %s will not fit with slot_bytes=%d. "
+                    "Stores for this layout need slot_bytes of at least %d.",
+                    self._core.device_path,
+                    name,
+                    slot_bytes,
+                    stride,
+                )
 
     def get_memory_tags(self) -> MemoryTags:
         """Return local storage tags; remote when the adapter is shared."""

@@ -91,6 +91,7 @@ class _Faults:
     # Returns an exception to raise from a buffer lease, or None.
     lease_error: Callable[[], Exception | None] = lambda: None
     closed: bool = False
+    writes: list[tuple[int, int]] = field(default_factory=list)
 
 
 class _FaultyPosixIO(PosixBlockIO):
@@ -120,6 +121,7 @@ class _FaultyPosixIO(PosixBlockIO):
         total_lens: Sequence[int],
         placement_ids: Sequence[PlacementId] | None = None,
     ) -> None:
+        self.faults.writes.extend(zip(offsets, total_lens, strict=True))
         outcome = self.faults.write(list(offsets))
         if outcome != "fail":
             super().write_buffers(
@@ -522,6 +524,60 @@ def test_objects_share_slots_by_exact_size_class(tmp_path: Path) -> None:
         assert not _put(core, 20, SLOT - 4096 + 1)
         assert _status(core, "next_slot") == 3
         assert _status(core, "inflight_key_count") == 0
+    finally:
+        core.close()
+
+
+def test_live_segment_free_space_remains_exclusive_to_its_class(
+    tmp_path: Path,
+) -> None:
+    """A survivor pins the free sub-slots to its class, even after checkpointing."""
+    core = _open(_device(tmp_path, 1), slots=1)
+    try:
+        assert _put(core, 1, SMALL)
+        core.checkpoint_now()
+        assert not _put(core, 2, MID)
+        assert _put(core, 3, SMALL)
+        assert _read(core, 1, SMALL) == _payload(1, SMALL)
+    finally:
+        core.close()
+
+
+def test_class_change_rewrites_two_coalesced_checkpoint_snapshots(
+    tmp_path: Path,
+) -> None:
+    """Two emptied segments can share the same two metadata-only snapshots."""
+    path = _device(tmp_path, 3)
+    faults = _Faults()
+    core = _open(path, faults, slots=3)
+    try:
+        assert all(_put(core, chunk, SMALL) for chunk in range(16))
+        assert _put(core, 16, BIG)
+        core.checkpoint_now()
+        faults.writes.clear()
+
+        assert (
+            core.delete_many([_key(chunk).encoded for chunk in range(16)])
+            == [True] * 16
+        )
+        assert faults.writes == []
+        core.checkpoint_now()
+        assert _status(core, "parked_segment_count") == 2
+        core.checkpoint_now()
+        assert _status(core, "parked_segment_count") == 0
+        core.checkpoint_now()
+
+        block_align = core.block_align
+        payload_lengths = [_copy_header(path, i)[2] for i in range(2)]
+        assert all(0 < size <= block_align for size in payload_lengths)
+        assert sorted(faults.writes) == [
+            (0, block_align),
+            (block_align, block_align),
+            (CONTAINER, block_align),
+            (CONTAINER + block_align, block_align),
+        ]
+        assert _put(core, 20, MID) and _put(core, 21, MID) and _put(core, 22, MID)
+        assert _read(core, 16, BIG) == _payload(16, BIG)
     finally:
         core.close()
 
