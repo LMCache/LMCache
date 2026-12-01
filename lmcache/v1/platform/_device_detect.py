@@ -164,6 +164,9 @@ def _build_ipc_wire_registry() -> "dict[type[msgspec.Struct], type[DeviceIPCWrap
     # Third Party
     import msgspec
 
+    # First Party
+    from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+
     wrappers: dict[type[msgspec.Struct], type[DeviceIPCWrapper]] = {}
     tag_owners: dict[str | int, type[DeviceIPCWrapper]] = {}
     for spec in _build_backend_registry().values():
@@ -176,7 +179,25 @@ def _build_ipc_wire_registry() -> "dict[type[msgspec.Struct], type[DeviceIPCWrap
                 "Ignoring the IPC wrappers of DeviceSpec %s", type(spec).__qualname__
             )
             continue
+        if not isinstance(spec_wrappers, tuple):
+            logger.warning(
+                "Ignoring the IPC wrappers of DeviceSpec %s: ipc_wrapper_types "
+                "returned %s, not a tuple",
+                type(spec).__qualname__,
+                type(spec_wrappers).__qualname__,
+            )
+            continue
         for wrapper in spec_wrappers:
+            if not (
+                isinstance(wrapper, type) and issubclass(wrapper, DeviceIPCWrapper)
+            ):
+                logger.warning(
+                    "Ignoring IPC wrapper %r from DeviceSpec %s: not a "
+                    "DeviceIPCWrapper subclass",
+                    wrapper,
+                    type(spec).__qualname__,
+                )
+                continue
             wire_type = getattr(wrapper, "wire_type", None)
             if not (
                 isinstance(wire_type, type)
@@ -202,11 +223,11 @@ def _build_ipc_wire_registry() -> "dict[type[msgspec.Struct], type[DeviceIPCWrap
                     owner.__qualname__,
                 )
                 continue
-            # msgspec decodes the union only when every member shares one
-            # tag_field and array_like setting.
+            # msgspec can't build the union when members differ in tag_field or
+            # array_like, or when an annotation doesn't resolve.
             try:
                 msgspec.msgpack.Decoder(Union[(*wrappers, wire_type)])
-            except TypeError:
+            except Exception:
                 del tag_owners[tag]
                 logger.exception(
                     "Ignoring IPC wrapper %s from DeviceSpec %s: wire_type cannot "
