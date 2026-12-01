@@ -315,6 +315,12 @@ object's size.
 A confirmed payload media error retires the whole slot but drops only the
 objects whose bytes overlap the failed read; the others keep serving.
 
+Engine registration checks the size of each object group against
+``slot_bytes``. If a group cannot fit, the server logs the model, object group
+and minimum segment size. If a serializer's size estimate exceeds the segment,
+the server warns that fit cannot be confirmed. These diagnostics do not reject
+engine registration.
+
 The first store of each object size logs its stride and how many such objects
 fit one ``slot_bytes`` segment (INFO). If an object does not fit, the first
 such store logs the ``slot_bytes`` it needs (ERROR); every such store fails, as

@@ -288,10 +288,20 @@ that needs the metadata region cleared first.
   submission. A segment hands out sub-slots from a cursor plus a bitset of
   freed ones (state O(k) bits), and rebuilds its owner map when it shrinks
   below a quarter of its peak.
-- **Size check.** No registration hook: the first store of each stride logs
-  its objects per segment, or, once, the `slot_bytes` it needs when it does
-  not fit. The design assumes a small fixed size set; logging stops after 64
-  sizes.
+- **Size check.** Engine registration checks each full-chunk and distinct
+  unfull-chunk object layout against `slot_bytes`. For an exact layout that
+  cannot fit, the adapter logs the model, object group and minimum segment size.
+  When a serde size estimate exceeds the segment, it warns that fit cannot be
+  confirmed. Registration can still succeed because an L2 adapter is optional.
+  The first store of each stride still logs its fit using the actual size.
+- **Fragmentation and checkpoint I/O.** Free sub-slots in a live segment can
+  serve only its class. A different class can fail to store even when enough
+  bytes are unused. After the last object is deleted, a segment named by an
+  older checkpoint remains gated until both copies stop naming it. Under
+  allocation pressure, forced checkpoints rewrite one full live index per
+  copy. Each write transfers one aligned header block plus the serialized
+  index rounded up to block alignment. Grouping multiple emptied segments in
+  the same snapshots can release them together.
 - **Quarantine.** A payload media error retires the slot but drops only the
   entries overlapping the failed read.
 - **Downgrade.** Clearing the metadata region is required: the default

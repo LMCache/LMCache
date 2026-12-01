@@ -2,6 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TypedDict
 import threading
@@ -19,6 +20,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import StorageManagerConfig
+from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
@@ -153,7 +155,16 @@ class LayoutDescRegistry:
     registration is unregistered.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, check_layouts: Callable[[list[ObjectLayout]], None] | None = None
+    ) -> None:
+        """Create a registry with an optional advisory check for new layouts.
+
+        Args:
+            check_layouts: Called outside the registry lock after registration
+                succeeds. It receives the registered object layouts.
+        """
+        self._check_layouts = check_layouts
         # Key: (model_name, world_size) -> layout descriptor entry
         self._registry: dict[tuple[str, int], _LayoutDescEntry] = {}
         self._lock = threading.Lock()
@@ -239,31 +250,44 @@ class LayoutDescRegistry:
                     group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
                     shard_replication_desc=shard_replication_desc,
                 )
-                return
+            else:
+                if entry.chunk_size != chunk_size:
+                    raise ValueError(
+                        f"KV cache registration {key!r} already uses chunk size "
+                        f"{entry.chunk_size}; cannot register chunk size {chunk_size}"
+                    )
+                if entry.token_hasher.hash_algorithm_name != hash_algorithm:
+                    raise ValueError(
+                        f"KV cache registration {key!r} already uses hash algorithm "
+                        f"{entry.token_hasher.hash_algorithm_name!r}; cannot register "
+                        f"hash algorithm {hash_algorithm!r}"
+                    )
 
-            if entry.chunk_size != chunk_size:
-                raise ValueError(
-                    f"KV cache registration {key!r} already uses chunk size "
-                    f"{entry.chunk_size}; cannot register chunk size {chunk_size}"
-                )
-            if entry.token_hasher.hash_algorithm_name != hash_algorithm:
-                raise ValueError(
-                    f"KV cache registration {key!r} already uses hash algorithm "
-                    f"{entry.token_hasher.hash_algorithm_name!r}; cannot register "
-                    f"hash algorithm {hash_algorithm!r}"
-                )
+                if _shard_geometry(entry.shard_replication_desc) != geometry:
+                    raise InvalidRequestError(
+                        f"KV cache registration {key!r} conflicts with the active "
+                        "shard geometry"
+                    )
 
-            if _shard_geometry(entry.shard_replication_desc) != geometry:
-                raise InvalidRequestError(
-                    f"KV cache registration {key!r} conflicts with the active "
-                    "shard geometry"
-                )
+                entry.layout_desc = layout_desc
+                entry.attn_desc = attn_desc
+                entry.group_layout_descs = group_layout_descs
+                entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
+                entry.shard_replication_desc = shard_replication_desc
+                entry.ref_count += 1
 
-            entry.layout_desc = layout_desc
-            entry.attn_desc = attn_desc
-            entry.group_layout_descs = group_layout_descs
-            entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
-            entry.ref_count += 1
+        if self._check_layouts is not None:
+            layouts = [
+                ObjectLayout(model_name, group_id, unfull=False, layout=desc)
+                for group_id, desc in group_layout_descs.items()
+            ]
+            if group_unfull_chunk_layout_descs is not None:
+                layouts.extend(
+                    ObjectLayout(model_name, group_id, unfull=True, layout=desc)
+                    for group_id, desc in group_unfull_chunk_layout_descs.items()
+                    if desc != group_layout_descs.get(group_id)
+                )
+            self._check_layouts(layouts)
 
     def unregister(self, model_name: str, world_size: int) -> None:
         """Unregister one layout descriptor registration for a pair.
@@ -483,7 +507,9 @@ class MPCacheServerContext:
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
-        self._layout_desc_registry = LayoutDescRegistry()
+        self._layout_desc_registry = LayoutDescRegistry(
+            self._storage_manager.check_object_layouts
+        )
 
     def close(self) -> None:
         """
