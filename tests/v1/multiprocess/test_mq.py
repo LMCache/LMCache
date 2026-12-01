@@ -75,6 +75,31 @@ def _unused_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def test_zmq_server_close_wakes_idle_poller(monkeypatch: pytest.MonkeyPatch) -> None:
+    with zmq.Context() as context:
+        server = MessageQueueServer("inproc://idle-shutdown", context)
+        entered_poll = threading.Event()
+        readable = threading.Event()
+        poll = server.poller.poll
+
+        def observe_poll(timeout: int):
+            entered_poll.set()
+            # Keep the worker in this poll until the closing thread sets the flag.
+            server.is_finished.wait(timeout=5)
+            events = poll(timeout)
+            if any(mask & zmq.POLLIN for _, mask in events):
+                readable.set()
+            return events
+
+        monkeypatch.setattr(server.poller, "poll", observe_poll)
+        server.start()
+        try:
+            assert entered_poll.wait(timeout=5)
+        finally:
+            server.close()
+        assert readable.is_set(), "idle poll returned by timeout during shutdown"
+
+
 def test_zmq_server_registers_out_of_tree_services() -> None:
     """Server modules may attach package-owned ZMQ services before start."""
     registered_servers: list[MessageQueueServer] = []
