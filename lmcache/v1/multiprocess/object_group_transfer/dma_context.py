@@ -71,11 +71,12 @@ class DMAContext:
     def flush(self, on_done: Callable[[bool], None]) -> None:
         """Report when every step's kernels are queued; once per retrieve.
 
-        Must not raise: a failure is on_done(False).
+        A failure is on_done(False). A retrieve fails if on_done has not
+        been called when flush returns.
 
         Args:
-            on_done: Called once, now or later, on the calling thread: True
-                if all were queued.
+            on_done: Called once, on the calling thread: True if all were
+                queued.
         """
         on_done(True)
 

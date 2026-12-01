@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""RETRIEVE completes once (event, read-lock release, end event) when its
-device work fails at the flush, after every transfer ran."""
+"""RETRIEVE completes exactly once (event, read-lock release, end event)
+when its device work fails at the flush, after every transfer ran."""
 
 # Standard
 from contextlib import nullcontext
@@ -130,17 +130,36 @@ class _FailingContext(DMAContext):
         on_done(False)
 
 
+class _RaisingContext(_FailingContext):
+    """A context whose flush raises."""
+
+    def flush(self, on_done) -> None:
+        raise RuntimeError("flush failed")
+
+
+class _SilentContext(_FailingContext):
+    """A context that has not called back when its flush returns."""
+
+    late: list = []
+
+    def flush(self, on_done) -> None:
+        self.late.append(on_done)
+
+
 @pytest.mark.parametrize(
     "engine",
     [
         _FailingContext,
+        _RaisingContext,
+        _SilentContext,
         # No engine runs the step: its bytes would never land.
         None,
     ],
 )
 def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, engine) -> None:
-    """Every transfer ran, then a context reports failure: the handler
-    returns False, releases the read locks once and reports no tokens."""
+    """Every transfer ran, then a context fails, raises or stays silent at
+    the flush: the handler returns False, releases the read locks once and
+    reports no tokens."""
     harness.state.engine = engine
     harness.handed_off.append(
         TransferStep([], [], lambda staging: [], lambda staging, ids: None)
@@ -149,3 +168,16 @@ def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, engine) -> N
     assert harness.order[-3:] == _COMPLETION
     assert harness.order.count("finish_read_by_owner") == 1
     assert harness.ended[-1]["num_tokens"] == 0
+
+
+def test_a_callback_after_the_retrieve_completed_changes_nothing(harness) -> None:
+    """The retrieve already failed: a late callback releases no lock again."""
+    _SilentContext.late.clear()
+    harness.state.engine = _SilentContext
+    harness.handed_off.append(
+        TransferStep([], [], lambda staging: [], lambda staging, ids: None)
+    )
+    harness.retrieve()
+    completed = list(harness.order)
+    _SilentContext.late[0](True)
+    assert harness.order == completed

@@ -237,6 +237,7 @@ class _RetrieveCompletion:
         full_num_tokens: Tokens a complete retrieve reports.
         prefetched_keys: Keys transferred so far.
         total_bytes: Bytes transferred so far.
+        finished: Whether finish ran.
         succeeded: Whether the retrieve succeeded; set by finish.
         num_tokens: Tokens the retrieve reports; set by finish.
     """
@@ -253,15 +254,21 @@ class _RetrieveCompletion:
     full_num_tokens: int
     prefetched_keys: list[ObjectKey] = field(default_factory=list)
     total_bytes: int = 0
+    finished: bool = False
     succeeded: bool = False
     num_tokens: int = 0
 
     def finish(self, succeeded: bool) -> None:
         """Record the event, release the read locks, publish the end event.
 
+        Only the first call has an effect.
+
         Args:
             succeeded: Whether the blocks will hold the cached bytes.
         """
+        if self.finished:
+            return
+        self.finished = True
         self.succeeded = succeeded
         self.event_backend.record_event(self.event, self.cache_context.stream)
         if self.retained_keys:
@@ -1446,7 +1453,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 logger.exception("Cannot retrieve keys due to exception")
                 transfers_ran = False
             finally:
-                dma_contexts.flush(transfers_ran, completion.finish)
+                try:
+                    dma_contexts.flush(transfers_ran, completion.finish)
+                except Exception:
+                    logger.exception("Cannot flush the retrieve's DMA contexts")
+                if not completion.finished:
+                    # The reply cannot wait for a later callback, and the read
+                    # locks must be released: fail the retrieve now.
+                    logger.error("Retrieve failed: its DMA contexts did not finish")
+                    completion.finish(False)
         if completion.succeeded:
             ed = time.perf_counter()
             logger.info(

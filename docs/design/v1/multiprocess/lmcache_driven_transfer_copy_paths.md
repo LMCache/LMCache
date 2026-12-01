@@ -109,10 +109,9 @@ that engine's first step with the cache context as its staging.
 | had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now; the kept steps are dropped with the contexts |
 
 A context that defers takes a completion callback and knows nothing about
-requests or responses. It calls `on_done` once, during `flush` or later,
-always on the thread that called `flush`, so `RetrieveDMAContexts.flush`
-needs no lock.
-`flush` does not raise: a failure is `on_done(False)`.
+requests or responses. It calls `on_done` once, on the thread that called
+`flush`, so `RetrieveDMAContexts.flush` needs no lock. A failure is
+`on_done(False)`.
 
 The retrieve reaches `run_step` through a context variable and not as an
 argument: a transfer runs as the cache context's `transfer_object_group`
@@ -131,11 +130,18 @@ release, publish `MP_RETRIEVE_END`) is one method,
 `_RetrieveCompletion.finish(succeeded)`, which it passes to
 `dma_contexts.flush`.
 
+The handler completes every retrieve exactly once before it replies. If a
+context's `flush` raises, or a context has not called back when
+`dma_contexts.flush` returns, the handler calls `finish(False)` itself, so the
+read locks are always released; a callback that arrives after that has no
+effect.
+
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
 object fails (`finish(False)`: no tokens reported, read locks released, the
 handler returns False). It failed before too, with `NotImplementedError`.
-Every `on_done` therefore runs before `dma_contexts.flush` returns today; a
-handler that answers after it returned is a follow-up.
+Every `on_done` therefore runs before `dma_contexts.flush` returns today. A
+handler that waits for a later callback before it replies is a follow-up;
+until then such a retrieve fails.
 
 | L1 object | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
