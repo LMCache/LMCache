@@ -180,6 +180,16 @@ def _assert_disjoint(regions: list[tuple[int, int, str]]) -> None:
             assert e_i <= s_j or e_j <= s_i, f"Overlap between {label_i} and {label_j}"
 
 
+def _shape(fn: Callable[..., Any]) -> str:
+    """Parameter names in order, with ``*`` before the keyword-only ones."""
+    parts: list[str] = []
+    for param in inspect.signature(fn).parameters.values():
+        if param.kind is param.KEYWORD_ONLY and "*" not in parts:
+            parts.append("*")
+        parts.append(param.name)
+    return ", ".join(parts)
+
+
 class _FakeIPCWrapper:
     """Test-only stand-in for ``CudaIPCWrapper``.
 
@@ -580,21 +590,7 @@ class TestGPUCacheContextReportStatus:
             assert 0 <= group["object_group_idx"] < manager.num_object_groups
 
 
-def _shape(fn: Callable[..., Any]) -> str:
-    """Parameter names in order, with ``*`` before the keyword-only ones."""
-    parts: list[str] = []
-    for param in inspect.signature(fn).parameters.values():
-        if param.kind is param.KEYWORD_ONLY and "*" not in parts:
-            parts.append("*")
-        parts.append(param.name)
-    return ", ".join(parts)
-
-
 def test_temp_buffer_hook_signature_is_stable():
-    pytest.importorskip("cupy", reason="the CUDA cache context requires cupy")
-    # First Party
-    from lmcache.v1.platform.devices.cuda.cache_context import GPUCacheContext
-
     assert _shape(GPUCacheContext._make_temp_buffer) == (
         "self, kv_layer_groups_manager, lmcache_tokens_per_chunk, device, "
         "max_batch_size, full_sw_kv"
