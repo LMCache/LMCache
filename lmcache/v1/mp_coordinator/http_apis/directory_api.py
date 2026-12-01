@@ -10,6 +10,7 @@ directory is written by the cache-event stream, which arrives on
 """
 
 # Standard
+from collections.abc import Mapping
 from typing import cast
 import asyncio
 
@@ -41,7 +42,6 @@ from lmcache.v1.mp_coordinator.views.key_directory import (
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     resolve_chunk_object_keys,
-    resolve_chunk_object_keys_by_world_size,
     resolve_object_keys,
 )
 
@@ -87,16 +87,12 @@ async def lookup_placements(
     else:
         try:
             if body.chunk_hashes and body.world_size is None:
-                obj_keys = resolve_chunk_object_keys_by_world_size(
-                    directory.get_stored_world_sizes(
-                        body.chunk_hashes,
-                        body.model_name,
-                        body.cache_salt,
-                        body.tags,
-                    ),
+                obj_keys = resolve_chunk_keys_at_stored_world_sizes(
+                    directory,
+                    body.chunk_hashes,
                     body.model_name,
                     body.cache_salt,
-                    tags=body.tags,
+                    body.tags,
                 )
                 chunks = len(set(body.chunk_hashes))
             elif body.chunk_hashes:
@@ -396,3 +392,88 @@ def _covered_chunks(matches: list[BlendMatch], chunk_size: int) -> int:
             covered_tokens += end - start
             covered_until = end
     return covered_tokens // chunk_size
+
+
+def get_stored_world_sizes(
+    directory: KeyDirectory,
+    chunk_hashes: list[bytes],
+    model_name: str,
+    cache_salt: str,
+    tags: Mapping[str, str],
+    instance_id: str = "",
+) -> dict[int, list[bytes]]:
+    """Group chunk hashes by the world sizes the directory holds them at.
+
+    A chunk-hash request that names no world size acts on each world size
+    its chunks are stored at, so it resolves each group at its world size.
+
+    Args:
+        directory: The key directory.
+        chunk_hashes: The chunks' hashes; a repeated hash counts once.
+        model_name: Model the chunks were stored for.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the chunks were stored.
+        instance_id: Count only copies with a placement this instance
+            reported (empty counts every copy).
+
+    Returns:
+        ``{world_size: hashes stored at it}`` in ascending world size, each
+        list in first-named order. A hash stored at several world sizes
+        appears under each; a hash stored nowhere, under none.
+    """
+    keys = [
+        key
+        for key in directory.get_stored_keys_of_hashes(chunk_hashes)
+        if key.model_name == model_name
+        and key.cache_salt == cache_salt
+        and dict(key.identity.tags) == dict(tags)
+    ]
+    if instance_id:
+        keys = [
+            key
+            for key, placements in zip(keys, directory.lookup(keys), strict=True)
+            if any(placement.instance_id == instance_id for placement in placements)
+        ]
+    hashes_by_world_size: dict[int, dict[bytes, None]] = {}
+    for key in keys:
+        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
+        hashes_by_world_size.setdefault(world_size, {})[key.chunk_hash] = None
+    return {
+        world_size: list(hashes)
+        for world_size, hashes in sorted(hashes_by_world_size.items())
+    }
+
+
+def resolve_chunk_keys_at_stored_world_sizes(
+    directory: KeyDirectory,
+    chunk_hashes: list[bytes],
+    model_name: str,
+    cache_salt: str,
+    tags: Mapping[str, str],
+) -> list[ObjectKey]:
+    """Resolve chunks named by hash at each world size the directory holds
+    them at, as one request per world size would.
+
+    Args:
+        directory: The key directory.
+        chunk_hashes: The chunks' hashes.
+        model_name: Model the chunks were stored for.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the chunks were stored.
+
+    Returns:
+        :func:`resolve_chunk_object_keys`'s keys for each stored world size,
+        in ascending world size.
+
+    Raises:
+        ValueError: A key field (e.g. ``cache_salt``) is invalid.
+    """
+    return [
+        key
+        for world_size, hashes in get_stored_world_sizes(
+            directory, chunk_hashes, model_name, cache_salt, tags
+        ).items()
+        for key in resolve_chunk_object_keys(
+            hashes, model_name, world_size, cache_salt, tags=tags
+        )[0]
+    ]

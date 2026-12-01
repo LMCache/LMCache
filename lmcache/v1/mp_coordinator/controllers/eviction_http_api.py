@@ -34,6 +34,9 @@ from lmcache.v1.mp_coordinator.http_apis.dependencies import (
     get_context,
     get_outbound_client,
 )
+from lmcache.v1.mp_coordinator.http_apis.directory_api import (
+    resolve_chunk_keys_at_stored_world_sizes,
+)
 from lmcache.v1.mp_coordinator.persistence.durable_component import DurableComponent
 from lmcache.v1.mp_coordinator.persistence.metadata import MetadataWriteError
 from lmcache.v1.mp_coordinator.schemas import (
@@ -57,7 +60,6 @@ from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     resolve_chunk_object_keys,
-    resolve_chunk_object_keys_by_world_size,
     resolve_object_keys,
 )
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
@@ -575,14 +577,12 @@ def _resolve_request_keys(
         if body.chunk_hashes:
             if body.world_size is None:
                 directory = ctx.views.get(KeyDirectory)
-                hashes_by_world_size = directory.get_stored_world_sizes(
-                    body.chunk_hashes, body.model_name, body.cache_salt, body.tags
-                )
-                keys = resolve_chunk_object_keys_by_world_size(
-                    hashes_by_world_size,
+                keys = resolve_chunk_keys_at_stored_world_sizes(
+                    directory,
+                    body.chunk_hashes,
                     body.model_name,
                     body.cache_salt,
-                    tags=body.tags,
+                    body.tags,
                 )
                 return keys, len(set(body.chunk_hashes))
             return resolve_chunk_object_keys(

@@ -221,15 +221,17 @@ reach the rest without the coordinator knowing how many groups there are:
   world size, including copies not stored yet, so neither eviction nor a
   delete can take part of a pinned chunk.
 
-Chunk hashes sent without a world size use `get_stored_world_sizes`, which
-groups the hashes by the world sizes the chunk-hash index holds their
-chunks at (optionally only copies one instance reported). Lookup, pin,
-unpin and delete then resolve each group at its world size
-(`resolve_chunk_object_keys_by_world_size`), exactly as one request per
-world size would; the pin table needs nothing new, but a pin taken this
-way covers only the world sizes stored at the time. A prefetch warms one
-layout, so it uses the world size of the target's own copies and needs
-the caller's choice when there is not exactly one.
+Chunk hashes sent without a world size read `get_stored_keys_of_hashes`,
+which returns every stored key under the hashes with no filter. The HTTP
+layer (`directory_api.get_stored_world_sizes`) keeps the request's model,
+salt and tags (and, for prefetch, the target instance's copies) and groups
+the hashes by world size. Lookup, pin, unpin and delete then resolve each
+group at its world size (`resolve_chunk_keys_at_stored_world_sizes`),
+exactly as one request per world size would; the pin table needs nothing
+new, but a pin taken this way covers only the world sizes stored at the
+time. A prefetch warms one layout, so it uses the world size of the
+target's own copies and needs the caller's choice when there is not
+exactly one.
 
 Blend matching also omits `object_group_id` from its fleet namespace. After a
 content match, the serving Blend instance expands the chunk into the object

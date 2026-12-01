@@ -394,55 +394,34 @@ class KeyDirectory(View):
                 )
             return list(stored_copies)
 
-    def get_stored_world_sizes(
-        self,
-        chunk_hashes: list[bytes],
-        model_name: str,
-        cache_salt: str,
-        tags: Mapping[str, str],
-        instance_id: str = "",
-    ) -> dict[int, list[bytes]]:
-        """Group chunk hashes by the world sizes their chunks are stored at.
+    def get_stored_keys_of_hashes(self, chunk_hashes: list[bytes]) -> list[ObjectKey]:
+        """Return every stored key whose chunk hash is listed.
 
-        A chunk-hash request that names no world size acts on each world
-        size the directory holds the chunk at, so it resolves each group
-        at its world size.
+        Reads the chunk-hash index alone: any model, cache salt, tags, world
+        size, object group and kv rank.
 
         Args:
             chunk_hashes: The chunks' hashes; a repeated hash counts once.
-            model_name: Model the chunks were stored for.
-            cache_salt: Per-tenant isolation salt.
-            tags: Matching tags supplied when the chunks were stored.
-            instance_id: Count only copies with a placement this instance
-                reported (empty counts every copy).
 
         Returns:
-            ``{world_size: hashes stored at it}`` in ascending world size,
-            each list in first-named order. A hash stored at several world
-            sizes appears under each; a hash stored nowhere, under none.
+            The stored keys of each hash in first-named order, each hash's
+            keys ordered by ``(world_size, object_group_id, kv_rank)``; none
+            for a hash stored nowhere.
         """
-        wanted_tags = dict(tags)
-        hashes_by_world_size: dict[int, list[bytes]] = {}
         with self._lock:
-            for chunk_hash in dict.fromkeys(chunk_hashes):
-                binding = self._token_bindings.get(chunk_hash)
-                if binding is None:
-                    continue
-                world_sizes = {
-                    ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-                    for key in binding.keys
-                    if key.model_name == model_name
-                    and key.cache_salt == cache_salt
-                    and dict(key.identity.tags) == wanted_tags
-                    and (record := self._directory.get(key)) is not None
-                    and any(
-                        not instance_id or p.instance_id == instance_id
-                        for p in record.placements
-                    )
-                }
-                for world_size in world_sizes:
-                    hashes_by_world_size.setdefault(world_size, []).append(chunk_hash)
-        return dict(sorted(hashes_by_world_size.items()))
+            return [
+                key
+                for chunk_hash in dict.fromkeys(chunk_hashes)
+                if (binding := self._token_bindings.get(chunk_hash)) is not None
+                for key in sorted(
+                    binding.keys,
+                    key=lambda key: (
+                        ObjectKey.WorldSizeFromKVRank(key.kv_rank),
+                        key.object_group_id,
+                        key.kv_rank,
+                    ),
+                )
+            ]
 
     def get_keys_across_object_groups(self, keys: list[ObjectKey]) -> list[ObjectKey]:
         """Return each key with its stored copies in other object groups.

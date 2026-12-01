@@ -28,6 +28,7 @@ from lmcache.v1.mp_coordinator.http_apis.dependencies import (
     get_context,
     get_outbound_client,
 )
+from lmcache.v1.mp_coordinator.http_apis.directory_api import get_stored_world_sizes
 from lmcache.v1.mp_coordinator.schemas import (
     PrefetchRequest,
     PrefetchResponse,
@@ -161,7 +162,8 @@ def _target_world_size(body: PrefetchRequest, directory: KeyDirectory) -> int:
             at exactly one world size.
     """
     world_sizes = list(
-        directory.get_stored_world_sizes(
+        get_stored_world_sizes(
+            directory,
             body.chunk_hashes,
             body.model_name,
             body.cache_salt,
