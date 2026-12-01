@@ -30,12 +30,16 @@ def _config(
     cache_dtype: object = "auto",
     dtype: object = "torch.bfloat16",
     skip_layers: list[str] | None = None,
+    mamba_dtype: object = "auto",
+    ssm_dtype: object = "auto",
 ):
     """Build the vLLM config subset the dtype helper reads."""
     return SimpleNamespace(
         cache_config=SimpleNamespace(
             cache_dtype=cache_dtype,
             kv_cache_dtype_skip_layers=skip_layers or [],
+            mamba_cache_dtype=mamba_dtype,
+            mamba_ssm_cache_dtype=ssm_dtype,
         ),
         model_config=SimpleNamespace(dtype=dtype),
     )
@@ -80,6 +84,25 @@ def test_an_unknown_model_dtype_is_not_dropped():
     """An unknown dtype keeps its name so two engines cannot collide."""
     assert _dtype_tag(_config(dtype="torch.float8_e4m3fn")) == "f8e4m3"
     assert _dtype_tag(_config(dtype="custom_dtype")) == "custom_dtype"
+
+
+@requires_vllm
+def test_mamba_dtypes_fork_the_tag():
+    """Hybrid caches carry bytes that cache_dtype does not describe."""
+    base = _dtype_tag(_config())
+    other_mamba = _dtype_tag(_config(mamba_dtype="float32"))
+    other_ssm = _dtype_tag(_config(ssm_dtype="float32"))
+
+    assert other_mamba != base
+    assert other_ssm != base
+    assert "mamba:f32" in other_mamba
+    assert "ssm:f32" in other_ssm
+
+
+@requires_vllm
+def test_auto_mamba_dtype_does_not_change_a_plain_tag():
+    """auto is inferred from the model config, which the model name separates."""
+    assert _dtype_tag(_config(mamba_dtype="auto", ssm_dtype="auto")) == "bf16"
 
 
 @requires_vllm

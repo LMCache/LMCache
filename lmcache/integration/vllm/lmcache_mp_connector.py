@@ -172,20 +172,30 @@ def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
     cache_dtype = getattr(cache_config, "cache_dtype", None)
     model_dtype = getattr(getattr(vllm_config, "model_config", None), "dtype", None)
     if cache_dtype in (None, "", "auto"):
-        # Every layer uses the model dtype, so a skip list cannot change the
-        # bytes and must not change the tag.
-        return kv_dtype_tag_code(model_dtype)
-    code = kv_dtype_tag_code(cache_dtype)
+        code = kv_dtype_tag_code(model_dtype)
+    else:
+        code = kv_dtype_tag_code(cache_dtype)
+    parts = [code]
     skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
-    if skip_layers:
+    if cache_dtype not in (None, "", "auto") and skip_layers:
         # vLLM keeps the skipped layers in the model dtype, so two engines with
         # the same fp8 cache_dtype but different skip lists write different
         # bytes. The list is a set of layer indices plus the ``sliding_window``
         # token, so sort it to make the tag canonical.
         skip_spec = ",".join(sorted({str(item).strip() for item in skip_layers}))
         auto_code = kv_dtype_tag_code(model_dtype)
-        return f"{code}|skip:{skip_spec}|auto:{auto_code}"
-    return code
+        parts.append(f"skip:{skip_spec}|auto:{auto_code}")
+    # Hybrid mamba/attention models have cache groups whose bytes are not
+    # described by cache_dtype at all. An explicit mamba dtype (or an explicit
+    # SSM override) must fork the identity; "auto" is inferred from the model
+    # config, which the model name already separates.
+    mamba_dtype = getattr(cache_config, "mamba_cache_dtype", None)
+    if mamba_dtype not in (None, "", "auto"):
+        parts.append(f"mamba:{kv_dtype_tag_code(mamba_dtype)}")
+    ssm_dtype = getattr(cache_config, "mamba_ssm_cache_dtype", None)
+    if ssm_dtype not in (None, "", "auto"):
+        parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
+    return "|".join(parts)
 
 
 _MAX_LCM_EXPANSION_FACTOR = 4
