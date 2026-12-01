@@ -2,7 +2,7 @@
 """Independent peer control RPCs, serialization, authentication and lifecycle."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent import futures
 from dataclasses import replace
 from pathlib import Path
@@ -201,16 +201,12 @@ def test_independent_peer_channel(
         TransferChannelAddress(offset=-1, size=0),
     ]
     unlocked = []
-    queried = []
 
     class Peer(P2PController):
         @request_handler(HandlerType.BLOCKING)
         def p2p_lookup_and_lock(
             self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
         ) -> int:
-            if not keys:  # the probe
-                assert group_layout_descs == {}
-                return 7
             assert keys == [ObjectKey(b"chunk", "model", 0)]
             assert group_layout_descs == layouts
             return 41
@@ -219,8 +215,7 @@ def test_independent_peer_channel(
         def p2p_query_lookup_results(
             self, task_id: int
         ) -> list[TransferChannelAddress] | None:
-            queried.append(task_id)
-            return {0: None, 7: []}.get(task_id, addresses)
+            return None if task_id == 0 else addresses
 
         @request_handler(HandlerType.BLOCKING)
         def p2p_unlock_objects(self, keys: list[ObjectKey]) -> None:
@@ -294,8 +289,6 @@ def test_independent_peer_channel(
         assert client.p2p_query_lookup_results(41).result(5) == addresses
         assert client.p2p_unlock_objects(keys).result(5) is None
         assert unlocked == keys
-        assert client.probe().result(5) is None
-        assert queried[-1] == 7
         write_keys = [ObjectKey(b"a", "model", 0), ObjectKey(b"b", "model", 0)]
         assert client.p2p_reserve_write(write_keys, layouts[0]).result(5) == (
             write_addresses
@@ -321,62 +314,98 @@ def test_independent_peer_channel(
         engine.close()
 
 
-def test_lookup_fails_fast_the_query_waits_for_the_peer(
-    monkeypatch: pytest.MonkeyPatch,
-    unused_tcp_port_factory: Callable[[], int],
-) -> None:
-    """A lookup does not wait for a peer that is down, and fails at the
-    deadline on a peer that accepts calls but never answers. A query (sent
-    only after an ack) waits for the connection instead, so a peer that is
-    briefly unreachable still hands over its result, and it has no deadline:
-    an answer after the lookup deadline is still returned. A probe (a lookup
-    of no keys and its query) waits for a connection, up to the deadline."""
-    monkeypatch.setattr(p2p_mod, "LOOKUP_RPC_TIMEOUT_S", 1.0)
-    keys = [ObjectKey(b"chunk", "model", 0)]
-    layouts = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
-    addresses = [TransferChannelAddress(offset=8, size=16)]
-    port = unused_tcp_port_factory()
-    client = P2PClient(f"grpc://127.0.0.1:{port}")
-    frozen = threading.Event()
+_KEYS = [ObjectKey(b"chunk", "model", 0)]
+_LAYOUTS = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
 
-    class Peer(p2p_service_pb2_grpc.P2PServiceServicer):
-        def P2PLookupAndLock(self, request: Any, context: Any) -> Any:
-            if request.keys:
-                frozen.wait()
-            return p2p_service_pb2.P2pLookupAndLockResponse(task_id=7)
 
-        def P2PQueryLookupResults(self, request: Any, context: Any) -> Any:
-            if request.task_id == 7:
-                return p2p_service_pb2.P2pQueryLookupResultsResponse(
-                    addresses=p2p_service_pb2.TransferChannelAddressList()
-                )
-            time.sleep(1.5)  # past the 1 s deadline
-            return p2p_service_pb2.P2pQueryLookupResultsResponse(
-                addresses=p2p_service_pb2.TransferChannelAddressList(
-                    addresses=[
-                        p2p_service_pb2.TransferChannelAddress(offset=8, size=16)
-                    ]
-                )
-            )
+class _FakePeer(p2p_service_pb2_grpc.P2PServiceServicer):
+    """Acks every lookup with task 7 and answers every query with no keys,
+    each only while its event (``lookups``, ``queries``) is set."""
 
+    def __init__(self) -> None:
+        self.lookups = threading.Event()
+        self.queries = threading.Event()
+        self.lookups.set()
+        self.queries.set()
+
+    def P2PLookupAndLock(self, request: Any, context: Any) -> Any:
+        self.lookups.wait()
+        return p2p_service_pb2.P2pLookupAndLockResponse(task_id=7)
+
+    def P2PQueryLookupResults(self, request: Any, context: Any) -> Any:
+        self.queries.wait()
+        return p2p_service_pb2.P2pQueryLookupResultsResponse(
+            addresses=p2p_service_pb2.TransferChannelAddressList()
+        )
+
+
+@pytest.fixture
+def short_deadline(monkeypatch: pytest.MonkeyPatch) -> float:
+    monkeypatch.setattr(p2p_mod, "LOOKUP_RPC_TIMEOUT_S", 0.2)
+    return 0.2
+
+
+@pytest.fixture
+def peer_port(unused_tcp_port_factory: Callable[[], int]) -> int:
+    return unused_tcp_port_factory()
+
+
+@pytest.fixture
+def client(peer_port: int) -> Iterator[P2PClient]:
+    client = P2PClient(f"grpc://127.0.0.1:{peer_port}")
+    yield client
+    client.close()
+
+
+@pytest.fixture
+def peer(peer_port: int) -> Iterator[tuple[_FakePeer, Any]]:
+    """A fake peer listening on ``peer_port`` once ``start`` is called."""
+    fake = _FakePeer()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-    p2p_service_pb2_grpc.add_P2PServiceServicer_to_server(Peer(), server)
-    try:
-        with pytest.raises(MPServerUnavailableError):
-            client.p2p_lookup_and_lock(keys, layouts).result(5)
-        with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
-            client.probe().result(5)
-        query = client.p2p_query_lookup_results(0)
-        time.sleep(1.5)  # the peer is down for longer than the deadline
-        assert not query.query()
+    p2p_service_pb2_grpc.add_P2PServiceServicer_to_server(fake, server)
+    server.add_insecure_port(f"127.0.0.1:{peer_port}")
+    yield fake, server
+    fake.lookups.set()
+    fake.queries.set()
+    server.stop(None)
 
-        server.add_insecure_port(f"127.0.0.1:{port}")
-        server.start()
-        assert query.result(10) == addresses
-        assert client.probe().result(5) is None
-        with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
-            client.p2p_lookup_and_lock(keys, layouts).result(5)
-    finally:
-        frozen.set()
-        client.close()
-        server.stop(None)
+
+def test_lookup_does_not_wait_for_a_down_peer(client: P2PClient) -> None:
+    with pytest.raises(MPServerUnavailableError):
+        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+
+def test_lookup_fails_at_the_deadline(
+    short_deadline: float, client: P2PClient, peer: tuple[_FakePeer, Any]
+) -> None:
+    fake, server = peer
+    server.start()
+    fake.lookups.clear()
+    with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
+        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+
+def test_query_waits_for_the_peer(
+    short_deadline: float, client: P2PClient, peer: tuple[_FakePeer, Any]
+) -> None:
+    query = client.p2p_query_lookup_results(7)
+    time.sleep(2 * short_deadline)
+    assert not query.query()
+    peer[1].start()
+    assert query.result(5) == []
+
+
+def test_probe_completes_once_the_peer_acks_a_lookup(
+    client: P2PClient, peer: tuple[_FakePeer, Any]
+) -> None:
+    fake, server = peer
+    fake.queries.clear()
+    server.start()
+    assert client.probe().result(5) is None
+
+
+def test_probe_fails_at_the_deadline_against_a_down_peer(
+    short_deadline: float, client: P2PClient
+) -> None:
+    with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
+        client.probe().result(5)

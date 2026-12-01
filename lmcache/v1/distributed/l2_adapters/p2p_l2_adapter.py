@@ -256,13 +256,7 @@ def _unregister_from_notifier(fd: int) -> None:
 
 
 class _PeerHealth:
-    """Whether lookups are sent to one peer, and the probe that clears it.
-
-    A lookup ack that fails because the peer is down or past the deadline
-    marks the peer unhealthy; lookups then miss without an RPC. The first
-    lookup after that sends a probe, which no request waits on, and an
-    answered probe clears the mark. One probe is in flight at a time, and
-    nothing runs on a timer: probes start only from :meth:`check_health`.
+    """Skips a peer that stopped answering lookups until it answers a probe.
 
     Args:
         peer_url: The peer's RPC endpoint, for the log.
@@ -310,11 +304,6 @@ class _PeerHealth:
 
     def observe(self, future: MessagingFuture[int]) -> None:
         """Mark the peer if a lookup ack failed because it is unreachable.
-
-        A done-callback of the lookup future. Only ``UNAVAILABLE`` or
-        ``CANCELLED`` (both :class:`MPServerUnavailableError`) and
-        ``DEADLINE_EXCEEDED`` mark the peer; any other outcome is left to the
-        lookup itself. The first mark of an outage is logged with the error.
 
         Args:
             future: The completed ``p2p_lookup_and_lock`` future.

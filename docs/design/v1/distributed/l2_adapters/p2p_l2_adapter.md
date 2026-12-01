@@ -122,10 +122,9 @@ shared with those callbacks and guarded by a lock. Failures stay bounded:
   frozen peer) marks the peer unhealthy (`_PeerHealth`); other ack errors
   are only a miss. While marked, lookups to the peer are a miss at once,
   without an RPC, and the first of them sends a probe that no request waits
-  on: a lookup of no keys and its query. The peer completes such a lookup at
-  once and locks nothing, so both calls wait for a connection with the ~3 s
-  deadline, and a peer that is down is probed at most once per deadline. An
-  answered probe clears the mark. Trade-off: a peer that acks lookups but
+  on: a lookup of no keys. It locks nothing, so it waits for a connection
+  with the ~3 s deadline, and a peer that is down is probed at most once per
+  deadline. An acknowledged probe clears the mark. Trade-off: a peer that acks lookups but
   never answers their queries is not marked, and each lookup to it waits
   `lookup_timeout_s`.
 
