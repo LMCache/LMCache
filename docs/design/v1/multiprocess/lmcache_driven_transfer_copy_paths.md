@@ -121,7 +121,7 @@ after them, on the stream, with an on-stream engine.
 **The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
 either kind. Its transfers run inside `retrieve_transfer()`, and the code
 that completes a retrieve (record the completion event, queue the read-lock
-release, publish `MP_RETRIEVE_END`) is one function, `finish(succeeded)`,
+release, publish `MP_RETRIEVE_END`) is one method, `_RetrieveCompletion.finish(succeeded)`,
 which it passes to `when_queued`.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
