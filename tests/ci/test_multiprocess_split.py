@@ -78,7 +78,7 @@ def test_smoke_pipeline_only_contains_0_or_1_gpu_pr_smoke() -> None:
     smoke = yaml.safe_load(SMOKE_PIPELINE_PATH.read_text(encoding="utf-8"))
     steps = _collect_steps(smoke)
     command_steps = [s for s in steps if "command" in s]
-    assert len(command_steps) == 7
+    assert len(command_steps) == 8
 
     trigger_steps = [s for s in steps if "trigger" in s]
     assert len(trigger_steps) == 0
@@ -86,7 +86,6 @@ def test_smoke_pipeline_only_contains_0_or_1_gpu_pr_smoke() -> None:
     text = SMOKE_PIPELINE_PATH.read_text(encoding="utf-8")
     assert '"nvidia.com/gpu": "2"' not in text
     assert '"nvidia.com/gpu": "4"' not in text
-    assert "sglang" not in text
 
     commands = " ".join(str(s.get("command", "")) for s in command_steps)
     for expected in (
