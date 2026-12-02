@@ -135,8 +135,7 @@ selected per server with ``--p2p-transfer-engine``.
      - Uses Mooncake Transfer Engine for P2P transfers. It uses TCP by default
        and can use RDMA when configured through environment variables.
    * - ``hixl``
-     - Host-to-host transfers over Ascend device RoCE using the native HIXL
-       bindings and ACL runtime helpers provided by LMCache-Ascend.
+     - Host-to-host transfers over Ascend device RoCE using the HIXL bindings.
 
 Mooncake Transfer Engine
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -164,9 +163,9 @@ HIXL on Ascend
 ~~~~~~~~~~~~~~
 
 Enable P2P with ``--p2p-advertise-url`` and select
-``--p2p-transfer-engine hixl`` with a compatible, HIXL-enabled
-LMCache-Ascend installation. This backend provides READ and WRITE transfers
-through native HIXL.
+``--p2p-transfer-engine hixl``. This backend provides READ and WRITE
+transfers using CANN's official ``hixl`` and ``acl`` Python packages.
+These packages are loaded when the HIXL context is created.
 
 Each MP server using this backend selects one logical NPU and registers
 its single local DRAM L1 buffer. Set ``LMCACHE_HIXL_ENGINE_ID`` to a unique,
@@ -174,10 +173,9 @@ reachable ``IP:port`` for the native HIXL listener, separate from
 ``--p2p-advertise-url``. ``LMCACHE_HIXL_DEVICE_ID`` selects the logical device
 within the process's visible devices and defaults to ``0``.
 
-The current Ascend HIXL integration requires ordinary non-lazy DRAM L1
-backed by ACL Host memory. Use a compatible LMCache-Ascend version that
-provides this allocation through its native pinned allocator; no additional
-allocator environment variable is required.
+The Ascend HIXL backend requires ordinary non-lazy DRAM L1 backed by
+ACL Host memory. Build LMCache with Ascend support so its
+``lmcache.npu_ops`` pinned allocator provides this allocation.
 
 Explicitly pass ``--no-l1-use-lazy``, leave ``--shm-name`` empty (the default),
 and keep hugepages disabled. When using ``--l1-manager`` JSON, set

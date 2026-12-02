@@ -9,6 +9,9 @@ optional activation hook for hardware-specific patches.  If the extension is
 missing, :meth:`ensure_native` raises :class:`ImportError`: the torch baseline
 would reconstruct pointer-mode staging buffers as CPU tensors and silently
 transfer in the wrong address space.
+
+Host allocation initializes the NPU runtime on demand before calling the
+native allocator, without changing the caller's selected device.
 """
 
 # Future
@@ -102,6 +105,29 @@ class NpuDeviceOps(DeviceOps):
                 "rebuild LMCache with BUILD_WITH_ASCEND=1 (CANN + torch_npu)."
             ) from exc
         self.bind_native(native)
+
+        def alloc_pinned_ptr(size: int, flags: int) -> int:
+            """Initialize NPU runtime on demand, then allocate ACL Host bytes.
+
+            L1 allocation can precede transfer-channel initialization. Preserve
+            the caller's device selection and let PyTorch initialize runtime.
+
+            Args:
+                size: Nonzero allocation size in bytes.
+                flags: Passed unchanged to the native allocator, which ignores it.
+
+            Returns:
+                Host address owned by the caller. Keep runtime alive until all
+                users and communication registrations finish and it is freed.
+
+            Raises:
+                ValueError: The allocation size is zero.
+                RuntimeError: NPU initialization or native allocation fails.
+            """
+            torch.npu.init()  # type: ignore[attr-defined]
+            return native.alloc_pinned_ptr(size, flags)
+
+        self.alloc_pinned_ptr = alloc_pinned_ptr  # type: ignore[assignment,method-assign]
 
     def record_completion_on_stream(
         self,

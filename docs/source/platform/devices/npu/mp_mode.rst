@@ -82,10 +82,14 @@ Relationship to the LMCache dev branch
 
 The MP architecture (the ``lmcache server`` CLI, the ``LMCacheMPConnector``,
 and the transfer-mode layer) is developed on the LMCache ``dev`` branch,
-together with the Ascend MP backends: NPU platform routing and the
-block-transfer kernel (``lmcache.npu_ops``). The in-process kernels and the
-hccl/hixl bindings live in the LMCache-Ascend repository. Install both from
+together with the Ascend MP backends: NPU platform routing, Python ACL
+context management, Host allocation and the block-transfer kernel
+(``lmcache.npu_ops``). The in-process kernels and the
+hccl bindings live in the LMCache-Ascend repository. Install both from
 the official repositories only -- see :doc:`lmcache_driven` for the exact
 procedure. Do not mix this checkout with the LMCache release used by the
 legacy in-process connector (``LMCacheAscendConnectorV1Dynamic``) in one
 environment.
+
+The HIXL P2P backend uses CANN's official ``hixl`` and ``acl`` Python
+packages. See :doc:`p2p` for transport dependencies and configuration.

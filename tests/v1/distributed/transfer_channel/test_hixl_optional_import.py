@@ -15,10 +15,12 @@ import pytest
 from tests.import_utils import lmcache_subprocess_env
 
 
-def _run_probe(tmp_path: Path, script: str, package_source: str) -> None:
-    package = tmp_path / "lmcache_ascend"
-    package.mkdir()
-    (package / "__init__.py").write_text(package_source, encoding="utf-8")
+def _run_probe(tmp_path: Path, script: str, hixl_source: str, acl_source: str) -> None:
+    (tmp_path / "hixl.py").write_text(hixl_source, encoding="utf-8")
+    (tmp_path / "acl.py").write_text(acl_source, encoding="utf-8")
+    (tmp_path / "lmcache_ascend.py").write_text(
+        'raise AssertionError("HIXL must not require LMCache-Ascend")', encoding="utf-8"
+    )
     env = lmcache_subprocess_env()
     env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), env["PYTHONPATH"]))
     env["LMCACHE_TRACK_USAGE"] = "false"
@@ -37,7 +39,7 @@ def _run_probe(tmp_path: Path, script: str, package_source: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_discovery_does_not_load_ascend_dependencies(tmp_path: Path) -> None:
+def test_discovery_does_not_load_hixl_or_acl(tmp_path: Path) -> None:
     _run_probe(
         tmp_path,
         """
@@ -47,18 +49,34 @@ def test_discovery_does_not_load_ascend_dependencies(tmp_path: Path) -> None:
         )
         assert callable(initialize_transfer_channel_context)
         assert "lmcache_ascend" not in sys.modules
-        assert "lmcache_ascend.hixl_npu_comms" not in sys.modules
-        assert "lmcache_ascend.v1.hixl_runtime" not in sys.modules
+        assert "hixl" not in sys.modules
+        assert "acl" not in sys.modules
+        assert "lmcache.v1.platform.devices.npu.acl_context" not in sys.modules
+        from lmcache.v1.platform.devices.npu import acl_context
+        assert callable(acl_context.prepare_acl_context)
+        assert "lmcache_ascend" not in sys.modules
+        assert "hixl" not in sys.modules
+        assert "acl" not in sys.modules
         """,
-        'raise AssertionError("Unselected Ascend dependency was imported")',
+        'raise AssertionError("Unselected HIXL dependency was imported")',
+        'raise AssertionError("Unselected ACL dependency was imported")',
     )
 
 
 @pytest.mark.parametrize("error_type", ["ModuleNotFoundError", "OSError"])
+@pytest.mark.parametrize("dependency", ["hixl", "acl"])
 def test_selected_hixl_reports_dependency_failure(
     tmp_path: Path,
     error_type: str,
+    dependency: str,
 ) -> None:
+    hixl_source = textwrap.dedent("""
+        MEM_HOST = 1
+        SUCCESS = 0
+        class Hixl: pass
+        class MemDesc: pass
+    """)
+    error_source = f'raise {error_type}("{dependency} dependency unavailable")'
     _run_probe(
         tmp_path,
         f"""
@@ -73,7 +91,7 @@ def test_selected_hixl_reports_dependency_failure(
                 "127.0.0.1:19000", "127.0.0.1:19000",
             )
         except RuntimeError as error:
-            assert "LMCache-Ascend" in str(error)
+            assert "{dependency}" in str(error).lower()
             assert isinstance(error.__cause__, {error_type})
         else:
             raise AssertionError("Selected HIXL did not report dependency failure")
@@ -84,5 +102,6 @@ def test_selected_hixl_reports_dependency_failure(
         else:
             raise AssertionError("Failed setup left a global Context")
         """,
-        f'raise {error_type}("Ascend dependency unavailable")',
+        error_source if dependency == "hixl" else hixl_source,
+        error_source,
     )

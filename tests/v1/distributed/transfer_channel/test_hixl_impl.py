@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
 from threading import Event
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 import itertools
 import socket
@@ -25,15 +25,13 @@ from lmcache.v1.distributed.transfer_channel import (
     get_transfer_channel_context,
     initialize_transfer_channel_context,
 )
+from lmcache.v1.distributed.transfer_channel.impl import hixl_impl
 from lmcache.v1.distributed.transfer_channel.impl.hixl_impl import (
     HixlChannelMetadata,
     HixlTransferChannelClient,
     HixlTransferChannelContext,
 )
-
-
-class _HixlError(RuntimeError):
-    pass
+from lmcache.v1.platform.devices.npu import acl_context
 
 
 class _Operation(IntEnum):
@@ -44,7 +42,14 @@ class _Operation(IntEnum):
 class _Status(IntEnum):
     WAITING = 0
     COMPLETED = 1
-    FAILED = 2
+    TIMEOUT = 2
+    FAILED = 3
+
+
+@dataclass
+class _MemDesc:
+    addr: int
+    len: int
 
 
 @dataclass
@@ -67,7 +72,7 @@ _REMOTE = [TransferChannelAddress(256, 128), TransferChannelAddress(768, 64)]
 
 @pytest.fixture
 def native_sdk(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Replace only Ascend dependencies; keep Channel and ZMQ code real."""
+    """Replace native/ACL boundaries; keep Channel and ZMQ code real."""
     engine = Mock(
         spec=[
             "initialize",
@@ -80,31 +85,35 @@ def native_sdk(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             "finalize",
         ]
     )
-    engine.register_mem.return_value = 7
+    engine.initialize.return_value = 0
+    engine.register_mem.return_value = (0, 7)
+    engine.connect.return_value = 0
+    engine.disconnect.return_value = 0
+    engine.deregister_mem.return_value = 0
+    engine.finalize.return_value = None
     requests = itertools.count(100)
-    engine.transfer_async.side_effect = lambda *args: next(requests)
-    engine.get_transfer_status.return_value = _Status.COMPLETED
+    engine.transfer_async.side_effect = lambda *args: (0, next(requests))
+    engine.get_transfer_status.return_value = (0, _Status.COMPLETED)
     runtime = SimpleNamespace(
         prepare_acl_context=Mock(return_value=1),
         use_acl_context=Mock(side_effect=lambda context: nullcontext()),
     )
-    for name in ("lmcache_ascend", "lmcache_ascend.v1"):
-        package = ModuleType(name)
-        package.__path__ = []
-        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(sys.modules, "lmcache_ascend", None)
     monkeypatch.setitem(
         sys.modules,
-        "lmcache_ascend.hixl_npu_comms",
+        "hixl",
         SimpleNamespace(
             Hixl=Mock(return_value=engine),
+            SUCCESS=0,
             MEM_HOST=1,
-            HixlError=_HixlError,
+            MemDesc=_MemDesc,
             TransferOp=_Operation,
             TransferStatus=_Status,
             TransferOpDesc=_Descriptor,
         ),
     )
-    monkeypatch.setitem(sys.modules, "lmcache_ascend.v1.hixl_runtime", runtime)
+    monkeypatch.setattr(acl_context, "prepare_acl_context", runtime.prepare_acl_context)
+    monkeypatch.setattr(acl_context, "use_acl_context", runtime.use_acl_context)
     monkeypatch.setenv("LMCACHE_HIXL_ENGINE_ID", "127.0.0.1:19100")
     for suffix in ("DEVICE_ID", "CONNECT_TIMEOUT_MS", "COMM_LISTEN_PORT"):
         monkeypatch.delenv("LMCACHE_HIXL_" + suffix, raising=False)
@@ -146,7 +155,7 @@ def test_factory_registers_and_releases_l1(
 ) -> None:
     """Selecting hixl must reach its factory and clean up its registration."""
     assert get_transfer_channel_context() is context
-    native_sdk.engine.register_mem.assert_called_once_with(0x10000, 4096, 1)
+    native_sdk.engine.register_mem.assert_called_once_with(_MemDesc(0x10000, 4096), 1)
     assert context.metadata.buffer_base_ptr == 0x10000
     assert context.metadata.buffer_size == 4096
     assert context.get_transfer_channel_address([(64, 128)], region=None) == _LOCAL[:1]
@@ -197,7 +206,10 @@ def test_waiting_preserves_task_and_terminal_status_consumes_it(
     terminal: _Status,
     mask: list[bool],
 ) -> None:
-    native_sdk.engine.get_transfer_status.side_effect = [_Status.WAITING, terminal]
+    native_sdk.engine.get_transfer_status.side_effect = [
+        (0, _Status.WAITING),
+        (0, terminal),
+    ]
     task = client.submit_read(_LOCAL, _REMOTE)
     waiting = client.query_status(task)
     assert not waiting.is_finished()
@@ -222,14 +234,20 @@ def test_query_failure_consumption_and_other_task_isolation(
     assert first != other
     error_type: type[RuntimeError]
     if native_failure:
-        native_sdk.engine.get_transfer_status.side_effect = _HixlError("query failed")
-        error_type = _HixlError
+        native_sdk.engine.get_transfer_status.return_value = (503900, _Status.FAILED)
+        error_type = hixl_impl.HixlError
     else:
         native_sdk.runtime.use_acl_context.side_effect = RuntimeError("ACL unavailable")
         error_type = RuntimeError
-    with pytest.raises(error_type):
+    with pytest.raises(error_type) as caught:
         client.query_status(first)
-    native_sdk.engine.get_transfer_status.side_effect = None
+    if native_failure:
+        assert isinstance(caught.value, hixl_impl.HixlError)
+        assert caught.value.code == 503900
+        assert caught.value.operation == "GetTransferStatus"
+    else:
+        native_sdk.engine.get_transfer_status.assert_not_called()
+    native_sdk.engine.get_transfer_status.return_value = (0, _Status.COMPLETED)
     native_sdk.runtime.use_acl_context.side_effect = lambda context: nullcontext()
     if native_failure:
         with pytest.raises(KeyError):
@@ -269,7 +287,9 @@ def test_duplicate_and_removed_clients_leave_connection_owned_by_context(
     assert context.get_transfer_channel_client(_PEER.advertise_url) is client
     with pytest.raises(RuntimeError):
         duplicate.submit_read(_LOCAL, _REMOTE)
-    native_sdk.engine.connect.assert_called_once()
+    native_sdk.engine.connect.assert_called_once_with(
+        _PEER.engine_id, timeout_in_millis=10000
+    )
     context.remove_transfer_channel_client(_PEER.advertise_url)
     assert context.get_num_connected_clients() == 0
     with pytest.raises(RuntimeError):
@@ -289,10 +309,10 @@ def test_close_waits_for_query_and_rejects_late_registration(
     querying, closing, release = Event(), Event(), Event()
     original_close = client.close
 
-    def blocked_query(req: int) -> _Status:
+    def blocked_query(req: int) -> tuple[int, _Status]:
         querying.set()
         assert release.wait(10), "test did not release native query"
-        return _Status.COMPLETED
+        return 0, _Status.COMPLETED
 
     def observed_close() -> None:
         closing.set()
@@ -322,22 +342,89 @@ def test_close_waits_for_query_and_rejects_late_registration(
     assert context.get_num_connected_clients() == 0
 
 
-def test_registration_failure_finalizes_engine_without_publishing_context(
+@pytest.mark.parametrize("operation", ["Initialize", "RegisterMem"])
+def test_initialization_failure_does_not_publish_context(
     native_sdk: SimpleNamespace,
     channel_url: str,
+    operation: str,
 ) -> None:
-    native_sdk.engine.register_mem.side_effect = _HixlError("registration failed")
+    if operation == "Initialize":
+        native_sdk.engine.initialize.return_value = 503900
+    else:
+        native_sdk.engine.register_mem.return_value = (503900, 0)
     try:
-        with pytest.raises(_HixlError):
+        with pytest.raises(RuntimeError) as caught:
             initialize_transfer_channel_context(
                 "hixl",
                 L1MemoryDesc(ptr=0x10000, size=4096, align_bytes=256),
                 channel_url,
                 channel_url,
             )
-        native_sdk.engine.finalize.assert_called_once()
+        assert isinstance(caught.value, hixl_impl.HixlError)
+        assert caught.value.code == 503900
+        assert caught.value.operation == operation
+        if operation == "RegisterMem":
+            native_sdk.engine.finalize.assert_called_once()
+        else:
+            native_sdk.engine.register_mem.assert_not_called()
         native_sdk.engine.deregister_mem.assert_not_called()
         with pytest.raises(RuntimeError):
             get_transfer_channel_context()
     finally:
         delete_transfer_channel_context()
+
+
+def test_failed_connect_does_not_cache_connection(
+    context: HixlTransferChannelContext, native_sdk: SimpleNamespace
+) -> None:
+    native_sdk.engine.connect.return_value = 103901
+    with pytest.raises(hixl_impl.HixlError) as caught:
+        context.create_client(_PEER)
+    assert caught.value.code == 103901
+    assert caught.value.operation == "Connect"
+    assert context.get_num_connected_clients() == 0
+    native_sdk.engine.connect.return_value = 0
+    client = context.register_client(_PEER.advertise_url, context.create_client(_PEER))
+    assert native_sdk.engine.connect.call_count == 2
+    assert client.query_status(client.submit_read(_LOCAL, _REMOTE)).is_finished()
+
+
+def test_failed_submission_allows_later_submission_and_query(
+    client: HixlTransferChannelClient, native_sdk: SimpleNamespace
+) -> None:
+    native_sdk.engine.transfer_async.side_effect = None
+    native_sdk.engine.transfer_async.return_value = (503900, 0)
+    with pytest.raises(hixl_impl.HixlError) as caught:
+        client.submit_read(_LOCAL, _REMOTE)
+    assert caught.value.code == 503900
+    assert caught.value.operation == "TransferAsync"
+    native_sdk.engine.transfer_async.return_value = (0, 101)
+    task = client.submit_read(_LOCAL, _REMOTE)
+    assert client.query_status(task).succeeded_mask == [True, True]
+
+
+@pytest.mark.parametrize("operation", ["disconnect", "deregister_mem"])
+def test_cleanup_status_error_is_logged_and_finalize_still_runs(
+    context: HixlTransferChannelContext,
+    client: HixlTransferChannelClient,
+    native_sdk: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+) -> None:
+    monkeypatch.setattr(
+        hixl_impl.logger, "handlers", [*hixl_impl.logger.handlers, caplog.handler]
+    )
+    getattr(native_sdk.engine, operation).return_value = 503900
+    context.close()
+    native_sdk.engine.finalize.assert_called_once()
+    native_sdk.engine.disconnect.assert_called_once_with(
+        _PEER.engine_id, timeout_in_millis=1000
+    )
+    errors = [r.exc_info[1] for r in caplog.records if r.exc_info]
+    assert len(errors) == 1
+    assert isinstance(errors[0], hixl_impl.HixlError)
+    assert errors[0].code == 503900
+    assert errors[0].operation == (
+        "Disconnect" if operation == "disconnect" else "DeregisterMem"
+    )

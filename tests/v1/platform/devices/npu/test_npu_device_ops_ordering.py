@@ -3,12 +3,14 @@
 
 # Standard
 from collections.abc import Sequence
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 import importlib.abc
 import sys
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.v1.platform.devices.npu import device_ops as npu_device_ops_module
@@ -157,3 +159,42 @@ def test_ensure_native_raises_when_plugin_fails_to_import(
         ops.ensure_native()
     assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
     assert excinfo.value.__cause__.name == "dep"
+
+
+def test_host_allocation_initializes_runtime_on_demand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binding stays lazy; allocation initializes runtime before native use."""
+    calls: list[tuple[object, ...]] = []
+
+    def initialize() -> None:
+        calls.append(("init",))
+
+    def allocate(size: int, flags: int) -> int:
+        calls.append(("allocate", size, flags))
+        return 0x1000
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(init=initialize), raising=False)
+    _install_fake_npu_ops(monkeypatch, alloc_pinned_ptr=allocate)
+    ops = NpuDeviceOps()
+    ops.ensure_native()
+    assert calls == []
+    assert ops.alloc_pinned_ptr(512 * 1024 * 1024, 7) == 0x1000
+    assert calls == [("init",), ("allocate", 512 * 1024 * 1024, 7)]
+
+
+def test_runtime_initialization_failure_prevents_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagate initialization failure without attempting native allocation."""
+    error = RuntimeError("NPU initialization failed")
+    initialize = Mock(side_effect=error)
+    allocate = Mock(return_value=0x1000)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(init=initialize), raising=False)
+    _install_fake_npu_ops(monkeypatch, alloc_pinned_ptr=allocate)
+    ops = NpuDeviceOps()
+    ops.ensure_native()
+    with pytest.raises(RuntimeError) as caught:
+        ops.alloc_pinned_ptr(512 * 1024 * 1024, 0)
+    assert caught.value is error
+    allocate.assert_not_called()
