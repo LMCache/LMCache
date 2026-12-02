@@ -492,7 +492,7 @@ else
   # pins.
   uv pip uninstall -y vllm vllm-cpu-nightly 2>/dev/null || true
   if [[ -n "${RR_7189_VLLM_WHEEL:-}" ]]; then
-    uv pip install "numpy<2" "apache-tvm-ffi<0.1.13" "${RR_7189_VLLM_WHEEL}" \
+    uv pip install "numpy==2.2.6" "apache-tvm-ffi<0.1.13" "${RR_7189_VLLM_WHEEL}" \
       --extra-index-url https://download.pytorch.org/whl/cpu \
       --index-strategy unsafe-best-match
     python -c 'import vllm, torch; print("Diagnostic vLLM", vllm.__version__, "torch", torch.__version__)'
@@ -516,6 +516,8 @@ echo "=== CPU E2E Validation (Phase 2) ==="
 
 if [ "${SKIP_INSTALL}" = "1" ]; then
   echo "[Phase 2 / Step 1] numpy<2 install — SKIPPED (SKIP_INSTALL=1)"
+elif [[ -n "${RR_7189_VLLM_WHEEL:-}" ]]; then
+  python -c 'import numpy; print("Diagnostic NumPy", numpy.__version__); assert numpy.__version__ == "2.2.6"'
 else
   echo "[Phase 2 / Step 1] Installing numpy<2 for scipy/vLLM compatibility"
   uv pip install "numpy<2"
