@@ -119,6 +119,7 @@ jobs:
               - 'rust/raw_block/**'
               - 'lmcache/v1/distributed/l2_adapters/raw_block/**'
               - 'lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py'
+              - 'lmcache/v1/distributed/l2_adapters/raw_block_native_l2_adapter.py'
               - 'lmcache/v1/multiprocess/**'
               - 'tests/v1/distributed/l2_adapters/raw_block/**'
               - '.github/workflows/test.yml'

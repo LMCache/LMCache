@@ -168,18 +168,11 @@ class RawBlockCore:
     and lock refcounts that protect slots from deletion while in use.
     """
 
-    def __init__(
-        self,
-        config: RawBlockCoreConfig,
-        *,
-        enqueue_index_change: Callable[[RawBlockIndexChange], None] | None = None,
-    ) -> None:
+    def __init__(self, config: RawBlockCoreConfig):
         """Initialize the raw-block storage engine.
 
         Args:
             config: Raw-block device, layout, I/O, and checkpoint settings.
-            enqueue_index_change: Optional non-blocking queue writer called
-                under the index lock. It must not call back into the core.
 
         Raises:
             ValueError: If the supplied configuration is invalid.
@@ -191,7 +184,7 @@ class RawBlockCore:
             the partially opened resources are closed before the exception is
             re-raised.
         """
-        self._enqueue_index_change = enqueue_index_change
+        self._enqueue_index_change: Callable[[RawBlockIndexChange], None] | None = None
         self.device_path = config.device_path
         self.capacity_bytes = int(config.capacity_bytes)
         self.block_align = int(config.block_align)
@@ -559,6 +552,13 @@ class RawBlockCore:
         """Return the number of entries currently present in the key index."""
         with self._lock:
             return len(self._index)
+
+    def set_index_change_sink(
+        self, enqueue: Callable[[RawBlockIndexChange], None]
+    ) -> None:
+        """Install a non-blocking queue writer before submitting adapter work."""
+        with self._lock:
+            self._enqueue_index_change = enqueue
 
     def snapshot_indexed_keys(self) -> list[str]:
         """Return a detached snapshot of encoded keys currently in the index."""

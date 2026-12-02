@@ -78,7 +78,26 @@ def register_l2_adapter_factory(
     """
     if name in _L2_ADAPTER_FACTORY_REGISTRY:
         raise ValueError("L2 adapter factory already registered: %s" % name)
-    _L2_ADAPTER_FACTORY_REGISTRY[name] = factory
+    # Keep the existing RawBlock config registration and select the native
+    # constructor lazily through the same registry entry.
+    _L2_ADAPTER_FACTORY_REGISTRY[name] = (
+        _create_raw_block_native_adapter if name == "raw_block" else factory
+    )
+
+
+def _create_raw_block_native_adapter(
+    config: "L2AdapterConfigBase", l1_memory_desc: "L1MemoryDesc | None"
+) -> "L2AdapterInterface":
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+        RawBlockL2AdapterConfig,
+    )
+    from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
+        RawBlockNativeL2Adapter,
+    )
+
+    assert isinstance(config, RawBlockL2AdapterConfig)
+    return RawBlockNativeL2Adapter(config, l1_memory_desc)
 
 
 def add_pending_module(module_path: str) -> None:
