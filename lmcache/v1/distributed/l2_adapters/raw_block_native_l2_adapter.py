@@ -14,6 +14,11 @@ from typing import Callable
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.l2_adapters.config import (
+    L2AdapterConfigBase,
+    register_l2_adapter_type,
+)
+from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
 from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     ConnectorInventory,
     ConnectorInventoryChange,
@@ -216,20 +221,23 @@ class RawBlockConnector(RawBlockL2Adapter, ObjectStorageConnector):
         return keys
 
 
-class RawBlockNativeL2Adapter(NativeConnectorL2Adapter):
-    """Wrap the RawBlock connector in the native completion bridge."""
+class RawBlockNativeL2AdapterConfig(RawBlockL2AdapterConfig):
+    """RawBlock configuration for the native adapter."""
 
-    def __init__(
-        self,
-        config: RawBlockL2AdapterConfig,
-        l1_memory_desc: L1MemoryDesc | None = None,
-    ) -> None:
-        """Build the native adapter for the existing raw_block configuration."""
-        connector = RawBlockConnector(config, l1_memory_desc)
-        try:
-            super().__init__(
-                connector, connector.get_memory_tags(), type_name="RawBlockL2Adapter"
-            )
-        except Exception:
-            connector.close()
-            raise
+
+def create_raw_block_native_l2_adapter(
+    config: L2AdapterConfigBase, l1_memory_desc: L1MemoryDesc | None = None
+) -> NativeConnectorL2Adapter:
+    """Create a native adapter backed by the RawBlock connector."""
+    if not isinstance(config, RawBlockL2AdapterConfig):
+        raise ValueError(f"Expected RawBlockL2AdapterConfig, got {type(config)}")
+    connector = RawBlockConnector(config, l1_memory_desc)
+    try:
+        return NativeConnectorL2Adapter(connector, connector.get_memory_tags())
+    except Exception:
+        connector.close()
+        raise
+
+
+register_l2_adapter_type("raw_block_native", RawBlockNativeL2AdapterConfig)
+register_l2_adapter_factory("raw_block_native", create_raw_block_native_l2_adapter)

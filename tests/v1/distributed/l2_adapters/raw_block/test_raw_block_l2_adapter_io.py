@@ -42,10 +42,11 @@ from lmcache.v1.distributed.l2_adapters.raw_block.core import (  # noqa: E402
     RawBlockIndexChange,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (  # noqa: E402
+    RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (  # noqa: E402
-    RawBlockNativeL2Adapter as RawBlockL2Adapter,
+    create_raw_block_native_l2_adapter,
 )
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 
@@ -411,7 +412,11 @@ def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
 ) -> None:
     """A terminal worker failure produces one result without queuing work."""
     fake_core = _FakeFdpCore()
-    adapter = _make_fdp_adapter(fake_core, _make_fdp_config())
+    with patch(
+        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+        return_value=fake_core,
+    ):
+        adapter = create_raw_block_native_l2_adapter(_make_fdp_config())
     try:
         assert adapter.report_status()["is_healthy"] is True
         fake_core.worker_failure = "io_uring worker submission failed: test error"

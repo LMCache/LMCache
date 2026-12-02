@@ -15,9 +15,7 @@ raw-device I/O path.
 StoreController / PrefetchController
                 |
                 v
-       NativeConnectorL2Adapter
-                |
-         RawBlockConnector
+        RawBlockL2Adapter
                 |
                 v
           RawBlockCore
@@ -119,10 +117,16 @@ mode.
 
 ## Adapter Contract
 
-The `raw_block` factory selects the native bridge. Its connector passes `ObjectKey` and `MemoryObj` to the core and
-reports task results and index changes through one notifier. The bridge
-applies index changes in commit order before publishing task results.
-Recovered slots seed the same capacity accounting and eviction inventory.
+`RawBlockL2Adapter` implements `L2AdapterInterface` directly. It exposes:
+
+- three distinct eventfds: store, lookup, load
+- non-blocking task submission APIs
+- worker-thread execution for blocking raw-device operations
+- result maps keyed by adapter-local task id
+- listener notifications for stored, accessed, and deleted keys
+
+The adapter uses caller-provided `MemoryObj` buffers for load operations. It
+does not allocate destination buffers on the load path.
 
 ## Worker Failure and Task Completion
 
@@ -138,8 +142,9 @@ The prefetch controller combines available tiers and applies the request’s
 fetching policy. A full-attention prefix ends at the first missing chunk.
 
 An open adapter reports a known worker failure through its task results, not
-through a synchronous exception from `submit_*`. The connector queues a
-failed completion without scheduling work in the thread pool:
+through a synchronous exception from `submit_*`. It allocates a task ID and
+passes an already-failed future to the existing completion callback without
+queuing work in the thread pool:
 
 - lookup and load complete with all-zero bitmaps of the submitted key count;
 - store completes with `L2StoreResult(False, 0)` without writing data;
@@ -251,7 +256,7 @@ while the MP adapter uses the core's full-bitmap lookup/load API.
 
 ## References
 
-- Connector: `lmcache/v1/distributed/l2_adapters/raw_block_native_l2_adapter.py`
+- Implementation: `lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py`
 - Shared core: `lmcache/v1/distributed/l2_adapters/raw_block/core.py`
 - I/O engine: `lmcache/v1/distributed/l2_adapters/raw_block/io_engine.py`
 - User docs: `docs/source/mp/l2_storage/raw_block.rst`

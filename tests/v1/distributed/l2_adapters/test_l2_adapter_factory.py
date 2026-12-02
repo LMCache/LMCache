@@ -18,6 +18,7 @@ import pytest
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
+    get_l2_adapter_config_class,
     get_type_name_for_config,
 )
 from lmcache.v1.distributed.l2_adapters.factory import (
@@ -124,10 +125,14 @@ class TestFactoryRegistry:
         not _has_raw_block_ext(),
         reason="lmcache_rust_raw_block_io extension not installed",
     )
-    def test_create_raw_block_via_registry(self):
+    @pytest.mark.parametrize("name", ["raw_block", "raw_block_native"])
+    def test_create_raw_block_via_registry(self, name):
         # First Party
-        from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
-            RawBlockNativeL2Adapter,
+        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+            NativeConnectorL2Adapter,
+        )
+        from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+            RawBlockL2Adapter,
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -135,15 +140,20 @@ class TestFactoryRegistry:
             with open(dev_path, "wb") as f:
                 f.truncate(8 * 1024 * 1024)
 
-            config = RawBlockL2AdapterConfig(
-                device_path=dev_path,
-                slot_bytes=64 * 1024,
-                use_odirect=False,
-                meta_total_bytes=1 * 1024 * 1024,
-                meta_enable_periodic=False,
+            config = get_l2_adapter_config_class(name).from_dict(
+                dict(
+                    device_path=dev_path,
+                    slot_bytes=64 * 1024,
+                    use_odirect=False,
+                    meta_total_bytes=1 * 1024 * 1024,
+                    meta_enable_periodic=False,
+                )
             )
             adapter = create_l2_adapter_from_registry(config)
-            assert isinstance(adapter, RawBlockNativeL2Adapter)
+            expected = (
+                RawBlockL2Adapter if name == "raw_block" else NativeConnectorL2Adapter
+            )
+            assert type(adapter) is expected
             adapter.close()
 
     def test_duplicate_factory_raises(self):
