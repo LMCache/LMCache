@@ -35,7 +35,6 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
 from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.key_codec import encode_storage_key
 from lmcache.v1.distributed.l2_adapters.base import (
-    AdapterUsage,
     L2AdapterInterface,
     L2TaskId,
 )
@@ -163,8 +162,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 lengths (e.g. O_DIRECT file storage). See
                 ``_obj_to_memoryview``.
             connector_owns_state: Opt in to typed store, load and lookup
-                requests. The connector owns pins, inventory and usage,
-                and supplies its actual store result in the completion payload.
+                requests. The connector owns pins, supplies the initial
+                inventory, and dispatches ordered inventory changes and
+                actual store results when drained.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -209,6 +209,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # sizes) so we can pass them to ``_notify_keys_deleted``. Aggregate
         # and per-user totals live in the base class — see ``get_usage``.
         self._key_sizes: dict[ObjectKey, int] = {}
+        self._inventory_lock = threading.Lock()
+        if connector_owns_state:
+            self._max_capacity_bytes, self._key_sizes = native_client.inventory()
+            self._record_stored_bytes(
+                list(self._key_sizes), list(self._key_sizes.values())
+            )
         # Pending store sizes: native future_id -> (keys, per_key_sizes).
         # Bridges the async store submit → demux completion gap so the
         # demux thread can fire ``_notify_keys_stored(keys, sizes)``.
@@ -412,34 +418,19 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Status Interface
     # ---------------------------------------------------------------
 
-    @property
-    def supports_global_eviction(self) -> bool:
-        if self._connector_owns_state:
-            return bool(self._client.supports_global_eviction)
-        return super().supports_global_eviction
-
-    def get_usage(self) -> AdapterUsage:
-        if self._connector_owns_state:
-            return self._client.get_usage()
-        return super().get_usage()
-
     def register_listener(self, listener: L2AdapterListener) -> None:
-        if self._connector_owns_state:
-            self._client.register_listener(listener)
-        else:
+        if not self._connector_owns_state:
             super().register_listener(listener)
-
-    def submit_touch(self, keys: list[ObjectKey]) -> None:
-        if self._connector_owns_state:
-            self._client.submit_touch(keys)
-        else:
-            super().submit_touch(keys)
-
-    def set_backend_identity(self, name: str, shared: bool = False) -> None:
-        if self._connector_owns_state:
-            self._client.set_backend_identity(name, shared)
-        else:
-            super().set_backend_identity(name, shared)
+            return
+        with self._inventory_lock:
+            super().register_listener(listener)
+            if self._key_sizes:
+                try:
+                    listener.on_l2_keys_stored(
+                        list(self._key_sizes), list(self._key_sizes.values())
+                    )
+                except Exception:
+                    logger.exception("Connector inventory replay failed")
 
     def report_status(self) -> dict[str, Any]:
         """Return a status dict for this native-connector L2 adapter.
@@ -496,6 +487,22 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Internal helpers
     # ---------------------------------------------------------------
 
+    def _apply_inventory_change(
+        self, keys: list[ObjectKey], occupied_bytes: int, capacity_bytes: int | None
+    ) -> None:
+        with self._inventory_lock:
+            if capacity_bytes is not None:
+                with self._usage_lock:
+                    self._max_capacity_bytes = capacity_bytes
+            if not keys:
+                return
+            if occupied_bytes:
+                self._key_sizes.update(dict.fromkeys(keys, occupied_bytes))
+                self._notify_keys_stored(keys, [occupied_bytes] * len(keys))
+            else:
+                sizes = [self._key_sizes.pop(key, 0) for key in keys]
+                self._notify_keys_deleted(keys, sizes)
+
     def _io_arguments(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> Any:
         if self._connector_owns_state:
             return keys, objects
@@ -530,7 +537,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 continue
 
             try:
-                completions = self._client.drain_completions()
+                if self._connector_owns_state:
+                    completions = self._client.drain_completions(
+                        self._apply_inventory_change, self._notify_keys_accessed
+                    )
+                else:
+                    completions = self._client.drain_completions()
             except Exception:
                 logger.exception("drain_completions failed")
                 continue

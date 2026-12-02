@@ -9,14 +9,18 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from queue import Empty, SimpleQueue
 from threading import Lock
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+        RawBlockL2AdapterConfig,
+    )
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import MemoryTags, ObjectKey
 from lmcache.v1.distributed.internal_api import (
     L1MemoryDesc,
-    L2AdapterListener,
     L2StoreResult,
 )
 from lmcache.v1.distributed.key_codec import decode_storage_key
@@ -25,10 +29,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block import (
     encode_object_key,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block.core import RawBlockIndexChange
-from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-    RawBlockL2Adapter,
-    RawBlockL2AdapterConfig,
-)
+from lmcache.v1.distributed.l2_adapters.raw_block.device import RawBlockDevice
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
@@ -38,62 +39,79 @@ _TaskResult = list[bool] | L2StoreResult | None
 _Completion = tuple[int, bool, str, _TaskResult]
 
 
-class RawBlockConnector(RawBlockL2Adapter):
-    """Reuse the RawBlock device setup, workers, and recovered usage."""
+class RawBlockConnector:
+    """Expose a RawBlockCore through the native completion interface."""
 
     def __init__(
         self, config: RawBlockL2AdapterConfig, l1_memory_desc: L1MemoryDesc | None
     ) -> None:
-        super().__init__(config, l1_memory_desc)
-        for notifier in (self._store_efd, self._lookup_efd, self._load_efd):
-            assert notifier is not None
-            notifier.close()
-        self._store_efd = self._lookup_efd = self._load_efd = None
+        self._device = RawBlockDevice(config, l1_memory_desc)
+        self._core = self._device.core
+        self._lock = Lock()
+        self._closed = False
+        self._next_task_id = 0
+        self._store_pool, self._lookup_pool, self._load_pool = self._device.worker_pools
         self._records: SimpleQueue[
             RawBlockIndexChange | tuple[int, _TaskResult, list[ObjectKey]]
         ] = SimpleQueue()
-        self._indexed_keys = dict.fromkeys(self._snapshot_indexed_object_keys())
-        self._inventory_lock = Lock()
         try:
             self._core.set_index_change_sink(self._records.put)
             self._notifier = create_event_notifier()
             self._delete_pool = ThreadPoolExecutor(max_workers=1)
         except Exception:
             try:
-                super().close()
+                self._device.close()
             finally:
                 notifier = getattr(self, "_notifier", None)
                 if notifier is not None:
                     notifier.close()
             raise
 
+    def inventory(self) -> tuple[int, dict[ObjectKey, int]]:
+        """Return usable capacity and recovered charges before submitting work."""
+        capacity = int(self._core.report_status().get("usable_capacity_bytes", 0))
+        keys = self._device.snapshot_indexed_keys()
+        return capacity, dict.fromkeys(keys, self._core.slot_bytes)
+
+    def get_memory_tags(self) -> MemoryTags:
+        return self._device.memory_tags
+
+    def report_status(self) -> dict:
+        return self._device.report_status()
+
+    def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        self._core.unlock_many([encode_object_key(key).encoded for key in keys])
+
     def event_fd(self) -> int:
         """Return the notifier shared by the connector's asynchronous tasks."""
         return self._notifier.fileno()
 
-    def drain_completions(self) -> list[_Completion]:
+    def drain_completions(
+        self,
+        apply_inventory: Callable[[list[ObjectKey], int, int | None], None],
+        notify_accessed: Callable[[list[ObjectKey]], None],
+    ) -> list[_Completion]:
         """Apply committed inventory before returning task completions."""
         self._notifier.consume()
         completions: list[_Completion] = []
-        with self._inventory_lock:
-            while True:
+        while True:
+            try:
+                record = self._records.get_nowait()
+            except Empty:
+                break
+            if isinstance(record, RawBlockIndexChange):
+                self._publish_index_change(record, apply_inventory)
+                continue
+            task_id, result, accessed = record
+            if isinstance(result, L2StoreResult):
+                completions.append((task_id, result.is_successful(), "", result))
+            else:
+                completions.append((task_id, True, "", result))
+            if accessed:
                 try:
-                    record = self._records.get_nowait()
-                except Empty:
-                    break
-                if isinstance(record, RawBlockIndexChange):
-                    self._publish_index_change(record)
-                    continue
-                task_id, result, accessed = record
-                if isinstance(result, L2StoreResult):
-                    completions.append((task_id, result.is_successful(), "", result))
-                else:
-                    completions.append((task_id, True, "", result))
-                if accessed:
-                    try:
-                        self._notify_keys_accessed(accessed)
-                    except Exception:
-                        logger.exception("RawBlock access notification failed")
+                    notify_accessed(accessed)
+                except Exception:
+                    logger.exception("RawBlock access notification failed")
         return completions
 
     def submit_batch_set(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> int:
@@ -114,24 +132,15 @@ class RawBlockConnector(RawBlockL2Adapter):
             self._delete_pool, [decode_storage_key(key) for key in keys], self._delete
         )
 
-    def register_listener(self, listener: L2AdapterListener) -> None:
-        """Replay accounted slots before delivering live changes."""
-        with self._inventory_lock:
-            self._listeners.append(listener)
-            if self._indexed_keys:
-                try:
-                    keys = list(self._indexed_keys)
-                    listener.on_l2_keys_stored(
-                        keys, [self._core.slot_bytes] * len(keys)
-                    )
-                except Exception:
-                    logger.exception("RawBlock inventory replay failed")
-
     def close(self) -> None:
         """Drain the device workers before closing the completion notifier."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
             self._delete_pool.shutdown(wait=True)
-            super().close()
+            self._device.close()
         finally:
             self._notifier.close()
 
@@ -145,13 +154,15 @@ class RawBlockConnector(RawBlockL2Adapter):
         if not keys or (args and len(keys) != len(args[0])):
             raise ValueError("Expected non-empty keys and matching objects")
         with self._lock:
-            self._raise_if_closed_locked()
-            task_id = self._get_next_task_id_locked()
+            if self._closed:
+                raise RuntimeError("RawBlockConnector is closed")
+            task_id = self._next_task_id
+            self._next_task_id += 1
             batch = list(keys)
             future = (
                 pool.submit(work, batch, *args)
                 if pool is self._delete_pool
-                else self._submit_task(pool, work, batch, *args)
+                else self._device.submit(pool, work, batch, *args)
             )
             future.add_done_callback(partial(self._finish, task_id, batch, pool))
         return task_id
@@ -182,7 +193,7 @@ class RawBlockConnector(RawBlockL2Adapter):
         result = self._core.put_many(
             [encode_object_key(key) for key in keys],
             objects,
-            placement_ids=self._assign_fdp_placement_ids(keys),
+            placement_ids=self._device.assign_fdp_placement_ids(keys),
         )
         return L2StoreResult(
             all(result.results), len(result.stored_keys) * self._core.slot_bytes
@@ -201,29 +212,18 @@ class RawBlockConnector(RawBlockL2Adapter):
     def _delete(self, keys: list[ObjectKey]) -> None:
         self._core.delete_many([encode_object_key(key).encoded for key in keys])
 
-    def _publish_index_change(self, change: RawBlockIndexChange) -> None:
-        if change.capacity_bytes is not None:
-            with self._usage_lock:
-                self._max_capacity_bytes = change.capacity_bytes
+    def _publish_index_change(
+        self,
+        change: RawBlockIndexChange,
+        apply_inventory: Callable[[list[ObjectKey], int, int | None], None],
+    ) -> None:
         keys: list[ObjectKey] = []
         for encoded in change.keys:
             try:
                 keys.append(decode_object_key(encoded))
             except ValueError:
                 logger.exception("Could not decode indexed RawBlock key %r", encoded)
-        if keys:
-            try:
-                if change.occupied_bytes_per_key:
-                    self._indexed_keys.update(dict.fromkeys(keys))
-                    self._notify_keys_stored(
-                        keys, [change.occupied_bytes_per_key] * len(keys)
-                    )
-                else:
-                    tracked = [key for key in keys if key in self._indexed_keys]
-                    for key in tracked:
-                        del self._indexed_keys[key]
-                    self._notify_keys_deleted(
-                        tracked, [self._core.slot_bytes] * len(tracked)
-                    )
-            except Exception:
-                logger.exception("RawBlock inventory notification failed")
+        try:
+            apply_inventory(keys, change.occupied_bytes_per_key, change.capacity_bytes)
+        except Exception:
+            logger.exception("RawBlock inventory notification failed")
