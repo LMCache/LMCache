@@ -5,7 +5,8 @@
 Option 1 (reference): gather K contiguous -> rotary_embedding_k_fused -> scatter.
 Option 2: rotary_embedding_k_fused_strided rotates K in place. Option 2 must
 match Option 1's K exactly and leave V byte-identical.
-Run for the timing table: ``python tests/v1/test_fused_rerope.py``.
+Run for the timing table:
+``python tests/v1/platform/devices/cuda/test_fused_rerope.py``.
 """
 
 # Standard
