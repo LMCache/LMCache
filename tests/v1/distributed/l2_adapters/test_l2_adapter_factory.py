@@ -153,7 +153,7 @@ class TestFactoryRegistry:
             expected = (
                 RawBlockL2Adapter if name == "raw_block" else NativeConnectorL2Adapter
             )
-            assert type(adapter) is expected
+            assert isinstance(adapter, expected)
             adapter.close()
 
     def test_duplicate_factory_raises(self):
