@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for staging KV and query tensors through the engine's Q ring.
 
-A fake server keeps each chunk's object as bytes and a GPU ring. It answers
+A fake server keeps each chunk's object as bytes and a CPU ring. It answers
 ``get_q_ring`` with the ring's state and moves object bytes between its store
 and the given ring pieces in the order the server's ``sdk_retrieve`` /
 ``sdk_store`` use: chunks in order.
@@ -11,6 +11,7 @@ ring's instance ID, so every fake ring takes a fresh instance ID.
 """
 
 # Standard
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 import itertools
@@ -48,10 +49,6 @@ Q_WIDTH = 6
 
 _INSTANCE_IDS = itertools.count(1000)
 
-pytestmark = pytest.mark.skipif(
-    not ring_transfer._COPY_ENGINE, reason="needs the copy engine"
-)
-
 
 def _done(value: object) -> SimpleNamespace:
     return SimpleNamespace(
@@ -63,14 +60,21 @@ def _done(value: object) -> SimpleNamespace:
 
 
 @pytest.fixture(autouse=True)
-def fake_events(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fake server needs no CUDA IPC events."""
+def cpu_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wrappers pin work to the ring's device; here the ring is CPU."""
     backend = SimpleNamespace(
         create_event=lambda _d: object(),
         record_event=lambda _e, _s: None,
         export_event=lambda _e, _d: b"event",
     )
+    device = SimpleNamespace(
+        device=lambda _d: nullcontext(),
+        current_stream=lambda: None,
+        empty_cache=lambda: None,
+    )
     monkeypatch.setattr(ring_transfer, "get_event_ipc_backend", lambda _d: backend)
+    monkeypatch.setattr(ring_transfer, "torch_dev", device)
+    monkeypatch.setattr(ring_mapping, "torch_dev", device)
 
 
 def _kv_layout() -> SDKObjectLayout:
@@ -84,7 +88,7 @@ def _query_layout(rows: int = CHUNK) -> SDKObjectLayout:
 
 class FakeServer:
     """Serves ``get_q_ring``, ``sdk_retrieve``, ``sdk_store`` and
-    ``free_lookup_locks`` over one GPU ring. With ``state_bytes``, object
+    ``free_lookup_locks`` over one CPU ring. With ``state_bytes``, object
     group 1 holds a hybrid model's recurrent state: one object, for the last
     chunk of a one-chunk range."""
 
@@ -95,7 +99,7 @@ class FakeServer:
         self.state_bytes = state_bytes
         self.instance_id = next(_INSTANCE_IDS)
         self.ring = [
-            torch.zeros(NUM_RING_BLOCKS, *RING_BLOCK).cuda() for _ in range(RING_LAYERS)
+            torch.zeros(NUM_RING_BLOCKS, *RING_BLOCK) for _ in range(RING_LAYERS)
         ]
         self.used: list[int] = []
         self.num_alloc = 1
@@ -485,7 +489,8 @@ STATE = SDKObjectLayout(1, (1, 3, 2, 4), torch.float32)  # 3 layers, 96 bytes
 
 def test_hybrid_round_trip_carries_the_state_with_the_last_chunk():
     """The last chunk goes in its own batch, with the recurrent object; a
-    sub-paged attention layout comes back as true K and V."""
+    sub-paged attention layout is stored in vLLM's kernel-page order and
+    comes back as true K and V."""
     layout = SDKObjectLayout(0, (2, 2, CHUNK, 4), torch.float16, CHUNK, 4)
     server = FakeServer(layout, state_bytes=STATE.num_bytes)
     wrapper = RingSDKTransferWrapper(
@@ -497,6 +502,16 @@ def test_hybrid_round_trip_carries_the_state_with_the_last_chunk():
     with pytest.raises(ValueError, match="one page per recurrent layer"):
         wrapper.store(_key(3 * CHUNK), 0, kv)
     assert wrapper.store(_key(3 * CHUNK), 0, kv, state)
+    # Each layer's block bytes are kernel pages of K's 4 rows then V's 4
+    # rows, which the registered view reads back as [2, CHUNK, W].
+    k, v = kv[0, :, :CHUNK], kv[1, :, :CHUNK]
+    pages = torch.cat(
+        [torch.cat([k[:, p : p + 4], v[:, p : p + 4]], dim=1) for p in (0, 4)],
+        dim=1,
+    )
+    expected = pages.view(2, 2, CHUNK, 4).transpose(0, 1)  # [planes, L, CHUNK, W]
+    first_object = next(iter(server.objects.values()))
+    assert torch.equal(first_object.view(torch.float16).view(layout.shape), expected)
     result = wrapper.retrieve(_key(3 * CHUNK), 0)
 
     assert result is not None
@@ -506,13 +521,6 @@ def test_hybrid_round_trip_carries_the_state_with_the_last_chunk():
     assert all(map(torch.equal, back_state.pages, state.pages))
     assert server.calls[-2:] == [(0, 2 * CHUNK), (2 * CHUNK, 3 * CHUNK)]
     assert server.groups[-2:] == [[0], [0, 1]]
-
-
-def test_the_wrapper_needs_the_copy_engine(monkeypatch):
-    """Without the copy engine, the wrapper refuses to build."""
-    monkeypatch.setattr(ring_transfer, "_COPY_ENGINE", False)
-    with pytest.raises(RuntimeError, match="CUDA >= 12.8"):
-        _wrapper(FakeServer())
 
 
 @pytest.mark.parametrize(

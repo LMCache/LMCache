@@ -15,6 +15,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable, Sequence
+from typing import Any
 import dataclasses
 import math
 import threading
@@ -23,7 +24,7 @@ import threading
 import torch
 
 # First Party
-from lmcache import device_ops, torch_dev
+from lmcache import torch_dev
 from lmcache.sdk.wrapper.ring_mapping import (
     RingMapping,
     RingReservation,
@@ -37,12 +38,6 @@ from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.transport.qstore import QRingInfo
 
 logger = init_logger(__name__)
-
-# Whether the copy engine (cudaMemcpyBatchAsync), which moves every transfer
-# between the ring and pinned CPU tensors, is available.
-_COPY_ENGINE = (
-    hasattr(device_ops, "batched_memcpy_async") and device_ops.batch_memcpy_supported()
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,8 +115,6 @@ class RingSDKTransferWrapper:
     Raises:
         ValueError: If the chunk object is not ``[planes, L, rows, W]`` with
             ``rows`` up to ``chunk_size`` (exactly it when ``writable``).
-        RuntimeError: If the ring is not on CUDA or the copy engine is
-            unavailable.
     """
 
     def __init__(
@@ -139,17 +132,12 @@ class RingSDKTransferWrapper:
                 f"the chunk object {layout.shape} is not [planes, L, rows, W] "
                 f"with rows up to {chunk_size} (exactly it for KV)"
             )
-        if not (_COPY_ENGINE and ring.device.type == "cuda"):
-            raise RuntimeError(
-                "the SDK needs a CUDA ring and LMCache built against CUDA >= 12.8"
-            )
         self._ring = ring
         self._layout = layout
         self._writable = writable
         self._chunk_size = chunk_size
         self._timeout = timeout
         self._recurrent = tuple(recurrent)
-        self._copy_plan_cache: tuple[int, torch.Tensor] | None = None
 
     @property
     def has_recurrent_state(self) -> bool:
@@ -202,8 +190,7 @@ class RingSDKTransferWrapper:
         self._ring.free_lookup_locks(key, 0, key.start)
         if key.end <= key.start:
             return None
-        # Reserve the pinned memory to hold the retrieved tensor since
-        # the SDK kernel requires pinned memory for host operands.
+        # Allocate the retrieved tensor, pinned when the ring is in GPU.
         try:
             out = self._new_output(key.end - key.start)
         except RuntimeError as err:
@@ -274,7 +261,6 @@ class RingSDKTransferWrapper:
         if not self._writable:
             raise NotImplementedError("query tensors are read-only")
         self._check_store_input(key, kv, state)
-        kv = kv.to(self._layout.dtype).contiguous().pin_memory()
         if key.end <= key.start:
             return True
         with self._ring.transfer_slot:
@@ -445,7 +431,7 @@ class RingSDKTransferWrapper:
             attention_ids, state_ids = self._split_state_pieces(
                 reservation.pieces, pages is not None
             )
-            self._copy_batch(
+            self._read_batch(
                 pieces, self._chunk_pieces(attention_ids), out, first_chunk
             )
             if pages is not None:
@@ -463,89 +449,66 @@ class RingSDKTransferWrapper:
             num_rows,
             width,
             dtype=self._layout.dtype,
-            pin_memory=True,
+            pin_memory=self.device.type != "cpu",
         )
 
-    def _copy_batch(
+    def _read_batch(
         self,
         pieces: list[torch.Tensor],
         chunk_pieces: list[list[int]],
-        host: torch.Tensor,
+        out: torch.Tensor,
         first_chunk: int,
-        to_ring: bool = False,
     ) -> None:
-        """Copy every chunk between its pieces and the pinned ``host``
-        ``[planes, L, T, W]``, following the copy plan, with one
-        cudaMemcpyBatchAsync: into ``host`` (waits for the copy), or with
-        ``to_ring`` into the QRingBuffer pieces."""
-        num_layers = len(pieces)
-        slot, offset, row, within, nbytes = self._chunk_copy_plan(pieces[0].shape[1]).T
-        # Each piece's address: its layer's base plus its block's stride.
-        ids = torch.tensor(chunk_pieces)
-        layer_bases = torch.tensor([piece.data_ptr() for piece in pieces])
-        bases = layer_bases[ids % num_layers] + ids // num_layers * pieces[0].stride(0)
-        chunks = torch.arange(first_chunk, first_chunk + len(chunk_pieces))
-        chunk_bytes = self.rows_per_chunk * host.stride(2) * host.element_size()
-        row_bytes = host.stride(1) * host.element_size()
-        ring = (bases[:, slot] + offset).flatten().tolist()
-        hosts = (
-            (host.data_ptr() + chunks[:, None] * chunk_bytes + row * row_bytes + within)
-            .flatten()
-            .tolist()
-        )
-        sizes = nbytes.tolist() * len(chunk_pieces)
-        src, dst = (hosts, ring) if to_ring else (ring, hosts)
-        device_ops.batched_memcpy_async(src, dst, sizes, pieces[0].device)
-        if not to_ring:
-            torch_dev.current_stream().synchronize()
+        """Copy a batch's chunk objects from the ring into ``out``.
 
-    def _chunk_copy_plan(self, piece_bytes: int) -> torch.Tensor:
-        """The contiguous copies that move one chunk's object between its
-        pieces and the host tensor, cached per piece size.
-
-        Returns:
-            int64 ``[N, 5]``: piece slot in the chunk, byte offset in that
-            piece, host row (``plane * L + layer``), byte offset in the row's
-            chunk window, bytes.
+        Each chunk is gathered on the ring's device, copied into one of
+        two pinned staging buffers, and copied into ``out`` while the next
+        chunk's copy runs.
         """
-        if (
-            self._copy_plan_cache is not None
-            and self._copy_plan_cache[0] == piece_bytes
-        ):
-            return self._copy_plan_cache[1]
         layout = self._layout
-        planes, num_layers, rows, width = layout.shape
-        row_bytes = width * layout.dtype.itemsize
-        # Each out token row's index into the object; W never splits.
-        src = torch.arange(planes * num_layers * rows).view(planes, num_layers, rows)
-        if layout.sub_paged:
-            # The registered view reads a block as [2, block] rows, but its
-            # bytes are kernel pages of [K(kernel) | V(kernel)] rows.
-            block, kernel = layout.tokens_per_block, layout.kernel_block_size
-            src = src.reshape(2, num_layers, rows // block, block).permute(1, 2, 0, 3)
-            src = src.reshape(num_layers, rows // block, block // kernel, 2, kernel)
-            src = src.permute(3, 0, 1, 2, 4)
-        src = src.reshape(planes * num_layers, rows)
-        starts = torch.ones_like(src, dtype=torch.bool)
-        starts[:, 1:] = src[:, 1:] != src[:, :-1] + 1
-        out_row, col = starts.nonzero(as_tuple=True)
-        lengths = torch.diff(out_row * rows + col, append=torch.tensor([src.numel()]))
-        entries = []
-        for row, at, start, size in zip(
-            out_row.tolist(),
-            (col * row_bytes).tolist(),
-            (src[out_row, col] * row_bytes).tolist(),
-            (lengths * row_bytes).tolist(),
-            strict=True,
+        num_layers, size = len(pieces), layout.num_bytes
+        on_gpu = pieces[0].device.type != "cpu"
+        staging = [
+            torch.empty(size, dtype=torch.uint8, pin_memory=on_gpu) for _ in range(2)
+        ]
+        copied: list[Any] = [None, None]
+        rows = self.rows_per_chunk
+
+        def drain(slot: int, chunk: int) -> None:
+            if copied[slot] is not None:
+                copied[slot].synchronize()
+            chunk_tensor = staging[slot].view(layout.dtype).view(layout.shape)
+            out[:, :, chunk * rows : (chunk + 1) * rows].copy_(chunk_tensor)
+
+        pending: tuple[int, int] | None = None
+        for index, (chunk, piece_ids) in enumerate(
+            enumerate(chunk_pieces, start=first_chunk)
         ):
-            while size:  # split at piece boundaries
-                take = min(size, piece_bytes - start % piece_bytes)
-                entries.append(
-                    (start // piece_bytes, start % piece_bytes, row, at, take)
+            # There are 2 pinned staging buffers, because the previous chunk
+            # (index-2) was already copied to out in the last iteration.
+            slot = index % 2
+            data = torch.cat(
+                [pieces[p % num_layers][p // num_layers] for p in piece_ids]
+            )[:size]
+            if layout.sub_paged:
+                # Undo vLLM's sub-paging: regroup [K | V] pages into K and V planes.
+                _, layers, chunk_rows, width = layout.shape
+                block, kernel = layout.tokens_per_block, layout.kernel_block_size
+                blocks = chunk_rows // block
+                pages = data.view(layout.dtype).view(2, layers, blocks, -1)
+                pages = pages.permute(1, 2, 0, 3).reshape(
+                    layers, blocks, block // kernel, 2, kernel, width
                 )
-                start, at, size = start + take, at + take, size - take
-        self._copy_plan_cache = (piece_bytes, torch.tensor(entries, dtype=torch.int64))
-        return self._copy_plan_cache[1]
+                data = pages.permute(3, 0, 1, 2, 4, 5).reshape(-1).view(torch.uint8)
+            staging[slot].copy_(data, non_blocking=on_gpu)
+            if on_gpu:
+                copied[slot] = torch_dev.Event()
+                copied[slot].record()
+            if pending is not None:
+                drain(*pending)
+            pending = (slot, chunk)
+        if pending is not None:
+            drain(*pending)
 
     def _read_state(
         self, pieces: list[torch.Tensor], piece_ids: list[int]
@@ -617,7 +580,7 @@ class RingSDKTransferWrapper:
         with torch_dev.device(device):
             first_chunk = (start - key.start) // self._chunk_size
             chunk_pieces = self._chunk_pieces(attention_ids)
-            self._copy_batch(pieces, chunk_pieces, kv, first_chunk, to_ring=True)
+            self._write_batch(pieces, chunk_pieces, kv, first_chunk)
             if state is not None:
                 self._write_object(pieces, state_ids, self._encode_state(state))
             return self._call(
@@ -628,6 +591,51 @@ class RingSDKTransferWrapper:
                 device,
                 with_state=state is not None,
             )
+
+    def _write_batch(
+        self,
+        pieces: list[torch.Tensor],
+        chunk_pieces: list[list[int]],
+        kv: torch.Tensor,
+        first_chunk: int,
+    ) -> None:
+        """Write a batch's chunk objects from ``kv`` into their ring pieces.
+
+        Each chunk is copied into one of two pinned CPU buffers, then copied
+        to the GPU without waiting, so the CPU prepares the next chunk in the
+        other buffer meanwhile. On the GPU, sub-paged attention is rearranged
+        into vLLM's kernel pages before it is written to the ring.
+        """
+        layout = self._layout
+        on_gpu = self.device.type != "cpu"
+        staging = [
+            torch.empty(layout.shape, dtype=layout.dtype, pin_memory=on_gpu)
+            for _ in range(2)
+        ]
+        uploaded: list[Any] = [None, None]
+        for index, (chunk, piece_ids) in enumerate(
+            enumerate(chunk_pieces, start=first_chunk)
+        ):
+            slot = index % 2
+            if uploaded[slot] is not None:
+                # wait until the data in this staging buffer has been copied
+                # before overwriting it.
+                uploaded[slot].synchronize()
+            token = chunk * self._chunk_size
+            staging[slot].copy_(kv[:, :, token : token + self._chunk_size])
+            data = staging[slot].to(self.device, non_blocking=on_gpu)
+            if on_gpu:
+                uploaded[slot] = torch_dev.Event()
+                uploaded[slot].record()
+            if layout.sub_paged:
+                # Redo vLLM's sub-paging: split K and V into [K | V] pages.
+                _, num_layers, rows, width = layout.shape
+                block, kernel = layout.tokens_per_block, layout.kernel_block_size
+                blocks = rows // block
+                pages = data.view(2, num_layers, blocks, block // kernel, kernel, width)
+                pages = pages.permute(1, 2, 3, 0, 4, 5)
+                data = pages.reshape(num_layers, blocks, 2, -1).permute(2, 0, 1, 3)
+            self._write_object(pieces, piece_ids, data.reshape(-1).view(torch.uint8))
 
     def _encode_state(self, state: RecurrentState) -> torch.Tensor:
         """Build the recurrent object's bytes on the ring's device."""
