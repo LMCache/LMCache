@@ -23,14 +23,6 @@ message GetChunkSizeResponse {
   int64 chunk_size = 1;
 }
 
-message NegotiateChunkSizeRequest {
-  int64 required_chunk_alignment = 1;
-}
-
-message NegotiateChunkSizeResponse {
-  int64 chunk_size = 1;
-}
-
 message GetExperimentalRequest {}
 
 message GetExperimentalResponse {
@@ -51,6 +43,15 @@ message PingResponse {
   bool ok = 1;
 }
 
+message PingRegisteredRequest {
+  int64 instance_id = 1;
+  string registration_type = 2;
+}
+
+message PingRegisteredResponse {
+  bool registered = 1;
+}
+
 message BlockAllocationRecord {
   string req_id = 1;
   repeated int64 new_block_ids = 2;
@@ -68,11 +69,10 @@ message ReportBlockAllocationResponse {}
 service ManagementService {
   rpc Clear(ClearRequest) returns (ClearResponse);
   rpc GetChunkSize(GetChunkSizeRequest) returns (GetChunkSizeResponse);
-  rpc NegotiateChunkSize(NegotiateChunkSizeRequest)
-      returns (NegotiateChunkSizeResponse);
   rpc GetExperimental(GetExperimentalRequest) returns (GetExperimentalResponse);
   rpc Noop(NoopRequest) returns (NoopResponse);
   rpc Ping(PingRequest) returns (PingResponse);
+  rpc PingRegistered(PingRegisteredRequest) returns (PingRegisteredResponse);
   rpc ReportBlockAllocation(ReportBlockAllocationRequest)
       returns (ReportBlockAllocationResponse);
 }

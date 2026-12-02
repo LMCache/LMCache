@@ -69,10 +69,14 @@ def serve(fault_dir: Path, server_args: list[str]) -> None:
 
     @wraps(original_prepare)
     def prepare_retrieve(
-        module: EngineDrivenTransferModule, key: IPCCacheServerKey, instance_id: int
+        module: EngineDrivenTransferModule,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        chunk_start: int = 0,
+        chunk_count: int = 0,
     ) -> PrepareRetrieveResponse:
         pause_if_armed("PREPARE_RETRIEVE", key)
-        return original_prepare(module, key, instance_id)
+        return original_prepare(module, key, instance_id, chunk_start, chunk_count)
 
     with (
         patch.object(LMCacheDrivenTransferModule, "retrieve", retrieve),
