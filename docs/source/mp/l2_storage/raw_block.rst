@@ -302,16 +302,30 @@ holds the whole index. A single entry larger than an empty checkpoint copy
 (for example with very long ``cached_positions``) only fails its store.
 
 Usage counts the stride of each stored object, in total and per
-``cache_salt`` (in-flight stores are not counted), so every eviction lowers it
-and one salt's objects never change another salt's value. Free sub-slots are
-not counted, so usage can stay below the eviction watermark while every slot
-holds some object. A store that finds no free sub-slot of its class and no
-free slot therefore fails and raises usage to the eviction watermark (the
-total, and the storing salt when it has stored objects) until an object of
-that class can be placed again, so eviction frees space for it. Checkpoint-index
-pressure (above) and this pressure raise the total and each salt's value
-independently, so the reported per-salt values need not sum to the reported
-total. Listeners receive the stride as each object's size.
+``cache_salt`` (in-flight stores and objects left in a quarantined slot are not
+counted), so every eviction lowers it and one salt's objects never change
+another salt's value. Free sub-slots are not counted, so usage can stay below
+the eviction watermark while every slot holds some object. A store that finds
+no free sub-slot of its class and no free slot therefore fails and raises usage
+to the eviction watermark until an object of that class can be placed again:
+
+- the total, which drives global eviction;
+- per salt, the salts whose eviction can free a slot: the home salts of
+  partly filled segments of other classes (else every salt with objects),
+  plus the storing salt when it has objects of the refused class. A salt
+  whose only objects sit in other salts' segments is not charged, since
+  evicting them would free nothing.
+
+While an emptied segment waits for checkpoints to release it, this pressure
+is not reported (the checkpoint frees a slot without eviction) and the
+checkpoint thread is woken. While a store is refused, the raised value is what
+``/status``, ``get_usage()`` and the per-salt quota checks see: the adapter
+interface has a single usage signal. ``report_status()`` adds
+``occupied_segment_count`` (segments holding objects: the physical occupancy),
+``parked_segment_count`` and ``slot_refused_store_count`` (stores refused for
+lack of a sub-slot or slot). Checkpoint-index pressure (above) and this
+pressure raise the total and each salt's value independently, so the reported
+per-salt values need not sum to the reported total. Listeners receive the stride as each object's size.
 
 A confirmed payload media error retires the whole slot but drops only the
 objects whose bytes overlap the failed read; the others keep serving.
