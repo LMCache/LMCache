@@ -244,6 +244,21 @@ leave that box unchecked and enter its parent proxy's name in **Proxy ID**.
 The table labels the proxy flag and parent ID separately. **Edit** retains
 the original node identity, so changing **Node Name** renames that entry.
 
+**Edit** and **Delete** use the selected row's identity. Child names can match
+a proxy or children of other proxies; the original parent remains part of the
+identity when saving or deleting a child. Editing **Proxy ID** does not move an
+existing child to another parent.
+
+Management clients can scope ``PUT`` and ``DELETE /api/nodes/{node_name}`` with
+``is_proxy=true`` for a proxy, or ``is_proxy=false&proxy_id={original_parent}``
+for a child. Incomplete or conflicting selectors return 400. Scoped requests
+return 404 when the selected target is absent and 409 when its identity is
+ambiguous. A scoped rename also rejects a name already
+used in that namespace. Omitting both selectors retains the legacy proxy-first
+lookup.
+The management table lists proxies followed by their child nodes. A child's
+**Proxy ID** identifies its parent, and **Edit** fills the child's details.
+
 The **Config** tab reads MP server configuration from ``GET /config``.
 A configuration key selects a top-level MP configuration section; an unknown
 section returns an empty object. HTTP errors, including 404, appear as failures.

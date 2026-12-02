@@ -30,6 +30,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 
 if TYPE_CHECKING:
     # First Party
@@ -247,6 +248,7 @@ class UnifiedLMCacheMPConnector:
         )
 
         self.model_name = model_config.model_path
+        self._model_revision: str | None = model_config.revision
         (
             self.tp_size,
             self.tp_rank,
@@ -519,12 +521,17 @@ class UnifiedLMCacheMPConnector:
             dist.all_reduce(tensor, op=op, group=self.pp_group)
 
     def register_kv_cache(self) -> None:
-        """Register SGLang KV tensors with the selected transfer context."""
+        """Register SGLang KV tensors, then start heartbeat before cache I/O.
+
+        SGLang constructs this connector after model warmup and final KV sizing.
+        Failed registration propagates without starting the heartbeat.
+        """
         if self._registered:
             raise RuntimeError("LMCache KV tensors are already registered")
         if not self._register_transfer_context():
             raise RuntimeError("LMCache connector closed during KV registration")
         self._registered = True
+        self._ensure_heartbeat_started()
 
     def _register_transfer_context(self) -> bool:
         """Build, register, and publish a replacement transfer context."""
@@ -592,7 +599,7 @@ class UnifiedLMCacheMPConnector:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Lazily start health checks on the first cache operation."""
+        """Start health checks once after registration or on cache I/O."""
         if self._heartbeat is not None:
             return
 
@@ -656,10 +663,12 @@ class UnifiedLMCacheMPConnector:
         end: int,
         worker_id: Optional[int],
         request_configs: Optional[dict[str, Any]] = None,
-    ) -> Any:
-        # First Party
-        from lmcache.v1.common.custom_types import IPCCacheServerKey
-
+    ) -> IPCCacheServerKey:
+        if self._model_revision:
+            request_configs = {
+                **(request_configs or {}),
+                "lmcache.tag.revision": self._model_revision,
+            }
         return IPCCacheServerKey.from_token_ids(
             model_name=self.model_name,
             world_size=self.kv_world_size,
