@@ -13,14 +13,13 @@ from typing import Callable
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import (
     L1MemoryDesc,
     L2AdapterListener,
     L2StoreResult,
 )
 from lmcache.v1.distributed.key_codec import decode_storage_key
-from lmcache.v1.distributed.l2_adapters.base import AdapterUsage
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     register_l2_adapter_type,
@@ -44,7 +43,7 @@ from lmcache.v1.platform import create_event_notifier
 logger = init_logger(__name__)
 
 _TaskResult = list[bool] | L2StoreResult | None
-_Completion = tuple[int, bool, str, list[bool] | None]
+_Completion = tuple[int, bool, str, _TaskResult]
 
 
 class RawBlockConnector(RawBlockL2Adapter):
@@ -63,7 +62,6 @@ class RawBlockConnector(RawBlockL2Adapter):
         ] = SimpleQueue()
         self._indexed_keys = dict.fromkeys(self._snapshot_indexed_object_keys())
         self._inventory_lock = Lock()
-        self._store_results: dict[int, L2StoreResult] = {}
         try:
             self._core.set_index_change_sink(self._records.put)
             self._notifier = create_event_notifier()
@@ -96,9 +94,7 @@ class RawBlockConnector(RawBlockL2Adapter):
                     continue
                 task_id, result, accessed = record
                 if isinstance(result, L2StoreResult):
-                    with self._lock:
-                        self._store_results[task_id] = result
-                    completions.append((task_id, result.is_successful(), "", None))
+                    completions.append((task_id, result.is_successful(), "", result))
                 else:
                     completions.append((task_id, True, "", result))
                 if accessed:
@@ -107,17 +103,6 @@ class RawBlockConnector(RawBlockL2Adapter):
                     except Exception:
                         logger.exception("RawBlock access notification failed")
         return completions
-
-    def next_task_id(self) -> int:
-        """Reserve a task ID for the bridge's delete path."""
-        with self._lock:
-            self._raise_if_closed_locked()
-            return self._get_next_task_id_locked()
-
-    def take_store_result(self, task_id: int) -> L2StoreResult:
-        """Return the store result with the actual number of committed bytes."""
-        with self._lock:
-            return self._store_results.pop(task_id)
 
     def submit_batch_set(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> int:
         """Queue writes using the original buffers and placement policy."""
@@ -252,93 +237,6 @@ class RawBlockConnector(RawBlockL2Adapter):
                 logger.exception("RawBlock inventory notification failed")
 
 
-class RawBlockNativeL2Adapter(NativeConnectorL2Adapter):
-    """Submit typed batches and route native completions through the bridge."""
-
-    def __init__(self, connector: RawBlockConnector) -> None:
-        self._connector = connector
-        super().__init__(connector, connector.get_memory_tags())
-
-    def _get_next_task_id(self) -> int:
-        # Delete and typed submissions share the same task ID namespace.
-        if self._stop.is_set():
-            raise RuntimeError("RawBlockNativeL2Adapter is closed")
-        return self._connector.next_task_id()
-
-    def _submit_batch(
-        self,
-        operation: str,
-        keys: list[ObjectKey],
-        submit: Callable[..., int],
-        *args: list[MemoryObj],
-    ) -> int:
-        with self._lock:
-            if self._stop.is_set():
-                raise RuntimeError("RawBlockNativeL2Adapter is closed")
-            task_id = submit(keys, *args)
-            self._pending_ops[task_id] = (operation, task_id, len(keys), None)
-        return task_id
-
-    def submit_store_task(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> int:
-        return self._submit_batch(
-            self._OP_STORE, keys, self._connector.submit_batch_set, objects
-        )
-
-    def submit_lookup_and_lock_task(
-        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-    ) -> int:
-        return self._submit_batch(
-            self._OP_LOOKUP, keys, self._connector.submit_batch_exists
-        )
-
-    def submit_load_task(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> int:
-        return self._submit_batch(
-            self._OP_LOAD, keys, self._connector.submit_batch_get, objects
-        )
-
-    def pop_completed_store_tasks(self) -> dict[int, L2StoreResult]:
-        return {
-            task_id: self._connector.take_store_result(task_id)
-            for task_id in super().pop_completed_store_tasks()
-        }
-
-    def submit_unlock(self, keys: list[ObjectKey]) -> None:
-        self._connector.submit_unlock(keys)
-
-    @property
-    def supports_global_eviction(self) -> bool:
-        return self._connector.supports_global_eviction
-
-    def get_usage(self) -> AdapterUsage:
-        return self._connector.get_usage()
-
-    def register_listener(self, listener: L2AdapterListener) -> None:
-        self._connector.register_listener(listener)
-
-    def submit_touch(self, keys: list[ObjectKey]) -> None:
-        self._connector.submit_touch(keys)
-
-    def set_backend_identity(self, name: str, shared: bool = False) -> None:
-        self._connector.set_backend_identity(name, shared)
-
-    def report_status(self) -> dict:
-        status = self._connector.report_status()
-        status["is_healthy"] = (
-            status["is_healthy"] and super().report_status()["is_healthy"]
-        )
-        with self._lock:
-            for operation, completed in (
-                (self._OP_STORE, self._completed_stores),
-                (self._OP_LOOKUP, self._completed_lookups),
-                (self._OP_LOAD, self._completed_loads),
-            ):
-                status[f"{operation}_inflight_task_count"] = sum(
-                    entry[0] == operation for entry in self._pending_ops.values()
-                )
-                status[f"completed_{operation}_task_count"] = len(completed)
-        return status
-
-
 class RawBlockNativeL2AdapterConfig(RawBlockL2AdapterConfig):
     """RawBlock configuration for the native adapter."""
 
@@ -351,7 +249,9 @@ def create_raw_block_native_l2_adapter(
         raise ValueError(f"Expected RawBlockL2AdapterConfig, got {type(config)}")
     connector = RawBlockConnector(config, l1_memory_desc)
     try:
-        return RawBlockNativeL2Adapter(connector)
+        return NativeConnectorL2Adapter(
+            connector, connector.get_memory_tags(), connector_owns_state=True
+        )
     except Exception:
         connector.close()
         raise
