@@ -15,15 +15,8 @@ import torch
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    DMAContext,
-    DMAEngine,
-    PendingSteps,
-)
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    StagingBuffer,
-    TransferStep,
-)
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.transfer_step import TransferStep
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -58,22 +51,12 @@ class NicDmaContext(DMAContext):
     """Context for objects a peer owns. Not implemented yet: a retrieve
     that uses it fails at the flush."""
 
-    def __init__(self, engine: DMAEngine, staging: StagingBuffer) -> None:
-        """
-        Args:
-            engine: Stages the objects.
-            staging: Where steps are staged.
-        """
-        super().__init__(engine, staging)
-        self._pending = PendingSteps()
-
     def run_step(self, step: TransferStep) -> None:
         """Accept the step; its kernels are not queued.
 
         Args:
             step: A step of objects a peer owns.
         """
-        self._pending.add(step)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
         """Report that the steps were not run.
@@ -82,8 +65,7 @@ class NicDmaContext(DMAContext):
             on_done: Called with False.
         """
         logger.error(
-            "Cannot retrieve: the NIC DMA engine is not implemented, so %d "
-            "steps of objects a peer owns were not run",
-            len(self._pending.drain()),
+            "Cannot retrieve: the NIC DMA engine is not implemented, so steps "
+            "of objects a peer owns were not run"
         )
         on_done(False)

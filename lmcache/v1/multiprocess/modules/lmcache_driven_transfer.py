@@ -2,7 +2,7 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Sequence
 import threading
 import time
@@ -28,7 +28,6 @@ from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_
 from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
-from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -218,73 +217,6 @@ class ContextEntry:
     has_liveness_signal: bool = False
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
-
-
-@dataclass
-class _RetrieveCompletion:
-    """Completes one retrieve once its device work is queued.
-
-    Attributes:
-        cache_context: The retrieve's cache context.
-        event_backend: Records the completion event.
-        event_bus: Publishes MP_RETRIEVE_END.
-        event: The completion event.
-        read_completion: Releases the read locks of retained_keys.
-        retained_keys: Keys whose read locks the retrieve holds.
-        session_id: The request id.
-        end_event_metadata: Static MP_RETRIEVE_END metadata.
-        expected_num_keys: Keys a complete retrieve transfers.
-        full_num_tokens: Tokens a complete retrieve reports.
-        prefetched_keys: Keys transferred so far.
-        total_bytes: Bytes transferred so far.
-        succeeded: Whether the retrieve succeeded; set by finish.
-        num_tokens: Tokens the retrieve reports; set by finish.
-    """
-
-    cache_context: BaseCacheContext
-    event_backend: EventIPCBackend
-    event_bus: EventBus
-    event: object
-    read_completion: L1WriteCompletion
-    retained_keys: list[ObjectKey]
-    session_id: str
-    end_event_metadata: dict[str, Any]
-    expected_num_keys: int
-    full_num_tokens: int
-    prefetched_keys: list[ObjectKey] = field(default_factory=list)
-    total_bytes: int = 0
-    succeeded: bool = False
-    num_tokens: int = 0
-
-    def finish(self, succeeded: bool) -> None:
-        """Record the event, release the read locks, publish the end event.
-
-        Args:
-            succeeded: Whether the blocks will hold the cached bytes.
-        """
-        self.succeeded = succeeded
-        self.event_backend.record_event(self.event, self.cache_context.stream)
-        if self.retained_keys:
-            submit_callback_to_stream(
-                self.cache_context.cupy_stream,
-                "finish_read_by_owner",
-                self.read_completion,
-            )
-        if succeeded and len(self.prefetched_keys) == self.expected_num_keys:
-            self.num_tokens = self.full_num_tokens
-        self.event_bus.publish_on_stream(
-            self.cache_context.cupy_stream,
-            Event(
-                event_type=EventType.MP_RETRIEVE_END,
-                session_id=self.session_id,
-                metadata={
-                    **self.end_event_metadata,
-                    "retrieved_count": len(self.prefetched_keys),
-                    "total_bytes": self.total_bytes,
-                    "num_tokens": self.num_tokens,
-                },
-            ),
-        )
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -1357,12 +1289,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 for group, obj_key in enumerate(unfull_obj_keys)
                 if group not in skipped_groups
             ]
-            expected_num_keys = len(unfull_retained_keys) + sum(
+            expected_retained = len(unfull_retained_keys) + sum(
                 num_chunks - skip
                 for g, skip in enumerate(group_skips)
                 if g not in skipped_groups
             )
 
+            prefetched_keys: list[ObjectKey] = []
             read_owners = self._ctx.get_read_owners(key.request_id)
             retained_keys = [
                 obj_key
@@ -1370,32 +1303,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 if group not in skipped_groups
                 for obj_key in keys[group_skips[group] :]
             ] + unfull_retained_keys
-            completion = _RetrieveCompletion(
-                cache_context=cache_context,
-                event_backend=event_backend,
-                event_bus=self._ctx.event_bus,
-                event=event,
-                # Capture every retained lock before enqueuing GPU work,
-                # including groups that a later transfer failure may leave
-                # unvisited.
-                read_completion=self._ctx.storage_manager.prepare_read_completion(
-                    retained_keys, read_owners
-                ),
-                retained_keys=retained_keys,
-                session_id=key.request_id,
-                end_event_metadata={
-                    "device": str(cache_context.device),
-                    "engine_id": instance_id,
-                    "model_name": model_name,
-                    "cache_salt": key.cache_salt,
-                    "transfer_key": transfer_key,
-                },
-                expected_num_keys=expected_num_keys,
-                full_num_tokens=num_chunks * chunk_size
-                + (key.end % chunk_size if unfull_obj_keys else 0),
+            # Capture every retained lock before enqueuing GPU work, including
+            # groups that a later transfer failure may leave unvisited.
+            read_completion = self._ctx.storage_manager.prepare_read_completion(
+                retained_keys, read_owners
             )
-            transfers_ran = True
-
+            total_bytes = 0
+            retrieve_succeeded = True
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1410,10 +1324,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
                     if not window_objs or found_keys != in_window_keys:
                         logger.error("Some keys not found during retrieve!")
-                        transfers_ran = False
+                        retrieve_succeeded = False
                         break
 
-                    completion.total_bytes += sum(mo.get_size() for mo in window_objs)
+                    total_bytes += sum(mo.get_size() for mo in window_objs)
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
                     cache_context.transfer_object_group(
@@ -1426,9 +1340,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         transfer_key=transfer_key,
                         block_ids_host=gpu_block_ids,
                     )
-                    completion.prefetched_keys.extend(in_window_keys)
-                if transfers_ran and unfull_retained_keys:
-                    completion.total_bytes += self._retrieve_unfull_chunk_objects(
+                    prefetched_keys.extend(in_window_keys)
+                if retrieve_succeeded and unfull_retained_keys:
+                    total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
                         key,
                         unfull_retained_keys,
@@ -1441,33 +1355,65 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         max(0, skip_first_n_tokens - num_chunks * chunk_size),
                         chunk_size,
                     )
-                    completion.prefetched_keys.extend(unfull_retained_keys)
+                    prefetched_keys.extend(unfull_retained_keys)
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
-                transfers_ran = False
+                retrieve_succeeded = False
             finally:
                 # The reply cannot wait for a later callback, and the read
                 # locks must be released: a flush that raises or has not
                 # reported when it returns fails the retrieve.
                 queued: list[bool] = []
                 try:
-                    dma_contexts.flush(transfers_ran, queued.append)
+                    dma_contexts.flush(retrieve_succeeded, queued.append)
                 except Exception:
                     logger.exception("Cannot flush the retrieve's DMA contexts")
                 if not queued:
                     logger.error("Retrieve failed: its DMA contexts did not report")
-                completion.finish(queued == [True])
-        if completion.succeeded:
+                retrieve_succeeded = queued == [True]
+                try:
+                    event_backend.record_event(event, cache_context.stream)
+                finally:
+                    if retained_keys:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream,
+                            "finish_read_by_owner",
+                            read_completion,
+                        )
+                num_tokens = (
+                    num_chunks * chunk_size
+                    + (key.end % chunk_size if unfull_obj_keys else 0)
+                    if retrieve_succeeded and len(prefetched_keys) == expected_retained
+                    else 0
+                )
+                self._ctx.event_bus.publish_on_stream(
+                    cache_context.cupy_stream,
+                    Event(
+                        event_type=EventType.MP_RETRIEVE_END,
+                        session_id=key.request_id,
+                        metadata={
+                            "retrieved_count": len(prefetched_keys),
+                            "device": str(cache_context.device),
+                            "engine_id": instance_id,
+                            "model_name": model_name,
+                            "cache_salt": key.cache_salt,
+                            "total_bytes": total_bytes,
+                            "num_tokens": num_tokens,
+                            "transfer_key": transfer_key,
+                        },
+                    ),
+                )
+        if retrieve_succeeded:
             ed = time.perf_counter()
             logger.info(
                 "Retrieved %d tokens in %.3f seconds",
-                completion.num_tokens,
+                num_tokens,
                 ed - st,
             )
 
         return (
             event_backend.export_event(event, cache_context.device),
-            completion.succeeded,
+            retrieve_succeeded,
         )
 
     def _publish_token_bindings(

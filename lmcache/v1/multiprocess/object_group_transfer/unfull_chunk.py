@@ -242,7 +242,7 @@ def transfer_unfull_chunk(
             retrieve outside retrieve_dma_contexts.
 
     Notes:
-        Always staged, by the engine memory_obj selects.
+        Always staged, by the engine ``memory_obj`` selects.
     """
     is_h2d = direction == lmcache_native.TransferDirection.H2D
     engine = select_engine(memory_obj)
@@ -274,13 +274,7 @@ def transfer_unfull_chunk(
         run_step(
             engine,
             cache_context,
-            TransferStep(
-                [memory_obj],
-                block_ids_gpu,
-                staging_regions,
-                launch_kernels,
-                spans_slots=True,
-            ),
+            TransferStep([memory_obj], block_ids_gpu, staging_regions, launch_kernels),
         )
         return
     launch_kernels(cache_context, block_ids_gpu)

@@ -187,7 +187,8 @@ def test_a_callback_after_the_retrieve_completed_changes_nothing(harness) -> Non
 
 def test_an_error_while_completing_a_retrieve_reaches_the_caller(harness) -> None:
     """Recording the completion event fails: the retrieve does not report
-    success."""
+    success, and its read locks are still released."""
     harness.state.record_error = RuntimeError("record failed")
     with pytest.raises(RuntimeError, match="record failed"):
         harness.retrieve()
+    assert harness.order.count("finish_read_by_owner") == 1

@@ -6,7 +6,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 """
 
 # Standard
-from typing import Callable, Sequence
+from typing import Callable, Protocol, Sequence
 import enum
 
 # Third Party
@@ -18,10 +18,7 @@ from lmcache.v1.memory_management import (
     GDSMemoryObject,
     MemoryObj,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    DMAContext,
-    DMAEngine,
-)
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
     NicDmaContext,
@@ -45,7 +42,8 @@ class TransferEngine(enum.Enum):
     NVME_DMA = "nvme_dma"
     """Storage-backed object: a file read or write against GPU memory."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory."""
+    """Object a peer owns: a transfer-channel read into GPU memory. Not
+    implemented yet."""
 
 
 def select_engine(memory_obj: MemoryObj) -> TransferEngine:
@@ -62,6 +60,29 @@ def select_engine(memory_obj: MemoryObj) -> TransferEngine:
     if isinstance(memory_obj, BorrowedMemoryObj):
         return TransferEngine.NIC_DMA
     return TransferEngine.GPU_DMA
+
+
+class DMAEngine(Protocol):
+    """What every transfer engine implements.
+
+    An engine only moves bytes between objects and staging regions; it
+    knows nothing about chunks, block ids or kernels.
+    """
+
+    def stage(
+        self,
+        memory_objs: Sequence[MemoryObj],
+        buffers: Sequence[torch.Tensor],
+        direction: "lmcache_native.TransferDirection",
+    ) -> None:
+        """Move objects to or from their staging regions.
+
+        Args:
+            memory_objs: Objects of this engine's type.
+            buffers: One staging region per object.
+            direction: H2D fills the regions, D2H fills the objects.
+        """
+        ...
 
 
 _ENGINES: dict[TransferEngine, DMAEngine] = {

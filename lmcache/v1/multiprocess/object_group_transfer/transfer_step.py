@@ -53,16 +53,12 @@ class TransferStep:
         block_ids: Block ids for the kernels.
         staging_regions: staging -> one region per object.
         launch_kernels: (staging, block_ids) -> queues the kernels.
-        skipped_chunks: Leading chunks the kernels skip.
-        spans_slots: The object may run past its slot.
     """
 
     memory_objs: Sequence[MemoryObj]
     block_ids: list[torch.Tensor]
     staging_regions: Callable[[StagingBuffer], list[torch.Tensor]]
     launch_kernels: Callable[[StagingBuffer, list[torch.Tensor]], None]
-    skipped_chunks: int = 0
-    spans_slots: bool = False
 
 
 class RetrieveDMAContexts:

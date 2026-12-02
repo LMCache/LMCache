@@ -9,8 +9,8 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
 | `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, `stage`, which calls the engine; `run_step`, which gives a retrieve step to the engine's context (`DMA_CONTEXT_FACTORIES`) |
-| `dma_context.py` | the `DMAEngine` protocol; `DMAContext`, which runs one engine's retrieve steps (`run_step`, `flush`), and `PendingSteps` for a context that defers them |
+| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol and `stage`, which calls the engine; `run_step`, which gives a retrieve step to the engine's context (`DMA_CONTEXT_FACTORIES`) |
+| `dma_context.py` | `DMAContext`, which runs one engine's retrieve steps (`run_step`, `flush`) |
 | `transfer_step.py` | `TransferStep` (one retrieve step), the `StagingBuffer` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
@@ -82,7 +82,7 @@ class DMAContext:                    # the on-stream default
 | Engine | When its bytes are in the staging | Its context |
 |---|---|---|
 | GPU DMA, NVMe DMA (on-stream) | The copy is queued on the context's stream, which orders the kernels after it. | `DMAContext` as it is: staged and launched in `run_step`, as before. |
-| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: `run_step` keeps the step (`PendingSteps`, which gives it its own copy of the block ids), and `flush` is where one batched read and the kernels will be submitted. The engine is not implemented yet, so `flush` calls `on_done(False)`. |
+| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: `run_step` queues nothing, and `flush` is where one batched read and the kernels will be submitted. The engine is not implemented yet, so `flush` calls `on_done(False)`. |
 
 `engines.DMA_CONTEXT_FACTORIES` maps each `TransferEngine` to what makes its
 context; it is the only place that pairs an engine with its behaviour. A new
@@ -106,12 +106,11 @@ that engine's first step with the cache context as its staging.
 |---|---|
 | ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `flush` returns. |
 | has a step of objects a peer owns | the same; `NicDmaContext.flush` reports False, so `on_done(False)` |
-| had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now; the kept steps are dropped with the contexts |
+| had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now |
 
 A context that defers takes a completion callback and knows nothing about
-requests or responses. It calls `on_done` once, on the thread that called
-`flush`, so `RetrieveDMAContexts.flush` needs no lock. A failure is
-`on_done(False)`.
+requests or responses. It calls `on_done` once, possibly after `flush`
+returned; a failure is `on_done(False)`.
 
 The retrieve reaches `run_step` through a context variable and not as an
 argument: a transfer runs as the cache context's `transfer_object_group`
@@ -126,17 +125,16 @@ after them, on the stream, with an on-stream engine.
 **The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
 either kind. Its transfers run inside `retrieve_dma_contexts()`, and the code
 that completes a retrieve (record the completion event, queue the read-lock
-release, publish `MP_RETRIEVE_END`) is one method,
-`_RetrieveCompletion.finish(succeeded)`.
+release, publish `MP_RETRIEVE_END`) runs once, in its `finally` block, right
+after `dma_contexts.flush` returned, with the result the flush reported.
 
-The handler calls `finish` exactly once, after `dma_contexts.flush` returned
-and before it replies, with the result the flush reported. If a context's
-`flush` raises, or the flush has not reported when it returns, the result is
-False, so the read locks are always released; a callback that arrives later
-has no effect. An error inside `finish` reaches the caller.
+The handler cannot wait for a later callback yet. If a context's `flush`
+raises, or the flush has not reported when it returns, the retrieve fails;
+a callback that arrives later has no effect. The read locks are released
+even if recording the completion event raises.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
-object fails (`finish(False)`: no tokens reported, read locks released, the
+object fails (no tokens reported, read locks released, the
 handler returns False). It failed before too, with `NotImplementedError`.
 Every `on_done` therefore runs before `dma_contexts.flush` returns today. A
 handler that waits for a later callback before it replies is a follow-up;
@@ -388,9 +386,8 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
 - `tests/v1/multiprocess/test_transfer_engines.py`: object type to engine,
   the split into runs (including missing entries), the routing of each
   run with its chunk range, the unimplemented NIC engine, and `run_step`:
-  an on-stream step is staged then launched, an off-stream step goes to
-  its engine with its own copy of the block ids, and `flush` reports
-  each case (CPU only).
+  an on-stream step is staged then launched, an off-stream step reaches
+  its context at the flush, and `flush` reports each case (CPU only).
 - `tests/v1/multiprocess/test_lmcache_driven_off_stream_steps.py`: the
   handler completes a retrieve once, with False and no tokens, when a
   context fails at the flush or the step has no engine (CPU only).

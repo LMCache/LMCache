@@ -21,12 +21,9 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     engines,
     transfer_kv_per_object_group,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    DMAContext,
-    DMAEngine,
-    PendingSteps,
-)
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    DMAEngine,
     TransferEngine,
     run_step,
     select_engine,
@@ -110,13 +107,13 @@ class _OffStreamEngine:
         class _Context(DMAContext):
             def __init__(self) -> None:
                 super().__init__(engine, staging)
-                self._pending = PendingSteps()
+                self._steps: list[TransferStep] = []
 
             def run_step(self, step: TransferStep) -> None:
-                self._pending.add(step)
+                self._steps.append(step)
 
             def flush(self, on_done) -> None:
-                submitted.append((staging, self._pending.drain(), on_done))
+                submitted.append((staging, self._steps, on_done))
 
         return _Context()
 
@@ -214,53 +211,6 @@ def test_a_retrieve_is_queued_once_after_every_context_reported(
     assert len(steps) == 2 and done == []
     on_done(False)
     assert done == [False]
-
-
-def _handed_off(block_ids: list[torch.Tensor]) -> TransferStep:
-    return TransferStep(
-        [_peer()], block_ids, lambda staging: [], lambda staging, ids: None
-    )
-
-
-def _submitted_steps(nic_engine: _OffStreamEngine) -> list[TransferStep]:
-    return [step for _, steps, _ in nic_engine.submitted for step in steps]
-
-
-def test_steps_of_one_staging_share_one_copy_of_the_block_ids(nic_engine):
-    """Batches of one staging pass the same block ids: copied once, and
-    restaging the buffer does not reach the copy."""
-    buffer = torch.arange(8)
-    staged_ids = [buffer[:4], buffer[4:]]
-    with retrieve_dma_contexts() as dma_contexts:
-        run_step(NIC, MagicMock(), _handed_off(staged_ids))
-        run_step(NIC, MagicMock(), _handed_off(staged_ids))
-        buffer.fill_(-1)
-        dma_contexts.flush(True, lambda result: None)
-    first, second = _submitted_steps(nic_engine)
-    assert first.block_ids is second.block_ids
-    assert first.block_ids is not staged_ids
-    assert [ids.tolist() for ids in first.block_ids] == [[0, 1, 2, 3], [4, 5, 6, 7]]
-
-
-def test_a_restaged_buffer_gets_its_own_copy_of_the_block_ids(nic_engine):
-    """A restaged buffer and a new retrieve each get a fresh copy; earlier
-    steps keep theirs."""
-    buffer = torch.arange(4)
-    first_staging = [buffer[:]]
-    with retrieve_dma_contexts() as dma_contexts:
-        run_step(NIC, MagicMock(), _handed_off(first_staging))
-        buffer.add_(10)
-        run_step(NIC, MagicMock(), _handed_off([buffer[:]]))
-        dma_contexts.flush(True, lambda result: None)
-    with retrieve_dma_contexts() as dma_contexts:
-        buffer.add_(10)
-        run_step(NIC, MagicMock(), _handed_off(first_staging))
-        dma_contexts.flush(True, lambda result: None)
-    assert [step.block_ids[0].tolist() for step in _submitted_steps(nic_engine)] == [
-        [0, 1, 2, 3],
-        [10, 11, 12, 13],
-        [20, 21, 22, 23],
-    ]
 
 
 @pytest.mark.parametrize(

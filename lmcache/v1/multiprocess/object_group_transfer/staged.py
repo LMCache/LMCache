@@ -352,13 +352,7 @@ def _batch_step(
             staging,
         )
 
-    return TransferStep(
-        memory_objs,
-        block_ids_gpu,
-        staging_regions,
-        launch_kernels,
-        skipped_chunks=first,
-    )
+    return TransferStep(memory_objs, block_ids_gpu, staging_regions, launch_kernels)
 
 
 def run_staged_loop(
