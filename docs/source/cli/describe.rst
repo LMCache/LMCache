@@ -122,6 +122,13 @@ service, reading only the engine's own HTTP endpoints (``/v1/models``,
    Max context (tokens):   131072
    Status:                 OK
    Running requests:       3
+   -------- Cache hits (since engine start) ---------
+   Prefix cache queries (tokens):                1088
+   Prefix cache hits (tokens):                    512
+   Prefix cache hit rate (%):                   47.10
+   External cache queries (tokens):               576
+   External cache hits (tokens):                  544
+   External cache hit rate (%):                 94.40
    ==================================================
 
 The output shows:
@@ -132,9 +139,20 @@ The output shows:
 - **Running requests** — in-flight requests, summed from the
   ``vllm:num_requests_running`` metric. Shows ``N/A`` if metrics are disabled
   or unreachable.
+- **Cache hits** — token counts and hit rates since the engine started, read
+  from the engine's ``/metrics`` and summed over all series. *Prefix cache* is
+  vLLM's own GPU prefix cache. *External cache* is the KV connector (LMCache);
+  vLLM asks it only about the tokens its prefix cache missed. Without a KV
+  connector the external counts stay at ``0``. A rate shows ``N/A`` until its
+  cache has been queried, and every row shows ``N/A`` if ``/metrics`` is
+  unavailable. In ``--format json`` output, this is the ``cache_hits`` object.
 
 Only the ``/v1/models`` fetch is required: if ``/health`` or ``/metrics`` is
 unavailable the command still reports what it can rather than failing.
+``/metrics`` is optional for both targets, so it gets a 2-second timeout. The
+timeout bounds inactivity (connecting and each read): a ``/metrics`` that hangs
+delays the report by about 2 seconds, but one that keeps sending data slowly
+can take longer.
 
 .. code-block:: bash
 
@@ -148,7 +166,15 @@ unavailable the command still reports what it can rather than failing.
        "model": "meta-llama/Llama-3.1-8B-Instruct",
        "max_context": 131072,
        "status": "OK",
-       "running_requests": 3
+       "running_requests": 3,
+       "cache_hits": {
+         "prefix_cache_query_tokens": 1088,
+         "prefix_cache_hit_tokens": 512,
+         "prefix_cache_hit_rate": 47.1,
+         "external_cache_query_tokens": 576,
+         "external_cache_hit_tokens": 544,
+         "external_cache_hit_rate": 94.4
+       }
      }
    }
 

@@ -149,17 +149,43 @@ defers GPU KV registration until its startup-ready callback and starts the
 heartbeat after successful registration, before accepting requests. Older vLLM
 warns, registers immediately, and retains lazy heartbeat startup on the first
 cache operation.
-SGLang starts on the first cache operation, while ATOM starts after successful
-KV-cache registration. The registration grace still covers clients that start
-heartbeats lazily and interrupted registration/ACK exchanges. Each adapter starts
+SGLang and ATOM start after successful KV-cache registration. SGLang constructs
+its connector after model warmup and final KV sizing, so no first cache operation
+is required to keep an idle worker live. The registration grace still covers
+clients that start heartbeats lazily and interrupted registration/ACK exchanges.
+Each adapter starts
 its heartbeat healthy, so initial work is not gated.
 A live worker then pings every interval, refreshing its server-side `last_seen`,
-so it is never reaped while alive. The recover callback re-registers only on a
-genuine recovery edge (Section 6.2). vLLM and SGLang report or return failed
-placeholders for cache work dropped while unhealthy, so their schedulers can
+so it is never reaped while alive. The recover callback re-registers after an
+outage or, for vLLM, a missing registration (Section 6.2). vLLM and SGLang report
+or return failed placeholders for cache work dropped while unhealthy, so their schedulers can
 recompute instead of hanging.
 
 ### 6.2 Recovery after a reap
+
+vLLM workers use `ping_registered(instance_id, registration_type)` after
+registration. It refreshes the same liveness targets as PING, but reports
+whether the selected primary KV registration exists. Transfer-module factories
+contribute registration RPC names and owners through `ModuleBuildContext`.
+The check and refresh share the owner's registry lock. Ordinary PING and
+other adapters keep their existing behavior.
+
+| Probe result | Worker behavior |
+|---|---|
+| `True` | Registration exists. Recover first if the worker was unhealthy. |
+| `False` | Server answered but registration is missing. Clear health, then recover. |
+| No response / RPC failure | Keep health cleared and retry on a later heartbeat. |
+
+Recovery reuses the existing chunk-size check and ACK-before-publish context
+replacement. Failure leaves the worker unhealthy and retries on the next
+reachable probe. During sleep, the worker uses ordinary PING and recovery
+respects `unregister_kv_caches()` until `restore_kv_caches()` re-backs the KV.
+The primary probe does not detect independent loss of optional QStore state.
+After a registration probe RPC failure, the worker checks `get_experimental`.
+If the server responds without advertising `ping_registered`, the worker uses
+ordinary PING for that heartbeat. This lets an upgraded worker use a server
+that still supports the ordinary PING payload. Ordinary PING refreshes
+liveness without checking for a missing registration.
 
 ```
 T0        outage begins; pings time out -> health_event cleared, traffic stops
@@ -172,6 +198,12 @@ T1        recover callback re-registers (id absent -> fresh context) before
 
 A shorter outage hits the NOOP register path, which refreshes `last_seen` and
 builds nothing — the server never asks a worker to re-register.
+
+A paused worker can also miss its reap window without observing a failed PING.
+After it resumes, ordinary PING still succeeds, and the worker may send cache
+requests before its next heartbeat. Once the registration-aware probe returns
+`False`, the heartbeat clears health and gates new cache work until
+re-registration succeeds.
 
 ### 6.3 Shutdown
 
