@@ -27,6 +27,9 @@ class _Buf:
     def __init__(self, data: bytes) -> None:
         self._data = bytearray(data)
 
+    def get_size(self) -> int:
+        return len(self._data)
+
     @property
     def byte_array(self) -> memoryview:
         return memoryview(self._data)
@@ -36,17 +39,14 @@ def _key(i: int) -> ObjectKey:
     return ObjectKey(chunk_hash=i.to_bytes(32, "little"), model_name="m", kv_rank=0)
 
 
-def _install(crash_op: str, crash_at: int) -> None:
+def _install(crash_op: str, crash_at: int, mode: str) -> None:
     """Crash on the Nth logical filesystem call of one kind.
 
-    The adapter goes through ``aiofiles`` for every store/delete operation, so
-    patching those coroutine wrappers counts one call per operation rather than
-    counting the ``os`` call a wrapper happens to make internally.
+    Store now runs its path/exists/open/replace calls on the adapter's executor
+    thread through ``os``; delete still goes through the ``aiofiles`` coroutine
+    wrappers. Patch the family the mode actually uses so one call still counts
+    as one operation, not as the ``os`` call a wrapper happens to make.
     """
-
-    # Third Party
-    import aiofiles
-    import aiofiles.os
 
     counter = 0
 
@@ -59,6 +59,16 @@ def _install(crash_op: str, crash_at: int) -> None:
             return fn(*args, **kwargs)
 
         return inner
+
+    if mode == "store":
+        os.path.exists = wrap("exists", os.path.exists)
+        os.open = wrap("open", os.open)
+        os.replace = wrap("replace", os.replace)
+        return
+
+    # Third Party
+    import aiofiles
+    import aiofiles.os
 
     aiofiles.os.path.exists = wrap("exists", aiofiles.os.path.exists)
     aiofiles.open = wrap("open", aiofiles.open)
@@ -85,10 +95,10 @@ def main() -> int:
         )
         while task not in adp.pop_completed_store_tasks():
             time.sleep(0.002)
-        _install(args.crash_op, args.crash_at)
+        _install(args.crash_op, args.crash_at, args.mode)
         adp.delete(keys)
     else:
-        _install(args.crash_op, args.crash_at)
+        _install(args.crash_op, args.crash_at, args.mode)
         task = adp.submit_store_task(
             keys, cast("list[MemoryObj]", [_Buf(PAYLOAD) for _ in keys])
         )
