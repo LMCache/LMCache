@@ -2,6 +2,7 @@
 """Compare Kimi-Linear TP=2 completions from local APC and LMCache."""
 
 # Standard
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -15,6 +16,7 @@ from prometheus_client.samples import Sample
 import requests
 
 _REQUEST_SUCCESS_METRIC = "vllm:request_success_total"
+_METRICS_WAIT_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -48,23 +50,44 @@ def _metric_counter(
     return int(sum(sample.value for sample in samples))
 
 
+def _metric_poll_timeouts() -> Iterator[float]:
+    """Yield the remaining scrape timeout for each poll, spaced one second apart."""
+    deadline = time.monotonic() + _METRICS_WAIT_SECONDS
+    while (remaining := deadline - time.monotonic()) > 0:
+        yield remaining
+        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
+
+
 def _wait_for_request_metrics(
     session: requests.Session, url: str, completed_before: int
 ) -> None:
     """Wait for the completion submitted after completed_before was measured."""
-    wait_seconds = 10
-    deadline = time.monotonic() + wait_seconds
     completed = completed_before
-    while (remaining := deadline - time.monotonic()) > 0:
+    for timeout in _metric_poll_timeouts():
         completed = _metric_counter(
-            session, url, _REQUEST_SUCCESS_METRIC, timeout=remaining
+            session, url, _REQUEST_SUCCESS_METRIC, timeout=timeout
         )
         if completed > completed_before:
             return
-        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
     raise ValueError(
-        f"Timed out waiting for vLLM request metrics after {wait_seconds}s: "
+        f"Timed out waiting for vLLM request metrics after {_METRICS_WAIT_SECONDS}s: "
         f"expected {completed_before + 1} completed requests, observed {completed}"
+    )
+
+
+def _wait_for_restore_workers(session: requests.Session, url: str) -> set[str]:
+    """Wait until at least two different workers report positive chunk loads."""
+    workers: set[str] = set()
+    for timeout in _metric_poll_timeouts():
+        samples = _metric_samples(
+            session, url, "lmcache_mp_num_chunks_loaded_total", timeout=timeout
+        )
+        workers = {sample.labels["worker_id"] for sample in samples if sample.value > 0}
+        if len(workers) >= 2:
+            return workers
+    raise ValueError(
+        f"Timed out waiting for LMCache worker metrics after {_METRICS_WAIT_SECONDS}s: "
+        f"expected 2 workers with positive chunk loads, observed {sorted(workers)}"
     )
 
 
@@ -152,20 +175,15 @@ def main() -> None:
         if reset.json()["success"] is not True:
             raise ValueError("GPU prefix-cache reset failed")
         restored = _complete(session, vllm, request, output / "lmcache.json", timeout)
+        if not (cold.prompt_tokens == apc.prompt_tokens == restored.prompt_tokens):
+            raise ValueError("Prompt lengths differ")
+        if restored.apc_counter != apc.apc_counter:
+            raise ValueError("LMCache replay must complete without GPU APC hits")
         # LMCache publishes its worker counters through a separate event bus.
-        time.sleep(1)
-        samples = _metric_samples(
-            session, lmcache, "lmcache_mp_num_chunks_loaded_total"
-        )
-
-    if not (cold.prompt_tokens == apc.prompt_tokens == restored.prompt_tokens):
-        raise ValueError("Prompt lengths differ")
-    if restored.apc_counter != apc.apc_counter:
-        raise ValueError("LMCache replay must complete without GPU APC hits")
+        workers = _wait_for_restore_workers(session, lmcache)
 
     # Worker counters count objects across KV groups. The log reports the
     # logical prefix length for each of the two retrieves.
-    workers = {sample.labels["worker_id"] for sample in samples if sample.value > 0}
     all_retrieves = retrieve_pattern.findall(log.read_text())
     retrieved = [int(n) for n in all_retrieves[len(retrieves_before) :]]
     if len(workers) != 2 or retrieved != [expected, expected]:
