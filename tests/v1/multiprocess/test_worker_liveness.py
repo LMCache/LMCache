@@ -22,6 +22,7 @@ import zmq
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
 from lmcache.v1.distributed.api import (
@@ -53,6 +54,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.errors import MPRequestError
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 
@@ -263,11 +265,11 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     module = _bare_non_gpu_module()
     old = time.monotonic() - 1000.0
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, True
+        MagicMock(), "m", 1, 256, old, True, worker_set_id="p1"
     )
     module._strategies[1] = MagicMock()
     module._engine_driven_contexts[2] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, False
+        MagicMock(), "m", 1, 256, old, False, worker_set_id="p1"
     )
     module._strategies[2] = MagicMock()
 
@@ -276,6 +278,7 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     assert reaped == [1]
     assert 1 not in module._strategies  # strategy popped with the entry
     assert 2 in module._strategies  # never-pinged survives on grace
+    assert module.list_worker_sets() == ["p1"]
 
 
 def test_non_gpu_resolve_for_transfer_refreshes_and_raises() -> None:
@@ -392,6 +395,52 @@ def test_registration_probe_detects_reaped_context_on_live_server(
     finally:
         client.close()
         server.close()
+        engine.close()
+
+
+def test_worker_set_cleanup_preserves_other_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = EngineDrivenTransferModule(
+        MagicMock(shm_pool_info={"shm_name": "", "pool_size": 0}, null_block_id=0)
+    )
+    registration = "register_kv_cache_engine_driven_context"
+    management = ManagementModule(
+        engine.context, registration_targets={registration: engine}
+    )
+    config = MPServerConfig(transport="grpc", host="127.0.0.1", port=0)
+    server: Any = create_request_server([engine, management], config)
+    server.start()
+    client = RequestClientFactory.create(
+        f"grpc://127.0.0.1:{server.bound_port}", context=zmq.Context.instance()
+    )
+    workers = []
+    caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
+    try:
+        for instance_id, set_id in ((1, "p1"), (2, "p1"), (3, "p2"), (4, "")):
+            monkeypatch.setenv("LMCACHE_WORKER_SET_ID", set_id)
+            worker = EngineDrivenTransferContext(instance_id, client)
+            workers.append(worker)
+            worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
+
+        assert client.list_worker_sets().result(5) == ["p1", "p2"]
+        unregister = client.unregister_kv_cache_engine_driven_context
+        with pytest.raises(MPRequestError, match="Specify exactly one"):
+            unregister(instance_id=3, worker_set_id="p1").result(5)
+        assert client.list_worker_sets().result(5) == ["p1", "p2"]
+
+        unregister(worker_set_id="p1").result(5)
+        unregister(worker_set_id="p1").result(5)
+        assert client.list_worker_sets().result(5) == ["p2"]
+        assert [
+            client.ping_registered(i, registration).result(5) for i in (1, 2, 3, 4)
+        ] == [False, False, True, True]
+    finally:
+        for worker in workers:
+            worker.close()
+        client.close()
+        server.close()
+        management.close()
         engine.close()
 
 

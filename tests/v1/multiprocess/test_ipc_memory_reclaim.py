@@ -57,6 +57,7 @@ def _register(
     instance_id: int,
     model: str = "m",
     age_s: float = 0.0,
+    worker_set_id: str | None = None,
 ) -> MagicMock:
     """Register an instance via the public API; return its cache context.
 
@@ -90,6 +91,7 @@ def _register(
             layout_hints=MagicMock(name="layout_hints"),
             engine_group_infos=[],
             event_profile=None,
+            worker_set_id=worker_set_id,
         )
     finally:
         if age_s:
@@ -110,6 +112,23 @@ def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:
     ctx.close.assert_called_once()
     assert dev.calls == ["empty_cache", "ipc_collect"]
     assert module.context_entries_snapshot() == {}
+
+
+def test_unregister_worker_set_reclaims_only_matching_contexts(monkeypatch) -> None:
+    dev = _FakeTorchDev()
+    monkeypatch.setattr(gpu_mod, "torch_dev", dev)
+    module = _module(monkeypatch)
+    first = _register(module, monkeypatch, 1, worker_set_id="p1")
+    second = _register(module, monkeypatch, 2, worker_set_id="p1")
+    other = _register(module, monkeypatch, 3, worker_set_id="p2")
+
+    module.unregister_kv_cache(worker_set_id="p1")
+
+    first.close.assert_called_once()
+    second.close.assert_called_once()
+    other.close.assert_not_called()
+    assert dev.calls == ["empty_cache", "ipc_collect"]
+    assert set(module.context_entries_snapshot()) == {3}
 
 
 def test_unregister_unknown_instance_does_not_reclaim(monkeypatch) -> None:

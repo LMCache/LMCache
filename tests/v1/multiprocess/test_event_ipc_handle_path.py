@@ -15,6 +15,7 @@ import torch
 
 # First Party
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
+from lmcache.v1.transport.rpc import get_rpc_spec
 
 
 class _FakeEventBackend:
@@ -147,7 +148,9 @@ def test_worker_exports_events_through_platform_backend(
         1.0,
         lmcache_chunk_tokens=256,
     )
-    assert client.register_kv_cache.call_args.args[8] == 256
+    call = client.register_kv_cache.call_args
+    signature = get_rpc_spec("register_kv_cache").signature
+    assert signature.bind(*call.args, **call.kwargs).arguments["chunk_size"] == 256
     unregister_future = context.unregister()
     stream = MagicMock(name="current_stream")
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: stream)
