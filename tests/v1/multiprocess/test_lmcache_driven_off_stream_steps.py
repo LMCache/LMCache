@@ -44,7 +44,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     order: list[Any] = []
     ended: list[dict] = []
     handed_off: list[TransferStep] = []
-    state = SimpleNamespace(engine=None)
+    state = SimpleNamespace(engine=None, record_error=None)
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", _NoopDispatcher)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda c, b: b)
     monkeypatch.setattr(transfer.torch_dev, "device", lambda d: nullcontext())
@@ -72,6 +72,8 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     record = backend.record_event
 
     def record_event(event: object, stream: object) -> None:
+        if state.record_error is not None:
+            raise state.record_error
         order.append("record")
         record(event, stream)
 
@@ -181,3 +183,11 @@ def test_a_callback_after_the_retrieve_completed_changes_nothing(harness) -> Non
     completed = list(harness.order)
     _SilentContext.late[0](True)
     assert harness.order == completed
+
+
+def test_an_error_while_completing_a_retrieve_reaches_the_caller(harness) -> None:
+    """Recording the completion event fails: the retrieve does not report
+    success."""
+    harness.state.record_error = RuntimeError("record failed")
+    with pytest.raises(RuntimeError, match="record failed"):
+        harness.retrieve()

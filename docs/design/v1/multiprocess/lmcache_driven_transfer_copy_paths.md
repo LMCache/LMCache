@@ -127,14 +127,13 @@ after them, on the stream, with an on-stream engine.
 either kind. Its transfers run inside `retrieve_dma_contexts()`, and the code
 that completes a retrieve (record the completion event, queue the read-lock
 release, publish `MP_RETRIEVE_END`) is one method,
-`_RetrieveCompletion.finish(succeeded)`, which it passes to
-`dma_contexts.flush`.
+`_RetrieveCompletion.finish(succeeded)`.
 
-The handler completes every retrieve exactly once before it replies. If a
-context's `flush` raises, or a context has not called back when
-`dma_contexts.flush` returns, the handler calls `finish(False)` itself, so the
-read locks are always released; a callback that arrives after that has no
-effect.
+The handler calls `finish` exactly once, after `dma_contexts.flush` returned
+and before it replies, with the result the flush reported. If a context's
+`flush` raises, or the flush has not reported when it returns, the result is
+False, so the read locks are always released; a callback that arrives later
+has no effect. An error inside `finish` reaches the caller.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
 object fails (`finish(False)`: no tokens reported, read locks released, the
