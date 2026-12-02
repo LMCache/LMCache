@@ -44,6 +44,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.l2_adapters import raw_block_l2_adapter
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2AdapterConfig,
@@ -1478,9 +1479,17 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
 )
 @pytest.mark.parametrize("enabled", [False, True])
 def test_engine_registration_reports_oversized_raw_block_group(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, enabled: bool
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
 ) -> None:
     """Warn about the offending group before any store, while accepting registration."""
+    # LMCache loggers do not propagate, so caplog's handler is attached directly.
+    adapter_logger = raw_block_l2_adapter.logger
+    monkeypatch.setattr(
+        adapter_logger, "handlers", [*adapter_logger.handlers, caplog.handler]
+    )
     slot_bytes = RAW_BLOCK_CI_SLOT_BYTES
     meta_bytes = RAW_BLOCK_CI_META_TOTAL_BYTES
     path = make_raw_block_file(tmp_path, meta_bytes + 2 * slot_bytes)
