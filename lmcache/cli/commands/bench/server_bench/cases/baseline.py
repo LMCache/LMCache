@@ -16,9 +16,17 @@ import time
 from lmcache.cli.commands.bench.server_bench.cases.base import BenchResult
 from lmcache.cli.commands.bench.server_bench.client import (
     LookupResult,
+    RequestContext,
     ServerBenchClient,
     TransferResult,
 )
+
+# A STORE reply can arrive before the stored objects are visible to lookups
+# (lmcache_driven mode commits them with a later stream callback). A warm
+# LOOKUP that fully misses, or hits only a prefix, right after a successful cold
+# STORE is retried for at most this long before it is accepted as a real one.
+_VISIBILITY_RETRY_INTERVAL_S = 0.01
+_VISIBILITY_RETRY_BUDGET_S = 0.5
 
 
 def _lookup_succeeded(outcome: _RequestOutcome | None) -> bool:
@@ -33,6 +41,21 @@ def _transfer_succeeded(transfer: TransferResult | None) -> bool:
     )
 
 
+def _not_yet_visible(lookup: LookupResult) -> bool:
+    """Whether a warm LOOKUP may still be racing the cold STORE: nothing found,
+    or only a prefix found."""
+    return lookup.is_full_miss or lookup.is_partial_hit
+
+
+def _stored_new_chunks(outcome: _RequestOutcome | None) -> bool:
+    """Return whether a cold request stored chunks the warm one must find."""
+    return (
+        outcome is not None
+        and outcome.store is not None
+        and _transfer_succeeded(outcome.store)
+    )
+
+
 @dataclass(frozen=True)
 class _RequestOutcome:
     """Outcome of one cold or warm request."""
@@ -41,6 +64,7 @@ class _RequestOutcome:
     checksums: dict[int, list[str]] | None = None
     retrieve: TransferResult | None = None
     store: TransferResult | None = None
+    server_checksum_match: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +73,7 @@ class BaselineBenchCase:
 
     sequence_count: int | None
     interval_seconds: float
+    num_tokens: int = field(default=512, kw_only=True)
     sequence_id_offset: int = 0
     sequence_id_stride: int = 1
     stop: threading.Event | None = field(default=None, compare=False)
@@ -120,7 +145,13 @@ class BaselineBenchCase:
 
         time.sleep(self.interval_seconds)
 
-        warm_outcome = self._execute_request(client, sequence_id, "warm")
+        warm_outcome = self._execute_request(
+            client,
+            sequence_id,
+            "warm",
+            expect_visible=_stored_new_chunks(cold_outcome),
+            log=log,
+        )
         self._record_request_latencies(result, "warm", warm_outcome)
 
         result.completed_runs += 1
@@ -177,6 +208,11 @@ class BaselineBenchCase:
         warm_outcome: _RequestOutcome | None,
         log: Callable[[str], None],
     ) -> None:
+        for kind, outcome in (("cold", cold_outcome), ("warm", warm_outcome)):
+            if outcome is not None and outcome.server_checksum_match is not None:
+                result.record_check(
+                    f"{kind}.server_checksum_match", outcome.server_checksum_match
+                )
         cold_checksums = cold_outcome.checksums if cold_outcome else None
         warm_checksums = warm_outcome.checksums if warm_outcome else None
         if not cold_checksums or not warm_checksums:
@@ -206,65 +242,137 @@ class BaselineBenchCase:
                     )
                 )
 
-    @staticmethod
     def _execute_request(
+        self,
         client: ServerBenchClient,
         sequence_id: int,
         request_kind: Literal["cold", "warm"],
+        expect_visible: bool = False,
+        log: Callable[[str], None] | None = None,
     ) -> _RequestOutcome | None:
+        # First Party
+        from lmcache.cli.commands.bench.server_bench.helpers import _build_token_ids
+
         request = client.create_request(
             sequence_id,
             request_id="req-%d-%s" % (sequence_id, request_kind),
             request_kind=request_kind,
+            token_ids=_build_token_ids(sequence_id, self.num_tokens),
         )
         if request is None:
             return None
 
-        lookup = client.lookup(request)
-        if not lookup.succeeded:
-            return _RequestOutcome(lookup=lookup)
+        try:
+            lookup = client.lookup(request)
+            if expect_visible:
+                lookup = self._retry_until_visible(client, request, lookup, log)
+            if not lookup.succeeded:
+                return _RequestOutcome(lookup=lookup)
 
-        hit_tokens = lookup.hit_chunks * request.chunk_size
-        miss_tokens = request.num_full_tokens - hit_tokens
+            hit_tokens = lookup.hit_chunks * request.chunk_size
+            miss_tokens = request.num_full_tokens - hit_tokens
 
-        checksums: dict[int, list[str]] | None = None
-        if request_kind == "cold" and miss_tokens > 0:
-            checksums = client.compute_checksums(
+            checksums: dict[int, list[str]] | None = None
+            server_checksum_match: bool | None = None
+            if request_kind == "cold" and miss_tokens > 0:
+                client.fill_deterministic_kv(request)
+                checksums = client.compute_checksums(
+                    request,
+                    start_token=hit_tokens,
+                    token_count=miss_tokens,
+                    operation="store",
+                )
+                server_checksum_match = client.verify_server_checksums(
+                    request, hit_tokens, miss_tokens, operation="store"
+                )
+            if request_kind == "warm" and hit_tokens > 0:
+                client.zero_destination(
+                    request,
+                    start_token=0,
+                    token_count=hit_tokens,
+                )
+
+            retrieve = client.retrieve(
+                request,
+                start_token=0,
+                token_count=hit_tokens,
+            )
+            store = client.store(
                 request,
                 start_token=hit_tokens,
                 token_count=miss_tokens,
-                operation="store",
-            )
-        if request_kind == "warm" and hit_tokens > 0:
-            client.zero_destination(
-                request,
-                start_token=0,
-                token_count=hit_tokens,
             )
 
-        retrieve = client.retrieve(
-            request,
-            start_token=0,
-            token_count=hit_tokens,
-        )
-        store = client.store(
-            request,
-            start_token=hit_tokens,
-            token_count=miss_tokens,
-        )
+            if request_kind == "warm" and hit_tokens > 0:
+                checksums = client.compute_checksums(
+                    request,
+                    start_token=0,
+                    token_count=hit_tokens,
+                    operation="retrieve",
+                )
+                server_checksum_match = client.verify_server_checksums(
+                    request, 0, hit_tokens, operation="retrieve"
+                )
 
-        if request_kind == "warm" and hit_tokens > 0:
-            checksums = client.compute_checksums(
-                request,
-                start_token=0,
-                token_count=hit_tokens,
-                operation="retrieve",
+            return _RequestOutcome(
+                lookup=lookup,
+                checksums=checksums,
+                retrieve=retrieve,
+                store=store,
+                server_checksum_match=server_checksum_match,
             )
+        finally:
+            client.release_request(request)
 
-        client.end_session(request)
-        return _RequestOutcome(
-            lookup=lookup,
-            checksums=checksums,
-            retrieve=retrieve,
-            store=store,
-        )
+    @staticmethod
+    def _retry_until_visible(
+        client: ServerBenchClient,
+        request: RequestContext,
+        lookup: LookupResult,
+        log: Callable[[str], None] | None,
+    ) -> LookupResult:
+        """Re-run a warm LOOKUP that missed, or only partly hit, a just-completed STORE.
+
+        The STORE reply does not mean the objects are readable yet: the warm
+        LOOKUP can miss everything, or see just a cached prefix while the newly
+        stored chunks are still write-locked. The retry is bounded, so a store
+        the server really dropped still shows as a miss or a partial hit.
+        """
+        deadline = time.monotonic() + _VISIBILITY_RETRY_BUDGET_S
+        retries = 0
+        while _not_yet_visible(lookup) and time.monotonic() < deadline:
+            time.sleep(_VISIBILITY_RETRY_INTERVAL_S)
+            # The sleep may cross the deadline; do not start a LOOKUP after it.
+            if time.monotonic() >= deadline:
+                break
+            lookup = client.lookup(request)
+            retries += 1
+        if retries and log is not None:
+            if not lookup.succeeded:
+                log(
+                    "  [seq %d/warm] LOOKUP retried %d time(s); the last retry "
+                    "failed: %s" % (request.sequence_id, retries, lookup.error)
+                )
+            elif lookup.is_full_miss:
+                log(
+                    "  [seq %d/warm] LOOKUP retried %d time(s); cold STORE "
+                    "still not visible after retry budget"
+                    % (request.sequence_id, retries)
+                )
+            elif lookup.is_partial_hit:
+                log(
+                    "  [seq %d/warm] LOOKUP retried %d time(s); cold STORE "
+                    "still not fully visible after retry budget (%d of %d chunks)"
+                    % (
+                        request.sequence_id,
+                        retries,
+                        lookup.hit_chunks,
+                        lookup.total_chunks,
+                    )
+                )
+            else:
+                log(
+                    "  [seq %d/warm] LOOKUP retried %d time(s) until the cold "
+                    "STORE was visible" % (request.sequence_id, retries)
+                )
+        return lookup

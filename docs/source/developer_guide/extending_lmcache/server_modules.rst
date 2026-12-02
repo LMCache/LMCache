@@ -121,6 +121,29 @@ Handlers are registered in construction order, so a dependent module can
 override its dependency's handler. Modules close in reverse construction order;
 ``ManagementModule`` stops its reaper before liveness targets release their state.
 
+Replacing a built-in module
+---------------------------
+
+A configured external module can replace a built-in module by subclassing it
+and retaining the same ``module_name``. The built-in class is not constructed,
+and dependencies declared with that built-in class resolve to the external
+instance:
+
+.. code-block:: python
+
+   from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+       LMCacheDrivenTransferModule,
+   )
+
+
+   class MyTransferModule(LMCacheDrivenTransferModule):
+       # Inherits module_name = "lmcache_driven_transfer".
+       ...
+
+Only explicitly configured external modules can replace built-ins. Startup
+fails if an external module uses a built-in name without subclassing that
+built-in class, or if multiple configured modules use the same name.
+
 Plugin modules can also expose extension protocol methods with
 ``@server_module_handler``:
 
@@ -173,8 +196,12 @@ For gRPC, register generated services against the concrete ``grpc.Server``:
                server,
            )
 
-For ZMQ, register or start a package-owned ZMQ service against the concrete
-``MessageQueueServer``:
+With ``--grpc-server-mode native`` the server is still a ``grpc.Server``, but
+it sits behind the native front on a private Unix socket: ``context.peer()``
+in its handlers is that socket, not the client.
+
+For the deprecated ZMQ transport, register or start a package-owned ZMQ
+service against the concrete ``MessageQueueServer``:
 
 .. code-block:: python
 
@@ -187,6 +214,10 @@ For ZMQ, register or start a package-owned ZMQ service against the concrete
                bind_url="tcp://127.0.0.1:6001",
            )
            self.echo_service.start()
+
+``register_zmq_services`` is deprecated together with ZMQ. A module that
+implements only ``register_zmq_services`` exposes no services on a gRPC server,
+which is the default; the server logs a warning at startup.
 
 If a ZMQ registrar starts a sidecar socket, the module's ``close()`` method
 must stop that sidecar. Do not use
@@ -203,7 +234,7 @@ Both ZMQ and gRPC clients expose ``server_module_call``:
 
    import msgspec
 
-   from lmcache.v1.multiprocess.protocols.server_module import (
+   from lmcache.v1.transport.server_module import (
        ServerModuleCallRequest,
    )
 
@@ -236,9 +267,9 @@ store and retrieve requests. Clients call it with
        ServerModuleCallRequest(method="my_package.load", payload=payload)
    ).result(timeout=5)
 
-The transport queues the call in order with the client's other affinity
-requests: it starts after an earlier store or retrieve from the same client and
-holds back later ones until it returns, so keep it short. A method is served
+The call never overlaps the client's other affinity requests, such as store
+and retrieve, or those of any other client that shares its affinity thread:
+while one of them runs, the others wait, so keep it short. A method is served
 by exactly one of ``server_module_call`` and ``server_module_affinity_call``;
 calling it through the other returns an error that names the right RPC.
 
@@ -248,7 +279,7 @@ Example: layer-wise KV retrieval
 A layer-wise retrieval plug-in lets the engine start computing early layers
 while later layers are still being loaded. Once per engine instance, a unary
 call sets up a pool of device events. Each retrieve is then one affinity call,
-so its copies run in order with the client's other store and retrieve
+so it never runs at the same time as the client's other store and retrieve
 requests. Progress frames travel on a channel the plug-in owns, such as a
 ZMQ PUB socket it binds itself:
 

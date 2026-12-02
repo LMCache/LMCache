@@ -15,7 +15,7 @@ relies on.
 import pytest
 
 # First Party
-from lmcache.v1.gpu_connector.kv_format import get_spec_class
+from lmcache.v1.common.kv_format import get_spec_class
 import lmcache.lmcache_native as lmcache_native
 
 F = lmcache_native.EngineKVFormat
@@ -25,8 +25,6 @@ F = lmcache_native.EngineKVFormat
 EXPECTED = {
     F.NB_NL_TWO_BS_NH_HS: (True, False, False, False, False),
     F.NB_NL_TWO_NH_BS_HS: (True, False, False, False, False),
-    F.TWO_X_NL_X_NBBS_NH_HS: (False, True, False, False, False),
-    F.TWO_X_NL_X_NB_BS_NH_HS: (False, True, False, False, False),
     F.NL_X_TWO_NB_BS_NH_HS: (False, False, True, False, False),
     F.NL_X_NB_TWO_BS_NH_HS: (False, False, True, False, False),
     F.NL_X_TWO_NB_NH_BS_HS: (False, False, True, False, False),
@@ -38,13 +36,10 @@ EXPECTED = {
     F.NL_X_NB_NH_BS_CS: (False, False, True, False, False),
     F.NL_X_NB_BS_NH_CS: (False, False, True, False, False),
     F.NL_X_NB_BS_HS: (False, False, True, True, False),
-    F.NL_X_NBBS_ONE_HS: (False, False, True, True, False),
     F.NL_X_NB_BSV_BSS: (False, False, True, True, False),
     F.NL_X_TWO_X_NB_BS_NH_HS: (False, False, True, False, True),
     F.NL_X_NB_BS_NH_HS: (False, False, True, False, False),
     F.NB_NL_TWO_NH_BS_HS: (True, False, False, False, False),
-    F.TWO_X_NL_X_NBBS_NH_HS: (False, True, False, False, False),
-    F.TWO_X_NL_X_NB_BS_NH_HS: (False, True, False, False, False),
     F.NL_X_TWO_NB_BS_NH_HS: (False, False, True, False, False),
     F.NL_X_NB_TWO_BS_NH_HS: (False, False, True, False, False),
     F.NL_X_TWO_NB_NH_BS_HS: (False, False, True, False, False),
@@ -55,7 +50,6 @@ EXPECTED = {
     F.NL_X_NB_NH_BS_CS: (False, False, True, False, False),
     F.NL_X_NB_BS_NH_CS: (False, False, True, False, False),
     F.NL_X_NB_BS_HS: (False, False, True, True, False),
-    F.NL_X_NBBS_ONE_HS: (False, False, True, True, False),
     F.NL_X_NB_BSV_BSS: (False, False, True, True, False),
     F.NL_X_NP_X_NB_BS_ONE_HS: (False, False, True, True, True),
 }
@@ -65,8 +59,6 @@ EXPECTED = {
 EXPECTED_SPEC_FACTS = {
     F.NB_NL_TWO_BS_NH_HS: (False, False, False, False),
     F.NB_NL_TWO_NH_BS_HS: (True, False, False, False),
-    F.TWO_X_NL_X_NBBS_NH_HS: (False, False, False, True),
-    F.TWO_X_NL_X_NB_BS_NH_HS: (False, False, False, False),
     F.NL_X_TWO_NB_BS_NH_HS: (False, False, True, False),
     F.NL_X_NB_TWO_BS_NH_HS: (False, False, False, False),
     F.NL_X_TWO_NB_NH_BS_HS: (True, False, True, False),
@@ -78,7 +70,6 @@ EXPECTED_SPEC_FACTS = {
     F.NL_X_NB_NH_BS_CS: (True, True, False, False),
     F.NL_X_NB_BS_NH_CS: (False, True, False, False),
     F.NL_X_NB_BS_HS: (False, False, False, False),
-    F.NL_X_NBBS_ONE_HS: (False, False, False, True),
     F.NL_X_NB_BSV_BSS: (False, False, False, False),
     F.NL_X_TWO_X_NB_BS_NH_HS: (False, False, False, False),
     F.NL_X_NP_X_NB_BS_ONE_HS: (False, False, False, False),
@@ -89,7 +80,6 @@ EXPECTED_SPEC_FACTS = {
 @pytest.mark.parametrize(
     ("engine_kv_format", "expected_shape"),
     [
-        (F.NL_X_NBBS_ONE_HS, (6, 1, 7)),
         (F.NL_X_NB_BS_HS, (2, 3, 7)),
         (F.NL_X_NB_NH_BS_CS, (2, 5, 3, 7)),
         (F.NL_X_NB_BS_NH_CS, (2, 3, 5, 7)),
@@ -112,7 +102,6 @@ def test_paged_layer_shape_from_format_spec(
     "engine_kv_format",
     [
         F.NB_NL_TWO_BS_NH_HS,
-        F.TWO_X_NL_X_NB_BS_NH_HS,
         F.NL_X_TWO_X_NB_BS_NH_HS,
     ],
 )
@@ -122,6 +111,51 @@ def test_paged_layer_shape_rejects_non_single_layer_tensor_formats(
     """Reject formats whose pointer structure is not one tensor per layer."""
     with pytest.raises(ValueError, match="one paged tensor per layer"):
         get_spec_class(engine_kv_format).paged_layer_shape(2, 3, 5, 7)
+
+
+@pytest.mark.parametrize(
+    ("engine_kv_format", "expected_shape"),
+    [
+        (F.NL_X_NB_BS_HS, (2, 3, 7)),
+        (F.NL_X_TWO_NB_BS_NH_HS, (2, 2, 3, 5, 7)),
+    ],
+)
+def test_paged_pointer_shape_uses_format_geometry(
+    engine_kv_format: lmcache_native.EngineKVFormat,
+    expected_shape: tuple[int, ...],
+) -> None:
+    """Return the physical shape represented by one wire pointer."""
+    assert (
+        get_spec_class(engine_kv_format).paged_pointer_shape(2, 3, 5, 7)
+        == expected_shape
+    )
+
+
+@pytest.mark.parametrize(
+    ("engine_kv_format", "kv_size", "expected_shape"),
+    [
+        (F.NL_X_NB_BS_HS, 1, (2, 12, 40)),
+        (F.NL_X_TWO_NB_BS_NH_HS, 2, (2, 2, 12, 40)),
+        (F.NL_X_NB_BS_HS, 0, (2, 12, 40)),
+        (F.NL_X_TWO_NB_BS_NH_HS, 0, (2, 2, 12, 40)),
+    ],
+)
+def test_staging_shape_uses_kv_axis_geometry(
+    engine_kv_format: lmcache_native.EngineKVFormat,
+    kv_size: int,
+    expected_shape: tuple[int, ...],
+) -> None:
+    """Return one staging chunk shape from the format's K/V axis."""
+    assert (
+        get_spec_class(engine_kv_format).staging_shape(2, 12, 40, kv_size)
+        == expected_shape
+    )
+
+
+def test_blocked_scale_is_distinct_from_regular_mla() -> None:
+    """Keep blocked-scale physical encoding distinct from ordinary MLA."""
+    assert get_spec_class(F.NL_X_NB_BS_HS).requires_blocked_scale_repacking is False
+    assert get_spec_class(F.NL_X_NB_BSV_BSS).requires_blocked_scale_repacking is True
 
 
 def _all_formats():
