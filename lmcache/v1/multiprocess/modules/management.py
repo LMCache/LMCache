@@ -187,14 +187,7 @@ class ManagementModule(DiscoverableModule):
 
     @request_handler()
     def list_worker_sets(self) -> list[str]:
-        """Return sorted unique worker sets from primary registration owners.
-
-        Reads each owner under its registry lock without touching liveness.
-        Concurrent reaping may remove a returned set; unregister is idempotent.
-
-        Returns:
-            Non-empty lifecycle IDs; no unregistered workers or IPC handles.
-        """
+        """List worker-set IDs without refreshing worker liveness."""
         return sorted(
             {
                 worker_set_id

@@ -204,9 +204,9 @@ class ContextEntry:
             PING. Selects the reap window (timeout vs registration grace).
             Latched only by PING, never by traffic.
         event_backend: Cached event backend selected for this context's device.
-        worker_set_id: Optional lifecycle identity; unrelated to KV cache keys.
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
+        worker_set_id: ID shared by workers that can be unregistered together.
     """
 
     cache_context: BaseCacheContext
@@ -401,7 +401,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             return entry is not None
 
     def list_worker_sets(self) -> list[str]:
-        """Return sorted live non-empty worker-set IDs under the registry lock."""
+        """Return the worker-set IDs of current registrations."""
         with self._lock:
             return sorted(
                 {
@@ -556,9 +556,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             event_profile: Optional native identity contract. All active
                 registrations for the same model/world must agree, including
                 whether a profile is present. This does not change event output.
-            worker_set_id: Optional opaque lifecycle ID for external set cleanup.
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
+            worker_set_id: Optional opaque lifecycle ID for external set cleanup.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -714,9 +714,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     ) -> None:
         """Remove one instance or every current registration in a worker set.
 
-        The caller must confirm that the target workers have stopped. Removal
-        selects a snapshot under the registry lock; later registrations are not
-        fenced. Missing targets are harmless and can be retried.
+        For set cleanup, the caller must confirm all workers have stopped.
 
         Args:
             instance_id: Individual worker ID, mutually exclusive with the set.
@@ -744,6 +742,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 for iid in ids
                 if iid in self._cache_contexts
             ]
+        # The list owns the remaining references until IPC reclamation.
         self._release_entries(entries)
 
     @request_handler(

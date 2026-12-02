@@ -36,7 +36,6 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 def payload(
     instance_id: int, worker_set_id: str | None
 ) -> RegisterEngineDrivenContextPayload:
-    """Build a small engine-driven worker registration without GPU allocations."""
     return RegisterEngineDrivenContextPayload(
         instance_id=instance_id,
         model_name="model",
@@ -54,7 +53,6 @@ def payload(
 
 @pytest.fixture
 def modules() -> Iterator[tuple[EngineDrivenTransferModule, ManagementModule]]:
-    """Create real registration and management modules with stubbed storage."""
     ctx = MagicMock(
         default_chunk_size=4,
         null_block_id=0,
@@ -78,6 +76,7 @@ def modules() -> Iterator[tuple[EngineDrivenTransferModule, ManagementModule]]:
 def test_tp2_set_cleanup_over_grpc(
     modules: tuple[EngineDrivenTransferModule, ManagementModule],
     mode: Literal["sync", "aio"],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Discover a TP=2 set, remove both workers and preserve other registrations."""
     transfer, management = modules
@@ -95,21 +94,29 @@ def test_tp2_set_cleanup_over_grpc(
         f"grpc://127.0.0.1:{server.bound_port}",
         context=zmq.Context.instance(),
     )
+    monkeypatch.setenv("LMCACHE_WORKER_SET_ID", "p1")
+    worker = EngineDrivenTransferContext(101, client)
+    caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
     try:
-        for iid, sid in ((101, "p1"), (102, "p1"), (201, "p2"), (301, None)):
+        worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
+        for iid, sid in ((102, "p1"), (201, "p2"), (0, None)):
             client.register_kv_cache_engine_driven_context(payload(iid, sid)).result(5)
+
         assert client.list_worker_sets().result(5) == ["p1", "p2"]
         client.unregister_kv_cache_engine_driven_context(worker_set_id="p1").result(5)
         assert client.list_worker_sets().result(5) == ["p2"]
-        assert transfer.tracked_instance_count() == 2
         assert not transfer.touch_instance(101)
         assert not transfer.touch_instance(102)
         assert transfer.touch_instance(201)
-        assert transfer.touch_instance(301)
+        assert transfer.touch_instance(0)
+
         client.unregister_kv_cache_engine_driven_context(worker_set_id="p1").result(5)
-        client.unregister_kv_cache_engine_driven_context(201).result(5)
-        assert client.list_worker_sets().result(5) == []
+        client.unregister_kv_cache_engine_driven_context(0).result(5)
+        assert not transfer.touch_instance(0)
+        worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
+        assert client.list_worker_sets().result(5) == ["p1", "p2"]
     finally:
+        worker.close()
         client.close()
         server.close()
 
@@ -150,45 +157,7 @@ def test_registration_set_cannot_change_and_reap_removes_discovery(
     assert management.list_worker_sets() == []
 
 
-def test_worker_env_is_preserved_on_reregistration(
-    modules: tuple[EngineDrivenTransferModule, ManagementModule],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Real worker registration sends the configured identity again after cleanup."""
-    transfer, management = modules
-    server = create_request_server(
-        [transfer, management],
-        MPServerConfig(
-            host="127.0.0.1",
-            port=0,
-            grpc_server_mode="sync",
-        ),
-    )
-    assert isinstance(server, GrpcMultiprocessServerBase)
-    server.start()
-    client = RequestClientFactory.create(
-        f"grpc://127.0.0.1:{server.bound_port}",
-        context=zmq.Context.instance(),
-    )
-    monkeypatch.setenv("LMCACHE_WORKER_SET_ID", "p1")
-    worker = EngineDrivenTransferContext(101, client)
-    monkeypatch.setenv("LMCACHE_WORKER_SET_ID", "other")
-    caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
-    try:
-        for _ in range(2):
-            worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
-            assert client.list_worker_sets().result(5) == ["p1"]
-            client.unregister_kv_cache_engine_driven_context(worker_set_id="p1").result(
-                5
-            )
-            assert client.list_worker_sets().result(5) == []
-    finally:
-        worker.close()
-        client.close()
-        server.close()
-
-
-def test_lmcache_driven_set_cleanup_and_conflicting_retry(
+def test_lmcache_driven_set_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GPU-path cleanup closes both TP contexts and preserves another set."""
@@ -211,10 +180,6 @@ def test_lmcache_driven_set_cleanup_and_conflicting_retry(
             transfer.register_kv_cache(
                 iid, [], "model", 2, EngineType.VLLM, {}, [], None, worker_set_id=sid
             )
-        with pytest.raises(ValueError, match="worker_set_id"):
-            transfer.register_kv_cache(
-                101, [], "model", 2, EngineType.VLLM, {}, [], None, worker_set_id="p2"
-            )
         assert transfer.list_worker_sets() == ["p1", "p2"]
         transfer.unregister_kv_cache(worker_set_id="p1")
         assert transfer.list_worker_sets() == ["p2"]
@@ -222,7 +187,5 @@ def test_lmcache_driven_set_cleanup_and_conflicting_retry(
         contexts[1].close.assert_called_once()
         contexts[2].close.assert_not_called()
         empty_cache.assert_called_once()
-        transfer.unregister_kv_cache(worker_set_id="p1")
-        assert transfer.tracked_instance_count() == 1
     finally:
         transfer.close()

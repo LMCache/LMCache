@@ -38,6 +38,34 @@ Transport schemes
        standard LMCache server binds TCP only, so these have no gRPC
        counterpart; use ``grpc://host:port``.
 
+Worker-set cleanup
+------------------
+
+Set ``LMCACHE_WORKER_SET_ID`` to the same value for workers that should be
+cleaned up together. LMCache sends the ID on primary KV registration and
+re-registration. An unset or empty value leaves the worker outside any set.
+
+For example, set the following on the vLLM container to use its Pod UID:
+
+.. code-block:: yaml
+
+   env:
+     - name: LMCACHE_WORKER_SET_ID
+       valueFrom:
+         fieldRef:
+           fieldPath: metadata.uid
+
+Query ``ManagementService.ListWorkerSets`` to discover the IDs currently
+registered on the server. After confirming all workers in a set have stopped,
+call the unregister RPC for the transfer mode with ``worker_set_id``:
+
+- LMCache-driven: ``LMCacheDrivenService.UnregisterKvCache``
+- Engine-driven: ``EngineDrivenService.UnregisterKvCacheEngineDrivenContext``
+
+Supply either ``instance_id`` or a non-empty ``worker_set_id``. Set cleanup acts
+on current primary KV registrations, and retrying an absent set is safe.
+Container restarts within a surviving Pod continue to use the heartbeat reaper.
+
 gRPC implementation and schema development
 ------------------------------------------
 
@@ -216,44 +244,3 @@ Migrate in this order:
      - ZMQ client and server request transports are removed. HTTP APIs, the
        coordinator, KV transfer modes and the NIXL/Mooncake handshakes are
        unaffected -- those still use ``pyzmq``.
-
-Worker-set discovery and cleanup
---------------------------------
-
-An external lifecycle manager can discover and remove a stopped set of workers
-without knowing each worker's instance ID. Set ``LMCACHE_WORKER_SET_ID`` in the
-worker process environment before startup. Workers in one execution unit share
-the same value; an unset or empty value keeps the existing behavior. For example,
-a Kubernetes deployment can use this static container configuration:
-
-.. code-block:: yaml
-
-   env:
-     - name: LMCACHE_WORKER_SET_ID
-       valueFrom:
-         fieldRef:
-           fieldPath: metadata.uid
-
-The worker sends this optional value on registration and re-registration.
-``ManagementService.ListWorkerSets`` returns the sorted, unique IDs of current
-primary KV registrations across both transfer modes. The result does not contain
-IPC handles and does not refresh heartbeat timestamps.
-
-For LMCache-driven transfer, call ``LMCacheDrivenService.UnregisterKvCache``
-with ``worker_set_id``. For engine-driven transfer, use
-``EngineDrivenService.UnregisterKvCacheEngineDrivenContext`` with the same field.
-Each request must select exactly one target: an ``instance_id`` or a non-empty
-``worker_set_id``. Existing per-instance calls still work. Retrying cleanup for
-an absent set is harmless. Other sets and workers without a set ID are untouched.
-
-Only use set cleanup after confirming that every worker in the execution unit
-has stopped. A deleted Pod object alone does not establish that after force
-deletion or a node partition. Container restarts inside a surviving Pod keep its
-UID and should continue to use the heartbeat reaper. Cleanup removes current
-registrations; it does not fence delayed future registrations, so the external
-manager must reconcile discovery and retry as needed. It does not gate GPU
-reassignment or destroy the server's CUDA contexts.
-
-Upgrade workers and servers together before using these new fields and RPCs.
-Existing request-channel authentication applies when enabled. The Kubernetes
-watch/controller is outside this LMCache API change.

@@ -62,7 +62,7 @@ class EngineDrivenContextEntry:
         chunk_size: Effective logical tokens per LMCache chunk.
         last_seen: ``time.monotonic()`` of the most recent activity from this
             instance (register, PING, prepare/commit). Drives reaping.
-        worker_set_id: Optional lifecycle identity; unrelated to KV cache keys.
+        worker_set_id: ID shared by workers that can be unregistered together.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
     """
@@ -197,7 +197,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             return entry is not None
 
     def list_worker_sets(self) -> list[str]:
-        """Return sorted live non-empty worker-set IDs under the registry lock."""
+        """Return the worker-set IDs of current registrations."""
         with self._lock:
             return sorted(
                 {
@@ -565,9 +565,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     ) -> None:
         """Remove one instance or every current registration in a worker set.
 
-        The caller must confirm that the target workers have stopped. Removal
-        selects a snapshot under the registry lock; later registrations are not
-        fenced. Missing targets are harmless and can be retried.
+        For set cleanup, the caller must confirm all workers have stopped.
 
         Args:
             instance_id: Individual worker ID, mutually exclusive with the set.
