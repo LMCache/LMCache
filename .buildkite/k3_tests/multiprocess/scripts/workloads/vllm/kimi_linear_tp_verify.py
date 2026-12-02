@@ -14,6 +14,8 @@ from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.samples import Sample
 import requests
 
+_REQUEST_SUCCESS_METRIC = "vllm:request_success_total"
+
 
 @dataclass(frozen=True)
 class _Completion:
@@ -36,24 +38,33 @@ def _metric_samples(
     ]
 
 
-def _wait_for_apc_counter(session: requests.Session, url: str, minimum: int) -> int:
-    """Return the observed APC hit counter once it reaches minimum."""
+def _metric_counter(
+    session: requests.Session, url: str, name: str, *, timeout: float = 10
+) -> int:
+    """Read a cumulative counter, summed across its label values."""
+    samples = _metric_samples(session, url, name, timeout=timeout)
+    if not samples:
+        raise ValueError(f"Missing counter {name}")
+    return int(sum(sample.value for sample in samples))
+
+
+def _wait_for_request_metrics(
+    session: requests.Session, url: str, completed_before: int
+) -> None:
+    """Wait for the completion submitted after completed_before was measured."""
     wait_seconds = 10
     deadline = time.monotonic() + wait_seconds
-    observed = 0
+    completed = completed_before
     while (remaining := deadline - time.monotonic()) > 0:
-        samples = _metric_samples(
-            session, url, "vllm:prefix_cache_hits_total", timeout=remaining
+        completed = _metric_counter(
+            session, url, _REQUEST_SUCCESS_METRIC, timeout=remaining
         )
-        if not samples:
-            raise ValueError("Missing GPU prefix-cache hit counter")
-        observed = int(sum(sample.value for sample in samples))
-        if observed >= minimum:
-            return observed
+        if completed > completed_before:
+            return
         time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
     raise ValueError(
-        f"Timed out waiting for GPU APC hit counter after {wait_seconds}s: "
-        f"expected {minimum}, observed {observed}"
+        f"Timed out waiting for vLLM request metrics after {wait_seconds}s: "
+        f"expected {completed_before + 1} completed requests, observed {completed}"
     )
 
 
@@ -63,22 +74,20 @@ def _complete(
     request: dict[str, str | int | bool],
     artifact: Path,
     timeout: int,
-    *,
-    expected_apc_counter: int = 0,
 ) -> _Completion:
     """Run a completion, save its response, and read its cumulative APC hits."""
+    completed_before = _metric_counter(session, url, _REQUEST_SUCCESS_METRIC)
     response = session.post(f"{url}/v1/completions", json=request, timeout=timeout)
     response.raise_for_status()
     data = response.json()
     artifact.write_text(json.dumps(data, indent=2))
-    # Stages without an expected increase still allow the engine time to
-    # publish a counter update before checking that none occurred.
-    if expected_apc_counter == 0:
-        time.sleep(1)
+    _wait_for_request_metrics(session, url, completed_before)
+    # vLLM records APC hits before incrementing request_success_total. Scrape
+    # again so we cannot read the old APC count during that same update.
     return _Completion(
         data["usage"]["prompt_tokens"],
         data["choices"][0]["token_ids"],
-        _wait_for_apc_counter(session, url, expected_apc_counter),
+        _metric_counter(session, url, "vllm:prefix_cache_hits_total"),
     )
 
 
@@ -126,14 +135,7 @@ def main() -> None:
         if expected <= 0:
             raise ValueError("Prompt must have at least one reusable chunk")
         time.sleep(drain)
-        apc = _complete(
-            session,
-            vllm,
-            request,
-            output / "gpu_apc.json",
-            timeout,
-            expected_apc_counter=expected,
-        )
+        apc = _complete(session, vllm, request, output / "gpu_apc.json", timeout)
         retrieves_before = retrieve_pattern.findall(log.read_text())
         if cold.apc_counter != 0 or any(int(n) for n in retrieves_before):
             raise ValueError("Expected both caches to miss cold, then only APC to hit")
@@ -150,6 +152,8 @@ def main() -> None:
         if reset.json()["success"] is not True:
             raise ValueError("GPU prefix-cache reset failed")
         restored = _complete(session, vllm, request, output / "lmcache.json", timeout)
+        # LMCache publishes its worker counters through a separate event bus.
+        time.sleep(1)
         samples = _metric_samples(
             session, lmcache, "lmcache_mp_num_chunks_loaded_total"
         )
