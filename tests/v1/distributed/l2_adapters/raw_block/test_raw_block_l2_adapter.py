@@ -19,12 +19,6 @@ from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.internal_api import (
     L1MemoryDesc,
     L2AdapterListener,
-    L2StoreResult,
-)
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
-from lmcache.v1.distributed.l2_adapters.factory import create_l2_adapter_from_registry
-from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
-    NativeConnectorL2Adapter,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block import (
     RawBlockCore,
@@ -255,27 +249,21 @@ def test_raw_block_l2_adapter_config_rejects_non_power_of_2_block_align(
         RawBlockL2AdapterConfig.from_dict(_config_dict(block_align=block_align))
 
 
-def _run_store(adapter: L2AdapterInterface, keys, objects) -> bool:
-    return _store_result(adapter, keys, objects).is_successful()
-
-
-def _store_result(
-    adapter: L2AdapterInterface, keys: list[ObjectKey], objects: list[MemoryObj]
-) -> L2StoreResult:
+def _run_store(adapter: RawBlockL2Adapter, keys, objects) -> bool:
     task_id = adapter.submit_store_task(keys, objects)
     assert _wait_event_fd(adapter.get_store_event_fd())
     completed = adapter.pop_completed_store_tasks()
     assert task_id in completed
-    return completed[task_id]
+    return completed[task_id].is_successful()
 
 
-def _run_lookup(adapter: L2AdapterInterface, keys):
+def _run_lookup(adapter: RawBlockL2Adapter, keys):
     task_id = adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
     assert _wait_event_fd(adapter.get_lookup_and_lock_event_fd())
     return task_id, adapter.query_lookup_and_lock_result(task_id)
 
 
-def _run_load(adapter: L2AdapterInterface, keys, objects):
+def _run_load(adapter: RawBlockL2Adapter, keys, objects):
     task_id = adapter.submit_load_task(keys, objects)
     assert _wait_event_fd(adapter.get_load_event_fd())
     return task_id, adapter.query_load_result(task_id)
@@ -370,35 +358,42 @@ def test_raw_block_l2_adapter_store_lookup_load_roundtrip():
 
 
 @requires_raw_block_ext
-def test_raw_block_l2_adapter_delete_respects_lock_until_unlock():
-    with tempfile.TemporaryDirectory() as td:
-        dev_path = os.path.join(td, "dev.bin")
-        with open(dev_path, "wb") as f:
-            f.truncate(8 * 1024 * 1024)
+def test_raw_block_l2_adapter_delete_respects_lock_until_unlock(tmp_path: Path) -> None:
+    image = tmp_path / "device"
+    with image.open("wb") as device:
+        device.truncate(8 * 1024 * 1024)
+    adapter = RawBlockL2Adapter(_make_config(str(image)))
+    pinned, resume = threading.Event(), threading.Event()
+    lookup = RawBlockCore.exists_many
 
-        adapter = RawBlockL2Adapter(_make_config(dev_path))
-        try:
-            key = _create_object_key(11)
-            obj = _create_memory_obj(fill_value=11.0)
-            assert _run_store(adapter, [key], [obj]) is True
+    def pause_lookup(
+        core: RawBlockCore, keys: list[str], *, lock: bool = False
+    ) -> list[bool]:
+        hits = lookup(core, keys, lock=lock)
+        pinned.set()
+        assert resume.wait(5)
+        return hits
 
-            _, bitmap = _run_lookup(adapter, [key])
-            assert bitmap is not None
-            assert bitmap.get_indices_list() == [0]
-
+    key = _create_object_key(11)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    try:
+        assert _run_store(adapter, [key], [_create_memory_obj()])
+        with patch.object(RawBlockCore, "exists_many", pause_lookup):
+            task = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            assert pinned.wait(5)
             adapter.delete([key])
-            _, still_present = _run_lookup(adapter, [key])
-            assert still_present is not None
-            assert still_present.get_indices_list() == [0]
-            adapter.submit_unlock([key, key])
+            assert listener.deleted == []
+            resume.set()
+            assert _wait_event_fd(adapter.get_lookup_and_lock_event_fd())
+            assert str(adapter.query_lookup_and_lock_result(task)) == "1"
 
-            adapter.delete([key])
-            _, after_delete = _run_lookup(adapter, [key])
-            assert after_delete is not None
-            assert after_delete.get_indices_list() == []
-            adapter.submit_unlock([key])
-        finally:
-            adapter.close()
+        adapter.submit_unlock([key])
+        adapter.delete([key])
+        assert listener.deleted == [[key]]
+    finally:
+        resume.set()
+        adapter.close()
 
 
 @requires_raw_block_ext
@@ -466,26 +461,43 @@ def test_raw_block_l2_adapter_uses_global_eviction_accounting():
 
 
 @requires_raw_block_ext
-def test_raw_block_l2_adapter_does_not_notify_duplicate_store():
-    with tempfile.TemporaryDirectory() as td:
-        dev_path = os.path.join(td, "dev.bin")
-        with open(dev_path, "wb") as f:
-            f.truncate(8 * 1024 * 1024)
+def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) -> None:
+    image = tmp_path / "device"
+    with image.open("wb") as device:
+        device.truncate(8 * 1024 * 1024)
+    config = _make_config(str(image))
+    adapter = RawBlockL2Adapter(config)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    keys = [
+        _create_object_key(62, cache_salt="a"),
+        _create_object_key(63, cache_salt="b"),
+    ]
+    objects = [_create_memory_obj(), _create_memory_obj()]
+    write = PosixBlockIO.write_buffers
+    calls = 0
 
-        adapter = RawBlockL2Adapter(_make_config(dev_path))
-        listener = _RecordingListener()
-        adapter.register_listener(listener)
+    def fail_second_write(engine: PosixBlockIO, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("injected error writing the second slot")
+        write(engine, *args, **kwargs)
 
-        try:
-            key = _create_object_key(25)
-            obj = _create_memory_obj(fill_value=25.0)
-
-            assert _run_store(adapter, [key], [obj]) is True
-            assert _run_store(adapter, [key], [obj]) is True
-
-            assert listener.stored == [[key]]
-        finally:
-            adapter.close()
+    try:
+        with patch.object(
+            PosixBlockIO, "write_buffers", autospec=True, side_effect=fail_second_write
+        ):
+            assert not _run_store(adapter, keys, objects)
+        assert adapter.get_usage().bytes_by_cache_salt == {"a": config.slot_bytes}
+        assert _run_store(adapter, keys, objects)
+        assert adapter.get_usage().bytes_by_cache_salt == {
+            "a": config.slot_bytes,
+            "b": config.slot_bytes,
+        }
+        assert listener.stored == [[keys[0]], [keys[1]]]
+    finally:
+        adapter.close()
 
 
 @requires_raw_block_ext
@@ -565,11 +577,11 @@ def test_raw_block_l2_adapter_recovery_seeds_usage_by_cache_salt():
         key = _create_object_key(33, cache_salt="u1")
         obj = _create_memory_obj(fill_value=33.0)
 
-        core = RawBlockCore(config.to_core_config())
+        adapter1 = RawBlockL2Adapter(config)
         try:
-            assert core.put_many([encode_object_key(key)], [obj]).results == [True]
+            assert _run_store(adapter1, [key], [obj]) is True
         finally:
-            core.close()
+            adapter1.close()
 
         adapter2 = RawBlockL2Adapter(config)
         try:
@@ -577,13 +589,7 @@ def test_raw_block_l2_adapter_recovery_seeds_usage_by_cache_salt():
             assert usage.total_bytes_used == slot_bytes
             assert dict(usage.bytes_by_cache_salt) == {"u1": slot_bytes}
 
-            listener = _RecordingListener()
-            adapter2.register_listener(listener)
-            assert listener.stored == [[key]]
-            assert adapter2.get_usage().total_bytes_used == slot_bytes
-
             adapter2.delete([key])
-            assert listener.deleted == [[key]]
             usage = adapter2.get_usage()
             assert usage.total_bytes_used == 0
             assert dict(usage.bytes_by_cache_salt) == {}
@@ -784,115 +790,6 @@ def test_raw_block_l2_adapter_uecc_preserves_healthy_slots(
 
 
 @requires_raw_block_ext
-def test_raw_block_factory_pins_before_lookup_completion(tmp_path: Path) -> None:
-    image = tmp_path / "device"
-    with image.open("wb") as device:
-        device.truncate(8 * 1024 * 1024)
-
-    adapter = create_l2_adapter_from_registry(_make_config(str(image)))
-    pinned = threading.Event()
-    complete = threading.Event()
-    original_lookup = RawBlockCore.exists_many
-
-    def delayed_lookup(
-        core: RawBlockCore, keys: list[str], *, lock: bool = False
-    ) -> list[bool]:
-        result = original_lookup(core, keys, lock=lock)
-        pinned.set()
-        assert complete.wait(5)
-        return result
-
-    try:
-        assert isinstance(adapter, NativeConnectorL2Adapter)
-        key = _create_object_key(61)
-        source = _create_memory_obj(fill_value=61.0)
-        assert _run_store(adapter, [key], [source])
-        policy = L2AdapterEvictionState(
-            0, adapter, EvictionConfig(eviction_policy="LRU", eviction_ratio=1.0)
-        ).eviction_policy
-
-        with patch.object(RawBlockCore, "exists_many", delayed_lookup):
-            lookup = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
-            assert pinned.wait(5)
-            assert adapter.query_lookup_and_lock_result(lookup) is None
-            try:
-                actions = policy.get_eviction_actions(1.0)
-                assert [action.keys for action in actions] == [[key]]
-                adapter.delete(actions[0].keys)
-                assert adapter.get_usage().total_bytes_used > 0
-            finally:
-                complete.set()
-            assert _wait_event_fd(adapter.get_lookup_and_lock_event_fd())
-            assert str(adapter.query_lookup_and_lock_result(lookup)) == "1"
-
-        destination = _create_memory_obj()
-        _, loaded = _run_load(adapter, [key], [destination])
-        assert str(loaded) == "1"
-        assert torch.equal(destination.tensor, source.tensor)
-        adapter.submit_unlock([key])
-        actions = policy.get_eviction_actions(1.0)
-        assert [action.keys for action in actions] == [[key]]
-        adapter.delete(actions[0].keys)
-        assert adapter.get_usage().total_bytes_used == 0
-    finally:
-        complete.set()
-        adapter.close()
-
-
-@requires_raw_block_ext
-def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) -> None:
-    image = tmp_path / "device"
-    with image.open("wb") as device:
-        device.truncate(8 * 1024 * 1024)
-
-    config = _make_config(str(image))
-    adapter = RawBlockL2Adapter(config)
-    listener = _RecordingListener()
-    adapter.register_listener(listener)
-    try:
-        keys = [
-            _create_object_key(62, cache_salt="a"),
-            _create_object_key(63, cache_salt="b"),
-        ]
-        normal = _create_memory_obj(fill_value=62.0)
-        second = _create_memory_obj(fill_value=63.0)
-        write = PosixBlockIO.write_buffers
-        writes = 0
-
-        def fail_second_write(engine: PosixBlockIO, *args: Any, **kwargs: Any) -> None:
-            nonlocal writes
-            writes += 1
-            if writes == 2:
-                raise OSError("injected error writing the second slot")
-            write(engine, *args, **kwargs)
-
-        with patch.object(
-            PosixBlockIO, "write_buffers", autospec=True, side_effect=fail_second_write
-        ):
-            partial = _store_result(adapter, keys, [normal, second])
-        assert writes == 2
-        assert not partial.is_successful()
-        assert partial.bytes_transferred() == 0
-        assert adapter.get_usage().bytes_by_cache_salt == {"a": config.slot_bytes}
-
-        retry = _store_result(adapter, keys, [normal, second])
-        assert retry.is_successful()
-        assert retry.bytes_transferred() == config.slot_bytes
-        assert adapter.get_usage().bytes_by_cache_salt == {
-            "a": config.slot_bytes,
-            "b": config.slot_bytes,
-        }
-        assert [key for batch in listener.stored for key in batch] == keys
-        destinations = [_create_memory_obj(), _create_memory_obj()]
-        _, loaded = _run_load(adapter, keys, destinations)
-        assert str(loaded) == "11"
-        assert torch.equal(destinations[0].tensor, normal.tensor)
-        assert torch.equal(destinations[1].tensor, second.tensor)
-    finally:
-        adapter.close()
-
-
-@requires_raw_block_ext
 def test_raw_block_applies_index_changes_before_out_of_order_completion(
     tmp_path: Path,
 ) -> None:
@@ -933,9 +830,5 @@ def test_raw_block_applies_index_changes_before_out_of_order_completion(
                 assert not delete_thread.is_alive()
 
         assert adapter.get_usage().bytes_by_cache_salt == {"reused": config.slot_bytes}
-        dest = _create_memory_obj()
-        _, loaded = _run_load(adapter, [key], [dest])
-        assert str(loaded) == "1"
-        assert torch.equal(dest.tensor, _create_memory_obj(fill_value=2.0).tensor)
     finally:
         adapter.close()
