@@ -385,6 +385,58 @@ exit $((r1 == 0 && r2 == 1 ? 0 : 1))
 
 
 @pytest.mark.parametrize(
+    ("pipeline", "changed_file", "expected_skip"),
+    [
+        ("unittests/pipeline.yml", ".buildkite/k3_tests/musa/common.sh", False),
+        (
+            "unittests/pipeline.yml",
+            "tests/v1/platform/devices/musa/test_runtime.py",
+            False,
+        ),
+        (
+            "multiprocess/pipeline.yml",
+            "lmcache/v1/platform/devices/musa/runtime.py",
+            False,
+        ),
+        ("multiprocess/pipeline.yml", "lmcache/v1/platform/base/device.py", False),
+        ("unittests/pipeline.yml", "tests/v1/platform/devices/xpu/test_runtime.py", True),
+        ("multiprocess/pipeline.yml", ".buildkite/k3_tests/xpu/multiprocess/run.sh", True),
+        ("pipeline.yml", "examples/musa.py", True),
+        ("future-suite/pipeline.yml", "examples/musa.py", True),
+        ("multiprocess/pipeline.yml", ".buildkite/k3_tests/multiprocess/run.sh", False),
+        (
+            "multiprocess/pipeline.yml",
+            ".buildkite/k3_tests/multiprocess/scripts/engines/sglang.sh",
+            False,
+        ),
+    ],
+)
+def test_musa_device_filter_matches_xpu_scope(
+    pipeline: str, changed_file: str, expected_skip: bool
+) -> None:
+    """MUSA path filtering keeps device-local changes and excludes other lanes."""
+    bash = _find_bash()
+    if bash is None:
+        pytest.skip("Git Bash / bash not available")
+    assert bash is not None
+
+    script = f"""
+source "{PATH_FILTER_SCRIPT.as_posix()}"
+_path_filter_get_changed_files() {{ printf '%s\\n' "{changed_file}"; }}
+should_skip_ci ".buildkite/k3_tests/musa/{pipeline}"
+"""
+    env = os.environ.copy()
+    env.update(
+        BUILDKITE_BUILD_CHECKOUT_PATH=REPO_ROOT.as_posix(),
+        BUILDKITE_PULL_REQUEST_LABELS="",
+        BUILDKITE_SOURCE="webhook",
+        CI_WEEKLY_FULL="0",
+    )
+    proc = subprocess.run([bash, "-c", script], env=env, check=False)
+    assert proc.returncode == (0 if expected_skip else 1)
+
+
+@pytest.mark.parametrize(
     ("changed_file", "expected_rc"),
     [
         ("lmcache/integration/sglang/adapter.py", 1),
