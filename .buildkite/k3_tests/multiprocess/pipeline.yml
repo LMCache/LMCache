@@ -7,6 +7,7 @@ steps:
       LMCACHE_MP_TRANSFER_MODE: lmcache_driven
       VLLM_CPU_NIGHTLY_SPEC: vllm-cpu-nightly==0.34.1.dev202611291454
       RR_7189_DIAGNOSTIC: "1"
+      RR_7189_KERNEL_CONTROL: "1"
     timeout_in_minutes: 30
     agents: { queue: "k8s" }
     plugins:

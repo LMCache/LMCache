@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in tracing for the CPU vLLM wheel used by the #7189 reproduction."""
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -110,6 +111,52 @@ def worker_trace(runner_class):
     runner_class.sample = sample
 
 
+def logical_views(cache):
+    nb, heads, bs, packed = cache.shape
+    keys, values = cache.reshape(nb, heads, bs * 2, packed // 2).chunk(2, dim=2)
+    return keys.reshape(nb, heads, packed // 2, bs).transpose(-1, -2), values
+
+
+def kernel_controls(original, impl, layer, query, key, value, cache, metadata, output, request, args, kwargs):
+    b = request["index"]
+    begin = request["offset"]
+    end = begin + request["num_scheduled"]
+    seq = int(metadata.seq_lens[b])
+    bs = cache.size(2)
+    count = (seq + bs - 1) // bs
+    pages = metadata.block_table[b, :count].to(torch.long)
+    assert metadata.block_table.shape[0] == 1 and b == 0
+    compact = cache.index_select(0, pages).contiguous()
+    table = metadata.block_table.clone()
+    table[b, :count] = torch.arange(count, dtype=table.dtype)
+    compact_metadata = replace(metadata, block_table=table)
+    exact = output[begin:end]
+    results = {}
+    for label, input_cache, attn in (
+        ("compact", compact, compact_metadata),
+        ("repeat", cache, metadata),
+    ):
+        result = torch.empty_like(output)
+        original(impl, layer, query, key, value, input_cache, attn, result, *args, **kwargs)
+        delta = (result[begin:end].float() - exact.float()).abs()
+        results[label] = {
+            "changed_rows": (delta.reshape(end-begin, -1).amax(1) != 0).nonzero().flatten().tolist(),
+            "max_abs": float(delta.max()),
+        }
+    if seq % bs:
+        keys, vals = logical_views(compact)
+        keys[-1, :, seq % bs:].zero_()
+        vals[-1, :, seq % bs:].zero_()
+    result = torch.empty_like(output)
+    original(impl, layer, query, key, value, compact, compact_metadata, result, *args, **kwargs)
+    delta = (result[begin:end].float() - exact.float()).abs()
+    results["zeroed_compact"] = {
+        "changed_rows": (delta.reshape(end-begin, -1).amax(1) != 0).nonzero().flatten().tolist(),
+        "max_abs": float(delta.max()),
+    }
+    return results
+
+
 def attention_trace(impl_class):
     original = impl_class.forward
 
@@ -117,7 +164,7 @@ def attention_trace(impl_class):
         stages = []
         if ACTIVE and attn_metadata is not None and kv_cache.ndim == 4:
             blocks, heads, block_size, _ = kv_cache.shape
-            key_cache, value_cache = kv_cache.reshape(blocks, heads, block_size * 2, -1).chunk(2, dim=2)
+            key_cache, value_cache = logical_views(kv_cache)
             for request in ACTIVE:
                 i = request["index"]
                 offset = request["offset"]
@@ -146,7 +193,14 @@ def attention_trace(impl_class):
         result = original(self, layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs)
         for request, row in stages:
             end = request["offset"] + request["num_scheduled"]
+            begin = request["offset"]
             row["last_attention_output_sha256"] = digest(output[end - 1:end])
+            row["attention_row_sha256"] = [digest(output[j]) for j in range(begin, end)]
+            if row["layer"].endswith("layers.0.self_attn.attn") and request["computed"] in (384, 498):
+                row["kernel_controls"] = kernel_controls(
+                    original, self, layer, query, key, value, kv_cache, attn_metadata, output, request, args, kwargs,
+                )
+
             emit("attention", **request, **row)
         return result
 

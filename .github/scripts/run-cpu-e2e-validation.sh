@@ -796,6 +796,20 @@ elif [ "${EXPECTED_TRANSPORT}" = "inline" ]; then
   echo "✅ Transport mode confirmed: safe inline tensor codec"
 fi
 
+if [[ "${RR_7189_KERNEL_CONTROL:-0}" == 1 ]]; then
+  bash -c 'exec python3 "$RR_7189_SCRIPTS/7189_probe.py" lmcache "$1" "$2" "$3"' _ "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
+  stop_vllm
+  export VLLM_CPU_ATTN_SPLIT_KV=0
+  VLLM_LOG="$RR_7189_DIR/no-split-vllm.log"
+  start_vllm
+  python3 "$RR_7189_SCRIPTS/7189_probe.py" no-split "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
+  stop_vllm
+  cleanup_processes
+  upload_artifacts
+  cleanup_workspace
+  exit 0
+fi
+
 echo "[Phase 2 / Step 6] Cleaning up Phase 2 vLLM"
 stop_vllm
 echo "✅ Phase 2 cleanup completed"

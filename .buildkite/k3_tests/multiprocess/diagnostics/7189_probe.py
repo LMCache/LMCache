@@ -152,11 +152,11 @@ if TRACK == "native":
         "generation_diverged": divergence(pair),
     }
     save("native", pair)
-elif TRACK == "sync":
+elif TRACK in ("sync", "no-split"):
     request(PORT, "/reset_prefix_cache?reset_external=true", {})
-    pair = lmcache_pair("sync")
+    pair = lmcache_pair(TRACK)
     pair["comparison"]["generation_diverged"] = divergence(pair)
-    save("sync", pair)
+    save(TRACK, pair)
 else:
     pair = lmcache_pair("lmcache")
     pair["comparison"]["generation_diverged"] = divergence(pair)
