@@ -17,7 +17,7 @@ from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
 )
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     BytesBufferMemoryObj,
     GDSMemoryObject,
     MemoryObj,
@@ -31,12 +31,12 @@ def managers() -> Iterator[tuple[DramL1Manager, DramL1Manager]]:
     """Keep real L1 lifecycle/allocation, replacing only CPU pinning calls."""
     with (
         patch(
-            "lmcache.v1.server_common.memory.memory_management._allocate_cpu_memory",
+            "lmcache.v1.server_common.memory_management._allocate_cpu_memory",
             side_effect=lambda size, *args, **kwargs: torch.empty(
                 size, dtype=torch.uint8
             ),
         ),
-        patch("lmcache.v1.server_common.memory.memory_management._free_cpu_memory"),
+        patch("lmcache.v1.server_common.memory_management._free_cpu_memory"),
     ):
         config = L1ManagerConfig(
             memory_config=L1MemoryManagerConfig(

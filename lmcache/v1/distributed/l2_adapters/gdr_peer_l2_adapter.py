@@ -34,7 +34,7 @@ from lmcache.v1.distributed.transfer_channel import (
     TransferChannelClient,
     get_transfer_channel_context,
 )
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     BorrowedMemoryObj,
     Lease,
     PendingRead,

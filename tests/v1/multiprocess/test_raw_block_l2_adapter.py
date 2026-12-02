@@ -42,7 +42,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (  # noqa: E
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryObj  # noqa: E402
+from lmcache.v1.server_common.memory_management import MemoryObj  # noqa: E402
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 

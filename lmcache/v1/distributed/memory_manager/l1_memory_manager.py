@@ -15,7 +15,7 @@ from lmcache.v1.memory_allocators.lazy_memory_allocator import (
     mlock_on_fault,
 )
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
 )

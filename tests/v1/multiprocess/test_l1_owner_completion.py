@@ -28,8 +28,8 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
-from lmcache.v1.server_common.memory import memory_management
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common import memory_management
+from lmcache.v1.server_common.memory_management import MemoryObj
 from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 
 

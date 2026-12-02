@@ -14,7 +14,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
-from lmcache.v1.server_common.memory.memory_management import GDSMemoryObject
+from lmcache.v1.server_common.memory_management import GDSMemoryObject
 
 _ALIGN = 4096
 

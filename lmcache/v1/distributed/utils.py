@@ -21,7 +21,7 @@ from lmcache.v1.common.logging import init_logger
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.server_common.memory.memory_management import MemoryFormat
+    from lmcache.v1.server_common.memory_management import MemoryFormat
 
 logger = init_logger(__name__)
 

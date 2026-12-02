@@ -11,7 +11,7 @@ at the owner and to a read of the bytes into a device region at retrieve time.
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     BorrowedMemoryObj,
     MemoryObj,
     MemoryObjMetadata,

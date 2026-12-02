@@ -36,7 +36,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.server_common.memory.memory_management import MemoryFormat
+from lmcache.v1.server_common.memory_management import MemoryFormat
 
 # Test helpers
 from tests.v1.distributed.utils import ranked_spec, single_row_spec

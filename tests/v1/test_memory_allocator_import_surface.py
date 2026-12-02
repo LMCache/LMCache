@@ -65,7 +65,7 @@ def test_allocator_submodule_first_import_keeps_core_surface() -> None:
         from lmcache.v1.memory_allocators.tensor_memory_allocator import (
             TensorMemoryAllocator,
         )
-        from lmcache.v1.server_common.memory.memory_management import (
+        from lmcache.v1.server_common.memory_management import (
             MemoryAllocatorInterface,
             MemoryFormat,
         )
@@ -89,7 +89,7 @@ def test_multiple_allocator_submodule_imports_keep_core_surface() -> None:
         from lmcache.v1.memory_allocators.tensor_memory_allocator import (
             TensorMemoryAllocator,
         )
-        from lmcache.v1.server_common.memory.memory_management import (
+        from lmcache.v1.server_common.memory_management import (
             MemoryObj,
             TensorMemoryObj,
         )
@@ -106,7 +106,7 @@ def test_memory_management_all_keeps_only_core_names() -> None:
     """The memory_management import surface lists only core memory types."""
     _run_import_script(
         """
-        import lmcache.v1.server_common.memory.memory_management as memory_management
+        import lmcache.v1.server_common.memory_management as memory_management
 
         allocator_names = {
             "AdHocMemoryAllocator",

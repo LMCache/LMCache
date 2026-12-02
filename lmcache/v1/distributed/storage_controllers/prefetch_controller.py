@@ -71,7 +71,7 @@ from lmcache.v1.platform import (
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.server_common.memory.memory_management import MemoryObj
+    from lmcache.v1.server_common.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 

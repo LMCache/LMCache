@@ -15,7 +15,7 @@ import torch
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.platform import consume_fd
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     MemoryFormat,
     MemoryObj,
     MemoryObjMetadata,
@@ -53,7 +53,7 @@ def make_aligned_tensor(
         raise ValueError("align_bytes must be positive")
     if use_hugepages:
         # First Party
-        from lmcache.v1.server_common.memory.memory_management import (
+        from lmcache.v1.server_common.memory_management import (
             _allocate_cpu_memory,
         )
 

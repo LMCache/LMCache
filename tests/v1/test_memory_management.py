@@ -15,7 +15,7 @@ from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
 )
 from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
 from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
     MemoryObjMetadata,
@@ -381,7 +381,7 @@ def test_byte_array_caches_ctypes_array_type():
        logical byte length).
     """
     # First Party
-    from lmcache.v1.server_common.memory.memory_management import (
+    from lmcache.v1.server_common.memory_management import (
         _get_cached_ubyte_array_type,
     )
 

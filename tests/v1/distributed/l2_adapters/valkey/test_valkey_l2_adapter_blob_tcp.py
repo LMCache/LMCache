@@ -205,7 +205,7 @@ from lmcache.v1.distributed.l2_adapters.valkey_l2_adapter import (  # noqa: E402
     ValkeyL2AdapterConfig,
 )
 from lmcache.v1.platform import consume_fd  # noqa: E402
-from lmcache.v1.server_common.memory.memory_management import (  # noqa: E402
+from lmcache.v1.server_common.memory_management import (  # noqa: E402
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,

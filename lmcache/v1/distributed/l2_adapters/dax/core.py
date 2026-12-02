@@ -18,7 +18,7 @@ import torch
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.utils import DiskCacheMetadata, check_dax_range
-from lmcache.v1.server_common.memory.memory_management import MemoryFormat, MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryFormat, MemoryObj
 
 logger = init_logger(__name__)
 

@@ -62,7 +62,7 @@ from lmcache.v1.distributed.serde import (
     serialized_layout_desc,
 )
 from lmcache.v1.platform import consume_fd, create_event_notifier
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 

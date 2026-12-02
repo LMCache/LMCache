@@ -42,7 +42,7 @@ from lmcache.v1.distributed.utils import (
     TORCH_DTYPE_TO_STR_DTYPE,
     DiskCacheMetadata,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryFormat, MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryFormat, MemoryObj
 
 logger = init_logger(__name__)
 

@@ -36,7 +36,7 @@ from lmcache.v1.gpu_connector.gds_context import (
     get_gds_context,
     initialize_gds_context,
 )
-from lmcache.v1.server_common.memory.memory_management import GDSMemoryObject
+from lmcache.v1.server_common.memory_management import GDSMemoryObject
 
 
 def _fake_stream(handle: int):

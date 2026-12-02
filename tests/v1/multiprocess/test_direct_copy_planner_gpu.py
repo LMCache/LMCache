@@ -47,7 +47,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (  # noqa: E4
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryObj  # noqa: E402
+from lmcache.v1.server_common.memory_management import MemoryObj  # noqa: E402
 from tests.v1.multiprocess.dma_test_utils import no_l1  # noqa: E402
 import lmcache.cuda_ops as cuda_ops  # noqa: E402
 import lmcache.lmcache_native as lmcache_native  # noqa: E402

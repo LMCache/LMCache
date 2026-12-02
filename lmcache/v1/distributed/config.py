@@ -223,7 +223,7 @@ def _check_hugepage_availability(size_in_bytes: int) -> None:
 
     We only use 2 MiB hugepages rather than the system default pool reported
     in ``/proc/meminfo`` (which can be 1 GiB on some hosts). Mirrors
-    ``_read_hugepage_info`` from ``lmcache.v1.server_common.memory.memory_management``.
+    ``_read_hugepage_info`` from ``lmcache.v1.server_common.memory_management``.
 
     Args:
         size_in_bytes: Byte size of the hugepage-backed L1 buffer.

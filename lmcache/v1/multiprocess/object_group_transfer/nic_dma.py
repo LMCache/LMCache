@@ -18,7 +18,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     StepTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
 

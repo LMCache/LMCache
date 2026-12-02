@@ -9,7 +9,7 @@ import torch
 
 # First Party
 from lmcache.v1.platform import current_device_spec
-import lmcache.v1.server_common.memory.memory_management as memory_management
+import lmcache.v1.server_common.memory_management as memory_management
 
 
 @pytest.fixture(autouse=True)

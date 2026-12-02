@@ -16,7 +16,7 @@ from lmcache.v1.distributed.serde.turboquant import (
     TurboQuantSerdeConfig,
     TurboQuantSerializer,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 
 
 @dataclass

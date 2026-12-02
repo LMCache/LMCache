@@ -57,7 +57,7 @@ from lmcache.v1.kv_codec.asym_k16_v8 import (
     dequantize_v_fp8,
     quantize_v_fp8,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 
 _GROUP_SIZE_STORAGE_ONLY = 2  # (K, V) on both sides for this mode.
 _GROUP_SIZE_V_ONLY = 2  # (None, V) on serialize ; (None|K_out, V_out) on deserialize.

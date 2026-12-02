@@ -36,7 +36,7 @@ from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L2AdapterEvictionState,
     L2EvictionController,
 )
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,

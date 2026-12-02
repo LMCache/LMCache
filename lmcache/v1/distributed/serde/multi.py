@@ -62,7 +62,7 @@ import abc
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde.base import Deserializer, Serializer
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 
 # A fixed-length tuple of optional MemoryObjs. ``None`` denotes an
 # absent slot whose semantics are defined per-implementation: on the

@@ -26,7 +26,7 @@ from lmcache.v1.distributed.serde.asym_k16_v8 import (
     AsymK16V8MultiSerializer,
 )
 from lmcache.v1.distributed.serde.multi import MemoryObjGroup
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 
 _TEST_KEY = ObjectKey(chunk_hash=b"\x00" * 32, model_name="test", kv_rank=0)
 

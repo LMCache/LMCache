@@ -38,8 +38,8 @@ from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
 from lmcache.v1.platform import consume_fd, create_event_notifier
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
-import lmcache.v1.server_common.memory.memory_management as memory_management
+from lmcache.v1.server_common.memory_management import MemoryObj
+import lmcache.v1.server_common.memory_management as memory_management
 
 ALIGN = 4096
 L1_SLOTS = 8

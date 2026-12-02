@@ -35,7 +35,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
     PosixBlockIO,
     PosixBlockIOConfig,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryObj, TensorMemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj, TensorMemoryObj
 from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
     RAW_BLOCK_CI_BLOCK_ALIGN,
     RAW_BLOCK_CI_CAPACITY_BYTES,

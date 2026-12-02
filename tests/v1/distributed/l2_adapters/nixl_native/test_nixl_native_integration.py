@@ -27,7 +27,7 @@ from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
     load_nixl_client_class,
 )
 from lmcache.v1.platform import consume_fd
-from lmcache.v1.server_common.memory.memory_management import (
+from lmcache.v1.server_common.memory_management import (
     MemoryFormat,
     MemoryObj,
     MemoryObjMetadata,

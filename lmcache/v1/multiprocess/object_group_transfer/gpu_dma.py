@@ -23,7 +23,7 @@ from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
 )
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
 

@@ -10,7 +10,7 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.server_common.memory.memory_management import AddressManager
+from lmcache.v1.server_common.memory_management import AddressManager
 
 
 class TestAddressManagerBasic:

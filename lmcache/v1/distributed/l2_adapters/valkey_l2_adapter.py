@@ -74,7 +74,7 @@ from lmcache.v1.distributed.l2_adapters.valkey.rdma_worker_pool import (
 )
 from lmcache.v1.distributed.l2_adapters.valkey.worker_pool import ValkeyWorkerPool
 from lmcache.v1.platform import create_event_notifier
-from lmcache.v1.server_common.memory.memory_management import MemoryObj
+from lmcache.v1.server_common.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 

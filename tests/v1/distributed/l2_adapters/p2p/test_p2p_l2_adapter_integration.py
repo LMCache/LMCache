@@ -86,7 +86,7 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
-from lmcache.v1.server_common.memory.memory_management import (  # noqa: E402
+from lmcache.v1.server_common.memory_management import (  # noqa: E402
     MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,

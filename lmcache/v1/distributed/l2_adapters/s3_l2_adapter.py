@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.api import MemoryLayoutDesc
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
-    from lmcache.v1.server_common.memory.memory_management import MemoryObj
+    from lmcache.v1.server_common.memory_management import MemoryObj
 
 # Third Party
 from awscrt import auth, io, s3
