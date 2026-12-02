@@ -1,0 +1,52 @@
+# MUSA serving E2E. Uploaded by musa-mp-test.
+# All modes use the shared multiprocess harness.
+
+env:
+  HF_HUB_OFFLINE: "1"
+  LMCACHE_TRACK_USAGE: "false"
+  DEFAULT_MODEL: "/models/Qwen3-0.6B"
+  MODEL: "/models/Qwen3-0.6B"
+  SGLANG_MAX_TOTAL_TOKENS: "16384"
+  SGLANG_MEM_FRACTION_STATIC: "0.50"
+  MUSA_VISIBLE_DEVICES: "0"
+  TRANSFORMERS_OFFLINE: "1"
+
+x-musa-hw: &musa-hw
+  concurrency: 1
+  concurrency_group: "lmcache/musa-hardware-smoke"
+  agents: { queue: "MooreThreads" }
+
+steps:
+  - label: "MUSA vLLM E2E"
+    <<: *musa-hw
+    key: "musa_vllm_e2e"
+    command: bash .buildkite/k3_tests/musa/run-in-container.sh vllm-e2e
+    timeout_in_minutes: 90
+    env:
+      MUSA_CI_ARTIFACT_DIR: "musa-ci-artifacts/vllm-e2e"
+      MUSA_MP_TEST_MODE: "lm_eval"
+      INFERENCE_ENGINE: "vllm"
+      VERIFY_LMCACHE_RETRIEVAL: "true"
+      LM_EVAL_VERIFY_MODE: "samples"
+      LIMIT: "4"
+      NUM_CONCURRENT: "2"
+    artifact_paths:
+      - "musa-ci-artifacts/vllm-e2e/**/*"
+
+  - label: "MUSA SGLang E2E"
+    <<: *musa-hw
+    key: "musa_sglang_e2e"
+    command: bash .buildkite/k3_tests/musa/run-in-container.sh sglang-e2e
+    timeout_in_minutes: 90
+    env:
+      MUSA_CI_ARTIFACT_DIR: "musa-ci-artifacts/sglang-e2e"
+      MUSA_E2E_STARTUP_TIMEOUT: "900"
+      MUSA_MP_TEST_MODE: "lm_eval"
+      INFERENCE_ENGINE: "sglang"
+      VERIFY_LMCACHE_RETRIEVAL: "true"
+      LM_EVAL_VERIFY_MODE: "score"
+      SCORE_TOLERANCE: "0.01"
+      LIMIT: "4"
+      NUM_CONCURRENT: "2"
+    artifact_paths:
+      - "musa-ci-artifacts/sglang-e2e/**/*"
