@@ -20,6 +20,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -1360,6 +1361,7 @@ def test_payload_uecc_drops_only_the_overlapping_owner(
         assert _put(core, 4, SMALL)
         assert _rel(core, 4) == SLOT + SMALL_STRIDE
         assert core.size_class_usage(1.0)[1] == 2 * SMALL_STRIDE
+        _assert_owner_buckets(core)
     finally:
         core.close()
 
@@ -1939,6 +1941,40 @@ def test_isolated_eviction_makes_room_for_a_refused_class(
         else:
             pytest.fail("b's whole-slot store starved under per-salt eviction")
         assert lru["b"] == ([100] if b_has_small_entry else [])
+    finally:
+        core.close()
+
+
+def _assert_owner_buckets(core: SizeClassRawBlockCore) -> None:
+    """White box: the owner-count buckets match a scan of the segments."""
+    expected: dict[int, set[int]] = {}
+    with core._lock:
+        segments = core._segments
+        buckets = core._owner_buckets
+        for slot, seg in segments.items():
+            if seg.committed and not seg.retired:
+                expected.setdefault(len(seg.owners), set()).add(slot)
+        assert {count: set(slots) for count, slots in buckets.items()} == expected
+
+
+def test_owner_buckets_follow_stores_deletes_and_failed_writes(
+    tmp_path: Path,
+) -> None:
+    rng = random.Random(7)
+    faults = _Faults(write=lambda offsets: "fail" if rng.random() < 0.05 else None)
+    core = _open(_device(tmp_path, 4), faults, slots=4)
+    assert isinstance(core, SizeClassRawBlockCore)
+    live: list[tuple[int, str]] = []
+    try:
+        for chunk in range(400):
+            if live and rng.random() < 0.45:
+                victim = live.pop(rng.randrange(len(live)))
+                core.delete_many([_key(*victim).encoded])
+            else:
+                salt = rng.choice(["a", "b", "c"])
+                if _put(core, chunk, rng.choice([SMALL, MID, BIG]), salt=salt):
+                    live.append((chunk, salt))
+            _assert_owner_buckets(core)
     finally:
         core.close()
 
