@@ -8,11 +8,12 @@ The ``npu`` backend runs LMCache on Ascend NPUs with
 engine. The in-tree device package
 (``lmcache/v1/platform/devices/npu``) implements the community ``DeviceSpec``
 and ``DeviceOps`` interfaces, the per-layer IPC wrapper, event IPC, cache
-context, and host-memory pinning. Compiled NPU kernels and transfer
-optimizations live in the external
+context, and host-memory pinning, and the multiprocess (MP) block-transfer
+kernel is built in-tree as ``lmcache.npu_ops``. The in-process kernels and
+the HCCL/HIXL transfer channels live in the external
 `LMCache-Ascend <https://github.com/LMCache/LMCache-Ascend>`_ plugin
-(``lmcache_ascend``); the in-tree backend binds them through
-``lmcache_ascend.ops``.
+(``lmcache_ascend``), which LMCache also imports as an optional activation
+hook for hardware-specific patches.
 
 NPU supports both multiprocess (MP) transfer modes and, unlike the
 engine-driven backends, defaults to **LMCache-driven** transfer. That default
@@ -30,6 +31,7 @@ Validated on Atlas A2/A3 (Ascend 910B). Atlas A5 is planned but not yet
 supported, and Atlas 300I Duo is not supported.
 
 - CANN Toolkit >= 8.5.0 and Ascend driver >= 25.5.
+- CMake >= 3.17, which builds ``lmcache.npu_ops`` from source.
 - Python >= 3.10 (LMCache-Ascend supports 3.10-3.12).
 - PyTorch >= 2.8.0 with the ``torch_npu`` package.
 - vLLM and vLLM-Ascend >= 0.23.0.
@@ -48,13 +50,23 @@ environment:
 
    git clone https://github.com/LMCache/LMCache.git
    cd LMCache
-   pip install -v --no-build-isolation -e .
+   pip install -r requirements/build.txt
+   TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip install -v --no-build-isolation -e .
    cd ..
 
    git clone --recurse-submodules \
        https://github.com/LMCache/LMCache-Ascend.git
    cd LMCache-Ascend
    pip install -v --no-build-isolation -e .
+
+``--no-build-isolation`` builds inside the current environment, so the LMCache
+step needs ``requirements/build.txt`` installed first: its ``grpcio-tools``
+generates the gRPC bindings that ``lmcache server`` needs, and an editable
+build only warns when it has to skip them, leaving ``lmcache server`` unable
+to load its runtime. ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` keeps ``torch_npu``
+out of the build: ``setup.py`` imports torch to detect the device, and with
+the CANN runtime loaded the protoc embedded in ``grpcio-tools`` crashes
+inside ``build_py``.
 
 The ``third_party/hcomm`` submodule must match the container's CANN version.
 Check the installed CANN version, switch the submodule to the matching tag
@@ -79,8 +91,17 @@ Verify the installation:
 
 .. code-block:: bash
 
+   python -c "import lmcache.npu_ops"   # MP kernel, built in-tree
    python -c "import lmcache_ascend"
    lmcache server --help | grep supported-transfer-mode
+
+``lmcache.npu_ops`` is built when the LMCache install finds the CANN toolkit
+and ``torch_npu`` and an NPU is visible (``npu-smi``). On a build host without
+the NPU driver, set ``SOC_VERSION`` (for example ``Ascend910B3``) before
+installing LMCache; ``BUILD_WITH_ASCEND=1`` selects the build unconditionally.
+Build profiles are tried by name, so ``ascend`` is checked before ``cuda``:
+on a host with both an NPU and CUDA GPUs only the Ascend extension is built;
+set ``BUILD_WITH_CUDA=1`` to build the CUDA extension there instead.
 
 LMCache selects ``npu`` automatically when ``torch.npu`` reports an
 available device. To pin the backend, set:

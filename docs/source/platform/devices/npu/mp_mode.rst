@@ -6,7 +6,7 @@ MP Mode on Ascend NPU
 MP mode is the multiprocess deployment architecture of LMCache: the KV cache
 is owned by a standalone ``lmcache server`` process, and vLLM attaches to it
 through the ``LMCacheMPConnector``. The server owns L1/L2 storage, eviction,
-and lookup; the engine talks to it over the MP protocol (ZMQ control plane +
+and lookup; the engine talks to it over the MP protocol (gRPC control plane +
 shared-memory / device-handle data plane). Compared with running LMCache inside
 the vLLM process, this keeps cache work out of the engine loop and allows one
 cache to be shared by several engines.
@@ -79,10 +79,11 @@ Relationship to the LMCache dev branch
 --------------------------------------
 
 The MP architecture (the ``lmcache server`` CLI, the ``LMCacheMPConnector``,
-and the transfer-mode layer) is developed on the LMCache ``dev`` branch. The
-matching Ascend backends (NPU platform routing, block-transfer ops, hccl/hixl
-bindings) live in the LMCache-Ascend repository. Install both from the
-official repositories only -- see :doc:`lmcache_driven` for the exact
+and the transfer-mode layer) is developed on the LMCache ``dev`` branch,
+together with the Ascend MP backends: NPU platform routing and the
+block-transfer kernel (``lmcache.npu_ops``). The in-process kernels and the
+hccl/hixl bindings live in the LMCache-Ascend repository. Install both from
+the official repositories only -- see :doc:`lmcache_driven` for the exact
 procedure. Do not mix this checkout with the LMCache release used by the
 legacy in-process connector (``LMCacheAscendConnectorV1Dynamic``) in one
 environment.

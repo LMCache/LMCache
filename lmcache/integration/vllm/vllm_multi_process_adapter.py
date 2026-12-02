@@ -26,13 +26,17 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    TransferContext,
+    create_transfer_context,
+)
 from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
@@ -1494,10 +1498,8 @@ class LMCacheMPWorkerAdapter:
         self._health_event = threading.Event()
         self._health_event.set()
 
-        # Heartbeat thread is created but NOT started yet.
-        # It will be lazily started on the first store or retrieve
-        # request, by which time vLLM is fully ready (model loaded,
-        # KV caches allocated, warmup & CUDA graph capture done).
+        # The connector starts heartbeat after startup-ready registration.
+        # Old vLLM and direct adapter users retain lazy start on first transfer.
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
@@ -1607,6 +1609,10 @@ class LMCacheMPWorkerAdapter:
             layout_hints if layout_hints is not None else vllm_layout_hints()
         )
         self._send_register_kv_caches_request(kv_caches)
+
+    def start_heartbeat(self) -> None:
+        """Start heartbeat once after ready registration, without waiting for I/O."""
+        self._ensure_heartbeat_started()
 
     def unregister_kv_caches(self) -> None:
         """Drop the server's registration of the KV caches so the engine can
@@ -1773,14 +1779,9 @@ class LMCacheMPWorkerAdapter:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Lazily start the heartbeat on first store or retrieve.
+        """Start once, after readiness or on direct adapter users' first I/O.
 
-        The heartbeat starts healthy (the event was set at construction). A
-        live worker pings every interval, refreshing its server-side
-        ``last_seen``, so it is never reaped while alive -- no re-registration
-        is needed at startup, and the first store/retrieve is not gated. The
-        recover callback still re-registers on a genuine unhealthy->healthy
-        edge (server restart).
+        Registration-aware probes recover lost KV state before restoring health.
         """
         if self._heartbeat is not None:
             return
@@ -1794,8 +1795,54 @@ class LMCacheMPWorkerAdapter:
                 instance_id=self.instance_id,
             )
             heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.start()
             self._heartbeat = heartbeat
+
+    def _probe_registration(self) -> bool | None:
+        """Probe primary KV state, except while the engine has released it."""
+        with self._registration_lock:
+            context = None if self._kv_caches_released else self.transfer_ctx
+        if context is None:
+            return (
+                True
+                if send_ping(
+                    self.req_client, self._heartbeat_interval, self.instance_id
+                )
+                else None
+            )
+        registration_type = (
+            "register_kv_cache_engine_driven_context"
+            if isinstance(context, EngineDrivenTransferContext)
+            else "register_kv_cache"
+        )
+        deadline = time.monotonic() + self._heartbeat_interval
+        try:
+            probe = self.req_client.ping_registered(self.instance_id, registration_type)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            return probe.result(timeout=remaining)
+        except REQUEST_FAILURES:
+            logger.debug("Worker registration probe failed", exc_info=True)
+
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            capabilities = self.req_client.get_experimental()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            features = capabilities.result(timeout=remaining)
+        except REQUEST_FAILURES:
+            logger.debug("Worker heartbeat capability check failed", exc_info=True)
+            return None
+        if "ping_registered" in features:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
+            return True
+        return None
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
@@ -1807,9 +1854,9 @@ class LMCacheMPWorkerAdapter:
         return heartbeat is not None and heartbeat.stop_requested
 
     def _reregister_kv_caches_callback(self) -> bool:
-        """Heartbeat recover callback: re-register KV caches after the
-        server returns. Runs on the heartbeat thread, before the health
-        event is set.
+        """Re-register KV caches after an outage or missing-registration probe.
+
+        Runs on the heartbeat thread before the health event is set.
 
         Returns:
             ``True`` if nothing needs re-registering or registration
