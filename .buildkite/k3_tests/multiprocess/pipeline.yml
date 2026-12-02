@@ -263,6 +263,7 @@ steps:
           CLIENT_CHUNK_SIZE: "512"
           SECOND_CLIENT_CHUNK_SIZE: "768"
         timeout_in_minutes: 30
+        retry: *flaky-retry
         agents: { queue: "k8s" }
         plugins: [{ kubernetes: { podSpec: *pod-2gpu } }]
         artifact_paths: ["*.log", "ci_results_*/multi_chunk_size/**/*"]
