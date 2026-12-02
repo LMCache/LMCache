@@ -11,11 +11,13 @@ status codes. It owns the node's :class:`WarmPrefetchJobs` table.
 
 # Standard
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.distributed.api import (
+    FULL_ATTENTION_WINDOW_CHUNKS,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -27,9 +29,9 @@ from lmcache.v1.multiprocess.cache_control.errors import (
     Unavailable,
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
     named_chunks_of_keys,
     resolve_grouped_chunk_keys,
-    resolve_grouped_object_keys,
 )
 from lmcache.v1.multiprocess.warm_prefetch import (
     COMPLETED,
@@ -81,12 +83,15 @@ class PrefetchService:
         )
         registry = self._engine.context.layout_desc_registry
         try:
-            token_hasher = registry.get_token_hasher(model_name, world_size)
-            key_groups, chunks = resolve_grouped_object_keys(
-                token_hasher,
+            chunk_hashes = hash_token_ids(
+                registry.get_token_hasher(model_name, world_size), token_ids
+            )
+            if not chunk_hashes:
+                return {"chunks": 0, "status": "noop"}
+            key_groups = resolve_grouped_chunk_keys(
+                chunk_hashes,
                 model_name,
                 world_size,
-                token_ids,
                 cache_salt,
                 group_layout_descs,
                 attn_desc,
@@ -95,10 +100,12 @@ class PrefetchService:
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
-        if not chunks:
-            return {"chunks": 0, "status": "noop"}
         request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
-        return {"request_id": request_id, "chunks": chunks, "status": "submitted"}
+        return {
+            "request_id": request_id,
+            "chunks": len(chunk_hashes),
+            "status": "submitted",
+        }
 
     def submit_keys(
         self, keys: list[ObjectKey], source_tier: Tier, target_tier: Tier
@@ -147,6 +154,12 @@ class PrefetchService:
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
+        # The named chunks need not be a contiguous prefix, so there is no
+        # trailing window to keep: each must be loaded.
+        key_groups = [
+            replace(row, sliding_window_size=FULL_ATTENTION_WINDOW_CHUNKS)
+            for row in key_groups
+        ]
         request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
         return {
             "request_id": request_id,

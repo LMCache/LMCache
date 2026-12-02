@@ -15,7 +15,8 @@ from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, MemoryLayoutDesc
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
-    resolve_grouped_object_keys,
+    hash_token_ids,
+    resolve_grouped_chunk_keys,
 )
 
 CHUNK_SIZE = 4
@@ -40,11 +41,10 @@ def test_prefetch_rows_cover_every_group_with_its_own_layout_and_window():
     windows = AttnWindowDesc(num_chunks_in_sw=[-1, 3, 1], world_size=2)
     tags = {"adapter": "A", "version": "2"}
 
-    rows, chunks = resolve_grouped_object_keys(
-        _hasher(),
+    rows = resolve_grouped_chunk_keys(
+        hash_token_ids(_hasher(), TOKENS),
         "m",
         2,
-        TOKENS,
         "alice",
         layouts,
         windows,
@@ -52,7 +52,6 @@ def test_prefetch_rows_cover_every_group_with_its_own_layout_and_window():
         tags=tags,
     )
 
-    assert chunks == CHUNKS
     assert [row.object_group_id for row in rows] == [0, 0, 1, 1, 2, 2]
     assert [row.sliding_window_size for row in rows] == [-1, -1, 3, 3, 1, 1]
     for row in rows:
@@ -66,11 +65,10 @@ def test_a_group_with_no_layout_is_refused():
     windows = AttnWindowDesc(num_chunks_in_sw=[-1, 3], world_size=1)
 
     with pytest.raises(ValueError):
-        resolve_grouped_object_keys(
-            _hasher(),
+        resolve_grouped_chunk_keys(
+            hash_token_ids(_hasher(), TOKENS),
             "m",
             1,
-            TOKENS,
             "alice",
             {0: _layout(8)},
             windows,
@@ -78,17 +76,5 @@ def test_a_group_with_no_layout_is_refused():
         )
 
 
-def test_a_sub_chunk_sequence_resolves_to_nothing_in_any_group():
-    windows = AttnWindowDesc(num_chunks_in_sw=[-1, 3], world_size=1)
-    layouts = {0: _layout(8), 1: _layout(16)}
-
-    assert resolve_grouped_object_keys(
-        _hasher(),
-        "m",
-        1,
-        TOKENS[:2],
-        "alice",
-        layouts,
-        windows,
-        DEFAULT_SHARD_REPLICATION_DESC,
-    ) == ([], 0)
+def test_a_sub_chunk_sequence_hashes_to_no_chunks():
+    assert hash_token_ids(_hasher(), TOKENS[:2]) == []
