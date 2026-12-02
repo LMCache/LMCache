@@ -728,22 +728,27 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "Specify exactly one instance_id or non-empty worker_set_id"
             )
         with self._lock:
-            ids = (
-                [instance_id]
-                if instance_id is not None
-                else [
+            if instance_id is not None:
+                ids = [instance_id] if instance_id in self._cache_contexts else []
+            else:
+                ids = [
                     iid
                     for iid, entry in self._cache_contexts.items()
                     if entry.worker_set_id == worker_set_id
                 ]
-            )
-            entries = [
-                self._cache_contexts.pop(iid)
-                for iid in ids
-                if iid in self._cache_contexts
-            ]
-        # The list owns the remaining references until IPC reclamation.
+            entries = [self._cache_contexts.pop(iid) for iid in ids]
+        if not entries:
+            if instance_id is not None:
+                logger.warning(
+                    "No registered GPU context found for instance ID %d", instance_id
+                )
+            return
+
+        # Keep the entries only in this list so _release_entries can drop the
+        # last references before reclaiming CUDA IPC memory.
         self._release_entries(entries)
+        for iid in ids:
+            logger.info("Unregistered KV cache for GPU ID %d", iid)
 
     @request_handler(
         HandlerType.BLOCKING,

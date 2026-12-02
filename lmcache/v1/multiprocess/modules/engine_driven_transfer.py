@@ -595,8 +595,14 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ]
             for iid, _ in popped:
                 self._strategies.pop(iid, None)
+        if not popped and instance_id is not None:
+            logger.warning(
+                "No registered non-GPU context found for instance ID %d",
+                instance_id,
+            )
         for iid, entry in popped:
             self._release_entry(iid, entry)
+            logger.info("Unregistered non-CUDA context for instance ID %d", iid)
 
     @request_handler(
         HandlerType.BLOCKING,
