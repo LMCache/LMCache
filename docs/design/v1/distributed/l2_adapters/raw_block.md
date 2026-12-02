@@ -276,11 +276,16 @@ that needs the metadata region cleared first.
   than an empty container is refused without pressure. A rolled-back
   (uncommitted) store does not mark metadata dirty, so a load-off run with no
   successful store never supersedes the older copies.
-- **Usage.** Segments with committed entries times `slot_bytes`; per salt, a
-  segment's `slot_bytes` split evenly among its entries with the remainder to
-  the smallest salt. These shares sum to the physical occupancy; checkpoint
-  pressure raises the total and each salt independently. Listeners get the
-  stride as the stored size.
+- **Usage.** Logical bytes: the strides of committed entries, in total and
+  per salt, so deleting any entry lowers usage (the eviction controller
+  deletes while usage is at the watermark) and salts do not affect each other.
+  Logical bytes ignore free sub-slots, so they can stay below the watermark
+  while no segment is free and stores of another class fail for good. A store
+  refused for lack of a sub-slot or slot (not for its size) therefore raises
+  usage to the eviction watermark, through the same mechanism as a refused
+  checkpoint record: the total, and the requesting salt when it has committed
+  entries; it ends once that class has an open segment or a slot is free, or
+  with the salt's last entry. Listeners get the stride as the stored size.
 - **Structure.** The flag selects `SizeClassRawBlockCore` and
   `SizeClassRawBlockL2Adapter`, subclasses that override allocation, slot
   release on delete, checkpoint writing, startup recovery, quarantine and

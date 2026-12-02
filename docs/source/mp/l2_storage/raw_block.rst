@@ -301,16 +301,17 @@ until an entry of that size fits the stored index; every checkpoint therefore
 holds the whole index. A single entry larger than an empty checkpoint copy
 (for example with very long ``cached_positions``) only fails its store.
 
-Usage counts slots that hold committed objects (``slot_bytes`` each; parked
-slots and in-flight stores are not counted). Per ``cache_salt``, a slot's
-``slot_bytes`` is split evenly among its objects, the remainder going to the
-smallest salt, so the per-salt shares of physical occupancy sum to it;
-checkpoint-index pressure (above) can raise the total and each salt's value
+Usage counts the stride of each stored object, in total and per
+``cache_salt`` (in-flight stores are not counted), so every eviction lowers it
+and one salt's objects never change another salt's value. Free sub-slots are
+not counted, so usage can stay below the eviction watermark while every slot
+holds some object. A store that finds no free sub-slot of its class and no
+free slot therefore fails and raises usage to the eviction watermark (the
+total, and the storing salt when it has stored objects) until an object of
+that class can be placed again, so eviction frees space for it. Checkpoint-index
+pressure (above) and this pressure raise the total and each salt's value
 independently, so the reported per-salt values need not sum to the reported
-total. Stores fill a slot of
-their own salt first, so slots are rarely shared, but a salt's charge rises
-when another salt leaves a shared slot. Listeners receive the stride as each
-object's size.
+total. Listeners receive the stride as each object's size.
 
 A confirmed payload media error retires the whole slot but drops only the
 objects whose bytes overlap the failed read; the others keep serving.

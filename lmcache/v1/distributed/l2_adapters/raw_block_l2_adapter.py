@@ -1535,8 +1535,9 @@ class SizeClassRawBlockL2Adapter(RawBlockL2Adapter):
         """Return the core's usage with slot size classes.
 
         Returns:
-            The core's capacity, occupancy and per-salt shares, raised by
-            checkpoint-index pressure (see ``SizeClassRawBlockCore.size_class_usage``).
+            The core's capacity and the strides of stored objects, in total and
+            per salt, raised by checkpoint-index and allocation pressure (see
+            ``SizeClassRawBlockCore.size_class_usage``).
         """
         capacity, total, by_salt = self._core.size_class_usage(self._pressure_watermark)
         return AdapterUsage(

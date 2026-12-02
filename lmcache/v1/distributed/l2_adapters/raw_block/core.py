@@ -202,9 +202,8 @@ class _Segment:
     owners: dict[int, tuple[str, str]] = field(default_factory=dict)
     # Largest ``owners`` size since it was last rebuilt (dicts never shrink).
     peak_owners: int = 0
-    # Cache salt -> number of committed entries.
-    committed: dict[str, int] = field(default_factory=dict)
-    peak_committed: int = 0
+    # Number of committed entries.
+    committed: int = 0
     # Parked after emptying in this run, so checkpoints keep running.
     emptied: bool = False
     # Named by a copy that a load-off run did not load: kept for the run.
@@ -239,21 +238,6 @@ class _Segment:
         self.owners[sub] = owner
         self.peak_owners = max(self.peak_owners, len(self.owners))
         return sub
-
-    def add_committed(self, salt: str) -> None:
-        """Count one more committed entry of ``salt``."""
-        self.committed[salt] = self.committed.get(salt, 0) + 1
-        self.peak_committed = max(self.peak_committed, len(self.committed))
-
-    def drop_committed(self, salt: str) -> None:
-        """Count one committed entry of ``salt`` less, compacting the map."""
-        self.committed[salt] -= 1
-        if self.committed[salt]:
-            return
-        del self.committed[salt]
-        if 4 * len(self.committed) < self.peak_committed:
-            self.committed = dict(self.committed)
-            self.peak_committed = len(self.committed)
 
     def release(self, sub: int) -> tuple[str, str]:
         """Free a sub-slot and return its owner."""
@@ -2667,7 +2651,9 @@ class SizeClassRawBlockCore(RawBlockCore):
         # checkpoint and by every attempt at it since (set up at startup).
         self._gate: list[set[int]] = []
         self._written_containers: set[int] = set()
-        self._bytes_by_salt: dict[str, int] = {}
+        # Strides of committed entries: the logical bytes usage reports.
+        self._stride_bytes = 0
+        self._stride_bytes_by_salt: dict[str, int] = {}
         # Encoded key -> checkpoint record, for reservations and entries.
         self._reserved_records: dict[str, bytes] = {}
         self._committed_records: dict[str, bytes] = {}
@@ -2680,6 +2666,10 @@ class SizeClassRawBlockCore(RawBlockCore):
         # has committed records, and once for all other salts.
         self._meta_pressure: dict[str, int] = {}
         self._meta_pressure_other = 0
+        # Size classes a store found no sub-slot or slot for, by the same salt
+        # rule; kept until that class can allocate again.
+        self._slot_pressure: dict[str, set[int]] = {}
+        self._slot_pressure_other: set[int] = set()
         self._offset_digits = 0
         self._checkpoint_lock = threading.Lock()
         self._checkpoint_closed = False
@@ -2769,20 +2759,24 @@ class SizeClassRawBlockCore(RawBlockCore):
     def size_class_usage(
         self, pressure_watermark: float
     ) -> tuple[int, int, dict[str, int]]:
-        """Return physical capacity and usage with slot size classes enabled.
+        """Return capacity and logical usage with slot size classes enabled.
 
-        A slot holding committed entries is charged ``slot_bytes``, split
-        evenly among its entries' cache salts; the remainder goes to the
-        smallest salt among them, so the shares sum to the occupancy.
-        Reservations and parked slots are not charged. The committed
-        checkpoint index raises both values: the total to at least
+        Usage is the sum of the strides of committed entries, in total and per
+        cache salt, so deleting any entry lowers it and salts do not affect
+        each other. Reservations and free sub-slots are not charged. The
+        committed checkpoint index raises both values: the total to at least
         ``capacity * index bytes / container payload capacity`` and each salt
-        to at least its own records' share. After the checkpoint budget refused
-        a record because of committed records, the total, and the requesting
-        salt when it has committed records, are raised to at least
-        ``pressure_watermark * capacity``. Releasing committed records expires
-        that pressure once a record of that size fits, per salt, and with the
-        salt's last record. Reading usage changes no state.
+        to at least its own records' share.
+
+        Pressure raises the total, and the requesting salt when it has
+        committed entries, to at least ``pressure_watermark * capacity``:
+        after the checkpoint budget refused a record because of committed
+        records (until a record of that size fits), and after a store found no
+        sub-slot of its class and no free slot (until that class can allocate
+        again); both end with the salt's last entry. Without the latter,
+        logical bytes can stay below the watermark while every segment holds
+        an object, and stores fail without eviction. Reading usage changes no
+        state.
 
         Args:
             pressure_watermark: Eviction watermark of the adapter (1.0 when it
@@ -2790,34 +2784,29 @@ class SizeClassRawBlockCore(RawBlockCore):
 
         Returns:
             ``(capacity_bytes, total_bytes_used, bytes_by_cache_salt)`` from
-            one snapshot. When metadata pressure dominates, the per-salt values
-            can sum to more than the total.
+            one snapshot. When pressure dominates, the per-salt values can sum
+            to more than the total.
         """
         with self._lock:
             capacity = (
                 self._max_slots - len(self._quarantined_slots)
             ) * self.slot_bytes
             payload_cap = self._meta_payload_capacity()
-            used_slots = len(self._committed_slots) - len(
-                self._committed_slots & self._quarantined_slots
-            )
             # The payload drops one leading record separator.
             committed_index = (
                 self._envelope_len(self._next_slot) - 1 + self._committed_record_bytes
             )
-            total = max(
-                used_slots * self.slot_bytes, capacity * committed_index // payload_cap
-            )
-            by_salt = dict(self._bytes_by_salt)
+            total = max(self._stride_bytes, capacity * committed_index // payload_cap)
+            by_salt = dict(self._stride_bytes_by_salt)
             for salt, record_bytes in self._record_bytes_by_salt.items():
                 by_salt[salt] = max(
                     by_salt.get(salt, 0), capacity * record_bytes // payload_cap
                 )
             floor = math.ceil(pressure_watermark * capacity)
-            for salt in self._meta_pressure:
+            for salt in self._meta_pressure.keys() | self._slot_pressure.keys():
                 total = max(total, floor)
                 by_salt[salt] = max(by_salt.get(salt, 0), floor)
-            if self._meta_pressure_other:
+            if self._meta_pressure_other or self._slot_pressure_other:
                 total = max(total, floor)
             return capacity, total, by_salt
 
@@ -2992,7 +2981,7 @@ class SizeClassRawBlockCore(RawBlockCore):
                     record.head + str(entry.offset).encode() + record.tail
                 )
                 self._reserved_record_bytes += len(self._reserved_records[key])
-                self._commit_owner_locked(entry.offset, key)
+                self._commit_owner_locked(key, entry)
             for slot, seg in self._segments.items():
                 self._set_open_locked(slot, seg)
                 if not seg.owners:
@@ -3071,7 +3060,7 @@ class SizeClassRawBlockCore(RawBlockCore):
 
     def _free_entry_locked(self, encoded_key: str, entry: _Entry) -> None:
         """Return the sub-slot of an entry just removed from the index."""
-        self._release_owner_locked(entry.offset, encoded_key, committed=True)
+        self._release_owner_locked(entry.offset, encoded_key, entry)
 
     def _quarantine_slot_locked(
         self, key: str, observed: _Entry, error: str
@@ -3097,7 +3086,6 @@ class SizeClassRawBlockCore(RawBlockCore):
             self._free_slots.pop(slot, None)
             self._remove_slot_from_affinity_pool_locked(slot)
             if seg is not None:
-                self._add_shares_locked(seg, -1)
                 seg.retired = True
                 if seg.owners:
                     self._set_open_locked(slot, seg)
@@ -3126,7 +3114,7 @@ class SizeClassRawBlockCore(RawBlockCore):
                 self._inflight[key].canceled = True
         for key in removed:
             entry = self._index.pop(key)
-            self._release_owner_locked(entry.offset, key, committed=True)
+            self._release_owner_locked(entry.offset, key, entry)
         self._meta_dirty_total += len(removed)
         return removed
 
@@ -3281,10 +3269,10 @@ class SizeClassRawBlockCore(RawBlockCore):
                 if not write_succeeded or inflight.canceled:
                     self._release_owner_locked(inflight.offset, encoded_key)
                     continue
-                self._index[encoded_key] = _Entry(
+                entry = self._index[encoded_key] = _Entry(
                     offset=inflight.offset, size=inflight.meta.size, meta=inflight.meta
                 )
-                self._commit_owner_locked(inflight.offset, encoded_key)
+                self._commit_owner_locked(encoded_key, entry)
                 self._meta_dirty_total += 1
                 results[i] = True
                 committed.append((i, inflight.meta.size))
@@ -3498,6 +3486,10 @@ class SizeClassRawBlockCore(RawBlockCore):
                     if self._unpinned_parked:
                         self._store_blocked = True
                         self._force_checkpoint_evt.set()
+                    if salt in self._record_bytes_by_salt:
+                        self._slot_pressure.setdefault(salt, set()).add(cls)
+                    else:
+                        self._slot_pressure_other.add(cls)
                     raise
             else:
                 assert self._slot_eligible(slot)
@@ -3675,9 +3667,9 @@ class SizeClassRawBlockCore(RawBlockCore):
             + self._committed_record_bytes
         )
 
-    def _commit_owner_locked(self, offset: int, encoded_key: str) -> None:
+    def _commit_owner_locked(self, encoded_key: str, entry: _Entry) -> None:
         """Count a committed reservation in usage and in the checkpoint index."""
-        slot, seg, sub = self._locate_owner_locked(offset)
+        slot, seg, sub = self._locate_owner_locked(entry.offset)
         _, salt = seg.owners[sub]
         record = self._reserved_records.pop(encoded_key)
         self._committed_records[encoded_key] = record
@@ -3686,36 +3678,41 @@ class SizeClassRawBlockCore(RawBlockCore):
         self._record_bytes_by_salt[salt] = self._record_bytes_by_salt.get(
             salt, 0
         ) + len(record)
-        self._add_shares_locked(seg, -1)
-        seg.add_committed(salt)
-        self._add_shares_locked(seg, 1)
+        stride = self.object_stride(entry.size)
+        self._stride_bytes += stride
+        self._stride_bytes_by_salt[salt] = (
+            self._stride_bytes_by_salt.get(salt, 0) + stride
+        )
+        seg.committed += 1
         self._committed_slots.add(slot)
 
     def _release_owner_locked(
-        self, offset: int, encoded_key: str, *, committed: bool = False
+        self, offset: int, encoded_key: str, entry: _Entry | None = None
     ) -> None:
         """Return the sub-slot of a reservation or entry to its segment.
 
         Args:
             offset: Device offset of the object.
             encoded_key: Encoded raw-block key of the object.
-            committed: Whether the owner is a committed entry.
+            entry: The committed entry, or None for a reservation.
         """
         slot, seg, sub = self._locate_owner_locked(offset)
         _, salt = seg.release(sub)
-        if committed:
+        if entry is not None:
             record = self._committed_records.pop(encoded_key)
             self._committed_record_bytes -= len(record)
+            stride = self.object_stride(entry.size)
+            self._stride_bytes -= stride
             remaining = self._record_bytes_by_salt[salt] - len(record)
             if remaining:
                 self._record_bytes_by_salt[salt] = remaining
+                self._stride_bytes_by_salt[salt] -= stride
             else:
                 del self._record_bytes_by_salt[salt]
+                del self._stride_bytes_by_salt[salt]
                 self._meta_pressure.pop(salt, None)
-            self._expire_pressure_locked()
-            self._add_shares_locked(seg, -1)
-            seg.drop_committed(salt)
-            self._add_shares_locked(seg, 1)
+                self._slot_pressure.pop(salt, None)
+            seg.committed -= 1
             if not seg.committed:
                 self._committed_slots.discard(slot)
         else:
@@ -3723,16 +3720,16 @@ class SizeClassRawBlockCore(RawBlockCore):
         if seg.retired:
             if not seg.owners:
                 self._drop_segment_locked(slot)
-            return
-        self._set_open_locked(slot, seg)
-        if seg.owners:
-            return
-        if seg.pinned or not self._slot_eligible(slot):
-            seg.emptied = not seg.pinned
-            self._park_locked(slot)
-            return
-        self._drop_segment_locked(slot)
-        self._append_free_slot_locked(slot)
+        else:
+            self._set_open_locked(slot, seg)
+            if not seg.owners:
+                if seg.pinned or not self._slot_eligible(slot):
+                    seg.emptied = not seg.pinned
+                    self._park_locked(slot)
+                else:
+                    self._drop_segment_locked(slot)
+                    self._append_free_slot_locked(slot)
+        self._expire_pressure_locked()
 
     def _locate_owner_locked(self, offset: int) -> tuple[int, _Segment, int]:
         """Return ``(slot, segment, sub-slot index)`` of an object offset."""
@@ -3740,23 +3737,6 @@ class SizeClassRawBlockCore(RawBlockCore):
         seg = self._segments[slot]
         sub = (offset - self._slot_to_offset(slot)) // seg.cls if seg.cls > 0 else 0
         return slot, seg, sub
-
-    def _add_shares_locked(self, seg: _Segment, sign: int) -> None:
-        """Add (``sign=1``) or remove (``sign=-1``) a segment's usage charge."""
-        owners = sum(seg.committed.values())
-        if not owners or seg.retired:
-            return
-        share = self.slot_bytes // owners
-        remainder_salt = min(seg.committed)
-        for salt, count in seg.committed.items():
-            charge = count * share
-            if salt == remainder_salt:
-                charge += self.slot_bytes - owners * share
-            value = self._bytes_by_salt.get(salt, 0) + sign * charge
-            if value:
-                self._bytes_by_salt[salt] = value
-            else:
-                del self._bytes_by_salt[salt]
 
     def _drop_segment_locked(self, slot: int) -> None:
         """Forget the segment of ``slot``; the caller decides where the slot goes."""
@@ -3777,7 +3757,7 @@ class SizeClassRawBlockCore(RawBlockCore):
             self._unpinned_parked -= not self._segments[slot].pinned
 
     def _expire_pressure_locked(self) -> None:
-        """Drop refused-record pressure that now fits the committed index."""
+        """Drop pressure whose refused record or size class now fits."""
         # A record fits when the payload, which drops one leading separator,
         # stays within the container.
         room = (
@@ -3789,6 +3769,17 @@ class SizeClassRawBlockCore(RawBlockCore):
             del self._meta_pressure[salt]
         if self._meta_pressure_other <= room:
             self._meta_pressure_other = 0
+        if not (self._slot_pressure or self._slot_pressure_other):
+            return
+        if self._peek_free_slot_locked() < self._max_slots:
+            self._slot_pressure.clear()
+            self._slot_pressure_other.clear()
+            return
+        for salt in list(self._slot_pressure):
+            self._slot_pressure[salt].difference_update(self._open_segments)
+            if not self._slot_pressure[salt]:
+                del self._slot_pressure[salt]
+        self._slot_pressure_other.difference_update(self._open_segments)
 
     def _release_parked_locked(self) -> None:
         """Return parked slots that no checkpoint copy names to the allocator."""
@@ -3800,6 +3791,7 @@ class SizeClassRawBlockCore(RawBlockCore):
         for slot in released:
             self._drop_segment_locked(slot)
             self._append_free_slot_locked(slot)
+        self._expire_pressure_locked()
 
     def _overlaps(self, offset: int, size: int, start: int, end: int) -> bool:
         """Return whether an object's sub-slot overlaps ``[start, end)``."""

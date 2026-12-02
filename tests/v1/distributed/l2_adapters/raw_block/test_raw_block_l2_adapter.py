@@ -822,7 +822,7 @@ def test_raw_block_factory_picks_the_adapter_of_the_flag(
 
 
 @requires_raw_block_ext
-def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
+def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_logical_bytes(
     tmp_path: Path,
 ) -> None:
     dev_path = tmp_path / "dev.bin"
@@ -830,7 +830,6 @@ def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
         f.truncate(8 * 1024 * 1024)
     config = _make_config(str(dev_path))
     config.slot_size_classes_enabled = True
-    slot_bytes = config.slot_bytes
     stride = 4096 + 4096  # header + one 4 KiB payload block
     keys = [
         _create_object_key(i, cache_salt=s) for i, s in ((1, "a"), (2, "a"), (3, "b"))
@@ -849,16 +848,16 @@ def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
         assert result.is_successful()
         assert result.bytes_transferred() == 3 * 4096
         assert listener.stored_sizes == [[stride] * 3]
-        # Salt-first allocation: each salt has its own segment, one slot each.
+        # Usage is the strides of stored objects, not the segments they use.
         usage = adapter.get_usage()
-        assert usage.total_bytes_used == 2 * slot_bytes
-        assert dict(usage.bytes_by_cache_salt) == {"a": slot_bytes, "b": slot_bytes}
+        assert usage.total_bytes_used == 3 * stride
+        assert dict(usage.bytes_by_cache_salt) == {"a": 2 * stride, "b": stride}
 
         adapter.delete([keys[0]])
         assert listener.deleted == [[keys[0]]]
-        assert adapter.get_usage().total_bytes_used == 2 * slot_bytes
+        assert adapter.get_usage().total_bytes_used == 2 * stride
         adapter.delete([keys[2]])
-        assert dict(adapter.get_usage().bytes_by_cache_salt) == {"a": slot_bytes}
+        assert dict(adapter.get_usage().bytes_by_cache_salt) == {"a": stride}
     finally:
         adapter.close()
 
@@ -868,7 +867,7 @@ def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
     try:
         assert listener.stored == [[keys[1]]]
         assert listener.stored_sizes == [[stride]]
-        assert adapter.get_usage().total_bytes_used == slot_bytes
+        assert adapter.get_usage().total_bytes_used == stride
         destination = _create_memory_obj(size=1024)
         _, bitmap = _run_load(adapter, [keys[1]], [destination])
         assert bitmap is not None and str(bitmap) == "1"
