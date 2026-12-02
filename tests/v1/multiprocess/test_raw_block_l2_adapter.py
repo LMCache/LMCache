@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pytest
 
 # First Party
-from tests.v1.distributed.raw_block.test_utils import (
+from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
     RAW_BLOCK_CI_BLOCK_ALIGN,
     RAW_BLOCK_CI_CAPACITY_BYTES,
     RAW_BLOCK_CI_HEADER_BYTES,
