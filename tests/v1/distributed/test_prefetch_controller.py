@@ -64,7 +64,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
-    RawBlockNativeL2Adapter as RawBlockL2Adapter,
+    create_raw_block_native_l2_adapter,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
@@ -651,7 +651,7 @@ class TestRawBlockWorkerFailure:
             core.raise_if_failed.side_effect = reject_failed_worker
             core.exists_many.side_effect = lookup_keys
             core.unlock_many.side_effect = locked_keys.difference_update
-            raw_adapter = RawBlockL2Adapter(raw_config)
+            raw_adapter = create_raw_block_native_l2_adapter(raw_config)
             healthy_adapter = make_adapter()
             ctrl = PrefetchController(
                 l1_managers=[l1_manager],
