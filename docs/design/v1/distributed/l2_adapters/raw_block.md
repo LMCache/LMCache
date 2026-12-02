@@ -279,13 +279,26 @@ that needs the metadata region cleared first.
 - **Usage.** Logical bytes: the strides of committed entries, in total and
   per salt, so deleting any entry lowers usage (the eviction controller
   deletes while usage is at the watermark) and salts do not affect each other.
-  Logical bytes ignore free sub-slots, so they can stay below the watermark
-  while no segment is free and stores of another class fail for good. A store
-  refused for lack of a sub-slot or slot (not for its size) therefore raises
-  usage to the eviction watermark, through the same mechanism as a refused
-  checkpoint record: the total, and the requesting salt when it has committed
-  entries; it ends once that class has an open segment or a slot is free, or
-  with the salt's last entry. Listeners get the stride as the stored size.
+  Entries in retired (quarantined) segments are excluded, as is their slot
+  from capacity. Logical bytes ignore free sub-slots, so they can stay below
+  the watermark while no segment is free and stores of another class fail for
+  good. A store refused for lack of a sub-slot or slot (not for its size)
+  therefore raises usage to the eviction watermark, through the same floor as
+  a refused checkpoint record, until that class has an open segment or a slot
+  is free. Global eviction sees it on the total. Per-salt eviction must free
+  space where it is fragmented, so the floor lands on the home salts (with
+  entries) of open segments, else on every salt with entries, plus the
+  requesting salt only when it has entries of the refused class; a salt's
+  pressure ends with its last entry. While an unpinned emptied segment is
+  parked the floor is not reported (a forced checkpoint frees that slot
+  without eviction), and a refusal or a delete that parks a segment under
+  pressure wakes the checkpoint thread. A record that exceeds an empty
+  checkpoint copy even at the shortest offset is refused with no pressure.
+  The interface carries one usage signal, so while a store is refused the
+  floor also shows in `/status` and in per-salt quota numbers; physical
+  occupancy is reported separately as `occupied_segment_count`, with
+  `slot_refused_store_count` counting refusals. Listeners get the stride as
+  the stored size.
 - **Structure.** The flag selects `SizeClassRawBlockCore` and
   `SizeClassRawBlockL2Adapter`, subclasses that override allocation, slot
   release on delete, checkpoint writing, startup recovery, quarantine and

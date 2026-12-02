@@ -1187,7 +1187,7 @@ def test_refused_store_raises_usage_until_its_class_can_allocate(
         logical = MID_STRIDE + SMALL_STRIDE
         assert core.size_class_usage(0.8)[1] == logical
         # No slot is free for a whole-slot object: usage reaches the watermark,
-        # per salt only for a salt with entries to evict.
+        # per salt on "a", whose open segments hold the fragmented space.
         assert not _put(core, 3, BIG, salt="a")
         assert not _put(core, 4, BIG, salt="b")
         _, total, by_salt = core.size_class_usage(0.8)
@@ -1348,13 +1348,18 @@ def test_payload_uecc_drops_only_the_overlapping_owner(
         status = core.report_status()
         assert status["quarantined_slot_count"] == 1
         assert status["usable_capacity_bytes"] == SLOT
-        # A retired slot leaves the usage at once and takes no new owners.
-        assert core.size_class_usage(1.0)[2].get("", 0) < SLOT
+        # A retired slot leaves the usage at once and takes no new owners;
+        # only the checkpoint-index floor (a few bytes) remains.
+        _, total, by_salt = core.size_class_usage(1.0)
+        assert total < SMALL_STRIDE and by_salt.get("", 0) < SMALL_STRIDE
         assert _put(core, 3, SMALL)
         assert _rel(core, 3) == SLOT
+        assert core.size_class_usage(1.0)[1] == SMALL_STRIDE
         assert core.delete_many([_key(2).encoded]) == [True]
+        assert core.size_class_usage(1.0)[1] == SMALL_STRIDE
         assert _put(core, 4, SMALL)
         assert _rel(core, 4) == SLOT + SMALL_STRIDE
+        assert core.size_class_usage(1.0)[1] == 2 * SMALL_STRIDE
     finally:
         core.close()
 
@@ -1884,6 +1889,106 @@ def test_segment_reuses_lowest_freed_sub_slot_and_restarts_when_empty(
             assert _put(core, chunk, SMALL)
         assert [_rel(core, c) for c in (20, 21)] == [0, SMALL_STRIDE]
         assert _read(core, 21, SMALL) == _payload(21, SMALL)
+    finally:
+        core.close()
+
+
+def _evict_isolated(
+    core: SizeClassRawBlockCore,
+    quota: dict[str, int],
+    lru: dict[str, list[int]],
+) -> None:
+    """One pass of per-salt eviction (watermark 0.8, ratio 0.2), oldest first."""
+    _, _, by_salt = core.size_class_usage(0.8)
+    for salt, used in by_salt.items():
+        if used >= 0.8 * quota[salt]:
+            count = math.ceil(len(lru[salt]) * 0.2)
+            victims, lru[salt] = lru[salt][:count], lru[salt][count:]
+            core.delete_many([_key(chunk, salt).encoded for chunk in victims])
+
+
+@pytest.mark.parametrize("b_has_small_entry", [False, True])
+def test_isolated_eviction_makes_room_for_a_refused_class(
+    tmp_path: Path, b_has_small_entry: bool
+) -> None:
+    """Pressure lands on the salt holding the fragmented space, not on b."""
+    core = _open(_device(tmp_path, 3), slots=3)
+    assert isinstance(core, SizeClassRawBlockCore)
+    quota = {"a": 3 * SLOT // 2, "b": 3 * SLOT // 2}
+    try:
+        for chunk in range(24):
+            assert _put(core, chunk, SMALL, salt="a")
+        # Two objects stay in each of a's three segments: no slot is free.
+        assert all(
+            core.delete_many(
+                [_key(chunk, "a").encoded for chunk in range(24) if chunk % 8 >= 2]
+            )
+        )
+        lru: dict[str, list[int]] = {
+            "a": [chunk for chunk in range(24) if chunk % 8 < 2],
+            "b": [],
+        }
+        if b_has_small_entry:
+            # It lands in a's segment: evicting it would free nothing.
+            assert _put(core, 100, SMALL, salt="b")
+            lru["b"].append(100)
+        for _ in range(10):
+            if _put(core, 1000, BIG, salt="b"):
+                break
+            _evict_isolated(core, quota, lru)
+        else:
+            pytest.fail("b's whole-slot store starved under per-salt eviction")
+        assert lru["b"] == ([100] if b_has_small_entry else [])
+    finally:
+        core.close()
+
+
+def test_refused_store_waits_for_an_emptied_segment_instead_of_evicting(
+    tmp_path: Path,
+) -> None:
+    """One eviction pass empties a segment; usage then waits for checkpoints."""
+    core = _open(_device(tmp_path, 10), slots=10, meta_checkpoint_interval_sec=1)
+    assert isinstance(core, SizeClassRawBlockCore)
+    capacity = 10 * SLOT
+    try:
+        for chunk in range(80):
+            assert _put(core, chunk, SMALL)
+        core.checkpoint_now()
+        assert _status(core, "occupied_segment_count") == 10
+        assert not _put(core, 999, BIG)
+        assert _status(core, "slot_refused_store_count") == 1
+        assert core.size_class_usage(0.8)[1] >= math.ceil(0.8 * capacity)
+        # The emptied segment stays named by a checkpoint: it is parked, and
+        # the forced checkpoints, not more eviction, release it.
+        assert all(core.delete_many([_key(chunk).encoded for chunk in range(8)]))
+        assert _status(core, "parked_segment_count") == 1
+        assert _status(core, "occupied_segment_count") == 9
+        assert core.size_class_usage(0.8)[1] == 72 * SMALL_STRIDE
+        deadline = time.monotonic() + 10
+        while not _put(core, 999, BIG):
+            assert time.monotonic() < deadline
+            assert core.size_class_usage(0.8)[1] == 72 * SMALL_STRIDE
+            time.sleep(0.05)
+        assert core.indexed_key_count() == 73
+    finally:
+        core.close()
+
+
+def test_record_larger_than_an_empty_copy_is_refused_without_pressure(
+    tmp_path: Path,
+) -> None:
+    core = _open(_device(tmp_path, 2), slots=2)
+    assert isinstance(core, SizeClassRawBlockCore)
+    try:
+        for chunk in range(SLOT // SMALL_STRIDE):
+            assert _put(core, chunk, SMALL)
+        assert _put(core, 50, MID)
+        # No small sub-slot and no slot is free, so no candidate offset exists.
+        obj = make_memory_obj(_payload(99, SMALL))
+        obj.metadata.cached_positions = torch.arange(CONTAINER)
+        assert core.put_many([_key(99)], [obj]).results == [False]
+        stored = SLOT + MID_STRIDE  # below the 0.8 watermark of two slots
+        assert core.size_class_usage(0.8)[1:] == (stored, {"": stored})
     finally:
         core.close()
 

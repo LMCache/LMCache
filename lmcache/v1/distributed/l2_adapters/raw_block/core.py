@@ -2666,10 +2666,14 @@ class SizeClassRawBlockCore(RawBlockCore):
         # has committed records, and once for all other salts.
         self._meta_pressure: dict[str, int] = {}
         self._meta_pressure_other = 0
-        # Size classes a store found no sub-slot or slot for, by the same salt
-        # rule; kept until that class can allocate again.
-        self._slot_pressure: dict[str, set[int]] = {}
-        self._slot_pressure_other: set[int] = set()
+        # Size class a store found no sub-slot or slot for -> salts whose
+        # eviction can make room (none: only the total is raised); kept until
+        # that class can allocate again.
+        self._slot_pressure: dict[int, set[str]] = {}
+        # (cache salt, size class) -> committed entries.
+        self._class_entries: dict[tuple[str, int], int] = {}
+        # Stores refused because no sub-slot of their class and no slot was free.
+        self._slot_refused_stores = 0
         self._offset_digits = 0
         self._checkpoint_lock = threading.Lock()
         self._checkpoint_closed = False
@@ -2768,15 +2772,21 @@ class SizeClassRawBlockCore(RawBlockCore):
         ``capacity * index bytes / container payload capacity`` and each salt
         to at least its own records' share.
 
-        Pressure raises the total, and the requesting salt when it has
-        committed entries, to at least ``pressure_watermark * capacity``:
-        after the checkpoint budget refused a record because of committed
-        records (until a record of that size fits), and after a store found no
-        sub-slot of its class and no free slot (until that class can allocate
-        again); both end with the salt's last entry. Without the latter,
-        logical bytes can stay below the watermark while every segment holds
-        an object, and stores fail without eviction. Reading usage changes no
-        state.
+        Entries in retired (quarantined) segments are not counted, as
+        capacity excludes those slots.
+
+        Pressure raises the total, and some salts, to at least
+        ``pressure_watermark * capacity``. After the checkpoint budget refused
+        a record because of committed records, the requesting salt when it has
+        committed records, until a record of that size fits. After a store
+        found no sub-slot of its class and no free slot, the salts whose
+        eviction can make room (see ``_slot_pressure_salts_locked``), until
+        that class can allocate again; it is not reported while an emptied
+        segment waits for a checkpoint to release it, as that frees a slot
+        without eviction. Without it, logical bytes can stay below the
+        watermark while every segment holds an object, and stores fail
+        without eviction. A salt's pressure ends with its last entry. Reading
+        usage changes no state.
 
         Args:
             pressure_watermark: Eviction watermark of the adapter (1.0 when it
@@ -2803,22 +2813,31 @@ class SizeClassRawBlockCore(RawBlockCore):
                     by_salt.get(salt, 0), capacity * record_bytes // payload_cap
                 )
             floor = math.ceil(pressure_watermark * capacity)
-            for salt in self._meta_pressure.keys() | self._slot_pressure.keys():
-                total = max(total, floor)
+            slot_pressure = {} if self._unpinned_parked else self._slot_pressure
+            for salt in set(self._meta_pressure).union(*slot_pressure.values()):
                 by_salt[salt] = max(by_salt.get(salt, 0), floor)
-            if self._meta_pressure_other or self._slot_pressure_other:
+            if self._meta_pressure or self._meta_pressure_other or slot_pressure:
                 total = max(total, floor)
             return capacity, total, by_salt
 
     def report_status(self) -> dict:
-        """Return ``RawBlockCore.report_status`` plus ``parked_segment_count``.
+        """Return ``RawBlockCore.report_status`` plus segment counts.
 
-        ``parked_segment_count`` is read under a separate lock acquisition, so
-        it is advisory: it may not match the other fields exactly.
+        ``occupied_segment_count`` counts segments holding an object or a
+        reservation (not parked or retired): the physical occupancy next to
+        the logical usage. ``parked_segment_count`` counts emptied segments
+        waiting for checkpoints. ``slot_refused_store_count`` counts stores
+        refused because no sub-slot of their class and no slot was free. These
+        are read under a separate lock acquisition, so they are advisory: they
+        may not match the other fields exactly.
         """
         status = super().report_status()
         with self._lock:
+            status["occupied_segment_count"] = sum(
+                1 for seg in self._segments.values() if seg.owners and not seg.retired
+            )
             status["parked_segment_count"] = len(self._parked_slots)
+            status["slot_refused_store_count"] = self._slot_refused_stores
         return status
 
     def apply_loaded_state(self, data: dict[str, Any]) -> bool:
@@ -3086,6 +3105,13 @@ class SizeClassRawBlockCore(RawBlockCore):
             self._free_slots.pop(slot, None)
             self._remove_slot_from_affinity_pool_locked(slot)
             if seg is not None:
+                base = self._slot_to_offset(slot)
+                for sub, (owner, salt) in seg.owners.items():
+                    entry = self._index.get(owner)
+                    if entry is not None and entry.offset == base + sub * seg.cls:
+                        self._charge_stride_locked(
+                            salt, -self.object_stride(entry.size)
+                        )
                 seg.retired = True
                 if seg.owners:
                     self._set_open_locked(slot, seg)
@@ -3486,10 +3512,10 @@ class SizeClassRawBlockCore(RawBlockCore):
                     if self._unpinned_parked:
                         self._store_blocked = True
                         self._force_checkpoint_evt.set()
-                    if salt in self._record_bytes_by_salt:
-                        self._slot_pressure.setdefault(salt, set()).add(cls)
-                    else:
-                        self._slot_pressure_other.add(cls)
+                    self._slot_pressure.setdefault(cls, set()).update(
+                        self._slot_pressure_salts_locked(cls, salt)
+                    )
+                    self._slot_refused_stores += 1
                     raise
             else:
                 assert self._slot_eligible(slot)
@@ -3614,6 +3640,13 @@ class SizeClassRawBlockCore(RawBlockCore):
         Raises:
             _CheckpointBudgetFull: If the record does not fit.
         """
+        # No eviction makes a record fit that exceeds an empty copy even at
+        # the shortest offset: refused without pressure.
+        shortest = (
+            len(prepared.head) + len(str(self._data_base_offset)) + len(prepared.tail)
+        )
+        if self._envelope_len(self._next_slot) - 1 + shortest > payload_cap:
+            raise _CheckpointBudgetFull("record exceeds an empty checkpoint copy")
         candidate = self._peek_offset_locked(
             self._size_class(prepared.payload_len), prepared.salt, placement_id
         )
@@ -3678,11 +3711,10 @@ class SizeClassRawBlockCore(RawBlockCore):
         self._record_bytes_by_salt[salt] = self._record_bytes_by_salt.get(
             salt, 0
         ) + len(record)
-        stride = self.object_stride(entry.size)
-        self._stride_bytes += stride
-        self._stride_bytes_by_salt[salt] = (
-            self._stride_bytes_by_salt.get(salt, 0) + stride
-        )
+        if not seg.retired:
+            self._charge_stride_locked(salt, self.object_stride(entry.size))
+        key = (salt, seg.cls)
+        self._class_entries[key] = self._class_entries.get(key, 0) + 1
         seg.committed += 1
         self._committed_slots.add(slot)
 
@@ -3701,17 +3733,20 @@ class SizeClassRawBlockCore(RawBlockCore):
         if entry is not None:
             record = self._committed_records.pop(encoded_key)
             self._committed_record_bytes -= len(record)
-            stride = self.object_stride(entry.size)
-            self._stride_bytes -= stride
+            if not seg.retired:
+                self._charge_stride_locked(salt, -self.object_stride(entry.size))
+            key = (salt, seg.cls)
+            self._class_entries[key] -= 1
+            if not self._class_entries[key]:
+                del self._class_entries[key]
             remaining = self._record_bytes_by_salt[salt] - len(record)
             if remaining:
                 self._record_bytes_by_salt[salt] = remaining
-                self._stride_bytes_by_salt[salt] -= stride
             else:
                 del self._record_bytes_by_salt[salt]
-                del self._stride_bytes_by_salt[salt]
                 self._meta_pressure.pop(salt, None)
-                self._slot_pressure.pop(salt, None)
+                for salts in self._slot_pressure.values():
+                    salts.discard(salt)
             seg.committed -= 1
             if not seg.committed:
                 self._committed_slots.discard(slot)
@@ -3726,10 +3761,42 @@ class SizeClassRawBlockCore(RawBlockCore):
                 if seg.pinned or not self._slot_eligible(slot):
                     seg.emptied = not seg.pinned
                     self._park_locked(slot)
+                    if self._slot_pressure and not seg.pinned:
+                        # A refused store waits for this slot: release it soon.
+                        self._store_blocked = True
+                        self._force_checkpoint_evt.set()
                 else:
                     self._drop_segment_locked(slot)
                     self._append_free_slot_locked(slot)
-        self._expire_pressure_locked()
+        self._expire_pressure_locked(seg.cls)
+
+    def _charge_stride_locked(self, salt: str, stride: int) -> None:
+        """Add ``stride`` (negative to remove) to the logical usage of ``salt``."""
+        self._stride_bytes += stride
+        value = self._stride_bytes_by_salt.get(salt, 0) + stride
+        if value:
+            self._stride_bytes_by_salt[salt] = value
+        else:
+            self._stride_bytes_by_salt.pop(salt, None)
+
+    def _slot_pressure_salts_locked(self, cls: int, salt: str) -> set[str]:
+        """Return the salts whose eviction can make room for class ``cls``.
+
+        Those are the home salts (with entries) of open segments, which hold
+        the free sub-slots of other classes, else every salt with entries;
+        and the requesting salt when it has entries of ``cls``. With per-salt
+        eviction, charging a salt whose entries sit only in other salts'
+        segments would evict without freeing a slot.
+        """
+        salts = {
+            home
+            for pools in self._open_segments.values()
+            for home in pools
+            if home in self._record_bytes_by_salt
+        } or set(self._record_bytes_by_salt)
+        if (salt, cls) in self._class_entries:
+            salts.add(salt)
+        return salts
 
     def _locate_owner_locked(self, offset: int) -> tuple[int, _Segment, int]:
         """Return ``(slot, segment, sub-slot index)`` of an object offset."""
@@ -3756,8 +3823,14 @@ class SizeClassRawBlockCore(RawBlockCore):
             self._parked_slots.remove(slot)
             self._unpinned_parked -= not self._segments[slot].pinned
 
-    def _expire_pressure_locked(self) -> None:
-        """Drop pressure whose refused record or size class now fits."""
+    def _expire_pressure_locked(self, cls: int | None = None) -> None:
+        """Drop pressure whose refused record or size class now fits.
+
+        Args:
+            cls: Class of the segment that just freed a sub-slot, the only
+                class that can have gained one; None when only whole slots
+                were freed.
+        """
         # A record fits when the payload, which drops one leading separator,
         # stays within the container.
         room = (
@@ -3769,17 +3842,12 @@ class SizeClassRawBlockCore(RawBlockCore):
             del self._meta_pressure[salt]
         if self._meta_pressure_other <= room:
             self._meta_pressure_other = 0
-        if not (self._slot_pressure or self._slot_pressure_other):
+        if not self._slot_pressure:
             return
         if self._peek_free_slot_locked() < self._max_slots:
             self._slot_pressure.clear()
-            self._slot_pressure_other.clear()
-            return
-        for salt in list(self._slot_pressure):
-            self._slot_pressure[salt].difference_update(self._open_segments)
-            if not self._slot_pressure[salt]:
-                del self._slot_pressure[salt]
-        self._slot_pressure_other.difference_update(self._open_segments)
+        elif cls in self._slot_pressure and cls in self._open_segments:
+            del self._slot_pressure[cls]
 
     def _release_parked_locked(self) -> None:
         """Return parked slots that no checkpoint copy names to the allocator."""
