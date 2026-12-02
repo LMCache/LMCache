@@ -153,14 +153,16 @@ sequenceDiagram
     M->>M: Validate chunk and block geometry
     M->>S: Register selected transfer context
     S-->>M: Establish handle or worker-driven context
-    Note over M: Registration does not start heartbeat
-    M->>M: Start heartbeat lazily on first LOOKUP/RETRIEVE/STORE
+    M->>M: Publish registered state and start heartbeat
     M->>S: Periodic PING with instance ID
 ```
 
-Lazy heartbeat startup avoids liveness timeouts during long model warmup. The
-MP server's registration grace period protects registered instances that have
-not yet emitted a heartbeat. SGLang uses the shared MP `HeartbeatThread`: a
+SGLang constructs the connector after model warmup, CUDA graph capture, and
+final KV sizing. Successful registration starts the heartbeat before any cache
+operation, keeping idle registered workers live even when no request arrives.
+Failed registration does not start a heartbeat. The MP server's registration
+grace period still covers interrupted registration/ACK exchanges.
+SGLang uses the shared MP `HeartbeatThread`: a
 failed probe clears the connector's local health state. Existing operation
 consensus propagates the resulting miss or failed transfer across TP/PP ranks,
 so health checking adds no extra collective to the request path. On the

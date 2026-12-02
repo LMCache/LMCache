@@ -164,11 +164,12 @@ def test_a_sequence_past_the_token_cap_is_still_a_bad_request(monkeypatch):
 def _chunk_keys(chunk: int, world_size: int = 2, salt: str = "alice") -> list:
     """Every rank's group-0 key for one chunk of ``TOKENS``, as a caller
     holding keys (from the directory, say) would name it."""
-    keys, _ = key_resolver.resolve_object_keys(
-        TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3"),
+    keys, _ = key_resolver.resolve_chunk_object_keys(
+        key_resolver.hash_token_ids(
+            TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3"), TOKENS
+        ),
         "m",
         world_size,
-        TOKENS,
         salt,
     )
     return keys[chunk * world_size : (chunk + 1) * world_size]

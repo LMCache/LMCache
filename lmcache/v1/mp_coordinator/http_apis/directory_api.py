@@ -41,8 +41,8 @@ from lmcache.v1.mp_coordinator.views.key_directory import (
     Placement,
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
     resolve_chunk_object_keys,
-    resolve_object_keys,
 )
 
 router = APIRouter()
@@ -105,13 +105,12 @@ async def lookup_placements(
                     tags=body.tags,
                 )
             else:
-                obj_keys, chunks = resolve_object_keys(
-                    token_hasher=ctx.token_hasher,
-                    model_name=body.model_name,
+                obj_keys, chunks = resolve_chunk_object_keys(
+                    hash_token_ids(ctx.token_hasher, body.token_ids),
+                    body.model_name,
                     # The tokens form defaults to a single-GPU setup.
-                    world_size=body.world_size or 1,
-                    token_ids=body.token_ids,
-                    cache_salt=body.cache_salt,
+                    body.world_size or 1,
+                    body.cache_salt,
                     tags=body.tags,
                 )
         except ValueError as exc:

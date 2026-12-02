@@ -32,7 +32,8 @@ from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
 from lmcache.v1.mp_coordinator.controllers.prefetch_manager import PrefetchManager
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     MAX_KEYS_PER_REQUEST,
-    resolve_object_keys,
+    hash_token_ids,
+    resolve_chunk_object_keys,
 )
 
 
@@ -166,9 +167,9 @@ def test_prefetch_by_keys_rejects_keys_no_single_setup_holds(second_key: str):
         ctx = client.app.state.ctx
         first = _resolve(ctx)[0]
         if second_key == "other-world-size":
-            second = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")[0][
-                0
-            ]
+            second = resolve_chunk_object_keys(
+                hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+            )[0][0]
         else:
             second = replace(first, identity=replace(first.identity, kv_rank=0))
 
@@ -215,11 +216,10 @@ def _resolve(
     ctx, salt: str = "alice", tags: dict[str, str] | None = None
 ) -> list[ObjectKey]:
     """Resolve the pin body's keys the same way the handler will."""
-    keys, _ = resolve_object_keys(
-        ctx.token_hasher,
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, [1, 2, 3, 4, 5, 6, 7, 8]),
         "m",
         1,
-        [1, 2, 3, 4, 5, 6, 7, 8],
         salt,
         tags=tags,
     )
@@ -550,11 +550,10 @@ def _resolve_delete(
     ctx, salt: str = "alice", tags: dict[str, str] | None = None
 ) -> list[ObjectKey]:
     """Resolve the delete body's keys the same way the handler will."""
-    keys, _ = resolve_object_keys(
-        ctx.token_hasher,
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, [1, 2, 3, 4, 5, 6, 7, 8]),
         "m",
         1,
-        [1, 2, 3, 4, 5, 6, 7, 8],
         salt,
         tags=tags,
     )
@@ -825,7 +824,9 @@ OTHER = [11, 12, 13, 14, 15, 16, 17, 18]
 
 def _keys_in_groups(ctx, tokens=TOKENS, salt="alice", groups=GROUPS):
     """The keys a fleet with separate object groups stores for ``tokens``."""
-    keys, _ = resolve_object_keys(ctx.token_hasher, "m", 1, tokens, salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, tokens), "m", 1, salt
+    )
     return [replace(key, object_group_id=g) for g in groups for key in keys]
 
 
@@ -977,7 +978,9 @@ def test_a_delete_by_key_reaches_every_rank_of_the_chunk():
     deletes: list = []
     with _registered_delete_client(deletes) as client:
         ctx = client.app.state.ctx
-        tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
         tp1 = _resolve(ctx)
         _store(ctx, tp2 + tp1)
         second_chunk_rank0 = tp2[2]
@@ -1005,7 +1008,9 @@ def test_a_pin_by_key_holds_back_every_rank_from_a_delete_by_key():
     deletes: list = []
     with _registered_delete_client(deletes) as client:
         ctx = client.app.state.ctx
-        tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
         _store(ctx, tp2)
         rank0, rank1 = _wire_key(tp2[2]), _wire_key(tp2[3])
         delete_body = {"instance_id": "mp-1", "keys": [rank0]}
@@ -1050,7 +1055,9 @@ def test_a_chunk_hash_pins_its_mid_prompt_chunk_on_every_rank():
     deletes: list = []
     with _registered_delete_client(deletes) as client:
         ctx = client.app.state.ctx
-        tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
         _store(ctx, tp2)
         second = tp2[2].chunk_hash
         pin_body = _chunk_body([second, second])
@@ -1079,7 +1086,9 @@ def test_a_delete_by_chunk_hash_reaches_only_that_chunk_of_the_named_setup():
     deletes: list = []
     with _registered_delete_client(deletes) as client:
         ctx = client.app.state.ctx
-        tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
         tp2_in_groups = [replace(k, object_group_id=g) for g in (0, 1) for k in tp2]
         _store(ctx, tp2_in_groups + _resolve(ctx))
         second = tp2[2].chunk_hash
@@ -1106,8 +1115,12 @@ def test_a_delete_by_chunk_hash_reaches_only_that_chunk_of_the_named_setup():
 def _stored_in_two_setups(ctx) -> tuple[list[ObjectKey], list[ObjectKey]]:
     """Store TOKENS at TP=1 and TP=2 (two object groups each) on mp-1; return
     the stored keys and the copies of the second chunk among them."""
-    tp1, _ = resolve_object_keys(ctx.token_hasher, "m", 1, TOKENS, "alice")
-    tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+    tp1, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, TOKENS), "m", 1, "alice"
+    )
+    tp2, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+    )
     stored = [
         replace(k, identity=replace(k.identity, object_group_id=g))
         for g in (0, 1)
@@ -1213,8 +1226,8 @@ def _prefetch_without_world_size(
         )
         seq = 1
         for world_size in world_sizes_on_target:
-            keys, _ = resolve_object_keys(
-                ctx.token_hasher, "m", world_size, TOKENS, "alice"
+            keys, _ = resolve_chunk_object_keys(
+                hash_token_ids(ctx.token_hasher, TOKENS), "m", world_size, "alice"
             )
             seq = _store(
                 ctx,

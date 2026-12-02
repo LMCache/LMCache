@@ -9,8 +9,7 @@ resolver then expands chunk hashes:
 - :func:`resolve_chunk_object_keys` gives one key per rank in object group
   ``0``, all a coordinator can name without the model's registration;
   coordinator callers reach the other groups through what the directory
-  holds and how pins match. :func:`resolve_object_keys` is the same for a
-  token sequence.
+  holds and how pins match.
 - :func:`resolve_grouped_chunk_keys` is the node's prefetch resolver: rows
   for every object group the model registered, each with its own layout and
   attention window.
@@ -79,44 +78,6 @@ def hash_token_ids(token_hasher: TokenHasher, token_ids: list[int]) -> list[byte
             f"(limit={MAX_TOKEN_IDS}, got={len(token_ids)})"
         )
     return token_hasher.compute_chunk_hashes(list(token_ids))
-
-
-def resolve_object_keys(
-    token_hasher: TokenHasher,
-    model_name: str,
-    world_size: int,
-    token_ids: list[int],
-    cache_salt: str,
-    *,
-    tags: Mapping[str, str] | None = None,
-) -> tuple[list[ObjectKey], int]:
-    """Resolve a token sequence to the object keys of its complete chunks:
-    :func:`resolve_chunk_object_keys` of :func:`hash_token_ids`.
-
-    Args:
-        token_hasher: Hasher configured to match the fleet's chunk size and
-            hash algorithm.
-        model_name: Model whose rank fan-out to use.
-        world_size: Tensor-parallel world size selecting the per-rank fan-out.
-        token_ids: The token sequence to resolve.
-        cache_salt: Per-tenant isolation salt.
-        tags: Matching tags supplied when the content was stored.
-
-    Returns:
-        ``(obj_keys, chunk_count)``; ``([], 0)`` when the sequence is shorter
-        than one chunk.
-
-    Raises:
-        ValueError: ``token_ids`` exceeds the per-request cap, or a key field
-            (e.g. ``cache_salt``) is invalid.
-    """
-    return resolve_chunk_object_keys(
-        hash_token_ids(token_hasher, token_ids),
-        model_name,
-        world_size,
-        cache_salt,
-        tags=tags,
-    )
 
 
 def resolve_chunk_object_keys(

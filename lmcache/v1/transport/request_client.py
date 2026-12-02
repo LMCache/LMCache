@@ -213,12 +213,14 @@ class RequestClient(Protocol):
     def get_chunk_size(self) -> MessagingFuture[int]: ...
 
     @rpc_method
-    def negotiate_chunk_size(
-        self, required_chunk_alignment: int
-    ) -> MessagingFuture[int]: ...
+    def ping(self, instance_id: int | None) -> MessagingFuture[bool]: ...
 
     @rpc_method
-    def ping(self, instance_id: int | None) -> MessagingFuture[bool]: ...
+    def ping_registered(
+        self, instance_id: int, registration_type: str
+    ) -> MessagingFuture[bool]:
+        """Refresh worker liveness and report whether its KV registration exists."""
+        ...
 
     @rpc_method
     def report_block_allocation(
