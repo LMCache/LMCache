@@ -60,20 +60,13 @@ class RequestClient(Protocol):
         include the operation name. A gRPC outage raises MPServerUnavailableError;
         a ZMQ wait can expire with LMCacheTimeoutError, as before.
         Profiles do not activate native event output; bindings come separately.
-        worker_set_id optionally groups registrations for external cleanup.
         """
         ...
 
     @rpc_method
     def unregister_kv_cache(
         self, instance_id: int | None = None, worker_set_id: str | None = None
-    ) -> MessagingFuture[None]:
-        """Remove one instance or one non-empty worker set, but never both.
-
-        The caller must establish worker termination before set cleanup.
-        Missing targets are harmless; invalid target selection raises an RPC error.
-        """
-        ...
+    ) -> MessagingFuture[None]: ...
 
     @rpc_method
     def register_q_cache(
@@ -183,9 +176,7 @@ class RequestClient(Protocol):
     @rpc_method
     def unregister_kv_cache_engine_driven_context(
         self, instance_id: int | None = None, worker_set_id: str | None = None
-    ) -> MessagingFuture[None]:
-        """Remove an engine-driven instance or non-empty set, exclusively."""
-        ...
+    ) -> MessagingFuture[None]: ...
 
     @rpc_method
     def prepare_store(
@@ -223,12 +214,7 @@ class RequestClient(Protocol):
     def clear(self, force: bool = False) -> MessagingFuture[None]: ...
 
     @rpc_method
-    def list_worker_sets(self) -> MessagingFuture[list[str]]:
-        """Return sorted unique IDs of live primary worker registrations.
-
-        Unset/empty IDs are omitted. This query does not refresh worker liveness.
-        """
-        ...
+    def list_worker_sets(self) -> MessagingFuture[list[str]]: ...
 
     @rpc_method
     def get_chunk_size(self) -> MessagingFuture[int]: ...
