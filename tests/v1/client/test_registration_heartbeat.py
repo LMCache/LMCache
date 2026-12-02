@@ -9,7 +9,20 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
+from lmcache.v1.transport.futures import MessagingFuture
+
+
+def test_registration_probe_works_when_a_legacy_server_ignores_unknown_rpcs() -> None:
+    """A server that reports no registration RPC can stay healthy via PING."""
+    client = MagicMock()
+    client.get_experimental.return_value.result.return_value = []
+    client.ping_registered.return_value = MessagingFuture[bool]()
+    client.ping.return_value.result.return_value = True
+
+    assert probe_worker_registration(client, 0.1, 42, "register_kv_cache") is True
+    client.ping_registered.assert_not_called()
+    client.ping.assert_called_once_with(42)
 
 
 @pytest.mark.parametrize("first_recovery", [True, False])
