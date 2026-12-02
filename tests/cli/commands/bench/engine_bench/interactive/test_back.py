@@ -50,7 +50,7 @@ def _drive(monkeypatch: Any, answers: list[tuple[str, Any]]) -> InteractiveState
     monkeypatch.setattr(flow, "_print_summary", lambda state: None)
 
     state = InteractiveState()
-    state.set("__started", flow._gather_config(state))
+    state.set("__started", flow._gather_config(state, {}))
     return state
 
 

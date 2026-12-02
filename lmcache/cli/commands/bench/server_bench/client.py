@@ -587,6 +587,7 @@ class ServerBenchClient:
                         list(blocks.block_ids),
                         self._blocks_in_chunk,
                         worker.spec.instance_id,
+                        self._config.http_headers,
                     )
                 actual = queried[blocks.block_ids]
                 # The legacy endpoint hashes every tensor; select this group's results.

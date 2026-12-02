@@ -424,6 +424,16 @@ the same loader the server and coordinator use to call each other. An
 unreadable key file exits `2` before any request. Use `UNAUTHORIZED_HINT` in
 the `401` error so users learn how to supply the key.
 
-Commands that call an inference engine (`describe engine`, `query engine`,
-`ping engine`, `bench engine`) must not register the option: the LMCache key
-is a credential for LMCache only.
+The LMCache key is a credential for LMCache only:
+
+- A command that calls only an inference engine (`describe engine`,
+  `query engine`, `ping engine`) does not register the option.
+- A command that calls both (`bench engine` with `--lmcache-url`,
+  `bench quality run` with `--capture-blend-metrics`) registers it and sends
+  the headers on the LMCache requests only.
+- Headers never go into a config that is written to a results directory or
+  printed. `bench server` keeps them in a `repr=False` field for that reason.
+
+A request that sends no key is easy to miss in review, since it works against
+an unauthenticated server. When adding an HTTP call, check every `urlopen`,
+`httpx` and `requests` call in `lmcache/cli` that reaches the same service.
