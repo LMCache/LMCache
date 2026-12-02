@@ -65,7 +65,8 @@ leaves nothing behind.
 
 ```python
 PrefetchController(l1_managers, l1_manager_descriptors,
-                   l2_adapters, adapter_descriptors, policy, inflight_watermark=0.5)
+                   l2_adapters, adapter_descriptors, policy,
+                   inflight_watermark=0.5, eviction_requesters=None)
 
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
@@ -97,14 +98,15 @@ already queried is left unchanged, and the call returns an empty map.
 ## Admission
 
 Pending requests start while L1 has room for their loads, not up to a fixed
-count. `_can_admit_new_prefetch(spec)` admits the request at the head of the
-queue when, for every L1 manager that receives loads from a non-draining L2
-adapter, both conditions hold:
+count. `_can_admit_new_prefetch(spec)` admits a queued request when, for every
+L1 manager that receives loads from a non-draining L2 adapter, all three
+conditions hold:
 
 ```
 (1) staging_bytes + lookup_bytes + prefetch_locked_bytes + request_bytes
         <= inflight_watermark * total_bytes
-(2) total_bytes - used_bytes - lookup_bytes >= request_bytes
+(2) total_bytes - held_bytes >= request_bytes
+(3) total_bytes - used_bytes - lookup_bytes >= request_bytes
 ```
 
 - `staging_bytes` is `BaseL1Manager.get_staging_memory_usage()`: buffers reserved
@@ -130,8 +132,20 @@ adapter, both conditions hold:
 Condition (1) bounds everything prefetch holds for requests that have not run
 yet. Prefetch-locked bytes must count: an engine looks up its whole waiting
 queue at once, so without them a burst fills L1 with locked data for requests
-minutes from running, and later prefetches fail. Condition (2) keeps a request from
-starting when L1, full of resident data, could not hold its loads.
+minutes from running, and later prefetches fail. Condition (2) short-circuits
+when pinned, non-evictable bytes (`held_bytes`) leave less than `request_bytes`
+of total capacity. Condition (3) keeps a request from starting when L1, full of
+resident data, could not hold its loads, and asynchronously wakes that L1's
+eviction controller (`eviction_requesters`) to reclaim unlocked LRU space even
+below `trigger_watermark`.
+
+**Backfill.** When `queue[0]` is blocked, `_try_backfill_request` allows smaller
+requests behind it in the same priority queue (`cand_bytes < head_bytes`) to
+start out of order without starving `queue[0]`: if `queue[0]` fits within
+`inflight_watermark * total_bytes`, candidates must also fit inside the
+remaining slack (`watermark_bytes - head_bytes`); if `queue[0]` exceeds the
+watermark (needs an idle L1), at most `_MAX_OVERSIZED_HEAD_BYPASS` (4) smaller
+requests may bypass it.
 
 **Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
 prefix leg) waits in its own queue, and no `NORMAL` request starts while one

@@ -107,6 +107,77 @@ class L1EvictionController(EvictionController):
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
+        self._wake_cv = threading.Condition()
+        self._requested_free_bytes = 0
+        self._request_seq = 0
+        self._completed_seq = 0
+
+    def stop(self):
+        self._stop_flag.set()
+        with self._wake_cv:
+            self._wake_cv.notify_all()
+        self._thread.join()
+
+    def request_eviction(
+        self,
+        min_free_bytes: int = 0,
+        wait_timeout: float = 0.0,
+    ) -> bool:
+        """Wake the eviction loop immediately to reclaim space.
+
+        Args:
+            min_free_bytes: Target free bytes desired in L1. When positive and
+                current free bytes are below this target, eviction runs even if
+                L1 usage is below ``trigger_watermark``.
+            wait_timeout: If > 0, wait up to this many seconds for a pass that
+                observed this request to complete.
+
+        Returns:
+            True if the request was queued (or completed within ``wait_timeout``),
+            False if the controller is stopped or timed out while waiting.
+        """
+        if self._stop_flag.is_set() or not self._thread.is_alive():
+            logger.debug(
+                "Skipping on-demand L1 eviction (min_free_bytes=%d): "
+                "stop_flag=%s, thread_alive=%s.",
+                min_free_bytes,
+                self._stop_flag.is_set(),
+                self._thread.is_alive(),
+            )
+            return False
+        with self._wake_cv:
+            if min_free_bytes > self._requested_free_bytes:
+                self._requested_free_bytes = min_free_bytes
+            self._request_seq += 1
+            target_seq = self._request_seq
+            logger.debug(
+                "Queued on-demand L1 eviction target_seq=%d "
+                "(min_free_bytes=%d, requested_free_bytes=%d, wait_timeout=%.3f).",
+                target_seq,
+                min_free_bytes,
+                self._requested_free_bytes,
+                wait_timeout,
+            )
+            self._wake_cv.notify_all()
+            if wait_timeout <= 0.0:
+                return True
+            deadline = time.monotonic() + wait_timeout
+            while self._completed_seq < target_seq and not self._stop_flag.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    logger.warning(
+                        "On-demand L1 eviction timed out after %.3fs "
+                        "(target_seq=%d, completed_seq=%d, min_free_bytes=%d, "
+                        "requested_free_bytes=%d).",
+                        wait_timeout,
+                        target_seq,
+                        self._completed_seq,
+                        min_free_bytes,
+                        self._requested_free_bytes,
+                    )
+                    return False
+                self._wake_cv.wait(timeout=remaining)
+            return self._completed_seq >= target_seq
 
     def report_status(self) -> dict:
         return {
@@ -162,32 +233,83 @@ class L1EvictionController(EvictionController):
         eviction_ratio = self._eviction_config.eviction_ratio
 
         while not self._stop_flag.is_set():
-            time.sleep(1)
+            with self._wake_cv:
+                if (
+                    self._request_seq == self._completed_seq
+                    and not self._stop_flag.is_set()
+                ):
+                    self._wake_cv.wait(timeout=1.0)
+                if self._stop_flag.is_set():
+                    break
+                requested_free = self._requested_free_bytes
+                batch_seq = self._request_seq
+                self._requested_free_bytes = 0
+
             used_bytes, total_bytes = self._l1_manager.get_memory_usage()
             if self._eviction_config.extra_logging_enabled:
                 self._maybe_log_memory_usage(used_bytes, total_bytes)
             usage = 0 if total_bytes == 0 else used_bytes / total_bytes
-            if usage < watermark:
+            free_bytes = max(0, total_bytes - used_bytes)
+            above_watermark = usage >= watermark
+            on_demand = requested_free > 0 and free_bytes < requested_free
+
+            if not above_watermark and not on_demand:
                 logger.debug(
                     "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
                     usage,
                     watermark,
                 )
                 self._publish_skipped(usage, watermark)
+                with self._wake_cv:
+                    if batch_seq > self._completed_seq:
+                        self._completed_seq = batch_seq
+                    self._wake_cv.notify_all()
                 continue
 
-            logger.info(
-                "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
+            effective_ratio = eviction_ratio if above_watermark else 0.0
+            if on_demand and used_bytes > 0:
+                deficit_bytes = requested_free - free_bytes
+                # Small margin avoids int() truncation leaving a single block short.
+                needed_ratio = min(1.0, (deficit_bytes / used_bytes) * 1.05 + 0.01)
+                effective_ratio = max(effective_ratio, needed_ratio)
+
+            if above_watermark and on_demand:
+                reason = "above_watermark+on_demand"
+            elif above_watermark:
+                reason = "above_watermark"
+            else:
+                reason = "on_demand"
+
+            logger.debug(
+                "L1 eviction decision: reason=%s, usage=%.2f, watermark=%.2f, "
+                "free_bytes=%d, requested_free=%d, effective_ratio=%.3f.",
+                reason,
                 usage,
                 watermark,
+                free_bytes,
+                requested_free,
+                effective_ratio,
+            )
+            logger.info(
+                "L1 memory usage %.2f (watermark %.2f, requested_free=%d, "
+                "reason=%s); triggering eviction (ratio=%.3f).",
+                usage,
+                watermark,
+                requested_free,
+                reason,
+                effective_ratio,
             )
             actions = self._eviction_policy.get_eviction_actions(
-                eviction_ratio,
+                effective_ratio,
                 key_eligible_filter=self._l1_manager.is_key_evictable,
             )
             for action in actions:
                 self.execute_eviction_action(action)
             self._publish_triggered(usage, watermark)
+            with self._wake_cv:
+                if batch_seq > self._completed_seq:
+                    self._completed_seq = batch_seq
+                self._wake_cv.notify_all()
 
     def execute_eviction_action(self, action: EvictionAction):
         if action.destination == EvictionDestination.DISCARD:

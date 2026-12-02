@@ -15,6 +15,7 @@ import time
 from lmcache.lmcache_native import PeriodicEventNotifier
 from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.logging import init_logger, lmcache_deprecate
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
     L1BackendType,
@@ -256,6 +257,12 @@ class StorageManager:
                 controller.start()
                 cleanup.callback(controller.stop)
 
+            self._eviction_requesters = {
+                m.l1_manager_id: ec.request_eviction
+                for m, ec in zip(
+                    self._l1_managers, self._eviction_controllers, strict=True
+                )
+            }
             self._prefetch_controller = PrefetchController(
                 l1_managers=list(self._l1_managers),
                 l1_manager_descriptors=[
@@ -266,6 +273,7 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                eviction_requesters=self._eviction_requesters,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
@@ -312,16 +320,77 @@ class StorageManager:
         """
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
+        obj_bytes = get_size_bytes(layout_desc.shapes, layout_desc.dtypes)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
         for owner, group in targets.items():
-            reserve_result.update(
-                self._l1_managers_by_id[owner].reserve_write(
-                    keys=group,
-                    is_temporary=[is_temporary] * len(group),
-                    layout_desc=layout_desc,
-                    tag=_L1_WRITE_TAG,
-                )
+            mgr = self._l1_managers_by_id[owner]
+            requester = self._eviction_requesters.get(owner)
+            if requester is not None and group and obj_bytes > 0:
+                needed_bytes = len(group) * obj_bytes
+                used_bytes, total_bytes = mgr.get_memory_usage()
+                free_bytes = max(0, total_bytes - used_bytes)
+                if free_bytes < needed_bytes:
+                    reclaimed = requester(needed_bytes, 0.5)
+                    logger.debug(
+                        "StorageManager.reserve_write triggered on-demand L1 "
+                        "eviction on owner=%d (free_bytes=%d < needed_bytes=%d, "
+                        "completed=%s).",
+                        owner,
+                        free_bytes,
+                        needed_bytes,
+                        reclaimed,
+                    )
+            batch_res = mgr.reserve_write(
+                keys=group,
+                is_temporary=[is_temporary] * len(group),
+                layout_desc=layout_desc,
+                tag=_L1_WRITE_TAG,
             )
+            if requester is not None and obj_bytes > 0:
+                oom_sub = [
+                    k
+                    for k, (err, _) in batch_res.items()
+                    if err == L1Error.OUT_OF_MEMORY
+                ]
+                if oom_sub:
+                    retry_needed = len(oom_sub) * obj_bytes
+                    used_bytes, total_bytes = mgr.get_memory_usage()
+                    free_bytes = max(0, total_bytes - used_bytes)
+                    reclaimed = requester(free_bytes + retry_needed, 0.5)
+                    logger.debug(
+                        "StorageManager.reserve_write retrying %d OOM keys "
+                        "(%d bytes) on owner=%d after on-demand eviction "
+                        "(free_bytes=%d, completed=%s).",
+                        len(oom_sub),
+                        retry_needed,
+                        owner,
+                        free_bytes,
+                        reclaimed,
+                    )
+                    batch_res.update(
+                        mgr.reserve_write(
+                            keys=oom_sub,
+                            is_temporary=[is_temporary] * len(oom_sub),
+                            layout_desc=layout_desc,
+                            tag=_L1_WRITE_TAG,
+                        )
+                    )
+                    still_oom = [
+                        k for k in oom_sub if batch_res[k][0] == L1Error.OUT_OF_MEMORY
+                    ]
+                    if still_oom:
+                        post_used, post_total = mgr.get_memory_usage()
+                        logger.warning(
+                            "StorageManager.reserve_write still failed with "
+                            "OUT_OF_MEMORY for %d/%d keys on owner=%d after "
+                            "on-demand eviction (used_bytes=%d/%d).",
+                            len(still_oom),
+                            len(group),
+                            owner,
+                            post_used,
+                            post_total,
+                        )
+            reserve_result.update(batch_res)
 
         # Report in request order, whatever grouping the policy chose.
         result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
