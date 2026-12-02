@@ -128,15 +128,16 @@ class TraceRecorder(EventSubscriber, ABC):
 
         Args:
             config: The StorageManagerConfig in use.  Its dataclass
-                form is JSON-serialized and SHA-256 hashed for the
-                header digest, so a replay driver can detect
+                form is JSON-serialized into the header and hashed into
+                the header digest (via :func:`storage_config_digest`, which
+                ignores host-scoped keys) so a replay driver can detect
                 mismatched configurations.
         """
         with self._lock:
             if self._closed or self._header_written:
                 return
             sm_json = json.dumps(self._safe_config_dict(config), sort_keys=True)
-            digest = hashlib.sha256(sm_json.encode("utf-8")).hexdigest()
+            digest = storage_config_digest(config)
             self._write_header(sm_json, digest)
             self._header_written = True
 
@@ -327,6 +328,46 @@ def _coerce_jsonable(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {str(k): _coerce_jsonable(v) for k, v in obj.items()}
     return str(obj)
+
+
+#: Config keys resolved per host/process rather than per deployment.  The L1
+#: pool's shared-memory name is derived from the process (PID plus a
+#: per-instance sequence) and a replay never reuses the recording side's
+#: pool — reusing it could attach to, and later unlink, a live segment.  The
+#: name therefore says nothing about replay semantics and must not flip the
+#: config digest.
+_DIGEST_EXCLUDED_KEYS = frozenset({"shm_name"})
+
+
+def _strip_digest_excluded(value: Any) -> Any:
+    """Recursively drop the host-scoped keys in :data:`_DIGEST_EXCLUDED_KEYS`."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_digest_excluded(item)
+            for key, item in value.items()
+            if key not in _DIGEST_EXCLUDED_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_digest_excluded(item) for item in value]
+    return value
+
+
+def storage_config_digest(config: StorageManagerConfig) -> str:
+    """SHA-256 digest of the replay-relevant view of a config.
+
+    Host-scoped keys (:data:`_DIGEST_EXCLUDED_KEYS`) are dropped so a
+    record/replay pair that legitimately resolves different L1 pool names
+    compares equal.  The header still stores the full config JSON for
+    human inspection; only the digest ignores those keys.
+
+    Args:
+        config: The StorageManagerConfig to digest.
+
+    Returns:
+        Hex-encoded SHA-256 digest.
+    """
+    view = _strip_digest_excluded(safe_storage_config_dict(config))
+    return hashlib.sha256(json.dumps(view, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 class StorageTraceRecorder(TraceRecorder):

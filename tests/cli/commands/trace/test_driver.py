@@ -68,11 +68,6 @@ def _make_sm_config() -> StorageManagerConfig:
         use_lazy=_should_use_lazy(),
         init_size_in_bytes=32 * 1024 * 1024,
         align_bytes=0x1000,
-        # Pin an explicit name: the recorder and the replay driver each
-        # build a config through this helper, and the record/replay
-        # config-digest check requires the two to serialize identically.
-        # The per-instance default would give them distinct names.
-        shm_name="lmcache_l1_pool_trace_driver_test",
     )
     l1 = L1ManagerConfig(
         memory_config=memory,
@@ -224,6 +219,39 @@ class TestRecordReplayRoundtrip:
         assert result.header_level == "storage"
         # Same config used on both sides → digest matches.
         assert result.header_digest == result.replay_config_digest
+
+    def test_digest_ignores_the_host_scoped_pool_name(self, trace_path):
+        """Record and replay with independently resolved default configs.
+
+        The L1 pool's shm name is derived from the process (PID plus a
+        per-instance sequence) and replay never reuses the recorded name,
+        so it must not flip the digest.  The header still records the
+        concrete name for inspection.
+        """
+        keys = [_make_key(i) for i in range(3)]
+        layout = _make_layout()
+
+        def script(sm: StorageManager) -> None:
+            reserved = sm.reserve_write(keys, layout)
+            assert len(reserved) == 3
+            sm.finish_write(keys, l1_owners_of(reserved))
+
+        record_config = _make_sm_config()
+        _record_sequence(trace_path, record_config, script)
+
+        replay_config = _make_sm_config()
+        record_name = record_config.l1_manager_config.memory_config.shm_name
+        replay_name = replay_config.l1_manager_config.memory_config.shm_name
+        assert record_name != replay_name  # per-instance defaults
+
+        with StorageReplayDriver(replay_config, trace_path) as driver:
+            result = driver.run()
+
+        assert result.header_digest == result.replay_config_digest
+
+        with TraceReader(trace_path) as reader:
+            header = reader.header
+        assert record_name in header.sm_config_json
 
     def test_full_prefetch_cycle_replay(self, trace_path):
         sm_config = _make_sm_config()

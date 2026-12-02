@@ -40,8 +40,6 @@ from __future__ import annotations
 # Standard
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
-import hashlib
-import json
 import time
 
 # First Party
@@ -60,7 +58,7 @@ from lmcache.v1.mp_observability.config import (
 )
 from lmcache.v1.mp_observability.trace import codecs
 from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import safe_storage_config_dict
+from lmcache.v1.mp_observability.trace.recorder import storage_config_digest
 
 if TYPE_CHECKING:
     # First Party
@@ -359,11 +357,9 @@ class StorageReplayDriver:
 
         # Digest of the replay-side config so callers can compare
         # against ``header.sm_config_digest``.  Same hashing used by
-        # the recorder — see :func:`safe_storage_config_dict`.
-        safe = safe_storage_config_dict(self._sm_config)
-        replay_digest = hashlib.sha256(
-            json.dumps(safe, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        # the recorder — see :func:`storage_config_digest`, which also
+        # ignores host-scoped keys such as the L1 pool name.
+        replay_digest = storage_config_digest(self._sm_config)
 
         return ReplayResult(
             records_replayed=replayed,

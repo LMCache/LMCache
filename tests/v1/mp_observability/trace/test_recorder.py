@@ -18,6 +18,12 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.config import (
+    EvictionConfig,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    StorageManagerConfig,
+)
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.mp_observability.trace.decorator import (
@@ -33,8 +39,40 @@ from lmcache.v1.mp_observability.trace.format import (
     encode_header,
 )
 from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
+from lmcache.v1.mp_observability.trace.recorder import (
+    StorageTraceRecorder,
+    storage_config_digest,
+)
 import lmcache.v1.mp_observability.event_bus as _bus_module
+
+
+def test_storage_config_digest_ignores_host_scoped_keys() -> None:
+    """Configs that differ only in the host-scoped L1 pool name digest equal.
+
+    A replay legitimately resolves its own pool name, so the digest must
+    ignore it; a replay-relevant difference must still flip the digest.
+    """
+
+    def make(shm_name: str, l1_bytes: int = 1 << 20) -> StorageManagerConfig:
+        return StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=l1_bytes,
+                    use_lazy=False,
+                    shm_name=shm_name,
+                ),
+                write_ttl_seconds=600,
+                read_ttl_seconds=300,
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+        )
+
+    assert storage_config_digest(make("pool_a")) == storage_config_digest(
+        make("pool_b")
+    )
+    assert storage_config_digest(make("pool_a")) != storage_config_digest(
+        make("pool_a", l1_bytes=2 << 20)
+    )
 
 
 @pytest.fixture(autouse=True)
