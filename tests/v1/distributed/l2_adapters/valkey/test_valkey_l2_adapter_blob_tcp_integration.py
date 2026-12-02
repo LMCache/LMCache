@@ -39,12 +39,12 @@ from lmcache.v1.distributed.l2_adapters.valkey_l2_adapter import (
     ValkeyL2Adapter,
     ValkeyL2AdapterConfig,
 )
-from lmcache.v1.memory_management import (
+from lmcache.v1.platform import consume_fd
+from lmcache.v1.server_common.memory.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.platform import consume_fd
 
 SERVER_ENV = "LMCACHE_VALKEY_BLOB_SERVER"
 

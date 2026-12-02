@@ -47,8 +47,8 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2ReconfigureStatus,
 )
 from lmcache.v1.distributed.utils import get_device_identity
-from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 

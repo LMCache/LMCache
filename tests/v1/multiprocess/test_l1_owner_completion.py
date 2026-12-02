@@ -25,10 +25,11 @@ from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
-from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
+from lmcache.v1.server_common.memory import memory_management
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 
 
@@ -47,11 +48,14 @@ def test_store_owner_callback_round_trip(
     test, not a CUDA ordering test. Existing native tests cover device ordering.
     """
     monkeypatch.setattr(
-        "lmcache.v1.memory_management._allocate_cpu_memory",
+        memory_management,
+        "_allocate_cpu_memory",
         lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
     )
     monkeypatch.setattr(
-        "lmcache.v1.memory_management._free_cpu_memory", lambda *args, **kwargs: None
+        memory_management,
+        "_free_cpu_memory",
+        lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
         "lmcache.v1.memory_allocators.mixed_memory_allocator.torch_dev",

@@ -2,6 +2,7 @@
 """Public LMCache contracts used by the separately distributed in-process engine."""
 
 # Standard
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -10,8 +11,37 @@ import sys
 import pytest
 
 # First Party
+from lmcache.v1.common.bloom_filter import BloomFilter
 from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
-from lmcache.v1.utils.bloom_filter import BloomFilter
+
+
+@pytest.mark.parametrize(
+    ("legacy_path", "current_path", "symbols"),
+    [
+        ("memory_management", "server_common.memory.memory_management", ()),
+        ("protocol", "common.dtype_ids", ("DTYPE_TO_INT", "INT_TO_DTYPE")),
+        ("rpc_utils", "platform.network", ("get_ip",)),
+        ("system_detection", "platform.system_detection", ("NUMAMapping",)),
+        ("utils.bloom_filter", "common.bloom_filter", ("BloomFilter",)),
+        ("utils.cache_utils", "common.cache_utils", ("TTLListCache",)),
+        (
+            "utils.router_discovery",
+            "server_common.http.router_discovery",
+            ("discover_api_routers",),
+        ),
+    ],
+)
+def test_inprocess_imports_resolve_to_shared_implementations(
+    legacy_path: str, current_path: str, symbols: tuple[str, ...]
+) -> None:
+    """The separately released in-process engine can keep its current imports."""
+    legacy = import_module(f"lmcache.v1.{legacy_path}")
+    current = import_module(f"lmcache.v1.{current_path}")
+    if not symbols:
+        # In-process allocator tests also patch attributes on the module.
+        assert legacy is current
+    for symbol in symbols:
+        assert getattr(legacy, symbol) is getattr(current, symbol)
 
 
 def test_lookup_statistics_count_a_repeated_prefix_once() -> None:

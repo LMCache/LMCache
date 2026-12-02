@@ -23,7 +23,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 # Local
 from .data import wait_eventfd

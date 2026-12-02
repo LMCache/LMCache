@@ -34,12 +34,12 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 from lmcache.v1.distributed.l2_adapters.mooncake_store_l2_adapter import (
     MooncakeStoreL2AdapterConfig,
 )
-from lmcache.v1.memory_management import (
+from lmcache.v1.platform import consume_fd
+from lmcache.v1.server_common.memory.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.platform import consume_fd
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 

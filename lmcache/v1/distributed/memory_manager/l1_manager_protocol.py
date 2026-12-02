@@ -8,7 +8,7 @@ from typing import Optional, Protocol, runtime_checkable
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 
 @runtime_checkable

@@ -15,8 +15,8 @@ import enum
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.frozen_dict import freeze_dict
 
 if TYPE_CHECKING:
     # First Party

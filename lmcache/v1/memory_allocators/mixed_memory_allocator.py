@@ -16,14 +16,14 @@ from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
 )
 from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
-from lmcache.v1.memory_management import (
+from lmcache.v1.server_common.memory.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
     MemoryFormat,
     MemoryObj,
     TensorMemoryObj,
 )
-import lmcache.v1.memory_management as memory_management
+import lmcache.v1.server_common.memory.memory_management as memory_management
 
 
 class MixedMemoryAllocator(MemoryAllocatorInterface):

@@ -17,7 +17,7 @@ from lmcache.v1.common.utils import _lmcache_nvtx_annotate, get_size_bytes
 from lmcache.v1.distributed.utils import check_dax_range, get_device_identity
 from lmcache.v1.memory_allocators.buffer_allocator import BufferAllocator
 from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
-from lmcache.v1.memory_management import (
+from lmcache.v1.server_common.memory.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
     MemoryFormat,
@@ -25,7 +25,7 @@ from lmcache.v1.memory_management import (
     TensorMemoryObj,
     logger,
 )
-import lmcache.v1.memory_management as memory_management
+import lmcache.v1.server_common.memory.memory_management as memory_management
 
 
 def _check_devdax_offset(offset: int) -> None:

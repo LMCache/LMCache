@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The memory manager of a shadow L1.
 
-A shadow L1 stages a :class:`~lmcache.v1.memory_management.BorrowedMemoryObj`
-placeholder per key as an owned L1 stages a write buffer, but the placeholder
-holds no bytes: the borrowing L2 adapter's load binds it to the lease it holds
+A shadow L1 stages a :class:`BorrowedMemoryObj` placeholder per key as an
+owned L1 stages a write buffer. The placeholder holds no bytes: the borrowing
+L2 adapter's load binds it to the lease it holds
 at the owner and to a read of the bytes into a device region at retrieve time.
 """
 
@@ -11,7 +11,7 @@ at the owner and to a read of the bytes into a device region at retrieve time.
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.memory_management import (
+from lmcache.v1.server_common.memory.memory_management import (
     BorrowedMemoryObj,
     MemoryObj,
     MemoryObjMetadata,

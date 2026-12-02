@@ -21,12 +21,12 @@ from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter import (
     BigtableL2AdapterConfig,
 )
-from lmcache.v1.memory_management import (
+from lmcache.v1.platform import consume_fd
+from lmcache.v1.server_common.memory.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.platform import consume_fd
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 

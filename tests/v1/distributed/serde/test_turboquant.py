@@ -40,8 +40,8 @@ from lmcache.v1.distributed.serde.turboquant import (
     TurboQuantSerializer,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 # Test helpers
 from tests.v1.distributed.utils import single_row_spec

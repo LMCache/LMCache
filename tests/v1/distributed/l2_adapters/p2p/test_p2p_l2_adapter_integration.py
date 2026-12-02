@@ -73,11 +73,6 @@ from lmcache.v1.distributed.transfer_channel import (  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
     NixlTransferChannelContext,
 )
-from lmcache.v1.memory_management import (  # noqa: E402
-    MemoryObj,
-    MemoryObjMetadata,
-    TensorMemoryObj,
-)
 from lmcache.v1.multiprocess.config import (  # noqa: E402
     CoordinatorConfig,
     MPServerConfig,
@@ -90,6 +85,11 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 )
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
+)
+from lmcache.v1.server_common.memory.memory_management import (  # noqa: E402
+    MemoryObj,
+    MemoryObjMetadata,
+    TensorMemoryObj,
 )
 from tests.v1.distributed.utils import single_row_spec  # noqa: E402
 

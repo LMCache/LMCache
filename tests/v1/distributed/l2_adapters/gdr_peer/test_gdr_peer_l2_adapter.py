@@ -30,7 +30,7 @@ from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.distributed.p2p import P2PClient
-from lmcache.v1.memory_management import BorrowedMemoryObj
+from lmcache.v1.server_common.memory.memory_management import BorrowedMemoryObj
 
 PAGE = 4096
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([PAGE])], dtypes=[torch.uint8])

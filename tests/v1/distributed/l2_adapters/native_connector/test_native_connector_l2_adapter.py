@@ -34,13 +34,13 @@ from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     _obj_to_memoryview,
     _object_key_to_string,
 )
-from lmcache.v1.memory_management import (
+from lmcache.v1.platform import consume_fd, create_event_notifier
+from lmcache.v1.server_common.memory.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.platform import consume_fd, create_event_notifier
 
 _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 

@@ -16,7 +16,7 @@ from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
-import lmcache.v1.memory_management as memory_management
+import lmcache.v1.server_common.memory.memory_management as memory_management
 
 ALIGN = 4096
 CAPACITY = 32 * ALIGN

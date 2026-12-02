@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         ObjectKey,
     )
     from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
-    from lmcache.v1.memory_management import MemoryObj
+    from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 # First Party
 from lmcache.v1.common.logging import init_logger

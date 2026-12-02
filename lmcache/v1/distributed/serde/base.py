@@ -18,7 +18,7 @@ import abc
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 SerdeTaskId = int
 

@@ -28,10 +28,10 @@ from lmcache.v1.distributed.internal_api import (
     L1OperationResult,
 )
 from lmcache.v1.distributed.memory_manager import L1MemoryManagerProtocol
-from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 _l1_manager_ids = count()

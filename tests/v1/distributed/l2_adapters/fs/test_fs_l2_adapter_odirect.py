@@ -29,7 +29,7 @@ from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2AdapterConfig,
     _buffer_is_aligned,
 )
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 pytestmark = pytest.mark.skipif(
     not hasattr(os, "O_DIRECT"), reason="O_DIRECT is not available"

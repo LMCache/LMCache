@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
         L1MemoryDesc,
     )
-    from lmcache.v1.memory_management import MemoryObj
+    from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 # Third Party
 import aiofiles

@@ -43,7 +43,7 @@ from tests.v1.distributed.utils import (
     ScriptedWritePolicy,
     single_row_spec,
 )
-import lmcache.v1.memory_management as memory_management
+import lmcache.v1.server_common.memory.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)

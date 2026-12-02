@@ -22,7 +22,7 @@ import pytest
 from lmcache.v1.multiprocess.http_api_registry import (
     HTTPAPIRegistry,
 )
-from lmcache.v1.utils.router_discovery import discover_api_routers
+from lmcache.v1.server_common.http.router_discovery import discover_api_routers
 
 # ------------------------------------------------------------------ #
 #  discover_api_routers

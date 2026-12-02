@@ -12,7 +12,6 @@ from lmcache.v1.gpu_connector.gpu_ops import (
     lmcache_memcpy_async_d2h,
     lmcache_memcpy_async_h2d,
 )
-from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     batch_memcpy_available,
@@ -24,6 +23,7 @@ from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
 )
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
 

@@ -61,8 +61,12 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
 from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
-from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
+from lmcache.v1.server_common.memory.memory_management import (
+    BorrowedMemoryObj,
+    Lease,
+    MemoryObj,
+)
 from lmcache.v1.transport.errors import (
     REQUEST_FAILURES,
     MPRequestError,

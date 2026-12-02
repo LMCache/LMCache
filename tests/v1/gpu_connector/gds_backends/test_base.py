@@ -18,7 +18,7 @@ from lmcache.v1.gpu_connector import gds_backends, gds_context
 from lmcache.v1.gpu_connector._gds_backends import create_backend
 from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, GDSHandle, Submission
 from lmcache.v1.gpu_connector.gds_context import GDSContext, SlabDirection
-from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.server_common.memory.memory_management import GDSMemoryObject
 
 
 class OtherBackend(GDSBackend):

@@ -7,8 +7,8 @@ Two interchangeable tiers behind :class:`L1MemoryManagerProtocol`:
 - :class:`DevDaxL1MemoryManager` -- Device-DAX-backed L1 slab.
 - :class:`GDSL1MemoryManager` -- GDS slab file (cuFile DMA).
 - :class:`ShadowL1MemoryManager` -- no payload; hands out and frees
-  :class:`~lmcache.v1.memory_management.BorrowedMemoryObj` placeholders a
-  borrower binds to a lease.
+  :class:`~lmcache.v1.server_common.memory.memory_management.BorrowedMemoryObj`
+  placeholders a borrower binds to a lease.
 """
 
 # First Party

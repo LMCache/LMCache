@@ -28,7 +28,7 @@ from lmcache.v1.distributed.l1_manager import (
     create_l1_manager,
     create_l1_managers,
 )
-import lmcache.v1.memory_management as memory_management
+import lmcache.v1.server_common.memory.memory_management as memory_management
 
 LOCAL = MemoryResidency.LOCAL
 

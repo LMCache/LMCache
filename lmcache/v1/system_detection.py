@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared system topology types."""
+"""Compatibility imports for LMCache in-process and external plugins."""
 
-# Standard
-from dataclasses import dataclass
+# First Party
+from lmcache.v1.platform.system_detection import NUMAMapping
 
-
-@dataclass
-class NUMAMapping:
-    """Map a GPU index to its NUMA node."""
-
-    gpu_to_numa_mapping: dict[int, int]
+__all__ = ["NUMAMapping"]

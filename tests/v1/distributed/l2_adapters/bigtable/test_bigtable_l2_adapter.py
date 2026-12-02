@@ -22,13 +22,13 @@ from lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter import (
     BigtableL2Adapter,
     BigtableL2AdapterConfig,
 )
-from lmcache.v1.memory_management import (
+from lmcache.v1.platform import consume_fd
+from lmcache.v1.server_common.memory.memory_management import (
     MemoryFormat,
     MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.platform import consume_fd
 
 # Test helpers
 from tests.v1.distributed.utils import wait_until

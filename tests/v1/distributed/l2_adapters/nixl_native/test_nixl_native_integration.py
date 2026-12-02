@@ -26,13 +26,13 @@ from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
     NixlNativeL2AdapterConfig,
     load_nixl_client_class,
 )
-from lmcache.v1.memory_management import (
+from lmcache.v1.platform import consume_fd
+from lmcache.v1.server_common.memory.memory_management import (
     MemoryFormat,
     MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.platform import consume_fd
 
 _ALIGNMENT = 4096
 _CHUNK_SIZE = 4096

@@ -25,7 +25,7 @@ from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.key_provider import HkdfKeyProvider, KeyProvider
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.server_common.memory.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 

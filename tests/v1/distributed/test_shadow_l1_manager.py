@@ -31,10 +31,13 @@ from lmcache.v1.distributed.l1_manager import (
     ShadowL1Manager,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
-from lmcache.v1.memory_management import BorrowedMemoryObj, TensorMemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
-import lmcache.v1.memory_management as memory_management
+from lmcache.v1.server_common.memory.memory_management import (
+    BorrowedMemoryObj,
+    TensorMemoryObj,
+)
+import lmcache.v1.server_common.memory.memory_management as memory_management
 
 PAGE = 4096
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([PAGE])], dtypes=[torch.uint8])
