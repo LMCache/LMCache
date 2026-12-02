@@ -17,12 +17,16 @@ from lmcache.v1.common.transfer_channel.api import (
     TransferChannelTransferResult,
 )
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchTaskSpec,
 )
+from lmcache.v1.distributed.config import ShadowL1ManagerConfig
+from lmcache.v1.distributed.l1_manager import ShadowL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2Adapter,
@@ -30,6 +34,16 @@ from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    PrefetchController,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    DefaultPrefetchPolicy,
+)
+from lmcache.v1.distributed.storage_controllers.utils import (
+    L1ManagerDescriptor,
+    L2AdapterDescriptor,
+)
 from lmcache.v1.memory_management import BorrowedMemoryObj
 
 PAGE = 4096
@@ -57,11 +71,12 @@ class _FakeFuture:
 class _PendingFuture:
     """A MessagingFuture stand-in the test completes by hand."""
 
-    def __init__(self) -> None:
+    def __init__(self, value=None) -> None:
+        self._value = value
         self._callbacks: list = []
 
     def result(self, timeout=None):
-        return None
+        return self._value
 
     def add_done_callback(self, fn) -> None:
         self._callbacks.append(fn)
@@ -428,3 +443,191 @@ def test_only_the_borrowing_config_needs_a_read_ttl_above_the_load_timeout() -> 
     GdrPeerL2AdapterConfig.check_timeouts(read_ttl_s=32, load_timeout_s=30)
     with pytest.raises(ValueError, match="l1-read-ttl-seconds"):
         GdrPeerL2AdapterConfig.check_timeouts(read_ttl_s=31, load_timeout_s=30)
+
+
+def _shadow_controller(
+    shadow: ShadowL1Manager,
+    adapters: list[GdrPeerL2Adapter],
+) -> PrefetchController:
+    return PrefetchController(
+        l1_managers=[shadow],
+        l1_manager_descriptors=[
+            L1ManagerDescriptor(index=shadow.l1_manager_id, config=shadow.config)
+        ],
+        l2_adapters=adapters,
+        adapter_descriptors=[
+            L2AdapterDescriptor(index=i, config=adapter._config)
+            for i, adapter in enumerate(adapters)
+        ],
+        policy=DefaultPrefetchPolicy(),
+    )
+
+
+def _prefetch_spec(keys: list[ObjectKey]) -> PrefetchTaskSpec:
+    return PrefetchTaskSpec(
+        key_groups=[
+            GroupedObjectKeys(object_group_id=0, keys=keys, layout_desc=LAYOUT)
+        ],
+        fetching_policy="prefix",
+    )
+
+
+def _wait_prefetch(ctrl: PrefetchController, req_id: int, timeout: float = 5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = ctrl.query_prefetch_result(req_id)
+        if result is not None:
+            return result
+        time.sleep(0.005)
+    raise AssertionError(f"prefetch request {req_id} timed out")
+
+
+def test_prefetch_concurrent_borrow_does_not_steal_other_reservation() -> None:
+    """Finishing a shadow borrow in PrefetchController must not call
+    submit_unlock on already-borrowed keys and steal another request's queued
+    reservation."""
+    key = _key(0)
+    hit = [TransferChannelAddress(offset=0, size=PAGE)]
+    miss = [TransferChannelAddress(offset=-1, size=0)]
+    shadow = ShadowL1Manager(
+        ShadowL1ManagerConfig(tag="shadow0", read_ttl_seconds=TTL, write_ttl_seconds=30)
+    )
+    peer1_req2_pending = _PendingFuture(miss)
+    with (
+        _adapter() as (peer0, req_client0, _tc_ctx0, _tc_client0),
+        _adapter() as (peer1, req_client1, _tc_ctx1, _tc_client1),
+    ):
+        req_client0.p2p_query_lookup_results.side_effect = [
+            _FakeFuture(hit),
+            _FakeFuture(hit),
+        ]
+        req_client1.p2p_query_lookup_results.side_effect = [
+            _FakeFuture(miss),
+            peer1_req2_pending,
+        ]
+        ctrl = _shadow_controller(shadow, [peer0, peer1])
+
+        orig_query_load = peer0.query_load_result
+        held_once = False
+
+        def gate_first_load(task_id: int):
+            nonlocal held_once
+            # Let req2's lookup land in peer0._reservations[key] before req1's
+            # _poll_load_results executes.
+            if not held_once and not peer0._reservations.get(key):
+                return None
+            held_once = True
+            return orig_query_load(task_id)
+
+        peer0.query_load_result = gate_first_load  # type: ignore[method-assign]
+        orig_process_lookup = peer0._process_lookup_result
+
+        def wake_load_after_second_lookup(keys, addresses, started_at):
+            bm = orig_process_lookup(keys, addresses, started_at)
+            if held_once or peer0._reservations.get(key):
+                peer0._load_efd.notify()
+            return bm
+
+        peer0._process_lookup_result = wake_load_after_second_lookup  # type: ignore[method-assign]
+
+        ctrl.start()
+        try:
+            req1 = ctrl.submit_prefetch_request(_prefetch_spec([key]))
+            req2 = ctrl.submit_prefetch_request(_prefetch_spec([key]))
+            res1 = _wait_prefetch(ctrl, req1)
+            assert res1.hit_cells[0].test(0)
+            # Req 1's borrow moved into its lease; Req 2's reservation must
+            # remain untouched (no premature unlock RPC).
+            req_client0.p2p_unlock_objects.assert_not_called()
+
+            peer1_req2_pending.complete()
+            res2 = _wait_prefetch(ctrl, req2)
+            assert res2.hit_cells[0].test(0)
+            shadow.finish_read([key], read_locks=2)
+            _wait_unlocks(req_client0, 2)
+            assert peer0.get_local_borrow_count() == 0
+        finally:
+            ctrl.stop()
+            shadow.close()
+
+
+def test_prefetch_failed_shadow_borrow_unlocks_only_unborrowed_keys() -> None:
+    """When one shadow key binds and another fails to bind (size mismatch),
+    PrefetchController unlocks only the failed key."""
+    key_ok, key_bad = _key(0), _key(1)
+    shadow = ShadowL1Manager(
+        ShadowL1ManagerConfig(tag="shadow0", read_ttl_seconds=TTL, write_ttl_seconds=30)
+    )
+    with _adapter() as (peer0, req_client0, _tc_ctx0, _tc_client0):
+        req_client0.p2p_query_lookup_results.return_value = _FakeFuture(
+            [
+                TransferChannelAddress(offset=0, size=PAGE),
+                TransferChannelAddress(offset=PAGE, size=PAGE * 2),
+            ]
+        )
+        ctrl = _shadow_controller(shadow, [peer0])
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(_prefetch_spec([key_ok, key_bad]))
+            res = _wait_prefetch(ctrl, req_id)
+            assert res.hit_cells[0].test(0)
+            assert not res.hit_cells[0].test(1)
+            _wait_unlocks(req_client0, 1)
+            assert _unlocked_batches(req_client0) == [[key_bad]]
+            assert peer0.get_local_borrow_count() == 1
+
+            shadow.finish_read([key_ok])
+            _wait_unlocks(req_client0, 2)
+            assert _unlocked_batches(req_client0) == [[key_bad], [key_ok]]
+            assert peer0.get_local_borrow_count() == 0
+        finally:
+            ctrl.stop()
+            shadow.close()
+
+
+def test_prefetch_release_all_locks_after_shadow_load_keeps_other_reservation() -> None:
+    """Aborting/cleaning up an in-flight request after shadow submit_load_task
+    must not steal another request's queued reservation for the same key."""
+    key = _key(0)
+    hit = [TransferChannelAddress(offset=0, size=PAGE)]
+    shadow = ShadowL1Manager(
+        ShadowL1ManagerConfig(tag="shadow0", read_ttl_seconds=TTL, write_ttl_seconds=30)
+    )
+    with _adapter() as (peer0, req_client0, _tc_ctx0, _tc_client0):
+        req_client0.p2p_query_lookup_results.side_effect = [
+            _FakeFuture(hit),
+            _FakeFuture(hit),
+        ]
+        ctrl = _shadow_controller(shadow, [peer0])
+        try:
+            req_id = ctrl.submit_prefetch_request(_prefetch_spec([key]))
+            ctrl._drain_submission_queue()
+            ctrl._start_pending_requests()
+            request = ctrl._in_flight_requests[req_id]
+            # Poll lookup (twice if chaining query) so peer0 records hit.
+            while request.inflight_lookup_tasks:
+                ctrl._poll_lookup_results(request, {0})
+            ctrl._transition_to_load_phase(request)
+            assert 0 in request.inflight_load_tasks
+            assert peer0.get_local_borrow_count() == 1
+
+            # Another request's lookup now holds a queued reservation for key.
+            _lookup(peer0, req_client0, [key], hit)
+            assert len(peer0._reservations.get(key, ())) == 1
+
+            # Abort/shutdown cleanup for request 1 must release only request 1's
+            # bound lease, leaving request 2's reservation intact.
+            ctrl._release_all_locks(request)
+            _wait_unlocks(req_client0, 1)
+            assert req_client0.p2p_unlock_objects.call_count == 1
+            assert peer0.get_local_borrow_count() == 0
+            assert len(peer0._reservations.get(key, ())) == 1
+
+            # Request 2 can still borrow its intact reservation.
+            borrowed = _load(peer0, [key])
+            assert list(borrowed) == [key]
+            borrowed[key].release()
+            _wait_unlocks(req_client0, 2)
+            assert peer0.get_local_borrow_count() == 0
+        finally:
+            shadow.close()

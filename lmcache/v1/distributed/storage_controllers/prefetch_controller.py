@@ -1748,10 +1748,16 @@ class PrefetchController(StorageControllerInterface):
             if failed_keys:
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)
 
-            # Unlock L2
-            self._l2_adapters[adapter_idx].submit_unlock(
-                _gather_keys(request.key_groups, planned)
-            )
+            # Unlock L2: borrowing (SHADOW) adapters transfer reservations for
+            # loaded keys into the borrowed objects' leases; only failed keys
+            # still hold adapter reservations to return.
+            if l1_manager.get_memory_tags().residency is MemoryResidency.SHADOW:
+                if failed_keys:
+                    self._l2_adapters[adapter_idx].submit_unlock(failed_keys)
+            else:
+                self._l2_adapters[adapter_idx].submit_unlock(
+                    _gather_keys(request.key_groups, planned)
+                )
 
             # Update the key states and the inflight load tasks
             if l1_idx in states.l1_locked_keys:
@@ -1924,9 +1930,25 @@ class PrefetchController(StorageControllerInterface):
         states = request.key_states
         tag = _get_prefetch_write_tag(request.request_id)
         for l2_idx, cells in states.l2_locked_keys.items():
+            if l2_idx not in self._l2_adapters:
+                continue
+            adapter = self._l2_adapters[l2_idx]
+            l1_manager = self._l1_managers[self._get_l2_affinity_manager(l2_idx)]
+            if (
+                l1_manager.get_memory_tags().residency is MemoryResidency.SHADOW
+                and l2_idx in request.inflight_load_tasks
+            ):
+                # Bound shadow keys moved their reservations into the staged
+                # placeholders' leases (released below via
+                # finish_write_and_delete); only unbound keys still hold
+                # adapter reservations.
+                task_id = request.inflight_load_tasks.pop(l2_idx)
+                result = adapter.query_load_result(task_id)
+                if result is not None:
+                    cells = cells - _scatter_bitmaps(cells, result)
             keys = _gather_keys(request.key_groups, cells)
-            if keys and l2_idx in self._l2_adapters:
-                self._l2_adapters[l2_idx].submit_unlock(keys)
+            if keys:
+                adapter.submit_unlock(keys)
         for l1_idx, cells in states.l1_reserved_keys.items():
             keys = _gather_keys(request.key_groups, cells)
             if keys:
