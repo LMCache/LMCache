@@ -1,12 +1,14 @@
 steps:
-  - label: "CPU-only #7189 fixed-prompt cache diagnosis on dev"
+  - label: "CPU-only #7189 fixed-prompt vLLM CPU split-KV validation"
     key: "cpu-7189-diagnosis"
     command: bash .github/scripts/run-cpu-e2e-validation.sh
     env:
       LMCACHE_REQUEST_TRANSPORT: grpc
       LMCACHE_MP_TRANSFER_MODE: lmcache_driven
       RR_7189_DEV: "1"
-    timeout_in_minutes: 30
+      VLLM_CPU_NIGHTLY_SPEC: "vllm-cpu-nightly==0.34.1.dev202611291454"
+      RR_7189_VLLM_PATCH: "${RR_7189_VLLM_PATCH}"
+    timeout_in_minutes: 60
     agents: { queue: "k8s" }
     plugins:
       - kubernetes:

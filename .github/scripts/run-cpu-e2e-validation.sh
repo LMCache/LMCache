@@ -401,6 +401,10 @@ print(json.dumps({
   # Optional flags — appended only when set, so unrelated callers stay
   # bit-identical to the pre-refactor invocation.
   local -a extra_serve_args=()
+  local -a cache_args=(--no-enable-prefix-caching --kv-transfer-config "${kv_transfer_config}")
+  if [[ "${1:-}" == native ]]; then
+    cache_args=(--enable-prefix-caching)
+  fi
   if [ -n "${VLLM_LOAD_FORMAT}" ]; then
     extra_serve_args+=(--load-format "${VLLM_LOAD_FORMAT}")
   fi
@@ -421,12 +425,11 @@ print(json.dumps({
     --port "${VLLM_PORT}" \
     --dtype bfloat16 \
     --disable-hybrid-kv-cache-manager \
-    --no-enable-prefix-caching \
     --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
     --kv-cache-memory-bytes "${kv_cache_bytes}" \
     --max-model-len "${VLLM_MAX_MODEL_LEN}" \
     --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
-    --kv-transfer-config "${kv_transfer_config}" \
+    "${cache_args[@]}" \
     --enforce-eager \
     ${extra_serve_args[@]+"${extra_serve_args[@]}"} \
     >"${VLLM_LOG}" 2>&1 &
@@ -695,6 +698,10 @@ fi
 # VLLM_DEVICE is the modern env var (vLLM 0.8+)
 export VLLM_DEVICE=cpu
 export VLLM_TARGET_DEVICE=cpu
+if [[ -n "${RR_7189_VLLM_PATCH:-}" ]]; then
+  source .buildkite/k3_tests/multiprocess/diagnostics/7189_validate_vllm_patch.sh
+  exit
+fi
 start_vllm
 
 echo "[Phase 2 / Step 5] Sending E2E test request"
