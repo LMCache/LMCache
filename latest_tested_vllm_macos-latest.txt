@@ -1,4 +1,4 @@
-0.34.1.dev202611301809
+0.34.1.dev202612020103
 short_sha=
-full_sha=dae5341d4eb34d2817fece1f428ded3ba85a1f53
+full_sha=24e6c762001615ae2f48512cdaf56869c166aab7
 archive_index_url=
