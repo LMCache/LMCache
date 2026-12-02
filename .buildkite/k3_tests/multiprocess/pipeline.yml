@@ -1,11 +1,76 @@
 steps:
-  - label: "CPU-only #7189 fixed-prompt cache diagnosis on dev"
-    key: "cpu-7189-diagnosis"
+  - label: "CPU-only #7189 fixed-prompt cache diagnosis on dev (v0.32.0)"
+    key: "cpu-7189-v0-32-0"
     command: bash .github/scripts/run-cpu-e2e-validation.sh
     env:
       LMCACHE_REQUEST_TRANSPORT: grpc
       LMCACHE_MP_TRANSFER_MODE: lmcache_driven
       RR_7189_DEV: "1"
+      RR_7189_VLLM_WHEEL: "https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0%2Bcpu-cp38-abi3-manylinux_2_39_x86_64.whl"
+    timeout_in_minutes: 30
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            nodeSelector:
+              kubernetes.io/hostname: "${RR_7189_NODE}"
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+                resources:
+                  requests:
+                    cpu: "8"
+                    memory: "256Gi"
+                  limits:
+                    cpu: "8"
+                    memory: "256Gi"
+                volumeMounts:
+                  - { name: hf-cache, mountPath: /root/.cache/huggingface }
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
+              - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 4Gi } }
+  - label: "CPU-only #7189 fixed-prompt cache diagnosis on dev (v0.33.0rc3)"
+    key: "cpu-7189-v0-33-0rc3"
+    command: bash .github/scripts/run-cpu-e2e-validation.sh
+    env:
+      LMCACHE_REQUEST_TRANSPORT: grpc
+      LMCACHE_MP_TRANSFER_MODE: lmcache_driven
+      RR_7189_DEV: "1"
+      RR_7189_VLLM_WHEEL: "https://github.com/vllm-project/vllm/releases/download/v0.33.0rc3/vllm-0.33.0%2Bcpu-cp38-abi3-manylinux_2_39_x86_64.whl"
+    timeout_in_minutes: 30
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            nodeSelector:
+              kubernetes.io/hostname: "${RR_7189_NODE}"
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+                resources:
+                  requests:
+                    cpu: "8"
+                    memory: "256Gi"
+                  limits:
+                    cpu: "8"
+                    memory: "256Gi"
+                volumeMounts:
+                  - { name: hf-cache, mountPath: /root/.cache/huggingface }
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
+              - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 4Gi } }
+  - label: "CPU-only #7189 fixed-prompt cache diagnosis on dev (nov19)"
+    key: "cpu-7189-nov19"
+    command: bash .github/scripts/run-cpu-e2e-validation.sh
+    env:
+      LMCACHE_REQUEST_TRANSPORT: grpc
+      LMCACHE_MP_TRANSFER_MODE: lmcache_driven
+      RR_7189_DEV: "1"
+      VLLM_CPU_NIGHTLY_SPEC: "vllm-cpu-nightly==0.34.1.dev202611190133"
     timeout_in_minutes: 30
     agents: { queue: "k8s" }
     plugins:

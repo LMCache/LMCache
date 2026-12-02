@@ -491,10 +491,17 @@ else
   # of `setuptools` that would block the version vllm-cpu-nightly
   # pins.
   uv pip uninstall -y vllm vllm-cpu-nightly 2>/dev/null || true
-  resolve_vllm_cpu_nightly_spec
-  PIP_BIN="uv pip" \
-  PIP_INSTALL_EXTRA_ARGS="--index-strategy unsafe-best-match" \
-    bash "${SHARED_SCRIPTS_DIR}/install_vllm_cpu.sh"
+  if [[ -n "${RR_7189_VLLM_WHEEL:-}" ]]; then
+    uv pip install "numpy<2" "apache-tvm-ffi<0.1.13" "${RR_7189_VLLM_WHEEL}" \
+      --extra-index-url https://download.pytorch.org/whl/cpu \
+      --index-strategy unsafe-best-match
+    python -c 'import vllm, torch; print("Diagnostic vLLM", vllm.__version__, "torch", torch.__version__)'
+  else
+    resolve_vllm_cpu_nightly_spec
+    PIP_BIN="uv pip" \
+    PIP_INSTALL_EXTRA_ARGS="--index-strategy unsafe-best-match" \
+      bash "${SHARED_SCRIPTS_DIR}/install_vllm_cpu.sh"
+  fi
 
   PIP_BIN="uv pip" \
     bash "${SHARED_SCRIPTS_DIR}/install_lmcache_cpu.sh"
