@@ -6,6 +6,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 """
 
 # Standard
+from contextlib import ExitStack
 from typing import Hashable, Protocol, Sequence, cast
 import enum
 
@@ -148,17 +149,19 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(cache_context: BaseCacheContext) -> None:
     """Build and attach one context per engine with an enabled L1.
 
-    Call once, right after the cache context is created.
+    Call once, before the first transfer. register_kv_cache does, for
+    whatever cache context its hook returns.
 
     Args:
-        cache_context: A newly created cache context.
+        cache_context: A cache context without DMA contexts.
 
     Raises:
-        RuntimeError: If an engine cannot register its slots; none is
-            attached.
+        RuntimeError: If an engine cannot register its slots, or the cache
+            context has DMA contexts already. The ones built by this call
+            are closed and none is attached.
     """
     contexts: dict[Hashable, DMAContext] = {}
-    try:
+    with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
             spec = context_type.spec(cache_context)
             if spec is not None:
@@ -167,11 +170,9 @@ def build_dma_contexts(cache_context: BaseCacheContext) -> None:
                     cache_context,
                     *cache_context.allocate_dma_resources(spec),
                 )
-    except BaseException:
-        for context in contexts.values():
-            context.close()
-        raise
-    cache_context.attach_dma_contexts(contexts)
+                rollback.callback(contexts[engine].close)
+        cache_context.attach_dma_contexts(contexts)
+        rollback.pop_all()
 
 
 def get_dma_context(
@@ -180,7 +181,8 @@ def get_dma_context(
     """Return an engine's context for cache_context.
 
     Raises:
-        LookupError: If the engine has no enabled L1.
+        LookupError: If build_dma_contexts did not run for cache_context,
+            or the engine had no enabled L1 when it did.
     """
     return cast(DMAContext, cache_context.dma_context(engine))
 

@@ -92,3 +92,23 @@ def test_a_context_holds_its_dmas_and_closes_them_once(context):
     assert (first.closed, second.closed) == (1, 1)
     with pytest.raises(LookupError):
         context.dma_context("a")
+
+
+def test_a_second_set_of_dmas_is_refused(context):
+    first = _Attached()
+    context.attach_dma_contexts({"a": first})
+    with pytest.raises(RuntimeError):
+        context.attach_dma_contexts({"a": _Attached()})
+    assert context.dma_context("a") is first
+
+
+def test_a_dma_that_fails_to_close_does_not_keep_the_others_open(context):
+    class _Failing(_Attached):
+        def close(self) -> None:
+            raise RuntimeError("driver says no")
+
+    first, last = _Attached(), _Attached()
+    context.attach_dma_contexts({"a": first, "b": _Failing(), "c": last})
+    with pytest.raises(RuntimeError):
+        context.close()
+    assert (first.closed, last.closed) == (1, 1)

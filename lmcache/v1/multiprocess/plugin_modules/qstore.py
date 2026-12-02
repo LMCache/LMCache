@@ -12,6 +12,7 @@ when the server is started with
 """
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 import math
@@ -526,11 +527,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             full_sw_kv=self._ctx.full_sw_kv,
             object_group_transfer=transfer_kv_per_object_group,
         )
-        try:
+        # A context without its DMA contexts cannot transfer: do not keep it.
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
             build_dma_contexts(cache_context)
-        except BaseException:
-            cache_context.close()
-            raise
+            rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
         event_backend = get_event_ipc_backend(cache_context.device)
         event_backend.check_event_support(cache_context.device)

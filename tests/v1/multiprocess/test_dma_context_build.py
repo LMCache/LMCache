@@ -13,13 +13,19 @@ import torch
 
 # First Party
 from lmcache.v1.multiprocess.object_group_transfer import dma_context as dma_module
-from lmcache.v1.multiprocess.object_group_transfer import nvme_dma
+from lmcache.v1.multiprocess.object_group_transfer import (
+    get_unfull_chunk_staging_buffer,
+    nvme_dma,
+)
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     build_dma_contexts,
     get_dma_context,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
+    GpuDmaContext,
+    GpuDmaEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import TransferStep
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
@@ -121,11 +127,38 @@ def test_a_failed_registration_leaves_no_context_attached(
     def fail(buffer: torch.Tensor) -> None:
         raise RuntimeError("cuFile says no")
 
+    closed: list[object] = []
     monkeypatch.setattr(nvme_dma, "register_gds_gpu_buffer", fail)
+    monkeypatch.setattr(GpuDmaContext, "close", lambda self: closed.append(self))
     with pytest.raises(RuntimeError):
         build_dma_contexts(cache_context)
     with pytest.raises(LookupError):
         get_dma_context(cache_context, GPU)
+    # The context built before the failure is closed, not dropped.
+    assert len(closed) == 1
+
+
+def test_building_twice_keeps_the_first_contexts(cache_context, gds):
+    build_dma_contexts(cache_context)
+    first = get_dma_context(cache_context, NVME)
+    with pytest.raises(RuntimeError):
+        build_dma_contexts(cache_context)
+    assert get_dma_context(cache_context, NVME) is first
+    # The second NVMe context registered its slots, then released them.
+    assert [action for action, _ in gds] == ["register", "register", "deregister"]
+
+
+def test_an_unfull_chunk_is_staged_in_the_engines_own_slots(
+    cache_context, allocated, gds
+):
+    build_dma_contexts(cache_context)
+    ((_, _, staging, (buffer,)),) = [entry for entry in allocated if entry[0].slots]
+    own = get_unfull_chunk_staging_buffer(cache_context, 0, staging)
+    shared = get_unfull_chunk_staging_buffer(cache_context, 0)
+    assert own is not None and shared is not None
+    assert own.numel() == shared.numel()
+    start = buffer.data_ptr()
+    assert start <= own.data_ptr() < start + buffer.numel()
 
 
 @pytest.fixture

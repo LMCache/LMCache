@@ -2,6 +2,7 @@
 """NVMe DMA engine: objects held in a GDS slab."""
 
 # Standard
+from contextlib import ExitStack
 from typing import Any, Sequence, cast
 
 # Third Party
@@ -75,14 +76,12 @@ class NvmeDmaContext(DMAContext):
         """
         super().__init__(engine, cache_context, streams, staging, buffers)
         self._registered: list[torch.Tensor] = []
-        with torch_dev.stream(streams[0]):
-            try:
-                for buffer in buffers:
-                    register_gds_gpu_buffer(buffer)
-                    self._registered.append(buffer)
-            except BaseException:
-                self._deregister()
-                raise
+        with torch_dev.stream(streams[0]), ExitStack() as rollback:
+            rollback.callback(self._deregister)
+            for buffer in buffers:
+                register_gds_gpu_buffer(buffer)
+                self._registered.append(buffer)
+            rollback.pop_all()
 
     @classmethod
     def spec(cls, cache_context: BaseCacheContext) -> DMAContextSpec | None:

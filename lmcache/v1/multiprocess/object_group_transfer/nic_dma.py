@@ -48,7 +48,7 @@ class NicDmaContext(DMAContext):
     """Context for objects a peer owns. Not implemented yet."""
 
     def run_step(self, step: TransferStep) -> None:
-        """Reject the step: objects a peer owns cannot be retrieved yet.
+        """Reject the step, retrieve or store: no engine moves these yet.
 
         Args:
             step: A step of objects a peer owns.
@@ -58,5 +58,5 @@ class NicDmaContext(DMAContext):
         """
         raise NotImplementedError(
             "The NIC DMA engine is not implemented: objects a peer owns cannot "
-            "be retrieved"
+            "be transferred to or from GPU memory"
         )

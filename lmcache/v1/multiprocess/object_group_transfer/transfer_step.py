@@ -62,7 +62,7 @@ class TransferStep:
     block_ids: list[torch.Tensor]
     staging_regions: Callable[[StagingBuffer], list[torch.Tensor]]
     launch_kernels: Callable[[StagingBuffer, list[torch.Tensor]], None]
-    direction: "lmcache_native.TransferDirection" = lmcache_native.TransferDirection.H2D
+    direction: "lmcache_native.TransferDirection"
 
 
 class RetrieveDMAContexts:

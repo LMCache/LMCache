@@ -2,6 +2,7 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Sequence
 import threading
@@ -634,6 +635,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             engine_group_infos=engine_group_infos,
             chunk_size=chunk_size,
         )
+        # A context without its DMA contexts cannot transfer: do not keep it.
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
+            build_dma_contexts(cache_context)
+            rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
         event_backend = get_event_ipc_backend(cache_context.device)
@@ -1094,6 +1100,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         a subclass can use it to look up per-instance data that its worker
         sent before registering. Overrides using the base context transfer
         implementation must pass ``object_group_transfer`` at construction.
+        The caller builds the DMA contexts of whatever this returns.
 
         Args:
             kv_caches: Wrapped engine KV cache tensors.
@@ -1106,7 +1113,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Returns:
             The platform cache context for this registration.
         """
-        cache_context = create_cache_context(
+        return create_cache_context(
             kv_caches,
             chunk_size,
             layout_hints=layout_hints,
@@ -1116,12 +1123,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             full_sw_kv=self._ctx.full_sw_kv,
             object_group_transfer=transfer_kv_per_object_group,
         )
-        try:
-            build_dma_contexts(cache_context)
-        except BaseException:
-            cache_context.close()
-            raise
-        return cache_context
 
     @request_handler(
         HandlerType.BLOCKING,

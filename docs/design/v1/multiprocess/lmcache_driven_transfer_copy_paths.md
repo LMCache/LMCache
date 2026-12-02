@@ -222,9 +222,9 @@ flowchart TD
 - **Skipped chunks.** On retrieve the loop does not stage the chunks of a
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
 - **Store.** Each batch is a D2H step: kernels, then stage out.
-- **NIC DMA** is not implemented: a retrieve step of objects a peer owns
-  reaches `NicDmaContext.run_step` and a store reaches the placeholder
-  `stage`; both raise `NotImplementedError`.
+- **NIC DMA** is not implemented: a step of objects a peer owns, retrieve
+  or store, reaches `NicDmaContext.run_step`, which raises
+  `NotImplementedError`.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already

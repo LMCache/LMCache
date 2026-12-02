@@ -164,7 +164,13 @@ def _step(
     def launch_kernels(staging: object, ids: list[torch.Tensor]) -> None:
         calls.append(("launch", staging, ids))
 
-    return TransferStep(memory_objs, block_ids, staging_regions, launch_kernels)
+    return TransferStep(
+        memory_objs,
+        block_ids,
+        staging_regions,
+        launch_kernels,
+        lmcache_native.TransferDirection.H2D,
+    )
 
 
 @pytest.fixture

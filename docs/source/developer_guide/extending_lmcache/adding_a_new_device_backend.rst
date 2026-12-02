@@ -565,10 +565,23 @@ The LMCache-driven transfer path does not use that hook. Each transfer
 engine (DMA) asks the cache context for streams and staging slots of its own
 through ``BaseCacheContext.allocate_dma_resources`` and registers them with
 its own driver. The slots are laid out generically from
-``get_kernel_group_shape_dtype``. A backend only overrides
-``_create_dma_stream`` to return a new stream on its device; without the
-override every DMA shares the context's one stream. The context's ``close``
-must call ``close_dma_contexts()`` before it releases the KV mappings.
+``get_kernel_group_shape_dtype``. ``register_kv_cache`` builds the DMA
+contexts for the context its ``_create_cache_context`` hook returns; an
+override of the hook does not.
+
+Required of every cache context:
+
+- ``close(self) -> None`` calls ``self.close_dma_contexts()`` before it
+  releases the KV mappings.
+
+Optional:
+
+- ``_create_dma_stream(self) -> Any | None`` returns a new stream on the
+  device. Without the override every DMA shares the context's one stream.
+- ``registers_dma_slots = True`` (class attribute) on a backend whose memory
+  a storage driver can register (the ones that implement
+  ``register_staging_buffer``). A DMA is then handed its slots' buffer to
+  register; otherwise it gets slots and registers nothing.
 
 Host-side pinning via ``pin_memory_backend`` is *optional* and only
 affects staging-buffer performance; it is not required to enable

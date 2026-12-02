@@ -12,6 +12,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from contextlib import ExitStack
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 import array
@@ -251,8 +252,13 @@ class BaseCacheContext(ABC):
 
         Args:
             contexts: One per DMA with an enabled L1, keyed by kind.
+
+        Raises:
+            RuntimeError: If DMA contexts are attached already.
         """
-        self._dma_contexts = {**self._dma_contexts, **contexts}
+        if self._dma_contexts:
+            raise RuntimeError("DMA contexts are already attached")
+        self._dma_contexts = dict(contexts)
 
     def dma_context(self, kind: Hashable) -> AttachedDMA:
         """Return the attached context of one DMA.
@@ -261,14 +267,22 @@ class BaseCacheContext(ABC):
             LookupError: If no DMA of that kind is attached.
         """
         if kind not in self._dma_contexts:
-            raise LookupError(f"No DMA context of kind {kind} is attached")
+            raise LookupError(
+                f"No DMA context of kind {kind} is attached: none was built "
+                "for this cache context, or that DMA had no enabled L1 then"
+            )
         return self._dma_contexts[kind]
 
     def close_dma_contexts(self) -> None:
-        """Close every attached DMA; call before releasing KV mappings."""
+        """Close every attached DMA; call before releasing KV mappings.
+
+        Raises:
+            Exception: What a DMA's close raised, after the others closed.
+        """
         contexts, self._dma_contexts = self._dma_contexts, MappingProxyType({})
-        for context in contexts.values():
-            context.close()
+        with ExitStack() as closing:
+            for context in contexts.values():
+                closing.callback(context.close)
 
     @property
     def device(self) -> torch.device:

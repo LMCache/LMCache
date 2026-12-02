@@ -61,13 +61,16 @@ class DMAContext:                   # the stream-ordered default
     def run_step(self, step: TransferStep) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
-    def flush(self, on_done) -> None: ...   # from #7009
+    def flush(self, on_done) -> None: ...   # reports when all is queued
     def close(self) -> None: ...            # drain the streams it owns
 ```
 
 `engines.py` keeps the `DMAEngine` classes (`stage` only) and one table,
 `DMA_CONTEXT_TYPES`, from engine kind to context class.
-`build_dma_contexts(cache_context)` runs once at registration: for each kind
+`register_kv_cache` calls `build_dma_contexts(cache_context)` once, on
+whatever its `_create_cache_context` hook returned, so an override of the
+hook needs no change. Code that creates a cache context itself calls it
+before the first transfer; a second call raises. For each kind
 it asks the context class for its spec, has the cache context allocate it,
 constructs the context and attaches it. `get_dma_context(cache_context, kind)`
 returns it; a kind with no enabled L1 raises `LookupError`.
@@ -83,7 +86,7 @@ context holds the contexts as opaque `AttachedDMA` objects that only need
 | spec | default `(0, 0)`: the cache context's stream and slots | `None` without a GDS slab; else `(1, max_batch_size)` | default |
 | driver registration | none | its slots and stream, with GDS, in `__init__`; released in `close` | none |
 | `transfer_run` | direct copy, else native plan, else False | default (False) | default |
-| `run_step` | default | default | rejects the step (#7009) |
+| `run_step` | default | default | rejects the step: not implemented |
 
 GPU DMA does not get a second stream and buffer, so a host-memory-only
 server allocates and orders exactly as before.
