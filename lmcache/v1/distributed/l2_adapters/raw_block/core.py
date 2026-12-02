@@ -2670,8 +2670,12 @@ class SizeClassRawBlockCore(RawBlockCore):
         # eviction can make room (none: only the total is raised); kept until
         # that class can allocate again.
         self._slot_pressure: dict[int, set[str]] = {}
-        # (cache salt, size class) -> committed entries.
+        # (cache salt, size class) -> committed entries outside retired
+        # segments.
         self._class_entries: dict[tuple[str, int], int] = {}
+        # Owner salts of the segment eviction can empty soonest; None until
+        # the next refusal after owners changed.
+        self._emptiable_salts: set[str] | None = None
         # Stores refused because no sub-slot of their class and no slot was free.
         self._slot_refused_stores = 0
         self._offset_digits = 0
@@ -3112,7 +3116,9 @@ class SizeClassRawBlockCore(RawBlockCore):
                         self._charge_stride_locked(
                             salt, -self.object_stride(entry.size)
                         )
+                        self._count_class_entry_locked(salt, seg.cls, -1)
                 seg.retired = True
+                self._emptiable_salts = None
                 if seg.owners:
                     self._set_open_locked(slot, seg)
                 else:
@@ -3512,8 +3518,8 @@ class SizeClassRawBlockCore(RawBlockCore):
                     if self._unpinned_parked:
                         self._store_blocked = True
                         self._force_checkpoint_evt.set()
-                    self._slot_pressure.setdefault(cls, set()).update(
-                        self._slot_pressure_salts_locked(cls, salt)
+                    self._slot_pressure[cls] = self._slot_pressure_salts_locked(
+                        cls, salt
                     )
                     self._slot_refused_stores += 1
                     raise
@@ -3713,8 +3719,8 @@ class SizeClassRawBlockCore(RawBlockCore):
         ) + len(record)
         if not seg.retired:
             self._charge_stride_locked(salt, self.object_stride(entry.size))
-        key = (salt, seg.cls)
-        self._class_entries[key] = self._class_entries.get(key, 0) + 1
+            self._count_class_entry_locked(salt, seg.cls, 1)
+        self._emptiable_salts = None
         seg.committed += 1
         self._committed_slots.add(slot)
 
@@ -3730,15 +3736,13 @@ class SizeClassRawBlockCore(RawBlockCore):
         """
         slot, seg, sub = self._locate_owner_locked(offset)
         _, salt = seg.release(sub)
+        self._emptiable_salts = None
         if entry is not None:
             record = self._committed_records.pop(encoded_key)
             self._committed_record_bytes -= len(record)
             if not seg.retired:
                 self._charge_stride_locked(salt, -self.object_stride(entry.size))
-            key = (salt, seg.cls)
-            self._class_entries[key] -= 1
-            if not self._class_entries[key]:
-                del self._class_entries[key]
+                self._count_class_entry_locked(salt, seg.cls, -1)
             remaining = self._record_bytes_by_salt[salt] - len(record)
             if remaining:
                 self._record_bytes_by_salt[salt] = remaining
@@ -3779,21 +3783,44 @@ class SizeClassRawBlockCore(RawBlockCore):
         else:
             self._stride_bytes_by_salt.pop(salt, None)
 
+    def _count_class_entry_locked(self, salt: str, cls: int, delta: int) -> None:
+        """Add ``delta`` to the entries of ``salt`` in class ``cls``."""
+        key = (salt, cls)
+        value = self._class_entries.get(key, 0) + delta
+        if value:
+            self._class_entries[key] = value
+        else:
+            del self._class_entries[key]
+
     def _slot_pressure_salts_locked(self, cls: int, salt: str) -> set[str]:
         """Return the salts whose eviction can make room for class ``cls``.
 
-        Those are the home salts (with entries) of open segments, which hold
-        the free sub-slots of other classes, else every salt with entries;
-        and the requesting salt when it has entries of ``cls``. With per-salt
-        eviction, charging a salt whose entries sit only in other salts'
-        segments would evict without freeing a slot.
+        Those are the salts owning the committed entries of the segment with
+        the fewest owners (not retired), which per-salt eviction can empty to
+        free a slot even when other salts' entries share it, and the
+        requesting salt when it has entries of ``cls``. The segment's salts
+        are cached until owners change.
         """
-        salts = {
-            home
-            for pools in self._open_segments.values()
-            for home in pools
-            if home in self._record_bytes_by_salt
-        } or set(self._record_bytes_by_salt)
+        if self._emptiable_salts is None:
+            segment = min(
+                (
+                    seg
+                    for seg in self._segments.values()
+                    if seg.committed and not seg.retired
+                ),
+                key=lambda seg: len(seg.owners),
+                default=None,
+            )
+            self._emptiable_salts = (
+                set()
+                if segment is None
+                else {
+                    owner_salt
+                    for key, owner_salt in segment.owners.values()
+                    if key in self._index
+                }
+            )
+        salts = set(self._emptiable_salts)
         if (salt, cls) in self._class_entries:
             salts.add(salt)
         return salts

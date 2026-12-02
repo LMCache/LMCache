@@ -310,11 +310,10 @@ no free sub-slot of its class and no free slot therefore fails and raises usage
 to the eviction watermark until an object of that class can be placed again:
 
 - the total, which drives global eviction;
-- per salt, the salts whose eviction can free a slot: the home salts of
-  partly filled segments of other classes (else every salt with objects),
-  plus the storing salt when it has objects of the refused class. A salt
-  whose only objects sit in other salts' segments is not charged, since
-  evicting them would free nothing.
+- per salt, the salts whose eviction can free a slot: every salt with objects
+  in the segment holding the fewest objects (also when several salts share
+  it), plus the storing salt when it has objects of the refused class.
+  Charging other salts would evict without emptying any segment.
 
 While an emptied segment waits for checkpoints to release it, this pressure
 is not reported (the checkpoint frees a slot without eviction) and the

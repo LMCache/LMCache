@@ -286,9 +286,12 @@ that needs the metadata region cleared first.
   therefore raises usage to the eviction watermark, through the same floor as
   a refused checkpoint record, until that class has an open segment or a slot
   is free. Global eviction sees it on the total. Per-salt eviction must free
-  space where it is fragmented, so the floor lands on the home salts (with
-  entries) of open segments, else on every salt with entries, plus the
-  requesting salt only when it has entries of the refused class; a salt's
+  space where it is fragmented, so the floor lands on the owner salts of the
+  committed entries in the non-retired segment with the fewest owners
+  (fallback placement makes segments shared by several salts common, so its
+  home salt alone may never empty it; the choice is cached until owners
+  change), plus the requesting salt only when it has non-retired entries of
+  the refused class; a salt's
   pressure ends with its last entry. While an unpinned emptied segment is
   parked the floor is not reported (a forced checkpoint frees that slot
   without eviction), and a refusal or a delete that parks a segment under
