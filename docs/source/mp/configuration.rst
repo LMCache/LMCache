@@ -1417,8 +1417,10 @@ with well-formed binding metadata even for a salted key or without an event
 profile. The server ignores that metadata. With the channel enabled, supplied
 bindings require packed token IDs, an unsalted key and the worker's matching
 profile. A client-computed hash-only key has no token slice for a native
-binding. During event-bus loss recovery, valid STOREs continue without
-retaining bindings.
+binding. If a worker is replaced while its binding is being validated,
+the old STORE returns an unsuccessful response before reserving L1 or
+refreshing the new worker's heartbeat. During event-bus loss recovery, valid
+STOREs continue without retaining bindings.
 Unregistering or reaping the last worker for a model and world size retires
 its bindings while preserving cached KV. A replacement engine can bind a
 warm prefix with different native IDs.

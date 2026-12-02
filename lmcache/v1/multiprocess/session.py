@@ -66,72 +66,44 @@ class Session:
         """
         with self._lock:
             if self.client_hashed_tokens:
-                # Unbound transfers may extend a chain supplied by the client.
+                # A client-supplied chain can be extended with packed tokens.
                 self.tokens = packed_token_ids
             else:
                 self._replace_tokens(packed_token_ids)
 
-    def _matching_hash_count(self, packed: bytes, stop: int) -> int:
-        """Return a reusable rolling checkpoint under the session lock."""
-        cached = min(self.num_chunks_processed, stop)
-        if cached and packed is not self.tokens:
-            size = cached * self.hasher.chunk_size * TOKEN_STRIDE
-            if not packed.startswith(memoryview(self.tokens)[:size]):
-                return 0
-        return cached
-
-    def _replace_tokens(self, packed: bytes) -> None:
-        if self.num_chunks_processed and packed is not self.tokens:
-            stride = self.hasher.chunk_size * TOKEN_STRIDE
-            keep = self._matching_hash_count(packed, len(packed) // stride)
-            if keep < self.num_chunks_processed:
-                del self.chunk_hashes[keep:]
-                self.num_chunks_processed = keep
-                self.last_prefix_hash = self.chunk_hashes[-1] if keep else None
-        self.tokens = packed
-
-    def prepare_store_hashes(
-        self, key: IPCCacheServerKey
-    ) -> tuple[int, list[bytes | int]]:
-        """Preview full-chunk hashes without changing the request.
+    def cached_hash_prefix(
+        self, packed: bytes, start_chunk: int, end_chunk: int
+    ) -> tuple[int, list[bytes | int], bytes | int]:
+        """Snapshot verified hashes for a packed prefix under the session lock.
 
         Args:
-            key: STORE with a validated chunk-aligned start and packed tokens.
+            packed: Tokens starting at position zero.
+            start_chunk: First requested chunk index.
+            end_chunk: Exclusive end of the requested complete chunks.
 
         Returns:
-            First chunk index and raw rolling hashes through the last complete
-            chunk. A new session includes the prefix needed to seed its cache.
+            First chunk to retain, its cached hash slice, and the rolling seed
+            for the next chunk. Client-supplied hashes have no verified tokens.
         """
-        stride = self.hasher.chunk_size * TOKEN_STRIDE
-        first = key.start // self.hasher.chunk_size
-        stop = key.end // self.hasher.chunk_size
         with self._lock:
-            # Client-supplied hashes have no verified packed-token checkpoint.
             cached = (
                 0
                 if self.client_hashed_tokens
-                else self._matching_hash_count(key.token_bytes, stop)
+                else self._matching_hash_count(packed, end_chunk)
             )
-            begin = min(first, cached)
-            hashes = self.chunk_hashes[begin:cached]
+            first = min(start_chunk, cached)
             parent = self.chunk_hashes[cached - 1] if cached else self.hasher.none_hash
-        packed = memoryview(key.token_bytes)
-        for i in range(cached, stop):
-            parent = self.hasher.hash_packed_chunk(
-                packed[i * stride : (i + 1) * stride], parent
-            )
-            hashes.append(parent)
-        return begin, hashes
+            return first, self.chunk_hashes[first:cached], parent
 
-    def accept_store_hashes(
+    def update_from_packed_hashes(
         self, key: IPCCacheServerKey, first: int, hashes: list[bytes | int]
     ) -> None:
-        """Install admitted hashes, preserving a concurrent longer matching STORE.
+        """Merge verified hashes, preserving a concurrent longer matching prefix.
 
         Args:
-            key: The accepted STORE whose tokens were used for the preview.
-            first: First chunk index returned by prepare_store_hashes.
-            hashes: Corresponding raw hashes, using this session's hasher.
+            key: Request key whose packed tokens produced the hashes.
+            first: Index of the first supplied hash.
+            hashes: Raw rolling hashes beginning at ``first``.
         """
         with self._lock:
             if self.client_hashed_tokens:
@@ -141,7 +113,7 @@ class Session:
                 self.tokens = key.token_bytes
             elif not self.tokens.startswith(key.token_bytes):
                 self._replace_tokens(key.token_bytes)
-            # The session may have ended between preview and admission.
+            # A new session may need to reconstruct the prefix before this slice.
             if self.num_chunks_processed < first:
                 self._compute_hash(first)
             if self.num_chunks_processed < first + len(hashes):
@@ -155,9 +127,8 @@ class Session:
         """Take the request's prompt from ``key``: its tokens or its hashes.
 
         For a key carrying client-computed chunk hashes of ``[0, key.end)``,
-        the hashes of chunks not hashed yet are appended, as hashing the
-        tokens would have. Ordinary transfers can extend the same request from
-        either form. Native binding admission verifies its packed tokens.
+        hashes following the cached prefix extend the chain. The request
+        can subsequently supply packed tokens for later chunks.
 
         Args:
             key: Key carrying ``token_bytes`` or ``chunk_hashes``.
@@ -283,6 +254,25 @@ class Session:
                 ],
                 prefix,
             )
+
+    def _matching_hash_count(self, packed: bytes, stop: int) -> int:
+        """Return a reusable rolling checkpoint under the session lock."""
+        cached = min(self.num_chunks_processed, stop)
+        if cached and packed is not self.tokens:
+            size = cached * self.hasher.chunk_size * TOKEN_STRIDE
+            if not packed.startswith(memoryview(self.tokens)[:size]):
+                return 0
+        return cached
+
+    def _replace_tokens(self, packed: bytes) -> None:
+        if self.num_chunks_processed and packed is not self.tokens:
+            stride = self.hasher.chunk_size * TOKEN_STRIDE
+            keep = self._matching_hash_count(packed, len(packed) // stride)
+            if keep < self.num_chunks_processed:
+                del self.chunk_hashes[keep:]
+                self.num_chunks_processed = keep
+                self.last_prefix_hash = self.chunk_hashes[-1] if keep else None
+        self.tokens = packed
 
     def _compute_hash(self, end_chunk: int) -> None:
         """Compute rolling hashes up to end_chunk.

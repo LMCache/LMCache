@@ -98,9 +98,14 @@ hash chains are rejected at registration.
 A salted request can continue storing KV with empty bindings. With the event
 channel enabled, a STORE that supplies bindings must be unsalted. Admission
 checks the whole batch before updating the request session or reserving L1.
-It reuses rolling hashes for matching packed prefix bytes, hashes the missing
-chunks once and passes the resolved keys to the copy path. Rejection leaves
-the session and its hash cache untouched.
+The KV event module prepares the binding and resolves storage keys from the
+worker’s registered model, world size and object groups. The request session
+owns the rolling hash cache. It snapshots a verified prefix under its lock.
+Admission hashes the missing suffix outside that lock and reuses those same
+keys for the copy. The transfer module checks that the original worker still
+owns its instance ID before refreshing liveness and installing the verified
+hashes. A rejected request leaves the session and the replacement worker’s
+heartbeat untouched.
 
 Overlapping workers registered for one model and world size share a binding
 lifetime. Within that lifetime a descriptor stays live while a STORE still
@@ -109,11 +114,13 @@ unregister or reap retires those descriptors even if L1 stays warm. A new
 registration can bind the warm prefix to new engine IDs. A late release from
 the retired registration cannot release the replacement.
 
-A STORE with no reservations releases
-only its own reference on return. A STORE with reservations keeps its reference
-until its stream-ordered host callback runs. That callback releases the binding
-after `finish_write` queues the L1 notifications, or after `abort_write` drops
-the reservations from a failed copy. A retry sees the original descriptor until
+A STORE with no reservations releases its own reference on return.
+Every LMCache-driven STORE with captured L1 owners uses one stream-ordered
+host callback. The copy outcome selects `finish_write` or `abort_write`.
+When admission retained a binding, that same callback queues its release after
+L1 has published its notifications, including when settlement raises. This
+ordering matters because GPU completion and the event bus drain on separate
+threads. A retry sees the original descriptor until
 then. Replay still uses the existing chunk records. Event loss drops
 pending and retained bindings together with the residency projection.
 During loss recovery a valid STORE proceeds without acquiring a binding or

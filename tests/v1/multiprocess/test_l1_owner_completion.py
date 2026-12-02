@@ -195,9 +195,12 @@ def test_store_owner_callback_round_trip(
         # routed by the owner each reservation had before any copy ran.
         assert order == ["callback", "copy", "copy", "record", "callback"]
         kind, encoded = queued[1]
-        assert kind == ("finish_write" if succeeded else "abort_write")
-        payload = msgspec.msgpack.decode(encoded, type=dict[ObjectKey, int])
-        assert payload == {
+        assert kind == "complete_store"
+        owners, did_copy, pending = msgspec.msgpack.decode(
+            encoded, type=tuple[dict[ObjectKey, int], bool, str | None]
+        )
+        assert did_copy is succeeded and pending is None
+        assert owners == {
             k: managers[0 if owner_count == 1 else i].l1_manager_id
             for i, k in enumerate(keys)
         }

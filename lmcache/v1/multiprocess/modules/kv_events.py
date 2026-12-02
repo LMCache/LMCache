@@ -3,7 +3,8 @@
 
 # Standard
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 import threading
@@ -34,12 +35,16 @@ from lmcache.v1.multiprocess.engine_module import (
     InstanceLivenessTarget,
     ModuleBuildContext,
 )
+from lmcache.v1.multiprocess.kv_event_store import (
+    PreparedStoreBindings,
+    StoreBindingRegistration,
+    release_store_bindings,
+)
 from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
     EngineDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
-    StoreBindingRegistration,
 )
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.transport.errors import InvalidRequestError
@@ -188,7 +193,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         if module.enabled:
             for dependency in build_ctx.built:
                 if isinstance(dependency, LMCacheDrivenTransferModule):
-                    dependency.bind_store_events = module.bind_store
+                    dependency.prepare_store_events = module.prepare_store
                     dependency.retire_store_bindings = module.retire_store_bindings
         return module
 
@@ -387,6 +392,54 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 lost=lost,
                 events=records,
             )
+
+    @contextmanager
+    def prepare_store(
+        self,
+        key: IPCCacheServerKey,
+        registration: StoreBindingRegistration | None,
+        num_object_groups: int,
+        transfer: str,
+    ) -> Iterator[PreparedStoreBindings]:
+        """Validate native metadata before a STORE mutates its session or L1.
+
+        Args:
+            key: Worker STORE carrying native descriptors.
+            registration: The worker cohort captured at STORE entry.
+            num_object_groups: Number of registered storage object groups.
+            transfer: Unique identifier used to retire this STORE's references.
+
+        Yields:
+            Resolved storage keys and a pending release, if descriptors were retained.
+            The caller revalidates the worker before accepting the session update.
+
+        Raises:
+            InvalidRequestError: The request or descriptor conflicts with registration.
+        """
+        if (
+            registration is None
+            or key.worker_id is None
+            or (key.model_name, key.world_size)
+            != (registration.model_name, registration.world_size)
+        ):
+            raise InvalidRequestError(
+                "native STORE context does not match registration"
+            )
+        admission = PreparedStoreBindings.from_key(
+            self._ctx, key, list(range(num_object_groups))
+        )
+        if self.bind_store(
+            key,
+            admission.object_keys[0],
+            registration,
+            admission.hasher.chunk_size,
+            transfer,
+        ):
+            admission.pending_transfer = transfer
+        try:
+            yield admission
+        finally:
+            release_store_bindings(self._ctx.event_bus, admission.pending_transfer)
 
     def bind_store(
         self,

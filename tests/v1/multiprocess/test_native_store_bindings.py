@@ -2,25 +2,36 @@
 """Native STORE metadata is retained independently of the legacy event records."""
 
 # Standard
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
+from unittest.mock import MagicMock, Mock
 import threading
 
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.custom_types import (
     EventBinding,
     IPCCacheServerKey,
     KVEventProfile,
 )
+from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+from lmcache.v1.multiprocess.engine_context import (
+    LayoutDescRegistry,
+    MPCacheServerContext,
+)
+from lmcache.v1.multiprocess.kv_event_store import (
+    PreparedStoreBindings,
     StoreBindingRegistration,
 )
+from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
 from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
@@ -36,7 +47,115 @@ PROFILE = KVEventProfile("native-v1", 2)
 
 @pytest.fixture
 def registration() -> StoreBindingRegistration:
-    return StoreBindingRegistration(PROFILE)
+    return StoreBindingRegistration(PROFILE, "model", 1)
+
+
+@pytest.fixture
+def hash_context() -> Iterator[MPCacheServerContext]:
+    ctx = MagicMock(spec=MPCacheServerContext)
+    layouts = LayoutDescRegistry()
+    layouts.register("model", 1, MemoryLayoutDesc([], []), 4, "blake3")
+    ctx.layout_desc_registry = layouts
+    ctx.session_manager = SessionManager(
+        layouts.get_token_hasher("model", 1), cleanup_interval=None
+    )
+    try:
+        yield ctx
+    finally:
+        ctx.session_manager.close()
+
+
+def test_native_admission_rechecks_hash_only_session_from_tokens(
+    hash_context: MPCacheServerContext,
+) -> None:
+    sessions = hash_context.session_manager
+    supplied = IPCCacheServerKey.from_chunk_hashes(
+        "model", 1, 0, [b"x" * 32, b"y" * 32], 0, 8, "req"
+    )
+    session = sessions.get_or_create("req")
+    session.update_from_key(supplied)
+    key = IPCCacheServerKey.from_token_ids("model", 1, 0, range(12), 8, 12, "req")
+    prepared = PreparedStoreBindings.from_key(hash_context, key, [0])
+    expected = session.hasher.compute_chunk_hashes(list(range(12)))
+    assert [obj.chunk_hash for obj in prepared.object_keys[0]] == expected[2:]
+    assert session.get_hashes(0, 8) == supplied.split_chunk_hashes()
+    prepared.accept()
+    assert session.client_hashed_tokens == 0 and session.get_hashes(0, 12) == expected
+
+
+def test_profiled_prefill_reuses_hashes_and_preserves_a_longer_request(
+    hash_context: MPCacheServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = hash_context.session_manager
+    session = sessions.get_or_create("req")
+    tokens = list(range(256))
+    expected = session.hasher.compute_chunk_hashes(tokens)
+    hashed = Mock(wraps=session.hasher.hash_packed_chunk)
+    monkeypatch.setattr(session.hasher, "hash_packed_chunk", hashed)
+    for i in range(64):
+        key = IPCCacheServerKey.from_token_ids(
+            "model", 1, 0, tokens[: (i + 1) * 4], i * 4, (i + 1) * 4, "req"
+        )
+        prepared = PreparedStoreBindings.from_key(hash_context, key, [0])
+        assert [obj.chunk_hash for obj in prepared.object_keys[0]] == expected[
+            i : i + 1
+        ]
+        assert session.num_chunks_processed == i
+        prepared.accept()
+    early = IPCCacheServerKey.from_token_ids("model", 1, 0, tokens[:16], 4, 16, "req")
+    prepared = PreparedStoreBindings.from_key(hash_context, early, [0])
+    assert [obj.chunk_hash for obj in prepared.object_keys[0]] == expected[1:4]
+    prepared.accept()
+    assert session.tokens == pack_token_ids(tokens) and hashed.call_count == 64
+
+
+def test_preview_of_changed_tokens_preserves_session_until_accepted(
+    hash_context: MPCacheServerContext,
+) -> None:
+    sessions = hash_context.session_manager
+    session = sessions.get_or_create("req")
+    key = IPCCacheServerKey.from_token_ids("model", 1, 0, range(12), 0, 12, "req")
+    PreparedStoreBindings.from_key(hash_context, key, [0]).accept()
+    old = session.get_hashes(0, 12)
+    tokens = [99, *range(1, 12)]
+    changed = replace(key, start=8, token_bytes=pack_token_ids(tokens))
+    prepared = PreparedStoreBindings.from_key(hash_context, changed, [0])
+    expected = session.hasher.compute_chunk_hashes(tokens)
+    assert [obj.chunk_hash for obj in prepared.object_keys[0]] == expected[2:]
+    assert session.tokens == key.token_bytes and session.get_hashes(0, 12) == old
+    prepared.accept()
+    assert session.get_hashes(0, 12) == expected
+    session.set_tokens(key.token_bytes)
+    assert session.get_hashes(0, 12) == old
+
+
+def test_admitted_suffix_seeds_a_recreated_session(
+    hash_context: MPCacheServerContext,
+) -> None:
+    sessions = hash_context.session_manager
+    session = sessions.get_or_create("req")
+    key = IPCCacheServerKey.from_token_ids("model", 1, 0, range(12), 8, 12, "req")
+    session.set_tokens(key.token_bytes)
+    session.get_hashes(0, 8)
+    prepared = PreparedStoreBindings.from_key(hash_context, key, [0])
+    sessions.remove("req")
+    prepared.accept()
+    fresh = sessions.get_or_create("req")
+    assert fresh is not session
+    assert fresh.get_hashes(0, 12) == fresh.hasher.compute_chunk_hashes(list(range(12)))
+
+
+def test_prepared_hashes_cannot_seed_a_different_hash_chain(
+    hash_context: MPCacheServerContext,
+) -> None:
+    key = IPCCacheServerKey.from_token_ids("model", 1, 0, range(12), 8, 12, "req")
+    prepared = PreparedStoreBindings.from_key(hash_context, key, [0])
+    changed = hash_context.session_manager.get_or_create(
+        "req", TokenHasher(8, "blake3")
+    )
+    with pytest.raises(InvalidRequestError, match="hashing context"):
+        prepared.accept()
+    assert changed.tokens == b"" and changed.num_chunks_processed == 0
 
 
 def test_client_chunk_hashes_keep_their_grpc_wire_slot() -> None:
@@ -149,7 +268,9 @@ def test_binding_slices_only_complete_chunks_and_checks_registered_profile(
             module.bind_store(
                 bound,
                 [obj],
-                StoreBindingRegistration(profile) if profile else None,
+                StoreBindingRegistration(profile, key.model_name, key.world_size)
+                if profile
+                else None,
                 4,
                 "bad",
             )

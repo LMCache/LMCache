@@ -27,6 +27,8 @@ from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    ObjectKey,
+    ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -36,7 +38,9 @@ from lmcache.v1.multiprocess.engine_context import (
     LayoutDescRegistry,
     MPCacheServerContext,
 )
+from lmcache.v1.multiprocess.kv_event_store import StoreBindingRegistration
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
+from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
@@ -148,6 +152,20 @@ def _stub_store_device(
     return submit
 
 
+def _enable_store_events(
+    module: transfer.LMCacheDrivenTransferModule, bus: EventBus
+) -> KVEventModule:
+    """Share the engine context between admission and the stubbed copy path."""
+    ctx = cast(MagicMock, module.context)
+    ctx.event_bus = MagicMock(wraps=bus)
+    ctx.event_bus.enabled = bus.enabled
+    ctx.event_bus.publish_on_stream = MagicMock()
+    events = KVEventModule(ctx)
+    module.prepare_store_events = events.prepare_store
+    module.retire_store_bindings = events.retire_store_bindings
+    return events
+
+
 def test_partial_copy_keeps_binding_until_abort_despite_duplicate_store(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
     monkeypatch: pytest.MonkeyPatch,
@@ -155,10 +173,9 @@ def test_partial_copy_keeps_binding_until_abort_despite_duplicate_store(
     """A no-op retry cannot rebind a failed transfer's still-reserved chunks."""
     module, caches = registration
     module.register_kv_cache(*_payload())
-    events, bus = _event_module(world_size=2)
-    module.bind_store_events = events.bind_store
+    bus = EventBus()
+    events = _enable_store_events(module, bus)
     ctx = cast(MagicMock, module.context)
-    ctx.event_bus.publish.side_effect = bus.publish
     cache = caches[0]
     submit = _stub_store_device(ctx, cache, monkeypatch)
 
@@ -221,6 +238,70 @@ def test_partial_copy_keeps_binding_until_abort_despite_duplicate_store(
     assert module.store(conflicting, 1, blocks, b"producer")[1]
 
 
+@pytest.mark.parametrize("finish_raises", [False, True])
+def test_store_completion_releases_after_l1_settlement(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+    finish_raises: bool,
+) -> None:
+    """The same completion settles L1 before publishing release, including on error."""
+    module, caches = registration
+    module.register_kv_cache(*_payload())
+    bus = EventBus()
+    events = _enable_store_events(module, bus)
+    ctx = cast(MagicMock, module.context)
+    submit = _stub_store_device(ctx, caches[0], monkeypatch)
+    key = IPCCacheServerKey.from_token_ids("model", 2, 1, range(256), 0, 256, "finish")
+    binding = EventBinding(PROFILE, tuple(range(16)), None)
+    bound = replace(key, event_bindings=(binding,))
+    hasher = ctx.layout_desc_registry.get_token_hasher("model", 2)
+    obj = ipc_key_to_object_keys(
+        key,
+        hasher.compute_packed_chunk_hashes(key.token_bytes),
+        [0],
+        DEFAULT_SHARD_REPLICATION_DESC,
+    )[0][0]
+    memory = MagicMock()
+    memory.get_l1_manager.return_value = 3
+    memory.get_size.return_value = 4096
+    ctx.storage_manager.reserve_write.return_value = {obj: memory}
+    blocks = [list(range(1, 17))]
+
+    def finish(keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]) -> None:
+        assert keys == [obj] and l1_owners == {obj: 3}
+        assert events.get_store_binding(obj) == (binding, key.token_bytes)
+        if finish_raises:
+            raise RuntimeError("L1 settlement failed")
+        bus.publish(
+            Event(EventType.L1_WRITE_FINISHED, metadata={"keys": keys, "l1_tag": "cpu"})
+        )
+
+    ctx.storage_manager.finish_write.side_effect = finish
+    assert module.store(bound, 1, blocks, b"producer")[1]
+    (completion,) = [
+        call
+        for call in submit.call_args_list
+        if call.args[1] != "release_imported_event"
+    ]
+    dispatcher = cast(MagicMock, transfer.DeviceHostFuncDispatcher).return_value
+    (handler,) = [
+        call.args[1]
+        for call in dispatcher.register.call_args_list
+        if call.args[0] == completion.args[1]
+    ]
+    ctx.storage_manager.finish_write.assert_not_called()
+    if finish_raises:
+        with pytest.raises(RuntimeError, match="L1 settlement failed"):
+            handler(completion.args[2])
+    else:
+        handler(completion.args[2])
+    bus.stop()
+    if not finish_raises:
+        assert events.get_store_binding(obj) == (binding, key.token_bytes)
+        _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[obj], l1_tag="cpu")
+    assert events.get_store_binding(obj) is None
+
+
 @pytest.mark.parametrize("end", ["unregister", "reap"])
 @pytest.mark.parametrize("new_profile", [PROFILE, KVEventProfile("another-engine", 16)])
 def test_new_registration_can_rebind_a_warm_prefix(
@@ -231,7 +312,7 @@ def test_new_registration_can_rebind_a_warm_prefix(
 ) -> None:
     module, _ = registration
     events, bus = _event_module(world_size=2)
-    delayed: list[transfer.StoreBindingRegistration] = []
+    delayed: list[StoreBindingRegistration] = []
     module.retire_store_bindings = (
         delayed.append if end == "reap" else events.retire_store_bindings
     )
@@ -280,6 +361,35 @@ def test_new_registration_can_rebind_a_warm_prefix(
     assert events.get_store_binding(suffix) == (bindings[1], key.token_bytes[64:])
 
 
+def test_store_admission_does_not_touch_a_replacement_worker(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, caches = registration
+    module.register_kv_cache(*_payload())
+    _enable_store_events(module, EventBus())
+    ctx = cast(MagicMock, module.context)
+    _stub_store_device(ctx, caches[0], monkeypatch)
+    layouts = ctx.layout_desc_registry
+    resolve = layouts.find_shard_replication_desc
+    replacement_seen: list[float] = []
+
+    def replace_worker(model: str, world: int) -> ShardReplicationDesc:
+        geometry = resolve(model, world)
+        module.unregister_kv_cache(1)
+        module.register_kv_cache(*_payload())
+        replacement_seen.append(module.context_entries_snapshot()[1].last_seen)
+        return geometry
+
+    monkeypatch.setattr(layouts, "find_shard_replication_desc", replace_worker)
+    key = IPCCacheServerKey.from_token_ids("model", 2, 1, range(256), 0, 256, "race")
+    key = replace(key, event_bindings=(EventBinding(PROFILE, tuple(range(16)), None),))
+    assert module.store(key, 1, [list(range(1, 17))], b"producer") == (b"", False)
+    assert replacement_seen == [module.context_entries_snapshot()[1].last_seen]
+    assert ctx.session_manager.get("race") is None
+    ctx.storage_manager.reserve_write.assert_not_called()
+
+
 @pytest.mark.parametrize("chunk_size", [128, 256])
 @pytest.mark.parametrize("overflow", [False, True])
 def test_bound_store_hashes_only_new_chunks_and_skips_metadata_during_loss(
@@ -293,12 +403,9 @@ def test_bound_store_hashes_only_new_chunks_and_skips_metadata_during_loss(
     ctx.chunk_size = chunk_size
     module.register_kv_cache(*_payload(chunk_size=chunk_size))
     blocks_per_chunk = chunk_size // PROFILE.block_size
-    events, bus = _event_module(
-        world_size=2, bus=EventBus(EventBusConfig(max_queue_size=16))
-    )
-    module.bind_store_events = events.bind_store
+    bus = EventBus(EventBusConfig(max_queue_size=16))
+    _enable_store_events(module, bus)
     hasher = ctx.layout_desc_registry.get_token_hasher("model", 2)
-    ctx.event_bus.publish.side_effect = bus.publish
     _stub_store_device(ctx, caches[0], monkeypatch)
     hashed = MagicMock(wraps=hasher.hash_packed_chunk)
     monkeypatch.setattr(hasher, "hash_packed_chunk", hashed)
@@ -364,7 +471,7 @@ def test_disabled_channel_ignores_bindings_on_an_unprofiled_salted_store(
     bound = replace(
         key, event_bindings=(EventBinding(PROFILE, tuple(range(16)), None),)
     )
-    assert module.bind_store_events is None
+    assert module.prepare_store_events is None
     assert module.store(bound, 1, [list(range(1, 17))], b"producer")[1]
     ctx.storage_manager.reserve_write.assert_called_once()
 
