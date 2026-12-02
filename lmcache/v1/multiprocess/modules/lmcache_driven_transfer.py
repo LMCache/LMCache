@@ -3,7 +3,11 @@
 
 # Standard
 from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
 from typing import Any, Sequence
+import json
+import os
 import threading
 import time
 
@@ -65,6 +69,62 @@ from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
+
+
+def _diagnose_7189_bytes(
+    cache_context: BaseCacheContext,
+    block_ids_gpu: list[torch.Tensor],
+    memory_objs: list[MemoryObj | None],
+    obj_keys: list[ObjectKey],
+    request_id: str,
+    direction: str,
+    *,
+    object_group_id: int,
+    skip_tokens: int = 0,
+    before_store: bool = False,
+) -> None:
+    directory = os.getenv("RR_7189_DIR")
+    if directory is None or cache_context.device.type != "cpu":
+        return
+    out = Path(directory)
+    try:
+        active_direction = (out / "capture-kv").read_text()
+    except FileNotFoundError:
+        return
+    if active_direction != direction:
+        return
+
+    # The recorded OPT-125M CPU layout is one group of 12 layers, each
+    # [physical block, head, token, packed K/V]. Gather directly from the
+    # engine's mapped pages without using the transfer kernel under test.
+    manager = cache_context.kv_layer_groups_manager
+    assert object_group_id == 0 and manager.num_kernel_groups == 1
+    group = manager.kernel_groups[0]
+    assert group.engine_kv_format == lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS
+    block_ids = block_ids_gpu[0]
+    blocks_per_chunk = cache_context.calculate_num_blocks(128, 0)
+    assert len(block_ids) == len(memory_objs) * blocks_per_chunk
+    with (out / "kv-sha256.jsonl").open("a") as report:
+        for index, (memory_obj, obj_key) in enumerate(zip(memory_objs, obj_keys)):
+            if memory_obj is None:
+                continue
+            start = index * blocks_per_chunk
+            ids = block_ids[start : start + blocks_per_chunk]
+            layers = [
+                cache_context.kv_tensors[layer].index_select(0, ids).contiguous()
+                for layer in group.layer_indices
+            ]
+            paged = b"".join(view.view(torch.uint8).numpy().tobytes() for view in layers)
+            report.write(json.dumps({
+                "chunk": obj_key.chunk_hash.hex(),
+                "request_id": request_id,
+                "direction": "before_store" if before_store else direction,
+                "skip_tokens": skip_tokens,
+                "paged_sha256": sha256(paged).hexdigest(),
+                "paged_bytes": len(paged),
+                "l1_sha256": (None if before_store else sha256(memory_obj.byte_array).hexdigest()),
+                "physical_blocks": ids.tolist(),
+            }) + "\n")
 
 
 def get_layout_desc(
@@ -964,6 +1024,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         reserved_dict.get(obj_key) for obj_key in obj_keys
                     ]
 
+                    _diagnose_7189_bytes(
+                        cache_context, block_ids_per_group_gpu, memory_objs,
+                        obj_keys, key.request_id, "store",
+                        object_group_id=obj_group_id, before_store=True,
+                    )
                     # NOTE: batch_size must stay 1 for store.
                     cache_context.transfer_object_group(
                         block_ids_per_group_gpu,
@@ -974,6 +1039,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         direction=lmcache_native.TransferDirection.D2H,
                         transfer_key=transfer_key,
                         block_ids_host=gpu_block_ids,
+                    )
+                    _diagnose_7189_bytes(
+                        cache_context, block_ids_per_group_gpu, memory_objs,
+                        obj_keys, key.request_id, "store",
+                        object_group_id=obj_group_id,
                     )
 
                 if unfull_obj_keys:
@@ -1343,6 +1413,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         direction=lmcache_native.TransferDirection.H2D,
                         transfer_key=transfer_key,
                         block_ids_host=gpu_block_ids,
+                    )
+                    _diagnose_7189_bytes(
+                        cache_context, block_ids_per_group_gpu, memory_objs,
+                        obj_keys_per_obj_group[obj_group_id], key.request_id,
+                        "retrieve", object_group_id=obj_group_id,
+                        skip_tokens=skip_first_n_tokens,
                     )
                     prefetched_keys.extend(in_window_keys)
                 if retrieve_succeeded and unfull_retained_keys:

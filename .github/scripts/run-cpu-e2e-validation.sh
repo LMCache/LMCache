@@ -136,6 +136,13 @@ resolve_vllm_cpu_nightly_spec() {
 # Directory to collect artifacts before workspace is deleted
 ARTIFACT_DIR="/tmp/build_${BUILD_ID}_artifacts"
 mkdir -p "${ARTIFACT_DIR}"
+if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+  export RR_7189_DIR="${ARTIFACT_DIR}/diagnostic-7189"
+  export RR_7189_SCRIPTS="$(pwd)/.buildkite/k3_tests/multiprocess/diagnostics"
+  mkdir -p "$RR_7189_DIR"
+  echo "Diagnostic checkout: $(git rev-parse HEAD)"
+  echo "CPU: $(lscpu | awk '/Model name/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')"
+fi
 
 upload_artifacts() {
   # Copy logs to artifact dir (which survives workspace deletion)
@@ -418,18 +425,23 @@ print(json.dumps({
   if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" ]]; then
     extra_serve_args+=(--chat-template "{% for message in messages %}{{ message['content'] }}{% endfor %}")
   fi
+  local -a cache_args=(--no-enable-prefix-caching --kv-transfer-config "${kv_transfer_config}")
+  if [[ "${1:-}" == native ]]; then
+    cache_args=(--enable-prefix-caching --enable-prompt-tokens-details)
+  elif [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+    cache_args+=(--enable-prompt-tokens-details)
+  fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
   PYTHONFAULTHANDLER=1 vllm serve "${VLLM_MODEL_ID}" \
     --port "${VLLM_PORT}" \
     --dtype bfloat16 \
     --disable-hybrid-kv-cache-manager \
-    --no-enable-prefix-caching \
     --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
     --kv-cache-memory-bytes "${kv_cache_bytes}" \
     --max-model-len "${VLLM_MAX_MODEL_LEN}" \
     --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
-    --kv-transfer-config "${kv_transfer_config}" \
+    "${cache_args[@]}" \
     --enforce-eager \
     ${extra_serve_args[@]+"${extra_serve_args[@]}"} \
     >"${VLLM_LOG}" 2>&1 &
@@ -703,6 +715,14 @@ fi
 # VLLM_DEVICE is the modern env var (vLLM 0.8+)
 export VLLM_DEVICE=cpu
 export VLLM_TARGET_DEVICE=cpu
+if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+  phase2_log="$VLLM_LOG"
+  VLLM_LOG="$RR_7189_DIR/native-vllm.log"
+  start_vllm native
+  python3 "$RR_7189_SCRIPTS/7189_probe.py" native "$VLLM_PORT" "$VLLM_MODEL_ID"
+  stop_vllm
+  VLLM_LOG="$phase2_log"
+fi
 start_vllm
 
 echo "[Phase 2 / Step 5] Sending E2E test request"

@@ -159,7 +159,11 @@ verify_cache_service() {
     local body="$OUT_DIR/prompt_body.txt"
     l1_round_trip_build_prompt "$body" "$phase" 4 || return 1
     cat "$body" >> "$PROMPT_FILE"
-    l1_round_trip_verify_cache_service "$phase" || return 1
+      if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+        python3 "$RR_7189_SCRIPTS/7189_probe.py" lmcache "$ENGINE_PORT" "$MODEL" "$LMCACHE_HTTP_PORT"
+        return
+    fi
+  l1_round_trip_verify_cache_service "$phase" || return 1
 }
 
 measure_bench_writes() {
@@ -227,4 +231,8 @@ echo "PASS: round 2 writes=$ROUND2_WRITES >=80% of round 1=$ROUND1_WRITES"
 engine_clear_local_cache "$ENGINE_PORT" || exit 1
 verify_cache_service after_restart || exit 1
 
-echo "PASS: original workers re-registered; cache store, hit and retrieve succeeded"
+if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+    echo "Completed #7189 diagnosis. See diagnostic-7189/results JSON files."
+else
+    echo "PASS: original workers re-registered; cache store, hit and retrieve succeeded"
+fi
