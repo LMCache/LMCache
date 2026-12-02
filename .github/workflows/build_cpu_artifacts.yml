@@ -6,12 +6,14 @@ name: Build CPU Artifacts
 on:
     workflow_call:
     pull_request:
+        types: [opened, synchronize, reopened, ready_for_review]
         branches:
             - dev
             - "release-**"
         paths:
             - 'setup.py'
             - 'pyproject.toml'
+            - 'MANIFEST.in'
             - 'csrc/**'
             - 'requirements/common.txt'
             - 'requirements/build.txt'
@@ -28,7 +30,7 @@ defaults:
 
 # Cancel stale runs per ref.
 concurrency:
-    group: ${{ github.workflow }}-${{ github.ref }}
+    group: build-cpu-${{ github.workflow }}-${{ github.ref }}
     cancel-in-progress: true
 
 permissions:
@@ -36,8 +38,9 @@ permissions:
 
 jobs:
     build-cpu-artifacts:
+        if: github.event.pull_request.draft != true
         name: Build CPU artifacts
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         steps:
             - name: "Harden Runner"
               uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -69,12 +72,18 @@ jobs:
               # match pyproject.toml's exact build-system pin, but is ABI-
               # compatible for compiling CppExtensions.
               run: |
+                # Exercise packaging from a checkout where the frontend has been imported.
+                python -m compileall -q lmcache/lmcache_frontend
                 NO_GPU_EXT=1 python -m build --wheel --no-isolation \
                   --skip-dependency-check
 
             - name: Verify CPU wheel contents
               run: |
                 set -e
+                if unzip -Z1 dist/lmcache-*.whl | grep -E '^lmcache/lmcache_frontend/.*\.pyc$'; then
+                  echo "::error::frontend bytecode included in the wheel"
+                  exit 1
+                fi
                 # Required: common C++ extensions.
                 for mod in lmcache_native lmcache_redis lmcache_fs; do
                   if ! unzip -l dist/lmcache-*.whl | grep -qE "lmcache/${mod}\..*\.so"; then

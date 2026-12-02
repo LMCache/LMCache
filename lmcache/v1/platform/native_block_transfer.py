@@ -2,7 +2,7 @@
 """Block-transfer helpers for backends whose compiled kernel takes addresses.
 
 CUDA/ROCm (``lmcache.cuda_ops``), XPU (``lmcache.xpu_ops``) and Ascend
-(``lmcache_ascend.ops``) ship a ``multi_layer_block_kv_transfer`` kernel that
+(``lmcache.npu_ops``) ship a ``multi_layer_block_kv_transfer`` kernel that
 takes a device tensor of per-layer base addresses, chunk addresses as
 ``list[int]`` and a device block-ID tensor. Its GPU threads read host chunks
 directly, so they must be pinned, and one launch addresses at most four chunks.
@@ -23,14 +23,14 @@ import numpy as np
 import torch
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import synchronize_device
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.gpu_connector.kv_format.types import DiscoverableKVCache
+    from lmcache.v1.common.kv_format.types import DiscoverableKVCache
 
 logger = init_logger(__name__)
 
@@ -61,7 +61,7 @@ def _paged_pointer_table(
     # ``lmcache.device_ops``, which is resolved only once the backends that
     # import this module have been imported.
     # First Party
-    from lmcache.v1.gpu_connector.kv_format.specs.registry import get_spec
+    from lmcache.v1.common.kv_format.specs.registry import get_spec
 
     addresses = get_spec(paged_kv, engine_kv_format).data_ptrs(list(range(num_layers)))
     # Addresses are unsigned; the kernel reads the same bits as int64.
@@ -101,8 +101,8 @@ def transfer_with_address_kernel(
         shape_desc: Paged-buffer shape descriptor.
         lmcache_chunk_size: Tokens per chunk.
         engine_kv_format: Engine KV layout.
-        skip_prefix_n_blocks: Leading blocks to skip, applied to the first
-            kernel launch.
+        skip_prefix_n_blocks: Leading blocks to skip across the whole
+            transfer; each launch skips the part that falls inside it.
     """
     device = torch.device(device)
     is_d2h = int(direction) == int(lmcache_native.TransferDirection.D2H)
@@ -135,16 +135,18 @@ def transfer_with_address_kernel(
         range(0, len(chunk_addresses), MAX_CHUNKS_PER_LAUNCH)
     ):
         start = launch * blocks_per_launch
+        launch_block_ids = block_id_tensor[start : start + blocks_per_launch]
         kernel(
             paged_addresses,
             chunk_addresses[first : first + MAX_CHUNKS_PER_LAUNCH],
-            block_id_tensor[start : start + blocks_per_launch],
+            launch_block_ids,
             device,
             direction,
             shape_desc,
             lmcache_chunk_size,
             engine_kv_format,
-            skip_prefix_n_blocks if launch == 0 else 0,
+            # A skip longer than one launch carries into the next launches.
+            max(0, min(skip_prefix_n_blocks - start, len(launch_block_ids))),
         )
 
     if unpinned:

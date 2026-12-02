@@ -16,11 +16,16 @@ import inspect
 import threading
 import time
 
+# Third Party
+import torch
+
 # First Party
-from lmcache.v1.distributed.api import AttnWindowDesc
+from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.custom_types import CBMatchResult
+from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed.api import PrefetchPriority
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.multiprocess.custom_types import CBMatchResult
 from lmcache.v1.multiprocess.modules.blend.lookup import _CBUnifiedJob
 from lmcache.v1.multiprocess.modules.blend.matcher import (
     BlendTokenRangeMatcher,
@@ -88,14 +93,14 @@ class TestFingerprintsRegisteredEvent:
 
     def test_sync_drain_reports_the_matcher_count_not_the_job_size(self):
         """The matcher dedups already-registered hashes; the event must follow
-        its return value, not ``len(chunk_hashes) - start_chunk_idx``."""
+        its return value, not ``len(chunk_hashes)``."""
         eng = _make_engine()
         eng._fingerprint_queue = Queue()
         eng._token_range_matcher.on_new_token_hashes.return_value = 1
         eng._emit_fingerprints_registered = _bind(eng, "_emit_fingerprints_registered")
         # Job size says 3 chunks; the matcher only indexed 1 of them.
         eng._fingerprint_queue.put(
-            (list(range(3 * _CHUNK)), [b"h0", b"h1", b"h2"], 0, 0, "req-sync")
+            (list(range(3 * _CHUNK)), [b"h0", b"h1", b"h2"], 0, "req-sync")
         )
 
         _bind(eng, "_drain_fingerprints_sync")()
@@ -114,7 +119,7 @@ class TestFingerprintsRegisteredEvent:
         eng._pending_fp_hashes = set()
         eng._token_range_matcher.on_new_token_hashes.return_value = 0
         eng._emit_fingerprints_registered = _bind(eng, "_emit_fingerprints_registered")
-        eng._fingerprint_queue.put(([1], [b"h0"], 0, 0, "req-dup"))
+        eng._fingerprint_queue.put(([1], [b"h0"], 0, "req-dup"))
 
         worker = threading.Thread(
             target=_bind(eng, "_drain_fingerprint_queue"), daemon=True
@@ -139,7 +144,7 @@ class TestFingerprintsRegisteredEvent:
         eng._fingerprint_queue = Queue()
         eng._token_range_matcher.on_new_token_hashes.side_effect = RuntimeError("boom")
         eng._emit_fingerprints_registered = _bind(eng, "_emit_fingerprints_registered")
-        eng._fingerprint_queue.put(([1], [b"h0"], 0, 0, "req-fail"))
+        eng._fingerprint_queue.put(([1], [b"h0"], 0, "req-fail"))
 
         _bind(eng, "_drain_fingerprints_sync")()
 
@@ -155,20 +160,16 @@ class TestMatcherRegistrationCount:
         tokens = list(range(16))
         hashes = [b"h0", b"h1", b"h2", b"h3"]
 
-        # start_chunk_idx=1: chunk 0 belongs to the prefix leg.
-        assert matcher.on_new_token_hashes(tokens, hashes, 1, 0) == 3
+        assert matcher.on_new_token_hashes(tokens, hashes) == 4
         # Same content again: every hash is already indexed.
-        assert matcher.on_new_token_hashes(tokens, hashes, 1, 0) == 0
+        assert matcher.on_new_token_hashes(tokens, hashes) == 0
         # A partially new sequence counts only its new chunks.
-        assert (
-            matcher.on_new_token_hashes(tokens, [b"h0", b"h1", b"n2", b"n3"], 1, 0) == 2
-        )
+        assert matcher.on_new_token_hashes(tokens, [b"h0", b"h1", b"n2", b"n3"]) == 2
 
     def test_no_full_chunk_counts_zero(self):
         matcher = BlendTokenRangeMatcher(chunk_size=4)
 
-        assert matcher.on_new_token_hashes([1, 2, 3], [], 0, 0) == 0
-        assert matcher.on_new_token_hashes(list(range(4)), [b"h0"], 1, 0) == 0
+        assert matcher.on_new_token_hashes([1, 2, 3], []) == 0
 
 
 class TestPrefixLegNoGpuContext:
@@ -181,7 +182,7 @@ class TestPrefixLegNoGpuContext:
             request_id="req-ctx",
             model_name="m",
             world_size=2,
-            token_ids=[1, 2, 3],
+            token_bytes=pack_token_ids([1, 2, 3]),
         )
 
     def test_missing_layout_reports_no_gpu_context(self):
@@ -211,7 +212,7 @@ class TestPrefixLegNoGpuContext:
             )
         )
         eng._ctx = MagicMock()
-        eng._ctx.token_hasher.compute_chunk_hashes.return_value = []
+        eng._ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
 
         handle, _, _, _, no_gpu_context = _bind(eng, "_submit_prefix_leg")(
             self._key(), 2
@@ -285,7 +286,7 @@ class TestFingerprintJobTuple:
         eng._pending_fp_hashes = set()
         eng._coordinator = None
         eng._ctx = MagicMock()
-        eng._ctx.chunk_size = 256
+        eng._ctx.default_chunk_size = 256
         eng._ctx.session_manager.get_or_create.return_value.get_hashes.return_value = [
             123,
             456,
@@ -295,7 +296,7 @@ class TestFingerprintJobTuple:
         key = SimpleNamespace(
             request_id="req-store",
             worker_id=0,
-            token_ids=list(range(512)),
+            token_bytes=pack_token_ids(range(512)),
             start=0,
             end=512,
         )
@@ -303,9 +304,8 @@ class TestFingerprintJobTuple:
         assert _bind(eng, "store")(key, 0, [[0, 1]], b"evt") == (b"handle", True)
 
         job = eng._fingerprint_queue.get_nowait()
-        assert len(job) == 5, "job tuple must carry the request id"
-        assert job[4] == "req-store"
-        assert job[2] == 1, "chunk 0 of a position-0 store is skipped"
+        assert len(job) == 4, "job tuple must carry the request id"
+        assert job[3] == "req-store"
 
 
 class TestRetrieveEventsCarryWorkerId:
@@ -365,7 +365,7 @@ class TestLookupOnlyRequestEnds:
     def _engine_with_finished_job(self, rid, job):
         eng = _make_engine()
         eng._ctx = MagicMock()
-        eng._ctx.chunk_size = _CHUNK
+        eng._ctx.default_chunk_size = _CHUNK
         eng._cb_jobs_lock = threading.Lock()
         eng._cb_jobs = {rid: job}
         eng._coordinator = None
@@ -421,6 +421,57 @@ class TestLookupOnlyRequestEnds:
             EventType.CB_LOOKUP_END,
             EventType.CB_REQUEST_END,
         ]
+
+    def test_sparse_leg_prefetches_only_the_chunks_it_will_reuse(self):
+        """Overlapping matches are resolved before the sparse prefetch."""
+        rid = "req-overlap"
+
+        def match(cur_st, chunk_hash):
+            return CBMatchResult(
+                old_st=0,
+                old_ed=_CHUNK,
+                cur_st=cur_st,
+                cur_ed=cur_st + _CHUNK,
+                hash=chunk_hash,
+            )
+
+        covered = match(0, b"covered")  # inside the prefix
+        first = match(_CHUNK, b"first")
+        overlapping = match(_CHUNK + 10, b"overlapping")  # loses to ``first``
+        later = match(3 * _CHUNK, b"later")
+        job = _CBUnifiedJob(
+            matches=[later, overlapping, covered, first],
+            num_tokens=5 * _CHUNK,
+            prefix_chunks=1,
+            prefix_handle=MagicMock(),
+        )
+        eng = self._engine_with_finished_job(rid, job)
+        eng._non_overlapping_after_prefix = BlendModule._non_overlapping_after_prefix
+        handle = MagicMock(total_requested_keys=0)
+        eng._sparse_prefetch_submit.return_value = (handle, {}, {})
+        eng._ctx.storage_manager.query_prefetch_status.return_value = None
+
+        assert _bind(eng, "cb_unified_lookup")(self._key(rid, 5), 2) is None
+
+        submit = eng._sparse_prefetch_submit.call_args
+        assert submit.args[2] == [first, later]
+        assert submit.args[3] is PrefetchPriority.HIGH
+        assert job.non_prefix == [first, later]
+
+    def test_prefix_held_bytes_sums_the_locked_prefix_cells(self):
+        """Rows are group-major / rank-minor; each counts at its group's size."""
+        layouts = {
+            0: SimpleNamespace(shapes=[torch.Size([2, 8])], dtypes=[torch.int16]),
+            3: SimpleNamespace(shapes=[torch.Size([4, 8])], dtypes=[torch.int16]),
+        }
+        read = SimpleNamespace(prefix_gids=(0, 3))
+        job = _CBUnifiedJob(matches=[], prefix_hit_counts=(5, 5, 2, 1))
+
+        held = BlendModule._prefix_held_bytes(job, (read, layouts, None))
+
+        assert held == (5 + 5) * 32 + (2 + 1) * 64
+        no_prefix = _CBUnifiedJob(matches=[])
+        assert BlendModule._prefix_held_bytes(no_prefix, (read, layouts, None)) == 0
 
     def test_lookup_with_retrievable_matches_leaves_request_open(self):
         """A retrieve will follow, and it owns CB_REQUEST_END (per rank at TP>1)."""

@@ -151,13 +151,13 @@ def _parse_mp(argv: list[str]) -> MPServerConfig:
     return parse_args_to_mp_server_config(parser.parse_args(argv))
 
 
-def test_transport_defaults_to_zmq():
-    assert _parse_mp([]).transport == "zmq"
-    assert MPServerConfig().transport == "zmq"
+def test_transport_defaults_to_grpc():
+    assert _parse_mp([]).transport == "grpc"
+    assert MPServerConfig().transport == "grpc"
 
 
-def test_transport_flag_is_parsed_without_starting_grpc():
-    assert _parse_mp(["--transport", "grpc"]).transport == "grpc"
+def test_transport_flag_still_selects_zmq():
+    assert _parse_mp(["--transport", "zmq"]).transport == "zmq"
 
 
 def test_null_block_id_defaults_to_zero():
@@ -173,6 +173,22 @@ def test_grpc_server_workers_are_parsed():
     assert _parse_mp([]).grpc_server_workers == 32
     assert MPServerConfig().grpc_server_workers == 32
     assert _parse_mp(["--grpc-server-workers", "7"]).grpc_server_workers == 7
+
+
+def test_api_key_files_share_one_option_and_legacy_alias() -> None:
+    """The MP configuration carries one cumulative file list for all entry points."""
+    config = _parse_mp(
+        [
+            "--api-key-file",
+            "current-key",
+            "--http-api-key-file",
+            "next-key",
+            "--grpc-server-mode",
+            "aio",
+        ]
+    )
+    assert config.api_key_files == ["current-key", "next-key"]
+    assert config.grpc_server_mode == "aio"
 
 
 def test_server_module_flags_are_parsed():
@@ -390,8 +406,7 @@ def test_new_flags_win_over_deprecated_aliases():
 def test_deprecated_flags_log_warning():
     # lmcache's ``init_logger`` sets ``propagate = False``, so pytest's
     # ``caplog`` (root-logger based) cannot see the records. Attach a local
-    # handler to the named logger instead (established pattern, see
-    # tests/inprocess/integration/vllm/test_v1_adapter_state_desync.py).
+    # handler to the named logger instead.
     records: list[logging.LogRecord] = []
 
     class _ListHandler(logging.Handler):
