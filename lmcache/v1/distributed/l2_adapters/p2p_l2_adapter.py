@@ -947,6 +947,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # Destination objects whose transfer returned -2 (handle freed while DMA
         # may still be running); held pinned so L1 does not free/reuse them.
         self._quarantined_objects: list[MemoryObj] = []
+        self._quarantined_bytes: int = 0
         # Stores in flight to the peer. With writes enabled this, the store
         # task-id counter and the completed stores are shared between the
         # store loop thread and the request client's receive thread.
@@ -1072,15 +1073,22 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """Pin and retain destination buffers so L1 does not free them mid-DMA."""
         if not objects:
             return
+        added_bytes = 0
         for obj in objects:
             obj.pin()
             self._quarantined_objects.append(obj)
+            added_bytes += obj.shm_byte_length
+        self._quarantined_bytes += added_bytes
         logger.error(
-            "P2P load task %d %s; quarantining %d destination buffer(s) out of "
-            "the L1 allocator",
+            "P2P load task %d %s; quarantining %d destination buffer(s) "
+            "(%d bytes) out of the L1 allocator "
+            "(total quarantined: %d buffer(s), %d bytes)",
             task_id,
             reason,
             len(objects),
+            added_bytes,
+            len(self._quarantined_objects),
+            self._quarantined_bytes,
         )
 
     def submit_load_task(
@@ -1175,6 +1183,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
             "in_flight_loads": len(self._load_tasks),
             "write_enabled": self._config.write_enabled,
             "in_flight_stores": in_flight_stores,
+            "quarantined_object_count": len(self._quarantined_objects),
+            "quarantined_bytes": self._quarantined_bytes,
         }
 
     def _stores_need_polling(self) -> bool:

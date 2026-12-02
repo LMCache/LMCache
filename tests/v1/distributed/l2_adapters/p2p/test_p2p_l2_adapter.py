@@ -1186,6 +1186,7 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
 
 def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
     """Build a real BaseL1Manager backed by a CPU TensorMemoryAllocator."""
+    # First Party
     from lmcache.v1.distributed.api import L1BackendType
     from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
     from lmcache.v1.distributed.error import L1Error
@@ -1253,6 +1254,7 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
 
 def test_load_undrained_minus_two_keeps_buffers_out_of_allocator() -> None:
     """Mooncake status -2 (1 failed + 1 in flight) must quarantine L1 buffers."""
+    # First Party
     from lmcache.v1.distributed.error import L1Error
     from lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl import (
         MooncakeTeTransferChannelClient,
@@ -1432,3 +1434,160 @@ def test_discard_or_quarantine_staging_tolerates_not_implemented_is_pinned() -> 
         assert l1_mgr._quarantined_objects == []
     finally:
         l1_mgr.close()
+
+
+def test_quarantined_bytes_logging_status_and_gauge() -> None:
+    """Quarantined bytes are logged, reported in status, and exposed via OTel gauge."""
+    # Standard
+    import logging
+
+    # First Party
+    from lmcache.v1.distributed.l1_manager import base as l1_base
+
+    class _CaptureHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    registered_gauges: dict[str, object] = {}
+
+    def _fake_register_gauge(_meter, name, _desc, func) -> None:
+        registered_gauges[name] = func
+
+    p2p_handler = _CaptureHandler()
+    l1_handler = _CaptureHandler()
+    p2p_logger = logging.getLogger(p2p_mod.__name__)
+    l1_logger = logging.getLogger(l1_base.__name__)
+    p2p_logger.addHandler(p2p_handler)
+    l1_logger.addHandler(l1_handler)
+
+    prev_registered = l1_base.BaseL1Manager._gauge_registered
+    l1_base.BaseL1Manager._gauge_registered = False
+    try:
+        with patch.object(l1_base, "register_gauge", side_effect=_fake_register_gauge):
+            l1_mgr = _make_cpu_l1_manager(1024, 256)
+    finally:
+        l1_base.BaseL1Manager._gauge_registered = prev_registered
+
+    assert "lmcache_mp.l1_quarantined_bytes" in registered_gauges
+    gauge_cb = registered_gauges["lmcache_mp.l1_quarantined_bytes"]
+    assert callable(gauge_cb)
+
+    def _quarantined_gauge_value() -> int | None:
+        for val, attrs in gauge_cb():
+            if attrs == {
+                "l1_tag": l1_mgr.config.tag,
+                "backend": l1_mgr.backend_type.value,
+            }:
+                return val
+        return None
+
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    try:
+        assert l1_mgr.get_quarantined_memory_usage() == 0
+        assert l1_mgr.report_status()["quarantined_object_count"] == 0
+        assert l1_mgr.report_status()["quarantined_bytes"] == 0
+        assert _quarantined_gauge_value() == 0
+
+        keys_undrained = [_key(0), _key(1)]
+        res1 = l1_mgr.reserve_write(
+            keys_undrained, [False, False], layout, tag="prefetch-undrained"
+        )
+        objs1 = [res1[k][1] for k in keys_undrained]
+        assert all(obj is not None for obj in objs1)
+        non_null_1 = [obj for obj in objs1 if obj is not None]
+
+        key_timeout = [_key(2)]
+        res2 = l1_mgr.reserve_write(
+            key_timeout, [False], layout, tag="prefetch-timeout"
+        )
+        obj2 = res2[key_timeout[0]][1]
+        assert obj2 is not None
+
+        with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_mock, _notif):
+            assert adapter.report_status()["quarantined_object_count"] == 0
+            assert adapter.report_status()["quarantined_bytes"] == 0
+
+            # 1) Undrained -2 path quarantines 2 * 256 = 512 bytes.
+            tc_mock.submit_read.return_value = 11
+            tc_mock.query_status.return_value = TransferChannelTransferResult(
+                finished=True,
+                succeeded_mask=[False, False],
+                undrained_mask=[True, True],
+            )
+            adapter._remote_addresses[keys_undrained[0]] = TransferChannelAddress(
+                offset=100, size=256
+            )
+            adapter._remote_addresses[keys_undrained[1]] = TransferChannelAddress(
+                offset=400, size=256
+            )
+            task1 = adapter.submit_load_task(keys_undrained, non_null_1)
+            bitmap1 = adapter.query_load_result(task1)
+            assert bitmap1 is not None and bitmap1.popcount() == 0
+            assert adapter.report_status()["quarantined_object_count"] == 2
+            assert adapter.report_status()["quarantined_bytes"] == 512
+
+            l1_mgr.finish_write_and_delete(keys_undrained, tag="prefetch-undrained")
+            assert l1_mgr.get_quarantined_memory_usage() == 512
+            assert l1_mgr.report_status()["quarantined_object_count"] == 2
+            assert l1_mgr.report_status()["quarantined_bytes"] == 512
+            assert _quarantined_gauge_value() == 512
+
+            # 2) Timeout path quarantines an additional 256 bytes (768 cumulative).
+            tc_mock.submit_read.return_value = 12
+            adapter._remote_addresses[key_timeout[0]] = TransferChannelAddress(
+                offset=700, size=256
+            )
+            task2 = adapter.submit_load_task(key_timeout, [obj2])
+            time.sleep(0.02)
+            bitmap2 = adapter.query_load_result(task2)
+            assert bitmap2 is not None and bitmap2.popcount() == 0
+            assert adapter.report_status()["quarantined_object_count"] == 3
+            assert adapter.report_status()["quarantined_bytes"] == 768
+
+            l1_mgr.finish_write_and_delete(key_timeout, tag="prefetch-timeout")
+            assert l1_mgr.get_quarantined_memory_usage() == 768
+            assert l1_mgr.report_status()["quarantined_object_count"] == 3
+            assert l1_mgr.report_status()["quarantined_bytes"] == 768
+            assert _quarantined_gauge_value() == 768
+
+        p2p_error_msgs = [
+            r.getMessage() for r in p2p_handler.records if r.levelno == logging.ERROR
+        ]
+        assert any(
+            "left DMA undrained" in m
+            and "512 bytes" in m
+            and "total quarantined: 2 buffer(s), 512 bytes" in m
+            for m in p2p_error_msgs
+        ), p2p_error_msgs
+        assert any(
+            "timed out" in m
+            and "256 bytes" in m
+            and "total quarantined: 3 buffer(s), 768 bytes" in m
+            for m in p2p_error_msgs
+        ), p2p_error_msgs
+
+        l1_error_msgs = [
+            r.getMessage() for r in l1_handler.records if r.levelno == logging.ERROR
+        ]
+        assert any(
+            "256 bytes" in m and "total quarantined: 3 object(s), 768 bytes" in m
+            for m in l1_error_msgs
+        ), l1_error_msgs
+    finally:
+        l1_mgr.close()
+        p2p_logger.removeHandler(p2p_handler)
+        l1_logger.removeHandler(l1_handler)
+
+    assert l1_mgr.get_quarantined_memory_usage() == 0
+    assert _quarantined_gauge_value() is None
+    l1_info_msgs = [
+        r.getMessage() for r in l1_handler.records if r.levelno == logging.INFO
+    ]
+    assert any(
+        "releasing 3 quarantined object(s) (768 bytes) on close" in m
+        for m in l1_info_msgs
+    ), l1_info_msgs
