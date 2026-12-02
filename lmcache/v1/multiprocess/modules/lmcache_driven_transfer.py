@@ -25,7 +25,6 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
 )
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
-from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -40,6 +39,7 @@ from lmcache.v1.multiprocess.native_completion import (
     submit_callback_to_stream,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
@@ -1106,7 +1106,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Returns:
             The platform cache context for this registration.
         """
-        return create_cache_context(
+        cache_context = create_cache_context(
             kv_caches,
             chunk_size,
             layout_hints=layout_hints,
@@ -1115,8 +1115,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             separate_object_groups=self._ctx.separate_object_groups,
             full_sw_kv=self._ctx.full_sw_kv,
             object_group_transfer=transfer_kv_per_object_group,
-            buffer_registration=GDSBufferRegistration(),
         )
+        try:
+            build_dma_contexts(cache_context)
+        except BaseException:
+            cache_context.close()
+            raise
+        return cache_context
 
     @request_handler(
         HandlerType.BLOCKING,

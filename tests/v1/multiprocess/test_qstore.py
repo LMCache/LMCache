@@ -54,6 +54,7 @@ def _stub_registration(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     create = MagicMock(return_value=MagicMock(num_layers=2))
     event_backend = MagicMock(name="event_backend")
     monkeypatch.setattr(qstore_mod, "create_cache_context", create)
+    monkeypatch.setattr(qstore_mod, "build_dma_contexts", lambda cache_context: None)
     monkeypatch.setattr(qstore_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
     monkeypatch.setattr(
         qstore_mod, "get_event_ipc_backend", lambda device: event_backend

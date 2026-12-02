@@ -14,6 +14,8 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.transfer_step import TransferStep
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -39,4 +41,22 @@ class NicDmaEngine:
         raise NotImplementedError(
             "The NIC DMA engine is not implemented: objects a peer owns cannot "
             "be transferred to or from GPU memory"
+        )
+
+
+class NicDmaContext(DMAContext):
+    """Context for objects a peer owns. Not implemented yet."""
+
+    def run_step(self, step: TransferStep) -> None:
+        """Reject the step: objects a peer owns cannot be retrieved yet.
+
+        Args:
+            step: A step of objects a peer owns.
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        raise NotImplementedError(
+            "The NIC DMA engine is not implemented: objects a peer owns cannot "
+            "be retrieved"
         )

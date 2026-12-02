@@ -136,6 +136,10 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         "create_cache_context",
         fake_create_cache_context,
     )
+    # The fake context stages nothing, so it needs no DMA contexts.
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod, "build_dma_contexts", lambda cache_context: None
+    )
     monkeypatch.setattr(
         lmcache_driven_transfer_mod,
         "get_layout_desc",

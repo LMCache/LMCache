@@ -71,6 +71,7 @@ def _register(
     cache_context.num_layers = 1
     event_backend = MagicMock(name=f"event_backend-{instance_id}")
     monkeypatch.setattr(gpu_mod, "create_cache_context", lambda *a, **kw: cache_context)
+    monkeypatch.setattr(gpu_mod, "build_dma_contexts", lambda cache_context: None)
     monkeypatch.setattr(
         gpu_mod,
         "get_event_ipc_backend",

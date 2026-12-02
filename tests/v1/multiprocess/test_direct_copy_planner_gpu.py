@@ -33,9 +33,11 @@ from lmcache.v1.memory_allocators.lazy_memory_allocator import (  # noqa: E402
 )
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
+    build_dma_contexts,
     direct_transfer_supported,
     downsample_and_stage_block_ids,
     engines,
+    nvme_dma,
     transfer_kv_per_object_group,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (  # noqa: E402
@@ -122,6 +124,12 @@ _LAYOUT_HINTS: dict[str, LayoutHints] = {"hnd_one_head": {"kv_layout": "HND"}}
 _NUM_LAYERS = 4
 
 
+@pytest.fixture(autouse=True)
+def _nvme_dma_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build an NVMe DMA context too, so mixed-engine cases use two streams."""
+    monkeypatch.setattr(nvme_dma, "gds_l1_enabled", lambda: True)
+
+
 def _make_context(name: str) -> tuple[GPUCacheContext, list[torch.Tensor]]:
     shape, expected_fmt, chunk_tokens, _ = _CASES[name]
     tensors = [
@@ -135,6 +143,7 @@ def _make_context(name: str) -> tuple[GPUCacheContext, list[torch.Tensor]]:
         engine_type=EngineType.SGLANG if is_sglang else EngineType.VLLM,
     )
     assert ctx.get_engine_kv_format(0) == expected_fmt
+    build_dma_contexts(ctx)
     return ctx, tensors
 
 
@@ -284,6 +293,7 @@ def test_multi_head_hnd_is_not_direct(allocator: LazyMemoryAllocator) -> None:
         lmcache_tokens_per_chunk=256,
         layout_hints={"kv_layout": "HND"},
     )
+    build_dma_contexts(ctx)
     try:
         assert (
             ctx.get_engine_kv_format(0)

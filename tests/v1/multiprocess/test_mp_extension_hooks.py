@@ -29,7 +29,7 @@ change the hook deliberately and treat it as an extension-API change.
 # Standard
 from types import SimpleNamespace
 from typing import Any, Callable, cast
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 import inspect
 import threading
 
@@ -170,7 +170,9 @@ def test_register_builds_the_context_through_the_hook():
 
 def test_default_cache_context_hook_applies_server_settings(monkeypatch):
     create = MagicMock(return_value="context")
+    build_dma_contexts = MagicMock()
     monkeypatch.setattr(mod, "create_cache_context", create)
+    monkeypatch.setattr(mod, "build_dma_contexts", build_dma_contexts)
     module = LMCacheDrivenTransferModule.__new__(LMCacheDrivenTransferModule)
     module._ctx = SimpleNamespace(
         default_chunk_size=128, separate_object_groups=True, full_sw_kv=True
@@ -197,11 +199,9 @@ def test_default_cache_context_hook_applies_server_settings(monkeypatch):
         separate_object_groups=True,
         full_sw_kv=True,
         object_group_transfer=mod.transfer_kv_per_object_group,
-        buffer_registration=ANY,
     )
-    assert isinstance(
-        create.call_args.kwargs["buffer_registration"], mod.GDSBufferRegistration
-    )
+    # Each DMA registers its own slots; the context gets none to register.
+    build_dma_contexts.assert_called_once_with("context")
 
 
 # ------------------------------------------------------------------ #

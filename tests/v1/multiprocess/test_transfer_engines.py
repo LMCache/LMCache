@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.v1.memory_management import (
@@ -17,14 +18,24 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
+    gpu_dma,
     transfer_kv_per_object_group,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
+    run_step,
     select_engine,
     split_into_runs,
     stage,
 )
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
+    TransferStep,
+    retrieve_dma_contexts,
+)
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
 GPU = TransferEngine.GPU_DMA
@@ -67,6 +78,158 @@ def test_staging_an_object_a_peer_owns_is_not_implemented():
         )
 
 
+def _step(
+    memory_objs: list, block_ids: list[torch.Tensor], calls: list
+) -> TransferStep:
+    """A step that records what it is asked, with one region per object."""
+
+    def staging_regions(staging: object) -> list:
+        calls.append(("targets", staging))
+        return [f"region-{index}" for index in range(len(memory_objs))]
+
+    def launch_kernels(staging: object, ids: list[torch.Tensor]) -> None:
+        calls.append(("launch", staging, ids))
+
+    return TransferStep(memory_objs, block_ids, staging_regions, launch_kernels)
+
+
+@pytest.fixture
+def cache_context(monkeypatch) -> MagicMock:
+    """A mocked cache context with a context for every engine."""
+    return attach_dma_contexts(MagicMock(), monkeypatch)
+
+
+class _OffStreamEngine:
+    """Records what its context flushes; a test finishes a submission by hand."""
+
+    def __init__(self) -> None:
+        self.submitted: list[tuple] = []
+
+    def context(self, cache_context: MagicMock) -> DMAContext:
+        """A context that keeps its steps and submits them at its flush."""
+        submitted = self.submitted
+
+        class _Context(DMAContext):
+            def __init__(self) -> None:
+                super().__init__(
+                    MagicMock(), cache_context, ("stream",), cache_context, ()
+                )
+                self._steps: list[TransferStep] = []
+
+            def run_step(self, step: TransferStep) -> None:
+                self._steps.append(step)
+
+            def flush(self, on_done) -> None:
+                submitted.append((cache_context, self._steps, on_done))
+
+        return _Context()
+
+
+@pytest.fixture
+def nic_engine(cache_context) -> _OffStreamEngine:
+    """An off-stream engine whose context replaces the NIC placeholder."""
+    engine = _OffStreamEngine()
+    context = engine.context(cache_context)
+    attached = cache_context.dma_context
+    cache_context.dma_context = lambda kind: context if kind is NIC else attached(kind)
+    return engine
+
+
+@pytest.mark.parametrize(
+    "engine, engine_type, make",
+    [(GPU, GpuDmaEngine, _host), (NVME, NvmeDmaEngine, _storage)],
+)
+def test_an_on_stream_step_is_staged_then_launched_and_queued_at_once(
+    monkeypatch, engine, engine_type, make, cache_context
+):
+    """Staged into the context's buffer, launched with the step's block ids,
+    and reported queued right away."""
+    calls: list = []
+    monkeypatch.setattr(
+        engine_type,
+        "stage",
+        lambda self, *args: calls.append(("stage", engine, *args)),
+    )
+    context, objs, ids = cache_context, [make()], [torch.arange(2)]
+    done: list[bool] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(engine, context, _step(objs, ids, calls))
+        dma_contexts.flush(True, done.append)
+    assert calls == [
+        ("targets", context),
+        ("stage", engine, objs, ["region-0"], lmcache_native.TransferDirection.H2D),
+        ("launch", context, ids),
+    ]
+    assert done == [True]
+
+
+@pytest.mark.parametrize("result", [True, False])
+def test_an_off_stream_step_is_queued_when_its_engine_says_so(
+    nic_engine, result, cache_context
+):
+    """The transfer neither stages nor launches it; the engine gets it after
+    the transfers ran and reports when it is queued."""
+    calls: list = []
+    context, objs = cache_context, [_peer()]
+    done: list[bool] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(NIC, context, _step(objs, [torch.arange(2)], calls))
+        assert nic_engine.submitted == []
+        dma_contexts.flush(True, done.append)
+    ((submitted_context, steps, on_done),) = nic_engine.submitted
+    assert submitted_context is context
+    assert [step.memory_objs for step in steps] == [objs]
+    assert calls == [] and done == []
+    on_done(result)
+    assert done == [result]
+
+
+def test_a_step_of_objects_a_peer_owns_is_not_implemented(cache_context):
+    """Inside a retrieve and outside one."""
+    step = _step([_peer()], [torch.arange(2)], [])
+    with pytest.raises(NotImplementedError):
+        run_step(NIC, cache_context, step)
+    with retrieve_dma_contexts(), pytest.raises(NotImplementedError):
+        run_step(NIC, cache_context, step)
+
+
+def test_an_off_stream_step_outside_a_retrieve_is_an_error(nic_engine, cache_context):
+    """Nothing would flush its context later; not a missing feature."""
+    with pytest.raises(RuntimeError, match="retrieve_dma_contexts") as error:
+        run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
+    assert error.type is RuntimeError
+
+
+def test_a_failed_retrieve_gives_its_off_stream_steps_to_no_engine(
+    nic_engine, cache_context
+):
+    done: list[bool] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
+        dma_contexts.flush(False, done.append)
+    assert done == [False]
+    assert nic_engine.submitted == []
+
+
+def test_a_retrieve_is_queued_once_after_every_context_reported(
+    monkeypatch, nic_engine, cache_context
+):
+    """An on-stream step and an off-stream one: the retrieve is queued when
+    the off-stream context says so, with what it reported."""
+    monkeypatch.setattr(GpuDmaEngine, "stage", lambda self, *args: None)
+    context = cache_context
+    done: list[bool] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(GPU, context, _step([_host()], [torch.arange(2)], []))
+        run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
+        run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
+        dma_contexts.flush(True, done.append)
+    ((_, steps, on_done),) = nic_engine.submitted
+    assert len(steps) == 2 and done == []
+    on_done(False)
+    assert done == [False]
+
+
 @pytest.mark.parametrize(
     "pattern, expected",
     [
@@ -92,20 +255,20 @@ def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
     """Run the dispatcher with the copy paths stubbed and no direct copy;
     return each run's path and chunk range, in call order."""
     calls: list[tuple[str, tuple[int, int]]] = []
-    monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: False)
-    monkeypatch.setattr(dispatch, "native_plan_available", lambda: True)
+    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)
     monkeypatch.setattr(
-        dispatch,
+        gpu_dma,
         "run_object_group_transfer_plan",
         lambda *a, **k: calls.append(("plan", k["chunk_range"])),
     )
     monkeypatch.setattr(
         dispatch,
         "run_staged_loop",
-        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])),
+        lambda *a, **k: calls.append((k["run_step"].args[0].value, k["chunk_range"])),
     )
     transfer_kv_per_object_group(
-        MagicMock(),
+        attach_dma_contexts(MagicMock(), monkeypatch),
         block_ids_gpu=[MagicMock()],
         memory_objs=_objects(pattern),
         object_group_id=0,
@@ -139,15 +302,15 @@ def test_each_run_goes_to_its_engine_in_chunk_order(monkeypatch):
 
 def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
     calls: list[tuple[str, tuple[int, int]]] = []
-    monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: False)
-    monkeypatch.setattr(dispatch, "native_plan_available", lambda: False)
+    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: False)
     monkeypatch.setattr(
         dispatch,
         "run_staged_loop",
-        lambda *a, **k: calls.append((k["engine"].value, k["chunk_range"])),
+        lambda *a, **k: calls.append((k["run_step"].args[0].value, k["chunk_range"])),
     )
     transfer_kv_per_object_group(
-        MagicMock(),
+        attach_dma_contexts(MagicMock(), monkeypatch),
         block_ids_gpu=[MagicMock()],
         memory_objs=_objects("hh"),
         object_group_id=0,

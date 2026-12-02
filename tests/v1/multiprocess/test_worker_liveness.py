@@ -150,12 +150,14 @@ def _bare_non_gpu_module() -> EngineDrivenTransferModule:
 
 
 def _stub_gpu_registration_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub Event IPC lookup for liveness tests unrelated to event handling."""
+    """Stub Event IPC lookup and DMA context building for liveness tests
+    unrelated to them."""
     monkeypatch.setattr(
         gpu_mod,
         "get_event_ipc_backend",
         MagicMock(return_value=MagicMock(name="event_backend")),
     )
+    monkeypatch.setattr(gpu_mod, "build_dma_contexts", lambda cache_context: None)
 
 
 def test_gpu_register_inserts_unlatched_entry(monkeypatch) -> None:

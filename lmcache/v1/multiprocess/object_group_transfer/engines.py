@@ -6,7 +6,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 """
 
 # Standard
-from typing import Protocol, Sequence
+from typing import Hashable, Protocol, Sequence, cast
 import enum
 
 # Third Party
@@ -18,9 +18,27 @@ from lmcache.v1.memory_management import (
     GDSMemoryObject,
     MemoryObj,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
-from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaEngine
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAContext,
+    TransferRun,
+)
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
+    GpuDmaContext,
+    GpuDmaEngine,
+)
+from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
+    NicDmaContext,
+    NicDmaEngine,
+)
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
+    NvmeDmaContext,
+    NvmeDmaEngine,
+)
+from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
+    TransferStep,
+    current_dma_contexts,
+)
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -104,6 +122,101 @@ def stage(
         NotImplementedError: If an object is owned by a peer.
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
+
+
+DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
+    TransferEngine.GPU_DMA: GpuDmaContext,
+    TransferEngine.NVME_DMA: NvmeDmaContext,
+    TransferEngine.NIC_DMA: NicDmaContext,
+}
+"""Each engine's context class."""
+
+
+def build_dma_contexts(cache_context: BaseCacheContext) -> None:
+    """Build and attach one context per engine with an enabled L1.
+
+    Call once, right after the cache context is created.
+
+    Args:
+        cache_context: A newly created cache context.
+
+    Raises:
+        RuntimeError: If an engine cannot register its slots; none is
+            attached.
+    """
+    contexts: dict[Hashable, DMAContext] = {}
+    try:
+        for engine, context_type in DMA_CONTEXT_TYPES.items():
+            spec = context_type.spec(cache_context)
+            if spec is not None:
+                contexts[engine] = context_type(
+                    _ENGINES[engine],
+                    cache_context,
+                    *cache_context.allocate_dma_resources(spec),
+                )
+    except BaseException:
+        for context in contexts.values():
+            context.close()
+        raise
+    cache_context.attach_dma_contexts(contexts)
+
+
+def get_dma_context(
+    cache_context: BaseCacheContext, engine: TransferEngine
+) -> DMAContext:
+    """Return an engine's context for cache_context.
+
+    Raises:
+        LookupError: If the engine has no enabled L1.
+    """
+    return cast(DMAContext, cache_context.dma_context(engine))
+
+
+def transfer_run(
+    engine: TransferEngine, cache_context: BaseCacheContext, run: TransferRun
+) -> bool:
+    """Let an engine's context move a whole run by a path of its own.
+
+    Args:
+        engine: The engine of the run's objects.
+        cache_context: The transfer's cache context.
+        run: The run.
+
+    Returns:
+        False if nothing was done: the run is then staged per batch.
+    """
+    return get_dma_context(cache_context, engine).transfer_run(run)
+
+
+def run_step(
+    engine: TransferEngine, cache_context: BaseCacheContext, step: TransferStep
+) -> None:
+    """Run one step with its engine's context.
+
+    Args:
+        engine: The engine of the step's objects.
+        cache_context: The transfer's cache context.
+        step: The step.
+
+    Raises:
+        ValueError: If an object and its region differ in size.
+        NotImplementedError: If an object is owned by a peer.
+        RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
+            queued on return.
+    """
+    context = get_dma_context(cache_context, engine)
+    contexts = current_dma_contexts()
+    if contexts is not None:
+        contexts.get(engine, lambda: context).run_step(step)
+        return
+    context.run_step(step)
+    queued: list[bool] = []
+    context.flush(queued.append)
+    if queued != [True]:
+        raise RuntimeError(
+            "This step's kernels are not queued when its transfer returns: "
+            "call the transfer inside retrieve_dma_contexts()"
+        )
 
 
 def split_into_runs(
