@@ -28,6 +28,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.config import ShadowL1ManagerConfig
 from lmcache.v1.distributed.l1_manager import ShadowL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2Adapter,
     GdrPeerL2AdapterConfig,
@@ -449,12 +450,13 @@ def _shadow_controller(
     shadow: ShadowL1Manager,
     adapters: list[GdrPeerL2Adapter],
 ) -> PrefetchController:
+    l2_adapters: list[L2AdapterInterface] = list(adapters)
     return PrefetchController(
         l1_managers=[shadow],
         l1_manager_descriptors=[
             L1ManagerDescriptor(index=shadow.l1_manager_id, config=shadow.config)
         ],
-        l2_adapters=adapters,
+        l2_adapters=l2_adapters,
         adapter_descriptors=[
             L2AdapterDescriptor(index=i, config=adapter._config)
             for i, adapter in enumerate(adapters)
