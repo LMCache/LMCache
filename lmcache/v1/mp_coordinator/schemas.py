@@ -688,20 +688,24 @@ class DirectoryListResponse(BaseModel):
 
 
 class DirectoryChunkPlacement(BaseModel):
-    """A place holding some of a listed chunk's keys. A chunk's keys may be
-    spread over several places, such as each node holding its own ranks'
-    shares, so a place need not hold the whole chunk.
+    """A place holding some of a listed chunk's keys at one world size. A
+    chunk's keys may be spread over several places, such as each node
+    holding its own ranks' shares, so a place need not hold the whole chunk.
 
     Attributes:
         instance_id: The emitter that reported the placement.
         tier: Tier the bytes live on (``l1`` or ``l2``).
         backend: Backend within the tier.
+        world_size: World size of the keys held here: the setup the
+            instance stored them for, and so the ``world_size`` a prefetch
+            of the chunk on it uses.
         shared: ``True`` when the backend is a fleet-shared pool.
     """
 
     instance_id: str
     tier: Tier
     backend: str
+    world_size: int
     shared: bool = False
 
 
@@ -714,9 +718,9 @@ class DirectoryChunkInfo(BaseModel):
         model_name: Model the chunk was stored for.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the chunk was stored.
-        world_sizes: The world sizes the chunk is stored at, ascending.
         placements: Each place any of its keys is held that matched the
-            listing filters, once per instance, tier and backend.
+            listing filters, once per instance, tier, backend and world
+            size.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
             keys -- roughly how often the chunk was read in its busiest
@@ -731,7 +735,6 @@ class DirectoryChunkInfo(BaseModel):
     model_name: str
     cache_salt: str = ""
     tags: dict[str, str] = Field(default_factory=dict)
-    world_sizes: list[int] = Field(default_factory=list)
     placements: list[DirectoryChunkPlacement] = Field(default_factory=list)
     num_tokens: int = 0
     access_count: int = 0

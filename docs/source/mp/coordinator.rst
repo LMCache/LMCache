@@ -1105,12 +1105,19 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
           "model_name": "meta-llama/Llama-3.1-8B-Instruct",
           "cache_salt": "",
           "tags": {},
-          "world_sizes": [1, 2],
           "placements": [
             {
               "instance_id": "server-1",
               "tier": "l1",
               "backend": "dram",
+              "world_size": 1,
+              "shared": false
+            },
+            {
+              "instance_id": "server-2",
+              "tier": "l1",
+              "backend": "dram",
+              "world_size": 2,
               "shared": false
             }
           ],
@@ -1122,10 +1129,12 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
 
 ``total`` counts every chunk with at least one placement matching the filters,
 and ``chunks`` is the requested page; a page holds whole chunks, so a chunk's
-keys are never split across pages. ``world_sizes`` are the world sizes the
-chunk is stored at. ``placements`` lists each place any of the chunk's keys is
-held, once per instance, tier and backend, counting only **matching**
-placements. A chunk's keys may be spread over several places -- with tensor
+keys are never split across pages. ``placements`` lists each place any of the
+chunk's keys is held, once per instance, tier, backend and world size, counting
+only **matching** placements. A placement's ``world_size`` is the setup that
+instance stored the keys for, so it is the ``world_size`` a prefetch of the
+chunk on that instance uses (or the one a prefetch without ``world_size``
+infers). A chunk's keys may be spread over several places -- with tensor
 parallelism across nodes, each node holds its own ranks' shares -- so a listed
 place need not hold the whole chunk; ``POST /directory/lookup`` with the hash
 gives each key's placements. ``num_tokens`` is as for

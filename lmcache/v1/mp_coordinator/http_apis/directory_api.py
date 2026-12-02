@@ -339,28 +339,32 @@ def _chunk_info(
         access_counts: Each key's access count, in ``chunk`` order.
 
     Returns:
-        The row: the chunk's identity from its first key, the world sizes
-        its keys pack, each place any of them is held once (first-seen
-        order), and the highest access count. Counts are not added, since
+        The row: the chunk's identity from its first key, each place and
+        world size any of its keys is held at once (first-seen order), and
+        the highest access count. Counts are not added, since
         one read reaches every rank's key.
     """
     first = next(iter(chunk))
     # ``shared`` belongs to the backend, so one place reports one value.
-    places: dict[tuple[str, Tier, str], bool] = {}
-    for placements in chunk.values():
+    places: dict[tuple[str, Tier, str, int], bool] = {}
+    for key, placements in chunk.items():
+        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
         for p in placements:
-            places.setdefault((p.instance_id, p.tier, p.backend), p.shared)
+            places.setdefault((p.instance_id, p.tier, p.backend, world_size), p.shared)
     return DirectoryChunkInfo(
         chunk_hash_hex=first.chunk_hash.hex(),
         model_name=first.model_name,
         cache_salt=first.cache_salt,
         tags=dict(first.identity.tags),
-        world_sizes=sorted({ObjectKey.WorldSizeFromKVRank(k.kv_rank) for k in chunk}),
         placements=[
             DirectoryChunkPlacement(
-                instance_id=instance, tier=tier, backend=backend, shared=shared
+                instance_id=instance,
+                tier=tier,
+                backend=backend,
+                world_size=world_size,
+                shared=shared,
             )
-            for (instance, tier, backend), shared in places.items()
+            for (instance, tier, backend, world_size), shared in places.items()
         ],
         num_tokens=num_tokens,
         access_count=max(access_counts),

@@ -269,11 +269,12 @@ ranks/groups; fetch content via `/directory/lookup` for exactly the keys
 that need it).
 - `GET /directory/chunks` — the same listing one row per chunk
 (`list_chunks`): keys sharing a chunk hash, model, cache salt and tags,
-whatever their rank, object group or world size. Each row carries the
-world sizes stored, each instance/tier/backend holding any of its keys
-(once each; a chunk's keys may be spread, e.g. each node holding its own
-ranks, so a place need not hold the whole chunk -- per-key detail is
-`/directory/lookup`'s), `num_tokens`, and the highest
+whatever their rank, object group or world size. Each row carries each
+instance/tier/backend holding any of its keys, once per world size held
+there (a chunk's keys may be spread, e.g. each node holding its own ranks,
+so a place need not hold the whole chunk -- per-key detail is
+`/directory/lookup`'s; the world size is the one a prefetch of the chunk
+on that instance uses), `num_tokens`, and the highest
 `access_count` of its keys -- a heuristic for how often the chunk was
 read in its busiest setup. Keys are counted apart and can differ: other
 world sizes serve other requests, a windowed group skips out-of-window

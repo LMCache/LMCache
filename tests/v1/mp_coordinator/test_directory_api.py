@@ -463,10 +463,12 @@ def _stored_at_two_world_sizes() -> list[dict]:
 
 def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
     """A chunk's keys on every rank, object group and world size are one
-    row, listing each place any of them is held once -- keys of one chunk
-    may sit in different places, such as each node's ranks; the same hash
-    for another tenant is another chunk. The row's hash and world sizes
-    name every copy in the chunk-hash form, one request per world size."""
+    row, listing each place any of them is held once per world size --
+    keys of one chunk may sit in different places, such as each node's
+    ranks; the same hash for another tenant is another chunk. A placement's
+    world size says which setup an instance can prefetch the chunk at, and
+    the row's hash and those world sizes name every copy in the chunk-hash
+    form, one request per world size."""
     with _client() as client:
         _post_events(client, _stored_at_two_world_sizes())
 
@@ -478,22 +480,22 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
         aa = rows[("aa", "")]
         assert aa["model_name"] == MODEL
         assert aa["tags"] == {}
-        assert aa["world_sizes"] == [1, 2]
         assert aa["num_tokens"] == 2
         places = {
-            (p["instance_id"], p["tier"], p["backend"], p["shared"])
+            (p["instance_id"], p["tier"], p["backend"], p["world_size"], p["shared"])
             for p in aa["placements"]
         }
-        assert len(aa["placements"]) == len(places) == 3
+        assert len(aa["placements"]) == len(places) == 4
         assert places == {
-            ("node-a", "l1", "dram", False),
-            ("node-a", "l2", "fs", False),
-            ("node-b", "l1", "dram", False),
+            ("node-a", "l1", "dram", 1, False),
+            ("node-a", "l1", "dram", 2, False),
+            ("node-a", "l2", "fs", 1, False),
+            ("node-b", "l1", "dram", 2, False),
         }
-        assert all(len(p) == 4 for p in aa["placements"])
+        assert all(len(p) == 5 for p in aa["placements"])
         copies = [
             result
-            for world_size in aa["world_sizes"]
+            for world_size in sorted({p["world_size"] for p in aa["placements"]})
             for result in client.post(
                 "/directory/lookup",
                 json={
@@ -515,8 +517,10 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
         l2 = client.get("/directory/chunks", params={"tier": "l2"}).json()
         assert l2["total"] == 1
         [row] = l2["chunks"]
-        assert (row["chunk_hash_hex"], row["world_sizes"]) == ("aa", [1])
-        assert [p["backend"] for p in row["placements"]] == ["fs"]
+        assert row["chunk_hash_hex"] == "aa"
+        assert [(p["backend"], p["world_size"]) for p in row["placements"]] == [
+            ("fs", 1)
+        ]
 
         pages = [
             client.get("/directory/chunks", params={"offset": i, "limit": 1}).json()
@@ -526,7 +530,7 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
         assert [len(page["chunks"]) for page in pages] == [1, 1, 1]
         first = pages[0]["chunks"][0]
         assert (first["chunk_hash_hex"], first["cache_salt"]) == ("aa", "")
-        assert len(first["placements"]) == 3
+        assert len(first["placements"]) == 4
         assert client.get("/directory/chunks", params={"limit": 0}).status_code == 422
 
 
