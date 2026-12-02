@@ -221,7 +221,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                         response = next(stream)
                     except StopIteration:
                         break
-                    put(response)
+                    put(registered.response_encoder(response))
             except Exception as exc:
                 put(exc)
             finally:
@@ -237,7 +237,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                         exc_info=item,
                     )
                     break
-                yield registered.response_encoder(item)
+                yield item
                 credits.release()
         finally:
             done.set()
