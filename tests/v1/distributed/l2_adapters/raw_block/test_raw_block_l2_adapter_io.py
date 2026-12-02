@@ -38,7 +38,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block import (  # noqa: E402
     RawBlockKeySpec,
     RawBlockPutManyResult,
 )
-from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (  # noqa: E402
+from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (  # noqa: E402
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
@@ -223,7 +223,7 @@ def _make_fdp_adapter(
 ) -> RawBlockL2Adapter:
     fake_core.meta_checkpoint_placement_id = config.meta_checkpoint_placement_id
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter.RawBlockCore",
         return_value=fake_core,
     ):
         return RawBlockL2Adapter(config)
@@ -259,7 +259,7 @@ def _make_fixed_buffer_adapter(
     l1_memory_desc: L1MemoryDesc | None,
 ) -> RawBlockL2Adapter:
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter.RawBlockCore",
         return_value=fake_core,
     ):
         return RawBlockL2Adapter(config, l1_memory_desc)
@@ -361,7 +361,7 @@ def test_raw_block_adapter_falls_back_when_fixed_buffer_registration_fails() -> 
     )
 
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.logger.warning"
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter.logger.warning"
     ) as warning:
         adapter = _make_fixed_buffer_adapter(
             fake_core,
@@ -407,7 +407,7 @@ def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
         fake_core.worker_failure = "io_uring worker submission failed: test error"
         keys = [make_object_key(700), make_object_key(701)]
         with patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter."
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
             "ThreadPoolExecutor.submit",
             side_effect=AssertionError("failed worker must not queue work"),
         ):
@@ -742,7 +742,8 @@ def test_raw_block_fdp_store_falls_back_when_bucket_ids_are_exhausted() -> None:
     adapter = _make_fdp_adapter(fake_core, _make_fdp_config())
     try:
         with patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.logger.warning"
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
+            "logger.warning"
         ) as warning:
             keys = [
                 make_object_key(1, cache_salt="rag:app1"),
@@ -814,7 +815,7 @@ def test_raw_block_fdp_cache_salt_rank_separates_ranks_within_bucket() -> None:
     fake_core = _FakeFdpCore(status=[(0, 10), (1, 11), (7, 17), (9, 19)])
     config = _make_fdp_config(data_placement_policy="cache_salt_rank")
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter."
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
         "_detect_node_gpu_count",
         return_value=2,
     ):
@@ -850,7 +851,7 @@ def test_raw_block_fdp_cache_salt_rank_uses_local_rank_from_kv_rank() -> None:
     fake_core = _FakeFdpCore(status=[(0, 10), (1, 11), (7, 17), (9, 19)])
     config = _make_fdp_config(data_placement_policy="cache_salt_rank")
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter."
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
         "_detect_node_gpu_count",
         return_value=2,
     ):
@@ -901,14 +902,15 @@ def test_raw_block_fdp_cache_salt_rank_zero_quota_falls_back_for_new_bucket() ->
     fake_core = _FakeFdpCore(status=[(0, 10), (1, 11), (7, 17)])
     config = _make_fdp_config(data_placement_policy="cache_salt_rank")
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter."
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
         "_detect_node_gpu_count",
         return_value=0,
     ):
         adapter = _make_fdp_adapter(fake_core, config)
     try:
         with patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.logger.warning"
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
+            "logger.warning"
         ) as warning:
             keys = [make_object_key(1, cache_salt="rag:app1", kv_rank=0)]
             objects: list[Any] = [make_memory_obj(b"\x01")]
@@ -934,14 +936,15 @@ def test_raw_block_fdp_cache_salt_rank_enforces_gpu_count_bucket_quota() -> None
     fake_core = _FakeFdpCore(status=[(0, 10), (1, 11), (7, 17), (9, 19)])
     config = _make_fdp_config(data_placement_policy="cache_salt_rank")
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter."
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
         "_detect_node_gpu_count",
         return_value=2,
     ):
         adapter = _make_fdp_adapter(fake_core, config)
     try:
         with patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.logger.warning"
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
+            "logger.warning"
         ) as warning:
             keys = [
                 make_object_key(1, cache_salt="rag:app1", kv_rank=0),
@@ -970,14 +973,15 @@ def test_raw_block_fdp_cache_salt_rank_falls_back_when_ids_exhausted() -> None:
     fake_core = _FakeFdpCore(status=[(0, 10), (1, 11), (7, 17)])
     config = _make_fdp_config(data_placement_policy="cache_salt_rank")
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter."
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
         "_detect_node_gpu_count",
         return_value=2,
     ):
         adapter = _make_fdp_adapter(fake_core, config)
     try:
         with patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.logger.warning"
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
+            "logger.warning"
         ) as warning:
             keys = [
                 make_object_key(1, cache_salt="rag:app1", kv_rank=0),
@@ -1017,7 +1021,7 @@ def test_raw_block_fdp_status_preserves_configured_id_order() -> None:
 
 def test_raw_block_fdp_rejects_user_placement_id_zero() -> None:
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.logger.warning"
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter.logger.warning"
     ) as warning:
         with pytest.raises(ValueError, match="must not contain 0"):
             _make_fdp_config(placement_ids=[0, 1])

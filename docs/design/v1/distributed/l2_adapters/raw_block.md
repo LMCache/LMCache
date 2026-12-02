@@ -251,7 +251,7 @@ while the MP adapter uses the core's full-bitmap lookup/load API.
 
 ## References
 
-- Implementation: `lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py`
+- Implementation: `lmcache/v1/distributed/l2_adapters/raw_block_native_l2_adapter.py`
 - Shared core: `lmcache/v1/distributed/l2_adapters/raw_block/core.py`
 - I/O engine: `lmcache/v1/distributed/l2_adapters/raw_block/io_engine.py`
 - User docs: `docs/source/mp/l2_storage/raw_block.rst`

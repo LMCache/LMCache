@@ -31,7 +31,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
     PosixBlockIO,
     RawBlockIOConfig,
 )
-from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
@@ -211,7 +211,7 @@ def test_raw_block_l2_adapter_buffered_iouring_accepts_unaligned_l1() -> None:
     config = RawBlockL2AdapterConfig.from_dict(_config_dict(io_engine="io_uring"))
     descriptor = L1MemoryDesc(ptr=0x4000, size=8192, align_bytes=1024)
     with patch(
-        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+        "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter.RawBlockCore",
         autospec=True,
     ) as core_cls:
         core_cls.return_value.report_status.return_value = {"usable_capacity_bytes": 0}
@@ -729,7 +729,8 @@ def test_raw_block_l2_adapter_uecc_preserves_healthy_slots(
         patch.object(IoUringBlockIO, "validate_uring_cmd_device"),
         patch.object(raw_block_core, "make_raw_block_io", make_engine),
         patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
+            "RawBlockCore",
             side_effect=open_core,
         ),
     ):
