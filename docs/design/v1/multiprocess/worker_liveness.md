@@ -149,9 +149,11 @@ defers GPU KV registration until its startup-ready callback and starts the
 heartbeat after successful registration, before accepting requests. Older vLLM
 warns, registers immediately, and retains lazy heartbeat startup on the first
 cache operation.
-SGLang starts on the first cache operation, while ATOM starts after successful
-KV-cache registration. The registration grace still covers clients that start
-heartbeats lazily and interrupted registration/ACK exchanges. Each adapter starts
+SGLang and ATOM start after successful KV-cache registration. SGLang constructs
+its connector after model warmup and final KV sizing, so no first cache operation
+is required to keep an idle worker live. The registration grace still covers
+clients that start heartbeats lazily and interrupted registration/ACK exchanges.
+Each adapter starts
 its heartbeat healthy, so initial work is not gated.
 A live worker then pings every interval, refreshing its server-side `last_seen`,
 so it is never reaped while alive. The recover callback re-registers after an
