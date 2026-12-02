@@ -60,7 +60,7 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     P2PL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block import RawBlockCore, encode_object_key
-from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
@@ -640,7 +640,8 @@ class TestRawBlockWorkerFailure:
             num_load_workers=1,
         )
         with patch(
-            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+            "lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter."
+            "RawBlockCore",
             autospec=RawBlockCore,
         ) as core_cls:
             core = core_cls.return_value
