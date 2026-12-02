@@ -165,7 +165,9 @@ HIXL on Ascend
 Enable P2P with ``--p2p-advertise-url`` and select
 ``--p2p-transfer-engine hixl``. This backend provides READ and WRITE
 transfers using CANN's official ``hixl`` and ``acl`` Python packages.
-These packages are loaded when the HIXL context is created.
+Use CANN 9.2.0 or a later stable release that supplies these packages;
+see :doc:`/platform/devices/npu/p2p` for version details and environment
+checks. These packages are loaded when the HIXL context is created.
 
 Each MP server using this backend selects one logical NPU and registers
 its single local DRAM L1 buffer. Set ``LMCACHE_HIXL_ENGINE_ID`` to a unique,

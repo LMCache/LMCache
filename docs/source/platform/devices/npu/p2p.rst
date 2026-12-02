@@ -36,15 +36,24 @@ On both nodes:
   Rebuild LMCache after changing its native sources; changing Python source
   paths alone does not update ``npu_ops``. Follow :doc:`lmcache_driven` for
   any LMCache-Ascend plugin patches needed by the inference deployment.
-* For native HIXL, use the official ``hixl`` and ``acl`` Python packages
-  supplied by the target CANN installation. Load that installation's
-  environment script and ensure both packages and their matching shared
-  libraries are visible to the Python interpreter running LMCache.
-  Reference environment: CANN 9.2.1 with ``hixl`` package version ``0.0.1``.
+* For native HIXL, use CANN 9.2.0 or later stable releases with the official
+  ``hixl`` and ``acl`` Python packages supplied by that installation. The
+  direct ``hixl.Hixl`` binding first appeared in ``9.2.0-beta.2``; see the
+  `upstream Python binding addition
+  <https://github.com/hicann/hixl/commit/a5dd1de0a30a0ebbe7e90b84fa9a9bb6c8929477>`_
+  and the `9.2.0-beta.2 Python build configuration
+  <https://github.com/hicann/hixl/blob/v9.2.0-beta.2/src/python/CMakeLists.txt>`_.
+  Load the CANN environment script and ensure both packages and their
+  matching shared libraries are visible to the Python interpreter running
+  LMCache. Package availability was confirmed in CANN 9.2.1 with ``hixl``
+  package version ``0.0.1``. This Python package version is independent of
+  the CANN version; package availability alone does not validate transfers.
 * Both the native HIXL backend and the Mooncake CS recipe select
   ``LocalCommRes`` version ``1.3``. On A2/A3, this requires CANN Toolkit
-  9.1 or later and HDK 25.5 or later. These runtime requirements do not
-  guarantee that a particular CANN installation supplies the Python packages.
+  9.1 or later and HDK 25.5 or later. These are communication-runtime
+  requirements: CANN 9.1 alone does not supply the direct ``hixl.Hixl``
+  Python binding required by the native backend. The Python package
+  requirement above does not apply to the Mooncake TE recipe.
 * Make the selected NPU devices, driver libraries and the host's
   ``/etc/hccn.conf`` available in the container. Check the selected devices'
   RoCE addresses and link health. The host IP used for listeners is distinct
