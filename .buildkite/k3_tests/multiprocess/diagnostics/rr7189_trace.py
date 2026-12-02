@@ -46,6 +46,9 @@ def schedule_trace(scheduler_class):
                 output_tokens=list(req.output_token_ids),
                 status=req.status.name,
                 block_ids=allocation,
+                blocks_to_zero=result.new_block_ids_to_zero,
+                block_copies=result.kv_cache_block_copies,
+                has_sync_kv_loads=result.has_sync_kv_loads,
             )
         return result
 
@@ -63,7 +66,8 @@ def worker_trace(runner_class):
             if PREFIX not in req_id:
                 continue
             state_index = int(batch.idx_mapping[i])
-            prompt_len = int(self.req_states.prompt_len[state_index])
+            prompt_len_state = self.req_states.prompt_len
+            prompt_len = int((prompt_len_state.np if hasattr(prompt_len_state, "np") else prompt_len_state)[state_index])
             computed = int(batch.num_computed_tokens_np[i])
             if computed > prompt_len + 1:
                 continue
@@ -81,12 +85,14 @@ def worker_trace(runner_class):
                 prefill_len=int(batch.prefill_len_np[i]),
                 last_sampled=int(self.req_states.last_sampled_tokens[state_index, 0]),
                 is_prefilling=bool(batch.is_prefilling_np[i]),
+                computed_device=int((self.req_states.num_computed_tokens.gpu if hasattr(self.req_states.num_computed_tokens, "gpu") else self.req_states.num_computed_tokens)[state_index]),
             )
         return batch
 
     def sample(self, hidden_states, input_batch, *args, **kwargs):
         if ACTIVE:
-            logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])
+            logits_fn = getattr(self.model_state, "compute_sample_logits", self.model.compute_logits)
+            logits = logits_fn(hidden_states[input_batch.logits_indices])
             probs = torch.log_softmax(logits.float(), dim=-1)
             for req in ACTIVE:
                 i = req["index"]

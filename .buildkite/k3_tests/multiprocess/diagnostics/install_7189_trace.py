@@ -9,6 +9,7 @@ shutil.copyfile(Path(__file__).with_name("rr7189_trace.py"), root / "v1" / "rr71
 files = [
     ("v1/core/sched/scheduler.py", "Scheduler", "schedule_trace"),
     ("v1/worker/cpu/standalone_model_runner.py", "StandaloneCPUModelRunner", "worker_trace"),
+    ("v1/worker/cpu/model_runner.py", "CPUModelRunner", "worker_trace"),
     ("v1/attention/backends/cpu_attn.py", "CPUAttentionBackendImpl", "attention_trace"),
 ]
 for name, cls, hook in files:
