@@ -38,6 +38,7 @@ def completion(label):
             "/v1/completions",
             {
                 "model": MODEL,
+                "request_id": f"rr7189-{label}",
                 "prompt": PROMPT,
                 "max_tokens": 8,
                 "temperature": 0,
@@ -151,6 +152,11 @@ if TRACK == "native":
         "generation_diverged": divergence(pair),
     }
     save("native", pair)
+elif TRACK == "sync":
+    request(PORT, "/reset_prefix_cache?reset_external=true", {})
+    pair = lmcache_pair("sync")
+    pair["comparison"]["generation_diverged"] = divergence(pair)
+    save("sync", pair)
 else:
     pair = lmcache_pair("lmcache")
     pair["comparison"]["generation_diverged"] = divergence(pair)

@@ -431,6 +431,9 @@ print(json.dumps({
   elif [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
     cache_args+=(--enable-prompt-tokens-details)
   fi
+  if [[ "${1:-}" == sync ]]; then
+    cache_args+=(--no-async-scheduling)
+  fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
   PYTHONFAULTHANDLER=1 vllm serve "${VLLM_MODEL_ID}" \
@@ -716,6 +719,7 @@ fi
 export VLLM_DEVICE=cpu
 export VLLM_TARGET_DEVICE=cpu
 if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+  python3 "$RR_7189_SCRIPTS/install_7189_trace.py"
   phase2_log="$VLLM_LOG"
   VLLM_LOG="$RR_7189_DIR/native-vllm.log"
   start_vllm native
@@ -998,6 +1002,15 @@ if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
     bash "$MP_SCRIPTS/workloads/vllm/fault-tolerance.sh"
   RR_SERVER_STOPPED=1 bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
   LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
+  if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
+    stop_vllm
+    phase2_log="$VLLM_LOG"
+    VLLM_LOG="$RR_7189_DIR/sync-vllm.log"
+    start_vllm sync
+    python3 "$RR_7189_SCRIPTS/7189_probe.py" sync "$VLLM_PORT" "$MODEL" "$LMCACHE_HTTP_PORT"
+    stop_vllm
+    VLLM_LOG="$phase2_log"
+  fi
   echo "✅ Shared fault tolerance and restart recovery passed"
 fi
 
