@@ -138,6 +138,15 @@ class TestPutQuota:
         assert resp.status_code == 400
         assert "finite" in resp.json()["error"]
 
+    def test_limit_too_large_for_bytes_is_400(self, client):
+        """A finite ``limit_gb`` whose byte count overflows a float would
+        reach ``int(inf)`` and raise a 500; reject it cleanly instead."""
+        c, engine, _ = client
+        resp = c.put("/quota/alice", json={"limit_gb": 1e300})
+        assert resp.status_code == 400
+        assert "too large" in resp.json()["error"]
+        assert not engine.storage_manager.quota_manager.has_quota("alice")
+
     def test_zero_limit_is_accepted(self, client):
         """Zero is a valid limit — it registers the salt but evaluates
         to ``0`` bytes (same effective behavior as no entry, but the

@@ -104,9 +104,17 @@ async def set_quota(cache_salt: str, request: Request) -> Any:
             content={"error": "limit_gb must be non-negative"},
         )
 
+    limit_bytes = limit_gb * (1024**3)
+    if not math.isfinite(limit_bytes):
+        # A finite ``limit_gb`` can still overflow to ``inf`` here.
+        return JSONResponse(
+            status_code=400,
+            content={"error": "limit_gb is too large"},
+        )
+
     salt = _unescape_salt(cache_salt)
     try:
-        sm.quota_manager.set_quota(salt, int(limit_gb * (1024**3)))
+        sm.quota_manager.set_quota(salt, int(limit_bytes))
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
     return {
