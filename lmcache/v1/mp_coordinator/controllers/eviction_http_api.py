@@ -54,7 +54,10 @@ from lmcache.v1.mp_coordinator.utils.http import instance_url
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
 
 if TYPE_CHECKING:
@@ -566,11 +569,10 @@ def _resolve_request_keys(
         keys = [encoded.to_object_key() for encoded in body.keys]
         return keys, len({key.chunk_hash for key in keys})
     try:
-        return resolve_object_keys(
-            token_hasher,
+        return resolve_chunk_object_keys(
+            hash_token_ids(token_hasher, body.token_ids),
             body.model_name,
             body.world_size,
-            body.token_ids,
             body.cache_salt,
             tags=body.tags,
         )
