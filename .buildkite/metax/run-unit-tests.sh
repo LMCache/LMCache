@@ -15,7 +15,7 @@ pytest --maxfail=1 --cov=lmcache \
     --cov-report term --cov-report=html:coverage-test \
     --cov-report=xml:coverage-test.xml --html=durations/test.html \
     --ignore=tests/skipped \
-    --deselect="tests/v1/distributed/serde/test_turboquant.py::test_turboquant_direct_roundtrip_cuda[turboquant_k8v4-2.6-0.95]" \
+    --deselect="tests/v1/distributed/serde/test_turboquant.py::test_turboquant_direct_roundtrip_cuda[turboquant_k8v4-" \
     --ignore=tests/v1/mp_coordinator/test_instances_usage_e2e.py \
     --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper.py \
     --ignore=tests/v1/platform/devices/cuda/test_timeline_semaphore_event_ipc.py \
@@ -39,8 +39,7 @@ pytest --maxfail=1 --cov=lmcache \
 #   backend does not support the FP8 type conversion this one preset needs
 #   (tl.float8e4b15 / tl.float8e4nv) -- confirmed via
 #   triton.compiler.errors.CompilationError, reproducible in isolation. The
-#   other 3 parametrizations of the same test function pass; only this one
-#   preset is affected.
+#   other three presets use supported conversions.
 # - test_instances_usage_e2e.py (all cases): not a MACA issue -- all 7 cases
 #   pass individually. They fail only when run immediately after the
 #   GPU-heavy tests earlier in this suite, on this single-GPU CI host: a
