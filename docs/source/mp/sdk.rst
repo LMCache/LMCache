@@ -103,10 +103,9 @@ transfer in fewer batches.
 Query tensors are treated as sliding window type, controlled via 
 ``"lmcache.mp.q.sw_size_tokens"``. To keep only the most recent query tensors, set
 ``"lmcache.mp.q.sw_size_tokens"`` to a sliding-window size in tokens. It must be
-a positive multiple of the Q ring block size. The SDK then reads only the last
-``ceil(sw_size_tokens / chunk_size)`` chunks (only the last ``sw_size_tokens``
-tokens if the window is shorter than one chunk). The default, ``-1``, keeps and
-transfers all query tensors.
+a positive multiple of the Q ring block size, and at least one LMCache chunk for
+the SDK, which reads only the last ``ceil(sw_size_tokens / chunk_size)`` chunks.
+The default, ``-1``, keeps and transfers all query tensors.
 
 Example:
 

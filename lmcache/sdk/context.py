@@ -59,28 +59,11 @@ def _attention_kernel_block_size(
     head_dim: int,
     mp_conf: Mapping[str, Any],
 ) -> int:
-    """Return a hybrid model's attention kernel page size.
-
-    vLLM may register each attention block as one synthetic head but page it
-    at a smaller sub-page.
-
-    Args:
-        group: The attention kernel group from ``/status``.
-        num_kv_heads: KV heads per worker.
-        head_dim: Head size.
-        mp_conf: The server's ``/config`` ``mp`` section, which may set
-            ``sdk.kernel_block_size``.
-
-    Returns:
-        The kernel page size, ``tokens_per_block`` if not sub-paged.
-
-    Raises:
-        LMCacheSDKError: If the layout or heads are unexpected, or the pages
-            are sub-paged without a valid ``sdk.kernel_block_size``.
-    """
+    """Return a hybrid model's attention kernel page size: ``tokens_per_block``,
+    or the server's ``sdk.kernel_block_size`` if vLLM registers each block as
+    one synthetic head but pages it at a smaller sub-page."""
     tokens_per_block = int(group["tokens_per_block"])
-    labels = str(group["engine_kv_shape"]).partition("[")[2].rstrip("] ").split(",")
-    if [label.strip() for label in labels] != ["NB", "2", "BS", "NH", "HS"]:
+    if group["engine_kv_format"] != "NL_X_NB_TWO_BS_NH_HS":
         raise LMCacheSDKError(
             f"attention group {group['kernel_group_idx']} has format "
             f"{group['engine_kv_shape']}; the hybrid path supports "
@@ -96,24 +79,18 @@ def _attention_kernel_block_size(
             f"x {width}, matching neither the model's {num_kv_heads} x {head_dim} "
             f"nor a sub-paged 1 x {num_kv_heads * head_dim}"
         )
-    plugin_config = mp_conf.get("runtime_plugin_config")
-    extra = (
-        plugin_config.get("extra_config") if isinstance(plugin_config, dict) else None
-    )
-    override = extra.get("sdk.kernel_block_size", 0) if isinstance(extra, dict) else 0
-    if isinstance(override, bool) or not isinstance(override, int):
+    extra = (mp_conf.get("runtime_plugin_config") or {}).get("extra_config") or {}
+    override = extra.get("sdk.kernel_block_size")
+    if (
+        not isinstance(override, int)
+        or not 0 < override < tokens_per_block
+        or tokens_per_block % override
+    ):
         raise LMCacheSDKError(
-            f"server sdk.kernel_block_size={override!r} must be an integer"
-        )
-    if not override:
-        raise LMCacheSDKError(
-            "the attention pages are sub-paged. Set the server's "
+            "the attention pages are sub-paged: set the server's "
+            f"sdk.kernel_block_size (now {override!r}) to a proper divisor of "
+            f"{tokens_per_block}, e.g. "
             "--runtime-plugin-config '{\"sdk.kernel_block_size\": 32}'"
-        )
-    if override >= tokens_per_block or tokens_per_block % override:
-        raise LMCacheSDKError(
-            f"sdk.kernel_block_size={override} must be a proper divisor of the "
-            f"sub-paged block size {tokens_per_block}"
         )
     return override
 
@@ -304,7 +281,6 @@ class LMCacheSDKContext:
                     f"no registered {self._kind.name} layout for {self._model_name!r}."
                 )
             kernel_groups = layout.get("kernel_groups", [])
-            # Q only supports full attention, KV supports all types
             is_kv = self._kind is LMCacheSDKCacheKind.KV
             if not kernel_groups or (len(kernel_groups) != 1 and not is_kv):
                 raise LMCacheSDKError(
@@ -328,19 +304,17 @@ class LMCacheSDKContext:
         KV objects follow the engine's KV registration and can be stored. The
         query ring's objects follow its own registration and are read-only.
         The object layout comes from qstore's ``object_layouts`` report (the
-        server's layout registry). A hybrid model's KV also has one recurrent
-        object group (``--separate-object-groups``), last chunk holds the state
-        at the end of a range, and the attention may be sub-paged (see
-        `_attention_kernel_block_size`).
+        server's layout registry). A hybrid model's KV also has a recurrent
+        object group (``--separate-object-groups``).
 
         Args:
             kernel_groups: The registration's kernel groups, from ``/status``.
 
         Raises:
             LMCacheSDKError: If the server does not report the model's object
-                layout, the layout is not a single attention object (full
-                attention for KV), is compressed or not chunk-aligned, the
-                engine runs with TP > 1, or no Q ring is registered.
+                layout, the layout is not a single full-attention object, is
+                compressed or not chunk-aligned, KV runs with TP > 1, or no Q
+                ring is registered.
         """
         is_kv = self._kind is LMCacheSDKCacheKind.KV
         object_groups = next(
@@ -358,29 +332,9 @@ class LMCacheSDKContext:
                 f"{self._model_name!r}; SDK mode needs the qstore module's "
                 "object_layouts in /status"
             )
-        for kernel_group in kernel_groups:
-            tokens_per_block = int(kernel_group["tokens_per_block"])
-            if int(kernel_group["slots_per_block"]) != tokens_per_block:
-                raise LMCacheSDKError(
-                    "the kernel group is compressed (slots_per_block != "
-                    "tokens_per_block), which SDK mode does not decode"
-                )
-            if self._chunk_size % tokens_per_block:
-                raise LMCacheSDKError(
-                    f"chunk_size {self._chunk_size} is not a multiple of "
-                    f"tokens_per_block {tokens_per_block}"
-                )
-        if self._world_size != 1:
-            raise LMCacheSDKError(
-                f"SDK mode supports TP 1 only, the engine runs "
-                f"world_size={self._world_size}"
-            )
         # A hybrid model's KV has one more object group: its recurrent state.
-        recurrent = (
-            [g for g in object_groups if g["kind"] == "recurrent"]
-            if is_kv and len(object_groups) == 2
-            else []
-        )
+        hybrid = is_kv and len(object_groups) == 2
+        recurrent = [g for g in object_groups if hybrid and g["kind"] == "recurrent"]
         others = [g for g in object_groups if g not in recurrent]
         if len(others) != 1:
             raise LMCacheSDKError(
@@ -389,6 +343,27 @@ class LMCacheSDKContext:
                 "models' KV (full attn and one linear attn/Mamba group)."
             )
         (og,) = others
+        # The attention group's kernel group (a hybrid model has two).
+        kernel_group = kernel_groups[0]
+        for group in kernel_groups:
+            if int(group.get("object_group_idx", 0)) == int(og["object_group_idx"]):
+                kernel_group = group
+        tokens_per_block = int(kernel_group["tokens_per_block"])
+        if int(kernel_group["slots_per_block"]) != tokens_per_block:
+            raise LMCacheSDKError(
+                "the kernel group is compressed (slots_per_block != "
+                "tokens_per_block), which SDK mode does not decode"
+            )
+        if self._chunk_size % tokens_per_block:
+            raise LMCacheSDKError(
+                f"chunk_size {self._chunk_size} is not a multiple of "
+                f"tokens_per_block {tokens_per_block}"
+            )
+        if self._world_size != 1:
+            raise LMCacheSDKError(
+                f"SDK mode supports TP 1 only, the engine runs "
+                f"world_size={self._world_size}"
+            )
         window = int(og["num_chunks_in_sw"])
         # KV must be every chunk. Query ring may be a sliding window
         if og["kind"] != "attention" or window == 0 or (is_kv and window > 0):
@@ -404,7 +379,7 @@ class LMCacheSDKContext:
                 f"{len(og['chunk_object_shapes'])} tensors; expected one (a "
                 "hybrid model needs the server's --separate-object-groups)"
             )
-        tokens_per_block = kernel_block_size = 0
+        kernel_block_size = 0
         state_layouts: list[SDKObjectLayout] = []
         for group in recurrent:
             if int(group["num_chunks_in_sw"]) != 1:
@@ -424,21 +399,8 @@ class LMCacheSDKContext:
                     strict=True,
                 )
             ]
-            attention_group = None
-            for kernel_group in kernel_groups:
-                if int(kernel_group.get("object_group_idx", 0)) == int(
-                    og["object_group_idx"]
-                ):
-                    attention_group = kernel_group
-                    break
-            if attention_group is None:
-                raise LMCacheSDKError(
-                    f"no kernel group belongs to attention object group "
-                    f"{og['object_group_idx']}"
-                )
-            tokens_per_block = int(attention_group["tokens_per_block"])
             kernel_block_size = _attention_kernel_block_size(
-                attention_group,
+                kernel_group,
                 *_model_kv_heads(
                     self._kind.base_model_name(self._model_name), self._world_size
                 ),
@@ -450,7 +412,7 @@ class LMCacheSDKContext:
             dtype=getattr(
                 torch, str(og["chunk_object_dtypes"][0]).replace("torch.", "")
             ),
-            tokens_per_block=tokens_per_block,
+            tokens_per_block=tokens_per_block if recurrent else 0,
             kernel_block_size=kernel_block_size,
         )
         ring = RingMapping(
@@ -480,35 +442,16 @@ class LMCacheSDKContext:
             layout.num_bytes,
         )
 
-    @property
-    def is_hybrid(self) -> bool:
-        """Whether the model is hybrid: a KV retrieve also returns the
-        recurrent state at its end, and a KV store needs it."""
-        return self._transfer_ctx is not None and self._transfer_ctx.has_recurrent_state
-
     def windowed_range(self, num_tokens: int) -> tuple[int, int]:
-        """Return what a retrieve of ``num_tokens`` tokens reads.
-
-        A sliding-window kind (query tensors with vLLM's
-        ``lmcache.mp.q.sw_size_tokens``) keeps only the trailing chunks
-        readable, and under a sub-chunk window only each chunk's last rows.
-
-        Args:
-            num_tokens: Tokens from the key chain's first token.
-
-        Returns:
-            ``(start, rows)``: the chunk-aligned first token read, and the
-            rows the retrieve returns from there.
-        """
+        """Return the ``(start, rows)`` a retrieve of ``num_tokens`` tokens
+        reads: every whole chunk, or only the trailing ones for a sliding-window
+        kind (query tensors with vLLM's ``lmcache.mp.q.sw_size_tokens``)."""
         chunk_size = self._chunk_size
         end = num_tokens // chunk_size * chunk_size
         start = 0
         if self._window_chunks > 0:
             start = max(0, end - self._window_chunks * chunk_size)
-        rows = chunk_size
-        if self._transfer_ctx is not None:
-            rows = self._transfer_ctx.rows_per_chunk
-        return start, (end - start) // chunk_size * rows
+        return start, end - start
 
     @property
     def chunk_size(self) -> int:
@@ -751,11 +694,14 @@ class LMCacheSDKContext:
                 the IPC key.
 
         Returns:
-            ``(tensor, state)``: the cached chunks from start_token_id up to
-            the first uncached one, as a CPU tensor ``[2, L, T, D]`` (KV; the
-            attention layers' for a hybrid model) or ``[1, L, T, D]`` (query),
-            and a hybrid model's recurrent state at its end, else None.
-            None if nothing is retrieved.
+            ``(tensor, state)``. ``tensor`` is a contiguous CPU tensor holding
+            the cached chunks from start_token_id onwards: ``[2, L, T, D]`` K
+            and V or ``[1, L, T, D]`` query rows. It stops at the first
+            uncached chunk, so it may cover fewer tokens than requested.
+            ``state`` is a hybrid model's recurrent state at the tensor's end and is
+            None for dense models.
+            None if retrieval fails, there are no tokens to retrieve, or
+            nothing is cached at start_token_id.
 
         Raises:
             LMCacheSDKError: If start_token_id is not a multiple of chunk_size,
@@ -826,7 +772,7 @@ class LMCacheSDKContext:
                     self.end_session(request_id)
                     return None
 
-                # Now transfer. Only trailing chunks for the windowed kind (Q)
+                # Now transfer
                 end = min(total_tokens, num_prefetched_tokens)
                 key = self._create_key(
                     token_ids=list(tokens[:end]),
@@ -884,23 +830,16 @@ class LMCacheSDKContext:
             cache_salt: Optional cache salt string for the store.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
-            recurrent_state: the recurrent state stored at the end of the
-                chunk-aligned ``tokens`` (from retrieve).
+            recurrent_state: Hybrid models only, and required: the recurrent
+                state at the end of the chunk-aligned ``tokens`` (from retrieve).
 
         Returns:
             True if the store operation is successful, False otherwise.
 
         Raises:
-            LMCacheSDKError: If the tokens do not match ``kv``, a hybrid store
-                has no ``recurrent_state``, or the Q ring cannot serve the
-                transfer.
+            LMCacheSDKError: If the tokens do not match ``kv``, or the Q ring
+                cannot serve the transfer.
         """
-        if self.is_hybrid != (recurrent_state is not None):
-            raise LMCacheSDKError(
-                "a hybrid model's store needs recurrent_state (the engine "
-                "cannot hit a prefix without its state), and only a hybrid "
-                "model's takes it"
-            )
         if len(tokens) != kv.shape[2]:
             raise LMCacheSDKError(
                 f"Number of tokens ({len(tokens)}) does not match KV tensor's "

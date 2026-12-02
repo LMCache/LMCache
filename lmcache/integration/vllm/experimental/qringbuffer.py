@@ -251,41 +251,18 @@ def get_tensor(
     return None
 
 
-def _is_full_attention_spec(spec: Any) -> bool:
-    """Whether ``spec`` is a full attention KV cache spec (not sliding window).
-
-    Args:
-        spec: A vLLM KV cache spec of `UniformTypeKVCacheSpecs`.
-
-    Returns:
-        True if the spec is a full attention spec, False otherwise.
-    """
-    inner = getattr(spec, "kv_cache_specs", None)
-    if isinstance(inner, dict) and inner:
-        spec = next(iter(inner.values()))
-    names = {cls.__name__ for cls in type(spec).__mro__}
-    return (
-        "FullAttentionSpec" in names
-        and "HiddenStateCacheSpec" not in names
-        and getattr(spec, "sliding_window", None) is None
-        and getattr(spec, "attention_chunk_size", None) is None
-    )
-
-
 def attention_layer_names_from_vllm(
     kv_cache_config: Any,
     kv_caches: Mapping[str, Any],
 ) -> list[str]:
-    """Return the full attention layers' names. Only full attention layers'
-    query are captured.
+    """Return the first full attention group's layer names.
 
     Args:
         kv_cache_config: vLLM ``KVCacheConfig``, or ``None``.
         kv_caches: Registered tensors keyed by layer name.
 
     Returns:
-        The group's layer names, ordered as in ``kv_caches``; every layer
-        when vLLM reports no groups.
+        Attention layer names, ordered as in ``kv_caches``.
     """
     vllm_groups = (
         getattr(kv_cache_config, "kv_cache_groups", ()) or ()
@@ -294,13 +271,27 @@ def attention_layer_names_from_vllm(
     )
     if not vllm_groups:
         return list(kv_caches.keys())
-    group = next(
-        (g for g in vllm_groups if _is_full_attention_spec(g.kv_cache_spec)), None
-    )
-    if group is None:
-        return []
-    names = set(group.layer_names)
-    return [name for name in kv_caches.keys() if name in names]
+
+    # Third Party
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    for group in vllm_groups:
+        # vLLM with vllm-project/vllm#61452 keeps per-layer specs on the group.
+        specs = getattr(group, "kv_cache_specs", None)
+        group_specs = (
+            specs.values() if isinstance(specs, dict) else [group.kv_cache_spec]
+        )
+        if any(
+            isinstance(spec, FullAttentionSpec)
+            and type(spec).__name__ != "HiddenStateCacheSpec"
+            and getattr(spec, "sliding_window", None) is None
+            and getattr(spec, "attention_chunk_size", None) is None
+            for spec in group_specs
+        ):
+            # Only the first full attention group.
+            attention_names = set(group.layer_names)
+            return [name for name in kv_caches.keys() if name in attention_names]
+    return []
 
 
 class QRingBufferCapture:
@@ -326,9 +317,8 @@ class QRingBufferCapture:
         vllm_config: "VllmConfig",
     ) -> None:
         """Allocate and register the paged-Q ring for the full-attention layers.
-        Builds the mapping between layer names and ring indices. On hybrid
-        models only one full attention group is captured (see
-        ``attention_layer_names_from_vllm``).
+        Builds the mapping between layer names and ring indices (for full attn
+        layers).
         Calls the register_q_ring method of the worker adapter to allocate the ring.
 
         Args:
@@ -391,8 +381,7 @@ class QRingBufferCapture:
             num_ring_blocks = max(1, math.ceil(max_batched / block_size) * depth)
 
         # Query tensors' sliding window in tokens (-1: no window). The SDK
-        # reads only the last ceil(sw_size_tokens / chunk_size) chunks. Under
-        # one chunk, only last sw_size_tokens tokens.
+        # reads only the last ceil(sw_size_tokens / chunk_size) chunks.
         sw_size_tokens = int(
             cfg.get_from_extra_config("lmcache.mp.q.sw_size_tokens", -1)
         )
@@ -735,11 +724,9 @@ class QRingBufferCapture:
             self._drop_request_blocks(request_id)
 
     def _op_gpu_blocks(self, op: "LMCacheMPQRequestMetadata") -> list[int] | None:
-        """The window's GPU block IDs as a flat list, or None when the op has
-        none for the captured KV cache group.
+        """The window's GPU block IDs as a flat list, or None when the layout
+        has no list for the captured full-attention group.
 
-        A hybrid model has one list per KV cache group. Only the captured
-        full-attention group's list maps its layers' query rows.
         Handles both the normal ``list[list[int]]`` format and the
         IPC-flattened ``list[int]`` format (see ``LoadStoreOp.flat_block_ids``).
         """

@@ -40,18 +40,8 @@ from lmcache.v1.transport.qstore import QRingInfo
 logger = init_logger(__name__)
 
 
-@dataclasses.dataclass(frozen=True)
-class RecurrentState:
-    """A hybrid model's recurrent-state pages at the end of a cached prefix.
-
-    Attributes:
-        pages: One CPU tensor per recurrent layer, in kernel-group then layer
-            order, each the layer's slice of the last chunk's recurrent
-            object, ``[planes, slots, W]``. The bytes are opaque (e.g. conv |
-            ssm | pad for a GDN layer), only meaningful to the engine.
-    """
-
-    pages: tuple[torch.Tensor, ...]
+# A hybrid model's recurrent state at the end of a cached prefix.
+RecurrentState = tuple[torch.Tensor, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,13 +51,10 @@ class SDKObjectLayout:
 
     Attributes:
         object_group_idx: The server's object-group index.
-        shape: The chunk's tensor shape, ``[planes, L, rows, W]``: ``rows``
-            is ``chunk_size``, or a sliding window's rows per chunk.
+        shape: The chunk's tensor shape, ``[planes, L, chunk_size, W]``.
         dtype: The tensor's dtype.
         tokens_per_block: Hybrid attention only: tokens per engine block.
-        kernel_block_size: Hybrid attention only: tokens per kernel page when
-            vLLM sub-pages each block into kernel pages of ``[K | V]`` rows;
-            0 otherwise.
+        kernel_block_size: Tokens per kernel page if vLLM sub-pages, else 0.
     """
 
     object_group_idx: int
@@ -99,8 +86,7 @@ class RingSDKTransferWrapper:
     batch by batch: each batch reserves the free pieces of as many whole chunks
     as are free (``RingMapping.reserve``), so transfers of every context of the
     process run concurrently through disjoint pieces. The engine runs at TP 1:
-    one ring. A hybrid model's last chunk goes in its own batch, with the
-    recurrent object (the state at the end of the range).
+    one ring.
 
     Args:
         ring: The engine's Q ring, opened (``connect()`` called).
@@ -109,12 +95,10 @@ class RingSDKTransferWrapper:
         timeout: Timeout in seconds for each server call.
         writable: Whether ``store`` is allowed (KV); query tensors are
             read-only.
-        recurrent: A hybrid model's recurrent object: one layout per tensor
-            it packs, in packing order, all of one object group.
+        recurrent: Hybrid models only: the recurrent object's tensor layouts.
 
     Raises:
-        ValueError: If the chunk object is not ``[planes, L, rows, W]`` with
-            ``rows`` up to ``chunk_size`` (exactly it when ``writable``).
+        ValueError: If the chunk object is not ``[planes, L, chunk_size, W]``.
     """
 
     def __init__(
@@ -126,11 +110,9 @@ class RingSDKTransferWrapper:
         writable: bool = True,
         recurrent: Sequence[SDKObjectLayout] = (),
     ) -> None:
-        rows = layout.shape[2] if len(layout.shape) == 4 else 0
-        if not 0 < rows <= chunk_size or (writable and rows != chunk_size):
+        if len(layout.shape) != 4 or layout.shape[2] != chunk_size:
             raise ValueError(
-                f"the chunk object {layout.shape} is not [planes, L, rows, W] "
-                f"with rows up to {chunk_size} (exactly it for KV)"
+                f"the chunk object {layout.shape} is not [planes, L, {chunk_size}, W]"
             )
         self._ring = ring
         self._layout = layout
@@ -148,12 +130,6 @@ class RingSDKTransferWrapper:
     def device(self) -> torch.device:
         """The device the ring lives on."""
         return self._ring.device
-
-    @property
-    def rows_per_chunk(self) -> int:
-        """Rows a retrieve returns per chunk: ``chunk_size``, or a sub-chunk
-        sliding window's size."""
-        return self._layout.shape[2]
 
     @property
     def transfer_slot(self) -> threading.Semaphore:
@@ -175,13 +151,12 @@ class RingSDKTransferWrapper:
             instance_id: Unused: the ring belongs to the engine's instance.
 
         Returns:
-            ``(tensor, state)``: the cached rows as a CPU tensor ``[planes, L,
-            T, W]`` (K and V, or query), and a hybrid model's recurrent state
-            at ``key.end``, else None. None if the range is empty or the
+            The cached rows as a CPU tensor ``[planes, L, T, W]`` (K and V for
+            KV; ``planes == 1`` for query), and a hybrid model's recurrent state
+            at ``key.end`` (else None). None if the range is empty or the
             server fails a batch.
 
         Raises:
-            RuntimeError: If the output's pinned memory cannot be allocated.
             RingStateError: If vLLM took ring blocks during the retrieve, the
                 ring was re-registered, or it has too few free blocks for one
                 chunk.
@@ -190,17 +165,7 @@ class RingSDKTransferWrapper:
         self._ring.free_lookup_locks(key, 0, key.start)
         if key.end <= key.start:
             return None
-        # Allocate the retrieved tensor, pinned when the ring is in GPU.
-        try:
-            out = self._new_output(key.end - key.start)
-        except RuntimeError as err:
-            # If not enough pinned memory, for now just throw an error.
-            # In the future we might want to retry pinned memory allocation.
-            self._ring.free_lookup_locks(key, key.start, key.end)
-            raise RuntimeError(
-                "out of pinned memory for the retrieved tensor; run fewer "
-                "concurrent retrieve/modify requests"
-            ) from err
+        out: torch.Tensor | None = None
         pages: list[torch.Tensor] = []
         start = key.start
         while start < key.end:
@@ -212,6 +177,8 @@ class RingSDKTransferWrapper:
             end = start + num_chunks * self._chunk_size
             with_state = self.has_recurrent_state and end == key.end
             try:
+                if out is None:
+                    out = self._new_output(key.end - key.start)
                 ok = self._retrieve_batch(
                     key, reservation, start, end, out, pages if with_state else None
                 )
@@ -228,7 +195,8 @@ class RingSDKTransferWrapper:
                 self._ring.free_lookup_locks(key, end, key.end)
                 raise
             start = end
-        return out, RecurrentState(tuple(pages)) if self.has_recurrent_state else None
+        assert out is not None  # for mypy, out possibly None, already handled
+        return out, tuple(pages) if self.has_recurrent_state else None
 
     def store(
         self,
@@ -244,8 +212,7 @@ class RingSDKTransferWrapper:
             instance_id: Unused: the ring belongs to the engine's instance.
             kv: Contiguous CPU tensor ``[planes, L, T, W]`` (K and V) with
                 ``T == key.end - key.start``, chunk-aligned.
-            state: Hybrid models only: the recurrent state stored as the
-                state at ``key.end`` (as ``retrieve`` returns it).
+            state: Hybrid models only: the recurrent state at ``key.end``.
 
         Returns:
             True if every batch was stored, False at the first failed batch.
@@ -305,12 +272,9 @@ class RingSDKTransferWrapper:
         return math.ceil(self._layout.num_bytes / self._ring.piece_bytes)
 
     def _reserve(self, start: int, end: int) -> tuple[RingReservation, int]:
-        """Reserve the next batch of ``[start, end)``: as many whole chunks as
-        are free.
-
-        Returns:
-            The reservation and the chunks it holds.
-        """
+        """Reserve the next batch of ``[start, end)``, as many whole chunks as
+        are free; return it and its number of chunks. A hybrid model's last
+        chunk goes alone, with its recurrent state."""
         pieces_per_chunk = self._pieces_per_chunk()
         num_chunks = (end - start) // self._chunk_size
         if self.has_recurrent_state and num_chunks == 1:
@@ -441,12 +405,11 @@ class RingSDKTransferWrapper:
     def _new_output(self, num_tokens: int) -> torch.Tensor:
         """Allocate the contiguous CPU tensor handed to SDK, with shape
         ``[planes, L, T, W]`` (result of retrieve)."""
-        planes, num_layers, rows, width = self._layout.shape
-        num_rows = num_tokens // self._chunk_size * rows
+        planes, num_layers, _, width = self._layout.shape
         return torch.empty(
             planes,
             num_layers,
-            num_rows,
+            num_tokens,
             width,
             dtype=self._layout.dtype,
             pin_memory=self.device.type != "cpu",
@@ -459,11 +422,9 @@ class RingSDKTransferWrapper:
         out: torch.Tensor,
         first_chunk: int,
     ) -> None:
-        """Copy a batch's chunk objects from the ring into ``out``.
-
-        Each chunk is gathered on the ring's device, copied into one of
-        two pinned staging buffers, and copied into ``out`` while the next
-        chunk's copy runs.
+        """Copy a batch's chunk objects from the ring into ``out``, one at a
+        time. Each object goes through a pinned CPU staging buffer because
+        ``.to("cpu")`` is several times slower.
         """
         layout = self._layout
         num_layers, size = len(pieces), layout.num_bytes
@@ -472,13 +433,13 @@ class RingSDKTransferWrapper:
             torch.empty(size, dtype=torch.uint8, pin_memory=on_gpu) for _ in range(2)
         ]
         copied: list[Any] = [None, None]
-        rows = self.rows_per_chunk
 
         def drain(slot: int, chunk: int) -> None:
             if copied[slot] is not None:
                 copied[slot].synchronize()
             chunk_tensor = staging[slot].view(layout.dtype).view(layout.shape)
-            out[:, :, chunk * rows : (chunk + 1) * rows].copy_(chunk_tensor)
+            token = chunk * self._chunk_size
+            out[:, :, token : token + self._chunk_size].copy_(chunk_tensor)
 
         pending: tuple[int, int] | None = None
         for index, (chunk, piece_ids) in enumerate(
@@ -513,8 +474,7 @@ class RingSDKTransferWrapper:
     def _read_state(
         self, pieces: list[torch.Tensor], piece_ids: list[int]
     ) -> list[torch.Tensor]:
-        """Read the recurrent object from its pieces, as one CPU page per
-        recurrent layer."""
+        """Read the recurrent object as one CPU page per recurrent layer."""
         num_layers = len(pieces)
         data = torch.cat([pieces[p % num_layers][p // num_layers] for p in piece_ids])
         state_pages: list[torch.Tensor] = []
@@ -550,7 +510,7 @@ class RingSDKTransferWrapper:
             for layout in self._recurrent
             for _ in range(layout.shape[1])
         ]
-        got = None if state is None else [tuple(page.shape) for page in state.pages]
+        got = None if state is None else [tuple(page.shape) for page in state]
         if (state is not None or expected) and got != expected:
             raise ValueError(
                 f"state must hold one page per recurrent layer, shaped {expected}"
@@ -578,9 +538,10 @@ class RingSDKTransferWrapper:
             reservation.pieces, state is not None
         )
         with torch_dev.device(device):
-            first_chunk = (start - key.start) // self._chunk_size
-            chunk_pieces = self._chunk_pieces(attention_ids)
-            self._write_batch(pieces, chunk_pieces, kv, first_chunk)
+            for chunk, piece_ids in enumerate(self._chunk_pieces(attention_ids)):
+                token = start - key.start + chunk * self._chunk_size
+                data = self._encode_object(kv, token)
+                self._write_object(pieces, piece_ids, data)
             if state is not None:
                 self._write_object(pieces, state_ids, self._encode_state(state))
             return self._call(
@@ -592,57 +553,36 @@ class RingSDKTransferWrapper:
                 with_state=state is not None,
             )
 
-    def _write_batch(
-        self,
-        pieces: list[torch.Tensor],
-        chunk_pieces: list[list[int]],
-        kv: torch.Tensor,
-        first_chunk: int,
-    ) -> None:
-        """Write a batch's chunk objects from ``kv`` into their ring pieces.
-
-        Each chunk is copied into one of two pinned CPU buffers, then copied
-        to the GPU without waiting, so the CPU prepares the next chunk in the
-        other buffer meanwhile. On the GPU, sub-paged attention is rearranged
-        into vLLM's kernel pages before it is written to the ring.
-        """
+    def _encode_object(self, kv: torch.Tensor, token: int) -> torch.Tensor:
+        """Build the bytes of the chunk object starting at ``kv``'s ``token``,
+        on the ring's device."""
+        tensor = kv[:, :, token : token + self._chunk_size]
+        # Copy through pinned memory so this chunk's copy to() GPU runs in
+        # the background while the next chunk copy_() into pinned memory.
+        pinned = self.device.type != "cpu"
+        staged = torch.empty(tensor.shape, dtype=self._layout.dtype, pin_memory=pinned)
+        tensor = staged.copy_(tensor).to(self.device, non_blocking=True)
+        if tuple(tensor.shape) != self._layout.shape:
+            raise ValueError(
+                f"a chunk encodes as {tuple(tensor.shape)}, not {self._layout.shape}"
+            )
         layout = self._layout
-        on_gpu = self.device.type != "cpu"
-        staging = [
-            torch.empty(layout.shape, dtype=layout.dtype, pin_memory=on_gpu)
-            for _ in range(2)
-        ]
-        uploaded: list[Any] = [None, None]
-        for index, (chunk, piece_ids) in enumerate(
-            enumerate(chunk_pieces, start=first_chunk)
-        ):
-            slot = index % 2
-            if uploaded[slot] is not None:
-                # wait until the data in this staging buffer has been copied
-                # before overwriting it.
-                uploaded[slot].synchronize()
-            token = chunk * self._chunk_size
-            staging[slot].copy_(kv[:, :, token : token + self._chunk_size])
-            data = staging[slot].to(self.device, non_blocking=on_gpu)
-            if on_gpu:
-                uploaded[slot] = torch_dev.Event()
-                uploaded[slot].record()
-            if layout.sub_paged:
-                # Redo vLLM's sub-paging: split K and V into [K | V] pages.
-                _, num_layers, rows, width = layout.shape
-                block, kernel = layout.tokens_per_block, layout.kernel_block_size
-                blocks = rows // block
-                pages = data.view(2, num_layers, blocks, block // kernel, kernel, width)
-                pages = pages.permute(1, 2, 3, 0, 4, 5)
-                data = pages.reshape(num_layers, blocks, 2, -1).permute(2, 0, 1, 3)
-            self._write_object(pieces, piece_ids, data.reshape(-1).view(torch.uint8))
+        if layout.sub_paged:
+            # Redo vLLM's sub-paging: split K and V into [K | V] pages.
+            _, num_layers, rows, width = layout.shape
+            block, kernel = layout.tokens_per_block, layout.kernel_block_size
+            blocks = rows // block
+            pages = tensor.view(2, num_layers, blocks, block // kernel, kernel, width)
+            pages = pages.permute(1, 2, 3, 0, 4, 5)
+            tensor = pages.reshape(num_layers, blocks, 2, -1).permute(2, 0, 1, 3)
+        return tensor.reshape(-1).view(torch.uint8)
 
     def _encode_state(self, state: RecurrentState) -> torch.Tensor:
         """Build the recurrent object's bytes on the ring's device."""
         parts = []
         first = 0
         for layout in self._recurrent:
-            pages = state.pages[first : first + layout.shape[1]]
+            pages = state[first : first + layout.shape[1]]
             first += layout.shape[1]
             tensor = torch.stack(pages, dim=1).to(
                 device=self.device, dtype=layout.dtype
