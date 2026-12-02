@@ -1360,9 +1360,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
-                # The reply cannot wait for a later callback, and the read
-                # locks must be released: a flush that raises or has not
-                # reported when it returns fails the retrieve.
                 queued: list[bool] = []
                 try:
                     dma_contexts.flush(retrieve_succeeded, queued.append)
