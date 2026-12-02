@@ -157,6 +157,8 @@ elif TRACK == "dev":
     pair = lmcache_pair(TRACK)
     pair["comparison"]["generation_diverged"] = divergence(pair)
     save(TRACK, pair)
+    assert not divergence(pair), "The fixed prompt diverged with split-KV disabled"
+    assert pair["comparison"]["hit_read_chunks"] == 3 and pair["comparison"]["hit_loaded_chunks"] == 3
 else:
     pair = lmcache_pair("lmcache")
     pair["comparison"]["generation_diverged"] = divergence(pair)
