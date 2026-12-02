@@ -138,8 +138,9 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: Outside retrieve_dma_contexts, if the kernels
-            are not queued on return.
+        NotImplementedError: If an object is owned by a peer.
+        RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
+            queued on return.
     """
 
     def create() -> DMAContext:
@@ -154,9 +155,9 @@ def run_step(
     queued: list[bool] = []
     context.flush(queued.append)
     if queued != [True]:
-        raise NotImplementedError(
-            "This step's kernels are queued after its transfer returns: call "
-            "the transfer inside retrieve_dma_contexts()"
+        raise RuntimeError(
+            "This step's kernels are not queued when its transfer returns: "
+            "call the transfer inside retrieve_dma_contexts()"
         )
 
 

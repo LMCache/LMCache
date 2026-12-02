@@ -64,8 +64,7 @@ def transfer_kv_per_object_group(
 
     Raises:
         ValueError: If a None entry is found on retrieve.
-        NotImplementedError: For a peer-owned object on a store, or on a
-            retrieve outside retrieve_dma_contexts.
+        NotImplementedError: If an object is owned by a peer.
     """
     for engine, start, end in split_into_runs(memory_objs):
         chunk_range = (start, end)

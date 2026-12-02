@@ -14,7 +14,7 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `transfer_step.py` | `TransferStep` (one retrieve step), the `StagingBuffer` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
-| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, which keeps retrieve steps and fails the retrieve at its flush |
+| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, whose `run_step` raises `NotImplementedError` too |
 | `dispatch.py` | `transfer_kv_per_object_group`: picks each run's copy path |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
 
@@ -82,7 +82,7 @@ class DMAContext:                    # the on-stream default
 | Engine | When its bytes are in the staging | Its context |
 |---|---|---|
 | GPU DMA, NVMe DMA (on-stream) | The copy is queued on the context's stream, which orders the kernels after it. | `DMAContext` as it is: staged and launched in `run_step`, as before. |
-| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: `run_step` queues nothing, and `flush` is where one batched read and the kernels will be submitted. The engine is not implemented yet, so `flush` calls `on_done(False)`. |
+| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it will keep each step in `run_step` and submit one batched read and the kernels in `flush`. The engine is not implemented yet, so `run_step` raises `NotImplementedError`. |
 
 `engines.DMA_CONTEXT_FACTORIES` maps each `TransferEngine` to what makes its
 context; it is the only place that pairs an engine with its behaviour. A new
@@ -105,19 +105,20 @@ that engine's first step with the cache context as its staging.
 | The retrieve | `dma_contexts.flush` |
 |---|---|
 | ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `flush` returns. |
-| has a step of objects a peer owns | the same; `NicDmaContext.flush` reports False, so `on_done(False)` |
 | had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now |
 
 A context that defers takes a completion callback and knows nothing about
-requests or responses. It calls `on_done` once, possibly after `flush`
-returned; a failure is `on_done(False)`.
+requests or responses. It calls `on_done` once, on the thread that called
+`flush`, possibly after `flush` returned; a failure is `on_done(False)`.
+Callbacks never race, so `RetrieveDMAContexts.flush` counts them without a
+lock.
 
 The retrieve reaches `run_step` through a context variable and not as an
 argument: a transfer runs as the cache context's `transfer_object_group`
 callback, which takes no such argument on any platform. A transfer outside
 `retrieve_dma_contexts()` gets a context of its own that is flushed as soon as
 the step ran: an on-stream step works as before, and a step whose kernels
-are not queued by then raises `NotImplementedError`.
+are not queued by then raises `RuntimeError`.
 
 Stores are not steps: a store queues the kernels first and stages out
 after them, on the stream, with an on-stream engine.
@@ -130,13 +131,12 @@ after `dma_contexts.flush` returned, with the result the flush reported.
 
 The handler cannot wait for a later callback yet. If a context's `flush`
 raises, or the flush has not reported when it returns, the retrieve fails;
-a callback that arrives later has no effect. The read locks are released
-even if recording the completion event raises.
+a callback that arrives later has no effect.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
-object fails (no tokens reported, read locks released, the
-handler returns False). It failed before too, with `NotImplementedError`.
-Every `on_done` therefore runs before `dma_contexts.flush` returns today. A
+object fails at its first such step with `NotImplementedError`, as before
+(no tokens reported, read locks released, the handler returns False).
+Every `on_done` runs before `dma_contexts.flush` returns today. A
 handler that waits for a later callback before it replies is a follow-up;
 until then such a retrieve fails.
 
@@ -212,9 +212,9 @@ flowchart TD
 - **Skipped chunks.** On retrieve the loop does not stage the chunks of a
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
 - **Store.** The loop queues the kernels, then stages out.
-- **NIC DMA** is not implemented: a retrieve step of objects a peer owns is
-  kept by `NicDmaContext`, whose flush fails the retrieve; a store
-  reaches the placeholder `stage`, which raises `NotImplementedError`.
+- **NIC DMA** is not implemented: a retrieve step of objects a peer owns
+  reaches `NicDmaContext.run_step` and a store reaches the placeholder
+  `stage`; both raise `NotImplementedError`.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already
@@ -234,8 +234,8 @@ peer DRAM --transfer channel--> engine's staging slot --kernel--> paged KV
 ```
 
 That engine is not part of this package yet. `select_engine` already routes
-peer-owned objects to `NIC_DMA`, whose `NicDmaContext` already keeps its
-steps for the flush, so the copy paths do not change when it arrives
+peer-owned objects to `NIC_DMA`, and its steps already go to
+`NicDmaContext`, so the copy paths do not change when it arrives
 (RFC #6399).
 
 ## Problem

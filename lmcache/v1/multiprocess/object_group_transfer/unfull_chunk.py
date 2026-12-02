@@ -238,8 +238,7 @@ def transfer_unfull_chunk(
         direction: H2D (retrieve) or D2H (store).
 
     Raises:
-        NotImplementedError: For a peer-owned object on a store, or on a
-            retrieve outside retrieve_dma_contexts.
+        NotImplementedError: If an object is owned by a peer.
 
     Notes:
         Always staged, by the engine ``memory_obj`` selects.

@@ -173,16 +173,20 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(nic_engine, result
     assert done == [result]
 
 
-def test_an_off_stream_step_without_an_engine_fails_the_retrieve():
-    """Also outside retrieve_dma_contexts, where such a step cannot run at all."""
+def test_a_step_of_objects_a_peer_owns_is_not_implemented():
+    """Inside a retrieve and outside one."""
     step = _step([_peer()], [torch.arange(2)], [])
     with pytest.raises(NotImplementedError):
         run_step(NIC, MagicMock(), step)
-    done: list[bool] = []
-    with retrieve_dma_contexts() as dma_contexts:
+    with retrieve_dma_contexts(), pytest.raises(NotImplementedError):
         run_step(NIC, MagicMock(), step)
-        dma_contexts.flush(True, done.append)
-    assert done == [False]
+
+
+def test_an_off_stream_step_outside_a_retrieve_is_an_error(nic_engine):
+    """Nothing would flush its context later; not a missing feature."""
+    with pytest.raises(RuntimeError, match="retrieve_dma_contexts") as error:
+        run_step(NIC, MagicMock(), _step([_peer()], [torch.arange(2)], []))
+    assert error.type is RuntimeError
 
 
 def test_a_failed_retrieve_gives_its_off_stream_steps_to_no_engine(nic_engine):

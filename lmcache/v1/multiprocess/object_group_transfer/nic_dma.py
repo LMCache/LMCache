@@ -7,19 +7,16 @@ the transfer channel (RFC #6399).
 """
 
 # Standard
-from typing import Callable, Sequence
+from typing import Sequence
 
 # Third Party
 import torch
 
 # First Party
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import TransferStep
 import lmcache.lmcache_native as lmcache_native
-
-logger = init_logger(__name__)
 
 
 class NicDmaEngine:
@@ -48,24 +45,18 @@ class NicDmaEngine:
 
 
 class NicDmaContext(DMAContext):
-    """Context for objects a peer owns. Not implemented yet: a retrieve
-    that uses it fails at the flush."""
+    """Context for objects a peer owns. Not implemented yet."""
 
     def run_step(self, step: TransferStep) -> None:
-        """Accept the step; its kernels are not queued.
+        """Reject the step: objects a peer owns cannot be retrieved yet.
 
         Args:
             step: A step of objects a peer owns.
-        """
 
-    def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Report that the steps were not run.
-
-        Args:
-            on_done: Called with False.
+        Raises:
+            NotImplementedError: Always.
         """
-        logger.error(
-            "Cannot retrieve: the NIC DMA engine is not implemented, so steps "
-            "of objects a peer owns were not run"
+        raise NotImplementedError(
+            "The NIC DMA engine is not implemented: objects a peer owns cannot "
+            "be retrieved"
         )
-        on_done(False)

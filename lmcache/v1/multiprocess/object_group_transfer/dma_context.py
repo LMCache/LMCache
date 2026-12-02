@@ -52,7 +52,7 @@ class DMAContext:
         """Report when every step's kernels are queued; once per retrieve.
 
         Args:
-            on_done: Called once, possibly after flush returns: True if all
-                were queued.
+            on_done: Called once, on the thread that called flush, possibly
+                after it returns: True if all were queued.
         """
         on_done(True)

@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Hashable, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Protocol, Sequence
 
 # Third Party
 import torch
@@ -22,6 +22,7 @@ from lmcache.v1.memory_management import MemoryObj
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+    from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
 
 
 class StagingBuffer(Protocol):
@@ -65,9 +66,11 @@ class RetrieveDMAContexts:
     """The DMAContexts one retrieve uses: one per engine."""
 
     def __init__(self) -> None:
-        self._contexts: dict[Hashable, DMAContext] = {}
+        self._contexts: dict[TransferEngine, DMAContext] = {}
 
-    def get(self, engine: Hashable, create: Callable[[], "DMAContext"]) -> "DMAContext":
+    def get(
+        self, engine: "TransferEngine", create: Callable[[], "DMAContext"]
+    ) -> "DMAContext":
         """Return this retrieve's context of an engine.
 
         Args:
@@ -88,7 +91,8 @@ class RetrieveDMAContexts:
         Args:
             transfers_ran: Whether every transfer ran; if not, nothing is
                 flushed.
-            on_done: Called once: True if every step was queued.
+            on_done: Called once, on the calling thread: True if every step
+                was queued.
         """
         contexts = list(self._contexts.values())
         if not transfers_ran or not contexts:

@@ -1371,15 +1371,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 if not queued:
                     logger.error("Retrieve failed: its DMA contexts did not report")
                 retrieve_succeeded = queued == [True]
-                try:
-                    event_backend.record_event(event, cache_context.stream)
-                finally:
-                    if retained_keys:
-                        submit_callback_to_stream(
-                            cache_context.cupy_stream,
-                            "finish_read_by_owner",
-                            read_completion,
-                        )
+                event_backend.record_event(event, cache_context.stream)
+                if retained_keys:
+                    submit_callback_to_stream(
+                        cache_context.cupy_stream,
+                        "finish_read_by_owner",
+                        read_completion,
+                    )
                 num_tokens = (
                     num_chunks * chunk_size
                     + (key.end % chunk_size if unfull_obj_keys else 0)
