@@ -486,7 +486,7 @@ def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) ->
         _create_object_key(62, cache_salt="a"),
         _create_object_key(63, cache_salt="b"),
     ]
-    objects = [_create_memory_obj(), _create_memory_obj()]
+    objects: list[MemoryObj] = [_create_memory_obj(), _create_memory_obj()]
     write = PosixBlockIO.write_buffers
     calls = 0
 
@@ -503,7 +503,10 @@ def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) ->
         ):
             assert not _run_store(adapter, keys, objects)
         assert adapter.get_usage().bytes_by_cache_salt == {"a": config.slot_bytes}
-        assert _run_store(adapter, keys, objects)
+        retry_id = adapter.submit_store_task(keys, objects)
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        retry = adapter.pop_completed_store_tasks()[retry_id]
+        assert retry.is_successful() and retry.bytes_transferred() == config.slot_bytes
         assert adapter.get_usage().bytes_by_cache_salt == {
             "a": config.slot_bytes,
             "b": config.slot_bytes,
