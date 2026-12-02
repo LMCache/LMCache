@@ -18,6 +18,7 @@ from unittest.mock import patch
 import errno
 import importlib.util
 import json
+import math
 import os
 import struct
 import subprocess
@@ -1143,30 +1144,64 @@ def test_checkpoint_budget_bounds_index_and_restart_recovers_it(
 # --- Usage and quarantine ---------------------------------------------------
 
 
-def test_usage_counts_committed_slots_and_splits_shares(tmp_path: Path) -> None:
+def test_usage_is_the_sum_of_committed_strides(tmp_path: Path) -> None:
     held = _HeldWrite()
     held.armed = False
-    core = _open(_device(tmp_path, 1), _Faults(write=held), slots=1)
+    core = _open(_device(tmp_path, 3), _Faults(write=held), slots=3)
     assert isinstance(core, SizeClassRawBlockCore)
     try:
         held.armed = True
         thread = _put_in_thread(core, 1, SMALL)
         assert held.started.wait(10)
-        assert core.size_class_usage(1.0)[1] < SLOT  # reservations are free
+        assert core.size_class_usage(1.0)[1] < SMALL_STRIDE  # reservations are free
         held.release.set()
         thread.join(10)
-        assert _put(core, 2, SMALL, salt="b")
-        assert _put(core, 3, SMALL)
+        assert _put(core, 2, SMALL)
+        assert _put(core, 3, SMALL, salt="b")
+        assert _put(core, 4, MID)
         _, total, by_salt = core.size_class_usage(1.0)
-        assert total == SLOT
-        # 3 owners: 21845 each, the remainder to the smallest salt ("").
-        assert by_salt == {"": 2 * 21845 + 1, "b": 21845}
-        assert core.delete_many([_key(3).encoded]) == [True]
+        assert total == 3 * SMALL_STRIDE + MID_STRIDE
+        assert by_salt == {"": 2 * SMALL_STRIDE + MID_STRIDE, "b": SMALL_STRIDE}
+        # Deleting any entry lowers usage, also with others in its segment.
+        assert core.delete_many([_key(1).encoded]) == [True]
         assert core.size_class_usage(1.0) == (
-            SLOT,
-            SLOT,
-            {"": SLOT // 2, "b": SLOT // 2},
+            3 * SLOT,
+            2 * SMALL_STRIDE + MID_STRIDE,
+            {"": SMALL_STRIDE + MID_STRIDE, "b": SMALL_STRIDE},
         )
+    finally:
+        core.close()
+
+
+def test_refused_store_raises_usage_until_its_class_can_allocate(
+    tmp_path: Path,
+) -> None:
+    core = _open(_device(tmp_path, 2), slots=2)
+    assert isinstance(core, SizeClassRawBlockCore)
+    capacity = 2 * SLOT
+    floor = math.ceil(0.8 * capacity)
+    try:
+        # One segment per class: logical bytes stay far below the watermark.
+        assert _put(core, 1, MID, salt="a")
+        assert _put(core, 2, SMALL, salt="a")
+        logical = MID_STRIDE + SMALL_STRIDE
+        assert core.size_class_usage(0.8)[1] == logical
+        # No slot is free for a whole-slot object: usage reaches the watermark,
+        # per salt only for a salt with entries to evict.
+        assert not _put(core, 3, BIG, salt="a")
+        assert not _put(core, 4, BIG, salt="b")
+        _, total, by_salt = core.size_class_usage(0.8)
+        assert total == floor and by_salt == {"a": floor}
+        # A class with a free sub-slot still stores; the pressure stays.
+        assert _put(core, 5, SMALL, salt="b")
+        assert core.size_class_usage(0.8)[1] == floor
+        # Evicting the small segment frees a slot: the pressure ends.
+        assert core.delete_many([_key(2, "a").encoded, _key(5, "b").encoded]) == [
+            True,
+            True,
+        ]
+        assert core.size_class_usage(0.8) == (capacity, MID_STRIDE, {"a": MID_STRIDE})
+        assert _put(core, 3, BIG, salt="a")
     finally:
         core.close()
 
@@ -1853,7 +1888,9 @@ def test_segment_reuses_lowest_freed_sub_slot_and_restarts_when_empty(
         core.close()
 
 
-def test_salt_churn_in_a_shared_segment_keeps_exact_shares(tmp_path: Path) -> None:
+def test_salt_churn_in_a_shared_segment_keeps_salts_independent(
+    tmp_path: Path,
+) -> None:
     core = _open(_device(tmp_path, 1), slots=1)
     assert isinstance(core, SizeClassRawBlockCore)
     try:
@@ -1865,8 +1902,9 @@ def test_salt_churn_in_a_shared_segment_keeps_exact_shares(tmp_path: Path) -> No
                 old = live.pop(0)
                 assert core.delete_many([_key(old, f"salt-{old}").encoded]) == [True]
         _, total, by_salt = core.size_class_usage(1.0)
-        assert set(by_salt) == {f"salt-{n}" for n in live}
-        assert total == SLOT and sum(by_salt.values()) == SLOT
+        # Each salt is charged its own strides, whoever shares the segment.
+        assert by_salt == {f"salt-{n}": SMALL_STRIDE for n in live}
+        assert total == 3 * SMALL_STRIDE
     finally:
         core.close()
 
