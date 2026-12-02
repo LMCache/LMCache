@@ -19,6 +19,10 @@ pytest --maxfail=1 \
     tests/v1/platform \
     tests/lmcache_native \
     tests/v1/gpu_connector \
+    tests/v1/common/kv_format \
+    tests/v1/common/test_concrete_shape.py \
+    tests/v1/common/test_normalize_per_layer_formats.py \
+    tests/v1/common/test_utils_shape_desc.py \
     tests/v1/plugin \
     tests/v1/cli \
     --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper.py \
