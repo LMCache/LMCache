@@ -151,6 +151,15 @@ class RawBlockPutManyResult:
     stored_keys: list[str]
 
 
+@dataclass(frozen=True)
+class RawBlockIndexChange:
+    """Committed change to the in-memory index or usable device capacity."""
+
+    keys: list[str]
+    occupied_bytes_per_key: int
+    capacity_bytes: int | None = None
+
+
 class RawBlockCore:
     """
     Raw-block storage engine for the distributed L2 path.
@@ -159,11 +168,18 @@ class RawBlockCore:
     and lock refcounts that protect slots from deletion while in use.
     """
 
-    def __init__(self, config: RawBlockCoreConfig):
+    def __init__(
+        self,
+        config: RawBlockCoreConfig,
+        *,
+        enqueue_index_change: Callable[[RawBlockIndexChange], None] | None = None,
+    ) -> None:
         """Initialize the raw-block storage engine.
 
         Args:
             config: Raw-block device, layout, I/O, and checkpoint settings.
+            enqueue_index_change: Optional non-blocking queue writer called
+                under the index lock. It must not call back into the core.
 
         Raises:
             ValueError: If the supplied configuration is invalid.
@@ -175,6 +191,7 @@ class RawBlockCore:
             the partially opened resources are closed before the exception is
             re-raised.
         """
+        self._enqueue_index_change = enqueue_index_change
         self.device_path = config.device_path
         self.capacity_bytes = int(config.capacity_bytes)
         self.block_align = int(config.block_align)
@@ -679,6 +696,10 @@ class RawBlockCore:
                 self._meta_dirty_total += 1
                 results[i] = True
                 stored_keys.append(key.encoded)
+                if self._enqueue_index_change is not None:
+                    self._enqueue_index_change(
+                        RawBlockIndexChange([key.encoded], self.slot_bytes)
+                    )
 
         return RawBlockPutManyResult(
             results=results,
@@ -894,6 +915,7 @@ class RawBlockCore:
             A list of per-key deletion booleans aligned with ``encoded_keys``.
         """
         deleted: list[bool] = []
+        removed_keys: list[str] = []
         with self._lock:
             for encoded_key in encoded_keys:
                 locked = self._lock_refcnt.get(encoded_key, 0) > 0
@@ -907,11 +929,14 @@ class RawBlockCore:
                     inflight.canceled = True
                 self._lock_refcnt.pop(encoded_key, None)
                 if removed_entry is not None:
+                    removed_keys.append(encoded_key)
                     self._append_free_slot_locked(
                         self._offset_to_slot(int(removed_entry.offset))
                     )
                     self._meta_dirty_total += 1
                 deleted.append(removed_entry is not None or inflight is not None)
+            if removed_keys and self._enqueue_index_change is not None:
+                self._enqueue_index_change(RawBlockIndexChange(removed_keys, 0))
         return deleted
 
     def usage(self) -> tuple[float, float]:
@@ -1558,6 +1583,10 @@ class RawBlockCore:
                 self._meta_dirty_total += 1
                 results[i] = True
                 stored_keys.append(key.encoded)
+            if stored_keys and self._enqueue_index_change is not None:
+                self._enqueue_index_change(
+                    RawBlockIndexChange(stored_keys, self.slot_bytes)
+                )
             for i, encoded_key in batch_duplicates:
                 results[i] = encoded_key in self._index
 
@@ -1668,6 +1697,14 @@ class RawBlockCore:
         for encoded_key in removed:
             del self._index[encoded_key]
         self._meta_dirty_total += len(removed)
+        if self._enqueue_index_change is not None:
+            self._enqueue_index_change(
+                RawBlockIndexChange(
+                    removed,
+                    0,
+                    (self._max_slots - len(self._quarantined_slots)) * self.slot_bytes,
+                )
+            )
         logger.error(
             "RawBlockCore quarantined slot %d on %s: %s", slot, self.device_path, error
         )

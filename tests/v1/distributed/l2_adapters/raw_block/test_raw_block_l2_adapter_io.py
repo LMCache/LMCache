@@ -416,6 +416,7 @@ def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
                     keys, [make_memory_obj(b"payload") for _key in keys]
                 )
                 event_fd = adapter.get_store_event_fd()
+                assert wait_for_event_fd(event_fd)
                 results = adapter.pop_completed_store_tasks()
                 assert set(results) == {task_id}
                 assert not results[task_id].is_successful()
@@ -424,6 +425,7 @@ def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
             elif operation == "lookup":
                 task_id = adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
                 event_fd = adapter.get_lookup_and_lock_event_fd()
+                assert wait_for_event_fd(event_fd)
                 bitmap = adapter.query_lookup_and_lock_result(task_id)
                 assert bitmap is not None
                 assert str(bitmap) == "00"
@@ -433,13 +435,13 @@ def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
                     keys, [make_empty_memory_obj(7) for _key in keys]
                 )
                 event_fd = adapter.get_load_event_fd()
+                assert wait_for_event_fd(event_fd)
                 bitmap = adapter.query_load_result(task_id)
                 assert bitmap is not None
                 assert str(bitmap) == "00"
                 assert adapter.query_load_result(task_id) is None
 
         assert task_id >= 0
-        assert wait_for_event_fd(event_fd)
         assert not wait_for_event_fd(event_fd, timeout=0)
 
         status = adapter.report_status()

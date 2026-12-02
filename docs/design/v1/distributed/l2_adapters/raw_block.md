@@ -15,7 +15,9 @@ raw-device I/O path.
 StoreController / PrefetchController
                 |
                 v
-        RawBlockL2Adapter
+   NativeConnectorL2Adapter
+                |
+        RawBlockConnector
                 |
                 v
           RawBlockCore
@@ -91,7 +93,6 @@ The implementation is split into:
 
 - `RawBlockCore` in `lmcache/v1/distributed/l2_adapters/raw_block/`
 - `RawBlockL2Adapter` in `lmcache/v1/distributed/l2_adapters/`
-- `RustRawBlockBackend` as the legacy non-MP wrapper
 
 `RawBlockCore` owns the durable state and orchestrates I/O through a pluggable
 `RawBlockIO` engine:
@@ -112,21 +113,20 @@ through its `lease_buffer` / `lease_buffers` context managers, so callers never
 touch the engine's buffer primitives directly. This keeps the durable-state logic
 in one place while letting the I/O strategy be swapped without touching the core.
 
-This avoids maintaining separate raw-block implementations for MP and non-MP
-mode.
-
 ## Adapter Contract
 
-`RawBlockL2Adapter` implements `L2AdapterInterface` directly. It exposes:
+`RawBlockL2Adapter` constructs a `RawBlockConnector` for
+`NativeConnectorL2Adapter`. The connector runs blocking core calls in worker
+pools, accepts `ObjectKey` and `MemoryObj` directly, and reports completions and
+index changes on one notifier. The bridge exposes the three MP notifiers and
+keeps the controller task interface.
 
-- three distinct eventfds: store, lookup, load
-- non-blocking task submission APIs
-- worker-thread execution for blocking raw-device operations
-- result maps keyed by adapter-local task id
-- listener notifications for stored, accessed, and deleted keys
-
-The adapter uses caller-provided `MemoryObj` buffers for load operations. It
-does not allocate destination buffers on the load path.
+The core enqueues each committed slot allocation, removal, or quarantine under
+its index lock. The bridge applies inventory changes in that order before the
+corresponding task completion. This charges slots committed by a partially
+successful write even though the store task reports failure. Restoring a
+checkpoint seeds the same inventory, including bytes by cache salt and usable
+capacity. An eviction listener receives the current inventory at registration.
 
 ## Worker Failure and Task Completion
 
@@ -141,10 +141,9 @@ invalidates its owner and keeps successful sibling keys in the load bitmap.
 The prefetch controller combines available tiers and applies the request’s
 fetching policy. A full-attention prefix ends at the first missing chunk.
 
-An open adapter reports a known worker failure through its task results, not
-through a synchronous exception from `submit_*`. It allocates a task ID and
-passes an already-failed future to the existing completion callback without
-queuing work in the thread pool:
+An open adapter reports a known worker failure through its task results.
+The connector creates a failed future without scheduling work and publishes
+the result through the same completion queue:
 
 - lookup and load complete with all-zero bitmaps of the submitted key count;
 - store completes with `L2StoreResult(False, 0)` without writing data;
@@ -155,8 +154,7 @@ This lets the controllers release failed-load buffers and lookup/store locks
 through their normal completion paths. Existing L1 and healthy-adapter hits
 remain usable; missing data can be recomputed by the serving engine. Unlocks
 remain available after worker failure. Invalid arguments and submissions after
-adapter close still raise. The legacy non-MP backend skips new stores after a
-known worker failure without retaining objects or raising to its caller.
+adapter close still raise.
 
 I/O already accepted by the kernel keeps its buffers until terminal completion
 or cancellation completion; a worker error alone must not complete those
@@ -247,12 +245,6 @@ Important validation rules:
   aligned length, which the L1 alignment rule above guarantees for L1 objects.
   Writes zero the padding after the payload in place; objects without such
   padding keep the bounce buffer
-
-## Relationship to Non-MP Mode
-
-The legacy `RustRawBlockBackend` now acts as a thin facade over `RawBlockCore`.
-It preserves non-MP behavior such as prefix-oriented contains/get semantics,
-while the MP adapter uses the core's full-bitmap lookup/load API.
 
 ## References
 
