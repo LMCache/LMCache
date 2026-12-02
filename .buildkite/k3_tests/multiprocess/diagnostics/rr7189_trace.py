@@ -2,7 +2,6 @@
 """Opt-in tracing for the CPU vLLM wheel used by the #7189 reproduction."""
 from hashlib import sha256
 from pathlib import Path
-import inspect
 import json
 import os
 
@@ -54,68 +53,55 @@ def schedule_trace(scheduler_class):
 
 
 def worker_trace(runner_class):
-    original_prepare = runner_class._prepare_inputs
-    original_forward = runner_class._model_forward
-    original_sample = runner_class.sample_tokens
-    forward_signature = inspect.signature(original_forward)
-    from vllm.forward_context import get_forward_context
+    original_prepare = runner_class.prepare_inputs
+    original_sample = runner_class.sample
 
-    def prepare(self, scheduler_output, num_scheduled_tokens, *args, **kwargs):
-        result = original_prepare(self, scheduler_output, num_scheduled_tokens, *args, **kwargs)
+    def prepare(self, *args, **kwargs):
+        batch = original_prepare(self, *args, **kwargs)
         ACTIVE.clear()
-        offset = 0
-        for i, req_id in enumerate(self.input_batch.req_ids):
-            n = int(num_scheduled_tokens[i])
-            if PREFIX in req_id:
-                req = self.requests[req_id]
-                computed = int(self.input_batch.num_computed_tokens_cpu[i])
-                if computed <= req.num_prompt_tokens + 1:
-                    ACTIVE.append({
-                        "req": req_id, "index": i, "offset": offset,
-                        "num_scheduled": n, "computed": computed,
-                        "prompt_tokens": req.num_prompt_tokens,
-                    })
-            offset += n
-        return result
+        for i, req_id in enumerate(batch.req_ids):
+            if PREFIX not in req_id:
+                continue
+            state_index = int(batch.idx_mapping[i])
+            prompt_len = int(self.req_states.prompt_len[state_index])
+            computed = int(batch.num_computed_tokens_np[i])
+            if computed > prompt_len + 1:
+                continue
+            start, end = (int(x) for x in batch.query_start_loc[i:i + 2])
+            req = {
+                "req": req_id, "index": i, "offset": start,
+                "num_scheduled": end - start, "computed": computed,
+                "prompt_tokens": prompt_len,
+            }
+            ACTIVE.append(req)
+            emit(
+                "model-input", **req, positions=ints(batch.positions[start:end]),
+                input_ids=ints(batch.input_ids[start:end]),
+                seq_len=int(batch.seq_lens[i]),
+                prefill_len=int(batch.prefill_len_np[i]),
+                last_sampled=int(self.req_states.last_sampled_tokens[state_index, 0]),
+                is_prefilling=bool(batch.is_prefilling_np[i]),
+            )
+        return batch
 
-    def forward(self, *args, **kwargs):
+    def sample(self, hidden_states, input_batch, *args, **kwargs):
         if ACTIVE:
-            bound = forward_signature.bind_partial(self, *args, **kwargs).arguments
-            positions = bound.get("positions")
-            input_ids = bound.get("input_ids")
-            context = get_forward_context()
-            groups = context.attn_metadata
-            metadata = next(iter(groups.values())) if isinstance(groups, dict) else None
-            for request in ACTIVE:
-                start = request["offset"]
-                end = start + request["num_scheduled"]
-                emit(
-                    "model-input", **request,
-                    positions=ints(positions[start:end]) if positions is not None else None,
-                    input_ids=ints(input_ids[start:end]) if input_ids is not None else None,
-                    seq_len=int(metadata.seq_lens[request["index"]]) if metadata else None,
-                )
-        return original_forward(self, *args, **kwargs)
-
-    def sample(self, *args, **kwargs):
-        state = self.execute_model_state
-        if ACTIVE and state is not None and state.logits is not None:
-            probs = torch.log_softmax(state.logits.float(), dim=-1)
-            for request in ACTIVE:
-                row = probs[request["index"]]
+            logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])
+            probs = torch.log_softmax(logits.float(), dim=-1)
+            for req in ACTIVE:
+                i = req["index"]
+                row = probs[int(input_batch.cu_num_logits[i + 1]) - 1]
                 vals, ids = torch.topk(row, 8)
                 emit(
-                    "logits", **request,
-                    top=list(zip(ids.tolist(), vals.tolist())),
+                    "logits", **req, top=list(zip(ids.tolist(), vals.tolist())),
                     newline_lp=float(row[50118]), the_lp=float(row[133]),
                 )
-        result = original_sample(self, *args, **kwargs)
+        result = original_sample(self, hidden_states, input_batch, *args, **kwargs)
         ACTIVE.clear()
         return result
 
-    runner_class._prepare_inputs = prepare
-    runner_class._model_forward = forward
-    runner_class.sample_tokens = sample
+    runner_class.prepare_inputs = prepare
+    runner_class.sample = sample
 
 
 def attention_trace(impl_class):

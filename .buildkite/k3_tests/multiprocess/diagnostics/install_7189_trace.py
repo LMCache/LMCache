@@ -8,7 +8,7 @@ root = Path(find_spec("vllm").origin).parent
 shutil.copyfile(Path(__file__).with_name("rr7189_trace.py"), root / "v1" / "rr7189_trace.py")
 files = [
     ("v1/core/sched/scheduler.py", "Scheduler", "schedule_trace"),
-    ("v1/worker/cpu_model_runner.py", "CPUModelRunner", "worker_trace"),
+    ("v1/worker/cpu/standalone_model_runner.py", "StandaloneCPUModelRunner", "worker_trace"),
     ("v1/attention/backends/cpu_attn.py", "CPUAttentionBackendImpl", "attention_trace"),
 ]
 for name, cls, hook in files:
