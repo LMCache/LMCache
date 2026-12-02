@@ -12,7 +12,6 @@ interfaces of ``lmcache_mp_connector``.
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 # Third Party
@@ -21,16 +20,10 @@ import pytest
 pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 
 # Third Party
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
-    KVConnectorRole,
-)
 from vllm.v1.request import Request, RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
 # First Party
-from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
-    LMCacheMPConnector,
-)
 from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestMetadata,
     LMCacheMPRequestState,
@@ -41,6 +34,7 @@ from lmcache.v1.common.token_codec import (  # noqa: E402
     pack_token_ids,
     unpack_token_ids,
 )
+from tests.v1.mp_connector_test_utils import make_scheduler_connector
 
 IMAGE_PLACEHOLDER_ID = 99
 
@@ -279,25 +273,20 @@ def test_tracker_ignores_max_offload_tokens_outside_request_configs():
     assert tracker.request_configs == {"lmcache.skip_save": True}
 
 
-def test_eager_prefetch_forwards_request_configs():
+def test_eager_prefetch_forwards_request_configs() -> None:
     request = _FakeRequest(
         [1, 2, 3],
         sampling_params_extra_args={
             "kv_transfer_params": {"lmcache.skip_save": True},
         },
     )
-    tracker = LMCacheMPRequestTracker(request)
     scheduler_adapter = MagicMock()
-    connector = SimpleNamespace(
-        role=KVConnectorRole.SCHEDULER,
-        _eager_prefetch=True,
-        _reserve_last_token_for_lookup=False,
-        _save_unfull_chunk=False,
-        scheduler_adapter=scheduler_adapter,
-        _get_or_create_request_tracker=MagicMock(return_value=tracker),
+    scheduler_adapter.lmcache_tokens_per_chunk = 64
+    connector = make_scheduler_connector(
+        scheduler_adapter, 64, extra_config={"lmcache.mp.eager_prefetch": True}
     )
-
-    LMCacheMPConnector.on_new_request(connector, request)
+    connector.on_new_request(request)
+    tracker = connector.request_trackers[request.request_id]
 
     scheduler_adapter.maybe_submit_lookup_request.assert_called_once_with(
         request.request_id,
@@ -325,13 +314,7 @@ def test_lookup_hint_carries_vllm_prefix_hit() -> None:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = 64
     scheduler_adapter.check_lookup_result.return_value = None
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
-    connector.request_trackers = {}
-    connector.scheduler_adapter = scheduler_adapter
-    connector._reserve_last_token_for_lookup = False
-    connector._save_unfull_chunk = False
-    connector.lazy_offload = False
-    connector._hit_alignment_tokens = 64
+    connector = make_scheduler_connector(scheduler_adapter, 64)
 
     assert connector.get_num_new_matched_tokens(request, 16) == (None, True)
     assert scheduler_adapter.maybe_submit_lookup_request.call_args.kwargs[
@@ -345,14 +328,9 @@ def test_recurrent_lookup_reserves_final_prompt_token() -> None:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = 64
     scheduler_adapter.check_lookup_result.return_value = 64
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
-    connector.request_trackers = {}
-    connector.scheduler_adapter = scheduler_adapter
-    connector._reserve_last_token_for_lookup = True
-    connector._save_unfull_chunk = False
-    connector._hit_alignment_tokens = 64
-    connector._connector_stats = MagicMock()
-    connector.lazy_offload = False
+    connector = make_scheduler_connector(
+        scheduler_adapter, 64, mamba_cache_mode="align"
+    )
 
     matched_tokens, load_async = connector.get_num_new_matched_tokens(request, 0)
 

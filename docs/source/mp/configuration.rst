@@ -1081,7 +1081,8 @@ Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 All connector-level options are passed through
-``kv_connector_extra_config`` and use the ``lmcache.mp.`` prefix.
+``kv_connector_extra_config``; ordinary MP options use the ``lmcache.mp.``
+prefix.
 
 By default, MP caches only prompt tokens, avoiding new cache entries from
 sampled output when fixed prompts are replayed.
@@ -1090,6 +1091,34 @@ Set ``"lmcache.mp.save_decode_cache": true`` in ``kv_connector_extra_config``
 for resumable or streaming sessions, where generated tokens become part of a
 growing prompt across turns within the same request. This setting is separate
 from the in-process connector's ``save_decode_cache`` YAML/environment setting.
+
+Experimental GPU-native token dropping
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+This feature is separate from offline SDK token dropping. Set
+``"lmcache.experimental.token_dropping": true`` in the connector's
+``kv_connector_extra_config`` (default: false). Each request must also opt
+in by including the following in its KV transfer parameters:
+
+.. code-block:: json
+
+   {"lmcache.token_drop": {"algorithm": "rkv", "config": {}}}
+
+The algorithm name must identify an installed plugin registered in the
+``lmcache.token_drop_algorithms`` entry-point group. The config mapping is
+defined by that plugin; the empty mapping above illustrates the envelope
+only, not a complete R-KV configuration.
+
+The experimental MVP requires a directly configured LMCacheMPConnector.
+MultiConnector (including nested or single-child wrappers) is unsupported
+when token dropping is enabled. The MVP also requires vLLM 0.25.1, the classic V1 runner,
+synchronous scheduling, one GPU, one ordinary full-attention KV group,
+FlashAttention and FP16/BF16 KV. Disable chunked prefill, speculative
+decoding and asynchronous scheduling. Token-dropping requests use private GPU KV and
+bypass prefix-cache and LMCache lookup/store; ordinary requests continue
+to use their native cache paths. Only scheduled token-dropping batches exclude FULL
+CUDA Graph replay. Unsupported configurations fail rather than silently
+enabling an incompatible mode.
 
 .. list-table::
    :header-rows: 1

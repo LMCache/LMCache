@@ -2,19 +2,31 @@
 """The MP connector stores, finds and retrieves the unfull chunk."""
 
 # Standard
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 # Third Party
 import pytest
+import torch
 
 pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 
 # Third Party
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    MambaSpec,
+    SlidingWindowSpec,
+)
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
 # First Party
+from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
     LMCacheMPConnector,
 )
@@ -23,6 +35,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
 )
+from tests.v1.mp_connector_test_utils import make_scheduler_connector
 
 CHUNK = 128
 PROMPT = 337
@@ -234,13 +247,22 @@ def test_retrieve_of_a_tail_vllm_partly_holds_skips_vllms_tokens():
 )
 def test_full_prompt_hit_loads_every_token_into_the_blocks_vllm_allocates(
     prompt: int, group_tokens_per_block: list[int]
-):
+) -> None:
     """A full-prompt hit reports every prompt token, as vLLM's Offloading and
     Nixl connectors do, so vLLM allocates the whole hit in every group and
     recomputes the last token itself. Holding that token back left its block
     unallocated while the retrieve covered it (#6751)."""
-    connector, _ = _connector(lookup_hit=prompt)
-    connector._group_tokens_per_block = group_tokens_per_block
+    specs = [
+        FullAttentionSpec(
+            block_size=span, num_kv_heads=1, head_size=8, dtype=torch.float32
+        )
+        if span
+        else _ScratchSpec(
+            block_size=GRID, num_kv_heads=1, head_size=8, dtype=torch.float32
+        )
+        for span in group_tokens_per_block
+    ]
+    connector, _ = _connector(lookup_hit=prompt, kv_cache_config=_cache_config(specs))
 
     assert connector.get_num_new_matched_tokens(
         _request(prompt_tokens=prompt, max_tokens=1), 0
@@ -327,13 +349,24 @@ def _sliding_window_blocks(num_tokens: int) -> list[int]:
         2 * CHUNK,
     ],
 )
-def test_full_prompt_hit_keeps_the_sliding_window_vllm_recomputes_with(prompt: int):
+def test_full_prompt_hit_keeps_the_sliding_window_vllm_recomputes_with(
+    prompt: int,
+) -> None:
     """With a sliding-window group the hit is P - 1, as in vLLM's Offloading
     connector, so the window of the first token vLLM computes is allocated;
     when token P - 1 starts a block only the full chunks load."""
-    connector, scheduler_adapter = _connector(lookup_hit=prompt)
-    connector._full_hit_holds_back_last_token = True
-    connector._group_tokens_per_block = [GRID]
+    config = _cache_config(
+        [
+            SlidingWindowSpec(
+                block_size=GRID,
+                num_kv_heads=1,
+                head_size=8,
+                dtype=torch.float32,
+                sliding_window=WINDOW,
+            )
+        ]
+    )
+    connector, scheduler_adapter = _connector(lookup_hit=prompt, kv_cache_config=config)
     request = _request(prompt_tokens=prompt, max_tokens=1)
 
     need, async_load = connector.get_num_new_matched_tokens(request, 0)
@@ -361,101 +394,169 @@ def test_full_prompt_hit_keeps_the_sliding_window_vllm_recomputes_with(prompt: i
     assert meta.op.block_ids == [blocks[: -(-meta.op.end // GRID)]]
 
 
-def test_boundary_state_block_is_pinned_until_the_request_is_sent():
-    connector, _ = _connector(lookup_hit=0)
+class _ScratchSpec(FullAttentionSpec):
+    """A scratch cache spec with no reusable prefix."""
+
+    prefix_cacheable = False
+
+
+@dataclass
+class _BoundarySchedulerOutput(SchedulerOutput):
+    """Model the native boundary-state handoff on vLLM releases that lack it."""
+
+    kv_connector_block_state: object = None
+
+
+def _cache_config(specs: list[KVCacheSpec]) -> KVCacheConfig:
+    """Build the native group geometry without allocating tensors."""
+    return KVCacheConfig(
+        num_blocks=1024,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+        ],
+    )
+
+
+def _boundary_connector(
+    lookup_hit: int,
+) -> tuple[LMCacheMPConnector, MagicMock, MagicMock]:
+    """Exercise the future native boundary-state contract through public callbacks."""
+    config = _cache_config(
+        [
+            FullAttentionSpec(
+                block_size=GRID, num_kv_heads=1, head_size=8, dtype=torch.float32
+            ),
+            MambaSpec(
+                block_size=CHUNK,
+                shapes=((8,),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+            ),
+        ]
+    )
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            connector_module, "SchedulerOutput", _BoundarySchedulerOutput
+        )
+        connector, adapter = _connector(
+            lookup_hit, kv_cache_config=config, block_size=CHUNK
+        )
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
-    connector._boundary_state_groups = [1]
-    connector._pinned_boundary_state_blocks = {}
-    connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
-    connector._unfull_chunk_grid = GRID
-    tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
-    scheduler_output = SimpleNamespace(
+    connector.bind_gpu_block_pool(pool)
+    return connector, adapter, pool
+
+
+def _boundary_step(request_id: str, computed: int) -> SimpleNamespace:
+    """A native scheduling step carrying one offered boundary-state block."""
+    return SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id=request_id, num_computed_tokens=computed)
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={request_id: PROMPT - computed},
+        total_num_scheduled_tokens=PROMPT - computed,
+        preempted_req_ids=set(),
         kv_connector_block_state=SimpleNamespace(
             boundary_state_offloads={
-                "req-0": [(1, BOUNDARY_STATE_BLOCK, TAIL_BOUNDARY)]
+                request_id: [(1, BOUNDARY_STATE_BLOCK, TAIL_BOUNDARY)]
             }
-        )
+        ),
     )
-    metadata = MagicMock()
 
-    connector._add_unfull_chunk_stores(scheduler_output, tracker, metadata)
 
-    (r_meta,), _ = metadata.add_request_metadata.call_args
-    assert r_meta.op.end == TAIL_BOUNDARY
+def test_boundary_state_block_is_pinned_until_the_request_is_sent() -> None:
+    connector, _, pool = _boundary_connector(lookup_hit=0)
+    request = _request()
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    blocks = (list(range(-(-PROMPT // GRID))), MAMBA_BLOCKS)
+    connector.update_state_after_alloc(
+        request, MagicMock(get_block_ids=lambda blocks=blocks: blocks), 0
+    )
+    metadata = connector.build_connector_meta(_boundary_step(request.request_id, 0))
+    (r_meta,) = [meta for meta in metadata.requests if meta.op.end == TAIL_BOUNDARY]
+    assert r_meta.op.block_ids[1] == [BOUNDARY_STATE_BLOCK]
     pool.touch.assert_called_once_with(["boundary-state-block"])
     connector.update_connector_output(
         SimpleNamespace(
             kv_cache_events=None,
             kv_connector_worker_meta=None,
-            finished_sending={"req-0"},
+            finished_sending={request.request_id},
         )
     )
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
-def test_pinned_boundary_state_block_is_released_after_a_preemption():
-    """A request stores its tail, is preempted, then hits the whole tail and
-    stores nothing more. It still delays its free, so the block it pinned
-    before the preemption is released when it is reported sent."""
-    connector, scheduler_adapter = _connector(lookup_hit=2 * CHUNK)
-    pool = MagicMock()
-    pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
-    connector._boundary_state_groups = [1]
-    connector._pinned_boundary_state_blocks = {}
-    connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
-    connector._delay_free_req_ids = set()
-    scheduler_output = SimpleNamespace(
-        kv_connector_block_state=SimpleNamespace(
-            boundary_state_offloads={
-                "req-0": [(1, BOUNDARY_STATE_BLOCK, TAIL_BOUNDARY)]
-            }
-        )
-    )
+def test_pinned_boundary_state_block_is_released_after_a_preemption() -> None:
+    """A preempted request keeps its previously pinned tail until STORE completes."""
+    connector, adapter, pool = _boundary_connector(lookup_hit=2 * CHUNK)
     request = _request()
     for status, hit in (
         (RequestStatus.WAITING, 2 * CHUNK),
         (RequestStatus.PREEMPTED, TAIL_BOUNDARY),
     ):
         request.status = status
-        scheduler_adapter.check_lookup_result.return_value = hit
-        connector.get_num_new_matched_tokens(request, 0)
-        tracker = connector.request_trackers["req-0"]
-        tracker.append_block_ids((list(range(-(-PROMPT // 16))), MAMBA_BLOCKS))
-        tracker.increase_num_scheduled_tokens(PROMPT - hit)
-        tracker.state = LMCacheMPRequestState.READY
-        connector._add_unfull_chunk_stores(scheduler_output, tracker, MagicMock())
+        adapter.check_lookup_result.return_value = hit
+        assert connector.get_num_new_matched_tokens(request, 0) == (hit, True)
+        blocks = (list(range(-(-PROMPT // GRID))), MAMBA_BLOCKS)
+        connector.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda blocks=blocks: blocks), hit
+        )
+        # The retrieve completes before the next forward.
+        connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                ),
+                num_scheduled_tokens={},
+                total_num_scheduled_tokens=0,
+                preempted_req_ids=set(),
+            )
+        )
+        tracker = connector.request_trackers[request.request_id]
+        # vLLM has already retrieved the prefix, so the forward schedules
+        # only the remaining tokens; logical tracker progress includes the hit.
+        tracker.increase_num_scheduled_tokens(hit)
+        metadata = connector.build_connector_meta(
+            _boundary_step(request.request_id, hit)
+        )
+        if status == RequestStatus.WAITING:
+            assert any(meta.op.end == TAIL_BOUNDARY for meta in metadata.requests)
+        else:
+            assert not metadata.requests
 
-    assert not tracker.store_scheduled
     assert connector.request_finished(request, []) == (True, None)
     connector.update_connector_output(
         SimpleNamespace(
             kv_cache_events=None,
             kv_connector_worker_meta=None,
-            finished_sending={"req-0"},
+            finished_sending={request.request_id},
         )
     )
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
-def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
+def _connector(
+    lookup_hit: int,
+    *,
+    kv_cache_config: KVCacheConfig | None = None,
+    block_size: int = GRID,
+) -> tuple[LMCacheMPConnector, MagicMock]:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = CHUNK
     scheduler_adapter.check_lookup_result.return_value = lookup_hit
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
-    connector.request_trackers = {}
-    connector.scheduler_adapter = scheduler_adapter
-    connector._reserve_last_token_for_lookup = True
-    connector._save_unfull_chunk = True
-    connector._hit_alignment_tokens = 16
-    connector._unfull_chunk_grid = GRID
-    connector._connector_stats = MagicMock()
-    connector.lazy_offload = False
-    connector._prefix_replay_tokens = 0
-    connector._full_hit_holds_back_last_token = False
+    connector = make_scheduler_connector(
+        scheduler_adapter,
+        block_size,
+        extra_config={"lmcache.mp.save_unfull_chunk": True},
+        mamba_cache_mode="align",
+        kv_cache_config=kv_cache_config,
+        hash_block_size=GRID,
+    )
     return connector, scheduler_adapter
 
 

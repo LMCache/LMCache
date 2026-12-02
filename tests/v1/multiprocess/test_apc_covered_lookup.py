@@ -14,7 +14,7 @@ backend:
 """
 
 # Standard
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 import importlib.util
 import threading
@@ -34,6 +34,18 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
     make_scheduler_adapter,
 )
 
+if importlib.util.find_spec("vllm") is not None:
+    # Third Party
+    from vllm.v1.request import RequestStatus
+
+    # First Party
+    from tests.v1.mp_connector_test_utils import make_scheduler_connector
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
+    from lmcache.integration.vllm.lmcache_mp_metadata import LMCacheMPRequestTracker
+
 CHUNK_SIZE = 16
 
 # The connector and its tracker import vLLM at module top, so the tests that
@@ -49,10 +61,7 @@ requires_vllm = pytest.mark.skipif(
 class _FakeRequest:
     """Duck-typed vLLM Request carrying only what the tracker reads."""
 
-    def __init__(self, prompt_token_ids: list[int]):
-        # Third Party
-        from vllm.v1.request import RequestStatus
-
+    def __init__(self, prompt_token_ids: list[int]) -> None:
         self.request_id = "req-covered"
         self.status = RequestStatus.WAITING
         self.cache_salt = ""
@@ -148,7 +157,7 @@ def test_submit_sends_key_start_and_reports_whether_it_sent(
 
 
 @requires_vllm
-def test_covered_boundary_frozen_only_when_a_lookup_is_sent():
+def test_covered_boundary_frozen_only_when_a_lookup_is_sent() -> None:
     """A no-op poll must not move ``apc_covered_tokens``.
 
     ``lookup_started_at`` is cleared once a result lands while the request
@@ -157,28 +166,19 @@ def test_covered_boundary_frozen_only_when_a_lookup_is_sent():
     the frozen value would diverge from the one the in-flight lookup used --
     making the shrink check compare against a boundary the server never had.
     """
-    # First Party
-    from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
-
     adapter = MagicMock()
     adapter.lmcache_tokens_per_chunk = CHUNK_SIZE
     # A lookup is already in flight, so the adapter sends nothing.
     adapter.maybe_submit_lookup_request.return_value = False
     adapter.check_lookup_result.return_value = None
 
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
-    connector.request_trackers = {}
-    connector.scheduler_adapter = adapter
-    connector._reserve_last_token_for_lookup = False
-    connector._save_unfull_chunk = False
-    connector._hit_alignment_tokens = CHUNK_SIZE
-    connector._connector_stats = MagicMock()
-    connector.lazy_offload = False
+    connector = make_scheduler_connector(adapter, CHUNK_SIZE)
 
     request = _FakeRequest(list(range(8 * CHUNK_SIZE)))
-    tracker = connector._get_or_create_request_tracker(request)
-    # The in-flight lookup was built on a 4-chunk APC hit.
-    tracker.apc_covered_tokens = 4 * CHUNK_SIZE
+    adapter.maybe_submit_lookup_request.return_value = True
+    connector.get_num_new_matched_tokens(request, 4 * CHUNK_SIZE)
+    adapter.maybe_submit_lookup_request.return_value = False
+    tracker = connector.request_trackers[request.request_id]
     tracker.lookup_started_at = None  # cleared when the previous result landed
 
     # Poll again while a 7-chunk APC hit is visible. Before the fix this
@@ -188,7 +188,9 @@ def test_covered_boundary_frozen_only_when_a_lookup_is_sent():
     assert tracker.apc_covered_tokens == 4 * CHUNK_SIZE
 
 
-def _shrink_connector(covered_chunks: int = 4):
+def _shrink_connector(
+    covered_chunks: int = 4,
+) -> tuple["LMCacheMPConnector", MagicMock, _FakeRequest, "LMCacheMPRequestTracker"]:
     """A connector poised at the shrink check inside the lookup poll.
 
     Models the second poll of a request whose first poll already submitted a
@@ -197,25 +199,20 @@ def _shrink_connector(covered_chunks: int = 4):
     in. Callers vary ``num_computed_tokens`` to move vLLM's APC hit relative
     to that boundary.
     """
-    # First Party
-    from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
-
     adapter = MagicMock()
     adapter.lmcache_tokens_per_chunk = CHUNK_SIZE
     adapter.maybe_submit_lookup_request.return_value = False
     adapter.check_lookup_result.return_value = 6 * CHUNK_SIZE
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
-    connector.request_trackers = {}
-    connector.scheduler_adapter = adapter
-    connector._reserve_last_token_for_lookup = False
-    connector._save_unfull_chunk = False
-    connector._hit_alignment_tokens = CHUNK_SIZE
-    connector._connector_stats = MagicMock()
-    connector.lazy_offload = False
+    connector = make_scheduler_connector(adapter, CHUNK_SIZE)
 
     request = _FakeRequest(list(range(8 * CHUNK_SIZE)))
-    tracker = connector._get_or_create_request_tracker(cast(Any, request))
-    tracker.apc_covered_tokens = covered_chunks * CHUNK_SIZE
+    adapter.maybe_submit_lookup_request.return_value = True
+    adapter.check_lookup_result.return_value = None
+    connector.get_num_new_matched_tokens(request, covered_chunks * CHUNK_SIZE)
+    adapter.maybe_submit_lookup_request.reset_mock()
+    adapter.maybe_submit_lookup_request.return_value = False
+    adapter.check_lookup_result.return_value = 6 * CHUNK_SIZE
+    tracker = connector.request_trackers[request.request_id]
     return connector, adapter, request, tracker
 
 

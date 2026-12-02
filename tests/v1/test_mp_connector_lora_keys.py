@@ -21,9 +21,6 @@ import pytest
 pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 
 # Third Party
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
-    KVConnectorRole,
-)
 from vllm.lora.request import LoRARequest  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
@@ -41,6 +38,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestTracker,
 )
 from lmcache.integration.vllm.utils import LORA_TAG_KEY  # noqa: E402
+from tests.v1.mp_connector_test_utils import make_scheduler_connector
 
 ADAPTER_A = LoRARequest("adapter-a", 1, "/adapters/a")
 ADAPTER_B = LoRARequest("adapter-b", 2, "/adapters/b")
@@ -94,16 +92,7 @@ def _documented_tag(lora_request: LoRARequest) -> str:
 def _scheduler_connector(scheduler_adapter: MagicMock) -> LMCacheMPConnector:
     """A scheduler-side connector whose server calls go to the mock."""
     scheduler_adapter.lmcache_tokens_per_chunk = 64
-    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
-    connector.request_trackers = {}
-    connector.scheduler_adapter = scheduler_adapter
-    connector._reserve_last_token_for_lookup = False
-    connector.lazy_offload = False
-    connector._save_unfull_chunk = False
-    connector._hit_alignment_tokens = 64
-    connector._connector_stats = MagicMock()
-    connector._mamba_relocation_window = 0
-    return connector
+    return make_scheduler_connector(scheduler_adapter, 64)
 
 
 def test_base_model_request_gets_no_lora_tag():
@@ -160,7 +149,7 @@ def test_client_sent_lora_tag_is_dropped():
     ) == {"lmcache.tag.team": "t1", LORA_TAG_KEY: _documented_tag(ADAPTER_A)}
 
 
-def test_lookup_carries_the_lora_tag():
+def test_lookup_carries_the_lora_tag() -> None:
     request = _FakeRequest(
         list(range(128)), cache_salt="user-a", lora_request=ADAPTER_A
     )
@@ -177,20 +166,15 @@ def test_lookup_carries_the_lora_tag():
     }
 
 
-def test_eager_lookup_carries_the_lora_tag():
+def test_eager_lookup_carries_the_lora_tag() -> None:
     request = _FakeRequest([1, 2, 3], lora_request=ADAPTER_A)
     tracker = LMCacheMPRequestTracker(request)
     scheduler_adapter = MagicMock()
-    connector = SimpleNamespace(
-        role=KVConnectorRole.SCHEDULER,
-        _eager_prefetch=True,
-        _reserve_last_token_for_lookup=False,
-        _save_unfull_chunk=False,
-        scheduler_adapter=scheduler_adapter,
-        _get_or_create_request_tracker=MagicMock(return_value=tracker),
+    scheduler_adapter.lmcache_tokens_per_chunk = 64
+    connector = make_scheduler_connector(
+        scheduler_adapter, 64, extra_config={"lmcache.mp.eager_prefetch": True}
     )
-
-    LMCacheMPConnector.on_new_request(connector, request)
+    connector.on_new_request(request)
 
     scheduler_adapter.maybe_submit_lookup_request.assert_called_once_with(
         request.request_id,
@@ -202,7 +186,7 @@ def test_eager_lookup_carries_the_lora_tag():
     )
 
 
-def test_lock_release_carries_the_lora_tag():
+def test_lock_release_carries_the_lora_tag() -> None:
     request = _FakeRequest(
         list(range(128)), cache_salt="user-a", lora_request=ADAPTER_A
     )
