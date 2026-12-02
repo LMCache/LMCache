@@ -239,6 +239,7 @@ def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -
         else "register_kv_cache"
     )
     client = Mock()
+    client.get_experimental.return_value.result.return_value = ["ping_registered"]
     client.ping.return_value.result.return_value = True
     registered = threading.Event()
     registered.set()
@@ -317,6 +318,7 @@ def test_heartbeat_falls_back_only_on_legacy_server(
             client.ping.assert_not_called()
         else:
             assert probe() is True
+            client.ping_registered.assert_not_called()
             client.ping.assert_called_once_with(connector.instance_id)
 
 

@@ -31,6 +31,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
@@ -674,9 +675,6 @@ class UnifiedLMCacheMPConnector:
 
     def _probe_registration(self) -> bool | None:
         """Check the registration used by the active transfer context."""
-        # First Party
-        from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
         with self._transfer_ctx_lock:
             context = self._transfer_ctx
         registration_type = (
