@@ -126,8 +126,8 @@ class TestFactoryRegistry:
     )
     def test_create_raw_block_via_registry(self):
         # First Party
-        from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-            RawBlockL2Adapter,
+        from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
+            RawBlockNativeL2Adapter,
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -143,7 +143,7 @@ class TestFactoryRegistry:
                 meta_enable_periodic=False,
             )
             adapter = create_l2_adapter_from_registry(config)
-            assert isinstance(adapter, RawBlockL2Adapter)
+            assert isinstance(adapter, RawBlockNativeL2Adapter)
             adapter.close()
 
     def test_duplicate_factory_raises(self):

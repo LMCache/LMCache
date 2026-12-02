@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Raw-block connector and MP adapter configuration."""
+"""
+Raw-block L2 adapter for LMCache MP mode.
+
+Uses RawBlockCore as the synchronous durable engine and adapts it to the
+non-blocking L2AdapterInterface contract with separate eventfds for store,
+lookup, and load.
+"""
 
 # Future
 from __future__ import annotations
@@ -7,34 +13,34 @@ from __future__ import annotations
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
-from queue import Empty, SimpleQueue
-from typing import Any, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, ParamSpec, TypeVar, cast
 import threading
+
+if TYPE_CHECKING:
+    from lmcache.lmcache_native import Bitmap
+    from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
 
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
+from lmcache.v1.distributed.internal_api import L2StoreResult
+from lmcache.v1.distributed.l2_adapters.base import (
+    L2AdapterInterface,
+    L2TaskId,
+)
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import (
     register_l2_adapter_factory,
-)
-from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
-    ConnectorInventory,
-    ConnectorInventoryChange,
-    ConnectorTaskCompletion,
-    NativeConnectorL2Adapter,
-    ObjectStorageConnector,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block import (
     DEFAULT_IOURING_QUEUE_DEPTH,
@@ -45,11 +51,19 @@ from lmcache.v1.distributed.l2_adapters.raw_block import (
     normalize_raw_block_io_engine,
     normalize_raw_block_placement_ids,
 )
-from lmcache.v1.distributed.l2_adapters.raw_block.core import RawBlockIndexChange
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import EventNotifier, create_event_notifier
 
 logger = init_logger(__name__)
+
+RawBlockStoreTaskResult = tuple[
+    bool,
+    list[ObjectKey],
+    list[int],
+]
+
+_TaskArgs = ParamSpec("_TaskArgs")
+_TaskResult = TypeVar("_TaskResult")
 
 _FDP_DATA_PLACEMENT_POLICY_NONE = "none"
 _FDP_DATA_PLACEMENT_POLICY_CACHE_SALT_PREFIX = "cache_salt_prefix"
@@ -195,6 +209,13 @@ def _detect_node_gpu_count() -> int:
 def _local_rank_from_kv_rank(kv_rank: int) -> int:
     """Extract the local rank encoded in an ObjectKey KV rank."""
     return int(kv_rank) & 0xFF
+
+
+def _make_bitmap(size: int) -> "Bitmap":
+    # First Party
+    from lmcache.lmcache_native import Bitmap
+
+    return Bitmap(size)
 
 
 class RawBlockL2AdapterConfig(L2AdapterConfigBase):
@@ -532,14 +553,14 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         )
 
 
-class RawBlockConnector(ObjectStorageConnector):
-    """Asynchronous object connector over the synchronous raw-block core."""
+class RawBlockL2Adapter(L2AdapterInterface):
+    """MP L2 adapter that persists KV objects into raw-block slots."""
 
     def __init__(
         self,
         config: RawBlockL2AdapterConfig,
-        l1_memory_desc: L1MemoryDesc | None = None,
-    ) -> None:
+        l1_memory_desc: "Optional[L1MemoryDesc]" = None,
+    ):
         """Initialize the MP raw-block L2 adapter.
 
         Args:
@@ -557,6 +578,7 @@ class RawBlockConnector(ObjectStorageConnector):
             Resources created before an initialization failure are closed before
             the exception is re-raised.
         """
+        super().__init__()
         if (
             (config.use_odirect or config.use_uring_cmd)
             and l1_memory_desc is not None
@@ -569,17 +591,17 @@ class RawBlockConnector(ObjectStorageConnector):
 
         self._closed = False
         self._core: RawBlockCore
-        self._notifier: EventNotifier | None = None
-        self._records: SimpleQueue[RawBlockIndexChange | ConnectorTaskCompletion] = (
-            SimpleQueue()
-        )
-        self._lock = threading.Lock()
-        self._next_future_id = 0
+        self._store_efd: EventNotifier | None = None
+        self._lookup_efd: EventNotifier | None = None
+        self._load_efd: EventNotifier | None = None
         self._store_pool: ThreadPoolExecutor
         self._lookup_pool: ThreadPoolExecutor
         self._load_pool: ThreadPoolExecutor
-        self._delete_pool: ThreadPoolExecutor
         self._fdp_lock = threading.Lock()
+        self._memory_tags = MemoryTags(
+            MemorySegment.STORAGE,
+            MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL,
+        )
         self._fdp_data_placement_policy = config.fdp_data_placement_policy
         self._fdp_slot_reuse_policy = config.fdp_slot_reuse_policy
         self._fdp_cache_salt_bucket_placements: dict[str, int] = {}
@@ -591,9 +613,7 @@ class RawBlockConnector(ObjectStorageConnector):
         self._fdp_fallback_warning_emitted = False
 
         try:
-            self._core = RawBlockCore(
-                config.to_core_config(), enqueue_index_change=self._records.put
-            )
+            self._core = RawBlockCore(config.to_core_config())
             self._fdp_enabled = bool(config.fdp_enabled)
             self._fdp_discovered_status: list[tuple[int, int]] = []
             self._fdp_placement_ids: list[int] = []
@@ -622,7 +642,15 @@ class RawBlockConnector(ObjectStorageConnector):
                             "io_uring I/O.",
                             e,
                         )
-            self._notifier = create_event_notifier()
+            self._max_capacity_bytes = int(
+                self._core.report_status().get("usable_capacity_bytes", 0)
+            )
+            self._seed_usage_from_core_snapshot()
+
+            self._store_efd = create_event_notifier()
+            self._lookup_efd = create_event_notifier()
+            self._load_efd = create_event_notifier()
+
             self._store_pool = ThreadPoolExecutor(
                 max_workers=config.num_store_workers,
                 thread_name_prefix="rawblk-store",
@@ -635,94 +663,241 @@ class RawBlockConnector(ObjectStorageConnector):
                 max_workers=config.num_load_workers,
                 thread_name_prefix="rawblk-load",
             )
-            self._delete_pool = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix="rawblk-delete",
-            )
         except Exception:
-            self._close_resources()
+            self._cleanup_after_init_failure()
             raise
 
-    def initial_inventory(self) -> ConnectorInventory:
-        """Return slot charges and usable capacity from the restored index."""
-        sizes = {
-            key: self._core.slot_bytes
-            for key in self._decode_keys(self._core.snapshot_indexed_keys())
-        }
-        return ConnectorInventory(
-            sizes, int(self._core.report_status()["usable_capacity_bytes"])
-        )
+        self._lock = threading.Lock()
+        self._next_task_id: L2TaskId = 0
 
-    def event_fd(self) -> int:
-        """Return the notifier fd shared by all operations."""
-        assert self._notifier is not None
-        return self._notifier.fileno()
+        self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
+        self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
+        self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
 
-    def drain_completions(
+        self._store_inflight_tasks: int = 0
+        self._lookup_inflight_tasks: int = 0
+        self._load_inflight_tasks: int = 0
+
+    def get_store_event_fd(self) -> int:
+        """Return the eventfd signaled when store tasks complete."""
+        if self._store_efd is None:
+            return -1
+        return self._store_efd.fileno()
+
+    def get_lookup_and_lock_event_fd(self) -> int:
+        """Return the eventfd signaled when lookup-and-lock tasks complete."""
+        if self._lookup_efd is None:
+            return -1
+        return self._lookup_efd.fileno()
+
+    def get_load_event_fd(self) -> int:
+        """Return the eventfd signaled when load tasks complete."""
+        if self._load_efd is None:
+            return -1
+        return self._load_efd.fileno()
+
+    def submit_store_task(
         self,
-    ) -> list[ConnectorTaskCompletion | ConnectorInventoryChange]:
-        """Consume the signal and return records in index commit order."""
-        assert self._notifier is not None
-        self._notifier.consume()
-        records: list[ConnectorTaskCompletion | ConnectorInventoryChange] = []
-        while True:
-            try:
-                record = self._records.get_nowait()
-            except Empty:
-                return records
-            if isinstance(record, ConnectorTaskCompletion):
-                records.append(record)
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> L2TaskId:
+        """Submit a non-blocking raw-block store task.
+
+        Args:
+            keys: Object keys to persist.
+            objects: Memory objects containing payloads for ``keys``.
+
+        Returns:
+            Task ID that can be observed through ``pop_completed_store_tasks``.
+            A failed native worker produces an unsuccessful task result without
+            queuing a write.
+
+        Raises:
+            ValueError: If either list is empty or the lengths differ.
+            RuntimeError: If the adapter is closed.
+        """
+        if not keys or not objects:
+            raise ValueError("keys and objects must be non-empty")
+        if len(keys) != len(objects):
+            raise ValueError("keys and objects must have the same length")
+
+        with self._lock:
+            self._raise_if_closed_locked()
+            task_id = self._get_next_task_id_locked()
+            self._store_inflight_tasks += 1
+        try:
+            future = self._submit_task(
+                self._store_pool, self._run_store_task, list(keys), list(objects)
+            )
+        except Exception:
+            with self._lock:
+                self._store_inflight_tasks -= 1
+            raise
+        future.add_done_callback(partial(self._finish_store_task, task_id))
+        return task_id
+
+    def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
+        """Drain and return completed store task results."""
+        with self._lock:
+            completed = self._completed_store_tasks
+            self._completed_store_tasks = {}
+        return completed
+
+    def submit_lookup_and_lock_task(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> L2TaskId:
+        """Submit a non-blocking lookup-and-lock task.
+
+        Args:
+            keys: Object keys to look up in raw-block L2.
+
+        Returns:
+            Task ID whose bitmap can be queried with
+            ``query_lookup_and_lock_result``. A failed native worker completes
+            with an all-zero bitmap without queuing work or locking keys.
+
+        Raises:
+            ValueError: If ``keys`` is empty.
+            RuntimeError: If the adapter is closed.
+        """
+        if not keys:
+            raise ValueError("keys must be non-empty")
+        with self._lock:
+            self._raise_if_closed_locked()
+            task_id = self._get_next_task_id_locked()
+            self._lookup_inflight_tasks += 1
+        try:
+            future = self._submit_task(
+                self._lookup_pool, self._run_lookup_task, list(keys)
+            )
+        except Exception:
+            with self._lock:
+                self._lookup_inflight_tasks -= 1
+            raise
+        future.add_done_callback(partial(self._finish_lookup_task, task_id, len(keys)))
+        return task_id
+
+    def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
+        """Return and remove a completed lookup bitmap if available."""
+        with self._lock:
+            return self._completed_lookup_tasks.pop(task_id, None)
+
+    def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        """Release L2 locks acquired by lookup-and-lock."""
+        encoded_keys = [encode_object_key(key).encoded for key in keys]
+        self._core.unlock_many(encoded_keys)
+
+    def submit_load_task(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> L2TaskId:
+        """Submit a non-blocking raw-block load task.
+
+        Args:
+            keys: Object keys to load.
+            objects: Caller-provided destination buffers.
+
+        Returns:
+            Task ID whose bitmap can be queried with ``query_load_result``.
+            A failed native worker completes with an all-zero bitmap without
+            queuing a read.
+
+        Raises:
+            ValueError: If either list is empty or the lengths differ.
+            RuntimeError: If the adapter is closed.
+        """
+        if not keys or not objects:
+            raise ValueError("keys and objects must be non-empty")
+        if len(keys) != len(objects):
+            raise ValueError("keys and objects must have the same length")
+
+        with self._lock:
+            self._raise_if_closed_locked()
+            task_id = self._get_next_task_id_locked()
+            self._load_inflight_tasks += 1
+        try:
+            future = self._submit_task(
+                self._load_pool, self._run_load_task, list(keys), list(objects)
+            )
+        except Exception:
+            with self._lock:
+                self._load_inflight_tasks -= 1
+            raise
+        future.add_done_callback(partial(self._finish_load_task, task_id, len(keys)))
+        return task_id
+
+    def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        """Return and remove a completed load bitmap if available."""
+        with self._lock:
+            return self._completed_load_tasks.pop(task_id, None)
+
+    def delete(self, keys: list[ObjectKey]) -> None:
+        """Delete keys from raw-block L2 and notify listeners for removals."""
+        encoded_keys = [encode_object_key(key).encoded for key in keys]
+        metas = self._core.get_metadata_many(encoded_keys)
+        deleted_bitmap = self._core.delete_many(encoded_keys, force=False)
+        deleted_keys: list[ObjectKey] = []
+        deleted_sizes: list[int] = []
+        for key, meta, deleted in zip(keys, metas, deleted_bitmap, strict=False):
+            if not deleted:
                 continue
-            keys = self._decode_keys(record.keys)
-            previous = records[-1] if records else None
-            # Preserve the batching of adjacent slot charges and removals.
-            if (
-                isinstance(previous, ConnectorInventoryChange)
-                and previous.occupied_bytes_per_key == record.occupied_bytes_per_key
-                and previous.capacity_bytes is None
-                and record.capacity_bytes is None
-            ):
-                previous.keys.extend(keys)
-            else:
-                records.append(
-                    ConnectorInventoryChange(
-                        keys, record.occupied_bytes_per_key, record.capacity_bytes
-                    )
-                )
+            deleted_keys.append(key)
+            deleted_sizes.append(0 if meta is None else int(self._core.slot_bytes))
+        if deleted_keys:
+            try:
+                self._notify_keys_deleted(deleted_keys, deleted_sizes)
+            except Exception as e:
+                logger.warning("RawBlockL2Adapter delete notification failed: %s", e)
 
-    def submit_batch_set(self, keys: list[ObjectKey], objs: list[MemoryObj]) -> int:
-        """Queue writes using the original memory objects and placement policy."""
-        return self._submit(
-            self._store_pool, len(keys), partial(self._store, list(keys), list(objs))
-        )
+    def register_listener(self, listener: "L2AdapterListener") -> None:
+        """Register a listener and seed it with currently indexed keys."""
+        super().register_listener(listener)
+        keys = self._snapshot_indexed_object_keys()
+        if not keys:
+            return
+        try:
+            slot_bytes = int(self._core.slot_bytes)
+            listener.on_l2_keys_stored(keys, [slot_bytes] * len(keys))
+        except Exception as e:
+            logger.warning(
+                "RawBlockL2Adapter listener recovery bootstrap failed: %s", e
+            )
 
-    def submit_batch_lookup_and_lock(self, keys: list[ObjectKey]) -> int:
-        """Queue an atomic lookup and pin of the hits."""
-        return self._submit(
-            self._lookup_pool, len(keys), partial(self._lookup, list(keys))
-        )
+    def get_memory_tags(self) -> MemoryTags:
+        """Return local storage tags; remote when the adapter is shared."""
+        return self._memory_tags
 
-    def unlock_many(self, keys: list[ObjectKey]) -> None:
-        """Release one pin per key in the core."""
-        self._core.unlock_many([encode_object_key(key).encoded for key in keys])
+    def close(self) -> None:
+        """Wait for worker pools, close the core, and close eventfds."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
 
-    def submit_batch_get(self, keys: list[ObjectKey], objs: list[MemoryObj]) -> int:
-        """Queue reads into the original memory objects."""
-        return self._submit(
-            self._load_pool, len(keys), partial(self._load, list(keys), list(objs))
-        )
+        self._store_pool.shutdown(wait=True)
+        self._lookup_pool.shutdown(wait=True)
+        self._load_pool.shutdown(wait=True)
 
-    def submit_batch_delete(self, keys: list[ObjectKey]) -> int:
-        """Queue deletion of unpinned entries, even after an I/O worker error."""
-        return self._submit(
-            self._delete_pool,
-            len(keys),
-            partial(self._delete, list(keys)),
-            requires_io=False,
-        )
+        self._core.close()
+
+        with self._lock:
+            store_efd = self._store_efd
+            lookup_efd = self._lookup_efd
+            load_efd = self._load_efd
+            self._store_efd = None
+            self._lookup_efd = None
+            self._load_efd = None
+
+        if store_efd is not None:
+            store_efd.close()
+        if lookup_efd is not None:
+            lookup_efd.close()
+        if load_efd is not None:
+            load_efd.close()
 
     def report_status(self) -> dict:
-        """Return device health, placement policy, and core status."""
+        """Return adapter health, task counters, and core status."""
         core_status = self._core.report_status()
         with self._fdp_lock:
             fdp_cache_salt_bucket_placements = dict(
@@ -741,6 +916,10 @@ class RawBlockConnector(ObjectStorageConnector):
         with self._lock:
             return {
                 "is_healthy": core_status.get("is_healthy", True) and not self._closed,
+                "type": "RawBlockL2Adapter",
+                "store_inflight_task_count": self._store_inflight_tasks,
+                "lookup_inflight_task_count": self._lookup_inflight_tasks,
+                "load_inflight_task_count": self._load_inflight_tasks,
                 "fdp_enabled": self._fdp_enabled,
                 "fdp_discovered_status": list(self._fdp_discovered_status),
                 "fdp_placement_ids": list(self._fdp_placement_ids),
@@ -754,101 +933,11 @@ class RawBlockConnector(ObjectStorageConnector):
                 ),
                 "fdp_cache_salt_fallback_count": fdp_cache_salt_fallback_count,
                 "fdp_cache_salt_fallback_buckets": fdp_cache_salt_fallback_buckets,
+                "completed_store_task_count": len(self._completed_store_tasks),
+                "completed_lookup_task_count": len(self._completed_lookup_tasks),
+                "completed_load_task_count": len(self._completed_load_tasks),
                 "core": core_status,
             }
-
-    def close(self) -> None:
-        """Join the workers before closing the core and notifier."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-        self._close_resources()
-
-    def _close_resources(self) -> None:
-        for name in ("_store_pool", "_lookup_pool", "_load_pool", "_delete_pool"):
-            pool = getattr(self, name, None)
-            if pool is not None:
-                pool.shutdown(wait=True)
-        try:
-            core = getattr(self, "_core", None)
-            if core is not None:
-                core.close()
-        finally:
-            if self._notifier is not None:
-                self._notifier.close()
-
-    def _submit(
-        self,
-        pool: ThreadPoolExecutor,
-        num_keys: int,
-        work: Callable[[], tuple[list[bool], int]],
-        *,
-        requires_io: bool = True,
-    ) -> int:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("RawBlockConnector is closed")
-            future_id = self._next_future_id
-            self._next_future_id += 1
-            try:
-                if requires_io:
-                    self._core.raise_if_failed()
-            except RuntimeError as error:
-                future: Future[tuple[list[bool], int]] = Future()
-                future.set_exception(error)
-            else:
-                future = pool.submit(work)
-            future.add_done_callback(partial(self._finish, future_id, num_keys))
-            return future_id
-
-    def _finish(
-        self, future_id: int, num_keys: int, future: Future[tuple[list[bool], int]]
-    ) -> None:
-        try:
-            results, bytes_transferred = future.result()
-        except Exception:
-            logger.exception("Raw-block task %d failed", future_id)
-            results = [False] * num_keys
-            bytes_transferred = 0
-        self._records.put(
-            ConnectorTaskCompletion(future_id, results, bytes_transferred)
-        )
-        assert self._notifier is not None
-        self._notifier.notify()
-
-    def _store(
-        self, keys: list[ObjectKey], objs: list[MemoryObj]
-    ) -> tuple[list[bool], int]:
-        specs = [encode_object_key(key) for key in keys]
-        result = self._core.put_many(
-            specs, objs, placement_ids=self._assign_fdp_placement_ids(keys)
-        )
-        return result.results, len(result.stored_keys) * self._core.slot_bytes
-
-    def _lookup(self, keys: list[ObjectKey]) -> tuple[list[bool], int]:
-        encoded = [encode_object_key(key).encoded for key in keys]
-        return self._core.exists_many(encoded, lock=True), 0
-
-    def _load(
-        self, keys: list[ObjectKey], objs: list[MemoryObj]
-    ) -> tuple[list[bool], int]:
-        encoded = [encode_object_key(key).encoded for key in keys]
-        return self._core.load_many_into(encoded, objs), 0
-
-    def _delete(self, keys: list[ObjectKey]) -> tuple[list[bool], int]:
-        encoded = [encode_object_key(key).encoded for key in keys]
-        return self._core.delete_many(encoded, force=False), 0
-
-    @staticmethod
-    def _decode_keys(encoded_keys: list[str]) -> list[ObjectKey]:
-        keys: list[ObjectKey] = []
-        for encoded in encoded_keys:
-            try:
-                keys.append(decode_object_key(encoded))
-            except ValueError:
-                logger.exception("Could not decode indexed raw-block key %r", encoded)
-        return keys
 
     def _configure_fdp(self, configured_ids: Optional[list[int]]) -> None:
         """Fetch and register FDP placement identifiers for this adapter."""
@@ -910,6 +999,32 @@ class RawBlockConnector(ObjectStorageConnector):
             "RawBlockL2Adapter registered FDP placement identifiers: %s",
             self._fdp_placement_ids,
         )
+
+    def _raise_if_closed_locked(self) -> None:
+        """Reject submissions after the adapter has been closed."""
+        if self._closed:
+            raise RuntimeError("RawBlockL2Adapter is closed")
+
+    def _submit_task(
+        self,
+        executor: ThreadPoolExecutor,
+        function: Callable[_TaskArgs, _TaskResult],
+        *args: _TaskArgs.args,
+        **kwargs: _TaskArgs.kwargs,
+    ) -> Future[_TaskResult]:
+        """Propagate worker failure through a future without queuing work."""
+        try:
+            self._core.raise_if_failed()
+        except RuntimeError as error:
+            future: Future[_TaskResult] = Future()
+            future.set_exception(error)
+            return future
+        return executor.submit(function, *args, **kwargs)
+
+    def _get_next_task_id_locked(self) -> L2TaskId:
+        task_id = self._next_task_id
+        self._next_task_id += 1
+        return task_id
 
     def _assign_fdp_placement_ids(
         self,
@@ -1109,29 +1224,198 @@ class RawBlockConnector(ObjectStorageConnector):
         ):
             self._fdp_cache_salt_fallback_bucket_samples.add(bucket)
 
+    def _seed_usage_from_core_snapshot(self) -> None:
+        """Seed byte counters for entries recovered by RawBlockCore startup."""
+        recovered_keys = self._snapshot_indexed_object_keys()
+        if not recovered_keys:
+            return
 
-class RawBlockL2Adapter(NativeConnectorL2Adapter):
-    """Construct the MP native bridge with a raw-block connector."""
+        slot_bytes = int(self._core.slot_bytes)
+        total_delta = len(recovered_keys) * slot_bytes
+        by_salt: dict[str, int] = {}
+        for key in recovered_keys:
+            by_salt[key.cache_salt] = by_salt.get(key.cache_salt, 0) + slot_bytes
 
-    def __init__(
+        with self._usage_lock:
+            self._total_bytes_used += total_delta
+            for salt, delta in by_salt.items():
+                self._bytes_by_cache_salt[salt] = (
+                    self._bytes_by_cache_salt.get(salt, 0) + delta
+                )
+
+    def _snapshot_indexed_object_keys(self) -> list[ObjectKey]:
+        """Return decoded ObjectKeys for all indexed raw-block entries."""
+        keys: list[ObjectKey] = []
+        for encoded_key in self._core.snapshot_indexed_keys():
+            try:
+                keys.append(decode_object_key(encoded_key))
+            except Exception as e:
+                logger.warning(
+                    "RawBlockL2Adapter could not decode indexed key %r: %s",
+                    encoded_key,
+                    e,
+                )
+        return keys
+
+    def _run_store_task(
         self,
-        config: RawBlockL2AdapterConfig,
-        l1_memory_desc: L1MemoryDesc | None = None,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> RawBlockStoreTaskResult:
+        """Persist one submitted store batch in the worker pool.
+
+        Args:
+            keys: Object keys submitted for storage.
+            objects: Payload buffers aligned with ``keys``.
+
+        Returns:
+            A 3-tuple containing:
+
+            - task success for the whole batch
+            - newly stored object keys
+            - raw-block slot byte charges aligned with the newly stored keys
+        """
+        specs = [encode_object_key(key) for key in keys]
+        placement_ids = self._assign_fdp_placement_ids(keys)
+        put_result = self._core.put_many(specs, objects, placement_ids=placement_ids)
+        stored_encoded = set(put_result.stored_keys)
+        slot_bytes = int(self._core.slot_bytes)
+        stored_keys: list[ObjectKey] = []
+        stored_sizes: list[int] = []
+        for key, spec in zip(keys, specs, strict=False):
+            if spec.encoded not in stored_encoded:
+                continue
+            stored_keys.append(key)
+            stored_sizes.append(slot_bytes)
+        return all(put_result.results), stored_keys, stored_sizes
+
+    def _finish_store_task(
+        self,
+        task_id: L2TaskId,
+        future: Future[RawBlockStoreTaskResult],
     ) -> None:
-        """Open the configured raw device and register its inventory with MP."""
-        connector = RawBlockConnector(config, l1_memory_desc)
+        success = False
+        stored_keys: list[ObjectKey] = []
+        stored_sizes: list[int] = []
+        bytes_transferred = 0
         try:
-            super().__init__(
-                connector,
-                MemoryTags(
-                    MemorySegment.STORAGE,
-                    MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL,
-                ),
-                type_name="RawBlockL2Adapter",
+            success, stored_keys, stored_sizes = future.result()
+            bytes_transferred = sum(stored_sizes)
+        except Exception as e:
+            logger.error("RawBlockL2Adapter store task %d failed: %s", task_id, e)
+        with self._lock:
+            self._store_inflight_tasks -= 1
+            self._completed_store_tasks[task_id] = L2StoreResult(
+                success, bytes_transferred
             )
-        except Exception:
-            connector.close()
-            raise
+            event_fd = self._store_efd
+        if stored_keys:
+            try:
+                self._notify_keys_stored(stored_keys, stored_sizes)
+            except Exception as e:
+                logger.warning("RawBlockL2Adapter store notification failed: %s", e)
+        self._signal_event_fd(event_fd)
+
+    def _run_lookup_task(self, keys: list[ObjectKey]) -> Bitmap:
+        specs = [encode_object_key(key) for key in keys]
+        exists = self._core.exists_many([spec.encoded for spec in specs], lock=True)
+        bitmap = _make_bitmap(len(keys))
+        for i, ok in enumerate(exists):
+            if ok:
+                bitmap.set(i)
+        return bitmap
+
+    def _finish_lookup_task(
+        self, task_id: L2TaskId, bitmap_size: int, future: Future[Any]
+    ) -> None:
+        bitmap = _make_bitmap(bitmap_size)
+        try:
+            bitmap = future.result()
+        except Exception as e:
+            logger.error("RawBlockL2Adapter lookup task %d failed: %s", task_id, e)
+        with self._lock:
+            self._lookup_inflight_tasks -= 1
+            self._completed_lookup_tasks[task_id] = bitmap
+            event_fd = self._lookup_efd
+        self._signal_event_fd(event_fd)
+
+    def _run_load_task(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+    ) -> tuple[Bitmap, list[ObjectKey]]:
+        specs = [encode_object_key(key) for key in keys]
+        results = self._core.load_many_into(
+            [spec.encoded for spec in specs], objects, on_quarantine=self._on_quarantine
+        )
+        bitmap = _make_bitmap(len(keys))
+        accessed_keys: list[ObjectKey] = []
+        for i, ok in enumerate(results):
+            if ok:
+                bitmap.set(i)
+                accessed_keys.append(keys[i])
+        return bitmap, accessed_keys
+
+    def _on_quarantine(self, encoded_keys: list[str]) -> None:
+        """Refresh capacity and notify eviction listeners about removed slot owners."""
+        with self._usage_lock:
+            self._max_capacity_bytes = self._core.report_status()[
+                "usable_capacity_bytes"
+            ]
+        if encoded_keys:
+            keys = [decode_object_key(key) for key in encoded_keys]
+            try:
+                self._notify_keys_deleted(keys, [self._core.slot_bytes] * len(keys))
+            except Exception as e:
+                logger.warning(
+                    "RawBlockL2Adapter quarantine notification failed: %s", e
+                )
+
+    def _finish_load_task(
+        self, task_id: L2TaskId, bitmap_size: int, future: Future[Any]
+    ) -> None:
+        bitmap = _make_bitmap(bitmap_size)
+        accessed_keys: list[ObjectKey] = []
+        try:
+            bitmap, accessed_keys = future.result()
+        except Exception as e:
+            logger.error("RawBlockL2Adapter load task %d failed: %s", task_id, e)
+        with self._lock:
+            self._load_inflight_tasks -= 1
+            self._completed_load_tasks[task_id] = bitmap
+            event_fd = self._load_efd
+        if accessed_keys:
+            try:
+                self._notify_keys_accessed(accessed_keys)
+            except Exception as e:
+                logger.warning("RawBlockL2Adapter access notification failed: %s", e)
+        self._signal_event_fd(event_fd)
+
+    def _signal_event_fd(self, event_fd: EventNotifier | None) -> None:
+        try:
+            if event_fd is not None:
+                event_fd.notify()
+        except OSError:
+            logger.debug("event notifier was closed before signaling")
+
+    def _cleanup_after_init_failure(self) -> None:
+        for pool_name in ("_store_pool", "_lookup_pool", "_load_pool"):
+            pool = getattr(self, pool_name, None)
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+                setattr(self, pool_name, None)
+
+        core = getattr(self, "_core", None)
+        if core is not None:
+            core.close()
+
+        for fd_name in ("_store_efd", "_lookup_efd", "_load_efd"):
+            fd = getattr(self, fd_name, None)
+            if fd is not None:
+                fd.close()
+                setattr(self, fd_name, None)
+
+        self._closed = True
 
 
 register_l2_adapter_type("raw_block", RawBlockL2AdapterConfig)
@@ -1141,8 +1425,7 @@ def _create_raw_block_adapter(
     config: L2AdapterConfigBase,
     l1_memory_desc: "Optional[L1MemoryDesc]" = None,
 ) -> L2AdapterInterface:
-    assert isinstance(config, RawBlockL2AdapterConfig)
-    return RawBlockL2Adapter(config, l1_memory_desc)
+    return RawBlockL2Adapter(config, l1_memory_desc)  # type: ignore[arg-type]
 
 
 register_l2_adapter_factory("raw_block", _create_raw_block_adapter)

@@ -61,8 +61,10 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
 )
 from lmcache.v1.distributed.l2_adapters.raw_block import RawBlockCore, encode_object_key
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-    RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
+)
+from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
+    RawBlockNativeL2Adapter as RawBlockL2Adapter,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,

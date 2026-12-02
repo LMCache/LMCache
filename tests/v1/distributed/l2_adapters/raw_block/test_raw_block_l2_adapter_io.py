@@ -6,7 +6,7 @@ from __future__ import annotations
 # Standard
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import patch
 
 # Third Party
@@ -38,9 +38,14 @@ from lmcache.v1.distributed.l2_adapters.raw_block import (  # noqa: E402
     RawBlockKeySpec,
     RawBlockPutManyResult,
 )
+from lmcache.v1.distributed.l2_adapters.raw_block.core import (  # noqa: E402
+    RawBlockIndexChange,
+)
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (  # noqa: E402
-    RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
+)
+from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (  # noqa: E402
+    RawBlockNativeL2Adapter as RawBlockL2Adapter,
 )
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 
@@ -171,6 +176,11 @@ class _FakeFdpCore:
             results=[True] * len(specs),
             stored_keys=[spec.encoded for spec in specs],
         )
+
+    def set_index_change_sink(
+        self, enqueue: Callable[[RawBlockIndexChange], None]
+    ) -> None:
+        pass
 
     def snapshot_indexed_keys(self) -> list[str]:
         return []

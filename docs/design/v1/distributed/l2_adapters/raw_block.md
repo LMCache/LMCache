@@ -119,7 +119,7 @@ mode.
 
 ## Adapter Contract
 
-The RawBlock connector passes `ObjectKey` and `MemoryObj` to the core and
+The `raw_block` factory selects the native bridge. Its connector passes `ObjectKey` and `MemoryObj` to the core and
 reports task results and index changes through one notifier. The bridge
 applies index changes in commit order before publishing task results.
 Recovered slots seed the same capacity accounting and eviction inventory.
@@ -251,7 +251,7 @@ while the MP adapter uses the core's full-bitmap lookup/load API.
 
 ## References
 
-- Implementation: `lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py`
+- Connector: `lmcache/v1/distributed/l2_adapters/raw_block_native_l2_adapter.py`
 - Shared core: `lmcache/v1/distributed/l2_adapters/raw_block/core.py`
 - I/O engine: `lmcache/v1/distributed/l2_adapters/raw_block/io_engine.py`
 - User docs: `docs/source/mp/l2_storage/raw_block.rst`
