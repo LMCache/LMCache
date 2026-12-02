@@ -561,6 +561,15 @@ the error. Direct CUDA/MUSA context construction does not implicitly
 register with GDS; custom server factories using GDS must supply the adapter
 or invoke the registration hook before submitting transfers.
 
+The LMCache-driven transfer path does not use that hook. Each transfer
+engine (DMA) asks the cache context for streams and staging slots of its own
+through ``BaseCacheContext.allocate_dma_resources`` and registers them with
+its own driver. The slots are laid out generically from
+``get_kernel_group_shape_dtype``. A backend only overrides
+``_create_dma_stream`` to return a new stream on its device; without the
+override every DMA shares the context's one stream. The context's ``close``
+must call ``close_dma_contexts()`` before it releases the KV mappings.
+
 Host-side pinning via ``pin_memory_backend`` is *optional* and only
 affects staging-buffer performance; it is not required to enable
 LMCache-driven mode.
