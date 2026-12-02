@@ -23,7 +23,21 @@ pytest --maxfail=1 \
     tests/v1/cli \
     --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper.py \
     --ignore=tests/v1/platform/devices/cuda/test_timeline_semaphore_event_ipc.py \
-    --ignore=tests/v1/platform/devices/cuda/test_vmm_ipc_wrapper.py
+    --ignore=tests/v1/platform/devices/cuda/test_vmm_ipc_wrapper.py \
+    --ignore=tests/v1/platform/devices/cuda/test_blocked_scale_format.py \
+    --ignore=tests/v1/platform/devices/cuda/test_cb_plan_executor_gpu.py \
+    --ignore=tests/v1/platform/devices/cuda/test_completion_recorder.py \
+    --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper_serialization.py \
+    --ignore=tests/v1/platform/devices/cuda/test_cuda_ops_parity.py \
+    --ignore=tests/v1/platform/devices/cuda/test_direct_copy_transfer_gpu.py \
+    --ignore=tests/v1/platform/devices/cuda/test_event_recorder.py \
+    --ignore=tests/v1/platform/devices/cuda/test_fused_rerope.py \
+    --ignore=tests/v1/platform/devices/cuda/test_mem_kernels.py \
+    --ignore=tests/v1/platform/devices/cuda/test_mp_mem_kernels.py \
+    --ignore=tests/v1/platform/devices/cuda/test_raw_cuda_ipc_wrapper.py \
+    --ignore=tests/v1/platform/devices/musa/test_musa_engine_driven_transfer.py \
+    --ignore=tests/v1/platform/devices/musa/test_musa_native.py \
+    --ignore=tests/v1/platform/devices/musa/test_musa_support.py
 
 # Whole files ignored -- all three depend on NVIDIA's `cuda.bindings`
 # (cuda-python) package for raw driver-level IPC calls

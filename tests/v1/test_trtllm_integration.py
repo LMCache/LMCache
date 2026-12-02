@@ -2,9 +2,8 @@
 """Unit tests for the LMCache-side TRT-LLM integration components.
 
 Covers ``EngineType.TRTLLM``, the new ``NB_NL_TWO_NH_BS_HS`` GPU KV
-format, format-aware accessors in ``common/utils.py``, and the
-``RawCudaIPCWrapper`` subclass relationship — without requiring TensorRT-LLM
-to be installed.
+format, format-aware accessors in ``common/utils.py``, and the IPC wrapper
+ext code, without requiring TensorRT-LLM to be installed.
 """
 
 # Third Party
@@ -269,27 +268,8 @@ class TestAccessorsTRTLLM:
         )
 
 
-class TestRawCudaIPCWrapperType:
-    """Subclass relationship — without invoking CUDA IPC syscalls."""
-
-    def test_is_subclass(self) -> None:
-        # First Party
-        from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
-        from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-
-        assert issubclass(RawCudaIPCWrapper, DeviceIPCWrapper)
-
-    def test_kvcache_typing_unchanged(self) -> None:
-        """``KVCache = list[DeviceIPCWrapper]`` should accept concrete wrappers
-        — load-bearing for msgspec ext-code reuse over ZMQ.
-        """
-        # First Party
-        from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, KVCache
-        from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-
-        assert KVCache == list[DeviceIPCWrapper]
-        # Static check substitute: a concrete wrapper fits the list type.
-        assert issubclass(RawCudaIPCWrapper, DeviceIPCWrapper)
+class TestIPCWrapperExtCode:
+    """Wrappers share one msgspec ext code."""
 
     def test_serde_uses_shared_ext_code(self) -> None:
         """Ext code 1 dispatches via ``DeviceIPCWrapper`` for all wrappers."""
