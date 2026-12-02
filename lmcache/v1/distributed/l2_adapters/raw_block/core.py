@@ -2673,9 +2673,9 @@ class SizeClassRawBlockCore(RawBlockCore):
         # (cache salt, size class) -> committed entries outside retired
         # segments.
         self._class_entries: dict[tuple[str, int], int] = {}
-        # Owner salts of the segment eviction can empty soonest; None until
-        # the next refusal after owners changed.
-        self._emptiable_salts: set[str] | None = None
+        # Owner count -> slots of non-retired segments with committed entries,
+        # so the segment with the fewest owners is found without a scan.
+        self._owner_buckets: dict[int, dict[int, None]] = {}
         # Stores refused because no sub-slot of their class and no slot was free.
         self._slot_refused_stores = 0
         self._offset_digits = 0
@@ -3117,8 +3117,8 @@ class SizeClassRawBlockCore(RawBlockCore):
                             salt, -self.object_stride(entry.size)
                         )
                         self._count_class_entry_locked(salt, seg.cls, -1)
+                self._unbucket_locked(slot, seg)
                 seg.retired = True
-                self._emptiable_salts = None
                 if seg.owners:
                     self._set_open_locked(slot, seg)
                 else:
@@ -3531,7 +3531,9 @@ class SizeClassRawBlockCore(RawBlockCore):
                     sub_slots=self.slot_bytes // cls if cls else 1,
                 )
         seg = self._segments[slot]
+        self._unbucket_locked(slot, seg)
         sub = seg.take((encoded_key, salt))
+        self._bucket_locked(slot, seg)
         seg.emptied = False
         self._unpark_locked(slot)
         self._set_slot_placement_id_locked(slot, placement_id)
@@ -3720,8 +3722,9 @@ class SizeClassRawBlockCore(RawBlockCore):
         if not seg.retired:
             self._charge_stride_locked(salt, self.object_stride(entry.size))
             self._count_class_entry_locked(salt, seg.cls, 1)
-        self._emptiable_salts = None
+        self._unbucket_locked(slot, seg)
         seg.committed += 1
+        self._bucket_locked(slot, seg)
         self._committed_slots.add(slot)
 
     def _release_owner_locked(
@@ -3735,8 +3738,8 @@ class SizeClassRawBlockCore(RawBlockCore):
             entry: The committed entry, or None for a reservation.
         """
         slot, seg, sub = self._locate_owner_locked(offset)
+        self._unbucket_locked(slot, seg)
         _, salt = seg.release(sub)
-        self._emptiable_salts = None
         if entry is not None:
             record = self._committed_records.pop(encoded_key)
             self._committed_record_bytes -= len(record)
@@ -3756,6 +3759,7 @@ class SizeClassRawBlockCore(RawBlockCore):
                 self._committed_slots.discard(slot)
         else:
             self._reserved_record_bytes -= len(self._reserved_records.pop(encoded_key))
+        self._bucket_locked(slot, seg)
         if seg.retired:
             if not seg.owners:
                 self._drop_segment_locked(slot)
@@ -3795,35 +3799,37 @@ class SizeClassRawBlockCore(RawBlockCore):
     def _slot_pressure_salts_locked(self, cls: int, salt: str) -> set[str]:
         """Return the salts whose eviction can make room for class ``cls``.
 
-        Those are the salts owning the committed entries of the segment with
-        the fewest owners (not retired), which per-salt eviction can empty to
-        free a slot even when other salts' entries share it, and the
-        requesting salt when it has entries of ``cls``. The segment's salts
-        are cached until owners change.
+        Those are the salts owning the committed entries of a segment with
+        the fewest owners (not retired; among equals the one longest at that
+        count), which per-salt eviction can empty to free a slot even when
+        other salts' entries share it, and the requesting salt when it has
+        entries of ``cls``.
         """
-        if self._emptiable_salts is None:
-            segment = min(
-                (
-                    seg
-                    for seg in self._segments.values()
-                    if seg.committed and not seg.retired
-                ),
-                key=lambda seg: len(seg.owners),
-                default=None,
-            )
-            self._emptiable_salts = (
-                set()
-                if segment is None
-                else {
-                    owner_salt
-                    for key, owner_salt in segment.owners.values()
-                    if key in self._index
-                }
-            )
-        salts = set(self._emptiable_salts)
+        salts: set[str] = set()
+        if self._owner_buckets:
+            bucket = self._owner_buckets[min(self._owner_buckets)]
+            segment = self._segments[next(iter(bucket))]
+            salts = {
+                owner_salt
+                for key, owner_salt in segment.owners.values()
+                if key in self._index
+            }
         if (salt, cls) in self._class_entries:
             salts.add(salt)
         return salts
+
+    def _bucket_locked(self, slot: int, seg: _Segment) -> None:
+        """List ``slot`` under its owner count if it is a pressure candidate."""
+        if seg.committed and not seg.retired:
+            self._owner_buckets.setdefault(len(seg.owners), {})[slot] = None
+
+    def _unbucket_locked(self, slot: int, seg: _Segment) -> None:
+        """Unlist ``slot`` before its owners, entries or retirement change."""
+        if seg.committed and not seg.retired:
+            bucket = self._owner_buckets[len(seg.owners)]
+            del bucket[slot]
+            if not bucket:
+                del self._owner_buckets[len(seg.owners)]
 
     def _locate_owner_locked(self, offset: int) -> tuple[int, _Segment, int]:
         """Return ``(slot, segment, sub-slot index)`` of an object offset."""

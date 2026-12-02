@@ -289,8 +289,8 @@ that needs the metadata region cleared first.
   space where it is fragmented, so the floor lands on the owner salts of the
   committed entries in the non-retired segment with the fewest owners
   (fallback placement makes segments shared by several salts common, so its
-  home salt alone may never empty it; the choice is cached until owners
-  change), plus the requesting salt only when it has non-retired entries of
+  home salt alone may never empty it; segments are kept in buckets by owner
+  count, so the choice needs no scan), plus the requesting salt only when it has non-retired entries of
   the refused class; a salt's
   pressure ends with its last entry. While an unpinned emptied segment is
   parked the floor is not reported (a forced checkpoint frees that slot
