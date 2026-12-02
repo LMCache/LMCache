@@ -14,7 +14,7 @@ from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_facto
 from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     NativeConnectorL2Adapter,
 )
-from lmcache.v1.distributed.l2_adapters.raw_block.connector import RawBlockConnector
+from lmcache.v1.distributed.l2_adapters.raw_block.device import RawBlockConnector
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2AdapterConfig,
 )
