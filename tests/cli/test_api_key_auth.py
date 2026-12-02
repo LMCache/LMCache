@@ -1,37 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end checks that CLI commands authenticate to LMCache services.
+"""Checks that CLI commands authenticate to LMCache services.
 
-Each case drives ``lmcache.cli.main.main`` against a loopback HTTP server that,
-like the MP server and coordinator with API keys configured, answers 401 to
-any request without the expected ``Authorization: Bearer`` header.
+Commands run against a loopback HTTP server that, like the MP server with API
+keys configured, answers 401 to any request without the expected
+``Authorization: Bearer`` header, or against an in-process coordinator with
+authentication on. Most cases drive ``lmcache.cli.main.main``; the bench
+cases start from the parsed command line and stop before any engine traffic.
 """
 
 # Standard
-from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from unittest.mock import MagicMock, patch
+import argparse
+import asyncio
 import json
-import logging
 
 # Third Party
+import httpx
 import pytest
 
 # First Party
+from lmcache.cli.commands import register_commands
+from lmcache.cli.commands.bench.engine_bench import config as engine_bench_config
+from lmcache.cli.commands.bench.engine_bench.workloads import (
+    create_workload,
+)
+from lmcache.cli.commands.bench.engine_bench.workloads import kv_tier_pressure as ktp
+from lmcache.cli.commands.bench.server_bench import config as server_bench_config
+from lmcache.cli.commands.bench.server_bench.helpers import _query_checksum
 from lmcache.cli.main import main
+from lmcache.v1.mp_coordinator.app import create_app
+from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
+from lmcache.v1.mp_coordinator.http_auth import CoordinatorAuthenticationConfig
 
-API_KEY = "test-key-123"
-
-# Minimal bodies that let each command render a report.
-_RESPONSES: dict[str, bytes] = {
-    "/status": json.dumps({"is_healthy": True}).encode(),
-    "/metrics": b"",
-    "/cache/clear": json.dumps({"status": "ok"}).encode(),
-    "/quota": json.dumps({"users": {}}).encode(),
-    "/directory/stats": json.dumps({"num_keys": 0, "num_placements": 0}).encode(),
-    "/v1/models": json.dumps({"data": []}).encode(),
-    "/health": b"",
-}
+# Local
+from .commands.bench.engine_bench.fake_tokenizer import make_fake_tokenizer
+from .commands.bench.engine_bench.workloads.test_kv_tier_pressure import (
+    _make_mock_sender,
+)
+from .commands.trace.test_replay_events_command import _events_file
+from .lmcache_auth import (
+    API_KEY,
+    BEARER,
+    KEY_ENV_VARS,
+    AuthServer,
+    LogRecorder,
+    write_key_file,
+)
 
 # One invocation per command that talks to an LMCache server or coordinator.
 # ``{url}`` is replaced with the loopback server's URL.
@@ -45,107 +60,48 @@ LMCACHE_COMMANDS = [
     ),
 ]
 
+# What ``bench engine`` reads from the server: one model's KV layout, and the
+# blend module's marker.
+_MODEL = "fake-model"
+_BYTES_PER_TOKEN = 1024 * 1024
+_ENGINE_BENCH_STATUS = json.dumps(
+    {
+        "cache_context_meta": {
+            "0": {
+                "model_name": _MODEL,
+                "world_size": 1,
+                "kv_cache_layout": {"cache_size_per_token": _BYTES_PER_TOKEN},
+            }
+        },
+        "active_cb_lookups": 0,
+    }
+).encode()
 
-class _AuthServer:
-    """Loopback server recording the ``Authorization`` header of each request."""
+# An engine URL nothing listens on: reaching it would fail the test.
+_ENGINE_URL = "http://127.0.0.1:1"
 
-    def __init__(self, url: str) -> None:
-        self.url = url
-        self.authorizations: list[str | None] = []
-
-
-@pytest.fixture
-def auth_server() -> Iterator[_AuthServer]:
-    """Serve canned LMCache responses behind Bearer authentication.
-
-    Yields:
-        The server's URL and the ``Authorization`` headers it received.
-    """
-    server_state = _AuthServer("")
-
-    class Handler(BaseHTTPRequestHandler):
-        def _respond(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            authorization = self.headers.get("Authorization")
-            server_state.authorizations.append(authorization)
-            path = self.path.split("?", 1)[0]
-            if authorization != f"Bearer {API_KEY}":
-                status, body = 401, json.dumps({"detail": "Unauthorized"}).encode()
-            else:
-                status, body = 200, _RESPONSES.get(path, b"{}")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        do_GET = _respond
-        do_POST = _respond
-        do_PUT = _respond
-        do_DELETE = _respond
-
-        def log_message(self, format: str, *args: object) -> None:
-            """Suppress access logs."""
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server_state.url = f"http://127.0.0.1:{server.server_port}"
-        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        thread.start()
-        try:
-            yield server_state
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+# Captured before the coordinator fixture patches ``httpx.AsyncClient``.
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
-@pytest.fixture(autouse=True)
-def no_ambient_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every case without API-key environment variables."""
-    for name in (
-        "LMCACHE_API_KEY",
-        "LMCACHE_API_KEY_FILE",
-        "LMCACHE_HTTP_API_KEY",
-        "LMCACHE_HTTP_API_KEY_FILE",
-    ):
-        monkeypatch.delenv(name, raising=False)
+def _key_source(
+    source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> list[str]:
+    """Configure the test key from *source*; return the flags that pass it."""
+    if source == "env":
+        monkeypatch.setenv("LMCACHE_API_KEY", API_KEY)
+        return []
+    return ["--api-key-file", str(write_key_file(tmp_path))]
 
 
-class _LogRecorder(logging.Handler):
-    """Keep the message of every record logged to the LMCache loggers."""
-
-    def __init__(self) -> None:
-        super().__init__(level=logging.DEBUG)
-        self.messages: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
+KEY_SOURCES = pytest.mark.parametrize("source", ["env", "api-key-file"])
 
 
-@pytest.fixture
-def lmcache_logs() -> Iterator[_LogRecorder]:
-    """Record what the command logs, whatever the test order.
-
-    ``init_logger`` disables propagation and binds its handler to the
-    ``sys.stderr`` of the moment the module was first imported, which in a
-    full run can be an earlier test's capture stream. Neither ``caplog`` nor
-    ``capfd`` then sees the message, so a handler is attached directly.
-
-    Yields:
-        The recorder holding each logged message.
-    """
-    recorder = _LogRecorder()
-    loggers = [
-        candidate
-        for name, candidate in logging.root.manager.loggerDict.items()
-        if name.startswith("lmcache") and isinstance(candidate, logging.Logger)
-    ]
-    for lmcache_logger in loggers:
-        lmcache_logger.addHandler(recorder)
-    try:
-        yield recorder
-    finally:
-        for lmcache_logger in loggers:
-            lmcache_logger.removeHandler(recorder)
+def _parse(argv: list[str]) -> argparse.Namespace:
+    """Parse *argv* with the same parser ``lmcache`` builds."""
+    parser = argparse.ArgumentParser(prog="lmcache")
+    register_commands(parser.add_subparsers(dest="command"), argv)
+    return parser.parse_args(argv)
 
 
 def _run(argv: list[str], url: str) -> int:
@@ -157,7 +113,7 @@ def _run(argv: list[str], url: str) -> int:
     return 0
 
 
-def _output(capfd: pytest.CaptureFixture[str], lmcache_logs: _LogRecorder) -> str:
+def _output(capfd: pytest.CaptureFixture[str], lmcache_logs: LogRecorder) -> str:
     """Everything the command reported, whether printed or logged."""
     captured = capfd.readouterr()
     return "\n".join([captured.out, captured.err, *lmcache_logs.messages])
@@ -165,34 +121,33 @@ def _output(capfd: pytest.CaptureFixture[str], lmcache_logs: _LogRecorder) -> st
 
 @pytest.mark.parametrize("argv", LMCACHE_COMMANDS)
 def test_key_from_environment_is_sent(
-    argv: list[str], auth_server: _AuthServer, monkeypatch: pytest.MonkeyPatch
+    argv: list[str], auth_server: AuthServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``LMCACHE_API_KEY`` authenticates the command, as it does for clients."""
     monkeypatch.setenv("LMCACHE_API_KEY", API_KEY)
 
     assert _run(argv, auth_server.url) == 0
     assert auth_server.authorizations
-    assert set(auth_server.authorizations) == {f"Bearer {API_KEY}"}
+    assert set(auth_server.authorizations) == {BEARER}
 
 
 @pytest.mark.parametrize("argv", LMCACHE_COMMANDS)
 def test_key_from_api_key_file_is_sent(
-    argv: list[str], auth_server: _AuthServer, tmp_path: Path
+    argv: list[str], auth_server: AuthServer, tmp_path: Path
 ) -> None:
     """``--api-key-file`` authenticates without exporting the key."""
-    key_file = tmp_path / "key.txt"
-    key_file.write_text(f"{API_KEY}\n", encoding="utf-8")
+    key_file = write_key_file(tmp_path)
 
     assert _run([*argv, "--api-key-file", str(key_file)], auth_server.url) == 0
-    assert set(auth_server.authorizations) == {f"Bearer {API_KEY}"}
+    assert set(auth_server.authorizations) == {BEARER}
 
 
 @pytest.mark.parametrize("argv", LMCACHE_COMMANDS)
 def test_unauthorized_names_how_to_supply_a_key(
     argv: list[str],
-    auth_server: _AuthServer,
+    auth_server: AuthServer,
     capfd: pytest.CaptureFixture[str],
-    lmcache_logs: _LogRecorder,
+    lmcache_logs: LogRecorder,
 ) -> None:
     """Without a key nothing is sent, and the 401 says how to configure one."""
     assert _run(argv, auth_server.url) == 1
@@ -206,10 +161,10 @@ def test_unauthorized_names_how_to_supply_a_key(
 @pytest.mark.parametrize("argv", LMCACHE_COMMANDS)
 def test_unreadable_api_key_file_is_a_usage_error(
     argv: list[str],
-    auth_server: _AuthServer,
+    auth_server: AuthServer,
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
-    lmcache_logs: _LogRecorder,
+    lmcache_logs: LogRecorder,
 ) -> None:
     """A missing key file stops the command before any request is sent."""
     missing = tmp_path / "missing.txt"
@@ -220,7 +175,7 @@ def test_unreadable_api_key_file_is_a_usage_error(
 
 
 def test_engine_requests_never_carry_the_lmcache_key(
-    auth_server: _AuthServer, monkeypatch: pytest.MonkeyPatch
+    auth_server: AuthServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The LMCache key is not leaked to the inference engine."""
     monkeypatch.setenv("LMCACHE_API_KEY", API_KEY)
@@ -229,3 +184,202 @@ def test_engine_requests_never_carry_the_lmcache_key(
 
     assert auth_server.authorizations
     assert set(auth_server.authorizations) == {None}
+
+
+@KEY_SOURCES
+def test_bench_engine_reads_the_kv_layout_with_the_key(
+    source: str,
+    auth_server: AuthServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``bench engine --lmcache-url`` sizes the run from an authenticated server.
+
+    The key goes to the LMCache URL only; the engine URL is never contacted.
+    """
+    auth_server.responses["/status"] = _ENGINE_BENCH_STATUS
+    flags = _key_source(source, monkeypatch, tmp_path)
+    args = _parse(
+        [
+            "bench", "engine",
+            "--engine-url", _ENGINE_URL,
+            "--lmcache-url", auth_server.url,
+            "--model", _MODEL,
+            "--workload", "long-doc-qa",
+            *flags,
+        ]
+    )  # fmt: skip
+
+    config = engine_bench_config.parse_args_to_config(args)
+
+    assert config.tokens_per_gb_kvcache == 1024
+    assert auth_server.requests == [("/status", BEARER)]
+
+
+def test_bench_engine_unauthorized_names_how_to_supply_a_key(
+    auth_server: AuthServer,
+) -> None:
+    """A 401 is reported as a missing key, not as an unreachable server."""
+    args = _parse(
+        [
+            "bench", "engine",
+            "--engine-url", _ENGINE_URL,
+            "--lmcache-url", auth_server.url,
+            "--model", _MODEL,
+            "--workload", "long-doc-qa",
+        ]
+    )  # fmt: skip
+
+    with pytest.raises(RuntimeError) as error:
+        engine_bench_config.parse_args_to_config(args)
+
+    assert "LMCACHE_API_KEY" in str(error.value)
+    assert "--api-key-file" in str(error.value)
+    assert "Cannot connect" not in str(error.value)
+
+
+def test_kv_tier_pressure_reads_lmcache_counters_with_the_key(
+    auth_server: AuthServer, tmp_path: Path
+) -> None:
+    """The workload's ``/status`` check and ``/metrics`` scrapes authenticate.
+
+    A scrape without the key would read as "no counters" and report a run
+    that cached nothing, so every request must carry it.
+    """
+    auth_server.responses["/status"] = _ENGINE_BENCH_STATUS
+    auth_server.responses["/metrics"] = (
+        b"lmcache_blend_lookup_hit_tokens_total 10.0\n"
+        b"lmcache_blend_lookup_requested_tokens_total 20.0\n"
+    )
+    args = _parse(
+        [
+            "bench", "engine",
+            "--engine-url", _ENGINE_URL,
+            "--lmcache-url", auth_server.url,
+            "--model", _MODEL,
+            "--workload", "kv-tier-pressure",
+            "--tokens-per-gb-kvcache", "1000",
+            "--ktp-pool-size", "12",
+            "--ktp-docs-per-request", "3",
+            "--ktp-context-length", "20",
+            "--ktp-system-prompt-length", "10",
+            "--ktp-num-requests", "6",
+            "--ktp-num-inflight-requests", "2",
+            "--ktp-max-output-length", "1",
+            "--api-key-file", str(write_key_file(tmp_path)),
+        ]
+    )  # fmt: skip
+    config = engine_bench_config.parse_args_to_config(args)
+
+    with patch.object(
+        ktp, "try_load_tokenizer", return_value=make_fake_tokenizer(num_words=8000)
+    ):
+        workload = create_workload(
+            config, args, _make_mock_sender(), MagicMock(), MagicMock()
+        )
+    asyncio.run(workload.warmup())
+    workload.extra_metric_sections()
+
+    assert auth_server.paths == {"/status", "/metrics"}
+    assert set(auth_server.authorizations) == {BEARER}
+
+
+def test_bench_server_checksums_carry_the_key(
+    auth_server: AuthServer, tmp_path: Path
+) -> None:
+    """``bench server`` checksum verification authenticates.
+
+    The query is called directly: reaching it through the command needs a
+    running MP server and a transfer context.
+    """
+    auth_server.responses["/cache/checksums"] = json.dumps(
+        {"status": "success", "checksums": {"layer_0": ["d"]}}
+    ).encode()
+    args = _parse(
+        [
+            "bench", "server",
+            "--url", auth_server.url,
+            "--api-key-file", str(write_key_file(tmp_path)),
+        ]
+    )  # fmt: skip
+    config = server_bench_config.parse_args_to_config(args)
+
+    _query_checksum(config.http_url, [0], 1, 1000, config.http_headers)
+
+    assert auth_server.requests == [("/cache/checksums", BEARER)]
+    assert API_KEY not in repr(config)
+
+
+@pytest.fixture
+def coordinator(monkeypatch: pytest.MonkeyPatch):
+    """Route the command's HTTP client to an in-process coordinator with auth.
+
+    Whatever options the command gives its client are kept; only the
+    transport is replaced.
+    """
+    app = create_app(
+        MPCoordinatorConfig(health_check_interval=0.0, eviction_check_interval=0.0),
+        CoordinatorAuthenticationConfig([API_KEY]),
+    )
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(
+            transport=httpx.ASGITransport(app=app), **kwargs
+        ),
+    )
+    for name in KEY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    return app
+
+
+def _placements(app) -> int:
+    """Placements the coordinator holds, read with the key."""
+
+    async def read() -> int:
+        async with _REAL_ASYNC_CLIENT(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://coordinator",
+            headers={"Authorization": BEARER},
+        ) as client:
+            return (await client.get("/directory/stats")).json()["num_placements"]
+
+    return asyncio.run(read())
+
+
+@KEY_SOURCES
+def test_replay_events_authenticates_to_the_coordinator(
+    source: str, coordinator, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``trace replay-events`` delivers the stream to a coordinator with auth."""
+    trace = _events_file(str(tmp_path / "events.lct"))
+    flags = _key_source(source, monkeypatch, tmp_path)
+
+    status = _run(
+        ["trace", "replay-events", trace, "--coordinator-url", "{url}", *flags],
+        "http://coordinator",
+    )
+
+    assert status == 0
+    assert _placements(coordinator) == 1
+
+
+def test_replay_events_unauthorized_names_how_to_supply_a_key(
+    coordinator,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    lmcache_logs: LogRecorder,
+) -> None:
+    """Without a key the replay stops at the first call and says why."""
+    trace = _events_file(str(tmp_path / "events.lct"))
+
+    status = _run(
+        ["trace", "replay-events", trace, "--coordinator-url", "{url}"],
+        "http://coordinator",
+    )
+
+    assert status == 1
+    assert _placements(coordinator) == 0
+    output = _output(capfd, lmcache_logs)
+    assert "LMCACHE_API_KEY" in output
+    assert "--api-key-file" in output

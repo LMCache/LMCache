@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 # Standard
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 import argparse
 import math
 
 # First Party
 from lmcache.cli.commands.bench.server_bench.cases.base import BenchCase
+from lmcache.cli.http import lmcache_auth_headers
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,9 @@ class BenchConfig:
             is excluded from allocation, an id outside it (e.g. ``-1``)
             reserves nothing, mirroring the server.
         transfer_timeout_s: Positive, finite shared wait budget per transfer call.
+        http_headers: Headers sent to ``http_url``, such as the API key's
+            ``Authorization``. Left out of ``repr`` so the key is never
+            printed with the config.
     """
 
     rpc_url: str
@@ -57,6 +62,7 @@ class BenchConfig:
     block_allocation: Literal["sequential", "random"] = "sequential"
     transfer_timeout_s: float = 10.0
     null_block_id: int = 0
+    http_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.mode not in ("cpu", "gpu"):
@@ -163,4 +169,5 @@ def parse_args_to_config(args: argparse.Namespace) -> BenchConfig:
         block_allocation=getattr(args, "block_allocation", "sequential"),
         null_block_id=int(getattr(args, "null_block_id", 0)),
         transfer_timeout_s=float(getattr(args, "transfer_timeout", 10.0)),
+        http_headers=lmcache_auth_headers(args),
     )

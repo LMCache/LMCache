@@ -43,6 +43,7 @@ from lmcache.cli.commands.bench.engine_bench.workloads import (
     validate_max_output_length_supported,
 )
 from lmcache.cli.commands.bench.engine_bench.workloads.base import BaseWorkload
+from lmcache.cli.http import add_api_key_file_arg
 from lmcache.v1.common.logging import init_logger
 
 if TYPE_CHECKING:
@@ -98,6 +99,8 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="LMCache MP server URL for auto-detecting tokens per GB.",
     )
+    # Sent to --lmcache-url only; the engine authenticates with OPENAI_API_KEY.
+    add_api_key_file_arg(parser)
     parser.add_argument(
         "--model",
         default=None,

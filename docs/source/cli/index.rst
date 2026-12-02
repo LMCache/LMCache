@@ -97,9 +97,14 @@ Authentication
 --------------
 
 When the MP server or coordinator is started with an API key, every route
-except its liveness check answers ``401`` without one. The commands that call
-those services send the key as ``Authorization: Bearer <key>``:
-``describe kvcache``, ``kvcache``, ``quota``, and ``query coordinator``.
+except its liveness check answers ``401`` without one. Every command that
+calls those services sends the key as ``Authorization: Bearer <key>``:
+
+* ``describe kvcache``, ``kvcache``, ``quota``, and ``query coordinator``;
+* ``bench engine`` and ``bench quality run``, on their requests to
+  ``--lmcache-url`` and ``--capture-blend-metrics``;
+* ``bench server``, on its checksum queries to ``--url``;
+* ``trace replay-events``, to ``--coordinator-url``.
 
 The key is read from, in order:
 
@@ -118,9 +123,10 @@ and process listings. Without a key, nothing is sent and an unauthenticated
 server works as before. A ``401`` names both ways to supply the key; an
 unreadable key file exits ``2`` before any request is sent.
 
-The key is never sent to an inference engine: ``describe engine``,
-``query engine``, ``ping``, and ``bench engine`` do not take
-``--api-key-file`` (``bench engine`` reads ``OPENAI_API_KEY`` for vLLM).
+The key is never sent to an inference engine. ``describe engine``,
+``query engine``, and ``ping`` do not take ``--api-key-file``;
+``bench engine`` and ``bench quality run`` send it only to the LMCache URL
+above (``bench engine`` reads ``OPENAI_API_KEY`` for vLLM).
 
 Adding New Commands
 -------------------
