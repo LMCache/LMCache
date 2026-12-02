@@ -33,7 +33,10 @@ def create_raw_block_native_l2_adapter(
     connector = RawBlockConnector(config, l1_memory_desc)
     try:
         return NativeConnectorL2Adapter(
-            connector, connector.get_memory_tags(), connector_owns_state=True
+            connector,
+            connector.get_memory_tags(),
+            type_name="RawBlockL2Adapter",
+            connector_owns_state=True,
         )
     except Exception:
         connector.close()
