@@ -1943,6 +1943,98 @@ def test_isolated_eviction_makes_room_for_a_refused_class(
         core.close()
 
 
+def test_isolated_eviction_empties_a_segment_shared_by_salts(tmp_path: Path) -> None:
+    """Pressure lands on the owners of a mixed segment, not only its home salt."""
+    core = _open(_device(tmp_path, 3), slots=3)
+    assert isinstance(core, SizeClassRawBlockCore)
+    capacity = 3 * SLOT
+    quota = {
+        "a": int(capacity * 0.15),
+        "b": int(capacity * 0.22),
+        "c": int(capacity * 0.63),
+    }
+    lru: dict[str, list[int]] = {"a": [], "b": [], "c": []}
+
+    def put(chunk: int, size: int, salt: str) -> bool:
+        stored = _put(core, chunk, size, salt=salt)
+        if stored:
+            lru[salt].append(chunk)
+        return stored
+
+    def delete(chunk: int, salt: str) -> None:
+        assert core.delete_many([_key(chunk, salt).encoded]) == [True]
+        lru[salt].remove(chunk)
+
+    try:
+        for chunk in range(8):
+            assert put(chunk, SMALL, "c")  # slot 0, home c
+        for chunk in range(100, 108):
+            assert put(chunk, SMALL, "a")  # slot 1, home a
+        assert put(200, MID, "a")  # slot 2, home a
+        assert put(300, MID, "c")  # into a's slot 2
+        delete(200, "a")
+        delete(100, "a")
+        assert put(301, SMALL, "c")  # into a's slot 1
+        for chunk in range(101, 106):
+            delete(chunk, "a")
+        new_chunk = 1000
+        for _ in range(15):
+            if _put(core, 5000, BIG, salt="b"):
+                break
+            _evict_isolated(core, quota, lru)
+            # a keeps storing one small object per round.
+            if put(new_chunk, SMALL, "a"):
+                new_chunk += 1
+        else:
+            pytest.fail("b's whole-slot store starved behind a mixed segment")
+    finally:
+        core.close()
+
+
+def test_requesting_salt_is_charged_only_with_entries_of_the_refused_class(
+    tmp_path: Path,
+) -> None:
+    core = _open(_device(tmp_path, 2), slots=2)
+    assert isinstance(core, SizeClassRawBlockCore)
+    floor = math.ceil(0.8 * 2 * SLOT)
+    try:
+        # Two full MID segments, a's first: the fewest-owner pick is a's.
+        assert _put(core, 1, MID, salt="a") and _put(core, 2, MID, salt="a")
+        assert _put(core, 3, MID, salt="b") and _put(core, 4, MID, salt="b")
+        # b's own MID entries are a way to free room: b is charged too.
+        assert not _put(core, 5, MID, salt="b")
+        assert core.size_class_usage(0.8)[2] == {"a": floor, "b": floor}
+        # A refusal from c (no MID entries) charges only the segment's owners.
+        assert not _put(core, 6, MID, salt="c")
+        assert core.size_class_usage(0.8)[2] == {"a": floor, "b": 2 * MID_STRIDE}
+    finally:
+        core.close()
+
+
+def test_delete_under_pressure_wakes_the_checkpoint_thread(tmp_path: Path) -> None:
+    core = _open(
+        _device(tmp_path, 2),
+        slots=2,
+        meta_enable_periodic=False,
+        meta_checkpoint_interval_sec=1,
+    )
+    assert isinstance(core, SizeClassRawBlockCore)
+    try:
+        for chunk in range(16):
+            assert _put(core, chunk, SMALL)
+        core.checkpoint_now()
+        assert not _put(core, 99, BIG)
+        assert all(core.delete_many([_key(chunk).encoded for chunk in range(8)]))
+        assert _status(core, "parked_segment_count") == 1
+        # No store follows: only the delete can have asked for checkpoints.
+        deadline = time.monotonic() + 10
+        while _status(core, "parked_segment_count"):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        core.close()
+
+
 def test_refused_store_waits_for_an_emptied_segment_instead_of_evicting(
     tmp_path: Path,
 ) -> None:
