@@ -32,6 +32,7 @@ PUBLIC_METHODS = {
     "batched_read",
     "batched_write",
     "close",
+    "discard",
     "fetch_fdp_status",
     "fixed_buffer_status",
     "nvme_lba_shift",
@@ -55,6 +56,7 @@ PUBLIC_METHOD_SIGNATURES = {
         "(self, /, offsets, buffers, total_lens, placement_ids=None, payload_lens=None)"
     ),
     "close": "(self, /)",
+    "discard": "(self, /, offset, length)",
     "fetch_fdp_status": "(self, /)",
     "fixed_buffer_status": "(self, /)",
     "nvme_lba_shift": "(self, /)",

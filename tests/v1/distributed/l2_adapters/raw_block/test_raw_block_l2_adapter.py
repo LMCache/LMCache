@@ -149,6 +149,7 @@ def _make_config(
     io_engine: str = "posix",
     use_uring_cmd: bool = False,
     max_data_transfer_size: int = 0,
+    discard_unused_on_init: bool = False,
 ) -> RawBlockL2AdapterConfig:
     return RawBlockL2AdapterConfig(
         device_path=device_path,
@@ -158,6 +159,7 @@ def _make_config(
         io_engine=io_engine,
         use_uring_cmd=use_uring_cmd,
         max_data_transfer_size=max_data_transfer_size,
+        discard_unused_on_init=discard_unused_on_init,
         block_align=4096,
         header_bytes=4096,
         meta_total_bytes=1 * 1024 * 1024,
@@ -281,6 +283,17 @@ def test_raw_block_l2_adapter_config_parses_uring_flags():
                 "slot_bytes": 64 * 1024,
                 "use_uring_cmd": True,
             }
+        )
+
+
+def test_raw_block_l2_adapter_config_rejects_discard_with_uring_cmd():
+    with pytest.raises(ValueError, match="discard_unused_on_init"):
+        RawBlockL2AdapterConfig.from_dict(
+            _config_dict(
+                io_engine="io_uring",
+                use_uring_cmd=True,
+                discard_unused_on_init=True,
+            )
         )
 
 
@@ -527,6 +540,54 @@ def test_raw_block_l2_adapter_recovery_from_checkpoint():
             assert load_bitmap.get_indices_list() == [0]
             assert torch.equal(load_buffer.tensor, obj.tensor)
             adapter2.submit_unlock([key])
+        finally:
+            adapter2.close()
+
+
+@requires_raw_block_ext
+@pytest.mark.parametrize("discard_unused_on_init", [True, False])
+def test_raw_block_l2_adapter_discard_unused_on_init_keeps_recovered_objects(
+    discard_unused_on_init: bool,
+):
+    tail_bytes = 1024 * 1024
+    with tempfile.TemporaryDirectory() as td:
+        dev_path = os.path.join(td, "dev.bin")
+        with open(dev_path, "wb") as f:
+            f.truncate(8 * 1024 * 1024)
+
+        key = _create_object_key(41)
+        obj = _create_memory_obj(fill_value=41.0)
+        adapter1 = RawBlockL2Adapter(_make_config(dev_path))
+        try:
+            assert _run_store(adapter1, [key], [obj]) is True
+        finally:
+            adapter1.close()
+
+        # Stale bytes left past every allocated slot, as on a reused device.
+        with open(dev_path, "r+b") as f:
+            f.seek(-tail_bytes, os.SEEK_END)
+            f.write(b"\xab" * tail_bytes)
+
+        adapter2 = RawBlockL2Adapter(
+            _make_config(dev_path, discard_unused_on_init=discard_unused_on_init)
+        )
+        try:
+            _, lookup_bitmap = _run_lookup(adapter2, [key])
+            assert lookup_bitmap is not None
+            assert lookup_bitmap.get_indices_list() == [0]
+
+            load_buffer = _create_memory_obj(fill_value=0.0)
+            _, load_bitmap = _run_load(adapter2, [key], [load_buffer])
+            assert load_bitmap is not None
+            assert load_bitmap.get_indices_list() == [0]
+            assert torch.equal(load_buffer.tensor, obj.tensor)
+            adapter2.submit_unlock([key])
+
+            with open(dev_path, "rb") as f:
+                f.seek(-tail_bytes, os.SEEK_END)
+                tail = f.read()
+            expected_fill = 0 if discard_unused_on_init else 0xAB
+            assert tail.count(expected_fill) == tail_bytes
         finally:
             adapter2.close()
 

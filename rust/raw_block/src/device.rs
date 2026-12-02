@@ -3,7 +3,7 @@
 use std::os::unix::io::RawFd;
 
 use crate::error::DeviceError;
-use crate::posix::{pread_into, pwrite_from_ptr, FdGuard};
+use crate::posix::{discard_range, pread_into, pwrite_from_ptr, FdGuard};
 
 /// Synchronous raw-device handle.
 ///
@@ -59,6 +59,11 @@ impl Device {
         len: usize,
     ) -> Result<(), DeviceError> {
         unsafe { pwrite_from_ptr(self.fd(), offset, src, len) }
+    }
+
+    /// Discard `length` bytes at `offset`; see `posix::discard_range`.
+    pub(crate) fn discard(&self, offset: u64, length: u64) -> Result<(), DeviceError> {
+        discard_range(self.fd(), offset, length)
     }
 
     pub(crate) fn close(&mut self) -> Result<(), DeviceError> {

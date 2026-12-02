@@ -108,6 +108,11 @@ pub(crate) const NVME_IOCTL_ID: libc::c_ulong = 0x4e40;
 // Defined in <linux/fs.h>: BLKGETSIZE64 _IOR(0x12,114,size_t)
 pub(crate) const BLKGETSIZE64: libc::c_ulong = 0x8008_1272; // ioctl op to query block size
 
+// Linux ioctl that discards a byte range of a block device.
+// Defined in <linux/fs.h>: BLKDISCARD _IO(0x12,119)
+#[cfg(target_os = "linux")]
+pub(crate) const BLKDISCARD: libc::c_ulong = 0x1277;
+
 // Fetch errno for the last libc call on this thread.
 pub(crate) fn errno() -> i32 {
     // SAFETY: libc call.

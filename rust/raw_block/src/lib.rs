@@ -2250,6 +2250,23 @@ impl RawBlockDevice {
         Ok(self.device.size())
     }
 
+    /// Tell the device that a byte range no longer holds data, without
+    /// holding the GIL.
+    ///
+    /// A block device gets `BLKDISCARD`; a regular file gets a punched hole,
+    /// which reads back as zeros. Raises `OSError` when the device rejects
+    /// the request, or with `EOPNOTSUPP` for any other file type such as an
+    /// NVMe character device.
+    #[pyo3(signature = (offset, length))]
+    fn discard(&self, py: Python<'_>, offset: u64, length: u64) -> PyResult<()> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("device is closed"));
+        }
+        let device = &self.device;
+        py.allow_threads(|| device.discard(offset, length))?;
+        Ok(())
+    }
+
     /// Return the terminal io_uring submission error, or None if none occurred.
     ///
     /// Recoverable errors are retried with 1-100 ms backoff, waking on completions.
