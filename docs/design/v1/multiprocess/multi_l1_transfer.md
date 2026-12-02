@@ -16,6 +16,7 @@ Scope: retrieve for every engine; store for GPU DMA and NVMe DMA.
 
 - `dispatch.py` branched on `engine is TransferEngine.GPU_DMA` to pick the direct copy and the native plan.
 - Every engine staged into the cache context's one buffer on its one stream, and the handler registered that whole buffer with GDS even on a host-memory-only server.
+- `select_engine` tested the object's class, so every `BorrowedMemoryObj` went to NIC DMA, also a borrow from shared CXL memory, which has a host pointer.
 
 ## The split
 
@@ -87,6 +88,32 @@ context holds the contexts as opaque `AttachedDMA` objects that only need
 GPU DMA does not get a second stream and buffer, so a host-memory-only
 server allocates and orders exactly as before.
 
+## Which engine
+
+The memory tags of the object's L1 decide, not the object's class:
+
+```python
+# engines.py
+ENGINE_BY_MEMORY_TAGS = {
+    (DRAM, LOCAL):  GPU_DMA,
+    (CXL,  LOCAL):  GPU_DMA,    # Device-DAX
+    (GDS,  LOCAL):  NVME_DMA,
+    (DRAM, SHADOW): NIC_DMA,    # a peer's DRAM
+    (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer
+}
+
+def select_engine(memory_obj) -> TransferEngine:
+    l1_manager_id = memory_obj.get_l1_manager()     # stamped at reserve
+    if l1_manager_id is None:                       # no L1 owns it: host memory
+        return GPU_DMA
+    return ENGINE_BY_MEMORY_TAGS[get_l1_memory_tags(l1_manager_id)]
+```
+
+`get_l1_memory_tags(l1_manager_id)` (`lmcache/v1/distributed/l1_manager`)
+returns the tags of the open L1 with that id and raises `LookupError` for a
+closed one. Every L1 that exists today selects the engine it did before. No
+L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
+
 ## Dispatch
 
 ```python
@@ -153,6 +180,6 @@ out-of-tree contexts use it.
 
 ## Not done here
 
-- A registry (`register_dma`) replacing the `isinstance` chain in `select_engine` and the engine tables: left out to keep this change small.
+- A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
 - Slot alignment and several streams per engine: #5701 adds them with its overlap.
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.

@@ -50,6 +50,21 @@ def next_l1_manager_id() -> int:
     return next(_l1_manager_ids)
 
 
+def get_l1_memory_tags(l1_manager_id: int) -> MemoryTags:
+    """Return the memory tags of a live L1 manager.
+
+    Args:
+        l1_manager_id: The owner tag on the manager's memory objects.
+
+    Returns:
+        The manager's memory tags.
+
+    Raises:
+        LookupError: No live L1 manager has that id.
+    """
+    return BaseL1Manager.live_manager(l1_manager_id).get_memory_tags()
+
+
 def validate_read_locks(read_locks: int) -> int:
     """Validate and clamp a per-key read-lock count.
 
@@ -1336,6 +1351,25 @@ class BaseL1Manager(L1ManagerInterface):
     def _object_meta(self, memory_obj: MemoryObj) -> L1ObjectMeta:
         """Build the listener-facing metadata for one resident object."""
         return L1ObjectMeta(size_bytes=memory_obj.get_size(), backend=self.backend_type)
+
+    @classmethod
+    def live_manager(cls, l1_manager_id: int) -> "BaseL1Manager":
+        """Return the open L1 manager with that id.
+
+        Args:
+            l1_manager_id: The id from l1_manager_id.
+
+        Returns:
+            The manager.
+
+        Raises:
+            LookupError: No open L1 manager has that id.
+        """
+        with BaseL1Manager._gauge_lock:
+            manager = BaseL1Manager._gauge_targets.get(l1_manager_id)
+        if manager is None:
+            raise LookupError(f"No live L1 manager has id {l1_manager_id}")
+        return manager
 
     @classmethod
     def _observations(

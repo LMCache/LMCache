@@ -13,11 +13,9 @@ import enum
 import torch
 
 # First Party
-from lmcache.v1.memory_management import (
-    BorrowedMemoryObj,
-    GDSMemoryObject,
-    MemoryObj,
-)
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.l1_manager import get_l1_memory_tags
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     TransferRun,
@@ -54,20 +52,35 @@ class TransferEngine(enum.Enum):
     implemented yet."""
 
 
+# Where an L1's bytes are decides the engine, not the object's class.
+ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
+    MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL): TransferEngine.GPU_DMA,
+    MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL): TransferEngine.GPU_DMA,
+    MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL): TransferEngine.NVME_DMA,
+    MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
+    # A borrow from shared CXL memory has a host pointer.
+    MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
+}
+
+
 def select_engine(memory_obj: MemoryObj) -> TransferEngine:
-    """Return the engine for ``memory_obj``'s type.
+    """Return the engine for the memory tags of the object's L1.
 
     Args:
         memory_obj: An L1 object.
 
     Returns:
-        The engine that moves objects of that type.
+        The engine that moves objects of that L1; GPU DMA for an object no
+        L1 owns (host memory).
+
+    Raises:
+        LookupError: The owning L1 is closed.
+        KeyError: No engine moves objects with the L1's tags.
     """
-    if isinstance(memory_obj, GDSMemoryObject):
-        return TransferEngine.NVME_DMA
-    if isinstance(memory_obj, BorrowedMemoryObj):
-        return TransferEngine.NIC_DMA
-    return TransferEngine.GPU_DMA
+    l1_manager_id = memory_obj.get_l1_manager()
+    if l1_manager_id is None:
+        return TransferEngine.GPU_DMA
+    return ENGINE_BY_MEMORY_TAGS[get_l1_memory_tags(l1_manager_id)]
 
 
 class DMAEngine(Protocol):

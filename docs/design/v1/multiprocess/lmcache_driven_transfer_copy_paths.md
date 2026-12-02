@@ -140,11 +140,17 @@ that waits for a deferred flush is a follow-up (#7013).
 object fails at its first such step with `NotImplementedError`, as before
 (read locks released, the handler returns False).
 
-| L1 object | Engine | `stage` | Full-chunk copy path |
+| Memory tags of the object's L1 | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
-| Host memory (DRAM, DevDAX) | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
-| Storage-backed (`GDSMemoryObject`) | NVMe DMA | file read or write on the stream | `kernel`, per batch |
-| Owned by a peer (`BorrowedMemoryObj`) | NIC DMA | not implemented; raises `NotImplementedError` | none |
+| `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
+| `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
+| `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
+
+`select_engine` reads the owner id on the object (`get_l1_manager`), asks
+`get_l1_memory_tags` for that L1's tags and looks the engine up in
+`ENGINE_BY_MEMORY_TAGS`. The object's class decides nothing: a
+`BorrowedMemoryObj` of a `(CXL, SHADOW)` L1 has a host pointer and is moved by
+GPU DMA. Tags without an entry raise `KeyError`.
 
 `split_into_runs` cuts the group's chunks into consecutive runs of one engine
 and each copy path gets its run as a `[start, end)` chunk range over the full
@@ -228,7 +234,7 @@ flowchart TD
 
 ### NIC DMA
 
-A peer's object (`BorrowedMemoryObj`) has no local bytes. The planned engine
+An object of a `(DRAM, SHADOW)` L1 is owned by a peer and has no local bytes. The planned engine
 is off-stream (see "Retrieve steps"): it reads the objects of a step into
 slots of a staging buffer it owns, over the transfer channel, and launches
 the step's kernels once the reads landed:
@@ -336,7 +342,7 @@ There is no configuration knob: the direct path is taken whenever it can be.
 `batch_memcpy_available` reports the build- and driver-level support, resolved
 once at import (`execute_direct_copy_transfer` exported, `batch_memcpy_supported()`
 true), and `direct_transfer_supported` then checks the run of host-memory
-chunks itself -- host block ids present, no GDS-backed object, and every
+chunks itself -- host block ids present, and every
 kernel group of the object group on an eligible layout with a per-layer block
 of at least 32 KB. Anything unmet falls back to `kernel`; an ineligible layout
 or a block under the floor is logged once per layout and geometry, the rest at
@@ -387,7 +393,7 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   layouts and out-of-range ids.
 - `tests/v1/multiprocess/test_direct_transfer_dispatch.py`: eligibility and
   dispatch (CPU only).
-- `tests/v1/multiprocess/test_transfer_engines.py`: object type to engine,
+- `tests/v1/multiprocess/test_transfer_engines.py`: memory tags to engine,
   the split into runs (including missing entries), the routing of each
   run with its chunk range, the unimplemented NIC engine, and `run_step`:
   an on-stream step is staged then launched, an off-stream step reaches

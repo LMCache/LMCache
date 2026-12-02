@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-chunk engine selection: object type to engine, the split into runs,
+"""Per-chunk engine selection: memory tags to engine, the split into runs,
 and the copy path of each run. Copy paths are stubbed, so no CUDA build is
 needed."""
 
@@ -11,13 +11,15 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
-    GDSMemoryObject,
     MemoryObj,
+    MemoryObjMetadata,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
+    engines,
     gpu_dma,
     transfer_kv_per_object_group,
 )
@@ -43,16 +45,39 @@ NVME = TransferEngine.NVME_DMA
 NIC = TransferEngine.NIC_DMA
 
 
+_TAGS_BY_L1 = {
+    1: MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+    2: MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL),
+    3: MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW),
+    4: MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
+    5: MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW),
+    6: MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL),
+}
+
+
+@pytest.fixture(autouse=True)
+def l1_tags(monkeypatch) -> None:
+    """L1 managers 1 to 6, known by their memory tags only."""
+    monkeypatch.setattr(engines, "get_l1_memory_tags", _TAGS_BY_L1.__getitem__)
+
+
+def _owned_by(l1_manager_id: int | None) -> MemoryObj:
+    """An object of any class, owned by that L1 manager."""
+    obj = MagicMock(spec=MemoryObj)
+    obj.get_l1_manager.return_value = l1_manager_id
+    return obj
+
+
 def _host() -> MemoryObj:
-    return MagicMock(spec=MemoryObj)
+    return _owned_by(1)
 
 
 def _storage() -> MemoryObj:
-    return MagicMock(spec=GDSMemoryObject)
+    return _owned_by(2)
 
 
 def _peer() -> MemoryObj:
-    return MagicMock(spec=BorrowedMemoryObj)
+    return _owned_by(3)
 
 
 def _objects(pattern: str) -> list[MemoryObj | None]:
@@ -62,10 +87,59 @@ def _objects(pattern: str) -> list[MemoryObj | None]:
     return [make[c]() for c in pattern]
 
 
-def test_engine_follows_the_object_type():
-    assert select_engine(_host()) is GPU
-    assert select_engine(_storage()) is NVME
-    assert select_engine(_peer()) is NIC
+@pytest.mark.parametrize(
+    "l1_manager_id, expected",
+    [
+        (1, GPU),
+        (2, NVME),
+        (3, NIC),
+        # Device-DAX, and a borrow from shared CXL memory.
+        (4, GPU),
+        (5, GPU),
+        # Not from an L1: host memory, as before.
+        (None, GPU),
+    ],
+)
+def test_engine_follows_the_memory_tags_of_the_objects_l1(l1_manager_id, expected):
+    assert select_engine(_owned_by(l1_manager_id)) is expected
+
+
+def test_an_l1_with_unmapped_tags_selects_no_engine():
+    with pytest.raises(KeyError):
+        select_engine(_owned_by(6))
+
+
+def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
+    """The object's class does not decide; the transfer ends no lease."""
+    released: list[int] = []
+    obj = BorrowedMemoryObj(MemoryObjMetadata(torch.Size([64]), torch.uint8, 0, 64, 1))
+    obj.bind(
+        (lambda: not released, lambda: released.append(1)),
+        read_many=MagicMock(),
+        address=0,
+        source="peer",
+    )
+    obj.set_l1_manager(5)
+    plans: list[tuple[int, int]] = []
+    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)
+    monkeypatch.setattr(
+        gpu_dma,
+        "run_object_group_transfer_plan",
+        lambda *a, **k: plans.append(k["chunk_range"]),
+    )
+    transfer_kv_per_object_group(
+        attach_dma_contexts(MagicMock(), monkeypatch),
+        block_ids_gpu=[MagicMock()],
+        memory_objs=[obj],
+        object_group_id=0,
+        batch_size=4,
+        skip_first_n_tokens=0,
+        direction=lmcache_native.TransferDirection.H2D,
+        transfer_key="test",
+    )
+    assert plans == [(0, 1)]
+    assert released == [] and obj.is_valid()
 
 
 def test_staging_an_object_a_peer_owns_is_not_implemented():

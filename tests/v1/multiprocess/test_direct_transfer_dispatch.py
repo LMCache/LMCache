@@ -17,7 +17,6 @@ import pytest
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
-from lmcache.v1.memory_management import GDSMemoryObject
 from lmcache.v1.multiprocess.object_group_transfer import (
     direct_copy,
     direct_transfer_supported,
@@ -28,6 +27,13 @@ from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 
 _FMT_ELIGIBLE = 3  # NL_X_NB_BS_HS
 _FMT_HND = 6  # NL_X_TWO_NB_NH_BS_HS
+
+
+def _unowned() -> MagicMock:
+    """An object outside any L1: host memory."""
+    obj = MagicMock()
+    obj.get_l1_manager.return_value = None
+    return obj
 
 
 def _cache_context(
@@ -140,12 +146,6 @@ def test_missing_host_block_ids_is_unsupported(native):
     assert _supported(_cache_context([_FMT_ELIGIBLE]), block_ids_host=()) is False
 
 
-def test_gds_objects_are_unsupported(native):
-    gds = MagicMock(spec=GDSMemoryObject)
-    cc = _cache_context([_FMT_ELIGIBLE])
-    assert _supported(cc, memory_objs=[MagicMock(), gds]) is False
-
-
 # ------------------------------------------------------------------ #
 #  Dispatch                                                            #
 # ------------------------------------------------------------------ #
@@ -161,7 +161,7 @@ def _dispatch(monkeypatch, block_ids_host):
     dispatch.transfer_kv_per_object_group(
         cc,
         block_ids_gpu=[MagicMock()],
-        memory_objs=[MagicMock()],
+        memory_objs=[_unowned()],
         object_group_id=0,
         batch_size=1,
         skip_first_n_tokens=0,
