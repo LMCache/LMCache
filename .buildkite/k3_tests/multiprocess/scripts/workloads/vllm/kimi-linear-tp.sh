@@ -160,6 +160,7 @@ l1_round_trip_build_prompt \
 launch_vllm "/tmp/build_${BUILD_ID}_vllm.log"
 
 MODEL="$MODEL" CHUNK_SIZE="$CHUNK_SIZE" MAX_TOKENS="$MAX_TOKENS" \
+    VLLM_PORT="$VLLM_PORT" \
     LMCACHE_LOG="$LMCACHE_LOG" LMCACHE_HTTP_PORT="$LMCACHE_HTTP_PORT" \
     PROMPT_FILE="$PROMPT_FILE" STORE_DRAIN_SECONDS="$STORE_DRAIN_SECONDS" \
     python3 "${SCRIPT_DIR}/kimi_linear_tp_verify.py"

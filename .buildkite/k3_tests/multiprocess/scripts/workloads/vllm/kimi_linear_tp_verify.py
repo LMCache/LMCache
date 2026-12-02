@@ -22,8 +22,11 @@ class _Completion:
     apc_counter: int
 
 
-def _metric_samples(session: requests.Session, url: str, name: str) -> list[Sample]:
-    response = session.get(f"{url}/metrics", timeout=10)
+def _metric_samples(
+    session: requests.Session, url: str, name: str, *, timeout: float = 10
+) -> list[Sample]:
+    """Scrape samples with the given metric name from the server at url."""
+    response = session.get(f"{url}/metrics", timeout=timeout)
     response.raise_for_status()
     return [
         sample
@@ -33,26 +36,49 @@ def _metric_samples(session: requests.Session, url: str, name: str) -> list[Samp
     ]
 
 
+def _wait_for_apc_counter(session: requests.Session, url: str, minimum: int) -> int:
+    """Return the observed APC hit counter once it reaches minimum."""
+    wait_seconds = 10
+    deadline = time.monotonic() + wait_seconds
+    observed = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        samples = _metric_samples(
+            session, url, "vllm:prefix_cache_hits_total", timeout=remaining
+        )
+        if not samples:
+            raise ValueError("Missing GPU prefix-cache hit counter")
+        observed = int(sum(sample.value for sample in samples))
+        if observed >= minimum:
+            return observed
+        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
+    raise ValueError(
+        f"Timed out waiting for GPU APC hit counter after {wait_seconds}s: "
+        f"expected {minimum}, observed {observed}"
+    )
+
+
 def _complete(
     session: requests.Session,
     url: str,
     request: dict[str, str | int | bool],
     artifact: Path,
     timeout: int,
+    *,
+    expected_apc_counter: int = 0,
 ) -> _Completion:
+    """Run a completion, save its response, and read its cumulative APC hits."""
     response = session.post(f"{url}/v1/completions", json=request, timeout=timeout)
     response.raise_for_status()
     data = response.json()
     artifact.write_text(json.dumps(data, indent=2))
-    # Engine metrics publication can lag the final HTTP response.
-    time.sleep(1)
-    samples = _metric_samples(session, url, "vllm:prefix_cache_hits_total")
-    if not samples:
-        raise ValueError("Missing GPU prefix-cache hit counter")
+    # Stages without an expected increase still allow the engine time to
+    # publish a counter update before checking that none occurred.
+    if expected_apc_counter == 0:
+        time.sleep(1)
     return _Completion(
         data["usage"]["prompt_tokens"],
         data["choices"][0]["token_ids"],
-        int(sum(sample.value for sample in samples)),
+        _wait_for_apc_counter(session, url, expected_apc_counter),
     )
 
 
@@ -95,9 +121,27 @@ def main() -> None:
     with requests.Session() as session:
         session.trust_env = False
         cold = _complete(session, vllm, request, output / "cold.json", timeout)
+        # At least the final prompt token must be computed to produce logits.
+        expected = (cold.prompt_tokens - 1) // chunk_size * chunk_size
+        if expected <= 0:
+            raise ValueError("Prompt must have at least one reusable chunk")
         time.sleep(drain)
-        apc = _complete(session, vllm, request, output / "gpu_apc.json", timeout)
+        apc = _complete(
+            session,
+            vllm,
+            request,
+            output / "gpu_apc.json",
+            timeout,
+            expected_apc_counter=expected,
+        )
         retrieves_before = retrieve_pattern.findall(log.read_text())
+        if cold.apc_counter != 0 or any(int(n) for n in retrieves_before):
+            raise ValueError("Expected both caches to miss cold, then only APC to hit")
+        if apc.apc_counter != expected:
+            raise ValueError(
+                f"GPU APC must reuse exactly {expected} tokens alone, "
+                f"observed {apc.apc_counter}"
+            )
 
         reset = session.post(
             f"{vllm}/reset_prefix_cache", params={"reset_external": "false"}, timeout=60
@@ -112,14 +156,6 @@ def main() -> None:
 
     if not (cold.prompt_tokens == apc.prompt_tokens == restored.prompt_tokens):
         raise ValueError("Prompt lengths differ")
-    # At least the final prompt token must be computed to produce logits.
-    expected = (apc.prompt_tokens - 1) // chunk_size * chunk_size
-    if expected <= 0:
-        raise ValueError("Prompt must have at least one reusable chunk")
-    if cold.apc_counter != 0 or any(int(n) for n in retrieves_before):
-        raise ValueError("Expected a cold miss on both caches and an APC-only replay")
-    if apc.apc_counter != expected:
-        raise ValueError(f"GPU APC must reuse exactly {expected} tokens alone")
     if restored.apc_counter != apc.apc_counter:
         raise ValueError("LMCache replay must complete without GPU APC hits")
 
