@@ -136,6 +136,11 @@ resolve_vllm_cpu_nightly_spec() {
 # Directory to collect artifacts before workspace is deleted
 ARTIFACT_DIR="/tmp/build_${BUILD_ID}_artifacts"
 mkdir -p "${ARTIFACT_DIR}"
+if [[ "${RR_7189_DEV:-0}" == 1 ]]; then
+  export RR_7189_DIR="${ARTIFACT_DIR}/diagnostic-7189"
+  mkdir -p "$RR_7189_DIR"
+  printf 'dev production tree base: %s\n' "$(git rev-parse HEAD^)"
+fi
 
 upload_artifacts() {
   # Copy logs to artifact dir (which survives workspace deletion)
@@ -406,6 +411,9 @@ print(json.dumps({
   # code (e.g. DeepSeek-V2). Harmless for models that don't need it.
   if [ "${VLLM_TRUST_REMOTE_CODE:-0}" = "1" ]; then
     extra_serve_args+=(--trust-remote-code)
+  fi
+  if [[ "${RR_7189_DEV:-0}" == 1 ]]; then
+    extra_serve_args+=(--enable-prompt-tokens-details)
   fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
@@ -754,6 +762,11 @@ elif [ "${EXPECTED_TRANSPORT}" = "inline" ]; then
     false
   fi
   echo "✅ Transport mode confirmed: safe inline tensor codec"
+fi
+
+if [[ "${RR_7189_DEV:-0}" == 1 ]]; then
+  python3 .buildkite/k3_tests/multiprocess/diagnostics/7189_probe.py \
+    dev "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
 fi
 
 echo "[Phase 2 / Step 6] Cleaning up Phase 2 vLLM"
