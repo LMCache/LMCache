@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What a cache context allocates for a DMA, and the DMA contexts it holds."""
+"""The DMA contexts a cache context holds until it closes."""
 
 # Standard
 from collections.abc import Iterator
@@ -10,7 +10,6 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.platform.base.dma_resources import DMAContextSpec
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
@@ -32,41 +31,6 @@ def context() -> Iterator[CPUCacheContext]:
         cache_context.close()
         for wrapper in wrappers:
             shm_unlink(wrapper.shm_name)
-
-
-def test_a_spec_of_zero_shares_the_contexts_slots(context):
-    staging, buffers = context.allocate_dma_resources(DMAContextSpec(0))
-    assert staging is context
-    assert buffers == ()
-
-
-def test_a_dma_gets_the_slots_its_spec_asks_for(context):
-    staging, buffers = context.allocate_dma_resources(DMAContextSpec(3))
-    assert staging is not context
-    # Slots hold what the context's own slots hold, in memory of their own.
-    for slot in range(3):
-        own = staging.get_temp_object_group_buffer(slot, 0)
-        assert own.numel() == context.get_temp_object_group_buffer(0, 0).numel()
-        shape, dtype = context.get_kernel_group_shape_dtype(CHUNK, 0)
-        kernel_view = staging.get_temp_kernel_group_buffer(slot, 0)
-        assert (kernel_view.shape, kernel_view.dtype) == (shape, dtype)
-        assert kernel_view.data_ptr() == own.data_ptr()
-    with pytest.raises(ValueError):
-        staging.get_temp_object_group_buffer(3, 0)
-    num_bytes = 3 * staging.get_temp_object_group_buffer(0, 0).numel()
-    whole = staging.get_temp_staging_buffer(num_bytes)
-    assert whole.data_ptr() == staging.get_temp_object_group_buffer(0, 0).data_ptr()
-    assert staging.get_temp_staging_buffer(num_bytes + 1) is None
-    # No driver registers CPU memory.
-    assert buffers == ()
-
-
-def test_a_registering_device_hands_the_dma_its_buffer(context, monkeypatch):
-    monkeypatch.setattr(type(context), "registers_dma_slots", True)
-    staging, (buffer,) = context.allocate_dma_resources(DMAContextSpec(2))
-    first = staging.get_temp_object_group_buffer(0, 0)
-    assert buffer.data_ptr() == first.data_ptr()
-    assert buffer.numel() == 2 * first.numel()
 
 
 class _Attached:

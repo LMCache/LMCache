@@ -37,7 +37,6 @@ from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
     direct_transfer_supported,
     downsample_and_stage_block_ids,
     engines,
-    nvme_dma,
     transfer_kv_per_object_group,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (  # noqa: E402
@@ -122,12 +121,6 @@ _CASES = {
 }
 _LAYOUT_HINTS: dict[str, LayoutHints] = {"hnd_one_head": {"kv_layout": "HND"}}
 _NUM_LAYERS = 4
-
-
-@pytest.fixture(autouse=True)
-def _nvme_dma_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Build an NVMe DMA context too, so mixed-engine cases use its slots."""
-    monkeypatch.setattr(nvme_dma, "gds_l1_enabled", lambda: True)
 
 
 def _make_context(name: str) -> tuple[GPUCacheContext, list[torch.Tensor]]:

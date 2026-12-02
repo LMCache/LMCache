@@ -3,56 +3,27 @@
 Status: **implemented** for GPU DMA and NVMe DMA; NIC DMA is a placeholder
 that rejects its steps. The copy paths are described in
 [lmcache_driven_transfer_copy_paths.md](lmcache_driven_transfer_copy_paths.md).
-Still open: GDS overlap (#5701) as `NvmeDmaContext.transfer_run`, and the NIC
-DMA's reads (GDR 4/4).
 
 Goal: several L1s can be enabled at once. Shared transfer code branches on no
-engine; each engine keeps its optimizations and its resources in its own
-module.
+engine; each engine keeps its optimizations, and later its resources, in its
+own module.
 
 Scope: retrieve for every engine; store for GPU DMA and NVMe DMA.
 
 ## Why
 
 - `dispatch.py` branched on `engine is TransferEngine.GPU_DMA` to pick the direct copy and the native plan.
-- Every engine staged into the cache context's one buffer on its one stream, and the handler registered that whole buffer with GDS even on a host-memory-only server.
+- An engine had no object that lives with the cache context, so it had nowhere to keep streams or staging slots of its own.
 - `select_engine` tested the object's class, so every `BorrowedMemoryObj` went to NIC DMA, also a borrow from shared CXL memory, which has a host pointer.
 
-## The split
+## The context
 
-What every engine writes into stays in the cache context. What engines
-contend for is owned by one `DMAContext` per engine, built once per cache
-context.
-
-```mermaid
-flowchart TD
-    subgraph CC["Cache context: one per vLLM instance, shared"]
-        T["KV target<br/>KV pointers, layouts, formats, block ids"]
-        E["READY event, completion event<br/>the stream, primary slots"]
-    end
-    CC --> G["GpuDmaContext<br/>the primary slots"]
-    CC --> N["NvmeDmaContext<br/>slots of its own, registered with GDS<br/>only if a GDS L1 is enabled"]
-    CC --> I["NicDmaContext<br/>placeholder"]
-```
+One `DMAContext` per engine, built once per cache context and closed with it.
 
 ```python
-# lmcache/v1/platform/base/dma_resources.py  (names no engine)
-@dataclass(frozen=True)
-class DMAContextSpec:               # what an engine asks the cache context for
-    slots: int                      # staging slots, one chunk each; 0: the cache context's own
-
-class BaseCacheContext:
-    def allocate_dma_resources(self, spec) -> (staging, buffers): ...
-    def attach_dma_contexts(self, contexts): ...
-    def dma_context(self, kind): ...
-
 # lmcache/v1/multiprocess/object_group_transfer/dma_context.py
 class DMAContext:                   # the on-stream default
-    def __init__(self, engine, cache_context, staging, buffers): ...
-
-    @classmethod
-    def spec(cls, cache_context) -> DMAContextSpec | None:
-        """What the engine asks for; None: no enabled L1. Default: 0 slots."""
+    def __init__(self, engine, cache_context): ...
 
     def transfer_run(self, run: TransferRun) -> bool:
         """Move a whole run by a path of its own. Default: False."""
@@ -61,34 +32,34 @@ class DMAContext:                   # the on-stream default
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
     def flush(self, on_done) -> None: ...   # reports when all is queued
-    def close(self) -> None: ...            # release what it registered
+    def close(self) -> None: ...            # release what it holds
 ```
 
-`engines.py` keeps the `DMAEngine` classes (`stage` only) and one table,
-`DMA_CONTEXT_TYPES`, from engine kind to context class.
-`register_kv_cache` calls `build_dma_contexts(cache_context)` once, on
-whatever its `_create_cache_context` hook returned, so an override of the
-hook needs no change. Code that creates a cache context itself calls it
-before the first transfer; a second call raises. For each kind
-it asks the context class for its spec, has the cache context allocate it,
-constructs the context and attaches it. `get_dma_context(cache_context, kind)`
-returns it; a kind with no enabled L1 raises `LookupError`.
-
-`lmcache/v1/platform` cannot import the transfer package, so the cache
-context holds the contexts as opaque `AttachedDMA` objects that only need
-`close`.
-
-## What each engine does
-
-| | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
+| | GPU DMA | NVMe DMA | NIC DMA |
 |---|---|---|---|
-| spec | default: the cache context's slots | `None` without a GDS slab; else `max_batch_size` slots | default |
-| driver registration | none | its slots, with GDS, in `__init__`; released in `close` | none |
+| context class | `GpuDmaContext` | `DMAContext` | `NicDmaContext` |
 | `transfer_run` | direct copy, else native plan, else False | default (False) | default |
 | `run_step` | default | default | rejects the step: not implemented |
 
-GPU DMA does not get a second buffer, so a host-memory-only server
-allocates exactly as before.
+Every context stages in the cache context's slots and queues on its one
+stream, so allocation, GDS registration and order are exactly as before.
+
+`register_kv_cache` calls `build_dma_contexts(cache_context)` once, on
+whatever its `_create_cache_context` hook returned, so an override of the
+hook needs no change. Code that creates a cache context itself calls it
+before the first transfer; a second call raises. The cache context holds the
+contexts (`attach_dma_contexts`, `dma_context(kind)`) and its `close` closes
+them first (`close_dma_contexts`). `lmcache/v1/platform` cannot import the
+transfer package, so it sees them as `AttachedDMA` objects that only need
+`close`.
+
+## Adding resources to an engine
+
+An engine that needs streams or slots of its own subclasses `DMAContext`:
+create them in `__init__`, release them in `close`, use them in
+`transfer_run` or `run_step`. Nothing outside its module changes: the step's
+callables take the staging they read from (`StagingBuffer`). GDS overlap
+(#5701) is the first such case, as an `NvmeDmaContext`.
 
 ## Which engine
 
@@ -132,36 +103,9 @@ for engine, start, end in split_into_runs(memory_objs):
 did anything is the shape #5701's `stage_overlapped` has today, so that body
 can become `NvmeDmaContext.transfer_run`.
 
-## Stream order
-
-Every engine queues on the cache context's one stream, as before, so runs
-stay ordered without any event. A stream of its own comes with the engine
-that first needs one: #5701 creates and orders its slot streams inside
-`NvmeDmaContext`.
-
-## Platform side
-
-`allocate_dma_resources(spec)` is generic: `SlotStaging` lays slots out from
-the context's own `get_kernel_group_shape_dtype`, so a slot holds an object
-exactly as the context's own slots do. A device backend adds two lines at
-most:
-
-| Backend | Cache context | Change |
-|---|---|---|
-| `cuda` (also `rocm`), `gcu`, `musa` | `GPUCacheContext`, `GcuCacheContext`, `MUSACacheContext` | `registers_dma_slots = True`; `close` closes the DMA contexts first |
-| `npu`, `cpu` | `NpuCacheContext`, `CPUCacheContext` | `close` closes the DMA contexts first |
-| `hpu`, `mlu`, `neuron`, `rbln`, `supa`, `xpu` | none | unchanged |
-
-An engine is handed buffers to register only where `registers_dma_slots` is
-set, the backends that implement `register_staging_buffer`. Elsewhere the
-NVMe DMA gets slots but registers nothing, as before.
-
-The cache context keeps its own stream and staging API (`stream`,
-`get_temp_*`, `max_batch_size`, `register_staging_buffer`): CacheBlend and
-out-of-tree contexts use it.
 
 ## Not done here
 
 - A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
-- A stream per engine, their ordering, and slot alignment: #5701 adds them with its overlap.
+- Streams and slots per engine, and their ordering: they come with the engine that first needs them (#5701).
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.

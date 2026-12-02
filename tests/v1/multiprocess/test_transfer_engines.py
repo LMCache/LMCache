@@ -191,7 +191,7 @@ class _OffStreamEngine:
 
         class _Context(DMAContext):
             def __init__(self) -> None:
-                super().__init__(MagicMock(), cache_context, cache_context, ())
+                super().__init__(MagicMock(), cache_context)
                 self._steps: list[TransferStep] = []
 
             def run_step(self, step: TransferStep) -> None:

@@ -89,7 +89,6 @@ def registration(
 
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", MagicMock())
     monkeypatch.setattr(transfer, "create_cache_context", create_context)
-    monkeypatch.setattr(transfer, "build_dma_contexts", lambda cache_context: None)
     monkeypatch.setattr(transfer, "get_event_ipc_backend", MagicMock())
     monkeypatch.setattr(
         transfer, "get_layout_desc", lambda *a, **kw: MemoryLayoutDesc([], [])

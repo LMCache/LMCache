@@ -30,7 +30,6 @@ from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
     NicDmaEngine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
-    NvmeDmaContext,
     NvmeDmaEngine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
@@ -140,14 +139,14 @@ def stage(
 
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
-    TransferEngine.NVME_DMA: NvmeDmaContext,
+    TransferEngine.NVME_DMA: DMAContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
 """Each engine's context class."""
 
 
 def build_dma_contexts(cache_context: BaseCacheContext) -> None:
-    """Build and attach one context per engine with an enabled L1.
+    """Build and attach one context per engine.
 
     Call once, before the first transfer. register_kv_cache does, for
     whatever cache context its hook returns.
@@ -156,20 +155,14 @@ def build_dma_contexts(cache_context: BaseCacheContext) -> None:
         cache_context: A cache context without DMA contexts.
 
     Raises:
-        RuntimeError: If an engine cannot register its slots, or contexts
-            are attached already; what this call built is closed.
+        RuntimeError: If contexts are attached already; what this call
+            built is closed.
     """
     contexts: dict[Hashable, DMAContext] = {}
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
-            spec = context_type.spec(cache_context)
-            if spec is not None:
-                contexts[engine] = context_type(
-                    _ENGINES[engine],
-                    cache_context,
-                    *cache_context.allocate_dma_resources(spec),
-                )
-                rollback.callback(contexts[engine].close)
+            contexts[engine] = context_type(_ENGINES[engine], cache_context)
+            rollback.callback(contexts[engine].close)
         cache_context.attach_dma_contexts(contexts)
         rollback.pop_all()
 
@@ -180,8 +173,7 @@ def get_dma_context(
     """Return an engine's context for cache_context.
 
     Raises:
-        LookupError: If build_dma_contexts did not run for cache_context,
-            or the engine had no enabled L1 when it did.
+        LookupError: If build_dma_contexts did not run for cache_context.
     """
     return cast(DMAContext, cache_context.dma_context(engine))
 

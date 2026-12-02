@@ -14,7 +14,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import ExitStack
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 import array
 import threading
 
@@ -26,11 +26,6 @@ from lmcache.v1.common.utils import (
     get_attention_backend,
     get_concrete_engine_kv_shape_from_shape_desc,
     get_engine_kv_shape_description,
-)
-from lmcache.v1.platform.base.dma_resources import (
-    AttachedDMA,
-    DMAContextSpec,
-    SlotStaging,
 )
 import lmcache.lmcache_native as lmcache_native
 
@@ -44,6 +39,14 @@ if TYPE_CHECKING:
     from lmcache.v1.common.memory_management import MemoryObj
     from lmcache.v1.common.ops_types import PageBufferShapeDesc
     from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
+
+
+class AttachedDMA(Protocol):
+    """A DMA's state, held by a cache context until it closes."""
+
+    def close(self) -> None:
+        """Release what the DMA holds."""
+        ...
 
 
 class BaseCacheContext(ABC):
@@ -66,9 +69,6 @@ class BaseCacheContext(ABC):
     #: ``torch.device.type`` string the subclass handles. Concrete
     #: subclasses MUST override this.
     device_type: ClassVar[str] = ""
-
-    #: Whether a driver can register this device's staging slots.
-    registers_dma_slots: ClassVar[bool] = False
 
     # A class default, so close works after a failed constructor.
     _dma_contexts: Mapping[Hashable, AttachedDMA] = MappingProxyType({})
@@ -213,38 +213,11 @@ class BaseCacheContext(ABC):
         """
         return None
 
-    def allocate_dma_resources(
-        self, spec: DMAContextSpec
-    ) -> tuple[SlotStaging | BaseCacheContext, tuple[torch.Tensor, ...]]:
-        """Allocate the staging slots one DMA asks for.
-
-        Args:
-            spec: What the DMA asks for; 0 means the context's own.
-
-        Returns:
-            The DMA's staging, and the buffers of its own a driver may
-            register (empty if shared or not registrable).
-        """
-        if not spec.slots:
-            return self, ()
-        manager = self.kv_layer_groups_manager
-        staging = SlotStaging(
-            [
-                self.get_kernel_group_shape_dtype(self.lmcache_tokens_per_chunk, idx)
-                for idx in range(manager.num_kernel_groups)
-            ],
-            [group.kernel_group_indices for group in manager.object_groups],
-            self.device,
-            spec.slots,
-        )
-        buffers = (staging.buffer,) if self.registers_dma_slots else ()
-        return staging, buffers
-
     def attach_dma_contexts(self, contexts: Mapping[Hashable, AttachedDMA]) -> None:
         """Hold the DMA contexts until the context closes.
 
         Args:
-            contexts: One per DMA with an enabled L1, keyed by kind.
+            contexts: One per DMA, keyed by kind.
 
         Raises:
             RuntimeError: If DMA contexts are attached already.
@@ -260,9 +233,7 @@ class BaseCacheContext(ABC):
             LookupError: If no DMA of that kind is attached.
         """
         if kind not in self._dma_contexts:
-            raise LookupError(
-                f"No DMA context of kind {kind}: none built, or no enabled L1"
-            )
+            raise LookupError(f"No DMA context of kind {kind}: none was built")
         return self._dma_contexts[kind]
 
     def close_dma_contexts(self) -> None:

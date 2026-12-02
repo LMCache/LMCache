@@ -13,7 +13,7 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `dma_context.py` | `DMAContext`: one engine's side of a cache context (its staging slots; `transfer_run`, `run_step`, `flush`, `close`), and `TransferRun`. See [multi_l1_transfer.md](multi_l1_transfer.md) |
 | `transfer_step.py` | `TransferStep` (one batch: objects, kernels, direction), the `StagingBuffer` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan |
-| `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which owns staging slots registered with GDS |
+| `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, whose `run_step` raises `NotImplementedError` too |
 | `dispatch.py` | `transfer_kv_per_object_group`: gives each run to its engine's context, else stages it per batch |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
@@ -212,7 +212,7 @@ flowchart TD
 ```
 
 - **Order.** Runs are issued in chunk order, all on the cache context's
-  stream. Each engine stages in its own slots.
+  stream, staged in the cache context's slots.
 - **Host memory** is decided per run, not per group: a run of host-memory
   chunks next to a storage-backed run still takes the direct path.
 - **NVMe DMA** always uses the per-batch loop: its staging step is a file

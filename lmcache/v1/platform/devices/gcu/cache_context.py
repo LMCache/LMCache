@@ -271,7 +271,6 @@ class GcuCacheContext(BaseCacheContext):
     """Cache context for GCU-backed KV tensors in MP handle mode."""
 
     device_type = "gcu"
-    registers_dma_slots = True
 
     def __init__(
         self,

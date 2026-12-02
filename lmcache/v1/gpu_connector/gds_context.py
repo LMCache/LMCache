@@ -104,12 +104,6 @@ def close_l1_gds_context(owner: int) -> None:
             del _owner_contexts[owner]
 
 
-def gds_l1_enabled() -> bool:
-    """Return whether a GDS slab is open in this process."""
-    with _owner_contexts_lock:
-        return bool(_owner_contexts) or get_gds_context().initialized
-
-
 def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     """Register a GPU staging buffer with each live slab on its current stream.
 

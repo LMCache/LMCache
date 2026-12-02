@@ -255,7 +255,6 @@ class MUSACacheContext(BaseCacheContext):
     """Cache context for MUSA-backed KV tensors in MP handle mode."""
 
     device_type = "musa"
-    registers_dma_slots = True
 
     def __init__(
         self,

@@ -15,7 +15,6 @@ from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
     TransferStep,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.platform.base.dma_resources import DMAContextSpec
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
@@ -51,7 +50,10 @@ class TransferRun:
 
 
 class DMAContext:
-    """One engine's side of a cache context: its staging slots.
+    """One engine's side of a cache context, alive as long as it is.
+
+    It stages in the cache context's slots. An engine that needs streams or
+    slots of its own creates them in __init__ and releases them in close.
 
     Default: on-stream, a step's kernels are queued when run_step returns.
     An off-stream engine overrides run_step and flush.
@@ -61,32 +63,15 @@ class DMAContext:
         self,
         engine: "DMAEngine",
         cache_context: BaseCacheContext,
-        staging: StagingBuffer,
-        buffers: tuple[torch.Tensor, ...],
     ) -> None:
         """
         Args:
             engine: Stages the objects.
             cache_context: The cache context the steps fill or read.
-            staging: Where steps are staged.
-            buffers: Its own allocations, for a subclass to register.
         """
         self._engine = engine
         self._cache_context = cache_context
-        self._staging = staging
-
-    @classmethod
-    def spec(cls, cache_context: BaseCacheContext) -> DMAContextSpec | None:
-        """Return what this engine asks a cache context for.
-
-        Args:
-            cache_context: The cache context being registered.
-
-        Returns:
-            The spec; None if the engine has no enabled L1. Default: the
-            cache context's own slots.
-        """
-        return DMAContextSpec(slots=0)
+        self._staging: StagingBuffer = cache_context
 
     def transfer_run(self, run: TransferRun) -> bool:
         """Move a whole run by a path of this engine's own.

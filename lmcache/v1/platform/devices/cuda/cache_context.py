@@ -351,7 +351,6 @@ class GPUCacheContext(BaseCacheContext):
     """
 
     device_type = "cuda"
-    registers_dma_slots = True
 
     def __init__(
         self,
