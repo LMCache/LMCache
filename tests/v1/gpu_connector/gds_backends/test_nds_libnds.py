@@ -566,9 +566,7 @@ class TestStreamOrderedAsyncIO:
             nl.logger, "error", lambda msg, *args: logged.append(msg % args)
         )
         io_err_result = ctypes.c_int64(0)
-        lib.submit_async(
-            3, 0x1000, 4096, 0x8000, 0, io_err_result, 7, is_write=False
-        )
+        lib.submit_async(3, 0x1000, 4096, 0x8000, 0, io_err_result, 7, is_write=False)
         assert io_err_result.value == -5
         assert logged and "NDS async I/O failed" in logged[0]
 
