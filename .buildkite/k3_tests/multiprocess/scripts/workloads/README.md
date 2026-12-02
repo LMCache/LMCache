@@ -87,6 +87,8 @@ injection. `FT_REUSE_SERVICES=1` preserves the running engine;
 vLLM restart, so retired Worker IDs are excluded from the expected recovery set.
 Both workloads use `MP_TEST_PID_FILE` (server PID on line 1);
 `MP_TEST_LMCACHE_LAUNCH_SCRIPT` supplies the exact server launch command.
+When `LMCACHE_SERVER_VENV` is set, the restart benchmark uses its full-wheel CLI;
+the engine environment can remain client-only.
 Recovery waits for an actual completed store before measuring the second bench:
 server-side registration can precede completion of the Worker's recovery callback.
 Benchmark summaries, counter deltas, outputs and registration snapshots are retained.

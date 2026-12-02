@@ -17,6 +17,14 @@ OUT_DIR="$RESULTS_DIR/restart_recovery"
 LMCACHE_LOG="${LMCACHE_RESTART_LOG:-/tmp/build_${BUILD_ID}_lmcache_restart.log}"
 mkdir -p "$OUT_DIR"
 
+echo "=== Restart Recovery Test ==="
+echo "Model: $MODEL"
+echo "${ENGINE_NAME} URL: http://localhost:${ENGINE_PORT}"
+echo "LMCache HTTP URL: http://localhost:${LMCACHE_HTTP_PORT}"
+echo "Bench: ${NUM_REQUESTS} requests x ${REQUEST_LEN} tokens"
+echo "Recovery timeout: ${RECOVER_TIMEOUT}s"
+echo ""
+
 run_bench_round() {
     local label="$1"
     local seed=$2
@@ -28,7 +36,8 @@ run_bench_round() {
     mkdir -p "$out_subdir"
     echo "--- bench round: $label ---"
 
-    if ! lmcache bench engine \
+    # The client-only engine environment does not include the full CLI.
+    if ! "${LMCACHE_SERVER_VENV:+${LMCACHE_SERVER_VENV}/bin/}lmcache" bench engine \
         --engine-url "http://localhost:${ENGINE_PORT}" \
         --lmcache-url "http://localhost:${LMCACHE_HTTP_PORT}" \
         --workload random-prefill \
