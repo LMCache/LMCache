@@ -204,6 +204,7 @@ class ContextEntry:
             PING. Selects the reap window (timeout vs registration grace).
             Latched only by PING, never by traffic.
         event_backend: Cached event backend selected for this context's device.
+        worker_set_id: Optional lifecycle identity; unrelated to KV cache keys.
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
     """
@@ -216,6 +217,7 @@ class ContextEntry:
     has_liveness_signal: bool = False
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
+    worker_set_id: str | None = None
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -398,6 +400,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 entry.has_liveness_signal = True
             return entry is not None
 
+    def list_worker_sets(self) -> list[str]:
+        """Return sorted live non-empty worker-set IDs under the registry lock."""
+        with self._lock:
+            return sorted(
+                {
+                    entry.worker_set_id
+                    for entry in self._cache_contexts.values()
+                    if entry.worker_set_id
+                }
+            )
+
     def tracked_instance_count(self) -> int:
         """Return the number of currently registered instances."""
         with self._lock:
@@ -524,6 +537,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         engine_group_infos: list[EngineGroupInfo],
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
+        worker_set_id: str | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -542,6 +556,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             event_profile: Optional native identity contract. All active
                 registrations for the same model/world must agree, including
                 whether a profile is present. This does not change event output.
+            worker_set_id: Optional opaque lifecycle ID for external set cleanup.
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
 
@@ -559,6 +574,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Profile validation precedes context creation, layout registration and
         liveness refresh. Rejection leaves existing registrations untouched.
         """
+        worker_set_id = worker_set_id or None
         chunk_size = self._ctx.default_chunk_size if chunk_size is None else chunk_size
         self._ctx.validate_chunk_size(chunk_size)
         if event_profile is not None:
@@ -586,6 +602,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # is SERIALIZED on the MQ main loop, so it is the sole inserter.
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
+            if existing is not None and existing.worker_set_id != worker_set_id:
+                raise ValueError(
+                    "worker_set_id cannot change for a registered instance"
+                )
             for registered_id, entry in self._cache_contexts.items():
                 same_context = (entry.model_name, entry.world_size) == (
                     model_name,
@@ -678,6 +698,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 has_liveness_signal=False,
                 event_backend=event_backend,
                 event_profile=event_profile,
+                worker_set_id=worker_set_id,
             )
 
         logger.info(
@@ -688,28 +709,42 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         return event_profile
 
     @request_handler()
-    def unregister_kv_cache(self, instance_id: int) -> None:
-        """Unregister the KV cache tensors for a given GPU instance ID.
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> None:
+        """Remove one instance or every current registration in a worker set.
+
+        The caller must confirm that the target workers have stopped. Removal
+        selects a snapshot under the registry lock; later registrations are not
+        fenced. Missing targets are harmless and can be retried.
 
         Args:
-            instance_id: The GPU instance ID (such as PID).
-        """
-        with self._lock:
-            popped = [
-                e
-                for e in (self._cache_contexts.pop(instance_id, None),)
-                if e is not None
-            ]
-        if not popped:
-            logger.warning(
-                "No registered GPU context found for instance ID %d", instance_id
-            )
-            return
+            instance_id: Individual worker ID, mutually exclusive with the set.
+            worker_set_id: Non-empty opaque execution-unit ID, or None.
 
-        # No scalar binding: `popped` must stay the only reference so
-        # _release_entries' reclaim actually unmaps the IPC segments.
-        self._release_entries(popped)
-        logger.info("Unregistered KV cache for GPU ID %d", instance_id)
+        Raises:
+            ValueError: Unless exactly one valid target is supplied.
+        """
+        if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
+            raise ValueError(
+                "Specify exactly one instance_id or non-empty worker_set_id"
+            )
+        with self._lock:
+            ids = (
+                [instance_id]
+                if instance_id is not None
+                else [
+                    iid
+                    for iid, entry in self._cache_contexts.items()
+                    if entry.worker_set_id == worker_set_id
+                ]
+            )
+            entries = [
+                self._cache_contexts.pop(iid)
+                for iid in ids
+                if iid in self._cache_contexts
+            ]
+        self._release_entries(entries)
 
     @request_handler(
         HandlerType.BLOCKING,

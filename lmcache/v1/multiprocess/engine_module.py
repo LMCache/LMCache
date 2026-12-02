@@ -99,6 +99,10 @@ class InstanceLivenessTarget(Protocol):
         """
         return []
 
+    def list_worker_sets(self) -> list[str]:
+        """Return live non-empty lifecycle IDs without refreshing liveness."""
+        return []
+
     def tracked_instance_count(self) -> int:
         """Return the number of currently tracked instances (0 if none)."""
         return 0

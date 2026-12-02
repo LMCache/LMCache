@@ -269,6 +269,9 @@ class TransferContext(ABC):
     def __init__(self, instance_id: int, req_client: RequestClient) -> None:
         """Bind this context to a single worker and request client.
 
+        Captures optional LMCACHE_WORKER_SET_ID from the process environment
+        for initial and recovery registrations. Empty/unset means no set.
+
         Args:
             instance_id: Worker process instance identifier used by all
                 context-owned transport requests.
@@ -276,6 +279,7 @@ class TransferContext(ABC):
                 adapter retains ownership and closes it after the context.
         """
         self._instance_id = instance_id
+        self._worker_set_id = os.environ.get("LMCACHE_WORKER_SET_ID") or None
         self._req_client = req_client
         self._registration_request_sent = False
         self._closed = False
@@ -626,6 +630,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     list(engine_group_infos),
                     None,
                     lmcache_chunk_tokens,
+                    self._worker_set_id,
                 )
             )
             future.result(timeout=mq_timeout)
@@ -1097,6 +1102,7 @@ class EngineDrivenTransferContext(TransferContext):
                     chunk_size=chunk_tokens,
                     num_physical_slots=num_physical_slots,
                     group_layouts=group_layouts,
+                    worker_set_id=self._worker_set_id,
                 )
             )
         )

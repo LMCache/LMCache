@@ -359,6 +359,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         chunk_size: Effective logical tokens per LMCache chunk.
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
+        worker_set_id: Optional opaque lifecycle identity shared by workers.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
@@ -376,6 +377,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     chunk_size: int
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
+    worker_set_id: str | None = None
 
 
 @dataclass

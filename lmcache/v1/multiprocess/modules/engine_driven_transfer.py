@@ -62,6 +62,7 @@ class EngineDrivenContextEntry:
         chunk_size: Effective logical tokens per LMCache chunk.
         last_seen: ``time.monotonic()`` of the most recent activity from this
             instance (register, PING, prepare/commit). Drives reaping.
+        worker_set_id: Optional lifecycle identity; unrelated to KV cache keys.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
     """
@@ -72,6 +73,7 @@ class EngineDrivenContextEntry:
     chunk_size: int
     last_seen: float = 0.0
     has_liveness_signal: bool = False
+    worker_set_id: str | None = None
 
 
 class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -193,6 +195,17 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 entry.last_seen = now
                 entry.has_liveness_signal = True
             return entry is not None
+
+    def list_worker_sets(self) -> list[str]:
+        """Return sorted live non-empty worker-set IDs under the registry lock."""
+        with self._lock:
+            return sorted(
+                {
+                    entry.worker_set_id
+                    for entry in self._engine_driven_contexts.values()
+                    if entry.worker_set_id
+                }
+            )
 
     def tracked_instance_count(self) -> int:
         """Return the number of currently registered non-GPU instances."""
@@ -354,12 +367,13 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             payload: Struct containing all registration fields
                 (instance_id, model_name, world_size, block_size,
                 num_layers, hidden_dim_size, dtype_str, use_mla, chunk_size,
-                num_physical_slots).
+                num_physical_slots, group_layouts, optional worker_set_id).
 
         Raises:
             ValueError: If the payload has an invalid dtype, chunk geometry,
                 or metadata that conflicts with an existing registration.
         """
+        worker_set_id = payload.worker_set_id or None
         shm_name = self._shm_pool_info["shm_name"]
         pool_size = self._shm_pool_info["pool_size"]
         self._ctx.validate_chunk_size(payload.chunk_size)
@@ -381,6 +395,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             existing = self._engine_driven_contexts.get(payload.instance_id)
             if existing is not None:
+                if existing.worker_set_id != worker_set_id:
+                    raise ValueError(
+                        "worker_set_id cannot change for a registered instance"
+                    )
                 if (
                     existing.model_name != payload.model_name
                     or existing.world_size != payload.world_size
@@ -475,6 +493,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size=payload.chunk_size,
             last_seen=now,
             has_liveness_signal=False,
+            worker_set_id=worker_set_id,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
@@ -541,25 +560,45 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
 
     @request_handler(operation="unregister_kv_cache_engine_driven_context")
-    def unregister_kv_cache(self, instance_id: int) -> None:
-        """Unregister a non-GPU KV cache context for the given instance ID.
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> None:
+        """Remove one instance or every current registration in a worker set.
+
+        The caller must confirm that the target workers have stopped. Removal
+        selects a snapshot under the registry lock; later registrations are not
+        fenced. Missing targets are harmless and can be retried.
 
         Args:
-            instance_id: The worker instance identifier.
-        """
-        with self._lock:
-            entry = self._engine_driven_contexts.pop(instance_id, None)
-            if entry is not None:
-                self._strategies.pop(instance_id, None)
-        if entry is None:
-            logger.warning(
-                "No registered non-GPU context found for instance ID %d",
-                instance_id,
-            )
-            return
+            instance_id: Individual worker ID, mutually exclusive with the set.
+            worker_set_id: Non-empty opaque execution-unit ID, or None.
 
-        self._release_entry(instance_id, entry)
-        logger.info("Unregistered non-CUDA context for instance ID %d", instance_id)
+        Raises:
+            ValueError: Unless exactly one valid target is supplied.
+        """
+        if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
+            raise ValueError(
+                "Specify exactly one instance_id or non-empty worker_set_id"
+            )
+        with self._lock:
+            ids = (
+                [instance_id]
+                if instance_id is not None
+                else [
+                    iid
+                    for iid, entry in self._engine_driven_contexts.items()
+                    if entry.worker_set_id == worker_set_id
+                ]
+            )
+            popped = [
+                (iid, self._engine_driven_contexts.pop(iid))
+                for iid in ids
+                if iid in self._engine_driven_contexts
+            ]
+            for iid, _ in popped:
+                self._strategies.pop(iid, None)
+        for iid, entry in popped:
+            self._release_entry(iid, entry)
 
     @request_handler(
         HandlerType.BLOCKING,

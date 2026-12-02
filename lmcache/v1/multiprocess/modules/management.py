@@ -186,6 +186,24 @@ class ManagementModule(DiscoverableModule):
         return ThreadRunSummary(success=True, message=f"reaped={len(reaped)}")
 
     @request_handler()
+    def list_worker_sets(self) -> list[str]:
+        """Return sorted unique worker sets from primary registration owners.
+
+        Reads each owner under its registry lock without touching liveness.
+        Concurrent reaping may remove a returned set; unregister is idempotent.
+
+        Returns:
+            Non-empty lifecycle IDs; no unregistered workers or IPC handles.
+        """
+        return sorted(
+            {
+                worker_set_id
+                for target in self._registration_targets.values()
+                for worker_set_id in target.list_worker_sets()
+            }
+        )
+
+    @request_handler()
     def get_chunk_size(self) -> int:
         """Return the server minimum chunk size.
 

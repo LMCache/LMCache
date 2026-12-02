@@ -223,3 +223,32 @@ stop is already requested — a straggling cycle cannot re-create a ghost contex
 | Partition shorter than the reap window | No reap. On heal, the recover callback re-registers; the NOOP path refreshes `last_seen`; zero context churn. |
 | Worker crash + restart | The new process gets a fresh uuid-derived id and a fresh entry; the dead id is reaped independently. No PID-reuse aliasing. |
 | Mixed client/server versions | Every PING fails the payload-count check; the client sits permanently unhealthy. Loud, never silent corruption; upgrade both sides together. |
+
+## 8. External worker-set cleanup
+
+Workers may set `LMCACHE_WORKER_SET_ID` to an opaque execution-unit ID. The
+transfer context reads it once and sends `worker_set_id` on every primary KV
+registration, including recovery. It is not part of model identity or cache keys.
+An unset/empty value preserves existing behavior.
+
+`ListWorkerSets()` returns sorted, unique non-empty IDs from live primary
+registrations in both transfer modes. Discovery does not refresh liveness.
+Each existing unregister RPC accepts exactly one target: `instance_id` or a
+non-empty `worker_set_id`. Set cleanup removes a matching snapshot under the
+registry lock and releases it through the same path as individual unregister.
+Missing targets are harmless; changing the set on an existing instance is
+rejected before refreshing liveness. No separate index or retained set history
+is needed. A registration arriving after cleanup is a new live entry and will
+appear in discovery; callers must reconcile again rather than treating this as
+permanent fencing.
+
+The external lifecycle manager owns identity discovery and proof that the whole
+execution unit has stopped. Kubernetes can supply a Pod UID through the Downward
+API, but core code has no Kubernetes dependency. A Pod deletion request, force
+removal from the API, or an unreachable node does not prove process exit.
+Container restarts in a surviving Pod continue to use heartbeat reaping. This
+API does not gate GPU scheduling or promise zero server CUDA memory usage.
+
+Upgrade clients and servers before enabling external set cleanup. Set registration
+metadata and discovery are new protocol features; older servers cannot provide
+them. Calls use the existing authenticated request transport when configured.

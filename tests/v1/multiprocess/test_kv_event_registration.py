@@ -66,6 +66,7 @@ def _payload(
         [GROUP],
         profile,
         chunk_size,
+        None,
     )
 
 
@@ -313,6 +314,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
         [],
         None,
         None,
+        None,
     )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
@@ -339,7 +341,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
     decoded = codec.request_decoder(native)
-    assert decoded[-2] == PROFILE
+    assert decoded[7] == PROFILE
     assert decoded[-1] is None
 
 

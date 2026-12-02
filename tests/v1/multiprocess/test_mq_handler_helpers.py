@@ -47,6 +47,7 @@ def register_kv_cache_handler(
     engine_group_infos: list[EngineGroupInfo],
     event_profile: KVEventProfile | None,
     chunk_size: int | None = None,
+    worker_set_id: str | None = None,
 ) -> KVEventProfile | None:
     """
     Dummy handler for REGISTER_KV_CACHE requests.
@@ -62,6 +63,7 @@ def register_kv_cache_handler(
             msgspec-decoded from the request payload.
         event_profile: Optional identity contract echoed by this test handler.
         chunk_size: Effective logical tokens per LMCache chunk.
+        worker_set_id: Optional lifecycle identity for the registration.
 
     Returns:
         The supplied profile, or None when absent.
@@ -95,12 +97,15 @@ def register_kv_cache_handler(
 # ==============================================================================
 
 
-def unregister_kv_cache_handler(gpu_id: int) -> None:
+def unregister_kv_cache_handler(
+    gpu_id: int | None = None, worker_set_id: str | None = None
+) -> None:
     """
     Dummy handler for UNREGISTER_KV_CACHE requests.
 
     Args:
         gpu_id: GPU device ID
+        worker_set_id: Optional lifecycle identity, unused by this dummy.
 
     Returns:
         None
