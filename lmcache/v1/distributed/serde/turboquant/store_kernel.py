@@ -253,13 +253,14 @@ def _tq_fused_store_mse(
     MSE_BITS: tl.constexpr,
     N_CENTROIDS: tl.constexpr,
     BLOCK_GRP: tl.constexpr = 16,
-    ROWS_PER_LAYER: tl.constexpr = 0,
-    stride_cache_layer: tl.constexpr = 0,
+    ROWS_PER_LAYER=0,
+    stride_cache_layer=0,
 ):
     """Fused MSE quantize + pack + store.
 
     Performs binary-search bucketize, MSE index packing, norm storage,
-    and value quantization in one kernel.
+    and value quantization in one kernel. Layer row counts and cache strides
+    are runtime arguments rather than specializing on every object length.
     """
     row = tl.program_id(0)
     layer = tl.program_id(1)

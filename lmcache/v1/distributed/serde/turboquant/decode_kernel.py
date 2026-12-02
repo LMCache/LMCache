@@ -71,9 +71,12 @@ def _tq_full_dequant_kv(
     BLOCK_D: tl.constexpr,
     NORM_CORRECTION: tl.constexpr = 0,
     FP8_E4B15: tl.constexpr = 0,  # 1 = use e4b15 (Ampere/Ada), 0 = e4nv (Hopper+)
-    stride_cache_batch: tl.constexpr = 0,
+    stride_cache_batch=0,
 ):
-    """Full dequant: reconstruct K (MSE centroids * norm or FP8) and V to fp16."""
+    """Full dequant: reconstruct K (MSE centroids * norm or FP8) and V to fp16.
+
+    Cache batch strides stay dynamic to reuse binaries across object lengths.
+    """
     pos = tl.program_id(0)
     bh = tl.program_id(1)
     bid = bh // NUM_KV_HEADS

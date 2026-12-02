@@ -5,7 +5,7 @@ Unit tests for TurboQuant serde skeleton.
 
 # Standard
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 import shutil
 import tempfile
 import time
@@ -48,6 +48,11 @@ from lmcache.v1.platform import current_device_spec
 
 # Test helpers
 from tests.v1.distributed.utils import single_row_spec
+
+if TYPE_CHECKING:
+    # Third Party
+    from triton.compiler import CompiledKernel
+    from triton.runtime import JITFunction
 
 
 def _wrap_turboquant_tensor(tensor: torch.Tensor) -> TensorMemoryObj:
@@ -643,6 +648,46 @@ def test_turboquant_low_bit_batches_parameter_transfers(
     assert 0 < host_copies <= 12, (
         f"Expected batched parameter uploads, got {host_copies}"
     )
+
+
+@pytest.mark.skipif(not torch_dev.is_available(), reason="Requires GPU")
+@pytest.mark.parametrize("token_counts", [(16, 32, 48), (17, 33, 49)])
+def test_turboquant_reuses_kernels_across_object_lengths(
+    token_counts: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New object lengths must reuse codec binaries within an alignment class."""
+    triton = pytest.importorskip("triton")
+    kernels: dict[str, set[str]] = {
+        "_tq_fused_store_mse": set(),
+        "_tq_full_dequant_kv": set(),
+    }
+    run = triton.JITFunction.run
+
+    def record_kernel(
+        function: "JITFunction", *args: object, **kwargs: object
+    ) -> "CompiledKernel":
+        compiled = run(function, *args, **kwargs)
+        if function.fn.__name__ in kernels:
+            kernels[function.fn.__name__].add(compiled.hash)
+        return compiled
+
+    # Observe real launches, including existing cache hits, without replacing
+    # codec kernels or depending on test order and the persistent Triton cache.
+    monkeypatch.setattr(triton.JITFunction, "run", record_kernel)
+    cfg = TurboQuantSerdeConfig(head_dim=64, preset="turboquant_4bit_nc")
+    torch.manual_seed(7090)
+    expected: dict[str, set[str]] | None = None
+    for tokens in token_counts:
+        original = torch.randn(
+            (2, 13, tokens, 128), dtype=torch.float16, device=torch_device_type
+        )
+        _turboquant_record(original, cfg)
+        torch_dev.synchronize()
+        assert all(kernels.values()), "Both codec kernels must execute"
+        if expected is None:
+            expected = {name: hashes.copy() for name, hashes in kernels.items()}
+        else:
+            assert kernels == expected, f"New codec specialization at {tokens} tokens"
 
 
 @pytest.mark.skipif(not torch_dev.is_available(), reason="Requires GPU")
