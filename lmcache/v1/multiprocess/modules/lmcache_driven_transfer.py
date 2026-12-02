@@ -635,7 +635,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             engine_group_infos=engine_group_infos,
             chunk_size=chunk_size,
         )
-        # A context without its DMA contexts cannot transfer: do not keep it.
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(cache_context)

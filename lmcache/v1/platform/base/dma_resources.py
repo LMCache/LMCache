@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Streams and staging slots a cache context allocates for one DMA."""
+"""Staging slots a cache context allocates for one DMA."""
 
 # Future
 from __future__ import annotations
@@ -21,11 +21,9 @@ class DMAContextSpec:
     """What a DMA asks a cache context for.
 
     Attributes:
-        streams: Streams of its own; 0 uses the cache context's stream.
         slots: Staging slots of its own; 0 uses the cache context's slots.
     """
 
-    streams: int
     slots: int
 
 
@@ -33,7 +31,7 @@ class AttachedDMA(Protocol):
     """A DMA's state, held by a cache context until it closes."""
 
     def close(self) -> None:
-        """Drain the DMA's streams and release its registrations."""
+        """Release the DMA's registrations."""
         ...
 
 

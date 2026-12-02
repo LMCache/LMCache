@@ -126,7 +126,7 @@ _NUM_LAYERS = 4
 
 @pytest.fixture(autouse=True)
 def _nvme_dma_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Build an NVMe DMA context too, so mixed-engine cases use two streams."""
+    """Build an NVMe DMA context too, so mixed-engine cases use its slots."""
     monkeypatch.setattr(nvme_dma, "gds_l1_enabled", lambda: True)
 
 

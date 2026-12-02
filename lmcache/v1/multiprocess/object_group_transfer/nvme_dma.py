@@ -3,7 +3,7 @@
 
 # Standard
 from contextlib import ExitStack
-from typing import Any, Sequence, cast
+from typing import Sequence, cast
 
 # Third Party
 import torch
@@ -23,6 +23,7 @@ from lmcache.v1.multiprocess.object_group_transfer.transfer_step import StagingB
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.dma_resources import DMAContextSpec
 import lmcache.lmcache_native as lmcache_native
+import lmcache.v1.platform.stream as platform_stream
 
 
 class NvmeDmaEngine:
@@ -55,28 +56,26 @@ class NvmeDmaEngine:
 
 
 class NvmeDmaContext(DMAContext):
-    """Owns a stream and staging slots registered with the GDS driver."""
+    """Owns staging slots registered with the GDS driver."""
 
     def __init__(
         self,
         engine: NvmeDmaEngine,
         cache_context: BaseCacheContext,
-        streams: tuple[Any, ...],
         staging: StagingBuffer,
         buffers: tuple[torch.Tensor, ...],
     ) -> None:
-        """Register the buffers with the GDS driver, on its own stream.
+        """Register the buffers with the GDS driver.
 
         Args:
             engine: Stages the objects.
             cache_context: The cache context the steps fill or read.
-            streams: Its streams.
             staging: Its staging slots.
             buffers: The allocations behind the slots.
         """
-        super().__init__(engine, cache_context, streams, staging, buffers)
+        super().__init__(engine, cache_context, staging, buffers)
         self._registered: list[torch.Tensor] = []
-        with torch_dev.stream(streams[0]), ExitStack() as rollback:
+        with torch_dev.stream(cache_context.stream), ExitStack() as rollback:
             rollback.callback(self._deregister)
             for buffer in buffers:
                 register_gds_gpu_buffer(buffer)
@@ -85,15 +84,16 @@ class NvmeDmaContext(DMAContext):
 
     @classmethod
     def spec(cls, cache_context: BaseCacheContext) -> DMAContextSpec | None:
-        """One stream and one batch of slots, if a GDS L1 is enabled."""
+        """One batch of slots of its own, if a GDS L1 is enabled."""
         if not gds_l1_enabled():
             return None
-        return DMAContextSpec(streams=1, slots=cache_context.max_batch_size)
+        return DMAContextSpec(slots=cache_context.max_batch_size)
 
     def close(self) -> None:
         """Drain the stream, then deregister the slots."""
-        super().close()
-        with torch_dev.stream(self._streams[0]):
+        stream = self._cache_context.stream
+        platform_stream.synchronize_stream(self._cache_context.device, stream)
+        with torch_dev.stream(stream):
             self._deregister()
 
     def _deregister(self) -> None:

@@ -215,25 +215,18 @@ class BaseCacheContext(ABC):
 
     def allocate_dma_resources(
         self, spec: DMAContextSpec
-    ) -> tuple[
-        tuple[Any, ...], SlotStaging | BaseCacheContext, tuple[torch.Tensor, ...]
-    ]:
-        """Allocate the streams and slots one DMA asks for.
+    ) -> tuple[SlotStaging | BaseCacheContext, tuple[torch.Tensor, ...]]:
+        """Allocate the staging slots one DMA asks for.
 
         Args:
             spec: What the DMA asks for; 0 means the context's own.
 
         Returns:
-            The DMA's streams, its staging, and the buffers of its own a
-            driver may register (empty if shared or not registrable).
+            The DMA's staging, and the buffers of its own a driver may
+            register (empty if shared or not registrable).
         """
-        streams = tuple(
-            stream
-            for stream in (self._create_dma_stream() for _ in range(spec.streams))
-            if stream is not None
-        ) or (self.stream,)
         if not spec.slots:
-            return streams, self, ()
+            return self, ()
         manager = self.kv_layer_groups_manager
         staging = SlotStaging(
             [
@@ -245,7 +238,7 @@ class BaseCacheContext(ABC):
             spec.slots,
         )
         buffers = (staging.buffer,) if self.registers_dma_slots else ()
-        return streams, staging, buffers
+        return staging, buffers
 
     def attach_dma_contexts(self, contexts: Mapping[Hashable, AttachedDMA]) -> None:
         """Hold the DMA contexts until the context closes.
@@ -268,17 +261,12 @@ class BaseCacheContext(ABC):
         """
         if kind not in self._dma_contexts:
             raise LookupError(
-                f"No DMA context of kind {kind} is attached: none was built "
-                "for this cache context, or that DMA had no enabled L1 then"
+                f"No DMA context of kind {kind}: none built, or no enabled L1"
             )
         return self._dma_contexts[kind]
 
     def close_dma_contexts(self) -> None:
-        """Close every attached DMA; call before releasing KV mappings.
-
-        Raises:
-            Exception: What a DMA's close raised, after the others closed.
-        """
+        """Close every attached DMA; call before releasing KV mappings."""
         contexts, self._dma_contexts = self._dma_contexts, MappingProxyType({})
         with ExitStack() as closing:
             for context in contexts.values():
@@ -535,10 +523,6 @@ class BaseCacheContext(ABC):
     # ------------------------------------------------------------------
     # Shared report_status
     # ------------------------------------------------------------------
-
-    def _create_dma_stream(self) -> Any | None:
-        """Create a stream for a DMA to own; None shares the context's."""
-        return None
 
     def _build_group_report_map(self) -> dict[int, int]:
         """Map each kernel-group index to its owning object-group index."""

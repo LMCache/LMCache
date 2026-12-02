@@ -2,16 +2,13 @@
 """DMAContext: one engine's side of a cache context's transfers."""
 
 # Standard
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 # Third Party
 import torch
 
 # First Party
-from lmcache import torch_dev
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
     StagingBuffer,
@@ -20,7 +17,6 @@ from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.dma_resources import DMAContextSpec
 import lmcache.lmcache_native as lmcache_native
-import lmcache.v1.platform.stream as platform_stream
 
 if TYPE_CHECKING:
     # First Party
@@ -55,7 +51,7 @@ class TransferRun:
 
 
 class DMAContext:
-    """One engine's side of a cache context: its streams and staging slots.
+    """One engine's side of a cache context: its staging slots.
 
     Default: on-stream, a step's kernels are queued when run_step returns.
     An off-stream engine overrides run_step and flush.
@@ -65,7 +61,6 @@ class DMAContext:
         self,
         engine: "DMAEngine",
         cache_context: BaseCacheContext,
-        streams: tuple[Any, ...],
         staging: StagingBuffer,
         buffers: tuple[torch.Tensor, ...],
     ) -> None:
@@ -73,13 +68,11 @@ class DMAContext:
         Args:
             engine: Stages the objects.
             cache_context: The cache context the steps fill or read.
-            streams: The streams this engine queues on.
             staging: Where steps are staged.
             buffers: Its own allocations, for a subclass to register.
         """
         self._engine = engine
         self._cache_context = cache_context
-        self._streams = streams
         self._staging = staging
 
     @classmethod
@@ -91,9 +84,9 @@ class DMAContext:
 
         Returns:
             The spec; None if the engine has no enabled L1. Default: the
-            cache context's own stream and slots.
+            cache context's own slots.
         """
-        return DMAContextSpec(streams=0, slots=0)
+        return DMAContextSpec(slots=0)
 
     def transfer_run(self, run: TransferRun) -> bool:
         """Move a whole run by a path of this engine's own.
@@ -115,13 +108,12 @@ class DMAContext:
         Raises:
             ValueError: If an object and its region differ in size.
         """
-        with self._ordered_on_own_stream():
-            if step.direction == lmcache_native.TransferDirection.H2D:
-                self._stage(step)
-                step.launch_kernels(self._staging, step.block_ids)
-            else:
-                step.launch_kernels(self._staging, step.block_ids)
-                self._stage(step)
+        if step.direction == lmcache_native.TransferDirection.H2D:
+            self._stage(step)
+            step.launch_kernels(self._staging, step.block_ids)
+        else:
+            step.launch_kernels(self._staging, step.block_ids)
+            self._stage(step)
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
         """Report when every step's kernels are queued; once per retrieve.
@@ -133,32 +125,10 @@ class DMAContext:
         on_done(True)
 
     def close(self) -> None:
-        """Drain the streams this engine owns."""
-        primary = self._cache_context.stream
-        for stream in self._streams:
-            if stream is not primary:
-                platform_stream.synchronize_stream(self._cache_context.device, stream)
+        """Release what the engine registered."""
 
     def _stage(self, step: TransferStep) -> None:
         """Move the step's objects to or from their staging regions."""
         self._engine.stage(
             step.memory_objs, step.staging_regions(self._staging), step.direction
         )
-
-    @contextmanager
-    def _ordered_on_own_stream(self) -> Iterator[None]:
-        """Run the enclosed work on this engine's stream, ordered by stream
-        events against the cache context's stream."""
-        stream, primary = self._streams[0], self._cache_context.stream
-        if stream is primary:
-            yield
-            return
-        device = self._cache_context.device
-        platform_stream.record_completion_event(device, primary).wait_on(stream)
-        try:
-            with torch_dev.stream(stream):
-                yield
-        finally:
-            # Also after a failure: queued work must finish before the
-            # cache context's stream reports completion.
-            platform_stream.record_completion_event(device, stream).wait_on(primary)

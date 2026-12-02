@@ -17,7 +17,7 @@ The platform-agnostic dispatcher ``create_cache_context`` lives in
 from __future__ import annotations
 
 # Standard
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 import os
 
 # Third Party
@@ -458,7 +458,3 @@ class CPUCacheContext(BaseCacheContext):
             slot_bytes = numels * group.dtype.itemsize
             total += slot_bytes // compress_ratio
         return total
-
-    def _create_dma_stream(self) -> Any:
-        """Create a stream for a DMA to own."""
-        return StubStream(device="cpu")

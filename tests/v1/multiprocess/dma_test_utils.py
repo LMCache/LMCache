@@ -16,7 +16,7 @@ from lmcache.v1.platform.base.dma_resources import AttachedDMA
 def attach_dma_contexts(cache_context: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Give a mocked cache context one context per registered DMA.
 
-    Each one shares the mock's stream and slots.
+    Each one shares the mock's slots.
 
     Args:
         cache_context: A mock or stub with a stream attribute.
@@ -26,11 +26,7 @@ def attach_dma_contexts(cache_context: Any, monkeypatch: pytest.MonkeyPatch) -> 
         cache_context.
     """
     attached: dict[Any, AttachedDMA] = {}
-    cache_context.allocate_dma_resources = lambda spec: (
-        (cache_context.stream,),
-        cache_context,
-        (),
-    )
+    cache_context.allocate_dma_resources = lambda spec: (cache_context, ())
     cache_context.attach_dma_contexts = attached.update
     cache_context.dma_context = attached.__getitem__
     monkeypatch.setattr(nvme_dma, "gds_l1_enabled", lambda: True)

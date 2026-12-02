@@ -497,7 +497,3 @@ class NpuCacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
-
-    def _create_dma_stream(self) -> Any:
-        """Create a stream for a DMA to own."""
-        return torch_dev.Stream(device=self.device_)

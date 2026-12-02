@@ -156,9 +156,8 @@ def build_dma_contexts(cache_context: BaseCacheContext) -> None:
         cache_context: A cache context without DMA contexts.
 
     Raises:
-        RuntimeError: If an engine cannot register its slots, or the cache
-            context has DMA contexts already. The ones built by this call
-            are closed and none is attached.
+        RuntimeError: If an engine cannot register its slots, or contexts
+            are attached already; what this call built is closed.
     """
     contexts: dict[Hashable, DMAContext] = {}
     with ExitStack() as rollback:

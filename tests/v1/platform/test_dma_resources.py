@@ -34,17 +34,14 @@ def context() -> Iterator[CPUCacheContext]:
             shm_unlink(wrapper.shm_name)
 
 
-def test_a_spec_of_zeros_shares_the_contexts_stream_and_slots(context):
-    streams, staging, buffers = context.allocate_dma_resources(DMAContextSpec(0, 0))
-    assert streams == (context.stream,)
+def test_a_spec_of_zero_shares_the_contexts_slots(context):
+    staging, buffers = context.allocate_dma_resources(DMAContextSpec(0))
     assert staging is context
     assert buffers == ()
 
 
-def test_a_dma_gets_the_streams_and_slots_its_spec_asks_for(context):
-    streams, staging, buffers = context.allocate_dma_resources(DMAContextSpec(2, 3))
-    assert len(streams) == 2
-    assert len({id(stream) for stream in streams} | {id(context.stream)}) == 3
+def test_a_dma_gets_the_slots_its_spec_asks_for(context):
+    staging, buffers = context.allocate_dma_resources(DMAContextSpec(3))
     assert staging is not context
     # Slots hold what the context's own slots hold, in memory of their own.
     for slot in range(3):
@@ -66,7 +63,7 @@ def test_a_dma_gets_the_streams_and_slots_its_spec_asks_for(context):
 
 def test_a_registering_device_hands_the_dma_its_buffer(context, monkeypatch):
     monkeypatch.setattr(type(context), "registers_dma_slots", True)
-    _, staging, (buffer,) = context.allocate_dma_resources(DMAContextSpec(1, 2))
+    staging, (buffer,) = context.allocate_dma_resources(DMAContextSpec(2))
     first = staging.get_temp_object_group_buffer(0, 0)
     assert buffer.data_ptr() == first.data_ptr()
     assert buffer.numel() == 2 * first.numel()

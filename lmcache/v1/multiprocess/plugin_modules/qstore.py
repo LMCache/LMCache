@@ -527,7 +527,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             full_sw_kv=self._ctx.full_sw_kv,
             object_group_transfer=transfer_kv_per_object_group,
         )
-        # A context without its DMA contexts cannot transfer: do not keep it.
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(cache_context)

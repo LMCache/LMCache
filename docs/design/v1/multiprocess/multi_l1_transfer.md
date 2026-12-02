@@ -28,10 +28,10 @@ context.
 flowchart TD
     subgraph CC["Cache context: one per vLLM instance, shared"]
         T["KV target<br/>KV pointers, layouts, formats, block ids"]
-        E["READY event, completion event<br/>primary stream, primary slots"]
+        E["READY event, completion event<br/>the stream, primary slots"]
     end
-    CC --> G["GpuDmaContext<br/>the primary stream and slots"]
-    CC --> N["NvmeDmaContext<br/>1 stream, slots registered with GDS<br/>only if a GDS L1 is enabled"]
+    CC --> G["GpuDmaContext<br/>the primary slots"]
+    CC --> N["NvmeDmaContext<br/>slots of its own, registered with GDS<br/>only if a GDS L1 is enabled"]
     CC --> I["NicDmaContext<br/>placeholder"]
 ```
 
@@ -39,21 +39,20 @@ flowchart TD
 # lmcache/v1/platform/base/dma_resources.py  (names no engine)
 @dataclass(frozen=True)
 class DMAContextSpec:               # what an engine asks the cache context for
-    streams: int                    # 0: queue on the cache context's stream
     slots: int                      # staging slots, one chunk each; 0: the cache context's own
 
 class BaseCacheContext:
-    def allocate_dma_resources(self, spec) -> (streams, staging, buffers): ...
+    def allocate_dma_resources(self, spec) -> (staging, buffers): ...
     def attach_dma_contexts(self, contexts): ...
     def dma_context(self, kind): ...
 
 # lmcache/v1/multiprocess/object_group_transfer/dma_context.py
-class DMAContext:                   # the stream-ordered default
-    def __init__(self, engine, cache_context, streams, staging, buffers): ...
+class DMAContext:                   # the on-stream default
+    def __init__(self, engine, cache_context, staging, buffers): ...
 
     @classmethod
     def spec(cls, cache_context) -> DMAContextSpec | None:
-        """What the engine asks for; None: no enabled L1. Default: (0, 0)."""
+        """What the engine asks for; None: no enabled L1. Default: 0 slots."""
 
     def transfer_run(self, run: TransferRun) -> bool:
         """Move a whole run by a path of its own. Default: False."""
@@ -62,7 +61,7 @@ class DMAContext:                   # the stream-ordered default
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
     def flush(self, on_done) -> None: ...   # reports when all is queued
-    def close(self) -> None: ...            # drain the streams it owns
+    def close(self) -> None: ...            # release what it registered
 ```
 
 `engines.py` keeps the `DMAEngine` classes (`stage` only) and one table,
@@ -83,13 +82,13 @@ context holds the contexts as opaque `AttachedDMA` objects that only need
 
 | | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
 |---|---|---|---|
-| spec | default `(0, 0)`: the cache context's stream and slots | `None` without a GDS slab; else `(1, max_batch_size)` | default |
-| driver registration | none | its slots and stream, with GDS, in `__init__`; released in `close` | none |
+| spec | default: the cache context's slots | `None` without a GDS slab; else `max_batch_size` slots | default |
+| driver registration | none | its slots, with GDS, in `__init__`; released in `close` | none |
 | `transfer_run` | direct copy, else native plan, else False | default (False) | default |
 | `run_step` | default | default | rejects the step: not implemented |
 
-GPU DMA does not get a second stream and buffer, so a host-memory-only
-server allocates and orders exactly as before.
+GPU DMA does not get a second buffer, so a host-memory-only server
+allocates exactly as before.
 
 ## Which engine
 
@@ -135,47 +134,27 @@ can become `NvmeDmaContext.transfer_run`.
 
 ## Stream order
 
-A request starts and ends on the cache context's primary stream: the
-producer's READY wait, the staged block ids, the completion event and the
-host callbacks sit there. An engine with a stream of its own is ordered
-against it with stream events, per step:
-
-```mermaid
-sequenceDiagram
-    participant P as primary stream
-    participant N as NvmeDmaContext stream
-    Note over P: READY wait, block ids staged
-    P->>N: event A recorded on P, N waits on A
-    Note over N: slab read into its slot, then scatter kernel
-    N->>P: event B recorded on N, P waits on B
-    Note over P: next run, ..., completion event
-```
-
-- A orders the read and kernels after READY and the block ids. B orders the completion event and the next request after the kernels; it is recorded and waited on also when the step raised.
-- An engine that queues on the primary stream needs neither event.
-- No stream waits on a word a host thread writes: that blocks cold kernel launches and can deadlock (measured during #6411). The events are plain device events (`CompletionEvent.wait_on`).
-
-Runs stay serialized, as on one stream. Overlapping two engines is a later
-change inside a `DMAContext`.
+Every engine queues on the cache context's one stream, as before, so runs
+stay ordered without any event. A stream of its own comes with the engine
+that first needs one: #5701 creates and orders its slot streams inside
+`NvmeDmaContext`.
 
 ## Platform side
 
 `allocate_dma_resources(spec)` is generic: `SlotStaging` lays slots out from
 the context's own `get_kernel_group_shape_dtype`, so a slot holds an object
-exactly as the context's own slots do. A device backend only says how to
-create a stream:
+exactly as the context's own slots do. A device backend adds two lines at
+most:
 
 | Backend | Cache context | Change |
 |---|---|---|
-| `cuda` (also `rocm`), `gcu`, `musa` | `GPUCacheContext`, `GcuCacheContext`, `MUSACacheContext` | `_create_dma_stream`; `registers_dma_slots = True`; `close` closes the DMA contexts first |
-| `npu` | `NpuCacheContext` | `_create_dma_stream`; `close` closes the DMA contexts first |
-| `cpu` | `CPUCacheContext` | `_create_dma_stream` returns a `StubStream`; `close` closes the DMA contexts |
+| `cuda` (also `rocm`), `gcu`, `musa` | `GPUCacheContext`, `GcuCacheContext`, `MUSACacheContext` | `registers_dma_slots = True`; `close` closes the DMA contexts first |
+| `npu`, `cpu` | `NpuCacheContext`, `CPUCacheContext` | `close` closes the DMA contexts first |
 | `hpu`, `mlu`, `neuron`, `rbln`, `supa`, `xpu` | none | unchanged |
 
 An engine is handed buffers to register only where `registers_dma_slots` is
 set, the backends that implement `register_staging_buffer`. Elsewhere the
-NVMe DMA gets slots but registers nothing, as before. A backend that does not
-override `_create_dma_stream` shares its one stream with every engine.
+NVMe DMA gets slots but registers nothing, as before.
 
 The cache context keeps its own stream and staging API (`stream`,
 `get_temp_*`, `max_batch_size`, `register_staging_buffer`): CacheBlend and
@@ -184,5 +163,5 @@ out-of-tree contexts use it.
 ## Not done here
 
 - A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
-- Slot alignment and several streams per engine: #5701 adds them with its overlap.
+- A stream per engine, their ordering, and slot alignment: #5701 adds them with its overlap.
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.

@@ -562,7 +562,7 @@ register with GDS; custom server factories using GDS must supply the adapter
 or invoke the registration hook before submitting transfers.
 
 The LMCache-driven transfer path does not use that hook. Each transfer
-engine (DMA) asks the cache context for streams and staging slots of its own
+engine (DMA) asks the cache context for staging slots of its own
 through ``BaseCacheContext.allocate_dma_resources`` and registers them with
 its own driver. The slots are laid out generically from
 ``get_kernel_group_shape_dtype``. ``register_kv_cache`` builds the DMA
@@ -576,8 +576,6 @@ Required of every cache context:
 
 Optional:
 
-- ``_create_dma_stream(self) -> Any | None`` returns a new stream on the
-  device. Without the override every DMA shares the context's one stream.
 - ``registers_dma_slots = True`` (class attribute) on a backend whose memory
   a storage driver can register (the ones that implement
   ``register_staging_buffer``). A DMA is then handed its slots' buffer to

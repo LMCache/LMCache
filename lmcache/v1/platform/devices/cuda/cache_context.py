@@ -654,7 +654,3 @@ class GPUCacheContext(BaseCacheContext):
         from integer division is acceptable.
         """
         return self._temp_buffer.get_cache_size_per_token()
-
-    def _create_dma_stream(self) -> Any:
-        """Create a stream for a DMA to own."""
-        return torch_dev.Stream(device=self.device_)

@@ -1354,17 +1354,7 @@ class BaseL1Manager(L1ManagerInterface):
 
     @classmethod
     def live_manager(cls, l1_manager_id: int) -> "BaseL1Manager":
-        """Return the open L1 manager with that id.
-
-        Args:
-            l1_manager_id: The id from l1_manager_id.
-
-        Returns:
-            The manager.
-
-        Raises:
-            LookupError: No open L1 manager has that id.
-        """
+        """Return the open L1 manager with that id, or raise LookupError."""
         with BaseL1Manager._gauge_lock:
             manager = BaseL1Manager._gauge_targets.get(l1_manager_id)
         if manager is None:
