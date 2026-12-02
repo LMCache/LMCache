@@ -17,7 +17,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/common-setup.sh"
 LMCACHE_TRACK_USAGE="false" \
 pytest --maxfail=1 \
     tests/v1/platform \
-    tests/v1/lmcache_native \
+    tests/lmcache_native \
     tests/v1/gpu_connector \
     tests/v1/plugin \
     tests/v1/cli \
