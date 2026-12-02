@@ -274,17 +274,29 @@ the load waits for the store.
 
 So when the controller is given `PrefetchController.has_inflight_loads`,
 `_submit_queued()` cuts stores from the queue instead of sending whole
-groups, and limits how many stores each non-draining adapter has in flight.
-The next store goes out once one adapter is below its limit, so a slower
-adapter can fall behind, up to the budget above, without holding back the
-faster ones. While at most `STORE_YIELD_MAX_QUEUED_KEYS` (512) keys wait, the
-limit is one store, which takes up to `STORE_SLICE_MAX_KEYS` (4) of the
-oldest queued keys and goes out only while no load runs on those adapters,
-so a load on an adapter that keeps up waits behind at most 4 keys. The rest
-waits unlocked in the controller's queue instead of in the adapter's. When an
-adapter's last load finishes or is aborted, `PrefetchController` calls
-`StoreController.wake()`, and the next store goes out without waiting for
-`STORE_LOOP_POLL_TIMEOUT_MS`.
+groups. A store goes to every target adapter, so the next one goes out only
+while every non-draining adapter has fewer stores in flight than its limit.
+While at most `STORE_YIELD_MAX_QUEUED_KEYS` (512) keys wait, each store takes
+up to `STORE_SLICE_MAX_KEYS` (4) of the oldest queued keys and goes out only
+while no load runs on those adapters. The rest waits unlocked in the
+controller's queue instead of in the adapter's. When an adapter's last load
+finishes or is aborted, `PrefetchController` calls `StoreController.wake()`,
+and the next store goes out without waiting for `STORE_LOOP_POLL_TIMEOUT_MS`.
+
+Each adapter's limit comes from its `StoreWindow`, set the way TCP Vegas sets
+its window: it starts at one store and compares how long each round of
+4-key stores takes with the fastest round seen.
+
+- When more stores in flight finish just as fast, as on object stores bound
+  by round trips, the window grows: it doubles until the first shrink, then
+  grows by one, up to `STORE_WINDOW_MAX_SLICES` (16).
+- When they only wait inside the adapter, as on one Redis or one disk, it
+  shrinks and holds a few rounds before it probes again.
+
+A load waits behind about one window of stores. After a submit round ends
+with no store in flight on an adapter, its next store goes out alone until a
+store finishes, so a load that arrives as a new burst starts waits behind one
+store.
 
 Waiting keys hold no locks, so L1 can evict them before they reach L2. Past
 512 waiting keys, stores stop waiting for loads and take up to
@@ -292,9 +304,9 @@ Waiting keys hold no locks, so L1 can evict them before they reach L2. Past
 Some L2s keep up only with several stores in flight, for example when an
 adapter writes the keys of one store one by one. So every
 `STORE_CATCH_UP_STEP_KEYS` (128) more waiting keys allow one more store in
-flight per adapter: when the queue keeps growing, more stores go out until
-L2 keeps up, and when one store keeps up, the queue stays short and only one
-goes out. As with the budget, a store stops counting once its read locks
+flight per adapter, or the window if that is larger: when the queue keeps
+growing, more stores go out until L2 keeps up, and when the window keeps up,
+the queue stays short. As with the budget, a store stops counting once its read locks
 lapse, so a store that never finishes cannot stop the queue.
 
 ### Lock Invariants

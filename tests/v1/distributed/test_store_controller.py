@@ -48,8 +48,12 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
 from lmcache.v1.distributed.storage_controllers import store_controller
 from lmcache.v1.distributed.storage_controllers.store_controller import (
     STORE_SLICE_MAX_KEYS,
+    STORE_WINDOW_HOLD_ROUNDS,
+    STORE_WINDOW_MAX_SLICES,
+    STORE_WINDOW_MIN_ROUND_SLICES,
     StoreController,
     StoreListener,
+    StoreWindow,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     BufferOnlyStorePolicy,
@@ -213,6 +217,13 @@ def make_descriptor(index: int) -> L2AdapterDescriptor:
     """Create an L2AdapterDescriptor for testing."""
     config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
     return L2AdapterDescriptor(index=index, config=config)
+
+
+def run_window_round(window: StoreWindow, elapsed_s: float) -> None:
+    """Finish one StoreWindow round of full-window slices that each took
+    ``elapsed_s``."""
+    for _ in range(max(window.limit, STORE_WINDOW_MIN_ROUND_SLICES)):
+        window.on_slice_done(elapsed_s, window_was_full=True)
 
 
 # =============================================================================
@@ -1295,6 +1306,67 @@ class TestBufferOnlyMode:
         adapter.close()
 
 
+class TestStoreWindow:
+    """Tests for the per-adapter StoreWindow."""
+
+    def test_grows_while_more_stores_finish_as_fast(self) -> None:
+        """While rounds keep the base time, the window doubles every judged
+        round, the round after a change only refills it, and it stops at the
+        cap."""
+        window = StoreWindow()
+        limits = []
+        for _ in range(10):
+            run_window_round(window, 0.1)
+            limits.append(window.limit)
+        assert limits[:6] == [2, 2, 4, 4, 8, 8]
+        assert limits[6:] == [STORE_WINDOW_MAX_SLICES] * 4
+
+    def test_failed_probe_shrinks_and_doubles_the_hold(self) -> None:
+        """Where each extra slice only queues, a probe shrinks back after two
+        congested rounds, and each failed probe doubles how long the window
+        stays at one slice before the next probe."""
+        window = StoreWindow()
+
+        def rounds_until_limit_changes() -> int:
+            limit = window.limit
+            rounds = 0
+            while window.limit == limit:
+                run_window_round(window, 0.1 * window.limit)
+                rounds += 1
+            return rounds
+
+        assert rounds_until_limit_changes() == 1  # probe: 1 -> 2
+        assert rounds_until_limit_changes() == 3  # refill, 2 congested -> 1
+        first_wait = rounds_until_limit_changes()  # refill, hold, probe
+        assert rounds_until_limit_changes() == 3
+        second_wait = rounds_until_limit_changes()
+        assert first_wait == 2 + 2 * STORE_WINDOW_HOLD_ROUNDS
+        assert second_wait == 2 + 4 * STORE_WINDOW_HOLD_ROUNDS
+
+    def test_one_slow_round_does_not_shrink(self) -> None:
+        """A single congested round, such as one slow request on a jittery
+        L2, leaves the window as it is."""
+        window = StoreWindow()
+        for _ in range(4):
+            run_window_round(window, 0.1)
+        assert window.limit == 4
+        run_window_round(window, 1.0)
+        assert window.limit == 4
+
+    def test_restarts_from_one_slice_after_idle(self) -> None:
+        """After a submit round ends with nothing in flight, one slice is
+        allowed until a store finishes."""
+        window = StoreWindow()
+        for _ in range(4):
+            run_window_round(window, 0.1)
+        assert window.slices_allowed(in_flight=2) == 4
+        window.mark_idle()
+        assert window.slices_allowed(in_flight=0) == 1
+        assert window.slices_allowed(in_flight=1) == 1
+        window.on_store_done()
+        assert window.slices_allowed(in_flight=0) == 4
+
+
 class TestStoreSlicingAndPrefetchYield:
     """Tests for store slicing and yielding to prefetch loads."""
 
@@ -1475,9 +1547,91 @@ class TestStoreSlicingAndPrefetchYield:
             ctrl.stop()
             adapter.close()
 
-    def test_slow_adapter_does_not_hold_back_the_fast_one(self, l1_manager) -> None:
-        """With two adapters, stores keep going to the fast one while the slow
-        one is still writing its first slice."""
+    def test_window_lets_more_slices_out_on_an_adapter_that_keeps_up(
+        self, l1_manager
+    ) -> None:
+        """On an adapter where slices do not slow each other down, more than
+        one goes out at a time once the window has measured it."""
+        slice_bytes = STORE_SLICE_MAX_KEYS * make_layout().shapes[0].numel() * 2
+        # About 50 ms per slice, whatever else is in flight.
+        adapter = MockL2Adapter(
+            MockL2AdapterConfig(
+                max_size_gb=0.01, mock_bandwidth_gb=slice_bytes / 0.05 / (1 << 30)
+            )
+        )
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultStorePolicy([l1_manager]),
+            has_inflight_loads=lambda _adapter_ids: False,
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(i) for i in range(8 * STORE_SLICE_MAX_KEYS)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["in_flight_task_count"] > 1,
+                poll_interval=0.005,
+            )
+            assert wait_for_condition(
+                lambda: all(adapter.debug_has_key(k) for k in keys)
+            )
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_new_burst_starts_with_one_slice_after_idle(
+        self, l1_manager, monkeypatch
+    ) -> None:
+        """Once a burst has drained, the next one sends its first slice alone,
+        though the window grew during the first burst."""
+        slice_bytes = STORE_SLICE_MAX_KEYS * make_layout().shapes[0].numel() * 2
+        adapter = MockL2Adapter(
+            MockL2AdapterConfig(
+                max_size_gb=0.01, mock_bandwidth_gb=slice_bytes / 0.05 / (1 << 30)
+            )
+        )
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultStorePolicy([l1_manager]),
+            has_inflight_loads=lambda _adapter_ids: False,
+        )
+        in_flight_at_submit: list[int] = []
+        orig_submit = adapter.submit_store_task
+
+        def record_submit(keys: list[ObjectKey], objs: list[MemoryObj]):
+            in_flight_at_submit.append(ctrl.report_status()["in_flight_task_count"])
+            return orig_submit(keys, objs)
+
+        monkeypatch.setattr(adapter, "submit_store_task", record_submit)
+        ctrl.start()
+        try:
+            first = [make_object_key(i) for i in range(8 * STORE_SLICE_MAX_KEYS)]
+            write_keys_to_l1(l1_manager, first, make_layout())
+            assert wait_for_condition(
+                lambda: all(adapter.debug_has_key(k) for k in first)
+                and ctrl.report_status()["in_flight_task_count"] == 0
+            )
+            assert max(in_flight_at_submit) > 0
+
+            in_flight_at_submit.clear()
+            second = [make_object_key(100 + i) for i in range(3 * STORE_SLICE_MAX_KEYS)]
+            write_keys_to_l1(l1_manager, second, make_layout())
+            assert wait_for_condition(
+                lambda: all(adapter.debug_has_key(k) for k in second)
+            )
+            assert in_flight_at_submit[:2] == [0, 0]
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_slow_adapter_holds_back_stores_to_every_adapter(self, l1_manager) -> None:
+        """A store goes to every adapter, so no second slice goes out, to the
+        fast adapter either, while the slow one writes the first."""
         slice_bytes = STORE_SLICE_MAX_KEYS * make_layout().shapes[0].numel() * 2
         fast = make_adapter()
         # About 20 s per slice.
@@ -1498,12 +1652,11 @@ class TestStoreSlicingAndPrefetchYield:
             keys = [make_object_key(i) for i in range(3 * STORE_SLICE_MAX_KEYS)]
             write_keys_to_l1(l1_manager, keys, make_layout())
 
-            # The fast adapter finished all three slices; all three are still
-            # in flight on the slow one.
-            assert wait_for_condition(
-                lambda: all(fast.debug_has_key(k) for k in keys)
-                and ctrl.report_status()["in_flight_task_count"] == 3
-            )
+            first = keys[:STORE_SLICE_MAX_KEYS]
+            assert wait_for_condition(lambda: all(fast.debug_has_key(k) for k in first))
+            time.sleep(0.3)
+            assert not any(fast.debug_has_key(k) for k in keys[STORE_SLICE_MAX_KEYS:])
+            assert ctrl.report_status()["in_flight_task_count"] == 1
         finally:
             ctrl.stop()
             fast.close()
