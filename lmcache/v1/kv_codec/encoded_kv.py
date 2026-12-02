@@ -15,7 +15,6 @@ import zlib
 import torch
 
 # First Party
-from lmcache.v1.common.dtype_ids import DTYPE_TO_INT, INT_TO_DTYPE
 from lmcache.v1.kv_codec.errors import (
     CorruptEncodedKVError,
     UnsupportedConfigError,
@@ -213,6 +212,11 @@ class EncodedKV:
 
 
 def _dtype_to_int(dtype: Optional[torch.dtype]) -> int:
+    """Local re-export of the protocol DTYPE_TO_INT to avoid a
+    circular import at module-load time."""
+    # First Party
+    from lmcache.v1.common.protocol import DTYPE_TO_INT
+
     if dtype not in DTYPE_TO_INT:
         raise UnsupportedConfigError(
             f"dtype {dtype} not in protocol DTYPE_TO_INT mapping"
@@ -221,6 +225,9 @@ def _dtype_to_int(dtype: Optional[torch.dtype]) -> int:
 
 
 def _int_to_dtype(idx: int) -> Optional[torch.dtype]:
+    # First Party
+    from lmcache.v1.common.protocol import INT_TO_DTYPE
+
     if idx not in INT_TO_DTYPE:
         raise CorruptEncodedKVError(f"unknown dtype index {idx} in encoded header")
     return INT_TO_DTYPE[idx]

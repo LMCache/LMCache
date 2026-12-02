@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stable dtype identifiers shared by KV encoding and remote metadata."""
-
 # Third Party
 import torch
+
+# dtype <-> integer id maps shared across the codebase. The RemoteMetadata
+# struct and its (de)serialization helpers moved to
+# ``lmcache.inprocess.v1.protocol`` in the external LMCache_inprocess package.
 
 DTYPE_TO_INT = {
     None: 0,
