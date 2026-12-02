@@ -8,11 +8,14 @@ steps:
       VLLM_CPU_NIGHTLY_SPEC: vllm-cpu-nightly==0.34.1.dev202611291454
       RR_7189_DIAGNOSTIC: "1"
       RR_7189_KERNEL_CONTROL: "1"
+      RR_7189_SWAP_THREADS: "1"
     timeout_in_minutes: 30
     agents: { queue: "k8s" }
     plugins:
       - kubernetes:
           podSpec:
+            nodeSelector:
+              kubernetes.io/hostname: "${RR_7189_NODE}"
             containers:
               - name: container-0
                 image: lmcache/ci-base:latest

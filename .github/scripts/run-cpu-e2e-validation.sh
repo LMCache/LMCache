@@ -722,10 +722,16 @@ if [[ "${RR_7189_DIAGNOSTIC:-0}" == 1 ]]; then
   python3 "$RR_7189_SCRIPTS/install_7189_trace.py"
   phase2_log="$VLLM_LOG"
   VLLM_LOG="$RR_7189_DIR/native-vllm.log"
+  if [[ "${RR_7189_SWAP_THREADS:-0}" == 1 ]]; then
+    export VLLM_CPU_NUM_OF_RESERVED_CPU=2
+  fi
   start_vllm native
   python3 "$RR_7189_SCRIPTS/7189_probe.py" native "$VLLM_PORT" "$VLLM_MODEL_ID"
   stop_vllm
   VLLM_LOG="$phase2_log"
+  if [[ "${RR_7189_SWAP_THREADS:-0}" == 1 ]]; then
+    export VLLM_CPU_NUM_OF_RESERVED_CPU=1
+  fi
 fi
 start_vllm
 
@@ -797,13 +803,15 @@ elif [ "${EXPECTED_TRANSPORT}" = "inline" ]; then
 fi
 
 if [[ "${RR_7189_KERNEL_CONTROL:-0}" == 1 ]]; then
-  bash -c 'exec python3 "$RR_7189_SCRIPTS/7189_probe.py" lmcache "$1" "$2" "$3"' _ "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
+  python3 "$RR_7189_SCRIPTS/7189_probe.py" lmcache "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
   stop_vllm
-  export VLLM_CPU_ATTN_SPLIT_KV=0
-  VLLM_LOG="$RR_7189_DIR/no-split-vllm.log"
-  start_vllm
-  python3 "$RR_7189_SCRIPTS/7189_probe.py" no-split "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
-  stop_vllm
+  if [[ "${RR_7189_SWAP_THREADS:-0}" != 1 ]]; then
+    export VLLM_CPU_ATTN_SPLIT_KV=0
+    VLLM_LOG="$RR_7189_DIR/no-split-vllm.log"
+    start_vllm
+    python3 "$RR_7189_SCRIPTS/7189_probe.py" no-split "$VLLM_PORT" "$VLLM_MODEL_ID" "$LMCACHE_HTTP_PORT"
+    stop_vllm
+  fi
   cleanup_processes
   upload_artifacts
   cleanup_workspace
