@@ -8,8 +8,10 @@ from datetime import timedelta
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 import threading
+import time
 import unittest
 
 # Third Party
@@ -28,6 +30,11 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
 )
+from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    LMCacheDrivenTransferContext,
+)
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import unpack_token_ids
@@ -35,6 +42,7 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ipc_key_to_object_keys,
 )
+from lmcache.v1.transport.errors import MPRequestError
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -47,8 +55,9 @@ def _store_connector(
     client: Mock | None = None,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
+    heartbeat_interval: float | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
-    """Construct a connector with mocked transfer and heartbeat dependencies."""
+    """Construct a connector with mocked transport and optional real heartbeat."""
     adapter = Mock()
     adapter.resolve_registered_groups.return_value = [
         SGLangKVComponentGroup(
@@ -60,7 +69,12 @@ def _store_connector(
     adapter_module = ModuleType(adapter_name)
     vars(adapter_module)["SGLangUnifiedKVAdapter"] = Mock(return_value=adapter)
     config = SimpleNamespace(mp_host="127.0.0.1", mp_port=5555)
-    config.get_extra_config_value = lambda _key, default: default
+    extra_config = (
+        {}
+        if heartbeat_interval is None
+        else {"lmcache.mp.heartbeat_interval": heartbeat_interval}
+    )
+    config.get_extra_config_value = extra_config.get
     if client is None:
         client = Mock()
     client.get_chunk_size.return_value.result.return_value = 8
@@ -87,6 +101,7 @@ def _store_connector(
         patch(
             "lmcache.integration.sglang.unified_lmcache_mp_connector.HeartbeatThread",
             return_value=heartbeat,
+            side_effect=HeartbeatThread if heartbeat_interval is not None else None,
         ),
     ):
         connector = UnifiedLMCacheMPConnector(
@@ -210,6 +225,99 @@ def test_startup_heartbeat_waits_for_tp_registration(
         ),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("engine_driven", [False, True])
+def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -> None:
+    """A reachable server can lose registration and reject the first retry."""
+    context_type = (
+        EngineDrivenTransferContext if engine_driven else LMCacheDrivenTransferContext
+    )
+    registration_type = (
+        "register_kv_cache_engine_driven_context"
+        if engine_driven
+        else "register_kv_cache"
+    )
+    client = Mock()
+    client.ping.return_value.result.return_value = True
+    registered = threading.Event()
+    registered.set()
+    failure_observed = threading.Event()
+    retry_probe_started = threading.Event()
+    allow_retry = threading.Event()
+    failed_context = Mock(spec=context_type)
+    recovered_context = Mock(spec=context_type)
+
+    def probe_registration(**kwargs: Any) -> bool:
+        if failure_observed.is_set() and not registered.is_set():
+            retry_probe_started.set()
+            assert allow_retry.wait(5)
+        return registered.is_set()
+
+    def fail_registration(*args: Any, **kwargs: Any) -> None:
+        failure_observed.set()
+        raise RuntimeError("server rejected registration")
+
+    def finish_registration(*args: Any, **kwargs: Any) -> None:
+        registered.set()
+
+    client.ping_registered.return_value.result.side_effect = probe_registration
+    failed_context.register.side_effect = fail_registration
+    recovered_context.register.side_effect = finish_registration
+    with _store_connector(
+        client=client,
+        transfer=Mock(spec=context_type),
+        heartbeat_interval=0.02,
+    ) as (connector, transfer, _):
+        assert connector.is_healthy
+        transfer.register.assert_called_once()
+        with patch(
+            "lmcache.v1.client.worker_transfer.create_transfer_context",
+            side_effect=[failed_context, recovered_context],
+        ):
+            registered.clear()
+            try:
+                assert retry_probe_started.wait(5), (
+                    "missing registration was not detected"
+                )
+                assert not connector.is_healthy
+            finally:
+                allow_retry.set()
+
+            assert registered.wait(5), "worker was not re-registered"
+            deadline = time.monotonic() + 5
+            while not connector.is_healthy and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert connector.is_healthy
+            failed_context.register.assert_called_once()
+            recovered_context.register.assert_called_once()
+            client.ping_registered.assert_any_call(
+                connector.instance_id, registration_type
+            )
+
+
+@pytest.mark.parametrize("supports_registration_probe", [False, True])
+def test_heartbeat_falls_back_only_on_legacy_server(
+    supports_registration_probe: bool,
+) -> None:
+    """An ordinary ping cannot mask a failed probe on a capable server."""
+    client = Mock()
+    client.ping_registered.return_value.result.side_effect = MPRequestError(
+        "INTERNAL", "registration probe failed"
+    )
+    client.get_experimental.return_value.result.return_value = (
+        ["ping_registered"] if supports_registration_probe else []
+    )
+    client.ping.return_value.result.return_value = True
+    with _store_connector(client=client) as (connector, _, heartbeat):
+        assert heartbeat.register_probe_callback.call_count == 1
+        probe = heartbeat.register_probe_callback.call_args.args[0]
+        if supports_registration_probe:
+            assert probe() is None
+            client.ping.assert_not_called()
+        else:
+            assert probe() is True
+            client.ping.assert_called_once_with(connector.instance_id)
 
 
 def _run_staggered_recovery(rank: int, rendezvous: str, parallel_axis: str) -> None:

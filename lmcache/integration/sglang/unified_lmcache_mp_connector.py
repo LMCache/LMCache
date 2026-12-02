@@ -30,7 +30,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheStoreOperation,
     SGLangKVComponentGroup,
 )
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
@@ -664,12 +664,32 @@ class UnifiedLMCacheMPConnector:
                 instance_id=self.instance_id,
                 name="sglang-lmcache-heartbeat",
             )
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.register_recover_callback(
                 self._reregister_kv_cache_after_recovery
             )
             heartbeat.register_healthy_callback(self._mark_healthy)
             self._heartbeat = heartbeat
             heartbeat.start()
+
+    def _probe_registration(self) -> bool | None:
+        """Check the registration used by the active transfer context."""
+        # First Party
+        from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
+
+        with self._transfer_ctx_lock:
+            context = self._transfer_ctx
+        registration_type = (
+            "register_kv_cache_engine_driven_context"
+            if isinstance(context, EngineDrivenTransferContext)
+            else "register_kv_cache"
+        )
+        return probe_worker_registration(
+            self._req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _reregister_kv_cache_after_recovery(self) -> bool:
         """Re-register KV tensors and request a store progress reset."""

@@ -25,7 +25,11 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
+from lmcache.v1.client.heartbeat import (
+    HeartbeatThread,
+    probe_worker_registration,
+    send_ping,
+)
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
@@ -1857,33 +1861,12 @@ class LMCacheMPWorkerAdapter:
             if isinstance(context, EngineDrivenTransferContext)
             else "register_kv_cache"
         )
-        deadline = time.monotonic() + self._heartbeat_interval
-        try:
-            probe = self.req_client.ping_registered(self.instance_id, registration_type)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            return probe.result(timeout=remaining)
-        except REQUEST_FAILURES:
-            logger.debug("Worker registration probe failed", exc_info=True)
-
-        if time.monotonic() >= deadline:
-            return None
-        try:
-            capabilities = self.req_client.get_experimental()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            features = capabilities.result(timeout=remaining)
-        except REQUEST_FAILURES:
-            logger.debug("Worker heartbeat capability check failed", exc_info=True)
-            return None
-        if "ping_registered" in features:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
-            return True
-        return None
+        return probe_worker_registration(
+            self.req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
