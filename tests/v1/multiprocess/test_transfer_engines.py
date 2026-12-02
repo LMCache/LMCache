@@ -12,6 +12,11 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    MemoryObj,
+    MemoryObjMetadata,
+)
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
     gpu_dma,
@@ -31,11 +36,6 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
-from lmcache.v1.server_common.memory_management import (
-    BorrowedMemoryObj,
-    MemoryObj,
-    MemoryObjMetadata,
-)
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 

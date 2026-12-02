@@ -17,7 +17,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.server_common.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 
 if TYPE_CHECKING:
     # First Party

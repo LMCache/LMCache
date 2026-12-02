@@ -52,7 +52,7 @@ from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
 )
-from lmcache.v1.server_common.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 

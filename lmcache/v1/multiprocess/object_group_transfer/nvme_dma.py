@@ -9,9 +9,9 @@ import torch
 
 # First Party
 from lmcache.v1.gpu_connector.gds_context import SlabDirection, get_l1_gds_context
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
-from lmcache.v1.server_common.memory_management import GDSMemoryObject, MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
 

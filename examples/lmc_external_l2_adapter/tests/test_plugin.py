@@ -31,8 +31,8 @@ from lmcache.v1.distributed.l2_adapters.factory import (
     create_l2_adapter_from_registry,
 )
 from lmcache.v1.distributed.l2_adapters.plugin_l2_adapter import PluginL2AdapterConfig
+from lmcache.v1.memory_management import TensorMemoryObj
 from lmcache.v1.platform import consume_fd
-from lmcache.v1.server_common.memory_management import TensorMemoryObj
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
@@ -97,7 +97,7 @@ def _make_tensor_obj(
     if "metadata" in params:
         try:
             # First Party
-            from lmcache.v1.server_common.memory_management import (
+            from lmcache.v1.memory_management import (
                 MemoryObjMetadata,
             )
 

@@ -36,11 +36,11 @@ from lmcache.v1.distributed.l2_adapters.base import (
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
 )
-from lmcache.v1.platform import create_event_notifier
-from lmcache.v1.server_common.memory_management import (
+from lmcache.v1.memory_management import (
     MemoryObj,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
 

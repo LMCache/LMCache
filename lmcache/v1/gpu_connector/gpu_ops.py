@@ -9,7 +9,7 @@ import torch
 from lmcache import device_ops
 from lmcache.v1.common.ops_types import StagingCopy
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.server_common.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
 

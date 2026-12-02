@@ -28,7 +28,7 @@ from lmcache.v1.distributed.l2_adapters.dax_l2_adapter import (
 )
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.server_common.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import (
     bitmap_to_bools,
     create_memory_obj,

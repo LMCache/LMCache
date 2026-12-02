@@ -46,9 +46,9 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
-from lmcache.v1.server_common.memory_management import MemoryObj
 from tests.v1.distributed.utils import should_use_lazy_alloc
 
 if not torch_dev.is_available():

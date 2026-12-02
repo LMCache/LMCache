@@ -22,7 +22,7 @@ from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2Adapter,
     FSL2AdapterConfig,
 )
-from lmcache.v1.server_common.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 
 
 class _RecordingListener:

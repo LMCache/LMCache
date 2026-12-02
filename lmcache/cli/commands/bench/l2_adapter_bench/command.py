@@ -605,9 +605,7 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
         # 2 MiB hugepages to the pool until the process exits.
         if use_hugepages:
             # First Party
-            from lmcache.v1.server_common.memory_management import (
-                _free_cpu_memory,
-            )
+            from lmcache.v1.memory_management import _free_cpu_memory
 
             _free_cpu_memory(l1_buffer, l1_buffer_size, use_hugepages=True)
         log("[Cleanup] Done.")

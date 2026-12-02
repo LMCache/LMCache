@@ -8,7 +8,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
-from lmcache.v1.server_common.memory_management import (
+from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryAllocatorInterface,
     MemoryFormat,

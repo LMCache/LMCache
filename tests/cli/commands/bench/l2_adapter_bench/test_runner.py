@@ -11,7 +11,7 @@ import pytest
 from lmcache.cli.commands.bench.l2_adapter_bench.data import make_object_keys
 from lmcache.cli.commands.bench.l2_adapter_bench.runner import bench_store
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.server_common.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 
 
 @pytest.mark.parametrize(

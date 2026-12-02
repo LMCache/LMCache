@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
-    from lmcache.v1.server_common.memory_management import MemoryObj
+    from lmcache.v1.memory_management import MemoryObj
 
 # First Party
 from lmcache.lmcache_native import Bitmap

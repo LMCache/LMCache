@@ -65,13 +65,13 @@ class _RecordingListener(L2AdapterListener):
 
 
 # First Party
-from lmcache.v1.platform import consume_fd  # noqa: E402
-from lmcache.v1.server_common.memory_management import (  # noqa: E402
+from lmcache.v1.memory_management import (  # noqa: E402
     MemoryFormat,
     MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import consume_fd  # noqa: E402
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 

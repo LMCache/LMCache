@@ -33,12 +33,12 @@ from lmcache.v1.distributed.l2_adapters.valkey_l2_adapter import (
     ValkeyL2Adapter,
     ValkeyL2AdapterConfig,
 )
-from lmcache.v1.platform import consume_fd
-from lmcache.v1.server_common.memory_management import (
+from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import consume_fd
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
