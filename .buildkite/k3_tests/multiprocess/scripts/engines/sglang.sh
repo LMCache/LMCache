@@ -52,6 +52,11 @@ engine_configure_workload() {
         hma_dsv4_correctness)
             export ENGINE_LAUNCH_PROFILE=hma_dsv4_correctness
             ;;
+        multi_chunk_size)
+            # Keep short startup requests below one page so the LMCache
+            # heartbeat starts after both SGLang instances have registered.
+            export SGLANG_PAGE_SIZE=16
+            ;;
         long_doc_qa)
             # vLLM's stricter defaults are calibrated against its own
             # baseline. Initially require SGLang to improve TTFT while keeping
@@ -160,6 +165,10 @@ engine_launch() {
     local log_file="$4"
     shift 4
     local -a mode_args=()
+
+    if [[ -n "${SGLANG_PAGE_SIZE:-}" ]]; then
+        set -- --page-size "$SGLANG_PAGE_SIZE" "$@"
+    fi
 
     if [[ "$mode" == "lmcache" ]]; then
         engine_write_lmcache_config
