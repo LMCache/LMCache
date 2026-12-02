@@ -29,7 +29,7 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.plugin_l2_adapter import PluginL2AdapterConfig
-from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
+from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2AdapterConfig,
 )
 from lmcache.v1.platform import create_event_notifier
@@ -126,7 +126,7 @@ class TestFactoryRegistry:
     )
     def test_create_raw_block_via_registry(self):
         # First Party
-        from lmcache.v1.distributed.l2_adapters.raw_block_native_l2_adapter import (
+        from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
             RawBlockL2Adapter,
         )
 
