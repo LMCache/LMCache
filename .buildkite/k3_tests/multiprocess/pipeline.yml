@@ -1,5 +1,5 @@
 steps:
-  - label: "CPU-only #7189 fixed-prompt vLLM CPU split-KV validation"
+  - label: "CPU-only #7189 fixed-prompt vLLM main checkout and CPU regression tests"
     key: "cpu-7189-diagnosis"
     command: bash .github/scripts/run-cpu-e2e-validation.sh
     env:

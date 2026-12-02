@@ -23,15 +23,13 @@ run_pair() {
 }
 
 export VLLM_CPU_ATTN_SPLIT_KV=1
-export VLLM_CPU_ATTN_FIXED_KV_SPLITS=0
-run_pair baseline
 
 checkout="$(mktemp -d)"
 git -C "$checkout" init -q
 git -C "$checkout" fetch --depth=1 https://github.com/maobaolong/vllm.git "$RR_7189_VLLM_PATCH"
 git -C "$checkout" checkout --detach FETCH_HEAD
 test "$(git -C "$checkout" rev-parse HEAD)" = "$RR_7189_VLLM_PATCH"
-uv pip install cmake ninja jinja2 regex
+uv pip install cmake ninja jinja2 regex pytest tblib
 if ! dpkg -s libnuma-dev >/dev/null 2>&1; then
   sudo -n apt-get update -y -o Acquire::Retries=3
   sudo -n apt-get install -y --no-install-recommends libnuma-dev
@@ -42,10 +40,10 @@ cmake -S "$checkout" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 cmake --build "$build" --target _C --parallel 8
 site_dir="$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
-cmake --install "$build" --component _C --prefix "$site_dir"
-for file in vllm/_cpu_ops.py vllm/envs.py vllm/v1/attention/backends/cpu_attn.py; do
-  install -m 644 "$checkout/$file" "$site_dir/$file"
-done
+cmake --install "$build" --component _C --prefix "$checkout"
+install -m 644 "$site_dir/vllm/_version.py" "$checkout/vllm/_version.py"
+export PYTHONPATH="$checkout${PYTHONPATH:+:$PYTHONPATH}"
+python -c 'import vllm; print("7189 source checkout", vllm.__file__)'
 
 export VLLM_CPU_ATTN_FIXED_KV_SPLITS=1
 python - <<'PY'
@@ -79,7 +77,7 @@ import os
 from pathlib import Path
 
 root = Path(os.environ['RR_7189_DIR'])
-for variant in ('baseline', 'fixed'):
+for variant in ('fixed',):
     for path in ('native', 'lmcache'):
         row = json.loads((root / f'{variant}-{path}.json').read_text())
         comparison = row['comparison']
@@ -94,3 +92,9 @@ for variant in ('baseline', 'fixed'):
         print('7189 validated', variant, path, row['cold']['generated_token_ids'],
               row['hit']['generated_token_ids'], comparison, flush=True)
 PY
+
+
+(
+  cd "$checkout"
+  python -m pytest -q tests/kernels/attention/test_cpu_attn.py -k fixed_kv_splits_match_cached_prefill
+)
