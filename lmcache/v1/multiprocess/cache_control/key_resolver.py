@@ -3,19 +3,16 @@
 
 Cache-control operations describe content by ``token_ids`` or chunk hashes
 rather than internal :class:`ObjectKey` values, which callers cannot
-construct. Tokens become chunk hashes once, in :func:`hash_token_ids`; every
-resolver then expands chunk hashes:
+construct. Tokens become chunk hashes once, in :func:`hash_token_ids`;
+:func:`lookup_ipc_key` builds the IPC key the ``ipc_key_to_*`` functions in
+:mod:`lmcache.v1.distributed.api` expand chunk hashes with.
 
-- :func:`resolve_chunk_object_keys` gives one key per rank in object group
-  ``0``, all a coordinator can name without the model's registration;
-  coordinator callers reach the other groups through what the directory
-  holds and how pins match.
-- :func:`resolve_grouped_chunk_keys` is the node's prefetch resolver: rows
-  for every object group the model registered, each with its own layout and
-  attention window.
-
-:func:`named_chunks_of_keys` splits keys naming chunks into the parallel
-setup they share and their hashes.
+:func:`resolve_chunk_object_keys` expands chunk hashes into one key per rank
+in object group ``0``, all a coordinator can name without the model's KV
+registration; coordinator callers reach the other groups through what the
+directory holds and how pins match. The node, which has that registration,
+expands every object group itself. :func:`named_chunks_of_keys` splits keys
+naming chunks into the parallel setup they share and their hashes.
 """
 
 # Future
@@ -27,16 +24,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 # First Party
-from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
-    GroupedObjectKeys,
-    MemoryLayoutDesc,
     ObjectKey,
     ObjectKeyIdentity,
-    ShardReplicationDesc,
-    ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
 
@@ -80,6 +72,53 @@ def hash_token_ids(token_hasher: TokenHasher, token_ids: list[int]) -> list[byte
     return token_hasher.compute_chunk_hashes(list(token_ids))
 
 
+def lookup_ipc_key(
+    model_name: str,
+    world_size: int,
+    cache_salt: str,
+    *,
+    tags: Mapping[str, str] | None = None,
+) -> IPCCacheServerKey:
+    """Build the lookup-side IPC key for a parallel setup.
+
+    The ``ipc_key_to_*`` functions in :mod:`lmcache.v1.distributed.api` turn
+    it and chunk hashes into object keys. It has no ``worker_id``, so it
+    names every rank, and no tokens, since object keys read only the model,
+    world size, salt and tags. Tags become ``lmcache.tag.<name>`` request
+    configs, as the store path encodes them, so the keys match stored ones.
+
+    Args:
+        model_name: Model whose rank fan-out to use.
+        world_size: Tensor-parallel world size selecting the per-rank fan-out.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the content was stored.
+
+    Returns:
+        The IPC key.
+
+    Raises:
+        ValueError: A key field (e.g. ``cache_salt``) is invalid.
+    """
+    matching_tags = ObjectKeyIdentity(
+        chunk_hash=b"",
+        kv_rank=0,
+        model_name=model_name,
+        cache_salt=cache_salt,
+        tags=tags or {},
+    ).tags
+    return IPCCacheServerKey.from_token_ids(
+        model_name=model_name,
+        world_size=world_size,
+        worker_id=None,
+        token_ids=[],
+        request_id="",
+        cache_salt=cache_salt,
+        request_configs={
+            f"lmcache.tag.{name}": value for name, value in matching_tags.items()
+        },
+    )
+
+
 def resolve_chunk_object_keys(
     chunk_hashes: list[bytes],
     model_name: str,
@@ -109,60 +148,13 @@ def resolve_chunk_object_keys(
         ValueError: A key field (e.g. ``cache_salt``) is invalid.
     """
     unique_chunk_hashes = list(dict.fromkeys(chunk_hashes))
-    ipc_key = _lookup_ipc_key(model_name, world_size, cache_salt, tags=tags)
+    ipc_key = lookup_ipc_key(model_name, world_size, cache_salt, tags=tags)
     if not unique_chunk_hashes:
         return [], 0
     obj_keys = ipc_key_to_object_keys(
         ipc_key, unique_chunk_hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
     )[0]
     return obj_keys, len(unique_chunk_hashes)
-
-
-def resolve_grouped_chunk_keys(
-    chunk_hashes: list[bytes],
-    model_name: str,
-    world_size: int,
-    cache_salt: str,
-    group_layout_descs: dict[int, MemoryLayoutDesc],
-    attn_desc: AttnWindowDesc,
-    shard_replication_desc: ShardReplicationDesc,
-    *,
-    tags: Mapping[str, str] | None = None,
-) -> list[GroupedObjectKeys]:
-    """Expand chunks named by hash into prefetch key rows for every object
-    group the model registered.
-
-    One :class:`GroupedObjectKeys` row per ``(object group, kv rank)``,
-    group-major, each chunk-ordered and carrying its group's layout and
-    attention window -- the rows the lookup path submits.
-
-    Args:
-        chunk_hashes: The chunks to load, one row column each, in order.
-        model_name: Model whose rank fan-out to use.
-        world_size: Tensor-parallel world size selecting the per-rank fan-out.
-        cache_salt: Per-tenant isolation salt.
-        group_layout_descs: Each object group's memory layout.
-        attn_desc: The model's per-group attention windows.
-        shard_replication_desc: How each object group is spread over the kv
-            ranks.
-        tags: Matching tags supplied when the content was stored.
-
-    Returns:
-        One row per ``(object group, kv rank)``, each holding
-        ``len(chunk_hashes)`` keys.
-
-    Raises:
-        ValueError: A key field (e.g. ``cache_salt``) is invalid, or a group
-            has no layout.
-    """
-    return ipc_key_to_grouped_object_keys(
-        _lookup_ipc_key(model_name, world_size, cache_salt, tags=tags),
-        chunk_hashes,
-        list(range(attn_desc.num_object_groups)),
-        group_layout_descs,
-        attn_desc,
-        shard_replication_desc,
-    )
 
 
 @dataclass(frozen=True)
@@ -227,39 +219,4 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
         cache_salt=cache_salt,
         tags=dict(tags),
         chunk_hashes=list(dict.fromkeys(key.chunk_hash for key in keys)),
-    )
-
-
-def _lookup_ipc_key(
-    model_name: str,
-    world_size: int,
-    cache_salt: str,
-    *,
-    tags: Mapping[str, str] | None = None,
-) -> IPCCacheServerKey:
-    """Build the lookup-side IPC key (no ``worker_id``, so every rank).
-
-    Object keys take only the model, world size, salt and tags from it, so it
-    carries no tokens.
-
-    Raises:
-        ValueError: A key field (e.g. ``cache_salt``) is invalid.
-    """
-    matching_tags = ObjectKeyIdentity(
-        chunk_hash=b"",
-        kv_rank=0,
-        model_name=model_name,
-        cache_salt=cache_salt,
-        tags=tags or {},
-    ).tags
-    return IPCCacheServerKey.from_token_ids(
-        model_name=model_name,
-        world_size=world_size,
-        worker_id=None,
-        token_ids=[],
-        request_id="",
-        cache_salt=cache_salt,
-        request_configs={
-            f"lmcache.tag.{name}": value for name, value in matching_tags.items()
-        },
     )

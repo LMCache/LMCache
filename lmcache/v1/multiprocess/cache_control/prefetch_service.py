@@ -22,6 +22,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
     Tier,
+    ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.multiprocess.cache_control.errors import (
     InvalidRequest,
@@ -30,8 +31,8 @@ from lmcache.v1.multiprocess.cache_control.errors import (
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     hash_token_ids,
+    lookup_ipc_key,
     named_chunks_of_keys,
-    resolve_grouped_chunk_keys,
 )
 from lmcache.v1.multiprocess.warm_prefetch import (
     COMPLETED,
@@ -88,15 +89,13 @@ class PrefetchService:
             )
             if not chunk_hashes:
                 return {"chunks": 0, "status": "noop"}
-            key_groups = resolve_grouped_chunk_keys(
+            key_groups = ipc_key_to_grouped_object_keys(
+                lookup_ipc_key(model_name, world_size, cache_salt, tags=tags),
                 chunk_hashes,
-                model_name,
-                world_size,
-                cache_salt,
+                list(range(attn_desc.num_object_groups)),
                 group_layout_descs,
                 attn_desc,
                 shard_replication_desc,
-                tags=tags,
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
@@ -142,15 +141,18 @@ class PrefetchService:
             chunks_to_warm.model_name, chunks_to_warm.world_size
         )
         try:
-            key_groups = resolve_grouped_chunk_keys(
+            key_groups = ipc_key_to_grouped_object_keys(
+                lookup_ipc_key(
+                    chunks_to_warm.model_name,
+                    chunks_to_warm.world_size,
+                    chunks_to_warm.cache_salt,
+                    tags=chunks_to_warm.tags,
+                ),
                 chunks_to_warm.chunk_hashes,
-                chunks_to_warm.model_name,
-                chunks_to_warm.world_size,
-                chunks_to_warm.cache_salt,
+                list(range(attn_desc.num_object_groups)),
                 group_layout_descs,
                 attn_desc,
                 shard_replication_desc,
-                tags=chunks_to_warm.tags,
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
