@@ -12,6 +12,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 import array
 import threading
@@ -25,11 +26,16 @@ from lmcache.v1.common.utils import (
     get_concrete_engine_kv_shape_from_shape_desc,
     get_engine_kv_shape_description,
 )
+from lmcache.v1.platform.base.dma_resources import (
+    AttachedDMA,
+    DMAContextSpec,
+    SlotStaging,
+)
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # Standard
-    from collections.abc import Sequence
+    from collections.abc import Hashable, Mapping, Sequence
 
     # First Party
     from lmcache.v1.common.buffer_registration import BufferRegistration
@@ -59,6 +65,12 @@ class BaseCacheContext(ABC):
     #: ``torch.device.type`` string the subclass handles. Concrete
     #: subclasses MUST override this.
     device_type: ClassVar[str] = ""
+
+    #: Whether a driver can register this device's staging slots.
+    registers_dma_slots: ClassVar[bool] = False
+
+    # A class default, so close works after a failed constructor.
+    _dma_contexts: Mapping[Hashable, AttachedDMA] = MappingProxyType({})
 
     def __init__(
         self,
@@ -199,6 +211,64 @@ class BaseCacheContext(ABC):
         Overrides retain successful registrations until close drains the stream.
         """
         return None
+
+    def allocate_dma_resources(
+        self, spec: DMAContextSpec
+    ) -> tuple[
+        tuple[Any, ...], SlotStaging | BaseCacheContext, tuple[torch.Tensor, ...]
+    ]:
+        """Allocate the streams and slots one DMA asks for.
+
+        Args:
+            spec: What the DMA asks for; 0 means the context's own.
+
+        Returns:
+            The DMA's streams, its staging, and the buffers of its own a
+            driver may register (empty if shared or not registrable).
+        """
+        streams = tuple(
+            stream
+            for stream in (self._create_dma_stream() for _ in range(spec.streams))
+            if stream is not None
+        ) or (self.stream,)
+        if not spec.slots:
+            return streams, self, ()
+        manager = self.kv_layer_groups_manager
+        staging = SlotStaging(
+            [
+                self.get_kernel_group_shape_dtype(self.lmcache_tokens_per_chunk, idx)
+                for idx in range(manager.num_kernel_groups)
+            ],
+            [group.kernel_group_indices for group in manager.object_groups],
+            self.device,
+            spec.slots,
+        )
+        buffers = (staging.buffer,) if self.registers_dma_slots else ()
+        return streams, staging, buffers
+
+    def attach_dma_contexts(self, contexts: Mapping[Hashable, AttachedDMA]) -> None:
+        """Hold the DMA contexts until the context closes.
+
+        Args:
+            contexts: One per DMA with an enabled L1, keyed by kind.
+        """
+        self._dma_contexts = {**self._dma_contexts, **contexts}
+
+    def dma_context(self, kind: Hashable) -> AttachedDMA:
+        """Return the attached context of one DMA.
+
+        Raises:
+            LookupError: If no DMA of that kind is attached.
+        """
+        if kind not in self._dma_contexts:
+            raise LookupError(f"No DMA context of kind {kind} is attached")
+        return self._dma_contexts[kind]
+
+    def close_dma_contexts(self) -> None:
+        """Close every attached DMA; call before releasing KV mappings."""
+        contexts, self._dma_contexts = self._dma_contexts, MappingProxyType({})
+        for context in contexts.values():
+            context.close()
 
     @property
     def device(self) -> torch.device:
@@ -451,6 +521,10 @@ class BaseCacheContext(ABC):
     # ------------------------------------------------------------------
     # Shared report_status
     # ------------------------------------------------------------------
+
+    def _create_dma_stream(self) -> Any | None:
+        """Create a stream for a DMA to own; None shares the context's."""
+        return None
 
     def _build_group_report_map(self) -> dict[int, int]:
         """Map each kernel-group index to its owning object-group index."""

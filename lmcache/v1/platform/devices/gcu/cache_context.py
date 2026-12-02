@@ -271,6 +271,7 @@ class GcuCacheContext(BaseCacheContext):
     """Cache context for GCU-backed KV tensors in MP handle mode."""
 
     device_type = "gcu"
+    registers_dma_slots = True
 
     def __init__(
         self,
@@ -420,6 +421,7 @@ class GcuCacheContext(BaseCacheContext):
         process's GPUs for the process lifetime.
         """
         self.cuda_stream_.synchronize()
+        self.close_dma_contexts()
         if self._buffer_registration is not None:
             with torch_dev.stream(self.cuda_stream_):
                 self._buffer_registration.deregister(self._temp_buffer.buffer)
@@ -540,3 +542,7 @@ class GcuCacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def _create_dma_stream(self) -> Any:
+        """Create a stream for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)

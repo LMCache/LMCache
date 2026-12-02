@@ -255,6 +255,7 @@ class MUSACacheContext(BaseCacheContext):
     """Cache context for MUSA-backed KV tensors in MP handle mode."""
 
     device_type = "musa"
+    registers_dma_slots = True
 
     def __init__(
         self,
@@ -416,6 +417,7 @@ class MUSACacheContext(BaseCacheContext):
         stream = getattr(self, "stream_", None)
         temp_buffer = getattr(self, "_temp_buffer", None)
         wrappers = getattr(self, "_ipc_wrappers", ())
+        self.close_dma_contexts()
         if not wrappers and self._buffer_registration is None:
             return
         try:
@@ -552,3 +554,7 @@ class MUSACacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def _create_dma_stream(self) -> Any:
+        """Create a stream for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)
