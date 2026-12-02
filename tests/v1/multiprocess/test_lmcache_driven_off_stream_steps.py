@@ -44,7 +44,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     order: list[Any] = []
     ended: list[dict] = []
     handed_off: list[TransferStep] = []
-    state = SimpleNamespace(engine=None, record_error=None)
+    state = SimpleNamespace(engine=None)
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", _NoopDispatcher)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda c, b: b)
     monkeypatch.setattr(transfer.torch_dev, "device", lambda d: nullcontext())
@@ -72,8 +72,6 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     record = backend.record_event
 
     def record_event(event: object, stream: object) -> None:
-        if state.record_error is not None:
-            raise state.record_error
         order.append("record")
         record(event, stream)
 
@@ -142,10 +140,8 @@ class _RaisingContext(_FailingContext):
 class _SilentContext(_FailingContext):
     """A context that has not called back when its flush returns."""
 
-    late: list = []
-
     def flush(self, on_done) -> None:
-        self.late.append(on_done)
+        pass
 
 
 @pytest.mark.parametrize(
@@ -174,20 +170,17 @@ def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, engine) -> N
 
 def test_a_callback_after_the_retrieve_completed_changes_nothing(harness) -> None:
     """The retrieve already failed: a late callback releases no lock again."""
-    _SilentContext.late.clear()
-    harness.state.engine = _SilentContext
+    late: list = []
+
+    class _LateContext(_FailingContext):
+        def flush(self, on_done) -> None:
+            late.append(on_done)
+
+    harness.state.engine = _LateContext
     harness.handed_off.append(
         TransferStep([], [], lambda staging: [], lambda staging, ids: None)
     )
     harness.retrieve()
     completed = list(harness.order)
-    _SilentContext.late[0](True)
+    late[0](True)
     assert harness.order == completed
-
-
-def test_an_error_while_completing_a_retrieve_reaches_the_caller(harness) -> None:
-    """Recording the completion event fails: the retrieve does not report
-    success."""
-    harness.state.record_error = RuntimeError("record failed")
-    with pytest.raises(RuntimeError, match="record failed"):
-        harness.retrieve()

@@ -108,10 +108,19 @@ that engine's first step with the cache context as its staging.
 | had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now |
 
 A context that defers takes a completion callback and knows nothing about
-requests or responses. It calls `on_done` once, on the thread that called
-`flush`, possibly after `flush` returned; a failure is `on_done(False)`.
-Callbacks never race, so `RetrieveDMAContexts.flush` counts them without a
-lock.
+requests or responses. Its contract:
+
+- It calls `on_done` once; a failure is `on_done(False)`. A second call is
+  not guarded against.
+- It calls `on_done` on the thread that called `flush`, so callbacks never
+  race and `RetrieveDMAContexts.flush` counts them without a lock. Calling
+  it after `flush` returned needs something that runs the callback on that
+  thread; nothing does yet, which is why the handler fails such a retrieve
+  (below).
+- Every step is described against a staging whose slots start at 0, and the
+  next step reuses them. A context that keeps several steps therefore stages
+  each in slots of its own, and passes that staging to the step's
+  `staging_regions` and `launch_kernels`.
 
 The retrieve reaches `run_step` through a context variable and not as an
 argument: a transfer runs as the cache context's `transfer_object_group`

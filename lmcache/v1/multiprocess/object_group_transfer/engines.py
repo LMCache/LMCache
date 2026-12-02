@@ -30,7 +30,6 @@ from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
     TransferStep,
     current_dma_contexts,
 )
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -127,13 +126,13 @@ DMA_CONTEXT_FACTORIES: dict[
 
 
 def run_step(
-    engine: TransferEngine, cache_context: BaseCacheContext, step: TransferStep
+    engine: TransferEngine, staging: StagingBuffer, step: TransferStep
 ) -> None:
     """Run one retrieve step with its engine's context.
 
     Args:
         engine: The engine of the step's objects.
-        cache_context: The cache context; also the staging.
+        staging: Where the step is staged; the retrieve's cache context.
         step: The step.
 
     Raises:
@@ -144,7 +143,7 @@ def run_step(
     """
 
     def create() -> DMAContext:
-        return DMA_CONTEXT_FACTORIES[engine](_ENGINES[engine], cache_context)
+        return DMA_CONTEXT_FACTORIES[engine](_ENGINES[engine], staging)
 
     contexts = current_dma_contexts()
     if contexts is not None:
