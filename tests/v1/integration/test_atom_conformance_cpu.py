@@ -205,7 +205,7 @@ class _Server:
 
 def test_the_converted_groups_are_what_the_server_registers() -> None:
     """The descriptor conversion is the registration payload, field by field."""
-    infos = engine_group_infos_from_atom(_fake_atom_layout())
+    _, infos = engine_group_infos_from_atom(_fake_atom_layout())
 
     assert infos == [
         EngineGroupInfo(
@@ -279,7 +279,7 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
                 0,
                 _RPC_TIMEOUT_S,
                 layout_hints={},
-                engine_group_infos=engine_group_infos_from_atom(_fake_atom_layout()),
+                engine_group_infos=engine_group_infos_from_atom(_fake_atom_layout())[1],
                 engine_type=EngineType.ATOM,
                 lmcache_chunk_tokens=_CHUNK_TOKENS,
             )

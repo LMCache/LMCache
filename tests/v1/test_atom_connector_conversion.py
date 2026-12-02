@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only tests for the ATOM -> LMCache conversion layer.
 
-The descriptor shapes follow the external-connector design (v2): ATOM hands
+The descriptor shapes follow the external-connector design (v3): ATOM hands
 over named tensors plus kernel groups, chunk hashes plus block ids, and asks
 for a chunk hasher. These conversions are pure functions, so the whole boundary
 between the projects can be exercised without an AMD GPU.
@@ -37,38 +37,55 @@ def _layout(*groups: AtomKernelGroup) -> AtomStoreLayout:
 
 class TestPageKernelGroups:
     def test_each_tensor_group_becomes_engine_group_zero(self):
-        groups = page_kernel_groups([["layer.0"], ["layer.1"]], tokens_per_block=16)
+        groups = page_kernel_groups(
+            [["layer.0"], ["layer.1"]],
+            tokens_per_block=16,
+            tp_replicas=2,
+            dcp_shards=1,
+        )
 
         assert [group.engine_group_id for group in groups] == [0, 0]
         assert [group.tensor_names for group in groups] == [("layer.0",), ("layer.1",)]
         assert {group.tokens_per_block for group in groups} == {16}
+        assert {(group.tp_replicas, group.dcp_shards) for group in groups} == {(2, 1)}
 
     def test_empty_group_list_is_rejected(self):
         with pytest.raises(ValueError, match="no PAGE tensor groups"):
-            page_kernel_groups([], tokens_per_block=16)
+            page_kernel_groups([], tokens_per_block=16, tp_replicas=1, dcp_shards=1)
 
     def test_an_empty_group_is_rejected(self):
         with pytest.raises(ValueError, match="group 1 is empty"):
-            page_kernel_groups([["layer.0"], []], tokens_per_block=16)
+            page_kernel_groups(
+                [["layer.0"], []],
+                tokens_per_block=16,
+                tp_replicas=1,
+                dcp_shards=1,
+            )
 
 
 class TestEngineGroupInfos:
     def test_names_are_resolved_to_registration_indices(self):
-        infos = engine_group_infos_from_atom(
+        tensors, infos = engine_group_infos_from_atom(
             _layout(
                 AtomKernelGroup(
-                    tensor_names=("layer.1",),
+                    tensor_names=("layer.0",),
                     engine_group_id=0,
                     tokens_per_block=16,
-                )
+                ),
+                AtomKernelGroup(
+                    tensor_names=("layer.1",),
+                    engine_group_id=1,
+                    tokens_per_block=16,
+                ),
             )
         )
 
         # layer.1 is the second registered tensor.
-        assert infos[0].layer_indices == (1,)
+        assert tensors == ("layer.0", "layer.1")
+        assert infos[1].layer_indices == (1,)
 
     def test_fields_are_mapped_one_to_one(self):
-        infos = engine_group_infos_from_atom(
+        _, infos = engine_group_infos_from_atom(
             _layout(
                 AtomKernelGroup(
                     tensor_names=("layer.0",),
@@ -93,7 +110,7 @@ class TestEngineGroupInfos:
         assert infos[1].extra_object_group_tag == 3
 
     def test_replication_factors_ride_on_the_group(self):
-        infos = engine_group_infos_from_atom(
+        _, infos = engine_group_infos_from_atom(
             _layout(
                 AtomKernelGroup(
                     tensor_names=("layer.0",),
@@ -106,12 +123,13 @@ class TestEngineGroupInfos:
                     tensor_names=("layer.1",),
                     engine_group_id=1,
                     tokens_per_block=4,
-                    tp_replicas=2,
+                    tp_replicas=8,
+                    dcp_shards=2,
                 ),
             )
         )
 
-        assert [(i.tp_replicas, i.dcp_shards) for i in infos] == [(8, 2), (2, 1)]
+        assert [(i.tp_replicas, i.dcp_shards) for i in infos] == [(8, 2), (8, 2)]
 
     def test_dcp_cannot_exceed_tp_for_one_group(self):
         with pytest.raises(
@@ -131,6 +149,20 @@ class TestEngineGroupInfos:
                         tp_replicas=2,
                         dcp_shards=4,
                     ),
+                )
+            )
+
+    def test_tp_must_be_divisible_by_dcp(self):
+        with pytest.raises(ValueError, match="must be divisible by dcp_shards"):
+            engine_group_infos_from_atom(
+                _layout(
+                    AtomKernelGroup(
+                        tensor_names=("layer.0",),
+                        engine_group_id=0,
+                        tokens_per_block=16,
+                        tp_replicas=6,
+                        dcp_shards=4,
+                    )
                 )
             )
 
@@ -190,6 +222,18 @@ class TestEngineGroupInfos:
                 )
             )
 
+    def test_a_tensor_no_group_claims_is_rejected(self):
+        with pytest.raises(ValueError, match="not read by any kernel group"):
+            engine_group_infos_from_atom(
+                _layout(
+                    AtomKernelGroup(
+                        tensor_names=("layer.0",),
+                        engine_group_id=0,
+                        tokens_per_block=16,
+                    )
+                )
+            )
+
     def test_no_groups_and_no_tensors_are_rejected(self):
         with pytest.raises(ValueError, match="no kernel groups"):
             engine_group_infos_from_atom(AtomStoreLayout(tensors=_MODEL_TENSORS))
@@ -225,18 +269,43 @@ class TestNativeStateGroups:
                     tensor_names=("image.0",),
                     engine_group_id=1,
                     tokens_per_block=16,
-                    tp_replicas=1,
+                    tp_replicas=2,
                     dcp_shards=1,
                 ),
             ),
             native_state=object(),
         )
 
-        infos = engine_group_infos_from_atom(layout)
+        tensors, infos = engine_group_infos_from_atom(layout)
 
+        assert tensors == ("page.0", "image.0")
         assert [info.engine_group_id for info in infos] == [0, 1]
-        assert [info.tp_replicas for info in infos] == [2, 1]
+        assert [info.tp_replicas for info in infos] == [2, 2]
         assert [list(info.layer_indices) for info in infos] == [[0], [1]]
+
+    def test_mixed_factors_across_groups_are_rejected(self):
+        layout = AtomStoreLayout(
+            tensors={"page.0": object(), "image.0": object()},
+            groups=(
+                AtomKernelGroup(
+                    tensor_names=("page.0",),
+                    engine_group_id=0,
+                    tokens_per_block=16,
+                    tp_replicas=2,
+                    dcp_shards=1,
+                ),
+                AtomKernelGroup(
+                    tensor_names=("image.0",),
+                    engine_group_id=1,
+                    tokens_per_block=16,
+                    tp_replicas=1,
+                    dcp_shards=1,
+                ),
+            ),
+        )
+
+        with pytest.raises(ValueError, match="must agree on"):
+            engine_group_infos_from_atom(layout)
 
 
 class TestTransferSpec:
@@ -332,6 +401,14 @@ class TestTransferSpec:
         with pytest.raises(ValueError, match="cache_salt must not contain"):
             transfer_spec_from_atom(self._request(cache_salt="a@b"))
 
+    def test_a_long_salt_is_rejected(self):
+        with pytest.raises(ValueError, match="max length 128"):
+            transfer_spec_from_atom(self._request(cache_salt="x" * 129))
+
+    def test_a_non_string_salt_is_rejected(self):
+        with pytest.raises(ValueError, match="must be a string"):
+            transfer_spec_from_atom(self._request(cache_salt=object()))
+
     def test_start_past_end_is_rejected(self):
         with pytest.raises(ValueError, match="is past its end"):
             transfer_spec_from_atom(self._request(start=8, end=4))
@@ -351,23 +428,35 @@ class TestChunkHasher:
         assert hasher.scheme == "lmcache-blake3-4-v1"
         assert isinstance(hasher, ChunkHasher)
 
-    def test_chain_returns_one_hash_per_chunk_call(self):
+    def test_chain_returns_one_hash_per_complete_chunk(self):
+        # First Party
+        from lmcache.v1.client.chunk_hashes import lmcache_chunk_hashes
+
+        hasher = TokenChainHasher(chunk_size=4)
+        tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+
+        hashes = hasher.chain(tokens, 0, None)
+
+        assert hashes == lmcache_chunk_hashes(tokens, 4)
+        assert len(hashes) == 2 * 32
+
+    def test_a_partial_chunk_is_rejected(self):
         hasher = TokenChainHasher(chunk_size=4)
 
-        first = hasher.chain([1, 2, 3, 4], 0, None)
-        second = hasher.chain([5, 6, 7, 8], 1, first)
-
-        assert isinstance(first, bytes) and len(first) == 32
-        assert second != first
-
-    def test_a_short_chunk_is_rejected(self):
-        hasher = TokenChainHasher(chunk_size=4)
-
-        with pytest.raises(ValueError, match="expected 4"):
+        with pytest.raises(ValueError, match="multiple of 4"):
             hasher.chain([1, 2, 3], 0, None)
+
+    def test_only_blake3_is_supported(self):
+        with pytest.raises(ValueError, match="Only 'blake3'"):
+            TokenChainHasher(chunk_size=4, hash_algorithm="sha256")
+
+    def test_chunk_size_is_required(self):
+        with pytest.raises(TypeError):
+            TokenChainHasher()
 
     def test_the_stats_report_its_identity(self):
         hasher = TokenChainHasher(chunk_size=8)
 
         assert hasher.stats()["chunk_tokens"] == 8
         assert hasher.stats()["scheme"] == hasher.scheme
+        assert hasher.stats()["hash_algorithm"] == "blake3"

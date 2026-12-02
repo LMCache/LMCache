@@ -4,7 +4,7 @@
 ATOM describes a transfer by a prefix chunk-hash chain plus the engine block
 ids of the transferred range; LMCache submits it as
 :class:`AtomMPTransferSpec`. The request shape mirrors ``TransferRequest`` in
-the external-connector design (v2): the scheduler computes the chain once, so
+the external-connector design (v3): the scheduler computes the chain once, so
 ``hashes`` covers ``[0, end)`` and ``start`` only selects which block ids the
 range uses. LMCache's chunk hashes are chained, so a transfer that begins
 mid-prefix still needs the hashes before its first chunk.
@@ -104,9 +104,13 @@ def _cache_salt(request: Any) -> str:
     and the salt is a separate identity field, so the converter has to forward
     it or two tenants share objects.
     """
-    salt = str(_optional_field(request, "cache_salt", "") or "")
+    salt = _optional_field(request, "cache_salt", "")
+    if not isinstance(salt, str):
+        raise ValueError("ATOM cache_salt must be a string")
     if any(char in salt for char in _SALT_FORBIDDEN):
-        raise ValueError(f"ATOM cache_salt must not contain any of {_SALT_FORBIDDEN!r}")
+        raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
+    if len(salt) > 128:
+        raise ValueError("cache_salt exceeds max length 128")
     return salt
 
 

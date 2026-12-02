@@ -4,7 +4,7 @@
 ATOM describes its KV store as named tensors plus the kernel groups that read
 them; LMCache registers the same information as :class:`EngineGroupInfo`
 values. The descriptor shapes here mirror ``atom/kv_transfer/offload/mp/api.py``
-in the external-connector design (v2), so ATOM can hand its own objects over
+in the external-connector design (v3), so ATOM can hand its own objects over
 unchanged and LMCache owns the conversion to its registration payload.
 
 The input is duck-typed: any object carrying ``tensor_names``,
@@ -87,7 +87,9 @@ def _optional_field(group: Any, name: str, default: Any) -> Any:
     return getattr(group, name, default)
 
 
-def engine_group_infos_from_atom(layout: AtomStoreLayout) -> list[EngineGroupInfo]:
+def engine_group_infos_from_atom(
+    layout: AtomStoreLayout,
+) -> tuple[tuple[str, ...], list[EngineGroupInfo]]:
     """Build LMCache engine groups from an ATOM store layout.
 
     Tensor names are resolved to their registration index here, because that is
@@ -99,13 +101,16 @@ def engine_group_infos_from_atom(layout: AtomStoreLayout) -> list[EngineGroupInf
             native-state spec.
 
     Returns:
-        One :class:`EngineGroupInfo` per kernel group, in input order.
+        The tensors in registration order, plus one :class:`EngineGroupInfo`
+        per kernel group in input order. Returning the order keeps registration
+        from having a second source.
 
     Raises:
         ValueError: If there are no groups or tensors, a group names an unknown
-            or already claimed tensor, engine group ids are not dense from 0, a
-            token count is not positive, or a group's replication factors are
-            invalid.
+            or already claimed tensor, a tensor is read by no group, engine group
+            ids are not dense from 0, a token count is not positive, a group's
+            replication factors are invalid, or groups disagree on their
+            replication factors.
     """
     descriptors = list(layout.groups)
     if not descriptors:
@@ -120,6 +125,7 @@ def engine_group_infos_from_atom(layout: AtomStoreLayout) -> list[EngineGroupInf
     infos: list[EngineGroupInfo] = []
     claimed: dict[str, int] = {}
     group_ids: set[int] = set()
+    factors: set[tuple[int, int]] = set()
 
     for index, descriptor in enumerate(descriptors):
         engine_group_id = int(_field(descriptor, "engine_group_id"))
@@ -166,6 +172,12 @@ def engine_group_infos_from_atom(layout: AtomStoreLayout) -> list[EngineGroupInf
                 f"engine group {engine_group_id}: dcp_shards ({dcp_shards}) cannot "
                 f"exceed tp_replicas ({tp_replicas})"
             )
+        if tp_replicas % dcp_shards:
+            raise ValueError(
+                f"engine group {engine_group_id}: tp_replicas ({tp_replicas}) must "
+                f"be divisible by dcp_shards ({dcp_shards})"
+            )
+        factors.add((tp_replicas, dcp_shards))
 
         infos.append(
             EngineGroupInfo(
@@ -188,13 +200,24 @@ def engine_group_infos_from_atom(layout: AtomStoreLayout) -> list[EngineGroupInf
         raise ValueError(
             f"ATOM engine group ids must be dense from 0; got {sorted(group_ids)}"
         )
-    return infos
+    if len(factors) > 1:
+        raise ValueError(
+            "ATOM groups share one object group, so they must agree on "
+            f"(tp_replicas, dcp_shards); got {sorted(factors)}. Register groups "
+            "with the same factors, or split them into separate layouts."
+        )
+    unclaimed = [name for name in tensor_names if name not in claimed]
+    if unclaimed:
+        raise ValueError(f"ATOM tensors {unclaimed} are not read by any kernel group")
+    return tuple(tensor_names), infos
 
 
 def page_kernel_groups(
     tensor_names: Sequence[Sequence[str]],
     *,
     tokens_per_block: int,
+    tp_replicas: int,
+    dcp_shards: int,
 ) -> tuple[AtomKernelGroup, ...]:
     """Build PAGE kernel groups from ATOM's per-group tensor names.
 
@@ -205,6 +228,8 @@ def page_kernel_groups(
     Args:
         tensor_names: Tensor names per registered group, in order.
         tokens_per_block: ATOM's block size in tokens.
+        tp_replicas: Consecutive ranks holding identical copies of each group.
+        dcp_shards: Token shards those ranks are split into.
 
     Returns:
         One :class:`AtomKernelGroup` per tensor group.
@@ -224,6 +249,8 @@ def page_kernel_groups(
                 tensor_names=resolved,
                 engine_group_id=0,
                 tokens_per_block=tokens_per_block,
+                tp_replicas=tp_replicas,
+                dcp_shards=dcp_shards,
             )
         )
     return tuple(groups)
