@@ -15,6 +15,7 @@ import torch
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.raw_block import encode_object_key
 from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
     IoUringBlockIO,
@@ -25,6 +26,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
+    SizeClassRawBlockL2Adapter,
 )
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L2AdapterEvictionState,
@@ -800,6 +802,26 @@ class _SizeRecordingListener(_RecordingListener):
 
 
 @requires_raw_block_ext
+@pytest.mark.parametrize("enabled", [False, True])
+def test_raw_block_factory_picks_the_adapter_of_the_flag(
+    tmp_path: Path, enabled: bool
+) -> None:
+    dev_path = tmp_path / "dev.bin"
+    with open(dev_path, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    config = _make_config(str(dev_path))
+    config.slot_size_classes_enabled = enabled
+    adapter = create_l2_adapter(config)
+    try:
+        assert isinstance(adapter, SizeClassRawBlockL2Adapter) is enabled
+    finally:
+        adapter.close()
+    # A core of the other mode would misread the device: refused.
+    with pytest.raises(ValueError, match="SizeClassRawBlockCore"):
+        (RawBlockL2Adapter if enabled else SizeClassRawBlockL2Adapter)(config)
+
+
+@requires_raw_block_ext
 def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
     tmp_path: Path,
 ) -> None:
@@ -817,7 +839,7 @@ def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
         _create_memory_obj(size=1024, fill_value=float(i)) for i in (1, 2, 3)
     ]
 
-    adapter = RawBlockL2Adapter(config)
+    adapter = SizeClassRawBlockL2Adapter(config)
     listener = _SizeRecordingListener()
     adapter.register_listener(listener)
     try:
@@ -840,7 +862,7 @@ def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_occupancy(
     finally:
         adapter.close()
 
-    adapter = RawBlockL2Adapter(config)
+    adapter = SizeClassRawBlockL2Adapter(config)
     listener = _SizeRecordingListener()
     adapter.register_listener(listener)
     try:
@@ -864,7 +886,7 @@ def test_raw_block_l2_adapter_slot_size_classes_report_each_stored_key_once(
         f.truncate(8 * 1024 * 1024)
     config = _make_config(str(dev_path))
     config.slot_size_classes_enabled = True
-    adapter = RawBlockL2Adapter(config)
+    adapter = SizeClassRawBlockL2Adapter(config)
     listener = _SizeRecordingListener()
     adapter.register_listener(listener)
     keys = [_create_object_key(1), _create_object_key(1), _create_object_key(2)]
@@ -906,7 +928,7 @@ def test_raw_block_l2_adapter_slot_size_classes_restore_of_stored_keys_succeeds(
     with patch.object(
         raw_block_core, "make_raw_block_io", _BatchingPosixIO.from_config
     ):
-        adapter = RawBlockL2Adapter(config)
+        adapter = SizeClassRawBlockL2Adapter(config)
     listener = _SizeRecordingListener()
     adapter.register_listener(listener)
     keys = [_create_object_key(i) for i in range(3)]

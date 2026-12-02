@@ -36,6 +36,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block import (
     RawBlockCore,
     RawBlockKeySpec,
     RawBlockSizeClassPutResult,
+    SizeClassRawBlockCore,
     encode_object_key,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
@@ -176,8 +177,11 @@ def _open(
         engine.faults = engine_faults
         return engine
 
+    core_type = (
+        SizeClassRawBlockCore if config.slot_size_classes_enabled else RawBlockCore
+    )
     with patch.object(raw_block_core, "make_raw_block_io", make_engine):
-        return RawBlockCore(config)
+        return core_type(config)
 
 
 def _key(chunk: int, salt: str = "") -> RawBlockKeySpec:
@@ -1106,7 +1110,7 @@ def test_checkpoint_budget_bounds_index_and_restart_recovers_it(
         slot_size_classes_enabled=True,
         meta_total_bytes=meta,
     )
-    core = RawBlockCore(config)
+    core = SizeClassRawBlockCore(config)
     stored = 0
     with patch.object(raw_block_core, "logger") as log:
         while _put(core, stored, SMALL):
@@ -1128,7 +1132,7 @@ def test_checkpoint_budget_bounds_index_and_restart_recovers_it(
     assert total < capacity and by_salt[""] < capacity
     core.close()
 
-    core = RawBlockCore(config)
+    core = SizeClassRawBlockCore(config)
     try:
         assert core.indexed_key_count() == stored - 4
         assert _read(core, stored - 1, SMALL) == _payload(stored - 1, SMALL)
@@ -1143,6 +1147,7 @@ def test_usage_counts_committed_slots_and_splits_shares(tmp_path: Path) -> None:
     held = _HeldWrite()
     held.armed = False
     core = _open(_device(tmp_path, 1), _Faults(write=held), slots=1)
+    assert isinstance(core, SizeClassRawBlockCore)
     try:
         held.armed = True
         thread = _put_in_thread(core, 1, SMALL)
@@ -1277,7 +1282,7 @@ def test_payload_uecc_drops_only_the_overlapping_owner(
         patch.object(IoUringBlockIO, "validate_uring_cmd_device"),
         patch("lmcache_rust_raw_block_io.RawBlockDevice", return_value=fake),
     ):
-        core = RawBlockCore(config)
+        core = SizeClassRawBlockCore(config)
     real_write = fake.batched_write
     started, release = threading.Event(), threading.Event()
 
@@ -1615,7 +1620,7 @@ def test_sparse_segment_hands_out_sub_slots_in_order_around_survivors(
         slot_size_classes_enabled=True,
         slot_bytes=segment,
     )
-    core = RawBlockCore(config)
+    core = SizeClassRawBlockCore(config)
     for chunk in range(50):
         assert _put(core, chunk, SMALL)
     assert (
@@ -1623,7 +1628,7 @@ def test_sparse_segment_hands_out_sub_slots_in_order_around_survivors(
     )
     core.close()
 
-    core = RawBlockCore(config)
+    core = SizeClassRawBlockCore(config)
     try:
         assert _rel(core, 40) == 40 * SMALL_STRIDE
         offsets = []
@@ -1850,6 +1855,7 @@ def test_segment_reuses_lowest_freed_sub_slot_and_restarts_when_empty(
 
 def test_salt_churn_in_a_shared_segment_keeps_exact_shares(tmp_path: Path) -> None:
     core = _open(_device(tmp_path, 1), slots=1)
+    assert isinstance(core, SizeClassRawBlockCore)
     try:
         live: list[int] = []
         for n in range(200):
@@ -1968,7 +1974,7 @@ def test_uecc_on_a_stale_load_cancels_the_replacement_at_its_offset(
         patch.object(IoUringBlockIO, "validate_uring_cmd_device"),
         patch("lmcache_rust_raw_block_io.RawBlockDevice", return_value=fake),
     ):
-        core = RawBlockCore(config)
+        core = SizeClassRawBlockCore(config)
     real_read, real_write = fake.batched_read, fake.batched_write
     read_held, read_go = threading.Event(), threading.Event()
     write_held, write_go = threading.Event(), threading.Event()

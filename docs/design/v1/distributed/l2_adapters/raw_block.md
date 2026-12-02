@@ -281,9 +281,14 @@ that needs the metadata region cleared first.
   the smallest salt. These shares sum to the physical occupancy; checkpoint
   pressure raises the total and each salt independently. Listeners get the
   stride as the stored size.
-- **Store path.** With size classes on, `put_many` and `delete_many` dispatch
-  once per request to separate size-class functions, so the default store,
-  delete and notification paths stay dev's. A blocking engine writes keys one
+- **Structure.** The flag selects `SizeClassRawBlockCore` and
+  `SizeClassRawBlockL2Adapter`, subclasses that override allocation, slot
+  release on delete, checkpoint writing, startup recovery, quarantine and
+  usage. The checkpoint envelope and entry encoding, per-entry metadata
+  recovery, header validation and the checkpoint due check are shared
+  helpers, so the flag-off device and checkpoint bytes are unchanged. A core
+  whose class does not match the flag refuses to start.
+- **Store path.** A blocking engine writes keys one
   at a time in request order; a batching engine writes up to 64 per
   submission. A segment hands out sub-slots from a cursor plus a bitset of
   freed ones (state O(k) bits), and rebuilds its owner map when it shrinks
