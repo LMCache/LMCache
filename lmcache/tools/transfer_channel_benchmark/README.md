@@ -35,7 +35,9 @@ Run via the module or the `lmcache` CLI. Start the server first.
 
 ### HIXL on Ascend
 
-HIXL requires a compatible, HIXL-enabled LMCache-Ascend installation.
+The HIXL backend uses CANN's official `hixl` and `acl` Python packages.
+Build LMCache with Ascend support (`BUILD_WITH_ASCEND=1`) to provide
+the ACL Host allocator in `lmcache.npu_ops`.
 Use the regular benchmark entry point on both server and client with
 `--transfer-channel-type hixl --shm-name ""`, and omit `--use-lazy`:
 

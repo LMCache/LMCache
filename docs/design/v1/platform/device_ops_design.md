@@ -27,6 +27,7 @@ what it accelerates and inherits the torch baseline for everything else.
 | Torch/CPU reference | `torch_ops.py` — 36 ops (migrated from former `python_ops_fallback.py`) | `lmcache/v1/platform/torch_ops.py` |
 | Shared types | `lmcache_native` owns `TransferDirection`, `EngineKVFormat`, `PageBufferShapeDesc`, `StagingCopy`, `LaunchVar`, `BatchStep`, `KernelGroupSpec`; `ops_types.py` re-exports them and adds `set_shape_desc_dtype` fallback glue | `csrc/lmcache_native/pybind.cpp`, `lmcache/v1/common/ops_types.py` |
 | MUSA ops | Python override: 1 native op, rest inherited | `lmcache/v1/platform/devices/musa/device_ops.py` |
+| Ascend NPU ops | Binds `lmcache.npu_ops` and initializes the NPU runtime on demand before Host allocation | `lmcache/v1/platform/devices/npu/device_ops.py` |
 | HPU ops | None — uses torch baseline entirely | (via `DeviceOps` inheritance) |
 | Runtime selection | `device_ops = resolve_device_ops(torch_device_type)` | `lmcache/__init__.py` |
 | Device detection | `_device_detect.py`: registry, torch device probe, `current_device_spec` | `lmcache/v1/platform/_device_detect.py` |
@@ -66,6 +67,21 @@ device's `DeviceOps` and calls its `preopen_ipc_mapping()` method. The method
 defaults to `None`, and a backend may override it with a native implementation.
 The wrapper parses its own handle, rebuilds its storage, and closes the temporary
 mapping on success or failure.
+
+NPU Host allocation needs runtime initialization before the native call, even
+when L1 is allocated before a transfer channel is created. `NpuDeviceOps`
+therefore installs its allocation wrapper **after** `bind_native`, without
+changing the caller's selected device. It forwards `size` and `flags` unchanged
+and propagates initialization and native allocation errors. The in-tree
+Ascend extension allocates pure ACL Host memory; the communication backend
+owns its registration. No initialization is performed merely by binding the ops.
+
+The NPU platform also provides `acl_context.py` for borrowed thread-context
+scopes. It lazily loads CANN's official `acl` Python package, checks return
+codes and preserves the calling thread's context without owning it. The
+scope and its tests live in LMCache and have no HIXL binding dependency.
+See [the NPU backend design](devices/npu/README.md).
+
 
 Note: LMCache DeviceOps is currently stateless and follows a strict one-device-per-process model—making classmethod/staticmethod a natural fit—but instancemethod is selected instead for now. This design choice balances two objectives: aligning with the current LMCache coding style and ensuring architectural flexibility for potential stateful operations in the future.
 
@@ -320,6 +336,12 @@ class NpuDeviceOps(DeviceOps):
         except ImportError as exc:
             raise ImportError("NPU MP ops require the in-tree lmcache.npu_ops ...") from exc
         self.bind_native(native)   # recorders, memcpy, pinned alloc, block transfer
+
+        def alloc_pinned_ptr(size: int, flags: int) -> int:
+            torch.npu.init()
+            return native.alloc_pinned_ptr(size, flags)
+
+        self.alloc_pinned_ptr = alloc_pinned_ptr
 ```
 
 > A missing extension is fatal, unlike CUDA and XPU: the torch baseline
@@ -501,8 +523,9 @@ Ascend keeps the same layout with `csrc/ascend/`, but only the MP core lives
 there: the block-transfer host layer, the stream recorders, pinned allocation
 and the Ascend C block-transfer kernel (its contract is
 `docs/design/v1/platform/devices/npu/block_transfer_contract.md`). The
-in-process kernels and the HCCL/HIXL transfer channels stay in the
-LMCache-Ascend plugin. `lmcache.npu_ops` registers no plan type of its own
+HCCL bindings and additional plugin patches stay in LMCache-Ascend. The
+HIXL P2P backend consumes CANN's official `hixl` and `acl` Python packages
+without compiling a custom HIXL binding. `lmcache.npu_ops` registers no plan type of its own
 beyond the staged-plan structs (`StagingCopy`, `LaunchVar`, `BatchStep`); it
 takes `PageBufferShapeDesc`, `KernelGroupSpec` and the format enums from the
 registry of `lmcache_native`, which is why it is compiled against torch's

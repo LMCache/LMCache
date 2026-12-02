@@ -21,30 +21,30 @@ The inference engine and the P2P transport have different jobs:
    Node B: inference NPU <- local Host L1
 
 Both backends use NPU communication resources even though the P2P payload
-is Host memory. Native HIXL does not require Mooncake TE. The Mooncake
-recipe below uses Ascend Direct Transport with HIXL client/server (CS)
-communication, device RoCE and asynchronous transfers.
+is Host memory. The native HIXL backend uses the HIXL Engine directly.
+The Mooncake recipe below uses Ascend Direct Transport with HIXL
+client/server (CS) communication, device RoCE and asynchronous transfers.
 
 Prerequisites
 -------------
 
 On both nodes:
 
-* Install compatible LMCache and LMCache-Ascend versions in the same Python
-  environment. The Ascend native ``alloc_pinned_ptr`` must provide pure
+* Build LMCache with Ascend support (``BUILD_WITH_ASCEND=1``)
+  so that ``lmcache.npu_ops.alloc_pinned_ptr`` provides pure
   ``aclrtMallocHost`` allocation, without an additional Host registration.
-  Rebuild LMCache-Ascend after changing its native sources; changing Python
-  source paths alone does not update a compiled extension.
-* For native HIXL, build and load ``lmcache_ascend.hixl_npu_comms`` against
-  the HIXL headers and libraries in the target CANN environment. It must
-  provide ``HixlError`` and the ACL context helpers used by this backend.
-  LMCache-Ascend automatically enables its HIXL build when it detects CANN
-  8.5 or later. ``USE_HIXL=1`` overrides build detection; it does not install
-  a compatible HIXL library.
+  Rebuild LMCache after changing its native sources; changing Python source
+  paths alone does not update ``npu_ops``. Follow :doc:`lmcache_driven` for
+  any LMCache-Ascend plugin patches needed by the inference deployment.
+* For native HIXL, use the official ``hixl`` and ``acl`` Python packages
+  supplied by the target CANN installation. Load that installation's
+  environment script and ensure both packages and their matching shared
+  libraries are visible to the Python interpreter running LMCache.
+  Reference environment: CANN 9.2.1 with ``hixl`` package version ``0.0.1``.
 * Both the native HIXL backend and the Mooncake CS recipe select
   ``LocalCommRes`` version ``1.3``. On A2/A3, this requires CANN Toolkit
-  9.1 or later and HDK 25.5 or later. The 8.5 build-detection threshold
-  above does not establish compatibility with these runtime settings.
+  9.1 or later and HDK 25.5 or later. These runtime requirements do not
+  guarantee that a particular CANN installation supplies the Python packages.
 * Make the selected NPU devices, driver libraries and the host's
   ``/etc/hccn.conf`` available in the container. Check the selected devices'
   RoCE addresses and link health. The host IP used for listeners is distinct
@@ -54,11 +54,11 @@ On both nodes:
   communication listeners, so allowing only the ports in LMCache's CLI is
   insufficient on a restricted network.
 
-Check the native HIXL module in each target environment:
+Check the official packages and LMCache allocator in each target environment:
 
 .. code-block:: bash
 
-   env LMCACHE_DEVICE_BACKEND=npu python -c 'import lmcache; import lmcache_ascend.hixl_npu_comms as h; from lmcache_ascend import c_ops; print("HIXL:", h.__file__); print("Allocator:", c_ops.__file__); assert all(hasattr(h, name) for name in ("Hixl", "HixlError", "get_current_device", "get_current_context", "set_current_context")); assert hasattr(c_ops, "alloc_pinned_ptr")'
+   env LMCACHE_DEVICE_BACKEND=npu python -c 'import lmcache; import hixl; import acl; import lmcache.npu_ops as npu_ops; print("HIXL:", hixl.__file__); print("ACL:", acl.__file__); print("Allocator:", npu_ops.__file__); assert all(hasattr(hixl, name) for name in ("Hixl", "MemDesc", "TransferOp", "TransferOpDesc", "TransferStatus")); assert all(hasattr(acl.rt, name) for name in ("get_device", "get_context", "set_context")); assert hasattr(npu_ops, "alloc_pinned_ptr")'
    python -m lmcache.tools.transfer_channel_benchmark --help
 
 An import or ``--help`` check does not initialize a transport or prove that
@@ -83,20 +83,30 @@ they are not substitutes for this ACL Host allocation. In particular,
 For a DRAM entry supplied through ``--l1-manager`` JSON, set
 ``"use_lazy": false``, ``"shm_name": ""`` and ``"use_hugepages": false``
 on that entry. Selecting a transfer backend does not override these
-settings. No ``LMCACHE_ASCEND_MP_HOST_MEMORY_ALLOCATOR`` environment variable
-is needed.
+settings.
 
 The ordinary Mixed allocator owns the allocation and eventually calls
-``aclrtFreeHost``. HIXL or Mooncake TE registers that allocation for
-communication and deregisters it during channel cleanup. Keep L1 and the
-ACL runtime alive until cleanup finishes. Stop inference requests, local
-transfers and peer access before stopping the servers: closing a channel
-does not drain outstanding remote access.
+``aclrtFreeHost``. LMCache initializes the NPU runtime on demand before Host
+allocation. HIXL or Mooncake TE registers that allocation for communication
+and deregisters it during channel cleanup. Keep L1 and the ACL runtime alive
+until cleanup finishes. Stop inference requests, local transfers and peer
+access before stopping the servers: closing a channel does not drain
+outstanding remote access.
 
 Non-lazy L1 reserves the full configured capacity at startup. Leave room
 for the model-serving processes and the operating system. Large allocation,
 registration and release operations can take substantial time; choose a
 small L1 first, then measure startup and shutdown at the intended capacity.
+
+**Tested capacity boundary:** On A2 (CANN 9.2.1) and A3 (CANN 9.2.0),
+a single ``aclrtMallocHost`` allocation of 1023 GiB succeeded, while
+1024 GiB (1 TiB) failed with error code ``207001``. Keep the single ACL Host
+L1 allocation used by this guide below 1 TiB and reserve memory for the
+operating system and other processes. Native HIXL API probes on A2 also
+verified registration, READ/WRITE at the beginning, middle and end of the
+1023 GiB region, and full cleanup. These are observed boundaries in the
+tested environments, not a universal limit across CANN versions; the maximum
+HIXL registration size was not independently established.
 
 Devices and endpoints
 ---------------------

@@ -40,7 +40,7 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 
 if TYPE_CHECKING:
     # Third Party
-    from lmcache_ascend.hixl_npu_comms import (
+    from hixl import (
         Hixl,
         TransferOp,
         TransferOpDesc,
@@ -61,6 +61,27 @@ _SIZE_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 ############################################################
 # Helper functions
 ############################################################
+class HixlError(RuntimeError):
+    """A non-success return code from the official HIXL API."""
+
+    def __init__(self, code: int, operation: str) -> None:
+        """Record a failed native operation.
+
+        Args:
+            code: Non-success HIXL return code.
+            operation: Native API name, such as GetTransferStatus.
+        """
+        self.code = code
+        self.operation = operation
+        super().__init__(f"HIXL {operation} failed | HIXL Error Code: {code}")
+
+
+def _check_status(code: int, operation: str) -> None:
+    """Convert a native status into the channel's structured exception."""
+    if code != 0:  # HIXL SUCCESS
+        raise HixlError(code, operation)
+
+
 def _parse_channel_url(url: str) -> tuple[str, int]:
     """Parse host:port or tcp://host:port, preserving IPv6 brackets.
 
@@ -264,7 +285,7 @@ class HixlTransferChannelClient(TransferChannelClient):
             peer_metadata: Validated peer metadata from the Context.
 
         Raises:
-            RuntimeError: The Ascend native binding cannot be loaded.
+            RuntimeError: The official HIXL Python package cannot be loaded.
         """
         self._ctx = context
         self._local_metadata = context.metadata
@@ -272,19 +293,17 @@ class HixlTransferChannelClient(TransferChannelClient):
 
         try:
             # Third Party
-            from lmcache_ascend.hixl_npu_comms import (
-                HixlError,
+            from hixl import (
                 TransferOp,
                 TransferOpDesc,
                 TransferStatus,
             )
         except (ImportError, OSError) as exc:
             raise RuntimeError(
-                "HIXL requires compatible LMCache-Ascend native bindings with "
-                "HixlError, TransferOp, TransferOpDesc and TransferStatus"
+                "HIXL requires the official CANN hixl Python package with "
+                "TransferOp, TransferOpDesc and TransferStatus"
             ) from exc
 
-        self._native_error = HixlError
         self._operation = TransferOp
         self._descriptor = TransferOpDesc
         self._status = TransferStatus
@@ -367,7 +386,7 @@ class HixlTransferChannelClient(TransferChannelClient):
             req, count = self._tasks[task_id]
             try:
                 status = self._ctx.query_transfer(req)
-            except self._native_error:
+            except HixlError:
                 # A native query error consumes the HIXL req. ACL preparation
                 # errors propagate separately and leave this task available.
                 del self._tasks[task_id]
@@ -569,18 +588,20 @@ class HixlTransferChannelContext(TransferChannelContext):
 
         try:
             # Third Party
-            from lmcache_ascend.hixl_npu_comms import (
+            from hixl import (
                 MEM_HOST,
                 Hixl,
+                MemDesc,
             )
-            from lmcache_ascend.v1.hixl_runtime import (
+
+            # First Party
+            from lmcache.v1.platform.devices.npu.acl_context import (
                 prepare_acl_context,
                 use_acl_context,
             )
         except (ImportError, OSError) as exc:
             raise RuntimeError(
-                "HIXL Context requires compatible LMCache-Ascend HIXL bindings "
-                "and prepare_acl_context/use_acl_context runtime helpers"
+                "HIXL Context requires the official CANN hixl Python package"
             ) from exc
 
         self._use_acl_context: Callable[[int], AbstractContextManager[None]] = (
@@ -591,7 +612,9 @@ class HixlTransferChannelContext(TransferChannelContext):
         with self._engine_lock, self._use_acl_context(self._acl_context):
             engine = Hixl()
             try:
-                engine.initialize(self._config.engine_id, options)
+                _check_status(
+                    engine.initialize(self._config.engine_id, options), "Initialize"
+                )
             except BaseException:
                 # Release the local owner in the ACL scope even on interruption.
                 # Initialize's internal partial cleanup remains native-owned.
@@ -603,9 +626,10 @@ class HixlTransferChannelContext(TransferChannelContext):
         try:
             # Initialize may change the current context: use a fresh scope.
             with self._engine_lock, self._use_acl_context(self._acl_context):
-                handle = self._engine.register_mem(
-                    l1_memory_desc.ptr, l1_memory_desc.size, MEM_HOST
+                code, handle = self._engine.register_mem(
+                    MemDesc(l1_memory_desc.ptr, l1_memory_desc.size), MEM_HOST
                 )
+                _check_status(code, "RegisterMem")
                 if handle == 0:
                     raise RuntimeError("HIXL RegisterMem returned a null handle")
                 self._mem_handle = handle
@@ -779,7 +803,11 @@ class HixlTransferChannelContext(TransferChannelContext):
         if self._engine is None:
             raise RuntimeError("HIXL engine is closed")
         with self._use_acl_context(self._acl_context):
-            return self._engine.transfer_async(remote_engine_id, operation, descriptors)
+            code, req = self._engine.transfer_async(
+                remote_engine_id, operation, descriptors
+            )
+            _check_status(code, "TransferAsync")
+            return req
 
     def query_transfer(self, req: int) -> TransferStatus:
         """Query a native request in the Engine's ACL context.
@@ -799,7 +827,9 @@ class HixlTransferChannelContext(TransferChannelContext):
         if self._engine is None:
             raise RuntimeError("HIXL engine is closed")
         with self._use_acl_context(self._acl_context):
-            return self._engine.get_transfer_status(req)
+            code, status = self._engine.get_transfer_status(req)
+            _check_status(code, "GetTransferStatus")
+            return status
 
     ############################################################
     # Address translation
@@ -863,8 +893,12 @@ class HixlTransferChannelContext(TransferChannelContext):
                 try:
                     with self._use_acl_context(self._acl_context):
                         try:
-                            self._engine.disconnect(
-                                engine_id, timeout_ms=_DISCONNECT_TIMEOUT_MS
+                            _check_status(
+                                self._engine.disconnect(
+                                    engine_id,
+                                    timeout_in_millis=_DISCONNECT_TIMEOUT_MS,
+                                ),
+                                "Disconnect",
                             )
                         finally:
                             # Finalize owns any resources left by a failed call.
@@ -876,7 +910,10 @@ class HixlTransferChannelContext(TransferChannelContext):
                 try:
                     with self._use_acl_context(self._acl_context):
                         try:
-                            self._engine.deregister_mem(self._mem_handle)
+                            _check_status(
+                                self._engine.deregister_mem(self._mem_handle),
+                                "DeregisterMem",
+                            )
                         finally:
                             # A native failure has uncertain consumption; do not
                             # replay the handle. Finalize owns remaining cleanup.
@@ -916,8 +953,12 @@ class HixlTransferChannelContext(TransferChannelContext):
                         raise ValueError("Conflicting HIXL peer metadata")
                     return peer_metadata
             with self._use_acl_context(self._acl_context):
-                self._engine.connect(
-                    metadata.engine_id, timeout_ms=self._config.connect_timeout_ms
+                _check_status(
+                    self._engine.connect(
+                        metadata.engine_id,
+                        timeout_in_millis=self._config.connect_timeout_ms,
+                    ),
+                    "Connect",
                 )
             # Unknown ALREADY_CONNECTED is not evidence of consistent admission.
             self._connections[metadata.engine_id] = metadata

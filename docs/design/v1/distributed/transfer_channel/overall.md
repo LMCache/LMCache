@@ -22,7 +22,7 @@ region from the peer's cache server).
 The abstraction is transport-agnostic. Implementations include
 [`nixl`](#nixl-implementation) (RDMA/UCX via the NIXL bindings),
 `mooncake_te` (Mooncake Transfer Engine), and
-[`hixl`](#hixl-implementation) (Ascend device RoCE via LMCache-Ascend).
+[`hixl`](#hixl-implementation) (Ascend device RoCE via the HIXL bindings).
 
 ## Architecture Overview
 
@@ -212,9 +212,10 @@ points:
 
 ## HIXL implementation
 
-`impl/hixl_impl.py` registers the `hixl` factory. Selecting it loads the native
-HIXL bindings and ACL context helpers from a compatible LMCache-Ascend
-installation; factory discovery alone does not load those dependencies.
+`impl/hixl_impl.py` registers the `hixl` factory. Selecting it loads CANN's
+official `hixl` Python package and the ACL context helpers from
+`lmcache.v1.platform.devices.npu.acl_context`, which use the `acl.rt` API.
+Factory discovery alone loads neither package.
 Notable points:
 
 - **One engine per context.** The context selects one logical NPU and registers
@@ -234,6 +235,11 @@ Notable points:
   success or failure mask for the batch. A native query `HixlError` consumes
   the task and propagates, while an ACL context entry failure before the native
   query retains it for retry.
+- **Return codes.** The official API returns a status code or a `(code, value)`
+  tuple. LMCache checks the code before publishing handles, connections or
+  query results and raises its Python `HixlError(RuntimeError)` with `code`
+  and `operation`. `finalize()` returns `None`. ACL failures remain ordinary
+  `RuntimeError`s, separate from HIXL query errors and transfer status `FAILED`.
 - **ACL context and concurrency.** Native calls use a borrowed ACL context on
   the calling thread. Each Client serializes native submission, polling and
   close with its task lock. The Context's Engine lock protects connection
