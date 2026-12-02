@@ -174,6 +174,20 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
         dist.destroy_process_group()
 
 
+def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
+    """An idle registered connector stays live without waiting for cache I/O."""
+    with _store_connector() as (connector, transfer, heartbeat):
+        transfer.register.assert_called_once()
+        heartbeat.start.assert_called_once_with()
+        transfer.submit_store.assert_not_called()
+
+        operation = _submit_store(connector, 8)
+        assert connector.complete_store(operation)
+        heartbeat.start.assert_called_once_with()
+
+    heartbeat.stop_and_wait.assert_called_once_with()
+
+
 def _run_staggered_recovery(rank: int, rendezvous: str, parallel_axis: str) -> None:
     """Check suffix planning while two real scheduler ranks recover separately."""
     dist.init_process_group(
@@ -669,13 +683,17 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         transfer_ctx.register.side_effect = RuntimeError("registration rejected")
         transfer_ctx.unregister.return_value = _ResultFuture(True, None)
 
-        with patch(
-            "lmcache.v1.client.worker_transfer.create_transfer_context",
-            return_value=transfer_ctx,
+        with (
+            patch(
+                "lmcache.v1.client.worker_transfer.create_transfer_context",
+                return_value=transfer_ctx,
+            ),
+            patch.object(connector, "_ensure_heartbeat_started") as start_heartbeat,
         ):
             with self.assertRaisesRegex(RuntimeError, "registration rejected"):
                 connector.register_kv_cache()
 
+        start_heartbeat.assert_not_called()
         transfer_ctx.unregister.assert_called_once_with()
         transfer_ctx.close.assert_called_once_with()
         self.assertIsNone(connector._transfer_ctx)

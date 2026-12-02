@@ -50,7 +50,7 @@ from lmcache.v1.memory_allocators.devdax_memory_allocator import (
 )
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus
-from tests.v1.distributed.test_dax_l2_adapter import block_first_unmap
+from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import block_first_unmap
 
 GIB = 1 << 30
 

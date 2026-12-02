@@ -142,6 +142,7 @@ def make_spec(
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
     priority: PrefetchPriority = PrefetchPriority.NORMAL,
+    held_bytes: int = 0,
 ) -> PrefetchTaskSpec:
     """Build a request over the given rows."""
     return PrefetchTaskSpec(
@@ -151,6 +152,7 @@ def make_spec(
         allowed_l1_memory_tags=allowed_l1_memory_tags,
         allowed_l2_memory_tags=allowed_l2_memory_tags,
         priority=priority,
+        held_bytes=held_bytes,
     )
 
 
@@ -902,6 +904,61 @@ class TestWaitPrefetchResult:
         assert ctrl.wait_prefetch_result(999999, timeout=0.2) is False
         assert time.monotonic() - start >= 0.2
         ctrl.stop()
+
+
+class TestAbandonPrefetchRequest:
+    def test_finished_request_hands_its_locks_to_the_caller(self, l1_manager):
+        """Abandoning a finished request names the read locks it retained and
+        drops its result; the locks stay held for the caller to release, and
+        abandoning it again changes nothing."""
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        assert ctrl.wait_prefetch_result(req_id, timeout=10.0) is True
+        l1_owners = ctrl.abandon_prefetch_request(req_id)
+
+        assert l1_owners == dict.fromkeys(keys, l1_manager.l1_manager_id)
+        assert ctrl.query_prefetch_result(req_id) is None
+        assert ctrl.abandon_prefetch_request(req_id) == {}
+        assert_read_locked(l1_manager, keys)
+        l1_manager.finish_read(keys)
+        ctrl.stop()
+        adapter.close()
+
+    def test_request_in_progress_releases_its_locks_when_it_finishes(self, l1_manager):
+        """Abandoning a request still loading hands over no lock; when the
+        loads land it keeps no read lock and publishes no result."""
+        adapter = make_adapter(bandwidth_gb=0.001)
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        in_flight = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 1
+        )
+        abandoned = ctrl.abandon_prefetch_request(req_id)
+        finished = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 0,
+            timeout=15.0,
+        )
+
+        assert in_flight and finished
+        assert abandoned == {}
+        assert ctrl.query_prefetch_result(req_id) is None
+        assert ctrl.report_status()["completed_results_count"] == 0
+        # The loaded copies were temporary: with no reader left they are gone.
+        assert_absent(l1_manager, keys)
+        assert_l2_unlocked(adapter)
+        ctrl.stop()
+        adapter.close()
 
 
 # =============================================================================
@@ -2581,6 +2638,52 @@ class TestPrefetchLockedBudget:
         finally:
             ctrl.stop()
             adapter.close()
+
+    def test_held_bytes_do_not_hold_back_the_next_leg(self, monkeypatch):
+        """The second leg of a lookup starts although the objects its first
+        leg holds, plus its own, exceed the watermark."""
+        # No periodic retry: the request must start on its own submission.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(6)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            first = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:4]))
+            )
+            assert row_bits(first) == [0, 1, 2, 3]
+            held_bytes = l1_manager.get_prefetch_locked_bytes()
+            assert held_bytes == 4 * OBJECT_BYTES
+
+            # 4 objects held + 2 requested > the 5.5 budget.
+            second = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec(
+                        keys[4:6],
+                        priority=PrefetchPriority.HIGH,
+                        held_bytes=held_bytes,
+                    )
+                ),
+            )
+            assert row_bits(second) == [0, 1]
+            l1_manager.finish_read(keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
 
     def test_high_priority_starts_ahead_of_waiting_normal_request(self):
         """A HIGH-priority request that fits starts while an earlier NORMAL
