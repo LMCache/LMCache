@@ -518,8 +518,12 @@ class LMCacheMPRequestMetadata:
             // lmcache_tokens_per_chunk
             * lmcache_tokens_per_chunk
         )
-        computed_tokens = tracker.num_scheduled_tokens + max(
-            tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens
+        # The engine's computed position can exceed the floored APC hit plus
+        # scheduled tokens, as in GetStoreMetadata (#5911).
+        computed_tokens = max(
+            tracker.num_scheduled_tokens
+            + max(tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens),
+            tracker.num_engine_computed_tokens,
         )
         # Each boundary, with the boundary-state block per boundary-state group
         # it reads (empty: every block comes from the block table).
