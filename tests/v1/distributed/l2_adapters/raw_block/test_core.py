@@ -13,10 +13,10 @@ import time
 import pytest
 
 # First Party
+from lmcache.v1.distributed.key_codec import encode_raw_block_key
 from lmcache.v1.distributed.l2_adapters.factory import (
     create_l2_adapter_from_registry,
 )
-from lmcache.v1.distributed.l2_adapters.raw_block import object_key_to_string
 from tests.v1.distributed.l2_adapters.raw_block.test_raw_block_l2_adapter import (
     _make_config,
     _run_load,
@@ -90,7 +90,7 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
     entries = {}
     with path.open("r+b") as image:
         for slot, key in enumerate((good, stale)):
-            encoded = object_key_to_string(key)
+            encoded = encode_raw_block_key(key)
             offset = meta_total_bytes + slot * slot_bytes
             entries[encoded] = {"offset": offset, "size": len(payload)}
             identity = encoded if slot == 0 else "reused-slot"

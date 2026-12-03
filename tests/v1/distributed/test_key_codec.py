@@ -9,17 +9,15 @@ from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import (
     FS_NAME_MAX_BYTES,
     decode_fs_filename,
+    decode_raw_block_key,
     decode_storage_key,
     encode_fs_filename,
+    encode_raw_block_key,
     encode_storage_key,
     format_storage_key,
     try_decode_fs_filename,
 )
 from lmcache.v1.distributed.l2_adapters.bigtable_key_encoder import BigtableL2KeyEncoder
-from lmcache.v1.distributed.l2_adapters.raw_block.key_codec import (
-    decode_object_key,
-    object_key_to_string,
-)
 
 
 def test_a_name_over_name_max_becomes_a_stable_digest() -> None:
@@ -50,8 +48,8 @@ def test_legacy_backend_bytes_and_recovery(salt: str) -> None:
         encode_fs_filename(key) == f"org-SEP-model@0x0000002a@3@deadbeef{suffix}.data"
     )
     assert decode_fs_filename(encode_fs_filename(key)) == key
-    assert object_key_to_string(key) == f"org%2Fmodel@0x0000002a@3@deadbeef{suffix}"
-    assert decode_object_key(object_key_to_string(key)) == key
+    assert encode_raw_block_key(key) == f"org%2Fmodel@0x0000002a@3@deadbeef{suffix}"
+    assert decode_raw_block_key(encode_raw_block_key(key)) == key
     assert (
         format_storage_key(
             key, "{model}_{rank}_{group}_{hash}{suffix}.bin", model_separator="--"
