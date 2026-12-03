@@ -33,6 +33,11 @@ auto-start behavior and therefore remains under `vllm/` rather than `common/`.
 `client-wheel.sh` builds the `lmcache-client` wheel, runs vLLM on it from a
 second venv against a server from the full `lmcache`, and checks a store and
 an L1 retrieve in both transfer modes with the shared round-trip helpers.
+`sglang/client-wheel.sh` is the SGLang counterpart in the smoke pipeline:
+SGLang is installed from its CPython 3.12 nightly wheel
+(setup-sglang-client-wheel-env.sh), the worker gets only the `lmcache-client`
+wheel, and the second of two equivalent requests must reuse KV from a server
+running the full wheel.
 `sleep-mode.sh` is under `vllm/` for the same reason: it drives vLLM's
 `/sleep` and `/wake_up` development endpoints. Its checks live in
 `sleep_mode.py`, which is not a workload: two sleep/wake-up cycles, during
