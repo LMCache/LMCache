@@ -13,6 +13,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev
+from lmcache.v1.common.assembled_chunk import AssembledChunk, ChunkSource
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
@@ -23,9 +24,15 @@ from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
+    ReadPlan,
     ShardReplicationDesc,
+    read_plan_source_keys,
 )
-from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
+from lmcache.v1.distributed.storage_manager import (
+    L1WriteCompletion,
+    StorageManager,
+    l1_owners_of,
+)
 from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -148,6 +155,52 @@ def all_null_chunk_masks(
             chunk_null.append(is_null)
         masks.append(chunk_null)
     return masks
+
+
+def read_chunk_sources(
+    storage_manager: StorageManager,
+    keys: list[ObjectKey],
+    read_plan: ReadPlan,
+    l1_owners: dict[ObjectKey, int] | None,
+    layout_desc: MemoryLayoutDesc | None,
+) -> list[ChunkSource] | None:
+    """Read the sources of read-locked chunks, following a lookup's read plan.
+
+    Args:
+        storage_manager: Storage manager holding the read-locked objects.
+        keys: One object group's keys, one per chunk.
+        read_plan: The lookup's plan; a key without an entry is read as itself.
+        l1_owners: The L1 manager holding each read key, when known.
+        layout_desc: Layout of one object of the group; required when a
+            key has a plan entry.
+
+    Returns:
+        One source per key: its object, or an :class:`AssembledChunk` of the
+        objects its plan entry names. None if any object is not readable.
+
+    Raises:
+        ValueError: If a key has a plan entry and ``layout_desc`` is None.
+    """
+    read_keys = read_plan_source_keys(keys, read_plan)
+    found_keys, objs = storage_manager.unsafe_read(read_keys, l1_owners=l1_owners)
+    if found_keys != read_keys:
+        return None
+    sources: list[ChunkSource] = []
+    next_obj = 0
+    for key in keys:
+        segments = read_plan.get(key)
+        if segments is None:
+            sources.append(objs[next_obj])
+            next_obj += 1
+            continue
+        if layout_desc is None:
+            raise ValueError(f"No layout to build {key} from its read plan")
+        parts = tuple(
+            (objs[next_obj + i], segment.spans) for i, segment in enumerate(segments)
+        )
+        next_obj += len(segments)
+        sources.append(AssembledChunk(parts=parts, layout=layout_desc))
+    return sources
 
 
 def _fold_shard_replication_desc(
@@ -711,6 +764,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                total_num_kv_heads=layout_hints.get("total_num_kv_heads"),
             )
         except ValueError:
             cache_context.close()
@@ -1380,12 +1434,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
             prefetched_keys: list[ObjectKey] = []
             read_owners = self._ctx.get_read_owners(key.request_id)
-            retained_keys = [
-                obj_key
-                for group, keys in enumerate(obj_keys_per_obj_group)
-                if group not in skipped_groups
-                for obj_key in keys[group_skips[group] :]
-            ] + unfull_retained_keys
+            # Chunks the lookup served from objects in another form are read,
+            # and their locks released, on those objects.
+            read_plan = self._ctx.get_read_plan(key.request_id)
+            retained_keys = (
+                read_plan_source_keys(
+                    [
+                        obj_key
+                        for group, keys in enumerate(obj_keys_per_obj_group)
+                        if group not in skipped_groups
+                        for obj_key in keys[group_skips[group] :]
+                    ],
+                    read_plan,
+                )
+                + unfull_retained_keys
+            )
             # Capture every retained lock before enqueuing GPU work, including
             # groups that a later transfer failure may leave unvisited.
             read_completion = self._ctx.storage_manager.prepare_read_completion(
@@ -1402,17 +1465,24 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # Only an unfull chunk: no full chunk to read.
                     if unfull_obj_keys and (not in_window_keys):
                         continue
-                    found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
-                        in_window_keys, l1_owners=read_owners
+                    window_objs = read_chunk_sources(
+                        self._ctx.storage_manager,
+                        in_window_keys,
+                        read_plan,
+                        read_owners,
+                        get_layout_desc(cache_context, chunk_size, obj_group_id)
+                        if read_plan
+                        else None,
                     )
-                    if not window_objs or found_keys != in_window_keys:
+                    if not window_objs:
                         logger.error("Some keys not found during retrieve!")
                         retrieve_succeeded = False
                         break
 
                     total_bytes += sum(mo.get_size() for mo in window_objs)
                     # None-pad the skipped prefix so block-id slicing is unchanged.
-                    memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
+                    memory_objs: list[ChunkSource | None] = [None] * skip
+                    memory_objs.extend(window_objs)
                     cache_context.transfer_object_group(
                         block_ids_per_group_gpu,
                         memory_objs,
