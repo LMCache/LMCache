@@ -2,10 +2,15 @@
 
 # Standard
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import MagicMock
+import json
 import os
 import resource
 import select
 import signal
+import sys
 import tempfile
 import threading
 
@@ -152,20 +157,20 @@ def _make_config(
     max_data_transfer_size: int = 0,
 ) -> RawBlockL2AdapterConfig:
     return RawBlockL2AdapterConfig(
-        device_path=device_path,
-        slot_bytes=slot_bytes,
-        capacity_bytes=capacity_bytes,
-        use_odirect=False,
-        io_engine=io_engine,
-        use_uring_cmd=use_uring_cmd,
-        max_data_transfer_size=max_data_transfer_size,
-        block_align=4096,
-        header_bytes=4096,
-        meta_total_bytes=1 * 1024 * 1024,
-        meta_enable_periodic=False,
-        num_store_workers=2,
-        num_lookup_workers=1,
-        num_load_workers=2,
+        {
+            "device_path": device_path,
+            "slot_bytes": slot_bytes,
+            "capacity_bytes": capacity_bytes,
+            "use_odirect": False,
+            "io_engine": io_engine,
+            "use_uring_cmd": use_uring_cmd,
+            "max_data_transfer_size": max_data_transfer_size,
+            "block_align": 4096,
+            "header_bytes": 4096,
+            "meta_total_bytes": 1024 * 1024,
+            "meta_enable_periodic": False,
+        },
+        per_op_workers={"store": 2, "lookup": 1, "retrieve": 2},
     )
 
 
@@ -179,22 +184,44 @@ def _config_dict(**overrides) -> dict[str, object]:
     return config
 
 
-def test_raw_block_l2_adapter_config_default_io_engine():
-    config = RawBlockL2AdapterConfig.from_dict(_config_dict())
+def test_raw_block_forwards_setup_config_to_rust(monkeypatch):
+    config = RawBlockL2AdapterConfig.from_dict(
+        {
+            "type": "raw_block",
+            "device_path": "/tmp/raw-block",
+            "slot_bytes": 65536,
+            "shared": True,
+            "eviction": {"eviction_policy": "LRU"},
+            "persist_enabled": True,
+            "serde": {"type": "fp8"},
+            "num_workers": 3,
+            "per_op_workers": {"retrieve": 2},
+            "setup_config": {
+                "fdp_placement_ids": [1, 2],
+                "slot_bytes": 131072,
+                "future_rust_setting": {"enabled": True},
+            },
+        }
+    )
+    connector = MagicMock()
+    monkeypatch.setitem(
+        sys.modules,
+        "lmcache_rust_raw_block_io",
+        SimpleNamespace(RawBlockConnector=connector),
+    )
+    monkeypatch.setattr(RawBlockL2Adapter.__base__, "__init__", MagicMock())
 
-    assert config.io_engine == "posix"
+    RawBlockL2Adapter(config)
 
-
-@pytest.mark.parametrize("io_engine", ["posix", "io_uring"])
-def test_raw_block_l2_adapter_config_accepts_io_engine_values(io_engine):
-    config = RawBlockL2AdapterConfig.from_dict(_config_dict(io_engine=io_engine))
-
-    assert config.io_engine == io_engine
-
-
-def test_raw_block_l2_adapter_config_rejects_invalid_io_engine():
-    with pytest.raises(ValueError, match="io_engine"):
-        RawBlockL2AdapterConfig.from_dict(_config_dict(io_engine="uring"))
+    passed = connector.call_args.kwargs
+    assert json.loads(passed["setup_config"]) == {
+        "device_path": "/tmp/raw-block",
+        "slot_bytes": 131072,
+        "fdp_placement_ids": [1, 2],
+        "future_rust_setting": {"enabled": True},
+    }
+    assert passed["num_workers"] == 3
+    assert passed["per_op_workers"] == {"retrieve": 2}
 
 
 @requires_raw_block_ext
@@ -219,35 +246,6 @@ def test_raw_block_l2_adapter_buffered_iouring_accepts_unaligned_l1(tmp_path):
         raise
 
 
-@pytest.mark.parametrize("legacy_key", ["use_iouring", "use_uring"])
-def test_raw_block_l2_adapter_config_legacy_use_uring_maps_to_iouring(legacy_key):
-    config = RawBlockL2AdapterConfig.from_dict(_config_dict(**{legacy_key: True}))
-
-    assert config.io_engine == "io_uring"
-
-
-def test_raw_block_l2_adapter_config_explicit_io_engine_wins_over_legacy_flag():
-    config = RawBlockL2AdapterConfig.from_dict(
-        _config_dict(io_engine="posix", use_iouring=True)
-    )
-
-    assert config.io_engine == "posix"
-
-
-def test_raw_block_l2_adapter_config_validates_iouring_queue_depth():
-    with pytest.raises(ValueError, match="iouring_queue_depth"):
-        RawBlockL2AdapterConfig.from_dict(_config_dict(iouring_queue_depth=0))
-
-
-@pytest.mark.parametrize("block_align", [0, -1, 3, 4095])
-def test_raw_block_l2_adapter_config_rejects_non_power_of_2_block_align(
-    block_align: int,
-) -> None:
-    """from_dict rejects invalid block_align values."""
-    with pytest.raises(ValueError, match="block_align"):
-        RawBlockL2AdapterConfig.from_dict(_config_dict(block_align=block_align))
-
-
 def _run_store(adapter: L2AdapterInterface, keys, objects) -> bool:
     task_id = adapter.submit_store_task(keys, objects)
     assert _wait_event_fd(adapter.get_store_event_fd())
@@ -266,31 +264,6 @@ def _run_load(adapter: L2AdapterInterface, keys, objects):
     task_id = adapter.submit_load_task(keys, objects)
     assert _wait_event_fd(adapter.get_load_event_fd())
     return task_id, adapter.query_load_result(task_id)
-
-
-def test_raw_block_l2_adapter_config_parses_uring_flags():
-    cfg = RawBlockL2AdapterConfig.from_dict(
-        {
-            "type": "raw_block",
-            "device_path": "/tmp/raw-block-dev",
-            "slot_bytes": 64 * 1024,
-            "use_odirect": False,
-            "io_engine": "io_uring",
-        }
-    )
-
-    assert cfg.io_engine == "io_uring"
-    assert cfg.use_uring_cmd is False
-
-    with pytest.raises(ValueError, match="use_uring_cmd requires io_uring"):
-        RawBlockL2AdapterConfig.from_dict(
-            {
-                "type": "raw_block",
-                "device_path": "/tmp/raw-block-dev",
-                "slot_bytes": 64 * 1024,
-                "use_uring_cmd": True,
-            }
-        )
 
 
 @requires_raw_block_ext
@@ -376,7 +349,7 @@ def test_raw_block_l2_adapter_delete_respects_lock_until_unlock(tmp_path):
         assert not deleting.is_alive()
         hit = adapter.query_lookup_and_lock_result(task)
         assert hit is not None and hit.test(0)
-        assert adapter.get_usage().total_bytes_used == config.slot_bytes
+        assert adapter.get_usage().total_bytes_used == config.setup_config["slot_bytes"]
         adapter.submit_unlock([key])
         adapter.delete([key])
         assert not _run_lookup(adapter, [key])[1].test(0)
@@ -455,6 +428,8 @@ def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) ->
         device.truncate(8 * 1024 * 1024)
     config = _make_config(str(image))
     adapter = RawBlockL2Adapter(config)
+    slot_bytes = cast(int, config.setup_config["slot_bytes"])
+    meta_total_bytes = cast(int, config.setup_config["meta_total_bytes"])
     listener = _RecordingListener()
     adapter.register_listener(listener)
     keys = [
@@ -469,20 +444,20 @@ def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) ->
         try:
             resource.setrlimit(
                 resource.RLIMIT_FSIZE,
-                (config.meta_total_bytes + config.slot_bytes, hard),
+                (meta_total_bytes + slot_bytes, hard),
             )
             assert not _run_store(adapter, keys, objects)
         finally:
             resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
             signal.signal(signal.SIGXFSZ, old_handler)
-        assert adapter.get_usage().bytes_by_cache_salt == {"a": config.slot_bytes}
+        assert adapter.get_usage().bytes_by_cache_salt == {"a": slot_bytes}
         retry_id = adapter.submit_store_task(keys, objects)
         assert _wait_event_fd(adapter.get_store_event_fd())
         retry = adapter.pop_completed_store_tasks()[retry_id]
-        assert retry.is_successful() and retry.bytes_transferred() == config.slot_bytes
+        assert retry.is_successful() and retry.bytes_transferred() == slot_bytes
         assert adapter.get_usage().bytes_by_cache_salt == {
-            "a": config.slot_bytes,
-            "b": config.slot_bytes,
+            "a": slot_bytes,
+            "b": slot_bytes,
         }
         assert listener.stored == [[keys[0]], [keys[1]]]
     finally:
@@ -576,8 +551,9 @@ def test_raw_block_l2_adapter_recovery_seeds_usage_by_cache_salt():
         try:
             usage = adapter2.get_usage()
             assert usage.total_bytes_used == slot_bytes
-            assert usage.total_capacity_bytes == os.path.getsize(dev_path) - (
-                config.meta_total_bytes
+            assert (
+                usage.total_capacity_bytes
+                == os.path.getsize(dev_path) - (config.setup_config["meta_total_bytes"])
             )
             assert dict(usage.bytes_by_cache_salt) == {"u1": slot_bytes}
 
