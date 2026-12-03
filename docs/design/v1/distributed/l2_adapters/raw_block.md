@@ -135,7 +135,11 @@ after completion progress or exponential backoff from 1 to 100 ms. Permanent
 errors, or 30 seconds without submission or completion progress, stop new
 native I/O admission. `RawBlockCore.report_status()` then reports
 `is_healthy=False` and the terminal reason in `worker_error`. An ordinary
-per-request I/O error does not mark the worker as failed.
+per-request I/O error does not mark the worker as failed. On a confirmed NVMe
+unrecovered payload read, the core quarantines the physical slot until close,
+invalidates its owner and keeps successful sibling keys in the load bitmap.
+The prefetch controller combines available tiers and applies the request’s
+fetching policy. A full-attention prefix ends at the first missing chunk.
 
 An open adapter reports a known worker failure through its task results, not
 through a synchronous exception from `submit_*`. It allocates a task ID and
@@ -182,9 +186,11 @@ Rules:
 - optional verification on load
 - recovery by loading the latest durable checkpoint and rebuilding the in-memory
   index
-- POSIX recovery validates per-slot headers with an internal pool of 8 reader
-  threads. Both regular `io_uring` and `io_uring_cmd` batch header reads up to
-  `iouring_queue_depth`.
+- header recovery dispatches by the engine's `max_batch_size`. Engines with
+  `max_batch_size == 1` (such as posix) validate per-slot headers with an
+  internal pool of 8 reader threads, while engines with `max_batch_size > 1`
+  (such as io_uring including `io_uring_cmd`) read the same headers through the
+  shared batched path in `max_batch_size`-sized chunks.
 
 The on-device format is intentionally unchanged by the MP adapter work.
 
@@ -235,6 +241,12 @@ Important validation rules:
 - with `use_odirect=true`, raw-block I/O rejects offsets and total I/O lengths
   that are not aligned to `block_align`; misaligned write buffers use an
   aligned bounce buffer
+- with `io_engine="io_uring"` and `enable_zero_copy=true`, a payload that is
+  not a multiple of `block_align` (for example after AES-GCM serde) is
+  transferred straight from its L1 allocation when that allocation covers the
+  aligned length, which the L1 alignment rule above guarantees for L1 objects.
+  Writes zero the padding after the payload in place; objects without such
+  padding keep the bounce buffer
 
 ## Relationship to Non-MP Mode
 
