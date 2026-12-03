@@ -185,6 +185,34 @@ def test_partial_copy_keeps_binding_until_abort_despite_duplicate_store(
     assert module.store(conflicting, 1, blocks, b"producer")[1]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [{"model_name": "other"}, {"world_size": 4}, {"worker_id": None}],
+    ids=["model", "world-size", "no-worker"],
+)
+def test_bound_store_for_another_registration_rejects_before_reserving(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    change: dict[str, Any],
+) -> None:
+    module, _ = registration
+    module.register_kv_cache(*_payload())
+    events, _ = _event_module(world_size=2)
+    module.bind_store_events = events.bind_store
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 2, 1, range(256), start=0, end=256, request_id="other"
+    )
+    key = replace(
+        key,
+        event_bindings=(EventBinding(PROFILE, tuple(range(16)), None),),
+        **change,
+    )
+    last_seen = module.context_entries_snapshot()[1].last_seen
+    with pytest.raises(InvalidRequestError, match="does not match registration"):
+        module.store(key, 1, [list(range(16))], b"producer")
+    assert module.context_entries_snapshot()[1].last_seen == last_seen
+    cast(MagicMock, module.context).storage_manager.reserve_write.assert_not_called()
+
+
 @pytest.mark.parametrize("profile_id,block_size", [("", 16), ("v1", 0), ("v1", -1)])
 def test_profile_rejects_empty_identity_and_nonpositive_blocks(
     profile_id: str, block_size: int
