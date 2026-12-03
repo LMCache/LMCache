@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Authentication configuration shared by multiprocess request transports."""
+"""Authentication configuration shared by the multiprocess request transport."""
 
 # Standard
 from collections.abc import Sequence
