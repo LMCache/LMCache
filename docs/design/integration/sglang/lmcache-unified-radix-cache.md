@@ -167,7 +167,7 @@ sequenceDiagram
     M->>S: Register selected transfer context
     S-->>M: Establish handle or worker-driven context
     M->>M: Publish registered state and start heartbeat
-    M->>S: Periodic PING with instance ID
+    M->>S: Periodic registration probe with instance ID and registration RPC name
 ```
 
 SGLang constructs the connector after model warmup, CUDA graph capture, and
@@ -175,12 +175,15 @@ final KV sizing. Successful registration starts the heartbeat before any cache
 operation, keeping idle registered workers live even when no request arrives.
 Failed registration does not start a heartbeat. The MP server's registration
 grace period still covers interrupted registration/ACK exchanges.
-SGLang uses the shared MP `HeartbeatThread`: a
-failed probe clears the connector's local health state. Existing operation
+SGLang uses the shared MP `HeartbeatThread`. The probe checks the registration
+for the active transfer context. A reachable server can report a missing
+registration after a fast restart. The heartbeat clears local health before
+attempting recovery in that case. Older servers that advertise no registration
+probe capability use ordinary PING. Existing operation
 consensus propagates the resulting miss or failed transfer across TP/PP ranks,
-so health checking adds no extra collective to the request path. On the
-unhealthy-to-healthy edge, the recovery callback creates and registers a
-replacement transfer context before health is published. Replacing the context
+so health checking adds no extra collective to the request path. On recovery,
+the callback creates and registers a replacement transfer context before
+publishing health. Replacing the context
 is required for engine-driven mode because a restarted server exposes a new
 shared-memory/IPC context. Operations skipped while unhealthy return cache
 misses or failed placeholders, allowing SGLang to recompute the KV data.

@@ -29,7 +29,8 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheStoreOperation,
     SGLangKVComponentGroup,
 )
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, probe_kv_registration
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 
 if TYPE_CHECKING:
@@ -599,7 +600,7 @@ class UnifiedLMCacheMPConnector:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Start health checks once after registration or on cache I/O."""
+        """Start registration-aware health checks once after registration."""
         if self._heartbeat is not None:
             return
 
@@ -613,12 +614,28 @@ class UnifiedLMCacheMPConnector:
                 instance_id=self.instance_id,
                 name="sglang-lmcache-heartbeat",
             )
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.register_recover_callback(
                 self._reregister_kv_cache_after_recovery
             )
             heartbeat.register_healthy_callback(self._mark_healthy)
             self._heartbeat = heartbeat
             heartbeat.start()
+
+    def _probe_registration(self) -> bool | None:
+        """Probe the KV registration owned by the active transfer context."""
+        with self._transfer_ctx_lock:
+            registration_type = (
+                "register_kv_cache_engine_driven_context"
+                if isinstance(self._transfer_ctx, EngineDrivenTransferContext)
+                else "register_kv_cache"
+            )
+        return probe_kv_registration(
+            self._req_client,
+            self.instance_id,
+            registration_type,
+            self._heartbeat_interval,
+        )
 
     def _reregister_kv_cache_after_recovery(self) -> bool:
         """Re-register KV tensors and request a store progress reset."""

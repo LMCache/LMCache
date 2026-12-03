@@ -255,6 +255,11 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
       LMCache server for external lookup, retrieve, and store operations. The
       server independently manages its CPU and remote cache tiers.
 
+      A running SGLang worker can restore its KV registration after an
+      LMCache server restart. With a registration-aware server, the worker
+      detects a missing registration on its next successful heartbeat probe,
+      even when the server is already reachable again.
+
       **Test** -- open a new terminal and send two requests whose prompts
       share a prefix. Clear SGLang's local radix cache between them so the
       second request must retrieve the shared prefix from LMCache.

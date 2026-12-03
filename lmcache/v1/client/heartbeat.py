@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Callable
 import threading
+import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -12,6 +13,7 @@ from lmcache.v1.common.periodic_thread import (
     ThreadLevel,
     ThreadRunSummary,
 )
+from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -40,6 +42,55 @@ def send_ping(
     except Exception:
         logger.debug("LMCache heartbeat ping failed", exc_info=True)
         return False
+
+
+def probe_kv_registration(
+    req_client: RequestClient,
+    instance_id: int,
+    registration_type: str,
+    timeout: float,
+) -> bool | None:
+    """Refresh and check a worker's primary KV registration.
+
+    Args:
+        req_client: Request client for the worker's MP server.
+        instance_id: Worker identity used at registration.
+        registration_type: RPC name of the active registration.
+        timeout: Shared time budget in seconds for the probe and compatibility
+            checks.
+
+    Returns:
+        True for a present registration, or a healthy PING from a server
+        without the registration probe. False for a missing registration.
+        None when no usable probe result arrives within the deadline.
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        probe = req_client.ping_registered(instance_id, registration_type)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return probe.result(timeout=remaining)
+    except REQUEST_FAILURES:
+        logger.debug("Worker registration probe failed", exc_info=True)
+
+    if time.monotonic() >= deadline:
+        return None
+    try:
+        capabilities = req_client.get_experimental()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        features = capabilities.result(timeout=remaining)
+    except REQUEST_FAILURES:
+        logger.debug("Worker heartbeat capability check failed", exc_info=True)
+        return None
+    if "ping_registered" in features:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining > 0 and send_ping(req_client, remaining, instance_id):
+        return True
+    return None
 
 
 class HeartbeatThread(PeriodicThread):

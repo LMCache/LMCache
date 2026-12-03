@@ -2,13 +2,14 @@
 """Contract and CPU distributed tests for the unified SGLang MP connector."""
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 import threading
+import time
 import unittest
 
 # Third Party
@@ -27,6 +28,13 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
 )
+from lmcache.v1.client.async_engine_driven import AsyncEngineDrivenTransferContext
+from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    LMCacheDrivenTransferContext,
+    TransferContext,
+)
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import unpack_token_ids
@@ -34,6 +42,8 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ipc_key_to_object_keys,
 )
+from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.request_client import RequestClient
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -44,6 +54,7 @@ def _store_connector(
     *,
     revision: str | None = None,
     client: Mock | None = None,
+    transfer: Mock | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
@@ -61,9 +72,10 @@ def _store_connector(
     if client is None:
         client = Mock()
     client.get_chunk_size.return_value.result.return_value = 8
-    transfer = Mock()
-    transfer.submit_store.return_value.query.return_value = True
-    transfer.submit_store.return_value.result.return_value = True
+    if transfer is None:
+        transfer = Mock()
+        transfer.submit_store.return_value.query.return_value = True
+        transfer.submit_store.return_value.result.return_value = True
     heartbeat = Mock(stop_requested=False)
     with (
         patch.dict("sys.modules", {adapter_name: adapter_module}),
@@ -104,6 +116,140 @@ def _store_connector(
             yield connector, transfer, heartbeat
         finally:
             connector.close()
+
+
+@contextmanager
+def _real_heartbeat_connector(
+    *,
+    client: Mock,
+    create_transfer_context: Callable[..., Mock],
+    heartbeat_interval: float = 30.0,
+) -> Iterator[tuple[UnifiedLMCacheMPConnector, HeartbeatThread]]:
+    """Construct a connector with mocked transport and a real HeartbeatThread.
+
+    Args:
+        client: Mocked MP request client shared by the connector and heartbeat.
+        create_transfer_context: Factory returning mocked transfer contexts for
+            initial registration and subsequent recovery attempts.
+        heartbeat_interval: Heartbeat interval and probe timeout in seconds.
+
+    Yields:
+        Tuple of the initialized connector and its live ``HeartbeatThread``.
+    """
+    adapter = Mock()
+    adapter.resolve_registered_groups.return_value = [
+        SGLangKVComponentGroup(
+            "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
+        )
+    ]
+    adapter.is_mla_enabled.return_value = False
+    adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
+    adapter_module = ModuleType(adapter_name)
+    vars(adapter_module)["SGLangUnifiedKVAdapter"] = Mock(return_value=adapter)
+    config = SimpleNamespace(mp_host="127.0.0.1", mp_port=5555)
+    config.get_extra_config_value = lambda key, default: (
+        heartbeat_interval if key == "lmcache.mp.heartbeat_interval" else default
+    )
+    client.get_chunk_size.return_value.result.return_value = 8
+    heartbeats: list[HeartbeatThread] = []
+
+    def capture_heartbeat(
+        req_client: RequestClient,
+        health_event: threading.Event,
+        interval: float = 10.0,
+        instance_id: int | None = None,
+        *,
+        name: str = "lmcache-heartbeat",
+    ) -> HeartbeatThread:
+        heartbeat = HeartbeatThread(
+            req_client=req_client,
+            health_event=health_event,
+            interval=interval,
+            instance_id=instance_id,
+            name=name,
+        )
+        heartbeats.append(heartbeat)
+        return heartbeat
+
+    with (
+        patch.dict("sys.modules", {adapter_name: adapter_module}),
+        patch(
+            "lmcache.v1.client.client_config.load_mp_client_config",
+            return_value=config,
+        ),
+        patch(
+            "lmcache.v1.client.transport.factory.RequestClientFactory.create",
+            return_value=client,
+        ),
+        patch(
+            "lmcache.v1.client.worker_transfer.create_transfer_context",
+            side_effect=create_transfer_context,
+        ),
+        patch(
+            "lmcache.integration.sglang.unified_lmcache_mp_connector.HeartbeatThread",
+            side_effect=capture_heartbeat,
+        ),
+    ):
+        connector = UnifiedLMCacheMPConnector(
+            config_file=None,
+            model_config=SimpleNamespace(model_path="test-model", revision=None),
+            tp_size=1,
+            tp_rank=0,
+            tp_group=None,
+            pp_size=1,
+            pp_rank=0,
+            pp_group=None,
+            page_size=4,
+            token_to_kv_pool_allocator=Mock(),
+            req_to_token_pool=Mock(),
+            tree_components=(),
+            mamba_component=None,
+            sliding_window_size=None,
+        )
+        try:
+            assert len(heartbeats) == 1
+            yield connector, heartbeats[0]
+        finally:
+            connector.close()
+
+
+def _wait_for_heartbeat_runs(
+    heartbeat: HeartbeatThread, target_runs: int, timeout: float = 5.0
+) -> None:
+    """Wait until ``heartbeat`` finishes at least ``target_runs`` cycles.
+
+    Args:
+        heartbeat: Running heartbeat thread to observe.
+        target_runs: Minimum completed execution count.
+        timeout: Maximum seconds to wait before failing the test.
+
+    Raises:
+        AssertionError: If ``target_runs`` is not reached before ``timeout``.
+    """
+    deadline = time.monotonic() + timeout
+    while heartbeat.total_runs < target_runs and time.monotonic() < deadline:
+        time.sleep(0.002)
+    assert heartbeat.total_runs >= target_runs, (
+        f"HeartbeatThread completed {heartbeat.total_runs} runs; "
+        f"expected at least {target_runs}"
+    )
+
+
+def _make_transfer_context_mock(
+    context_cls: type[TransferContext] = LMCacheDrivenTransferContext,
+) -> Mock:
+    """Build a mocked transfer context with immediately ready store/unregister RPCs.
+
+    Args:
+        context_cls: Transfer context class to mirror via ``Mock(spec=...)``.
+
+    Returns:
+        Mock instance matching ``isinstance(..., context_cls)``.
+    """
+    ctx = Mock(spec=context_cls)
+    ctx.submit_store.return_value = _ResultFuture(True, True)
+    ctx.unregister.return_value = _ResultFuture(True, None)
+    return ctx
 
 
 def _submit_store(
@@ -390,6 +536,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             interval=2.5,
             instance_id=17,
             name="sglang-lmcache-heartbeat",
+        )
+        heartbeat.register_probe_callback.assert_called_once_with(
+            connector._probe_registration
         )
         heartbeat.register_recover_callback.assert_called_once_with(
             connector._reregister_kv_cache_after_recovery
@@ -1541,6 +1690,264 @@ class TestSGLangStoreRetry(unittest.TestCase):
 
 class TestSGLangRecovery:
     """Exercise coordinated recovery through the public connector API."""
+
+    @pytest.mark.parametrize(
+        ("context_cls", "expected_registration"),
+        [
+            (LMCacheDrivenTransferContext, "register_kv_cache"),
+            (
+                EngineDrivenTransferContext,
+                "register_kv_cache_engine_driven_context",
+            ),
+            (
+                AsyncEngineDrivenTransferContext,
+                "register_kv_cache_engine_driven_context",
+            ),
+        ],
+    )
+    def test_probe_selects_registration_type_for_transfer_context(
+        self,
+        context_cls: type[TransferContext],
+        expected_registration: str,
+    ) -> None:
+        """Probe queries the server registration matching the active context."""
+        client = Mock()
+        client.ping_registered.return_value = _ResultFuture(True, True)
+        transfer = _make_transfer_context_mock(context_cls)
+
+        with _store_connector(client=client, transfer=transfer) as (
+            connector,
+            _,
+            heartbeat,
+        ):
+            probe = heartbeat.register_probe_callback.call_args.args[0]
+            assert probe() is True
+            client.ping_registered.assert_called_once_with(
+                connector.instance_id, expected_registration
+            )
+            client.get_experimental.assert_not_called()
+            client.ping.assert_not_called()
+
+    def test_heartbeat_recovers_missing_registration_while_ping_succeeds(self) -> None:
+        """Real HeartbeatThread re-registers KV cache when ping_registered is False."""
+        registered_on_server = threading.Event()
+        registered_on_server.set()
+        client = Mock()
+        client.ping.return_value = _ResultFuture(True, True)
+        client.end_session.return_value = _ResultFuture(True, None)
+        client.ping_registered.side_effect = lambda *_args: _ResultFuture(
+            True, registered_on_server.is_set()
+        )
+        initial_ctx = _make_transfer_context_mock(LMCacheDrivenTransferContext)
+        replacement_ctx = _make_transfer_context_mock(LMCacheDrivenTransferContext)
+        create_instance_ids: list[int] = []
+        health_during_recovery: list[bool] = []
+        contexts = iter((initial_ctx, replacement_ctx))
+
+        def create_ctx(
+            _kv_caches: dict[str, torch.Tensor],
+            *,
+            instance_id: int,
+            req_client: RequestClient,
+            mode: str | None,
+        ) -> Mock:
+            del req_client, mode
+            create_instance_ids.append(instance_id)
+            return next(contexts)
+
+        with _real_heartbeat_connector(
+            client=client, create_transfer_context=create_ctx
+        ) as (connector, heartbeat):
+
+            def register_replacement(*_args: object, **_kwargs: object) -> None:
+                health_during_recovery.append(connector.is_healthy)
+                registered_on_server.set()
+
+            replacement_ctx.register.side_effect = register_replacement
+
+            _wait_for_heartbeat_runs(heartbeat, 1)
+            assert connector.is_healthy
+            first = _submit_store(connector, 8)
+            assert connector.complete_store(first)
+            assert connector.get_store_start("request", 16) == 8
+
+            # Ordinary PING still succeeds when registration disappears on the server.
+            assert client.ping(connector.instance_id).result() is True
+            client.ping.reset_mock()
+            registered_on_server.clear()
+            heartbeat.wake()
+            _wait_for_heartbeat_runs(heartbeat, 2)
+
+            assert connector.is_healthy
+            assert health_during_recovery == [False]
+            assert create_instance_ids == [connector.instance_id, connector.instance_id]
+            replacement_ctx.register.assert_called_once()
+            initial_ctx.close.assert_called_once_with()
+            client.ping.assert_not_called()
+
+            # Readiness sync clears stale store progress and routes stores to
+            # the replacement transfer context.
+            assert connector.get_store_start("request", 16) == 8
+            assert connector.ready_prefix_count([]) == 0
+            assert connector.get_store_start("request", 16) == 0
+            retried = _submit_store(connector, 8)
+            assert (retried.start, retried.end) == (0, 8)
+            assert connector.complete_store(retried)
+            assert initial_ctx.submit_store.call_count == 1
+            assert replacement_ctx.submit_store.call_count == 1
+
+    def test_failed_reregistration_degrades_until_retry_succeeds(self) -> None:
+        """Failed re-registration keeps health False and degrades I/O until retry."""
+        registered_on_server = threading.Event()
+        registered_on_server.set()
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.end_session.return_value = _ResultFuture(True, None)
+        client.ping_registered.side_effect = lambda *_args: _ResultFuture(
+            True, registered_on_server.is_set()
+        )
+        initial_ctx = _make_transfer_context_mock(LMCacheDrivenTransferContext)
+        failing_ctx = _make_transfer_context_mock(LMCacheDrivenTransferContext)
+        failing_ctx.register.side_effect = RuntimeError("server still starting")
+        replacement_ctx = _make_transfer_context_mock(LMCacheDrivenTransferContext)
+        create_instance_ids: list[int] = []
+        health_during_retry: list[bool] = []
+        contexts = iter((initial_ctx, failing_ctx, replacement_ctx))
+
+        def create_ctx(
+            _kv_caches: dict[str, torch.Tensor],
+            *,
+            instance_id: int,
+            req_client: RequestClient,
+            mode: str | None,
+        ) -> Mock:
+            del req_client, mode
+            create_instance_ids.append(instance_id)
+            return next(contexts)
+
+        with _real_heartbeat_connector(
+            client=client, create_transfer_context=create_ctx
+        ) as (connector, heartbeat):
+
+            def register_replacement(*_args: object, **_kwargs: object) -> None:
+                health_during_retry.append(connector.is_healthy)
+                registered_on_server.set()
+
+            replacement_ctx.register.side_effect = register_replacement
+
+            _wait_for_heartbeat_runs(heartbeat, 1)
+            first = _submit_store(connector, 8)
+            assert connector.complete_store(first)
+            assert connector.get_store_start("request", 16) == 8
+
+            # First recovery attempt fails: connector stays unhealthy and
+            # degrades lookup/store without submitting to the server.
+            registered_on_server.clear()
+            heartbeat.wake()
+            _wait_for_heartbeat_runs(heartbeat, 2)
+
+            assert not connector.is_healthy
+            failing_ctx.register.assert_called_once()
+            failing_ctx.unregister.assert_called_once_with()
+            failing_ctx.close.assert_called_once_with()
+            initial_ctx.close.assert_not_called()
+
+            degraded_lookup = connector.submit_lookup(
+                "degraded-req",
+                list(range(8)),
+                local_hit_tokens=0,
+                cache_salt="",
+            )
+            assert degraded_lookup.total_hit_tokens == 0
+            client.lookup.assert_not_called()
+            degraded_store = connector.submit_store(
+                "degraded-req",
+                list(range(8)),
+                torch.arange(4, 12),
+                device_indices_start=0,
+                cache_salt="",
+            )
+            assert degraded_store is None
+            assert initial_ctx.submit_store.call_count == 1
+            assert connector.ready_prefix_count([]) == 0
+            assert connector.get_store_start("request", 16) == 8
+
+            # Subsequent heartbeat retry succeeds, restores health, and resets
+            # store progress.
+            heartbeat.wake()
+            _wait_for_heartbeat_runs(heartbeat, 3)
+
+            assert connector.is_healthy
+            assert health_during_retry == [False]
+            assert create_instance_ids == [connector.instance_id] * 3
+            replacement_ctx.register.assert_called_once()
+            initial_ctx.close.assert_called_once_with()
+            assert connector.ready_prefix_count([]) == 0
+            assert connector.get_store_start("request", 16) == 0
+
+            connector.submit_lookup(
+                "resumed-req",
+                list(range(8)),
+                local_hit_tokens=0,
+                cache_salt="",
+            )
+            client.lookup.assert_called_once()
+            resumed_store = _submit_store(connector, 8)
+            assert (resumed_store.start, resumed_store.end) == (0, 8)
+            assert connector.complete_store(resumed_store)
+            assert replacement_ctx.submit_store.call_count == 1
+            assert initial_ctx.submit_store.call_count == 1
+
+    def test_legacy_server_probe_falls_back_to_ping_without_reregistering(
+        self,
+    ) -> None:
+        """Legacy servers without ping_registered stay healthy via PING fallback."""
+        direct_client = Mock()
+        direct_client.ping_registered.return_value.result.side_effect = MPRequestError(
+            "UNIMPLEMENTED", "ping_registered is not implemented"
+        )
+        direct_client.get_experimental.return_value = _ResultFuture(True, [])
+        direct_client.ping.return_value = _ResultFuture(True, True)
+        with _store_connector(
+            client=direct_client,
+            transfer=_make_transfer_context_mock(LMCacheDrivenTransferContext),
+        ) as (connector, _, mock_heartbeat):
+            probe = mock_heartbeat.register_probe_callback.call_args.args[0]
+            assert probe() is True
+            direct_client.ping_registered.assert_called_once_with(
+                connector.instance_id, "register_kv_cache"
+            )
+            direct_client.get_experimental.assert_called_once_with()
+            direct_client.ping.assert_called_once_with(connector.instance_id)
+
+        live_client = Mock()
+        live_client.ping_registered.return_value.result.side_effect = MPRequestError(
+            "UNIMPLEMENTED", "ping_registered is not implemented"
+        )
+        live_client.get_experimental.return_value = _ResultFuture(True, [])
+        live_client.ping.return_value = _ResultFuture(True, True)
+        initial_ctx = _make_transfer_context_mock(LMCacheDrivenTransferContext)
+        create_calls = 0
+
+        def create_ctx(*_args: object, **_kwargs: object) -> Mock:
+            nonlocal create_calls
+            create_calls += 1
+            return initial_ctx
+
+        with _real_heartbeat_connector(
+            client=live_client, create_transfer_context=create_ctx
+        ) as (connector, live_heartbeat):
+            _wait_for_heartbeat_runs(live_heartbeat, 1)
+
+            assert connector.is_healthy
+            assert create_calls == 1
+            initial_ctx.register.assert_called_once()
+            initial_ctx.close.assert_not_called()
+            live_client.ping_registered.assert_called_once_with(
+                connector.instance_id, "register_kv_cache"
+            )
+            live_client.get_experimental.assert_called_once_with()
+            live_client.ping.assert_called_once_with(connector.instance_id)
 
     def test_recovery_preserves_a_prepared_store_range(self) -> None:
         """A heartbeat between planning and submission cannot invalidate its indices."""

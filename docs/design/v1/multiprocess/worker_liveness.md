@@ -157,13 +157,13 @@ Each adapter starts
 its heartbeat healthy, so initial work is not gated.
 A live worker then pings every interval, refreshing its server-side `last_seen`,
 so it is never reaped while alive. The recover callback re-registers after an
-outage or, for vLLM, a missing registration (Section 6.2). vLLM and SGLang report
-or return failed placeholders for cache work dropped while unhealthy, so their schedulers can
-recompute instead of hanging.
+outage or, for vLLM and SGLang, a missing registration (Section 6.2).
+vLLM and SGLang report or return failed placeholders for cache work dropped
+while unhealthy so their schedulers can recompute.
 
 ### 6.2 Recovery after a reap
 
-vLLM workers use `ping_registered(instance_id, registration_type)` after
+vLLM and SGLang workers use `ping_registered(instance_id, registration_type)` after
 registration. It refreshes the same liveness targets as PING, but reports
 whether the selected primary KV registration exists. Transfer-module factories
 contribute registration RPC names and owners through `ModuleBuildContext`.
@@ -176,9 +176,10 @@ other adapters keep their existing behavior.
 | `False` | Server answered but registration is missing. Clear health, then recover. |
 | No response / RPC failure | Keep health cleared and retry on a later heartbeat. |
 
-Recovery reuses the existing chunk-size check and ACK-before-publish context
+Recovery reuses each integration's existing ACK-before-publish context
 replacement. Failure leaves the worker unhealthy and retries on the next
-reachable probe. During sleep, the worker uses ordinary PING and recovery
+reachable probe. vLLM also reuses its chunk-size check. During vLLM sleep,
+the worker uses ordinary PING and recovery
 respects `unregister_kv_caches()` until `restore_kv_caches()` re-backs the KV.
 The primary probe does not detect independent loss of optional QStore state.
 After a registration probe RPC failure, the worker checks `get_experimental`.
