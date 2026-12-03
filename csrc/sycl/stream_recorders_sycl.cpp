@@ -32,10 +32,14 @@ double wall_clock_time() {
   return std::chrono::duration<double>(since_epoch).count();
 }
 
-bool marker_complete(const sycl::event& marker) {
+enum class MarkerState { kRunning, kComplete, kQueryFailed };
+
+MarkerState marker_state(const sycl::event& marker) {
   try {
     return marker.get_info<sycl::info::event::command_execution_status>() ==
-           sycl::info::event_command_status::complete;
+                   sycl::info::event_command_status::complete
+               ? MarkerState::kComplete
+               : MarkerState::kRunning;
   } catch (const sycl::exception& exception) {
     // Keep the record pending and retry on the next drain. Releasing it
     // would run its handler (commit a write, release a read lock) while
@@ -43,7 +47,7 @@ bool marker_complete(const sycl::event& marker) {
     // leaks its record instead.
     TORCH_WARN_ONCE("stream recorder could not query a queue marker (",
                     exception.what(), "); keeping its record pending");
-    return false;
+    return MarkerState::kQueryFailed;
   }
 }
 
@@ -60,7 +64,9 @@ class OrderedRecords {
     pending_.emplace_back(std::move(marker), std::move(item));
   }
 
-  // Returns how many records are still waiting.
+  // Returns how many records are still waiting on a marker that answered.
+  // Records whose marker query failed are left for the drains to retry, so
+  // they do not keep the timestamp thread polling.
   template <typename OnReady>
   size_t release_ready(OnReady on_ready) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -80,16 +86,21 @@ class OrderedRecords {
   template <typename OnReady>
   size_t release_ready_locked(OnReady& on_ready) {
     std::vector<std::pair<sycl::event, T>> waiting;
+    size_t running = 0;
     for (auto& entry : pending_) {
-      if (marker_complete(entry.first)) {
+      MarkerState state = marker_state(entry.first);
+      if (state == MarkerState::kComplete) {
         on_ready(entry.second);
         ready_.push_back(std::move(entry.second));
-      } else {
-        waiting.push_back(std::move(entry));
+        continue;
       }
+      if (state == MarkerState::kRunning) {
+        ++running;
+      }
+      waiting.push_back(std::move(entry));
     }
     pending_.swap(waiting);
-    return pending_.size();
+    return running;
   }
 
   std::mutex mutex_;
@@ -117,8 +128,8 @@ void leave_completion(PendingCompletion&) {}
 
 // Observability events carry the time their queue position was reached.
 // Drains run every ~100 ms, so a thread polls the markers while event
-// records are pending. Completions need no timestamp and are released by
-// their drain, which runs every few milliseconds.
+// records wait on a running marker. Completions need no timestamp and are
+// released by their drain, which runs every few milliseconds.
 class EventStamper {
  public:
   void wake() {
