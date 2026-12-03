@@ -34,8 +34,8 @@ LMCACHE_REQUEST_TRANSPORT=grpc \
 .buildkite/k3_tests/multiprocess/run.sh long_doc_qa
 ```
 
-Local and CI workloads use `grpc` and connect to a gRPC listener. Setting
-`LMCACHE_REQUEST_TRANSPORT=zmq` is rejected before workload setup.
+Local and CI workloads use `grpc` and connect to a gRPC listener. Any other
+`LMCACHE_REQUEST_TRANSPORT` value is rejected before workload setup.
 
 ## vLLM sleep mode
 

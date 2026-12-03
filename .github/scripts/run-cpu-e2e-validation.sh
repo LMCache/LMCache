@@ -17,7 +17,7 @@ VLLM_LOG="${VLLM_LOG_FILE:-/tmp/build_${BUILD_ID}_vllm_cpu_validation.log}"
 LMCACHE_PID=""
 VLLM_PID=""
 LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
-LMCACHE_REQUEST_PORT="${LMCACHE_REQUEST_PORT:-${LMCACHE_ZMQ_PORT:-5555}}"
+LMCACHE_REQUEST_PORT="${LMCACHE_REQUEST_PORT:-5555}"
 LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 VLLM_PORT="${VLLM_PORT:-8000}"
 LMCACHE_L1_SIZE_GB="${LMCACHE_L1_SIZE_GB:-1}"
@@ -945,7 +945,7 @@ echo "✅ All phases passed (Phase 1 + 2 + 3)"
 echo "=========================================="
 
 # Make sure lmcache/vllm processes started in this run are reaped so
-# the next CI step does not collide on their default ZMQ/HTTP ports.
+# the next CI step does not collide on their default request/HTTP ports.
 cleanup_processes
 
 # Upload artifacts BEFORE deleting the workspace

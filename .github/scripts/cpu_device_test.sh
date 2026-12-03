@@ -34,9 +34,9 @@ BENCH_TRANSFER_MODE="${LMCACHE_BENCH_TRANSFER_MODE:-engine_driven}"
 E2E_TRANSPORT_MODE="${LMCACHE_E2E_TRANSPORT_MODE:-engine_driven}"
 E2E_DATA_MODE="${LMCACHE_E2E_DATA_MODE:-shm}"
 HTTP_PORT_BENCH="${LMCACHE_HTTP_PORT_BENCH:-18080}"
-REQUEST_PORT_BENCH="${LMCACHE_REQUEST_PORT_BENCH:-${LMCACHE_ZMQ_PORT_BENCH:-15555}}"
+REQUEST_PORT_BENCH="${LMCACHE_REQUEST_PORT_BENCH:-15555}"
 HTTP_PORT_E2E="${LMCACHE_HTTP_PORT_E2E:-18081}"
-REQUEST_PORT_E2E="${LMCACHE_REQUEST_PORT_E2E:-${LMCACHE_ZMQ_PORT_E2E:-15557}}"
+REQUEST_PORT_E2E="${LMCACHE_REQUEST_PORT_E2E:-15557}"
 VLLM_PORT_E2E="${VLLM_PORT_E2E:-18000}"
 REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 
@@ -86,7 +86,7 @@ echo "    Request transport: ${REQUEST_TRANSPORT}"
 echo "    Ports: bench=${HTTP_PORT_BENCH}/${REQUEST_PORT_BENCH}, e2e=${HTTP_PORT_E2E}/${REQUEST_PORT_E2E}/${VLLM_PORT_E2E}"
 
 # Reap any LMCache/vLLM children started by this run on exit so the
-# next workflow step does not collide on default ZMQ/HTTP ports.
+# next workflow step does not collide on default request/HTTP ports.
 cleanup_processes_safe() {
     local rc=$?
     set +e
