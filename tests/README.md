@@ -8,6 +8,7 @@ Top-level test areas:
 
 - `tests/cli/`: tests for CLI commands and user-facing CLI behavior.
 - `tests/lmcache_frontend/`: frontend integration tests.
+- `tests/lmcache_native/`: tests for the `lmcache.lmcache_native` Python bindings. C++-only tests are in `tests/native/`.
 - `tests/native/`: native C++ tests that build without the Python extension; `tests/native/storage_backends/hf3fs/run_tests.py` runs the HF3FS connector against an SDK double.
 - `tests/sdk/`: SDK-level tests.
 - `tests/tools/`: utility/tooling tests.

@@ -69,8 +69,8 @@ kv_format/
   connectors. Kernel-relevant facts are mirrored in `csrc/engine_kv_format.h`;
   facts read only by Python call sites (e.g. `is_single_kv`,
   `requires_blocked_scale_repacking`, `supports_dim0_padding`) are not.
-  `tests/v1/common/kv_format/test_kv_format_classification.py` pins the facts and
-  enforces the structural partition. `supports_dim0_padding` is an explicit
+  `tests/v1/common/kv_format/test_kv_format_classification.py` pins the facts
+  and enforces the structural partition. `supports_dim0_padding` is an explicit
   opt-in, not a shape derivation: dim-0 is the per-block axis and `stride(0)`
   stays addressable even when it exceeds the tight per-block payload.
   `NL_X_NB_TWO_BS_NH_HS` is intentionally absent until such a layout is
