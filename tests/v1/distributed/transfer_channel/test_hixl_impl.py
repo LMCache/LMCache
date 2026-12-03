@@ -438,6 +438,38 @@ def test_failed_connect_does_not_cache_connection(
     assert client.query_status(client.submit_read(_LOCAL, _REMOTE)).is_finished()
 
 
+def test_handshake_reports_connect_failure_and_allows_retry(
+    context: HixlTransferChannelContext,
+    native_sdk: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed reverse Connect must reply and leave the listener usable."""
+    monkeypatch.setattr(hixl_impl, "_HANDSHAKE_TIMEOUT_MS", 2000)
+    monkeypatch.setenv("LMCACHE_HIXL_ENGINE_ID", _PEER.engine_id)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        peer_url = f"127.0.0.1:{listener.getsockname()[1]}"
+    peer = HixlTransferChannelContext(
+        L1MemoryDesc(ptr=0x20000, size=4096, align_bytes=256), peer_url, peer_url
+    )
+    try:
+        native_sdk.engine.connect.side_effect = [103901, 0, 0]
+        server_url = context.metadata.advertise_url
+        with pytest.raises(RuntimeError, match="HIXL Connect failed") as error:
+            peer.get_transfer_channel_client(server_url)
+        assert server_url in str(error.value)
+        assert context.get_num_connected_clients() == 0
+        assert peer.get_num_connected_clients() == 0
+
+        client = peer.get_transfer_channel_client(server_url)
+        assert context.get_num_connected_clients() == 1
+        assert peer.get_num_connected_clients() == 1
+        task = client.submit_read(_LOCAL, _REMOTE)
+        assert client.query_status(task).succeeded_mask == [True, True]
+    finally:
+        peer.close()
+
+
 def test_failed_submission_allows_later_submission_and_query(
     client: HixlTransferChannelClient, native_sdk: SimpleNamespace
 ) -> None:
