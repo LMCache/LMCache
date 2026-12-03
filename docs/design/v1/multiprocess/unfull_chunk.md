@@ -123,7 +123,7 @@ Server:
 | `common.group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). New keyword `ring_group_ids`: with `include_unfull_chunk`, those scratch groups keep all their blocks (a ring's one block); other scratch groups stay empty. |
 | `KVLayerGroupsManager` | New argument `per_request_ring_hints` and property `per_request_ring_groups` (`PerRequestRingGroup`: engine group, layer tensors, `page_bytes`). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
-| `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `get_unfull_chunk_ring_groups`, `trim_and_stage_unfull_chunk_block_ids`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`. The CUDA copy kernel is **unchanged**. |
+| `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_and_stage_unfull_chunk_block_ids`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`. The CUDA copy kernel is **unchanged**. |
 | `MP_LOOKUP_PREFETCH_END` event | New fields `unfull_chunk_boundary`, `unfull_chunk_probes` (tail lengths checked). |
 
 vLLM integration:
@@ -294,6 +294,7 @@ vLLM allocates:
 | vLLM already holds `P - 1` tokens | `0` (load nothing, as before #6751) | none; FREE_LOOKUP_LOCKS with `end = P` frees every lock, the tail's included |
 | A windowed group: sliding window, chunked local or Mamba (`is_windowed_group`) | `P - 1`, the same condition under which vLLM's Offloading connector subtracts one | `[start, P)`; if token `P - 1` starts a block in some group (`(P - 1) % T == 0`), only the full chunks `[start, kC)` and the tail's lock is released |
 | SWA bounded replay (DeepSeek-V4.1) | the last chunk boundary below `P` | `[start, kC)`, `[kC, P)` released |
+| A per-request ring model (`lmcache.mp.save_unfull_chunk`) whose hit ends on the grid `g` | the last chunk boundary below `P` | `[start, kC)`, `[kC, P)` released; a hit off the grid takes the rows above, with the exact tail's ring (see [Per-request ring](#per-request-ring)) |
 
 Why windowed groups keep `P - 1`: with `P` reported, vLLM's
 `SlidingWindowManager` null-pads every block below token `P - W + 1`, then
@@ -393,13 +394,19 @@ r = 2, exact tail B = P = 301
 ```
 
 - **Which tails carry it**: only a tail ending off the prefix-cache grid
-  `g`, i.e. an exact tail with `B % g != 0`. vLLM requires `g` to be a
-  multiple of every compression ratio, so a grid boundary closes every
-  group and a grid tail needs no ring. The tail key hashes its token count,
-  so the layout is a function of `B` and a key never has two layouts. On
-  DeepSeek-V4.1-Flash (3 ring layers × 32 KB) the ring would add about 21%
-  to every tail object under SWA bounded replay (it rides with the
-  compressed and indexer caches there), all of it unread on grid tails.
+  `g` (`B % g != 0`), which only an exact tail does. A tail is resumed at
+  `B` by a longer prompt, which finds only grid tails; vLLM requires `g` to
+  be a multiple of every compression ratio, so there every group is closed.
+  A prompt of exactly `B` tokens resumes at `B - 1`, since vLLM recomputes
+  the last prompt token, and that token's group is open again. An exact
+  tail's ring holds the rows of that group. A tail on the grid may instead
+  come from a longer prefill whose ring has moved on, so it carries none,
+  and a full-prompt hit ending on the grid falls back to the last chunk
+  below `P` (see [Full-prompt hit](#full-prompt-hit)). The tail key hashes
+  its token count, so the layout is a function of `B` and a key never has
+  two layouts. On DeepSeek-V4.1-Flash (3 ring layers × 32 KB) the ring
+  adds about 21% to a tail object under SWA bounded replay (it rides with
+  the compressed and indexer caches there).
 - **Layout**: object group 0's tail object appends one
   `(1, layers, 1, page_bytes)` byte region per ring group, after the lead
   regions, so the object stages at the start of the staging buffer. A

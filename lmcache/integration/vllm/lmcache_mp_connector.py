@@ -1607,8 +1607,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # A full-prompt hit reports every token, unless vLLM would then not
         # allocate or not keep a block the hit needs.
         if ret == len(request.all_token_ids):
-            if self._prefix_replay_tokens > 0:
-                # SWA bounded replay floors the hit to a block, so give back a chunk.
+            if self._prefix_replay_tokens > 0 or (
+                self._ring_group_ids and ret % self._unfull_chunk_grid == 0
+            ):
+                # SWA bounded replay floors the hit to a block, so give back a
+                # chunk. So does a ring model's hit ending on the grid: it
+                # brings no ring, and recomputing token P - 1 reopens the
+                # compression group P closed.
                 chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
                 aligned = max(0, (ret - 1) // chunk * chunk)
                 if aligned < ret:
