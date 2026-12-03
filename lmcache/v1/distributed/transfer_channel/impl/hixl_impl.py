@@ -52,6 +52,7 @@ logger = init_logger(__name__)
 _ENV_PREFIX = "LMCACHE_HIXL_"
 _HANDSHAKE_TIMEOUT_MS = 60_000
 _DISCONNECT_TIMEOUT_MS = 1000
+_HIXL_NOT_CONNECTED = 103902
 _INT32_MAX = (1 << 31) - 1
 _UINT32_MAX = (1 << 32) - 1
 _UINTPTR_MAX = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
@@ -537,8 +538,7 @@ class HixlTransferChannelServer(TransferChannelServer):
     def _handle_msg(self, req: HandshakeMsg) -> HandshakeMsg:
         """Create and register the peer Client before returning local metadata."""
         if isinstance(req, InitReq):
-            client = self._ctx.create_client(req.metadata)
-            self._ctx.register_client(req.metadata.advertise_url, client)
+            self._ctx.admit_peer(req.metadata)
             return InitResp(self._ctx.metadata)
         raise ValueError(f"Unexpected handshake message: {type(req)}")
 
@@ -573,17 +573,16 @@ class HixlTransferChannelContext(TransferChannelContext):
         _parse_channel_url(listen_url)
         _parse_channel_url(advertise_url)
         self._l1_memory_desc = l1_memory_desc
-        # Serialize peer admission and native cleanup, not submissions/queries.
+        # Serialize peer admission, removal and cleanup. Client task locks own I/O.
         self._engine_lock = Lock()
         # Only a successfully initialized Engine is published here.
         self._engine: Hixl | None = None
         self._mem_handle: int | None = None
-        # Successful Connect metadata, retained for reuse and shutdown, not health.
+        # A connection without a registered Client still needs cleanup.
         self._connections: dict[str, HixlChannelMetadata] = {}
         self.zmq_context = zmq.Context.instance()
-        self._clients_lock = Lock()
         self._clients: dict[str, HixlTransferChannelClient] = {}
-        self._closed = False  # Admission flag protected by _clients_lock.
+        self._closed = False
         self._server: HixlTransferChannelServer | None = None
 
         try:
@@ -660,7 +659,7 @@ class HixlTransferChannelContext(TransferChannelContext):
         Raises:
             RuntimeError: The Context is closed or the Server is unavailable.
         """
-        with self._clients_lock:
+        with self._engine_lock:
             if self._closed or self._server is None:
                 raise RuntimeError("HIXL metadata server is not available")
             return self._server
@@ -683,99 +682,103 @@ class HixlTransferChannelContext(TransferChannelContext):
             HixlError: Native Connect fails.
             zmq.ZMQError: The handshake transport fails.
         """
-        with self._clients_lock:
+        with self._engine_lock:
             if self._closed:
                 raise RuntimeError("HIXL Context is closed")
-            client = self._clients.get(peer_advertise_url)
+            client = self._clients.get(peer_advertise_url.removeprefix("tcp://"))
             if client is not None:
                 return client
 
-        client = self._connect(peer_advertise_url)
-        return self.register_client(peer_advertise_url, client)
+        return self._connect(peer_advertise_url)
 
-    def create_client(self, metadata: HixlChannelMetadata) -> HixlTransferChannelClient:
-        """Create a Client, establishing or reusing the peer connection.
+    def admit_peer(self, metadata: HixlChannelMetadata) -> HixlTransferChannelClient:
+        """Connect and register a peer atomically, or reuse the registered Client.
 
         Args:
             metadata: Peer identity and registered Host range.
 
         Returns:
-            A new Client to pass to register_client.
+            The registered Client for this peer.
 
         Raises:
             ValueError: Metadata is invalid or conflicts with a known peer.
-            RuntimeError: The Context is closed or Client setup fails.
+            RuntimeError: The Context is closed, peer cleanup is pending,
+                or Client setup fails.
             HixlError: Native Connect fails.
         """
         _validate_metadata(metadata)
-        with self._clients_lock:
-            if self._closed:
+        key = metadata.advertise_url.removeprefix("tcp://")
+        with self._engine_lock:
+            engine = self._engine
+            if self._closed or engine is None:
                 raise RuntimeError("HIXL Context is closed")
-        peer_metadata = self._ensure_connection(metadata)
-        return HixlTransferChannelClient(self, peer_metadata)
+            for peer in self._connections.values():
+                if (
+                    peer.engine_id == metadata.engine_id
+                    or peer.advertise_url.removeprefix("tcp://") == key
+                ):
+                    if peer != metadata:
+                        raise ValueError("Conflicting HIXL peer metadata")
+                    existing = self._clients.get(key)
+                    if existing is None:
+                        raise RuntimeError(f"HIXL peer cleanup is pending for {key}")
+                    return existing
 
-    def register_client(
-        self, key: str, client: HixlTransferChannelClient
-    ) -> HixlTransferChannelClient:
-        """Register a Client, closing redundant duplicates.
-
-        Args:
-            key: Peer advertise URL used for lookup and removal.
-            client: Candidate from this Context's create_client method.
-
-        Returns:
-            The existing Client for key, or the newly registered candidate.
-
-        Raises:
-            RuntimeError: The Context is closing or closed; the candidate is
-                closed without being registered.
-        """
-        with self._clients_lock:
-            if self._closed:
-                existing = None
-            else:
-                existing = self._clients.get(key)
-                if existing is None:
-                    self._clients[key] = client
-                    return client
-                if existing is client:
-                    return client
-
-        if existing is None:
-            client.close()
-            raise RuntimeError("HIXL Context is closed")
-
-        logger.debug("Reusing existing transfer channel client for %s", key)
-        try:
-            client.close()
-        except Exception:
-            logger.exception(
-                "Error closing duplicate transfer channel client for %s", key
-            )
-        return existing
+            client = HixlTransferChannelClient(self, metadata)
+            with self._use_acl_context(self._acl_context):
+                _check_status(
+                    engine.connect(
+                        metadata.engine_id,
+                        timeout_in_millis=self._config.connect_timeout_ms,
+                    ),
+                    "Connect",
+                )
+            self._connections[metadata.engine_id] = metadata
+            self._clients[key] = client
+            return client
 
     def remove_transfer_channel_client(self, peer_advertise_url: str) -> None:
-        """Remove and close a Client, retaining its shared HIXL connection.
+        """Close a peer's Client and disconnect its native link.
 
-        Unknown peers are ignored. This does not drain native transfers.
+        Call after stopping use of the peer. A failed disconnect leaves its
+        connection record available for a later removal attempt.
 
         Args:
             peer_advertise_url: Peer address used for Client lookup.
+
+        Raises:
+            HixlError: The native disconnect failed.
+            RuntimeError: ACL context preparation failed.
         """
-        with self._clients_lock:
-            client = self._clients.pop(peer_advertise_url, None)
-        if client is None:
-            return
-        try:
-            client.close()
-        except Exception:
-            logger.exception(
-                "Error closing transfer channel client for %s", peer_advertise_url
+        key = peer_advertise_url.removeprefix("tcp://")
+        with self._engine_lock:
+            engine = self._engine
+            if self._closed or engine is None:
+                return
+            client = self._clients.pop(key, None)
+            if client is not None:
+                client.close()
+            engine_id = next(
+                (
+                    peer.engine_id
+                    for peer in self._connections.values()
+                    if peer.advertise_url.removeprefix("tcp://") == key
+                ),
+                None,
             )
+            if engine_id is None:
+                return
+            with self._use_acl_context(self._acl_context):
+                code = engine.disconnect(
+                    engine_id, timeout_in_millis=_DISCONNECT_TIMEOUT_MS
+                )
+                if code != _HIXL_NOT_CONNECTED:
+                    _check_status(code, "Disconnect")
+            del self._connections[engine_id]
 
     def get_num_connected_clients(self) -> int:
         """Return the registered Client count, not a network health measurement."""
-        with self._clients_lock:
+        with self._engine_lock:
             return len(self._clients)
 
     def submit_transfer(
@@ -872,14 +875,13 @@ class HixlTransferChannelContext(TransferChannelContext):
         Call after local and remote transfers have stopped; this does not drain
         transfers or release the caller's L1 memory and ACL runtime.
         """
-        with self._clients_lock:
+        with self._engine_lock:
             self._closed = True
             server = self._server
-        # A Server may be in admission and need either lock: join before taking
-        # a snapshot or releasing its resources, with no Context lock held.
+        # The Server may be admitting a peer. Join without holding its lock.
         if server is not None:
             server.close()
-        with self._clients_lock:
+        with self._engine_lock:
             self._server = None
             clients = list(self._clients.values())
             self._clients.clear()
@@ -893,13 +895,12 @@ class HixlTransferChannelContext(TransferChannelContext):
                 try:
                     with self._use_acl_context(self._acl_context):
                         try:
-                            _check_status(
-                                self._engine.disconnect(
-                                    engine_id,
-                                    timeout_in_millis=_DISCONNECT_TIMEOUT_MS,
-                                ),
-                                "Disconnect",
+                            code = self._engine.disconnect(
+                                engine_id,
+                                timeout_in_millis=_DISCONNECT_TIMEOUT_MS,
                             )
+                            if code != _HIXL_NOT_CONNECTED:
+                                _check_status(code, "Disconnect")
                         finally:
                             # Finalize owns any resources left by a failed call.
                             # Retain the record if ACL scope entry itself fails.
@@ -939,31 +940,6 @@ class HixlTransferChannelContext(TransferChannelContext):
     ############################################################
     # Helper functions
     ############################################################
-    def _ensure_connection(self, metadata: HixlChannelMetadata) -> HixlChannelMetadata:
-        """Reuse matching metadata or connect a new peer under the Engine lock."""
-        with self._engine_lock:
-            if self._engine is None:
-                raise RuntimeError("HIXL engine is closed")
-            for peer_metadata in self._connections.values():
-                if (
-                    peer_metadata.engine_id == metadata.engine_id
-                    or peer_metadata.advertise_url == metadata.advertise_url
-                ):
-                    if peer_metadata != metadata:
-                        raise ValueError("Conflicting HIXL peer metadata")
-                    return peer_metadata
-            with self._use_acl_context(self._acl_context):
-                _check_status(
-                    self._engine.connect(
-                        metadata.engine_id,
-                        timeout_in_millis=self._config.connect_timeout_ms,
-                    ),
-                    "Connect",
-                )
-            # Unknown ALREADY_CONNECTED is not evidence of consistent admission.
-            self._connections[metadata.engine_id] = metadata
-            return metadata
-
     def _recv_handshake(self, socket: zmq.Socket, server_url: str) -> bytes:
         """Receive a reply, mapping a timeout to the shared MP timeout error.
 
@@ -989,7 +965,7 @@ class HixlTransferChannelContext(TransferChannelContext):
             ) from err
 
     def _connect(self, server_url: str) -> HixlTransferChannelClient:
-        """Exchange metadata and create a Client for subsequent registration."""
+        """Exchange metadata before admitting the peer."""
         host, port = _parse_channel_url(server_url)
         socket = self.zmq_context.socket(zmq.REQ)
         try:
@@ -1007,7 +983,7 @@ class HixlTransferChannelContext(TransferChannelContext):
         finally:
             socket.close(linger=0)
 
-        return self.create_client(response.metadata)
+        return self.admit_peer(response.metadata)
 
 
 ############################################################

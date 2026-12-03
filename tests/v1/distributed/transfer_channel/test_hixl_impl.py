@@ -15,7 +15,9 @@ import socket
 import sys
 
 # Third Party
+import msgspec
 import pytest
+import zmq
 
 # First Party
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
@@ -146,7 +148,7 @@ def context(
 
 @pytest.fixture
 def client(context: HixlTransferChannelContext) -> HixlTransferChannelClient:
-    return context.register_client(_PEER.advertise_url, context.create_client(_PEER))
+    return context.admit_peer(_PEER)
 
 
 def test_factory_registers_and_releases_l1(
@@ -277,34 +279,83 @@ def test_invalid_batch_is_rejected_before_native_submission(
     native_sdk.engine.transfer_async.assert_not_called()
 
 
-def test_duplicate_and_removed_clients_leave_connection_owned_by_context(
+def test_duplicate_admission_reuses_the_registered_client(
     context: HixlTransferChannelContext,
     client: HixlTransferChannelClient,
     native_sdk: SimpleNamespace,
 ) -> None:
-    duplicate = context.create_client(_PEER)
-    assert context.register_client(_PEER.advertise_url, duplicate) is client
+    assert context.admit_peer(_PEER) is client
     assert context.get_transfer_channel_client(_PEER.advertise_url) is client
-    with pytest.raises(RuntimeError):
-        duplicate.submit_read(_LOCAL, _REMOTE)
     native_sdk.engine.connect.assert_called_once_with(
         _PEER.engine_id, timeout_in_millis=10000
     )
-    context.remove_transfer_channel_client(_PEER.advertise_url)
-    assert context.get_num_connected_clients() == 0
-    with pytest.raises(RuntimeError):
-        client.submit_read(_LOCAL, _REMOTE)
     native_sdk.engine.disconnect.assert_not_called()
 
 
-def test_close_waits_for_query_and_rejects_late_registration(
+def test_removed_peer_can_rejoin_at_the_same_address(
+    context: HixlTransferChannelContext,
+    client: HixlTransferChannelClient,
+    native_sdk: SimpleNamespace,
+) -> None:
+    """A restarted peer's handshake must register its new memory range."""
+    context.remove_transfer_channel_client(_PEER.advertise_url)
+    restarted = msgspec.structs.replace(
+        _PEER, instance_id="restarted-peer", buffer_base_ptr=0x30000
+    )
+    with context.zmq_context.socket(zmq.REQ) as request:
+        request.setsockopt(zmq.LINGER, 0)
+        request.setsockopt(zmq.RCVTIMEO, 2000)
+        request.connect(f"tcp://{context.metadata.advertise_url}")
+        request.send(msgspec.msgpack.encode(hixl_impl.InitReq(restarted)))
+        response = msgspec.msgpack.decode(request.recv(), type=hixl_impl.InitResp)
+    assert response.metadata == context.metadata
+    native_sdk.engine.disconnect.assert_called_once_with(
+        _PEER.engine_id, timeout_in_millis=1000
+    )
+    assert native_sdk.engine.connect.call_count == 2
+
+    replacement = context.get_transfer_channel_client(restarted.advertise_url)
+    assert replacement is not client
+    with pytest.raises(RuntimeError):
+        client.submit_read(_LOCAL[:1], _REMOTE[:1])
+    task = replacement.submit_read(_LOCAL[:1], _REMOTE[:1])
+    assert replacement.query_status(task).succeeded_mask == [True]
+    native_sdk.engine.transfer_async.assert_called_once_with(
+        _PEER.engine_id, _Operation.READ, [_Descriptor(0x10040, 0x30100, 128)]
+    )
+
+
+@pytest.mark.parametrize(
+    "disconnected_code", [0, 103902], ids=["closed", "already-gone"]
+)
+def test_peer_removal_retries_a_failed_disconnect(
+    context: HixlTransferChannelContext,
+    client: HixlTransferChannelClient,
+    native_sdk: SimpleNamespace,
+    disconnected_code: int,
+) -> None:
+    """An uncertain disconnect must keep enough state for explicit cleanup."""
+    native_sdk.engine.disconnect.side_effect = [503900, disconnected_code]
+    with pytest.raises(hixl_impl.HixlError) as error:
+        context.remove_transfer_channel_client(_PEER.advertise_url)
+    assert error.value.operation == "Disconnect"
+    with pytest.raises(RuntimeError):
+        client.submit_read(_LOCAL, _REMOTE)
+    with pytest.raises(RuntimeError, match="peer cleanup is pending"):
+        context.admit_peer(_PEER)
+
+    context.remove_transfer_channel_client(_PEER.advertise_url)
+    assert native_sdk.engine.disconnect.call_count == 2
+    assert context.get_num_connected_clients() == 0
+
+
+def test_close_waits_for_query_and_rejects_late_admission(
     context: HixlTransferChannelContext,
     client: HixlTransferChannelClient,
     native_sdk: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Finalize must not race a native call held by a registered Client."""
-    candidate = context.create_client(_PEER)
     task = client.submit_read(_LOCAL, _REMOTE)
     querying, closing, release = Event(), Event(), Event()
     original_close = client.close
@@ -327,9 +378,7 @@ def test_close_waits_for_query_and_rejects_late_registration(
             shutdown = executor.submit(context.close)
             assert closing.wait(5)
             with pytest.raises(RuntimeError):
-                context.register_client(_PEER.advertise_url, candidate)
-            with pytest.raises(RuntimeError):
-                candidate.submit_read(_LOCAL, _REMOTE)
+                context.admit_peer(_PEER)
             # Give shutdown time to progress while the native query stays blocked.
             with pytest.raises(TimeoutError):
                 shutdown.result(timeout=0.2)
@@ -379,12 +428,12 @@ def test_failed_connect_does_not_cache_connection(
 ) -> None:
     native_sdk.engine.connect.return_value = 103901
     with pytest.raises(hixl_impl.HixlError) as caught:
-        context.create_client(_PEER)
+        context.admit_peer(_PEER)
     assert caught.value.code == 103901
     assert caught.value.operation == "Connect"
     assert context.get_num_connected_clients() == 0
     native_sdk.engine.connect.return_value = 0
-    client = context.register_client(_PEER.advertise_url, context.create_client(_PEER))
+    client = context.admit_peer(_PEER)
     assert native_sdk.engine.connect.call_count == 2
     assert client.query_status(client.submit_read(_LOCAL, _REMOTE)).is_finished()
 
