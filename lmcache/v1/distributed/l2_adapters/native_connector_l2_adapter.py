@@ -21,7 +21,7 @@ Architecture:
 from __future__ import annotations
 
 # Standard
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import cache
 from typing import Any
 import ctypes
@@ -161,10 +161,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 native connectors whose I/O path requires aligned buffer
                 lengths (e.g. O_DIRECT file storage). See
                 ``_obj_to_memoryview``.
-            connector_owns_state: Opt in to typed store, load and lookup
-                requests. The connector owns pins, supplies the initial
-                inventory, and dispatches ordered inventory changes and
-                actual store results when drained.
+            connector_owns_state: Pass typed requests. The connector owns
+                pins, inventory and actual write accounting.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -209,10 +207,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # sizes) so we can pass them to ``_notify_keys_deleted``. Aggregate
         # and per-user totals live in the base class — see ``get_usage``.
         self._key_sizes: dict[ObjectKey, int] = {}
-        self._inventory_lock = threading.Lock()
         if connector_owns_state:
+            self._inventory_lock = threading.Lock()
             self._max_capacity_bytes, recovered = native_client.inventory()
-            self._key_sizes = dict(recovered)
+            self._key_sizes.update(recovered)
             self._record_stored_bytes(
                 list(self._key_sizes), list(self._key_sizes.values())
             )
@@ -418,8 +416,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
     def register_listener(self, listener: L2AdapterListener) -> None:
         if not self._connector_owns_state:
-            super().register_listener(listener)
-            return
+            return super().register_listener(listener)
         with self._inventory_lock:
             super().register_listener(listener)
             if self._key_sizes:
@@ -447,19 +444,18 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             "type": self._type_name,
         }
         if self._connector_owns_state:
-            demux_is_healthy = status["is_healthy"]
-            status.update(self._client.report_status())
-            status["is_healthy"] = demux_is_healthy and status["is_healthy"]
+            native = self._client.report_status()
+            healthy = status["is_healthy"] and native.get("is_healthy", True)
+            status.update(native, is_healthy=healthy, type=self._type_name)
             with self._lock:
-                for operation, completed in (
+                pending = Counter(entry[0] for entry in self._pending_ops.values())
+                for op, completed in (
                     (self._OP_STORE, self._completed_stores),
                     (self._OP_LOOKUP, self._completed_lookups),
                     (self._OP_LOAD, self._completed_loads),
                 ):
-                    status[f"{operation}_inflight_task_count"] = sum(
-                        entry[0] == operation for entry in self._pending_ops.values()
-                    )
-                    status[f"completed_{operation}_task_count"] = len(completed)
+                    status[f"{op}_inflight_task_count"] = pending[op]
+                    status[f"completed_{op}_task_count"] = len(completed)
         status.update(self._extra_status)
         return status
 
@@ -507,13 +503,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         return [_object_key_to_string(key) for key in keys]
 
     def _io_arguments(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> Any:
-        keys_for_connector = self._connector_keys(keys)
         if self._connector_owns_state:
-            return keys_for_connector, objects
-        buffers = [
+            return keys, objects
+        return self._connector_keys(keys), [
             _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
         ]
-        return keys_for_connector, buffers
 
     def _get_next_task_id(self) -> L2TaskId:
         """Increment and return the next task ID.
@@ -531,6 +525,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         """
         poller = select.poll()
         poller.register(self._client_fd, select.POLLIN)
+        drain_args = (
+            (self._apply_inventory_change, self._notify_keys_accessed)
+            if self._connector_owns_state
+            else ()
+        )
 
         while not self._stop.is_set():
             events = poller.poll(500)
@@ -538,12 +537,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 continue
 
             try:
-                if self._connector_owns_state:
-                    completions = self._client.drain_completions(
-                        self._apply_inventory_change, self._notify_keys_accessed
-                    )
-                else:
-                    completions = self._client.drain_completions()
+                completions = self._client.drain_completions(*drain_args)
             except Exception:
                 logger.exception("drain_completions failed")
                 continue
@@ -589,14 +583,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                     ) = entry
 
                     if op_type == self._OP_STORE:
-                        if self._connector_owns_state:
-                            self._completed_stores[task_id] = L2StoreResult(
-                                ok, int(result_bools)
-                            )
-                            has_store_completion = True
-                            continue
                         store_info = self._pending_store_sizes.pop(fid, None)
                         task_bytes = 0
+                        if self._connector_owns_state:
+                            task_bytes = int(result_bools)
                         if ok and store_info is not None:
                             store_keys, sizes = store_info
                             for key, size in zip(store_keys, sizes, strict=True):
