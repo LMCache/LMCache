@@ -10,6 +10,7 @@ import torch
 
 # First Party
 from lmcache import device_ops
+from lmcache.v1.common.assembled_chunk import ChunkSource
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.gpu_connector.gpu_ops import build_staging_copies
@@ -356,7 +357,7 @@ def _batch_step(
 def run_staged_loop(
     cache_context: BaseCacheContext,
     block_ids_gpu: list[torch.Tensor],
-    memory_objs: Sequence[MemoryObj | None],
+    memory_objs: Sequence[ChunkSource | None],
     object_group_id: int,
     batch_size: int,
     skip_first_n_tokens: int,

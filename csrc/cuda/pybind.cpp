@@ -70,6 +70,17 @@ PYBIND11_MODULE(cuda_ops, m) {
                                     host_buffer_offset, host_buffer_alignment);
       },
       py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "lmcache_memcpy_2d_async",
+      [](uintptr_t dest, size_t dest_pitch, uintptr_t src, size_t src_pitch,
+         size_t width, size_t height, int direction, size_t host_buffer_offset,
+         size_t host_buffer_alignment) {
+        return lmcache_memcpy_2d_async(
+            dest, dest_pitch, src, src_pitch, width, height,
+            static_cast<TransferDirection>(direction), host_buffer_offset,
+            host_buffer_alignment);
+      },
+      py::call_guard<py::gil_scoped_release>());
   m.def("encode_fast_new", &encode_cuda_new);
   m.def("decode_fast_new", &decode_cuda_new);
   m.def("decode_fast_prefsum", &decode_cuda_prefsum);

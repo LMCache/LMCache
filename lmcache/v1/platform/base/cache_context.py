@@ -35,9 +35,9 @@ if TYPE_CHECKING:
     from collections.abc import Hashable, Mapping, Sequence
 
     # First Party
+    from lmcache.v1.common.assembled_chunk import ChunkSource
     from lmcache.v1.common.buffer_registration import BufferRegistration
     from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
-    from lmcache.v1.common.memory_management import MemoryObj
     from lmcache.v1.common.ops_types import PageBufferShapeDesc
     from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
@@ -471,7 +471,7 @@ class BaseCacheContext(ABC):
     def transfer_object_group(
         self,
         block_ids_gpu: list[torch.Tensor],
-        memory_objs: Sequence[MemoryObj | None],
+        memory_objs: Sequence[ChunkSource | None],
         *,
         object_group_id: int,
         batch_size: int,
