@@ -46,6 +46,7 @@ from lmcache.v1.common.utils import (
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
+from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 
@@ -109,46 +110,29 @@ class _XpuHostCallbackStream:
     ``record_event_on_stream`` -- and ``launch_host_func``.
     """
 
-    def __init__(self, stream: object) -> None:
+    def __init__(self, stream: Any) -> None:
         self._stream = stream
 
     @property
     def ptr(self) -> int:
-        """Return the SYCL queue pointer backing the wrapped stream.
-
-        ``torch.xpu.Stream`` exposes the underlying ``sycl::queue *`` as
-        ``sycl_queue``.
-
-        Raises:
-            RuntimeError: If the stream exposes no native handle.
-        """
-        pointer = getattr(self._stream, "sycl_queue", None)
-        if pointer is None:
-            pointer = getattr(self._stream, "ptr", None)
-        if pointer is None:
-            raise RuntimeError("XPU stream does not expose a sycl_queue")
-        return int(pointer)
+        """Return the SYCL queue pointer, via ``XpuDeviceSpec.get_stream_handle``."""
+        return platform_stream.stream_handle(self._stream.device, self._stream)
 
     def synchronize(self) -> None:
         """Wait for all work submitted to the wrapped XPU stream."""
-        synchronize = getattr(self._stream, "synchronize", None)
-        if not callable(synchronize):
-            raise RuntimeError("XPU stream does not support synchronization")
-        synchronize()
+        self._stream.synchronize()
 
     def launch_host_func(self, callback: Any, arg: Any = None) -> None:
-        """Schedule or run ``callback(arg)``.
+        """Run ``callback(arg)`` after the stream's queued work.
 
-        Delegates when the backend stream provides ``launch_host_func``
-        itself. SYCL exposes no ``cudaLaunchHostFunc`` analogue through
-        torch, so the fallback drains the stream and runs the callback
+        ``torch.xpu.Stream`` exposes no ``cudaLaunchHostFunc`` analogue.
+        SYCL has one (``host_task``; native ``zeCommandListAppendHostFunction``
+        on the Level Zero v2 adapter), but torch reaches it only through the
+        C++ ``sycl::queue``. So this drains the stream and runs the callback
         inline, preserving the ordering guarantee at the cost of a
-        host-side sync.
+        host-side sync. Off the hot path: transfers and events use the
+        native ``record_completion_on_stream`` / ``record_event_on_stream``.
         """
-        launch_host_func = getattr(self._stream, "launch_host_func", None)
-        if callable(launch_host_func):
-            launch_host_func(callback, arg)
-            return
         self.synchronize()
         callback(arg)
 
