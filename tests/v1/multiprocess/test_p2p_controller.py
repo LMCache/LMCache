@@ -598,6 +598,44 @@ def test_gdr_load_mode_rejects_writes_and_other_engines(kwargs: dict) -> None:
         P2PConfig(load_mode="gdr", **kwargs)
 
 
+def test_reconcile_no_op_when_peer_unchanged():
+    """A still-present, unchanged peer is not re-added on the next cycle."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+
+    ctx.storage_manager.add_l2_adapter.assert_called_once()
+    ctx.storage_manager.delete_l2_adapter.assert_not_called()
+
+
+def test_reconcile_keeps_peer_within_grace():
+    """A peer absent for up to _MAX_MISSES cycles keeps its adapter."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    for _ in range(_MAX_MISSES):
+        controller._apply_state(_P2PState.REGISTERED, {})
+
+    ctx.storage_manager.delete_l2_adapter.assert_not_called()
+    assert controller.report_status()["p2p_peers"] == ["peerA"]
+
+
+def test_reconcile_removes_peer_after_grace():
+    """A peer absent beyond _MAX_MISSES cycles has its adapter removed."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    for _ in range(_MAX_MISSES + 1):
+        controller._apply_state(_P2PState.REGISTERED, {})
+
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(7)
+    assert controller.report_status()["p2p_peers"] == []
+
+
 def test_reconcile_retries_a_removal_the_storage_manager_refused():
     """A borrowing adapter refuses to close while local readers hold its
     objects; the controller retries the removal on later cycles. Until it
@@ -627,6 +665,23 @@ def test_reconcile_retries_a_removal_the_storage_manager_refused():
     assert ctx.storage_manager.delete_l2_adapter.call_count == 3
     assert ctx.storage_manager.add_l2_adapter.call_count == 2
     assert controller.report_status()["p2p_peers"] == ["peerA"]
+
+
+def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
+    """A lease must leave time for one read: the controller closes the
+    transfer channel it opened and raises."""
+    ctx = MagicMock()
+    l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    l1_manager.config.read_ttl_seconds = 10.0
+    config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
+    with (
+        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
+        pytest.raises(ValueError, match="l1-read-ttl-seconds"),
+    ):
+        P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
+    init.assert_called_once()
+    delete.assert_called_once()
 
 
 def test_close_keeps_the_transfer_channel_under_an_unremoved_adapter():
