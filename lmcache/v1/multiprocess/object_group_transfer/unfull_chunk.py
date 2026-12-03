@@ -11,7 +11,7 @@ import torch
 # First Party
 from lmcache import device_ops
 from lmcache.v1.distributed.api import MemoryLayoutDesc
-from lmcache.v1.kv_layer_groups import PerRequestRingGroup
+from lmcache.v1.common.kv_layer_groups import PerRequestRingGroup
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     select_engine,

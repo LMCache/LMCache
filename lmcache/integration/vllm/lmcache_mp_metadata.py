@@ -32,6 +32,7 @@ from lmcache.integration.vllm.utils import (
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
 from lmcache.v1.common.group_view import slice_block_ids_per_group
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import (
     TOKEN_STRIDE,
     num_packed_tokens,
@@ -41,6 +42,12 @@ from lmcache.v1.common.token_codec import (
 if TYPE_CHECKING:
     # Third Party
     from vllm.v1.request import Request
+
+    # First Party
+    from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata
+
+
+logger = init_logger(__name__)
 
 
 def _make_token_ids_tensor(token_ids: Sequence[int]) -> torch.Tensor:
@@ -136,16 +143,23 @@ class LMCacheMPRequestTracker:
     # time would put the context length back on the scheduler's critical path.
     packed_tokens: bytearray = field(default_factory=bytearray)
 
-    def __init__(self, request: "Request"):
+    def __init__(self, request: "Request") -> None:
         self._request = request
         self.request_id = request.request_id
         self.cache_salt: str = request.cache_salt or ""
-        self.request_configs = apply_lora_tag(
-            extract_request_configs_from_request(request), request.lora_request
-        )
-        self.max_offload_tokens = (self.request_configs or {}).get(
-            "lmcache.max_offload_tokens"
-        )
+        request_configs = extract_request_configs_from_request(request)
+        self.max_offload_tokens = None
+        offload_limit_key = "lmcache.max_offload_tokens"
+        if request_configs is not None and offload_limit_key in request_configs:
+            limit = request_configs[offload_limit_key]
+            if type(limit) is int and limit >= 0:
+                self.max_offload_tokens = limit
+            else:
+                logger.warning(
+                    "Ignoring %s: expected a non-negative integer", offload_limit_key
+                )
+                del request_configs[offload_limit_key]
+        self.request_configs = apply_lora_tag(request_configs, request.lora_request)
         self.lookup_started_at = None
         self.all_token_ids = request.all_token_ids
         self.num_prompt_tokens = request.num_prompt_tokens
@@ -680,12 +694,16 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         super().__init__()
         self.requests: list[LMCacheMPRequestMetadata] = []
+        self.q_requests: list[LMCacheMPQRequestMetadata] = []
         self.need_flush_before_forward: bool = False
         # Requests whose request_finished returned True since the last step.
         self.delay_free_req_ids: set[str] = set()
 
     def add_request_metadata(self, request_metadata: LMCacheMPRequestMetadata):
         self.requests.append(request_metadata)
+
+    def add_q_capture_window(self, window: "LMCacheMPQRequestMetadata"):
+        self.q_requests.append(window)
 
     def __len__(self):
         return len(self.requests)

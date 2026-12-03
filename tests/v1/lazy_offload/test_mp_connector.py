@@ -220,6 +220,8 @@ def _make_connector() -> _Harness:
     connector._role = KVConnectorRole.SCHEDULER
     connector.lazy_offload = True
     connector.request_trackers = {}
+    connector._request_snapshot_enabled = False
+    connector._observed_requests = {}
     connector._delay_free_req_ids = set()
     connector._group_tokens_per_block = [TOKENS_PER_BLOCK]
     connector._hit_alignment_tokens = TOKENS_PER_BLOCK
@@ -233,6 +235,10 @@ def _make_connector() -> _Harness:
     connector._save_unfull_chunk = False
     connector._ring_group_ids = frozenset()
     connector._mamba_relocation_window = 0
+    # To make transfer_intermediate_tensors False and turn off Q tensor capture
+    connector._vllm_config = _make_vllm_config(
+        lazy_offload=True, enable_prefix_caching=False
+    )
     return _Harness(connector, manager, adapter)
 
 

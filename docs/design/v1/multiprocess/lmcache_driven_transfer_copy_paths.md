@@ -175,7 +175,7 @@ observed on some MI300/MI355 ROCm builds) the batched D2H/H2D copy faults with a
 GPU memory access fault, and the connector must fall back to the staging kernel.
 Some ROCm builds report the attribute as `0` even though the registered host VA
 is device-addressable (e.g. MI355X, ROCm 10 / HIP 7.15). On such platforms,
-after `tests/v1/multiprocess/test_direct_copy_transfer_gpu.py` and
+after `tests/v1/platform/devices/cuda/test_direct_copy_transfer_gpu.py` and
 `test_direct_copy_planner_gpu.py` pass, set `LMCACHE_ROCM_FORCE_BATCH_MEMCPY`
 to a non-zero value (together with `LMCACHE_ROCM_ENABLE_BATCH_MEMCPY`) to skip
 the attribute check.
@@ -276,7 +276,7 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
 
 ## Testing
 
-- `tests/v1/multiprocess/test_direct_copy_transfer_gpu.py`: bit-exact
+- `tests/v1/platform/devices/cuda/test_direct_copy_transfer_gpu.py`: bit-exact
   parity with the kernel path for every eligible format, both directions,
   multi-chunk plans with a skipped block prefix, a two-group object, padded
   MLA stride, and pin-boundary splitting; single-head HND layouts (including
