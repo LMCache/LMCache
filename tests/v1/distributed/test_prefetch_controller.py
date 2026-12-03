@@ -389,12 +389,12 @@ class TestLifecycle:
 
         ctrl.start()
         try:
-            assert l1_manager._registered_listeners == [
-                second.register_listener.call_args.args[0]
-            ]
+            assert len(l1_manager._registered_listeners) == 1
+            second_listener = second.register_listener.call_args.args[0]
         finally:
             ctrl.stop()
         assert not l1_manager._registered_listeners
+        assert second.unregister_listener.call_args.args[0] is second_listener
 
     def test_report_status_keys(self, l1_manager):
         """Status reports health, queue depths, and adapter counts."""
@@ -1583,6 +1583,10 @@ _NOT_RACED_L1_CALLS = frozenset(
         "get_memory_usage",
         "get_staging_memory_usage",
         "get_prefetch_locked_bytes",
+        "get_prefetch_admission_usage",
+        "get_non_evictable_bytes",
+        "get_object_physical_size",
+        "is_key_resident",
     }
 )
 

@@ -200,6 +200,24 @@ class ShadowL1Manager(BaseL1Manager):
         """Return 0: placeholders hold no local bytes."""
         return 0
 
+    def get_prefetch_admission_usage(self, held_bytes: int) -> tuple[int, int]:
+        """Borrowed views consume no local staging or resident capacity."""
+        return 0, 0
+
+    def get_non_evictable_bytes(
+        self, protect_keys: set[ObjectKey] | None = None
+    ) -> int:
+        """Return 0: borrowed views hold no local bytes."""
+        return 0
+
+    def get_object_physical_size(self, layout_desc: MemoryLayoutDesc) -> int:
+        """Return 0: borrowed views occupy no local pool bytes."""
+        return 0
+
+    def is_key_resident(self, key: ObjectKey) -> bool:
+        """A new lookup must renew the lease through its borrowing adapter."""
+        return False
+
     def close(self) -> None:
         """Release every view, read-locked or not; idempotent. Outstanding
         GPU work is synchronized first so no read lands from a released
@@ -226,5 +244,8 @@ class ShadowL1Manager(BaseL1Manager):
             if not entry.read_lock.is_locked()
         ]
         self._memory_manager.free([self._objects.pop(key).memory_obj for key in lapsed])
+        for key in lapsed:
+            self._read_locked.pop(key, None)
+            self._prefetch_locked.pop(key, None)
         for key in list(self._staging):
             self._reclaim_staging(key, force=False)

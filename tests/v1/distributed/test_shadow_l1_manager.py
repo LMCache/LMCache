@@ -266,6 +266,7 @@ def test_borrow_read_locks_without_allocating(shadow: ShadowL1Manager) -> None:
 def test_shadow_is_never_a_lookup_hit(shadow: ShadowL1Manager) -> None:
     """reserve_read misses even a resident view: every request borrows afresh."""
     _lend(shadow, Lease())
+    assert not shadow.is_key_resident(KEY)
     assert shadow.reserve_read([KEY])[KEY] == (L1Error.KEY_NOT_EXIST, None)
     assert shadow.unsafe_read([KEY])[KEY][0] == L1Error.SUCCESS
 

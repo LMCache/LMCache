@@ -65,7 +65,8 @@ leaves nothing behind.
 
 ```python
 PrefetchController(l1_managers, l1_manager_descriptors,
-                   l2_adapters, adapter_descriptors, policy, inflight_watermark=0.5)
+                   l2_adapters, adapter_descriptors, policy,
+                   inflight_watermark=0.5, eviction_requesters=None)
 
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
@@ -96,42 +97,42 @@ already queried is left unchanged, and the call returns an empty map.
 
 ## Admission
 
-Pending requests start while L1 has room for their loads, not up to a fixed
-count. `_can_admit_new_prefetch(spec)` admits the request at the head of the
-queue when, for every L1 manager that receives loads from a non-draining L2
-adapter, both conditions hold:
+Admission checks each L1 that receives loads from an active L2 adapter. The
+budget uses physical allocation sizes for that manager, including alignment
+padding on each object. A shadow L1 consumes no local pool capacity.
 
-```
-(1) staging_bytes + lookup_bytes + prefetch_locked_bytes + request_bytes
-        <= inflight_watermark * total_bytes
-(2) total_bytes - used_bytes - lookup_bytes >= request_bytes
-```
+1. The in-flight watermark limits the sum of staged allocations, prefetch
+   read locks, outstanding L2 lookups, and the new request. Each lookup
+   reserves its worst-case load size until its plan is known. Staging includes
+   both prefetch and STORE writes. A shared prefetch read lock counts once
+   until its final reader releases it or its TTL expires.
+2. If free space covers the request and outstanding lookups, admission can
+   skip inspecting individual keys. Otherwise, an L1 with on-demand eviction
+   checks which cells need staging. Hits in an allowed L1 can be reused.
+   A hit in the target L1 also needs to stay protected during lookup.
+   Staging can use the capacity left after those hits, existing pins, and
+   outstanding lookups. Entirely resident requests within the watermark
+   need zero staging space. An L1 without on-demand eviction waits for
+   sufficient free space.
+3. When prefetch is idle and has no other prefetch readers to wait for, the
+   head can start regardless of size. This lets an oversized request return
+   the hits it can serve. Allocation failures for its remaining cells produce
+   the usual `l1_oom` result.
 
-- `staging_bytes` is `BaseL1Manager.get_staging_memory_usage()`: buffers reserved
-  but not yet admitted, i.e. loads in flight (plus in-flight stores).
-- `lookup_bytes` sums `InFlightPrefetchRequest.get_max_load_bytes()` (every
-  cell loaded from L2) over admitted requests still in `LOOKUP`. A request
-  reserves staging only after its lookups finish; without this charge a burst
-  of submissions would all be admitted while staging still reads 0.
-- `request_bytes` is the same worst case for the head request.
-- `used_bytes, total_bytes` come from `get_memory_usage()`, the same numbers
-  eviction uses (the total is the grown heap on the lazy tier).
-- `prefetch_locked_bytes` is `get_prefetch_locked_bytes()`: objects this
-  controller read-locked for a request that has not consumed them yet, both L1
-  hits and loads from L2 (`track_prefetch_locked`). An object leaves the count
-  when its last reader finishes or it leaves L1; a read lock that expires (read
-  TTL) is dropped at the next check. Read locks the store path takes while
-  writing to L2 are not counted: they are short-lived and belong to no waiting
-  request.
-- With no request in flight and no prefetch-locked bytes, the head request is
-  admitted regardless, so a request that can never fit does not block the
-  queue; its reservations then fail per cell as before (`l1_oom`).
+Residency checks during admission are advisory. Lookup takes the actual read
+locks, and the load plan selects the L2 cells to stage. An allocation failure
+at that point can trigger eviction and one retry for the affected cells.
 
-Condition (1) bounds everything prefetch holds for requests that have not run
-yet. Prefetch-locked bytes must count: an engine looks up its whole waiting
-queue at once, so without them a burst fills L1 with locked data for requests
-minutes from running, and later prefetches fail. Condition (2) keeps a request from
-starting when L1, full of resident data, could not hold its loads.
+**Backfill.** When `queue[0]` is blocked, `_try_backfill_request` allows smaller
+requests behind it in the same priority queue (`cand_bytes < head_bytes`) to
+start out of order without starving `queue[0]`: if `queue[0]` fits within
+`inflight_watermark * total_bytes`, the aggregate bytes of all currently
+outstanding backfills (still in flight or still read-locked in L1) plus the
+candidate must fit inside the remaining slack (`watermark_bytes - head_bytes`);
+if `queue[0]` exceeds the watermark (needs an idle L1), at most
+`_MAX_OVERSIZED_HEAD_BYPASS` (4) smaller requests may bypass it. Per-head
+backfill accounting is keyed by head request ID so switching between `HIGH` and
+`NORMAL` queues preserves each waiting head's state.
 
 **Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
 prefix leg) waits in its own queue, and no `NORMAL` request starts while one
