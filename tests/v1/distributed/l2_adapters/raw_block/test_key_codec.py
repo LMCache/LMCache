@@ -2,9 +2,9 @@
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.l2_adapters.raw_block.key_codec import (
-    decode_object_key,
-    object_key_to_string,
+from lmcache.v1.distributed.key_codec import (
+    decode_raw_block_key,
+    encode_raw_block_key,
 )
 
 
@@ -17,7 +17,7 @@ def test_raw_block_object_key_codec_preserves_sep_literal() -> None:
         cache_salt="tenant",
     )
 
-    decoded = decode_object_key(object_key_to_string(key))
+    decoded = decode_raw_block_key(encode_raw_block_key(key))
 
     assert decoded == key
 
@@ -30,8 +30,8 @@ def test_raw_block_object_key_codec_roundtrips_slash_and_sep() -> None:
         kv_rank=2,
     )
 
-    encoded = object_key_to_string(key)
-    decoded = decode_object_key(encoded)
+    encoded = encode_raw_block_key(key)
+    decoded = decode_raw_block_key(encoded)
 
     assert "%2F" in encoded
     assert decoded == key
@@ -48,16 +48,16 @@ def test_raw_block_object_key_codec_roundtrips_object_group_id() -> None:
                 object_group_id=object_group_id,
                 cache_salt=cache_salt,
             )
-            assert decode_object_key(object_key_to_string(key)) == key
+            assert decode_raw_block_key(encode_raw_block_key(key)) == key
 
 
 def test_raw_block_object_group_id_distinguishes_encoding() -> None:
     """Keys differing only in object_group_id must encode differently."""
     chunk_hash = ObjectKey.IntHash2Bytes(1)
-    enc0 = object_key_to_string(
+    enc0 = encode_raw_block_key(
         ObjectKey(chunk_hash=chunk_hash, model_name="m", kv_rank=0, object_group_id=0)
     )
-    enc1 = object_key_to_string(
+    enc1 = encode_raw_block_key(
         ObjectKey(chunk_hash=chunk_hash, model_name="m", kv_rank=0, object_group_id=1)
     )
     assert enc0 != enc1

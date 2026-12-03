@@ -12,16 +12,16 @@ from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.key_codec import (
+    decode_raw_block_key,
+    encode_raw_block_key,
+)
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
-from lmcache.v1.distributed.l2_adapters.raw_block.key_codec import (
-    decode_object_key,
-    object_key_to_string,
-)
 
 logger = init_logger(__name__)
 
@@ -121,8 +121,8 @@ def _create_raw_block_adapter(
     )
     native = RawBlockConnector(
         setup_config=json.dumps(config.setup_config),
-        encode_key=object_key_to_string,
-        decode_key=decode_object_key,
+        encode_key=encode_raw_block_key,
+        decode_key=decode_raw_block_key,
         l1=l1,
         gpu_count=_visible_gpu_count,
         num_workers=config.num_workers,
