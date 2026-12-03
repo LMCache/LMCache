@@ -138,7 +138,9 @@ def test_worker_exports_events_through_platform_backend(
     client.store.return_value = MessagingFuture()
     client.retrieve.return_value = MessagingFuture()
 
-    context = worker_transfer.LMCacheDrivenTransferContext(1, client)
+    context = worker_transfer.LMCacheDrivenTransferContext(
+        1, client, worker_set_id="p1"
+    )
     kv_caches = {"layer_0": torch.empty(1)}
     context.register(
         kv_caches,
@@ -150,7 +152,9 @@ def test_worker_exports_events_through_platform_backend(
     )
     call = client.register_kv_cache.call_args
     signature = get_rpc_spec("register_kv_cache").signature
-    assert signature.bind(*call.args, **call.kwargs).arguments["chunk_size"] == 256
+    arguments = signature.bind(*call.args, **call.kwargs).arguments
+    assert arguments["chunk_size"] == 256
+    assert arguments["worker_set_id"] == "p1"
     unregister_future = context.unregister()
     stream = MagicMock(name="current_stream")
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: stream)

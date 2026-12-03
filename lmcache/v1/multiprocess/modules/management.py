@@ -21,6 +21,7 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
@@ -180,12 +181,10 @@ class ManagementModule(DiscoverableModule):
             reaped.extend(
                 target.reap_stale_instances(self._reap_timeout, self._reap_grace)
             )
-        for instance_id in reaped:
-            for target in self._liveness_targets:
-                target.drop_instance_state(instance_id)
+        drop_mirrored_instance_state(self._liveness_targets, reaped)
         return ThreadRunSummary(success=True, message=f"reaped={len(reaped)}")
 
-    @request_handler()
+    @request_handler(HandlerType.BLOCKING)
     def list_worker_sets(self) -> list[str]:
         """List worker-set IDs without refreshing worker liveness."""
         return sorted(

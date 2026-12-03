@@ -2,7 +2,7 @@
 """Engine-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 import threading
@@ -36,8 +36,10 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.errors import InvalidRequestError
 
 # Local
 from .server_transfer import (
@@ -91,6 +93,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "engine_driven_transfer"
+    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -99,6 +102,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if mode == "lmcache_driven":
             return None
         module = cls(build_ctx.engine_context)
+        module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache_engine_driven_context"] = (
             module
         )
@@ -396,7 +400,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             existing = self._engine_driven_contexts.get(payload.instance_id)
             if existing is not None:
                 if existing.worker_set_id != worker_set_id:
-                    raise ValueError(
+                    raise InvalidRequestError(
                         "worker_set_id cannot change for a registered instance"
                     )
                 if (
@@ -572,10 +576,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             worker_set_id: Non-empty opaque execution-unit ID, or None.
 
         Raises:
-            ValueError: Unless exactly one valid target is supplied.
+            InvalidRequestError: Unless exactly one valid target is supplied.
         """
         if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
-            raise ValueError(
+            raise InvalidRequestError(
                 "Specify exactly one instance_id or non-empty worker_set_id"
             )
         with self._lock:
@@ -600,9 +604,23 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "No registered non-GPU context found for instance ID %d",
                 instance_id,
             )
+        if worker_set_id is not None and popped:
+            logger.warning(
+                "Unregistering worker set %r. All workers must have stopped",
+                worker_set_id,
+            )
         for iid, entry in popped:
             self._release_entry(iid, entry)
             logger.info("Unregistered non-CUDA context for instance ID %d", iid)
+        if worker_set_id is not None:
+            drop_mirrored_instance_state(
+                self._liveness_targets, (iid for iid, _ in popped)
+            )
+            logger.info(
+                "Worker set %r released %d engine-driven instances",
+                worker_set_id,
+                len(popped),
+            )
 
     @request_handler(
         HandlerType.BLOCKING,

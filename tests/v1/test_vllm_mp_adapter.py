@@ -964,6 +964,11 @@ def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
     assert adapter.create_recorded_event() is None
 
 
+def test_worker_set_id_requires_a_string(fake_adapter):
+    with pytest.raises(ValueError, match="lmcache.mp.worker_set_id must be a string"):
+        _make_worker_adapter(extra_config={"lmcache.mp.worker_set_id": 42})
+
+
 def test_register_kv_caches_tuple_caches_use_engine_driven_context(
     fake_adapter, monkeypatch
 ):

@@ -41,9 +41,9 @@ Transport schemes
 Worker-set cleanup
 ------------------
 
-Set ``LMCACHE_WORKER_SET_ID`` to the same value for workers that should be
-cleaned up together. LMCache sends the ID on primary KV registration and
-re-registration. In vLLM, you can also set the ID in ``kv_transfer_config``:
+vLLM, SGLang and ATOM workers can share a ``LMCACHE_WORKER_SET_ID`` value
+to be cleaned up together. They send the ID on primary KV registration.
+TensorRT-LLM currently uses per-instance registration without a set ID. In vLLM, you can also set the ID in ``kv_transfer_config``:
 
 .. code-block:: json
 
@@ -75,7 +75,15 @@ call the unregister RPC for the transfer mode with ``worker_set_id``:
 
 Supply either ``instance_id`` or a non-empty ``worker_set_id``. Set cleanup acts
 on current primary KV registrations, and retrying an absent set is safe.
-Container restarts within a surviving Pod continue to use the heartbeat reaper.
+Set cleanup releases primary KV registrations and their mirrored state.
+QStore rings have their own registrations and remain mapped until their own
+unregister or heartbeat reap. Container restarts within a surviving Pod
+continue to use the heartbeat reaper.
+
+The server trusts the caller to confirm worker exit. Unregistering a live set
+can interrupt in-flight transfers. On a shared server, enable request API key
+authentication and restrict access to the request port. Clients with access
+can list and unregister sets.
 
 gRPC implementation and schema development
 ------------------------------------------

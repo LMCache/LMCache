@@ -34,6 +34,7 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
@@ -236,6 +237,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "lmcache_driven_transfer"
+    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -247,6 +249,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
         )
+        module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
@@ -603,7 +606,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
             if existing is not None and existing.worker_set_id != worker_set_id:
-                raise ValueError(
+                raise InvalidRequestError(
                     "worker_set_id cannot change for a registered instance"
                 )
             for registered_id, entry in self._cache_contexts.items():
@@ -721,10 +724,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             worker_set_id: Non-empty opaque execution-unit ID, or None.
 
         Raises:
-            ValueError: Unless exactly one valid target is supplied.
+            InvalidRequestError: Unless exactly one valid target is supplied.
         """
         if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
-            raise ValueError(
+            raise InvalidRequestError(
                 "Specify exactly one instance_id or non-empty worker_set_id"
             )
         with self._lock:
@@ -737,18 +740,28 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     if entry.worker_set_id == worker_set_id
                 ]
             entries = [self._cache_contexts.pop(iid) for iid in ids]
-        if not entries:
-            if instance_id is not None:
-                logger.warning(
-                    "No registered GPU context found for instance ID %d", instance_id
-                )
+        if not entries and instance_id is not None:
+            logger.warning(
+                "No registered GPU context found for instance ID %d", instance_id
+            )
             return
+
+        if worker_set_id is not None and ids:
+            logger.warning(
+                "Unregistering worker set %r. All workers must have stopped",
+                worker_set_id,
+            )
 
         # Keep the entries only in this list so _release_entries can drop the
         # last references before reclaiming CUDA IPC memory.
         self._release_entries(entries)
         for iid in ids:
             logger.info("Unregistered KV cache for GPU ID %d", iid)
+        if worker_set_id is not None:
+            drop_mirrored_instance_state(self._liveness_targets, ids)
+            logger.info(
+                "Worker set %r released %d GPU instances", worker_set_id, len(ids)
+            )
 
     @request_handler(
         HandlerType.BLOCKING,

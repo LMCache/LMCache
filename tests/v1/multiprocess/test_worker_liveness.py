@@ -401,14 +401,20 @@ def test_registration_probe_detects_reaped_context_on_live_server(
 def test_worker_set_cleanup_preserves_other_registrations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    engine = EngineDrivenTransferModule(
-        MagicMock(shm_pool_info={"shm_name": "", "pool_size": 0}, null_block_id=0)
+    config = MPServerConfig(
+        transport="grpc",
+        host="127.0.0.1",
+        port=0,
+        supported_transfer_mode="engine_driven",
     )
+    ctx = MagicMock(shm_pool_info={"shm_name": "", "pool_size": 0}, null_block_id=0)
+    build = ModuleBuildContext(ctx, config, CoordinatorConfig())
+    engine = EngineDrivenTransferModule.create(build)
+    assert isinstance(engine, EngineDrivenTransferModule)
+    mirror = _FakeTarget()
+    build.liveness_targets.append(mirror)
     registration = "register_kv_cache_engine_driven_context"
-    management = ManagementModule(
-        engine.context, registration_targets={registration: engine}
-    )
-    config = MPServerConfig(transport="grpc", host="127.0.0.1", port=0)
+    management = ManagementModule(ctx, registration_targets=build.registration_targets)
     server: Any = create_request_server([engine, management], config)
     server.start()
     client = RequestClientFactory.create(
@@ -425,13 +431,18 @@ def test_worker_set_cleanup_preserves_other_registrations(
 
         assert client.list_worker_sets().result(5) == ["p1", "p2"]
         unregister = client.unregister_kv_cache_engine_driven_context
-        with pytest.raises(MPRequestError, match="Specify exactly one"):
-            unregister(instance_id=3, worker_set_id="p1").result(5)
+        for invalid_id, set_id in ((3, "p1"), (None, "")):
+            with pytest.raises(
+                MPRequestError, match="INVALID_ARGUMENT.*Specify exactly one"
+            ):
+                unregister(instance_id=invalid_id, worker_set_id=set_id).result(5)
         assert client.list_worker_sets().result(5) == ["p1", "p2"]
 
         unregister(worker_set_id="p1").result(5)
         unregister(worker_set_id="p1").result(5)
         assert client.list_worker_sets().result(5) == ["p2"]
+        assert set(engine._strategies) == {3, 4}
+        assert mirror.dropped == [1, 2]
         assert [
             client.ping_registered(i, registration).result(5) for i in (1, 2, 3, 4)
         ] == [False, False, True, True]

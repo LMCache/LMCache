@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeGuard, TypeVar, cast
 import abc
@@ -118,6 +118,15 @@ class InstanceLivenessTarget(Protocol):
             instance_id: The reaped worker's instance ID.
         """
         return
+
+
+def drop_mirrored_instance_state(
+    targets: Sequence[InstanceLivenessTarget], instance_ids: Iterable[int]
+) -> None:
+    """Notify state mirrors after a registration owner removes instances."""
+    for instance_id in instance_ids:
+        for target in targets:
+            target.drop_instance_state(instance_id)
 
 
 class ModuleBuildContext:
