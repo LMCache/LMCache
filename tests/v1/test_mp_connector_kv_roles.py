@@ -1452,3 +1452,132 @@ def test_worker_without_ready_hook_keeps_legacy_registration(
         assert worker.get_finished(set()) == (set(), {"request"})
     finally:
         worker.shutdown()
+
+
+RING_BLOCK = 42
+
+
+def _ring_scheduler(
+    mock_io: SimpleNamespace, prefill_context_parallel_size: int = 1
+) -> LMCacheMPConnector:
+    """A scheduler storing unfull chunks of an attention group (4 tokens per
+    block, so a 4-token grid) and a per-request ring group; 8-token chunks."""
+    ring_spec: Any = getattr(kv_cache_interface, "CircularBufferSpec", None)
+    if ring_spec is None or hasattr(kv_cache_interface, "KVCacheGroup"):
+        pytest.skip("needs a vLLM with CircularBufferSpec and KVCacheGroupSpec")
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.save_unfull_chunk": True},
+        )
+    )
+    config.parallel_config.prefill_context_parallel_size = prefill_context_parallel_size
+    layout = {"block_size": 4, "num_kv_heads": 1, "head_size": 8}
+    attention_spec = getattr(
+        kv_cache_interface, "FullAttentionSpec", kv_cache_interface.AttentionSpec
+    )
+    cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            kv_cache_interface.KVCacheGroupSpec(
+                ["attention"], attention_spec(**layout, dtype=torch.float32)
+            ),
+            kv_cache_interface.KVCacheGroupSpec(
+                ["ring"], ring_spec(**layout, dtype=torch.float32)
+            ),
+        ],
+    )
+    mock_io.scheduler.lmcache_tokens_per_chunk = 8
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER, cache_config)
+    scheduler.bind_gpu_block_pool(mock_io.pool)
+    return scheduler
+
+
+def _prompt_request(num_tokens: int) -> Request:
+    """A request that ends at its prompt (no sampling params), like a
+    disaggregated prefill."""
+    request = _request()
+    request.all_token_ids = ConstantList(list(range(num_tokens)))
+    request.num_prompt_tokens = num_tokens
+    return request
+
+
+def test_save_unfull_chunk_rejects_a_ring_model_under_prefill_context_parallelism(
+    mock_io: SimpleNamespace,
+) -> None:
+    """Each prefill-context rank holds its own ring; until a run checks every
+    rank's ring, a ring model with PCP is rejected rather than resumed wrong."""
+    with pytest.raises(ValueError, match="prefill-context parallelism"):
+        _ring_scheduler(mock_io, prefill_context_parallel_size=2)
+
+
+def test_exact_tail_off_the_grid_stores_the_ring_block(
+    mock_io: SimpleNamespace,
+) -> None:
+    """A 13-token prefill stores its grid tail [8, 12) without the ring and its
+    exact tail [8, 13), off the 4-token grid, with the request's ring block."""
+    scheduler = _ring_scheduler(mock_io)
+    try:
+        request = _prompt_request(13)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        blocks = ([1, 2, 3, 4], [RING_BLOCK])
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: blocks), 0
+        )
+
+        metadata = scheduler.build_connector_meta(
+            _schedule(num_tokens=13, block_ids=blocks, new=True)
+        )
+
+        assert isinstance(metadata, LMCacheMPConnectorMetadata)
+        assert [
+            (meta.op.start, meta.op.end, meta.op.block_ids[1])
+            for meta in metadata.requests
+            if meta.direction == "STORE" and meta.op.end % 8
+        ] == [(8, 12, []), (8, 13, [RING_BLOCK])]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("prompt", "reported", "ring_blocks"),
+    [
+        # Off the grid: the exact tail carries the ring, so the decode resumes
+        # at P - 1 with the prefill's open group.
+        (13, 13, [RING_BLOCK]),
+        # On the grid, an unfull chunk or a whole chunk: no ring travels, so
+        # the hit falls back to the last chunk below P.
+        (12, 8, []),
+        (16, 8, []),
+    ],
+)
+def test_full_prompt_hit_resumes_a_ring_model_only_where_the_ring_is_known(
+    mock_io: SimpleNamespace, prompt: int, reported: int, ring_blocks: list[int]
+) -> None:
+    """vLLM recomputes token P - 1, which reopens the compression group that
+    P closed. A hit ending on the grid brings no ring, so resuming at P - 1
+    would compress that group from stale rows; it resumes at a chunk instead."""
+    scheduler = _ring_scheduler(mock_io)
+    try:
+        request = _prompt_request(prompt)
+        mock_io.scheduler.check_lookup_result.return_value = prompt
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (reported, True)
+
+        blocks = (list(range(1, -(-reported // 4) + 1)), [RING_BLOCK])
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: blocks), reported
+        )
+        metadata = scheduler.build_connector_meta(_schedule())
+
+        assert isinstance(metadata, LMCacheMPConnectorMetadata)
+        (meta,) = metadata.requests
+        assert meta.direction == "RETRIEVE"
+        assert (meta.op.start, meta.op.end) == (0, reported)
+        assert meta.op.block_ids[1] == ring_blocks
+        if reported < prompt:
+            kwargs = mock_io.scheduler.free_lookup_locks.call_args.kwargs
+            assert kwargs["extra_ranges"] == ((reported, prompt),)
+    finally:
+        scheduler.shutdown()

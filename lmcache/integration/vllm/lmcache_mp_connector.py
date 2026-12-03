@@ -65,10 +65,11 @@ from lmcache.integration.vllm.kv_cache_group_edits import (
 )
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
+    get_per_request_ring_hints,
     group_prefix_replay_tokens,
     group_specs,
     is_align_mode_mamba_group,
-    is_per_request_state_group,
+    is_per_request_ring_group,
     is_scratch_group,
     is_windowed_group,
     tokens_per_group_block,
@@ -623,9 +624,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       its boundary (token count) on vLLM's prefix-cache grid below the
       prompt's last token, and let a lookup hit stop mid-chunk. Defaults to
       False. A request whose ``kv_transfer_params`` set
-      ``lmcache.temporary_unfull_chunk`` stores it read-once. Not yet
-      supported for models with per-request ring state
-      (``CircularBufferSpec``). See
+      ``lmcache.temporary_unfull_chunk`` stores it read-once. A model with
+      per-request ring state (``CircularBufferSpec``) also stores its ring
+      blocks with an unfull chunk ending off the prefix-cache grid; not yet
+      supported with prefill-context parallelism. See
       ``docs/design/v1/multiprocess/unfull_chunk.md``.
     """
 
@@ -720,17 +722,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._save_unfull_chunk
             and kv_cache_config is not None
             and any(
-                is_per_request_state_group(group)
+                is_per_request_ring_group(group)
                 for group in kv_cache_config.kv_cache_groups
             )
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
         ):
-            # Resuming mid-chunk needs the ring's open compression group,
-            # which LMCache does not store yet: the hit would load garbage.
+            # Not yet validated end to end: a wrong ring on resume is wrong
+            # output, not a cache miss.
             raise ValueError(
-                "lmcache.mp.save_unfull_chunk does not support models with "
-                "per-request ring state (CircularBufferSpec) yet"
+                "lmcache.mp.save_unfull_chunk does not support per-request ring "
+                "state (CircularBufferSpec) with prefill-context parallelism yet"
             )
-
         self._enable_kv_events = bool(
             getattr(vllm_config, "kv_events_config", None) is not None
             and vllm_config.kv_events_config.enable_kv_cache_events
@@ -972,6 +974,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             ]
             if kv_cache_config is not None
             else []
+        )
+        # Per-request rings travel only with unfull chunks (the worker adds
+        # them from its registration hints).
+        self._ring_group_ids = frozenset(
+            engine_group_idx
+            for engine_group_idx, group in enumerate(
+                kv_cache_config.kv_cache_groups if kv_cache_config is not None else ()
+            )
+            if self._save_unfull_chunk and is_per_request_ring_group(group)
         )
         # Grid of unfull-chunk boundaries: boundary-state offloads lie on vLLM's
         # prefix-cache hash grid; otherwise prefix-cache hits land on the
@@ -1596,8 +1607,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # A full-prompt hit reports every token, unless vLLM would then not
         # allocate or not keep a block the hit needs.
         if ret == len(request.all_token_ids):
-            if self._prefix_replay_tokens > 0:
-                # SWA bounded replay floors the hit to a block, so give back a chunk.
+            if self._prefix_replay_tokens > 0 or (
+                self._ring_group_ids and ret % self._unfull_chunk_grid == 0
+            ):
+                # SWA bounded replay floors the hit to a block, so give back a
+                # chunk. So does a ring model's hit ending on the grid: it
+                # brings no ring, and recomputing token P - 1 reopens the
+                # compression group P closed.
                 chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
                 aligned = max(0, (ret - 1) // chunk * chunk)
                 if aligned < ret:
@@ -2067,6 +2083,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 request_tracker,
                 lmcache_tokens_per_chunk,
                 group_tokens_per_block=self._group_tokens_per_block,
+                ring_group_ids=self._ring_group_ids,
+                tail_grid_tokens=self._unfull_chunk_grid,
             )
             if r_metadata is not None:
                 metadata.add_request_metadata(r_metadata)
@@ -2387,6 +2405,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._unfull_chunk_grid,
             boundary_state_blocks,
             self._boundary_state_groups,
+            self._ring_group_ids,
         ):
             if pool is not None and boundary_state_block_ids:
                 pool.touch(
@@ -2419,6 +2438,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         kv_caches = apply_kv_cache_group_edits(
             kv_cache_config, kv_caches, layout_hints=layout_hints
         )
+        if self._save_unfull_chunk:
+            # An unfull chunk carries the request's ring blocks, so the server
+            # needs the ring layers.
+            layout_hints["per_request_ring_hints"] = get_per_request_ring_hints(
+                kv_cache_config, kv_caches
+            )
         engine_group_infos = create_engine_group_infos_from_vllm(
             kv_cache_config,
             kv_caches,
