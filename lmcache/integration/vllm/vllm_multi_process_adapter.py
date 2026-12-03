@@ -26,13 +26,17 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    TransferContext,
+    create_transfer_context,
+)
 from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
@@ -41,6 +45,8 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventRecord,
+    RequestSnapshot,
+    RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
@@ -671,6 +677,8 @@ class LMCacheMPSchedulerAdapter:
 
         self.model_name = model_name
         self.parallel_strategy = parallel_strategy
+        self._snapshot_scheduler_id = uuid.uuid4().hex
+        self._snapshot_sequence = 0
 
         # Read chunk size from lmcache
         chunk_sizes: dict[str, int] = {}
@@ -1129,6 +1137,35 @@ class LMCacheMPSchedulerAdapter:
             self.req_clients[url].report_block_allocation(
                 os.getpid(), self.model_name, records
             )
+
+    def report_request_snapshot(
+        self,
+        requests: tuple[RequestSnapshotEntry, ...],
+        scheduling_policy: str,
+    ) -> bool:
+        """Submit a snapshot to every backing server without waiting for replies.
+
+        Args:
+            requests: Copied request records; their order is not scheduling order.
+            scheduling_policy: vLLM scheduling policy name, such as ``fcfs``.
+
+        Returns:
+            True if submitted, False if skipped because the adapter is unhealthy.
+        """
+        if not self.is_healthy:
+            return False
+
+        self._snapshot_sequence += 1
+        snapshot = RequestSnapshot(
+            scheduler_id=self._snapshot_scheduler_id,
+            sequence=self._snapshot_sequence,
+            model_name=self.model_name,
+            scheduling_policy=scheduling_policy,
+            requests=requests,
+        )
+        for client in self.req_clients.values():
+            client.report_request_snapshot(snapshot)
+        return True
 
     # Helper functions
     def _buffer_kv_events(self, events: Sequence[CacheEvent]) -> None:
@@ -1774,7 +1811,10 @@ class LMCacheMPWorkerAdapter:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Start once, after readiness or on direct adapter users' first I/O."""
+        """Start once, after readiness or on direct adapter users' first I/O.
+
+        Registration-aware probes recover lost KV state before restoring health.
+        """
         if self._heartbeat is not None:
             return
         with self._heartbeat_lock:
@@ -1787,8 +1827,54 @@ class LMCacheMPWorkerAdapter:
                 instance_id=self.instance_id,
             )
             heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.start()
             self._heartbeat = heartbeat
+
+    def _probe_registration(self) -> bool | None:
+        """Probe primary KV state, except while the engine has released it."""
+        with self._registration_lock:
+            context = None if self._kv_caches_released else self.transfer_ctx
+        if context is None:
+            return (
+                True
+                if send_ping(
+                    self.req_client, self._heartbeat_interval, self.instance_id
+                )
+                else None
+            )
+        registration_type = (
+            "register_kv_cache_engine_driven_context"
+            if isinstance(context, EngineDrivenTransferContext)
+            else "register_kv_cache"
+        )
+        deadline = time.monotonic() + self._heartbeat_interval
+        try:
+            probe = self.req_client.ping_registered(self.instance_id, registration_type)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            return probe.result(timeout=remaining)
+        except REQUEST_FAILURES:
+            logger.debug("Worker registration probe failed", exc_info=True)
+
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            capabilities = self.req_client.get_experimental()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            features = capabilities.result(timeout=remaining)
+        except REQUEST_FAILURES:
+            logger.debug("Worker heartbeat capability check failed", exc_info=True)
+            return None
+        if "ping_registered" in features:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
+            return True
+        return None
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
@@ -1800,9 +1886,9 @@ class LMCacheMPWorkerAdapter:
         return heartbeat is not None and heartbeat.stop_requested
 
     def _reregister_kv_caches_callback(self) -> bool:
-        """Heartbeat recover callback: re-register KV caches after the
-        server returns. Runs on the heartbeat thread, before the health
-        event is set.
+        """Re-register KV caches after an outage or missing-registration probe.
+
+        Runs on the heartbeat thread before the health event is set.
 
         Returns:
             ``True`` if nothing needs re-registering or registration
