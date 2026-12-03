@@ -82,8 +82,9 @@ are reused.
 The Python factory passes `setup_config` to the Rust `RawBlockConnector` and
 returns `NativeConnectorL2Adapter`. The connector owns the key index, free
 slots, pins and checkpoints. It uses `RawBlockDevice` for POSIX and io_uring,
-including NVMe command passthrough. The shared Python key codec preserves the
-reversible RawBlock key format used in version-1 checkpoints.
+including NVMe command passthrough. The Rust key codec preserves the reversible
+RawBlock key format used in version-1 checkpoints and constructs Python
+`ObjectKey` instances for inventory and listener events.
 
 ## Adapter Contract
 

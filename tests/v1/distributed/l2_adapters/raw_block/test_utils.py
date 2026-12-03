@@ -21,6 +21,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.key_codec import format_storage_key
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
@@ -53,6 +54,13 @@ def make_raw_block_file(
     with open(path, "wb") as f:
         f.truncate(size_bytes)
     return path
+
+
+def legacy_raw_block_key(key: ObjectKey) -> str:
+    """Encode a key with the Python format used to write version-1 images."""
+    return format_storage_key(
+        key, "{quoted_model}@{rank}@{group}@{hash}{suffix}", rank_format="#010x"
+    )
 
 
 def make_object_key(

@@ -231,6 +231,13 @@ def test_raw_block_forwards_setup_config_to_rust(monkeypatch):
     }
     assert passed["num_workers"] == 3
     assert passed["per_op_workers"] == {"retrieve": 2}
+    assert passed.keys() == {
+        "setup_config",
+        "l1",
+        "gpu_count",
+        "num_workers",
+        "per_op_workers",
+    }
 
 
 @requires_raw_block_ext
