@@ -2676,6 +2676,59 @@ def _p2p_peers(
             adapter.close()
 
 
+def test_p2p_lookup_preserves_peer_recency_for_l1_covered_columns(
+    l1_manager: DramL1Manager,
+) -> None:
+    """A peer refreshes the covered prefix while a local adapter skips it."""
+    keys = [make_object_key(i) for i in range(4)]
+    cold_keys = [make_object_key(i) for i in range(100, 102)]
+    peer_order = keys + cold_keys
+    lookup_sizes: list[int] = []
+    local = LookupCountingAdapter()
+    layout = make_layout()
+    write_keys_to_l1(l1_manager, keys[:2], layout)
+    store_keys_in_l2(local, keys[2:3], layout)
+
+    def peer_lookup(
+        requested: list[ObjectKey], _layouts: dict[int, MemoryLayoutDesc]
+    ) -> _PeerFuture:
+        lookup_sizes.append(len(requested))
+        for key in requested:
+            peer_order.remove(key)
+            peer_order.append(key)
+        return _PeerFuture(value=7)
+
+    with _p2p_peers(["holds"], len(keys)) as (peers, clients):
+        client = clients[0]
+        client.p2p_lookup_and_lock.side_effect = peer_lookup
+        client.p2p_query_lookup_results.side_effect = lambda *_args: _PeerFuture(
+            value=[
+                TransferChannelAddress(offset=i, size=1)
+                for i in range(lookup_sizes[-1])
+            ]
+        )
+        ctrl = make_controller(l1_manager, [local, *peers], DefaultPrefetchPolicy())
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+            result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == [0, 1, 2, 3]
+            l1_manager.finish_read(keys)
+            assert local.lookup_keys == [keys[2:]]
+            assert wait_for_condition(
+                lambda: sum(
+                    len(call.args[0])
+                    for call in client.p2p_unlock_objects.call_args_list
+                )
+                == lookup_sizes[-1]
+            )
+            assert peer_order[:2] == cold_keys
+            assert client.p2p_lookup_and_lock.call_args.args[0] == keys
+        finally:
+            ctrl.stop()
+            local.close()
+
+
 class TestP2PPeerFailures:
     @pytest.mark.parametrize("behavior", ["never_acks", "ack_fails", "query_fails"])
     def test_a_failing_peer_does_not_lose_a_healthy_peers_hits(

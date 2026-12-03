@@ -486,8 +486,8 @@ class InFlightPrefetchRequest:
     # first load result is admitted.
     l2_loaded_cells: Bitmap2D = field(default_factory=lambda: Bitmap2D([]))
 
-    # Original grid positions of the compact, rectangular L2 lookup.
-    l2_lookup_cells: Bitmap2D = field(init=False)
+    # Original grid positions submitted to each L2 adapter.
+    l2_lookup_cells: dict[int, Bitmap2D] = field(default_factory=dict)
 
     # Every cell an allowed L1 held or an L2 lookup pinned, recorded before
     # the plan trims anything; reported as found_cells at finish.
@@ -509,7 +509,6 @@ class InFlightPrefetchRequest:
         self.found_cells = Bitmap2D.zeros(
             len(self.key_groups), len(self.key_groups[0].keys)
         )
-        self.l2_lookup_cells = self.found_cells.ones_like()
 
     def get_flattened_keys(self) -> list[ObjectKey]:
         """Return a flattened list of all keys in the request"""
@@ -1326,24 +1325,32 @@ class PrefetchController(StorageControllerInterface):
             self._retire_request(request)
             return
 
-        # P2P peers require equal-width rows. Drop a column only when every
-        # row is already read-locked in L1, keeping the remaining grid rectangular.
-        request.l2_lookup_cells -= Bitmap2D(all_grouped(l1_found.to_list()))
-        flattened_keys = _gather_keys(request.key_groups, request.l2_lookup_cells)
+        # Full and compact results have different positions in the original grid.
+        full_cells = l1_found.ones_like()
+        compact_cells = full_cells - Bitmap2D(all_grouped(l1_found.to_list()))
+        full_keys = request.get_flattened_keys()
+        compact_keys = _gather_keys(request.key_groups, compact_cells)
+        event_keys = compact_keys
         for adapter_idx, adapter in active_adapters.items():
+            if adapter.requires_lookup_for_recency:
+                lookup_cells, lookup_keys = full_cells, full_keys
+                event_keys = full_keys
+            else:
+                lookup_cells, lookup_keys = compact_cells, compact_keys
             task_id = adapter.submit_lookup_and_lock_task(
-                flattened_keys, spec.group_layout_descs
+                lookup_keys, spec.group_layout_descs
             )
             request.inflight_lookup_tasks[adapter_idx] = task_id
+            request.l2_lookup_cells[adapter_idx] = lookup_cells
 
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_PREFETCH_LOOKUP_SUBMITTED,
                 metadata={
                     "request_id": request_id,
-                    "key_count": len(flattened_keys),
+                    "key_count": len(event_keys),
                     "adapter_count": len(request.inflight_lookup_tasks),
-                    "key_count_per_salt": Counter(k.cache_salt for k in flattened_keys),
+                    "key_count_per_salt": Counter(k.cache_salt for k in event_keys),
                 },
             )
         )
@@ -1472,7 +1479,9 @@ class PrefetchController(StorageControllerInterface):
             if result is None:
                 continue
 
-            l2_found_bitmap = _scatter_bitmaps(request.l2_lookup_cells, result)
+            l2_found_bitmap = _scatter_bitmaps(
+                request.l2_lookup_cells.pop(adapter_idx), result
+            )
             request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
             request.found_cells += l2_found_bitmap
 

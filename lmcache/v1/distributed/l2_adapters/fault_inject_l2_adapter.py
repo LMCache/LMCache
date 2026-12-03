@@ -399,6 +399,15 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         """Delegate the delete to the inner adapter."""
         self._inner.delete(keys)
 
+    @property
+    def requires_lookup_for_recency(self) -> bool:
+        """Return whether the inner adapter needs lookup to refresh recency."""
+        return self._inner.requires_lookup_for_recency
+
+    def submit_touch(self, keys: list[ObjectKey]) -> None:
+        """Forward the eviction touch to the wrapped adapter."""
+        self._inner.submit_touch(keys)
+
     def get_usage(self) -> AdapterUsage:
         """Return the inner adapter's usage; this layer holds no data of its own."""
         return self._inner.get_usage()

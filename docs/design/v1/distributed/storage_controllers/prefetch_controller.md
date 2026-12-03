@@ -169,16 +169,15 @@ afterwards.
    alone serve the request (under `"prefix"` they fold to a hit over every
    chunk, under `"full"` and `"whole_chunk"` L1 holds every cell), plan from
    L1 alone and finish (steps 3 and 7 with an empty L2 map).
-   Otherwise, omit columns already read-locked in every row across the allowed
-   L1 managers, then submit the remaining rectangular grid to each eligible
-   adapter. For example, L1 rows `[1, 1, 0, 1]` and `[1, 0, 1, 1]` leave
-   columns 1 and 2 in both lookup rows. Keeping equal-width rows preserves
-   the P2P peer contract even when individual rows have different misses.
-   As each result arrives (`_poll_lookup_results`), scatter it back to the
-   original columns before recording `l2_locked_keys`. L1 locks protect the
-   omitted columns until planning; subsequent planning and lock release use
-   the original grid. `L2_PREFETCH_LOOKUP_SUBMITTED.key_count` counts only
-   the submitted keys.
+   Otherwise, adapters with request-end recency touches omit columns held in
+   every row across the allowed L1 managers. For example, L1 rows
+   `[1, 1, 0, 1]` and `[1, 0, 1, 1]` leave columns 1 and 2 in both
+   lookup rows. Peer adapters receive the full grid because a local
+   request-end touch does not reach the peer's L1 eviction state.
+   As each result arrives (`_poll_lookup_results`), scatter it using that
+   adapter's submitted grid before recording `l2_locked_keys`. Planning and
+   lock release use the original grid. `L2_PREFETCH_LOOKUP_SUBMITTED.key_count`
+   counts the request positions sent to at least one adapter.
 3. **Plan** (`_plan_load`). Call `policy.plan_load` on the two maps. Release
    every L1 lock and every L2 lock outside the plan, then set both locked maps
    to the plan.
@@ -291,12 +290,8 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
   because which adapter (and so which L1) serves each cell is known only after
   planning. Exact for one L1; it under-admits with several.
 - **Column-granular lookup filtering.** A column with any L1 miss is looked up
-  in every row, including rows where that column is already in L1. Filtering
-  individual cells would make row widths unequal, which P2P does not support.
-- **L2 recency skips L1-covered columns.** Adapters that refresh LRU recency
-  on lookup (S3, Valkey, Bigtable, HF bucket, SageMaker HyperPod) do not see
-  columns served entirely from L1, so a chunk hot in L1 can age out of L2
-  first.
+  in every row. Peer adapters always receive the original grid when an L2
+  lookup is needed, preserving peer recency updates for L1-covered columns.
 - **Write conflicts cost a redundant load.** A key that becomes resident in a
   readable L1 between the lookup and the reserve step is staged and loaded
   anyway, and admission keeps the resident copy. `l1_contended` reports a key
