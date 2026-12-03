@@ -527,7 +527,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             keys_stored: list[ObjectKey] = []
             sizes_stored: list[int] = []
             has_store_completion = False
-            keys_accessed: list[ObjectKey] = []
+            access_batches: list[list[ObjectKey]] = []
             keys_deleted: list[ObjectKey] = []
             sizes_deleted: list[int] = []
             # Events for synchronous ``delete()`` callers. We set these
@@ -610,7 +610,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                 bitmap.set(i)
                             if lookup_keys is not None:
                                 loaded_keys.extend(lookup_keys)
-                        keys_accessed.extend(loaded_keys)
+                        if loaded_keys:
+                            access_batches.append(loaded_keys)
                         self._completed_loads[task_id] = bitmap
                         self._load_efd.notify()
 
@@ -640,7 +641,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             # listener cannot stall further demux iterations.
             if keys_stored:
                 self._publish_keys_stored(keys_stored, sizes_stored)
-            if keys_accessed:
+            # Eviction policies prioritize earlier keys within a request.
+            for keys_accessed in access_batches:
                 try:
                     self._notify_keys_accessed(keys_accessed)
                 except Exception:

@@ -53,19 +53,19 @@ impl CheckpointLayout {
         })
     }
 
-    /// Return the newest copy with a matching format and valid payload CRC.
+    /// Return the newest readable copy with a matching format and valid payload CRC.
+    /// Log device read errors and skip unreadable copies.
     pub fn read_latest(
         &self,
         mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
     ) -> io::Result<Option<Checkpoint>> {
         let mut latest: Option<Checkpoint> = None;
         let mut block = vec![0; self.alignment];
-        let mut read_error = None;
         for index in 0..COPY_COUNT {
             let offset = self.copy_bytes * index;
             // An unreadable copy should not prevent recovery from its mirror.
             if let Err(error) = read(offset, &mut block) {
-                read_error = Some(error);
+                eprintln!("RawBlock checkpoint header read at offset {offset} failed: {error}");
                 continue;
             }
             let Some(header) = self.decode_header(&block) else {
@@ -83,8 +83,11 @@ impl CheckpointLayout {
                 .try_reserve_exact(physical_len)
                 .map_err(io::Error::other)?;
             payload.resize(physical_len, 0);
-            if let Err(error) = read(offset + self.alignment as u64, &mut payload) {
-                read_error = Some(error);
+            let payload_offset = offset + self.alignment as u64;
+            if let Err(error) = read(payload_offset, &mut payload) {
+                eprintln!(
+                    "RawBlock checkpoint payload read at offset {payload_offset} failed: {error}"
+                );
                 continue;
             }
             payload.truncate(header.payload_len);
@@ -95,10 +98,7 @@ impl CheckpointLayout {
                 });
             }
         }
-        match (latest, read_error) {
-            (None, Some(error)) => Err(error),
-            (latest, _) => Ok(latest),
-        }
+        Ok(latest)
     }
 
     /// Write a checkpoint payload before publishing the header for that copy.
@@ -173,6 +173,21 @@ mod tests {
 
     const ALIGN: usize = 512;
     const MAGIC: [u8; 8] = *b"LMCIDX01";
+
+    #[test]
+    fn unreadable_copy_with_empty_mirror_starts_with_no_checkpoint() {
+        let layout = CheckpointLayout::new(4 * ALIGN as u64, ALIGN, MAGIC, 1).unwrap();
+        let checkpoint = layout
+            .read_latest(|offset, output| {
+                if offset == 0 {
+                    return Err(io::Error::other("checkpoint header read failed"));
+                }
+                output.fill(0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(checkpoint.is_none());
+    }
 
     #[test]
     fn reads_newest_valid_copy_and_falls_back_on_corruption() {

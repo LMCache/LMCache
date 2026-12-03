@@ -45,9 +45,10 @@ and ``per_op_workers`` go at the top level.
 - ``meta_magic`` / ``meta_version``: Metadata checkpoint identity/version knobs.
 - ``meta_checkpoint_interval_sec`` / ``meta_idle_quiet_ms`` /
   ``meta_enable_periodic`` / ``meta_verify_on_load``: Checkpoint and recovery
-  controls carried over from the legacy raw-block backend. A periodic
-  checkpoint waits for ``meta_idle_quiet_ms`` without I/O, but not for more
-  than one extra interval, so steady traffic cannot hold it off.
+  controls carried over from the legacy raw-block backend. The worker checks
+  for changes once per checkpoint interval. At each check it writes dirty
+  metadata after the quiet period or once the metadata has been dirty for
+  a full interval, so steady traffic cannot hold it off.
 - ``load_checkpoint_on_init``: Load an existing on-device metadata checkpoint
   during startup (default ``true``). Set to ``false`` to start with an empty
   in-memory index instead.
@@ -97,13 +98,13 @@ and ``per_op_workers`` go at the top level.
   per-TP device-path mappings in MP mode.
 - ``raw_block`` remains ``"type": "raw_block"`` for all supported engines.
 - ``raw_block`` owns on-device slot allocation, checkpointing, and recovery
-  through ``RawBlockCore``. Slot reclamation is driven by the shared/global
+  through the Rust ``RawBlockConnector``. Slot reclamation is driven by the shared/global
   L2 eviction controller or explicit ``delete()`` calls.
-- header recovery dispatches by the engine's ``max_batch_size``. Engines with
-  ``max_batch_size == 1`` (such as posix) validate per-slot headers with an
-  internal pool of 8 reader threads, while engines with ``max_batch_size > 1``
-  (such as io_uring including ``io_uring_cmd``) read the same headers through
-  the shared batched path in ``max_batch_size``-sized chunks.
+- Recovery uses the newest readable checkpoint with a valid CRC. If both
+  copies are missing, invalid or unreadable, the adapter starts with an
+  empty index and logs any read errors.
+- Header verification during recovery uses up to 8 POSIX readers or batches
+  of up to 64 headers with io_uring, including ``io_uring_cmd``.
 - ``slot_bytes``, ``header_bytes``, and ``meta_total_bytes`` must be multiples
   of ``block_align``.
 - If ``use_odirect`` or ``use_uring_cmd`` is enabled, the server's

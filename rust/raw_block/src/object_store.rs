@@ -3,7 +3,7 @@
 //! RawBlock object index and the native connector that owns it.
 
 use super::key_codec::{decode_key, encode_key};
-use super::RawBlockDevice;
+use super::{pread_into, AlignedBuf, RawBlockDevice};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 const SLOT_MAGIC: &[u8; 8] = b"LMCBLK01";
 const SLOT_HEADER_LEN: usize = 24;
+const POSIX_RECOVERY_READERS: usize = 8;
 
 fn nvme_transfer_limit(path: &str, align: usize) -> PyResult<usize> {
     let namespace = Path::new(path)
@@ -682,51 +683,32 @@ impl Backend {
         }
         let mut seen = HashSet::new();
         let mut entries = BTreeMap::new();
-        let eligible = doc.entries.into_iter().filter(|(_, entry)| {
-            entry
-                .offset
-                .checked_sub(cfg.meta_total_bytes)
-                .is_some_and(|relative| {
-                    relative % cfg.slot_bytes as u64 == 0
-                        && self.slot(entry.offset) < doc.next_slot
-                        && entry.size > 0
-                        && entry.size <= cfg.slot_bytes - cfg.header_bytes
-                })
-        });
-        let mut eligible = eligible.peekable();
-        while eligible.peek().is_some() {
-            let batch: Vec<_> = eligible.by_ref().take(64).collect();
-            let mut valid = vec![true; batch.len()];
-            if cfg.meta_verify_on_load {
-                let headers = batch
-                    .iter()
-                    .map(|_| {
-                        PyByteArray::new_with(py, cfg.header_bytes, |buf| {
-                            buf.fill(0);
-                            Ok(())
-                        })
+        let eligible: Vec<_> = doc
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| {
+                entry
+                    .offset
+                    .checked_sub(cfg.meta_total_bytes)
+                    .is_some_and(|relative| {
+                        relative % cfg.slot_bytes as u64 == 0
+                            && self.slot(entry.offset) < doc.next_slot
+                            && entry.size > 0
+                            && entry.size <= cfg.slot_bytes - cfg.header_bytes
                     })
-                    .collect::<PyResult<Vec<_>>>()?;
-                let results = self.read_batch(
-                    py,
-                    batch.iter().map(|(_, entry)| entry.offset).collect(),
-                    headers
-                        .iter()
-                        .map(|header| header.clone().into_any())
-                        .collect(),
-                    vec![cfg.header_bytes; batch.len()],
-                );
-                for (i, ((key, entry), (ok, _))) in batch.iter().zip(results).enumerate() {
-                    // These arrays are private and transport I/O has completed.
-                    valid[i] = ok
-                        && unsafe { headers[i].as_bytes() }[..SLOT_HEADER_LEN]
-                            == slot_header(key, entry.size);
-                }
+            })
+            .collect();
+        let mut valid = vec![true; eligible.len()];
+        if cfg.meta_verify_on_load && !eligible.is_empty() {
+            if self.device.use_iouring {
+                self.verify_uring_headers(py, &eligible, &mut valid)?;
+            } else {
+                self.verify_posix_headers(py, &eligible, &mut valid)?;
             }
-            for ((key, entry), valid) in batch.into_iter().zip(valid) {
-                if valid && seen.insert(self.slot(entry.offset)) {
-                    entries.insert(key, entry);
-                }
+        }
+        for ((key, entry), valid) in eligible.into_iter().zip(valid) {
+            if valid && seen.insert(self.slot(entry.offset)) {
+                entries.insert(key, entry);
             }
         }
         let mut index = self.state.lock().unwrap();
@@ -737,6 +719,83 @@ impl Backend {
             index.recycle(slot);
         }
         Ok(())
+    }
+
+    fn verify_uring_headers(
+        &self,
+        py: Python<'_>,
+        entries: &[(String, Entry)],
+        valid: &mut [bool],
+    ) -> PyResult<()> {
+        let header_bytes = self.config.header_bytes;
+        for (batch, valid) in entries.chunks(64).zip(valid.chunks_mut(64)) {
+            let headers = batch
+                .iter()
+                .map(|_| {
+                    PyByteArray::new_with(py, header_bytes, |buf| {
+                        buf.fill(0);
+                        Ok(())
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let results = self.read_batch(
+                py,
+                batch.iter().map(|(_, entry)| entry.offset).collect(),
+                headers
+                    .iter()
+                    .map(|header| header.clone().into_any())
+                    .collect(),
+                vec![header_bytes; batch.len()],
+            );
+            for (i, ((key, entry), (ok, _))) in batch.iter().zip(results).enumerate() {
+                // These arrays are private and transport I/O has completed.
+                valid[i] = ok
+                    && unsafe { headers[i].as_bytes() }[..SLOT_HEADER_LEN]
+                        == slot_header(key, entry.size);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_posix_headers(
+        &self,
+        py: Python<'_>,
+        entries: &[(String, Entry)],
+        valid: &mut [bool],
+    ) -> PyResult<()> {
+        let header_bytes = self.config.header_bytes;
+        let alignment = self.config.block_align;
+        let fd = self.device.fd;
+        let chunk_len = entries.len().div_ceil(POSIX_RECOVERY_READERS);
+        py.allow_threads(|| {
+            thread::scope(|scope| {
+                let workers: Vec<_> = entries
+                    .chunks(chunk_len)
+                    .zip(valid.chunks_mut(chunk_len))
+                    .map(|(entries, valid)| {
+                        scope.spawn(move || -> PyResult<()> {
+                            let buffer = AlignedBuf::new(header_bytes, alignment)?;
+                            for ((key, entry), valid) in entries.iter().zip(valid) {
+                                let read =
+                                    pread_into(fd, entry.offset, buffer.as_mut_ptr(), header_bytes);
+                                *valid = read.is_ok() && {
+                                    // A successful read initialized the whole aligned buffer.
+                                    let header = unsafe {
+                                        std::slice::from_raw_parts(buffer.as_ptr(), SLOT_HEADER_LEN)
+                                    };
+                                    header == slot_header(key, entry.size)
+                                };
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    worker.join().expect("RawBlock recovery reader panicked")?;
+                }
+                Ok(())
+            })
+        })
     }
 
     fn checkpoint(&self, force: bool) -> PyResult<()> {
@@ -1495,13 +1554,11 @@ impl RawBlockConnector {
             let backend = backend.clone();
             thread::spawn(move || {
                 let (stop, wake) = &backend.stop_checkpoint;
+                let interval =
+                    Duration::from_secs(backend.config.meta_checkpoint_interval_sec.max(1));
                 loop {
                     let (stopped, _) = wake
-                        .wait_timeout_while(
-                            stop.lock().unwrap(),
-                            Duration::from_millis(100),
-                            |stop| !*stop,
-                        )
+                        .wait_timeout_while(stop.lock().unwrap(), interval, |stop| !*stop)
                         .unwrap();
                     if *stopped {
                         break;
