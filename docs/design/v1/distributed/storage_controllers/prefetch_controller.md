@@ -70,6 +70,7 @@ PrefetchController(l1_managers, l1_manager_descriptors,
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
 wait_prefetch_result(request_id, timeout) -> bool            # does not consume
+abandon_prefetch_request(request_id) -> dict[ObjectKey, int]  # read locks to release
 add_adapter(adapter_id, adapter, descriptor) / request_remove_adapter(adapter_id)
 start() / stop()
 ```
@@ -85,6 +86,13 @@ background loop and admitted in arrival order under the in-flight watermark
 `key_groups` order), split into the disjoint `l1_hit_cells` (L1 already held
 them) and `l2_hit_cells` (loaded by this request). Under `LOCK` every hit cell
 is read-locked its row's `num_kv_readers` times for the caller.
+
+`abandon_prefetch_request` is thread-safe and gives up a request whose result
+nobody will query. A finished request loses its result, and the call returns
+the read locks it retained (key to L1 manager id) for the caller to release. A
+request still in progress publishes no result when it finishes and releases
+its own locks then; the call returns an empty map. A request whose result was
+already queried is left unchanged, and the call returns an empty map.
 
 ## Admission
 
@@ -127,8 +135,16 @@ starting when L1, full of resident data, could not hold its loads.
 
 **Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
 prefix leg) waits in its own queue, and no `NORMAL` request starts while one
-waits. It passes the same checks; its prefix leg was charged at the worst case
-of the whole prompt, so it fits once in-flight lookups settle.
+waits. It passes the same checks, except that `spec.held_bytes` are left out of
+`prefetch_locked_bytes`: the bytes its lookup's earlier legs hold read-locked.
+The lookup releases them only after this leg has run, so counting them would
+make the leg wait for its own locks until the read TTL expires, and the
+retrieve would then miss the expired objects. Locks of other lookups still
+count, so a burst stays inside the budget.
+
+Its prefix leg was charged at the worst case of the whole prompt, so it fits
+once in-flight lookups settle, provided the caller submits only what it will
+use: CacheBlend resolves overlapping matches before it submits.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by
@@ -295,6 +311,10 @@ with a real `DramL1Manager` and `MockL2Adapter`:
   cells, `"whole_chunk"` keeps only the columns every row reserved); a key
   another writer admits after the lock pass is still served under both
   `"prefix"` and `"full"`; an L1 hit survives a racing evictor.
+- `TestAbandonPrefetchRequest` — abandoning a finished request hands its
+  read locks to the caller and drops its result; abandoning one still loading
+  hands over nothing, and the request releases its locks and publishes no
+  result when it finishes.
 - `TestLockModeAndRetention` — `NO_LOCK` releases every L1 lock at finish and
   leaves loaded objects permanent; `"skip_l1"` deletes loaded keys after the
   retrieve, `"default"` keeps them.

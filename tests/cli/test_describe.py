@@ -5,12 +5,14 @@
 from argparse import Namespace
 from collections.abc import Mapping
 from http.client import IncompleteRead
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from threading import Event, Thread
 from unittest.mock import patch
 import json
+import time
 
 # Third Party
+from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 import pytest
 
 # First Party
@@ -20,7 +22,6 @@ from lmcache.cli.commands.describe import (
     fetch_health,
     fetch_json,
     fetch_metric_totals,
-    fetch_running_requests,
     fmt_health,
     normalize_url,
     safe_get,
@@ -652,54 +653,6 @@ class TestFetchHealth:
         assert fetch_health("http://127.0.0.1:19999/health") is False
 
 
-class TestFetchRunningRequests:
-    def _serve(self, body: bytes, code: int = 200):
-        handler = type(
-            "_H",
-            (_MockHandler,),
-            {"response_body": body, "response_code": code},
-        )
-        server = HTTPServer(("127.0.0.1", 0), handler)
-        port = server.server_address[1]
-        t = Thread(target=server.handle_request, daemon=True)
-        t.start()
-        return server, port
-
-    def test_single_series(self):
-        body = (
-            b"# HELP vllm:num_requests_running Number of running requests.\n"
-            b"# TYPE vllm:num_requests_running gauge\n"
-            b'vllm:num_requests_running{model_name="m"} 3.0\n'
-        )
-        server, port = self._serve(body)
-        try:
-            assert fetch_running_requests(f"http://127.0.0.1:{port}/metrics") == 3
-        finally:
-            server.server_close()
-
-    def test_sums_multiple_series(self):
-        body = (
-            b'vllm:num_requests_running{model_name="a"} 3.0\n'
-            b'vllm:num_requests_running{model_name="b"} 1.0\n'
-        )
-        server, port = self._serve(body)
-        try:
-            assert fetch_running_requests(f"http://127.0.0.1:{port}/metrics") == 4
-        finally:
-            server.server_close()
-
-    def test_metric_absent(self):
-        body = b"# only other metrics here\nvllm:num_requests_waiting 5.0\n"
-        server, port = self._serve(body)
-        try:
-            assert fetch_running_requests(f"http://127.0.0.1:{port}/metrics") is None
-        finally:
-            server.server_close()
-
-    def test_connection_refused(self):
-        assert fetch_running_requests("http://127.0.0.1:19999/metrics") is None
-
-
 # ---------------------------------------------------------------------------
 # describe kvcache: cache hits from /metrics
 # ---------------------------------------------------------------------------
@@ -731,11 +684,13 @@ def _lookup_metrics_text(series: Mapping[str, tuple[float, float]]) -> bytes:
     return ("\n".join(lines) + "\n").encode()
 
 
-class _KVCacheServer:
-    """Serve ``/status`` JSON and a ``/metrics`` response on a free port.
+class _StubServer:
+    """Serve JSON routes and a ``/metrics`` response on a free port.
 
-    A ``metrics_length`` larger than the body makes ``/metrics`` close before
-    its declared length, as a server that dies mid-response does.
+    ``json_routes`` defaults to the kvcache ``/status``. A ``metrics_length``
+    larger than the body makes ``/metrics`` close before its declared length,
+    as a server that dies mid-response does. With ``stall_metrics``,
+    ``/metrics`` sends nothing until the server is closed.
     """
 
     def __init__(
@@ -743,46 +698,57 @@ class _KVCacheServer:
         metrics_body: bytes,
         metrics_code: int = 200,
         metrics_length: int | None = None,
+        json_routes: Mapping[str, object] | None = None,
+        stall_metrics: bool = False,
     ) -> None:
-        status_body = json.dumps(SAMPLE_STATUS).encode()
+        routes = {"/status": SAMPLE_STATUS} if json_routes is None else json_routes
+        bodies = {path: json.dumps(doc).encode() for path, doc in routes.items()}
+        self._release = release = Event()
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 length = None
-                if self.path == "/status":
-                    code, body = 200, status_body
+                if self.path in bodies:
+                    code, body = 200, bodies[self.path]
                 elif self.path == "/metrics":
+                    if stall_metrics:
+                        release.wait()
                     code, body = metrics_code, metrics_body
                     length = metrics_length
                 else:
                     code, body = 404, b""
-                self.send_response(code)
-                self.send_header("Content-Length", str(length or len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(length or len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client gave up on a stalled /metrics.
 
             def log_message(self, format, *args) -> None:
                 pass
 
-        self._server = HTTPServer(("127.0.0.1", 0), Handler)
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
         self._thread = Thread(target=self._server.serve_forever, daemon=True)
 
-    def __enter__(self) -> "_KVCacheServer":
+    def __enter__(self) -> "_StubServer":
         self._thread.start()
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self._release.set()
         self._server.shutdown()
         self._server.server_close()
 
 
-def _describe_kvcache_json(url: str) -> dict:
-    """Run ``describe kvcache --format json`` against *url*; return metrics."""
+def _describe_json(url: str, target: str = "kvcache") -> dict:
+    """Run ``describe <target> --format json`` against *url*; return metrics."""
     # Standard
     import io
 
-    args = Namespace(target="kvcache", url=url, format="json", output=None)
+    args = Namespace(target=target, url=url, format="json", output=None)
     buf = io.StringIO()
     with patch("sys.stdout", buf):
         DescribeCommand().execute(args)
@@ -803,8 +769,8 @@ class TestDescribeKvcacheCacheHits:
     """``describe kvcache`` reports lookup hits from the server's ``/metrics``."""
 
     def test_sums_series_and_derives_rates(self) -> None:
-        with _KVCacheServer(_lookup_metrics_text(_HIT_SERIES)) as server:
-            metrics = _describe_kvcache_json(server.url)
+        with _StubServer(_lookup_metrics_text(_HIT_SERIES)) as server:
+            metrics = _describe_json(server.url)
 
         assert metrics["cache_hits"] == {
             "lookup_requested_tokens": 1024,
@@ -845,16 +811,16 @@ class TestDescribeKvcacheCacheHits:
     def test_unavailable_hits_show_na(
         self, body: bytes, code: int, length: int | None
     ) -> None:
-        with _KVCacheServer(body, metrics_code=code, metrics_length=length) as server:
-            metrics = _describe_kvcache_json(server.url)
+        with _StubServer(body, metrics_code=code, metrics_length=length) as server:
+            metrics = _describe_json(server.url)
 
         assert metrics["cache_hits"] == _NA_HITS
         assert metrics["health"] == "OK"
 
     def test_rates_na_before_first_lookup(self) -> None:
         zeros = {short: (0, 0) for short in _HIT_SERIES}
-        with _KVCacheServer(_lookup_metrics_text(zeros)) as server:
-            hits = _describe_kvcache_json(server.url)["cache_hits"]
+        with _StubServer(_lookup_metrics_text(zeros)) as server:
+            hits = _describe_json(server.url)["cache_hits"]
 
         assert hits["lookup_requested_tokens"] == 0
         assert hits["lookup_hit_tokens"] == 0
@@ -864,7 +830,7 @@ class TestDescribeKvcacheCacheHits:
 
 class TestFetchMetricTotals:
     def test_reads_counter_families_and_omits_absent(self) -> None:
-        with _KVCacheServer(_lookup_metrics_text(_HIT_SERIES)) as server:
+        with _StubServer(_lookup_metrics_text(_HIT_SERIES)) as server:
             totals = fetch_metric_totals(
                 f"{server.url}/metrics",
                 ["lmcache_mp_lookup_hit_tokens", "lmcache_mp_not_exported"],
@@ -921,8 +887,8 @@ class TestDescribeEngineFields:
                 return_value=is_healthy,
             ),
             patch(
-                "lmcache.cli.commands.describe.fetch_running_requests",
-                return_value=3,
+                "lmcache.cli.commands.describe.fetch_metric_totals",
+                return_value={"vllm:num_requests_running": 3.0},
             ),
         ):
             # Standard
@@ -986,8 +952,8 @@ class TestDescribeEngineDefaultUrl:
                 return_value=True,
             ),
             patch(
-                "lmcache.cli.commands.describe.fetch_running_requests",
-                return_value=3,
+                "lmcache.cli.commands.describe.fetch_metric_totals",
+                return_value={"vllm:num_requests_running": 3.0},
             ),
         ):
             # Standard
@@ -1021,3 +987,127 @@ class TestDescribeEngineErrors:
             with pytest.raises(SystemExit) as exc_info:
                 cmd.execute(FakeArgs())
             assert exc_info.value.code == 1
+
+
+# ---------------------------------------------------------------------------
+# describe engine: cache hits from vLLM /metrics
+# ---------------------------------------------------------------------------
+
+
+def _vllm_metrics_text(
+    running: tuple[float, float],
+    prefix: Mapping[str, tuple[float, float]],
+    external: Mapping[str, tuple[float, float]] | None = None,
+) -> bytes:
+    """Render vLLM metrics with ``prometheus_client``, one series per engine.
+
+    ``prefix`` and ``external`` map ``"queries"`` / ``"hits"`` to the two
+    engines' counts. ``external=None`` leaves the external counters out, as
+    an engine that does not export them (older vLLM) does.
+    """
+    registry = CollectorRegistry()
+    labels = ["model_name", "engine"]
+    engines = [("m", "0"), ("m", "1")]
+    gauge = Gauge("vllm:num_requests_running", "", labels, registry=registry)
+    for series, value in zip(engines, running, strict=True):
+        gauge.labels(*series).set(value)
+    families = {"vllm:prefix_cache": prefix}
+    if external is not None:
+        families["vllm:external_prefix_cache"] = external
+    for family, counts in families.items():
+        for kind, values in counts.items():
+            counter = Counter(f"{family}_{kind}", "", labels, registry=registry)
+            for series, value in zip(engines, values, strict=True):
+                counter.labels(*series).inc(value)
+    return generate_latest(registry)
+
+
+_PREFIX = {"queries": (600, 488), "hits": (300, 212)}
+_EXTERNAL = {"queries": (400, 176), "hits": (380, 164)}
+_ENGINE_ROUTES = {"/v1/models": SAMPLE_MODELS, "/health": {}}
+
+_NA_ENGINE_HITS = {
+    "prefix_cache_query_tokens": None,
+    "prefix_cache_hit_tokens": None,
+    "prefix_cache_hit_rate": None,
+    "external_cache_query_tokens": None,
+    "external_cache_hit_tokens": None,
+    "external_cache_hit_rate": None,
+}
+
+
+class TestDescribeEngineCacheHits:
+    """``describe engine`` reports prefix and external hits from ``/metrics``."""
+
+    def test_sums_series_and_derives_rates(self) -> None:
+        body = _vllm_metrics_text((2, 1), _PREFIX, _EXTERNAL)
+        with _StubServer(body, json_routes=_ENGINE_ROUTES) as server:
+            metrics = _describe_json(server.url, target="engine")
+
+        assert metrics["cache_hits"] == {
+            "prefix_cache_query_tokens": 1088,
+            "prefix_cache_hit_tokens": 512,
+            "prefix_cache_hit_rate": 47.1,
+            "external_cache_query_tokens": 576,
+            "external_cache_hit_tokens": 544,
+            "external_cache_hit_rate": 94.4,
+        }
+        # The same /metrics page also feeds the running-request count.
+        assert metrics["running_requests"] == 3
+        assert metrics["status"] == "OK"
+
+    def test_external_rows_na_when_counters_absent(self) -> None:
+        body = _vllm_metrics_text((0, 0), _PREFIX)
+        with _StubServer(body, json_routes=_ENGINE_ROUTES) as server:
+            hits = _describe_json(server.url, target="engine")["cache_hits"]
+
+        assert hits["prefix_cache_hit_rate"] == 47.1
+        assert hits["external_cache_query_tokens"] is None
+        assert hits["external_cache_hit_tokens"] is None
+        assert hits["external_cache_hit_rate"] is None
+
+    def test_metrics_unavailable_shows_na(self) -> None:
+        with _StubServer(b"", metrics_code=404, json_routes=_ENGINE_ROUTES) as server:
+            metrics = _describe_json(server.url, target="engine")
+
+        assert metrics["cache_hits"] == _NA_ENGINE_HITS
+        assert metrics["running_requests"] is None
+        assert metrics["model"] == "meta-llama/Llama-3.1-8B-Instruct"
+
+    def test_rates_na_before_first_request(self) -> None:
+        zeros = {"queries": (0, 0), "hits": (0, 0)}
+        body = _vllm_metrics_text((0, 0), zeros, zeros)
+        with _StubServer(body, json_routes=_ENGINE_ROUTES) as server:
+            hits = _describe_json(server.url, target="engine")["cache_hits"]
+
+        assert hits["prefix_cache_query_tokens"] == 0
+        assert hits["external_cache_hit_tokens"] == 0
+        assert hits["prefix_cache_hit_rate"] is None
+        assert hits["external_cache_hit_rate"] is None
+
+
+class TestStalledMetrics:
+    """A stalled ``/metrics`` must not hold up the report (#6987 review)."""
+
+    @pytest.mark.parametrize(
+        ("target", "routes", "na_hits"),
+        [
+            pytest.param("kvcache", None, _NA_HITS, id="kvcache"),
+            pytest.param("engine", _ENGINE_ROUTES, _NA_ENGINE_HITS, id="engine"),
+        ],
+    )
+    def test_report_waits_at_most_metrics_timeout(
+        self,
+        target: str,
+        routes: Mapping[str, object] | None,
+        na_hits: dict,
+    ) -> None:
+        with _StubServer(b"", json_routes=routes, stall_metrics=True) as server:
+            started = time.monotonic()
+            metrics = _describe_json(server.url, target=target)
+            elapsed = time.monotonic() - started
+
+        # One fetch under the 2 s /metrics timeout; 10 s was the old wait,
+        # and a second /metrics fetch would push this past 4 s.
+        assert elapsed < 4
+        assert metrics["cache_hits"] == na_hits

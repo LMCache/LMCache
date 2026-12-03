@@ -17,6 +17,7 @@ from lmcache.v1.common.custom_types import (
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
+    RequestSnapshot,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format.types import LayoutHints
@@ -216,12 +217,33 @@ class RequestClient(Protocol):
     def ping(self, instance_id: int | None) -> MessagingFuture[bool]: ...
 
     @rpc_method
+    def ping_registered(
+        self, instance_id: int, registration_type: str
+    ) -> MessagingFuture[bool]:
+        """Refresh worker liveness and report whether its KV registration exists."""
+        ...
+
+    @rpc_method
     def report_block_allocation(
         self,
         instance_id: int,
         model_name: str,
         records: list[BlockAllocationRecord],
     ) -> MessagingFuture[None]: ...
+
+    @rpc_method
+    def report_request_snapshot(
+        self, snapshot: RequestSnapshot
+    ) -> MessagingFuture[None]:
+        """Publish observed requests to the server's best-effort event bus.
+
+        Args:
+            snapshot: Immutable scheduler observations, including empty updates.
+
+        Returns:
+            A future for handler completion, not subscriber delivery.
+        """
+        ...
 
     @rpc_method
     def noop(self) -> MessagingFuture[str]: ...

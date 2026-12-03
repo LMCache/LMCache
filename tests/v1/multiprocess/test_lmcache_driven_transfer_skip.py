@@ -409,6 +409,7 @@ def test_primary_returns_before_history_is_published(
 
         workers = []
         connector = MagicMock()
+        connector._request_snapshot_enabled = False
         connector.lazy_offload = False
         connector._recurrent_history = scheduler
         connector._get_request_tracker.return_value = tracker

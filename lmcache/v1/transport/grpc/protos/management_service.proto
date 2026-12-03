@@ -43,6 +43,15 @@ message PingResponse {
   bool ok = 1;
 }
 
+message PingRegisteredRequest {
+  int64 instance_id = 1;
+  string registration_type = 2;
+}
+
+message PingRegisteredResponse {
+  bool registered = 1;
+}
+
 message BlockAllocationRecord {
   string req_id = 1;
   repeated int64 new_block_ids = 2;
@@ -57,12 +66,37 @@ message ReportBlockAllocationRequest {
 
 message ReportBlockAllocationResponse {}
 
+message RequestSnapshotEntry {
+  string request_id = 1;
+  repeated int64 token_ids = 2;
+  int64 priority = 3;
+  double arrival_time = 4;
+  string status = 5;
+}
+
+message RequestSnapshot {
+  string scheduler_id = 1;
+  int64 sequence = 2;
+  string model_name = 3;
+  string scheduling_policy = 4;
+  repeated RequestSnapshotEntry requests = 5;
+}
+
+message ReportRequestSnapshotRequest {
+  RequestSnapshot snapshot = 1;
+}
+
+message ReportRequestSnapshotResponse {}
+
 service ManagementService {
   rpc Clear(ClearRequest) returns (ClearResponse);
   rpc GetChunkSize(GetChunkSizeRequest) returns (GetChunkSizeResponse);
   rpc GetExperimental(GetExperimentalRequest) returns (GetExperimentalResponse);
   rpc Noop(NoopRequest) returns (NoopResponse);
   rpc Ping(PingRequest) returns (PingResponse);
+  rpc PingRegistered(PingRegisteredRequest) returns (PingRegisteredResponse);
   rpc ReportBlockAllocation(ReportBlockAllocationRequest)
       returns (ReportBlockAllocationResponse);
+  rpc ReportRequestSnapshot(ReportRequestSnapshotRequest)
+      returns (ReportRequestSnapshotResponse);
 }

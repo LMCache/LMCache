@@ -4,6 +4,7 @@ stubbed (see ``fake_adapter``); no GPU or live server needed. End-to-end
 recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 
 # Standard
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Callable, ClassVar, cast
@@ -30,9 +31,11 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     ParallelStrategy,
     get_lmcache_chunk_size,
 )
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
+    RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
@@ -204,6 +207,7 @@ class FakeHeartbeatThread:
         # assert the adapter starts the heartbeat healthy (event still set).
         self.health_event_set_at_init = self.health_event.is_set()
         self.recover_callback: Callable[[], bool] | None = None
+        self.probe_callback: Callable[[], bool | None] | None = None
         # Ordered record of public calls ("register_recover_callback",
         # "start", "stop") for call-order assertions.
         self.calls: list[str] = []
@@ -213,6 +217,9 @@ class FakeHeartbeatThread:
     def register_recover_callback(self, callback: Callable[[], bool]) -> None:
         self.calls.append("register_recover_callback")
         self.recover_callback = callback
+
+    def register_probe_callback(self, callback: Callable[[], bool | None]) -> None:
+        self.probe_callback = callback
 
     def start(self) -> None:
         self.calls.append("start")
@@ -443,6 +450,87 @@ def fake_adapter(monkeypatch):
     adapter = _make_worker_adapter()
     req_client.reset_mock()
     return adapter, req_client, future
+
+
+@pytest.fixture
+def snapshot_scheduler(
+    fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]]:
+    """Construct a scheduler with independent mock clients for two servers."""
+    clients = {url: MagicMock(spec=RequestClient) for url in ("server-a", "server-b")}
+    for client in clients.values():
+        client.report_request_snapshot.return_value.query.return_value = False
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory,
+        "create",
+        lambda url, **kwargs: clients[url],
+    )
+    adapter = LMCacheMPSchedulerAdapter(
+        server_urls=list(clients),
+        context=MagicMock(),
+        model_name="test-model",
+        vllm_block_size=16,
+        parallel_strategy=ParallelStrategy(
+            vllm_world_size=2,
+            vllm_worker_id=0,
+            tp_size=2,
+            pp_size=1,
+            n_servers=2,
+        ),
+    )
+    try:
+        yield adapter, clients
+    finally:
+        adapter.shutdown()
+
+
+def test_request_snapshots_do_not_wait_for_previous_reports(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+) -> None:
+    """Send every step, including empty snapshots, without waiting for replies."""
+    adapter, clients = snapshot_scheduler
+    requests = (RequestSnapshotEntry("waiting", (1, 2, 3), -1, 1.0, "WAITING"),)
+    adapter.report_request_snapshot(requests, "priority")
+    first = clients["server-a"].report_request_snapshot.call_args.args[0]
+    assert first.requests == requests
+    assert first.model_name == "test-model"
+    assert first.scheduling_policy == "priority"
+    assert first.scheduler_id
+    assert first.sequence > 0
+    clients["server-b"].report_request_snapshot.assert_called_once_with(first)
+
+    adapter.report_request_snapshot((), "priority")
+    for client in clients.values():
+        assert client.report_request_snapshot.call_count == 2
+        future = client.report_request_snapshot.return_value
+        future.result.assert_not_called()
+        future.wait.assert_not_called()
+
+    latest = clients["server-a"].report_request_snapshot.call_args.args[0]
+    assert latest.requests == ()
+    assert latest.scheduler_id == first.scheduler_id
+    assert latest.sequence > first.sequence
+    clients["server-b"].report_request_snapshot.assert_called_with(latest)
+
+
+def test_request_snapshots_skip_unhealthy_servers(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+) -> None:
+    """Snapshot reporting respects the adapter's existing health decision."""
+    adapter, clients = snapshot_scheduler
+    adapter.maybe_submit_lookup_request("lookup", list(range(256)))
+    FakeHeartbeatThread.instances[0].health_event.clear()
+    assert not adapter.is_healthy
+    assert adapter.report_request_snapshot((), "fcfs") is False
+    for client in clients.values():
+        client.report_request_snapshot.assert_not_called()
+
+    FakeHeartbeatThread.instances[0].health_event.set()
+    assert adapter.is_healthy
+    assert adapter.report_request_snapshot((), "fcfs") is True
+    for client in clients.values():
+        client.report_request_snapshot.assert_called_once()
 
 
 def test_scheduler_reset_cache_clears_every_server_without_force(
@@ -1439,6 +1527,76 @@ def test_heartbeat_lazy_start_wires_callback_before_start(fake_adapter) -> None:
     adapter.submit_store_request("req-2", _op([[1]]), MagicMock())
     assert len(FakeHeartbeatThread.instances) == 1
     assert adapter.transfer_ctx.submit_store.call_count == 2
+
+
+@pytest.mark.parametrize("engine_driven", [False, True])
+def test_worker_probes_selected_registration_and_skips_released_kv(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, engine_driven: bool
+) -> None:
+    """Sleep uses ordinary PING and never treats released KV as missing."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    client = fake_adapter[1]
+    if engine_driven:
+        adapter.transfer_ctx = MagicMock(spec=EngineDrivenTransferContext)
+    adapter.submit_store_request("start-probe", _op([[0]]), None)
+    probe = FakeHeartbeatThread.instances[0].probe_callback
+    assert probe is not None
+    client.ping_registered.return_value.result.return_value = False
+    assert probe() is False
+    expected_type = (
+        "register_kv_cache_engine_driven_context"
+        if engine_driven
+        else "register_kv_cache"
+    )
+    client.ping_registered.assert_called_once_with(adapter.instance_id, expected_type)
+    client.ping_registered.reset_mock()
+
+    adapter.unregister_kv_caches()
+    client.ping.return_value.result.return_value = True
+    assert probe() is True
+    client.ping_registered.assert_not_called()
+    client.ping.assert_called_once_with(adapter.instance_id)
+
+
+def test_worker_rebuilds_context_when_registration_is_missing(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real heartbeat must recover a healthy worker whose entry was reaped."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    client = fake_adapter[1]
+    client.ping_registered.return_value.result.return_value = False
+    old = contexts[0]
+    replacement = MagicMock()
+
+    def register(*args, **kwargs) -> None:
+        assert not adapter.is_healthy
+        client.ping_registered.return_value.result.return_value = True
+
+    replacement.register.side_effect = register
+    monkeypatch.setattr(
+        adapter_mod, "create_transfer_context", lambda *a, **k: replacement
+    )
+    threads: list[HeartbeatThread] = []
+
+    def heartbeat_factory(**kwargs) -> HeartbeatThread:
+        kwargs["interval"] = 0.01
+        heartbeat = HeartbeatThread(**kwargs)
+        threads.append(heartbeat)
+        return heartbeat
+
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", heartbeat_factory)
+    try:
+        adapter.submit_store_request("start-recovery", _op([[0]]), None)
+        deadline = time.monotonic() + 5
+        while threads[0].total_runs == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert threads[0].total_runs > 0
+        assert adapter.is_healthy
+        assert adapter.transfer_ctx is replacement
+        old.close.assert_called_once()
+        replacement.register.assert_called_once()
+    finally:
+        adapter.shutdown()
 
 
 def test_heartbeat_first_ping_runs_callback_before_setting_event() -> None:

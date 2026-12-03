@@ -25,8 +25,8 @@ workloads:
     gpu_requirement: 1-GPU
     tier: pr-smoke
     trigger: pr (lmcache/** or shared CI deps)
-    coverage_objective: vLLM on the lmcache-client wheel against a full-lmcache server; KV store and L1 retrieve in lmcache_driven, then engine_driven (soft) on the same wheel.
-    acceptance_check: vllm / client_wheel / grpc passes in smoke-pipeline.yml.
+    coverage_objective: Engine on the lmcache-client wheel against a full-lmcache server. vLLM checks a store and an L1 retrieve in both transfer modes (engine_driven soft); SGLang, installed from its nightly wheel, requires the second equivalent request to reuse KV in lmcache_driven.
+    acceptance_check: vllm and sglang / client_wheel / grpc pass in smoke-pipeline.yml.
 
   - workload: cache_stats
     gpu_requirement: 1-GPU
