@@ -5,20 +5,124 @@
 from __future__ import annotations
 
 # Standard
+from collections.abc import Sequence
+from pathlib import Path
 import abc
 import argparse
 import sys
 
 # First Party
-from lmcache.cli.metrics import (
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.metrics import (
     FileHandler,
     Metrics,
     StreamHandler,
     get_formatter,
 )
-from lmcache.logging import init_logger
 
 logger = init_logger(__name__)
+
+
+def positive_int(value: str) -> int:
+    """Parse an argparse value as an integer greater than zero.
+
+    Args:
+        value: Integer text supplied on the command line.
+
+    Returns:
+        The parsed positive integer.
+
+    Raises:
+        ValueError: If value is not integer text.
+        argparse.ArgumentTypeError: If the integer is zero or negative.
+    """
+    count = int(value)
+    if count <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
+
+
+def nonnegative_int(value: str) -> int:
+    """Parse an argparse value as an integer greater than or equal to zero.
+
+    Args:
+        value: Integer text supplied on the command line.
+
+    Returns:
+        The parsed non-negative integer.
+
+    Raises:
+        ValueError: If value is not integer text.
+        argparse.ArgumentTypeError: If the integer is negative.
+    """
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return count
+
+
+def missing_grpc_bindings_hint(error: ImportError) -> str | None:
+    """Return how to produce the binding *error* shows as missing, or ``None``.
+
+    An editable ``pip install -e .`` runs the generator from ``build_py``, but
+    setuptools downgrades a failing custom ``build_py`` to a warning, so a
+    missing ``grpcio-tools`` leaves a package that imports without the
+    bindings and the commands that need them fail with an import error that
+    hides the cause. The failing import itself names what is missing, so the
+    remedy is tied to it and offered for nothing else. It runs the generator
+    from the repository, so it is only offered for a package installed from a
+    source checkout, where ``requirements/proto.txt`` sits next to it; the
+    ``lmcache-cli`` wheel ships without the bindings too, and its users get
+    ``None`` so that the caller's reinstall advice stands.
+
+    Args:
+        error: The ``ImportError`` raised while loading the command's runtime.
+
+    Returns:
+        The remedy, or ``None`` when *error* does not report a missing binding
+        or the package is not installed from a source checkout.
+    """
+    # <repository>/lmcache/cli/commands/base.py
+    repository_root = Path(__file__).resolve().parents[3]
+    if not (repository_root / "requirements" / "proto.txt").is_file():
+        return None
+    name = error.name
+    if name is None:
+        return None
+    if error.path is None:
+        # "No module named <package>.<binding>": the binding is the leaf.
+        package, _, binding = name.rpartition(".")
+        if not binding.endswith(("_pb2", "_pb2_grpc")):
+            return None
+    else:
+        # "cannot import name <binding> from <package>": the name is the package.
+        package = name
+    if not package.endswith("._proto_gen"):
+        return None
+    return (
+        "This installation is missing LMCache's generated gRPC bindings. "
+        "From the repository root, regenerate them with:\n"
+        "  pip install -r requirements/proto.txt\n"
+        "  python lmcache/v1/transport/grpc/_proto_gen/_generate.py"
+    )
+
+
+def _route_head(tokens: Sequence[str]) -> tuple[str | None, list[str]]:
+    """Split the current level's route head off the remaining tokens.
+
+    Args:
+        tokens: Invocation tokens remaining for this level.
+
+    Returns:
+        ``(head, rest)``, or ``(None, [])`` when *tokens* is empty or
+        starts with an option token — selection stops there.
+    """
+    if not tokens:
+        return None, []
+    token = tokens[0]
+    if token.startswith("-"):
+        return None, []
+    return token, list(tokens[1:])
 
 
 class BaseCommand(abc.ABC):
@@ -131,6 +235,30 @@ class BaseCommand(abc.ABC):
 
         return metrics
 
+    def register_path(
+        self,
+        subparsers: argparse._SubParsersAction,
+        route: Sequence[str],
+    ) -> None:
+        """Directed registration of a leaf: full :meth:`register` when this
+        command heads *route*, name/help summary otherwise.
+
+        Args:
+            subparsers: The subparsers action of the parent parser.
+            route: Invocation tokens for this level (see :func:`_route_head`).
+        """
+        head, _ = _route_head(route)
+        if head == self.name():
+            self.register(subparsers)
+        else:
+            self._register_summary(subparsers)
+
+    def _register_summary(self, subparsers: argparse._SubParsersAction) -> None:
+        """Bind only this command's name and short help: complete choice
+        listings, no ``add_arguments``, no ``func``, no deferred imports.
+        """
+        subparsers.add_parser(self.name(), help=self.help())
+
 
 class CompositeCommand(BaseCommand):
     """Base class for commands that contain auto-discovered sub-subcommands.
@@ -156,54 +284,16 @@ class CompositeCommand(BaseCommand):
         """Register this command and auto-discover all sub-subcommands.
 
         Scans the package where this class is defined for concrete
-        :class:`BaseCommand` subclasses and registers each one as a
+        :class:`BaseCommand` subclasses and registers each one fully as a
         nested subcommand.
 
         Args:
             subparsers: The subparsers action from the root parser.
         """
-        # Deferred import to avoid circular dependency
-        # First Party
-        from lmcache.v1.utils.subclass_discovery import discover_subclasses
-
-        parser = subparsers.add_parser(
-            self.name(),
-            help=self.help(),
-            description=self.help(),
-        )
-        inner = parser.add_subparsers(
-            dest=f"{self.name()}_target",
-            required=True,
-        )
-
-        # Discover subcommands in the package where the concrete
-        # CompositeCommand subclass is defined. Exclude the module
-        # that defines the composite command itself (the __init__.py).
-        package = self.__class__.__module__
-
-        def _raise(module_name: str, exc: Exception) -> None:
-            raise exc
-
-        self._subcmds: dict[str, BaseCommand] = {}
-        for cls in discover_subclasses(
-            package,
-            BaseCommand,  # type: ignore[type-abstract]
-            module_filter=lambda name: not name.startswith("_"),
-            require_defined_in_module=True,
-            on_import_error=_raise,
-        ):
-            # Skip the composite command class itself
-            if cls is self.__class__:
-                continue
-            inst = cls()
-            self._subcmds[inst.name()] = inst
+        inner = self._create_parser(subparsers)
+        self._subcmds = self._discover_subcommands()
+        for inst in self._subcmds.values():
             inst.register(inner)
-
-        logger.debug(
-            "CompositeCommand[%s] discovered subcommands: %s",
-            self.name(),
-            list(self._subcmds.keys()),
-        )
 
     def execute(self, args: argparse.Namespace) -> None:
         """Dispatch to the appropriate sub-subcommand.
@@ -220,6 +310,75 @@ class CompositeCommand(BaseCommand):
             )
             sys.exit(1)
         subcmd.execute(args)
+
+    def register_path(
+        self,
+        subparsers: argparse._SubParsersAction,
+        route: Sequence[str],
+    ) -> None:
+        """Directed registration of a group: descend only along *route*;
+        unselected groups are summarized without discovering children.
+
+        Args:
+            subparsers: The subparsers action of the parent parser.
+            route: Invocation tokens for this level (see :func:`_route_head`).
+        """
+        head, rest = _route_head(route)
+        if head != self.name():
+            self._register_summary(subparsers)
+            return
+        inner = self._create_parser(subparsers)
+        self._subcmds = self._discover_subcommands()
+        for inst in self._subcmds.values():
+            inst.register_path(inner, rest)
+
+    def _create_parser(
+        self, subparsers: argparse._SubParsersAction
+    ) -> argparse._SubParsersAction:
+        """Build this group's parser; return its children's subparsers action."""
+        parser = subparsers.add_parser(
+            self.name(),
+            help=self.help(),
+            description=self.help(),
+        )
+        return parser.add_subparsers(
+            dest=f"{self.name()}_target",
+            required=True,
+        )
+
+    def _discover_subcommands(self) -> dict[str, BaseCommand]:
+        """Return ``name -> instance`` of this group's children, in discovery
+        order; imports child wrappers only, never runs ``add_arguments``.
+        """
+        # Deferred import to avoid circular dependency
+        # First Party
+        from lmcache.v1.common.subclass_discovery import discover_subclasses
+
+        package = self.__class__.__module__
+
+        def _raise(module_name: str, exc: Exception) -> None:
+            raise exc
+
+        subcmds: dict[str, BaseCommand] = {}
+        for cls in discover_subclasses(
+            package,
+            BaseCommand,  # type: ignore[type-abstract]
+            module_filter=lambda name: not name.startswith("_"),
+            require_defined_in_module=True,
+            on_import_error=_raise,
+        ):
+            # Skip the composite command class itself
+            if cls is self.__class__:
+                continue
+            inst = cls()
+            subcmds[inst.name()] = inst
+
+        logger.debug(
+            "CompositeCommand[%s] discovered subcommands: %s",
+            self.name(),
+            list(subcmds.keys()),
+        )
+        return subcmds
 
 
 def _add_output_args(parser: argparse.ArgumentParser) -> None:

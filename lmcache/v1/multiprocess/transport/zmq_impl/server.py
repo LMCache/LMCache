@@ -12,14 +12,11 @@ import zmq
 # First Party
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_module import EngineModule
-from lmcache.v1.multiprocess.protocol import (
-    RequestType,
-    get_handler_type,
-    get_payload_classes,
-)
-from lmcache.v1.multiprocess.protocols.base import HandlerType
-from lmcache.v1.multiprocess.request_handler import iter_request_handlers
+from lmcache.v1.multiprocess.ext_server_module import register_zmq_services
+from lmcache.v1.multiprocess.request_handler import HandlerType, iter_request_handlers
 from lmcache.v1.multiprocess.transport.zmq_impl.mq import MessageQueueServer
+from lmcache.v1.transport.auth import load_request_authentication
+from lmcache.v1.transport.rpc import RpcOperation
 
 
 class ThreadPoolType(Enum):
@@ -35,13 +32,13 @@ class HandlerSpec:
     """Describe one ZMQ request handler and its worker pool.
 
     Args:
-        request_type: ZMQ request type served by the handler.
+        operation: RPC operation served by the handler.
         handler: Callable that processes the decoded request payloads.
         handler_type: Whether to execute inline or on a worker.
         requires_client_affinity: Whether to use the client-affinity pool.
     """
 
-    request_type: RequestType
+    operation: RpcOperation
     handler: Callable[..., Any]
     handler_type: HandlerType
     requires_client_affinity: bool
@@ -49,7 +46,7 @@ class HandlerSpec:
     @property
     def pool(self) -> ThreadPoolType:
         """Return the ZMQ worker pool implied by common handler metadata."""
-        if self.handler_type is HandlerType.SYNC:
+        if self.handler_type is HandlerType.SERIALIZED:
             return ThreadPoolType.SYNC
         if self.requires_client_affinity:
             return ThreadPoolType.AFFINITY
@@ -58,26 +55,24 @@ class HandlerSpec:
 
 def add_handler_helper(
     server: MessageQueueServer,
-    request_type: RequestType,
+    operation: RpcOperation,
     handler_function: Callable[..., Any],
-    handler_type: HandlerType | None = None,
+    handler_type: HandlerType = HandlerType.SERIALIZED,
 ) -> None:
-    """Register one legacy request handler with a ZMQ server.
+    """Register one RPC request handler with a ZMQ server.
 
     Args:
         server: ZMQ message queue server.
-        request_type: Legacy request type to register.
+        operation: Stable snake-case RPC name.
         handler_function: Callable that handles the decoded payloads.
-        handler_type: Execution type from the common handler annotation. The
-            protocol definition is used when omitted for compatibility.
+        handler_type: Execution type from the common handler annotation.
 
     Returns:
         None.
     """
     server.add_handler(
-        request_type,
-        get_payload_classes(request_type),
-        handler_type or get_handler_type(request_type),
+        operation,
+        handler_type,
         handler_function,
     )
 
@@ -94,7 +89,7 @@ def get_zmq_handler_specs(module: object) -> list[HandlerSpec]:
     """
     return [
         HandlerSpec(
-            request_type=registered.options.request_type,
+            operation=registered.operation,
             handler=registered.handler,
             handler_type=registered.options.handler_type,
             requires_client_affinity=registered.options.requires_client_affinity,
@@ -119,21 +114,22 @@ def build_zmq_request_server(
     server = MessageQueueServer(
         bind_url=f"tcp://{mp_config.host}:{mp_config.port}",
         context=zmq.Context.instance(),
+        authentication=load_request_authentication(mp_config.api_key_files),
     )
     all_specs = [spec for module in modules for spec in get_zmq_handler_specs(module)]
     for spec in all_specs:
         add_handler_helper(
             server,
-            spec.request_type,
+            spec.operation,
             spec.handler,
             spec.handler_type,
         )
 
     affinity_types = [
-        spec.request_type for spec in all_specs if spec.pool is ThreadPoolType.AFFINITY
+        spec.operation for spec in all_specs if spec.pool is ThreadPoolType.AFFINITY
     ]
     normal_types = [
-        spec.request_type for spec in all_specs if spec.pool is ThreadPoolType.NORMAL
+        spec.operation for spec in all_specs if spec.pool is ThreadPoolType.NORMAL
     ]
     if affinity_types:
         server.add_affinity_thread_pool(
@@ -143,4 +139,5 @@ def build_zmq_request_server(
         server.add_normal_thread_pool(
             normal_types, max_workers=mp_config.max_cpu_workers
         )
+    register_zmq_services(modules, server)
     return server
