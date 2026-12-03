@@ -146,7 +146,7 @@ engine_prepare_additional_instance() {
 
 engine_write_lmcache_config() {
     cat > "$SGLANG_LMCACHE_CONFIG_FILE" <<EOF
-mp_host: ${LMCACHE_REQUEST_SCHEME}://127.0.0.1
+mp_host: grpc://127.0.0.1
 mp_port: ${LMCACHE_PORT}
 extra_config:
   lmcache.mp.mq_timeout: ${LMCACHE_MP_MQ_TIMEOUT:-60}

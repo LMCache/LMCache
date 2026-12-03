@@ -56,8 +56,6 @@ export LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 export LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}"
 engine_configure_defaults
 
-export LMCACHE_REQUEST_SCHEME="grpc"
-
 # gds_smoke enables the GDS L1 NVMe-slab tier
 GDS_SCRATCH="${GDS_SCRATCH:-/scratch}"
 if [ "$TEST_NAME" = "gds_smoke" ]; then

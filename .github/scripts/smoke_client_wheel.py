@@ -30,8 +30,7 @@ def main() -> None:
         str(f) for f in distribution.files or () if str(f).startswith(FULL_WHEEL_ONLY)
     ]
     assert not leaked, leaked
-    for url in ("grpc://127.0.0.1:1", "tcp://127.0.0.1:1"):
-        RequestClientFactory.create(url).close()
+    RequestClientFactory.create("grpc://127.0.0.1:1").close()
     print("Client wheel smoke passed:", distribution.version, lmcache.__file__)
 
 

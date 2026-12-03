@@ -172,7 +172,6 @@ engine_add_lmcache_server_environment() {
 
 engine_kv_transfer_config() {
     LMCACHE_PORT="${LMCACHE_PORT}" \
-    LMCACHE_REQUEST_SCHEME="${LMCACHE_REQUEST_SCHEME}" \
     LMCACHE_MP_MQ_TIMEOUT="${LMCACHE_MP_MQ_TIMEOUT:-10}" \
     VLLM_KV_LOAD_FAILURE_POLICY="${VLLM_KV_LOAD_FAILURE_POLICY:-recompute}" \
     LMCACHE_MP_LAZY_OFFLOAD="${LMCACHE_MP_LAZY_OFFLOAD:-false}" \
@@ -188,7 +187,7 @@ import json
 import os
 
 extra_config = {
-    "lmcache.mp.host": os.environ["LMCACHE_REQUEST_SCHEME"] + "://localhost",
+    "lmcache.mp.host": "grpc://localhost",
     "lmcache.mp.port": int(os.environ["LMCACHE_PORT"]),
     "lmcache.mp.mq_timeout": int(os.environ["LMCACHE_MP_MQ_TIMEOUT"]),
 }

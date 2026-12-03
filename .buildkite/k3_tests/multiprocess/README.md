@@ -209,7 +209,7 @@ engine_clear_local_cache() {
 
 `engine_launch` must start the process in the background and store its PID in
 `ENGINE_PID`. In `lmcache` mode it must enable the engine's LMCache connector
-using `LMCACHE_REQUEST_SCHEME`, `LMCACHE_PORT`, and any required engine-side
+using `LMCACHE_PORT` and any required engine-side
 configuration. In `baseline` mode it must start the same engine without
 LMCache.
 
