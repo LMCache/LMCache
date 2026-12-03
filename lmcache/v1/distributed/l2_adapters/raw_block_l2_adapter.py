@@ -18,9 +18,6 @@ from lmcache.v1.distributed.l2_adapters.config import (
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
-from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
-    NativeConnectorL2Adapter,
-)
 from lmcache.v1.distributed.l2_adapters.raw_block.key_codec import (
     decode_object_key,
     object_key_to_string,
@@ -99,56 +96,51 @@ def _visible_gpu_count() -> int:
         return 0
 
 
-class RawBlockL2Adapter(NativeConnectorL2Adapter):
-    """Connect the existing RawBlock configuration directly to the Rust lib."""
-
-    def __init__(
-        self,
-        config: RawBlockL2AdapterConfig,
-        l1_memory_desc: L1MemoryDesc | None = None,
-    ) -> None:
-        # Third Party
-        from lmcache_rust_raw_block_io import RawBlockConnector
-
-        l1 = (
-            None
-            if l1_memory_desc is None
-            else (
-                l1_memory_desc.ptr,
-                l1_memory_desc.stable_registration_size or 0,
-                l1_memory_desc.align_bytes,
-            )
-        )
-        native = RawBlockConnector(
-            setup_config=json.dumps(config.setup_config),
-            encode_key=object_key_to_string,
-            decode_key=decode_object_key,
-            l1=l1,
-            gpu_count=_visible_gpu_count,
-            num_workers=config.num_workers,
-            per_op_workers=config.per_op_workers,
-        )
-        try:
-            super().__init__(
-                native,
-                MemoryTags(
-                    MemorySegment.STORAGE,
-                    MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL,
-                ),
-                type_name="RawBlockL2Adapter",
-                connector_owns_state=True,
-            )
-        except Exception:
-            native.close()
-            raise
-
-
 def _create_raw_block_adapter(
     config: L2AdapterConfigBase, l1_memory_desc: L1MemoryDesc | None = None
 ) -> L2AdapterInterface:
     if not isinstance(config, RawBlockL2AdapterConfig):
         raise TypeError("Expected RawBlockL2AdapterConfig")
-    return RawBlockL2Adapter(config, l1_memory_desc)
+
+    # Third Party
+    from lmcache_rust_raw_block_io import RawBlockConnector
+
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+        NativeConnectorL2Adapter,
+    )
+
+    l1 = (
+        None
+        if l1_memory_desc is None
+        else (
+            l1_memory_desc.ptr,
+            l1_memory_desc.stable_registration_size or 0,
+            l1_memory_desc.align_bytes,
+        )
+    )
+    native = RawBlockConnector(
+        setup_config=json.dumps(config.setup_config),
+        encode_key=object_key_to_string,
+        decode_key=decode_object_key,
+        l1=l1,
+        gpu_count=_visible_gpu_count,
+        num_workers=config.num_workers,
+        per_op_workers=config.per_op_workers,
+    )
+    try:
+        return NativeConnectorL2Adapter(
+            native,
+            MemoryTags(
+                MemorySegment.STORAGE,
+                MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL,
+            ),
+            type_name="RawBlockL2Adapter",
+            connector_owns_state=True,
+        )
+    except Exception:
+        native.close()
+        raise
 
 
 register_l2_adapter_type("raw_block", RawBlockL2AdapterConfig)

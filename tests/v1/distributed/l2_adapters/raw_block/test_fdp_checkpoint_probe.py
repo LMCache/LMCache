@@ -9,8 +9,11 @@ import os
 import pytest
 
 # First Party
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
+from lmcache.v1.distributed.l2_adapters.factory import (
+    create_l2_adapter_from_registry,
+)
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-    RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
 from tests.v1.distributed.l2_adapters.raw_block.test_raw_block_l2_adapter import (
@@ -86,9 +89,9 @@ def _make_checkpoint_probe_adapter(
     *,
     load_checkpoint_on_init: bool,
     meta_checkpoint_placement_id: int | None,
-) -> RawBlockL2Adapter:
-    """Create a small destructive RawBlockL2Adapter over the configured NVMe device."""
-    return RawBlockL2Adapter(
+) -> L2AdapterInterface:
+    """Create a small destructive adapter over the configured NVMe device."""
+    return create_l2_adapter_from_registry(
         RawBlockL2AdapterConfig(
             {
                 "device_path": device_path,

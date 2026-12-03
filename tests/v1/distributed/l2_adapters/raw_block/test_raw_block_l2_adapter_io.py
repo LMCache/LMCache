@@ -30,15 +30,18 @@ install_lmcache_native_fallback()
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc  # noqa: E402
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface  # noqa: E402
+from lmcache.v1.distributed.l2_adapters.factory import (  # noqa: E402
+    create_l2_adapter_from_registry,
+)
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (  # noqa: E402
-    RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
 
-def _make_adapter(tmp_path: Path) -> RawBlockL2Adapter:
+def _make_adapter(tmp_path: Path) -> L2AdapterInterface:
     native = pytest.importorskip("lmcache_rust_raw_block_io")
     if not hasattr(native, "RawBlockConnector"):
         pytest.skip("Rust RawBlock connector unavailable")
@@ -60,7 +63,7 @@ def _make_adapter(tmp_path: Path) -> RawBlockL2Adapter:
         },
         num_workers=1,
     )
-    return RawBlockL2Adapter(config)
+    return create_l2_adapter_from_registry(config)
 
 
 def test_raw_block_l2_adapter_store_lookup_load_roundtrip(tmp_path):

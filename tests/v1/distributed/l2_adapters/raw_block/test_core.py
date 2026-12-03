@@ -13,10 +13,10 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.distributed.l2_adapters.raw_block import object_key_to_string
-from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-    RawBlockL2Adapter,
+from lmcache.v1.distributed.l2_adapters.factory import (
+    create_l2_adapter_from_registry,
 )
+from lmcache.v1.distributed.l2_adapters.raw_block import object_key_to_string
 from tests.v1.distributed.l2_adapters.raw_block.test_raw_block_l2_adapter import (
     _make_config,
     _run_load,
@@ -45,7 +45,7 @@ def test_batch_roundtrip_and_duplicate(tmp_path: Path, engine: str, direct: bool
     config.setup_config["use_odirect"] = direct
     config.setup_config["iouring_queue_depth"] = 8
     try:
-        adapter = RawBlockL2Adapter(config)
+        adapter = create_l2_adapter_from_registry(config)
     except OSError as error:
         if is_skip_safe_device_setup_error(error):
             pytest.skip(f"{engine} direct={direct} unavailable: {error}")
@@ -131,7 +131,7 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
     finally:
         device.close()
 
-    adapter = RawBlockL2Adapter(config)
+    adapter = create_l2_adapter_from_registry(config)
     try:
         usage = adapter.get_usage()
         assert usage.total_capacity_bytes == 2 * slot_bytes
@@ -155,7 +155,7 @@ def test_checkpoint_can_run_while_adapter_is_open(tmp_path: Path) -> None:
     config = _make_config(str(path))
     config.setup_config["meta_enable_periodic"] = True
     config.setup_config["meta_idle_quiet_ms"] = 0
-    adapter = RawBlockL2Adapter(config)
+    adapter = create_l2_adapter_from_registry(config)
     try:
         key = make_object_key(1)
         assert _run_store(adapter, [key], [make_memory_obj(b"checkpoint")])
@@ -164,7 +164,7 @@ def test_checkpoint_can_run_while_adapter_is_open(tmp_path: Path) -> None:
             assert time.monotonic() < deadline
             time.sleep(0.05)
         reader_config = _make_config(str(path))
-        reader = RawBlockL2Adapter(reader_config)
+        reader = create_l2_adapter_from_registry(reader_config)
         try:
             assert (
                 reader.get_usage().total_bytes_used == config.setup_config["slot_bytes"]
