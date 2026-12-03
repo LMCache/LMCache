@@ -702,8 +702,9 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         self._unlock_sent_at = 0.0
         self._load_results: dict[L2TaskId, Bitmap] = {}
         self._next_load_task = 0
-        # Bound keys the prefetch controller has not unlocked yet, with counts.
-        self._unlocks_due: dict[ObjectKey, int] = {}
+        # Per key, how many bound reservations still await the prefetch
+        # controller's unlock call.
+        self._bound_pending_unlock: dict[ObjectKey, int] = {}
         super().__init__(config)
 
     def submit_lookup_and_lock_task(
@@ -754,7 +755,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
             )
             self._bind_borrowed_object(cast(BorrowedMemoryObj, obj), address, lease)
             self._pop_reservation(key)
-            self._unlocks_due[key] = self._unlocks_due.get(key, 0) + 1
+            self._bound_pending_unlock[key] = self._bound_pending_unlock.get(key, 0) + 1
             with self._borrow_lock:
                 self._leases.add(record)
             bitmap.set(i)
@@ -775,10 +776,10 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         """
         unbound = []
         for key in keys:
-            due = self._unlocks_due.pop(key, 0)
-            if due > 1:
-                self._unlocks_due[key] = due - 1
-            if not due and self._reservations.get(key):
+            pending = self._bound_pending_unlock.pop(key, 0)
+            if pending > 1:
+                self._bound_pending_unlock[key] = pending - 1
+            if not pending and self._reservations.get(key):
                 unbound.append((key, self._pop_reservation(key)))
         PeerL2AdapterBase.submit_unlock(self, _unexpired(unbound))
 
