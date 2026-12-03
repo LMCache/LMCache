@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
+from weakref import ref
 
 # Third Party
 import pytest
@@ -29,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (  # noqa: E402
     MultiConnector,
 )
+from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.v1 import kv_cache_interface  # noqa: E402
 from vllm.v1.core.sched.output import SchedulerOutput  # noqa: E402
 from vllm.v1.kv_cache_interface import KVCacheConfig  # noqa: E402
@@ -49,8 +51,7 @@ from lmcache.integration.vllm.utils import mm_hash_to_token_values  # noqa: E402
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
-
-pytestmark = pytest.mark.no_shared_allocator
+from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
 
 
 def _config(transfer_config: KVTransferConfig) -> VllmConfig:
@@ -78,6 +79,9 @@ def _request(request_id: str = "request") -> Request:
             all_token_ids=list(range(12)),
             num_prompt_tokens=12,
             status=RequestStatus.WAITING,
+            priority=0,
+            arrival_time=1.0,
+            resumable=False,
             num_computed_tokens=0,
             kv_transfer_params=None,
         ),
@@ -135,14 +139,21 @@ def lazy_offload(request: pytest.FixtureRequest) -> bool:
 @pytest.fixture
 def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Stub transport, telemetry and GPU resources, keeping worker logic real."""
+    # Direct connector tests can exercise readiness with the stable vLLM wheel.
+    # Real MultiConnector readiness dispatch is tested only when upstream has it.
+    monkeypatch.setattr(
+        KVConnectorBase_V1, "on_kv_cache_ready", MagicMock(), raising=False
+    )
     scheduler = MagicMock(lmcache_tokens_per_chunk=4)
     scheduler.check_lookup_result.return_value = 0
+    scheduler.report_request_snapshot.return_value = True
     transfer = MagicMock()
     transfer.create_recorded_event.return_value = None
     for submit in (transfer.submit_store, transfer.submit_retrieve):
         submit.return_value.query.return_value = True
         submit.return_value.result.return_value = True
     telemetry = MagicMock()
+    heartbeat = MagicMock()
     pool = MagicMock(blocks=[SimpleNamespace(block_hash=bytes([i])) for i in range(8)])
     monkeypatch.setattr(
         connector_mod, "LMCacheMPSchedulerAdapter", lambda **kw: scheduler
@@ -152,7 +163,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", MagicMock())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 4)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
-    monkeypatch.setattr(adapter_mod, "HeartbeatThread", MagicMock())
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", heartbeat)
     monkeypatch.setattr(adapter_mod, "set_ipc_policy", MagicMock())
     monkeypatch.setattr(
         adapter_mod, "create_transfer_context", lambda *a, **kw: transfer
@@ -164,6 +175,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         scheduler=scheduler,
         transfer=transfer,
         telemetry=telemetry,
+        heartbeat=heartbeat,
         pool=pool,
         kv_caches={"layer": torch.empty(2, 8, 4, 1, 8)},
     )
@@ -190,11 +202,272 @@ def connectors(
     worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
     scheduler.bind_gpu_block_pool(mock_io.pool)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     try:
         yield scheduler, worker
     finally:
         worker.shutdown()
         scheduler.shutdown()
+
+
+@pytest.fixture
+def snapshot_connector(mock_io: SimpleNamespace) -> Iterator[LMCacheMPConnector]:
+    """Enable scheduler snapshots with the regular transport stubs."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.request_snapshot": True},
+        )
+    )
+    config.scheduler_config.policy = "priority"
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        yield connector
+    finally:
+        connector.shutdown()
+
+
+@pytest.fixture
+def throttled_snapshot_connector(
+    mock_io: SimpleNamespace,
+) -> Iterator[LMCacheMPConnector]:
+    """Report snapshots at a 100 ms interval using the public configuration."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.mp.request_snapshot": True,
+                "lmcache.mp.request_snapshot_interval_ms": 100,
+            },
+        )
+    )
+    config.scheduler_config.policy = "priority"
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        yield connector
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("enabled", [None, False])
+def test_disabled_request_snapshots_do_not_read_tokens(
+    mock_io: SimpleNamespace, enabled: bool | None
+) -> None:
+    """Default and explicit opt-out preserve the existing no-lookup arrival path."""
+    options = {} if enabled is None else {"lmcache.mp.request_snapshot": enabled}
+    connector = LMCacheMPConnector(
+        _config(
+            KVTransferConfig(
+                kv_connector="LMCacheMPConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config=options,
+            )
+        ),
+        KVConnectorRole.SCHEDULER,
+    )
+    request = _request()
+    tokens = MagicMock()
+    tokens.__iter__.side_effect = AssertionError("disabled snapshots read tokens")
+    request.all_token_ids = tokens
+    try:
+        connector.on_new_request(request)
+        connector.build_connector_meta(_schedule())
+        mock_io.scheduler.report_request_snapshot.assert_not_called()
+        mock_io.scheduler.maybe_submit_lookup_request.assert_not_called()
+    finally:
+        connector.shutdown()
+
+
+def test_request_snapshot_includes_waiting_and_resumable_requests_once(
+    snapshot_connector: LMCacheMPConnector, mock_io: SimpleNamespace
+) -> None:
+    """Arrival bookkeeping includes unscheduled requests without initiating lookup."""
+    waiting = _request("waiting")
+    resumable = _request("resumable")
+    resumable.resumable = True
+    for request in (waiting, resumable, waiting):
+        snapshot_connector.on_new_request(request)
+    mock_io.scheduler.report_request_snapshot.assert_not_called()
+
+    snapshot_connector.build_connector_meta(_schedule())
+
+    mock_io.scheduler.report_request_snapshot.assert_called_once()
+    entries, policy = mock_io.scheduler.report_request_snapshot.call_args.args
+    assert isinstance(entries, tuple)
+    assert len(entries) == 2
+    assert set(entries) == {
+        RequestSnapshotEntry("waiting", tuple(range(12)), 0, 1.0, "WAITING"),
+        RequestSnapshotEntry("resumable", tuple(range(12)), 0, 1.0, "WAITING"),
+    }
+    assert policy == "priority"
+    mock_io.scheduler.maybe_submit_lookup_request.assert_not_called()
+
+
+def test_request_snapshot_copies_live_state_at_each_step(
+    snapshot_connector: LMCacheMPConnector, mock_io: SimpleNamespace
+) -> None:
+    """Later tokens and preemption update the next snapshot, preserving old copies."""
+    request = _request()
+    tokens = list(range(12))
+    request.all_token_ids = tokens
+    snapshot_connector.on_new_request(request)
+    snapshot_connector.build_connector_meta(_schedule())
+    first_snapshot = mock_io.scheduler.report_request_snapshot.call_args.args[0]
+
+    for status in (RequestStatus.RUNNING, RequestStatus.PREEMPTED):
+        request.status = status
+        request.priority = -1
+        tokens.append(len(tokens))
+        snapshot_connector.build_connector_meta(_schedule())
+        mock_io.scheduler.report_request_snapshot.assert_called_with(
+            (RequestSnapshotEntry("request", tuple(tokens), -1, 1.0, status.name),),
+            "priority",
+        )
+
+    assert first_snapshot == (
+        RequestSnapshotEntry("request", tuple(range(12)), 0, 1.0, "WAITING"),
+    )
+    assert mock_io.scheduler.report_request_snapshot.call_count == 3
+
+
+def test_request_snapshot_interval_skips_copying_and_reports_latest_state(
+    throttled_snapshot_connector: LMCacheMPConnector,
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipped steps avoid token copies; the due step includes current arrivals."""
+    now = 100.0
+    monkeypatch.setattr(connector_mod.time, "monotonic", lambda: now)
+    connector = throttled_snapshot_connector
+    request = _request()
+    connector.on_new_request(request)
+    connector.build_connector_meta(_schedule())
+    assert mock_io.scheduler.report_request_snapshot.call_count == 1
+
+    tokens = MagicMock()
+    tokens.__iter__.side_effect = AssertionError("throttled snapshots read tokens")
+    request.all_token_ids = tokens
+    now = 100.05
+    connector.build_connector_meta(_schedule())
+    assert mock_io.scheduler.report_request_snapshot.call_count == 1
+
+    arriving = _request("arriving")
+    arriving.all_token_ids = tokens
+    connector.on_new_request(arriving)
+    now = 100.099
+    connector.build_connector_meta(_schedule())
+    assert mock_io.scheduler.report_request_snapshot.call_count == 1
+
+    request.all_token_ids = list(range(14))
+    request.status = RequestStatus.RUNNING
+    request.priority = -1
+    arriving.all_token_ids = [21, 22]
+    now = 100.1
+    connector.build_connector_meta(_schedule())
+
+    assert mock_io.scheduler.report_request_snapshot.call_count == 2
+    entries, policy = mock_io.scheduler.report_request_snapshot.call_args.args
+    assert set(entries) == {
+        RequestSnapshotEntry("request", tuple(range(14)), -1, 1.0, "RUNNING"),
+        RequestSnapshotEntry("arriving", (21, 22), 0, 1.0, "WAITING"),
+    }
+    assert policy == "priority"
+
+
+def test_request_snapshot_interval_reports_final_empty_immediately(
+    throttled_snapshot_connector: LMCacheMPConnector,
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry a skipped final empty snapshot on the next step, then resume cadence."""
+    now = 100.0
+    monkeypatch.setattr(connector_mod.time, "monotonic", lambda: now)
+    connector = throttled_snapshot_connector
+    request = _request()
+    connector.on_new_request(request)
+    connector.build_connector_meta(_schedule())
+
+    request.status = RequestStatus.FINISHED_STOPPED
+    connector.request_finished(request, [])
+    report = mock_io.scheduler.report_request_snapshot
+    report.return_value = False
+    now = 100.01
+    connector.build_connector_meta(_schedule())
+    assert report.call_count == 2
+    report.assert_called_with((), "priority")
+
+    report.return_value = True
+    now = 100.02
+    connector.build_connector_meta(_schedule())
+    assert report.call_count == 3
+    report.assert_called_with((), "priority")
+
+    now = 100.03
+    connector.build_connector_meta(_schedule())
+    assert report.call_count == 3
+
+
+@pytest.mark.parametrize("value", [-1, True, False, 100.0, "100", None])
+def test_request_snapshot_interval_rejects_invalid_values(
+    mock_io: SimpleNamespace, value: object
+) -> None:
+    """The interval accepts only non-negative integer milliseconds."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.mp.request_snapshot": True,
+                "lmcache.mp.request_snapshot_interval_ms": value,
+            },
+        )
+    )
+    with pytest.raises(ValueError, match="request_snapshot_interval_ms"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
+def test_request_snapshot_shutdown_releases_observed_requests(
+    snapshot_connector: LMCacheMPConnector,
+) -> None:
+    """Shutdown releases scheduler references even when requests have not finished."""
+    request = Request(
+        request_id="request",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    request_ref = ref(request)
+    snapshot_connector.on_new_request(request)
+    del request
+    assert request_ref() is not None
+
+    snapshot_connector.shutdown()
+
+    assert request_ref() is None
+
+
+@pytest.mark.parametrize("lookup_started", [False, True])
+def test_request_snapshot_removes_finished_or_cancelled_requests(
+    snapshot_connector: LMCacheMPConnector,
+    mock_io: SimpleNamespace,
+    lookup_started: bool,
+) -> None:
+    """Completion and cancellation before lookup both produce an empty next snapshot."""
+    request = _request()
+    snapshot_connector.on_new_request(request)
+    snapshot_connector.build_connector_meta(_schedule())
+    if lookup_started:
+        assert snapshot_connector.get_num_new_matched_tokens(request, 0) == (0, False)
+        request.status = RequestStatus.FINISHED_STOPPED
+    else:
+        request.status = RequestStatus.FINISHED_ABORTED
+
+    snapshot_connector.request_finished(request, [])
+    snapshot_connector.build_connector_meta(_schedule())
+
+    mock_io.scheduler.report_request_snapshot.assert_called_with((), "priority")
 
 
 @pytest.mark.parametrize("save_decode_cache", [None, False, True])
@@ -261,6 +534,7 @@ def test_worker_sleep_hooks_drop_and_redo_registration(
     )
     worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     try:
         worker.unregister_kv_caches()
         worker.unregister_kv_caches()
@@ -511,6 +785,7 @@ def test_receive_failure_reporting(
         worker.register_kv_caches(
             {f"layer{i}": mock_io.kv_caches["layer"].clone() for i in range(num_groups)}
         )
+        worker.on_kv_cache_ready()
         future = mock_io.transfer.submit_retrieve.return_value
         future.query.return_value = False
         future.result.return_value = retrieve_success
@@ -687,6 +962,10 @@ def test_delayed_request_is_reported_by_ranks_without_its_store(
 
 @pytest.mark.parametrize("mp_role", ["kv_both", "kv_consumer"])
 @pytest.mark.parametrize("peer_delays_free", [False, True])
+@pytest.mark.skipif(
+    not hasattr(MultiConnector, "on_kv_cache_ready"),
+    reason="Real MultiConnector readiness requires vLLM #66574",
+)
 def test_multi_connector_child_role_and_completion(
     mp_role: str,
     peer_delays_free: bool,
@@ -737,6 +1016,7 @@ def test_multi_connector_child_role_and_completion(
     scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, None)
     worker = MultiConnector(config, KVConnectorRole.WORKER, None)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     request = _request()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     scheduler.update_state_after_alloc(
@@ -1098,3 +1378,77 @@ def test_block_allocation_records_carry_key_token_ids(
         assert records == expected
     finally:
         connector.shutdown()
+
+
+def test_startup_registration_waits_for_ready(mock_io: SimpleNamespace) -> None:
+    """Register and start heartbeat only after vLLM signals readiness."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        worker.register_kv_caches(mock_io.kv_caches)
+        mock_io.transfer.register.assert_not_called()
+        mock_io.heartbeat.assert_not_called()
+        worker.on_kv_cache_ready()
+        worker.on_kv_cache_ready()
+        mock_io.transfer.register.assert_called_once()
+        mock_io.heartbeat.return_value.start.assert_called_once_with()
+    finally:
+        worker.shutdown()
+
+
+def test_startup_registration_failure_does_not_start_heartbeat(
+    mock_io: SimpleNamespace,
+) -> None:
+    """A missing registration ACK fails readiness without starting heartbeat."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    mock_io.transfer.register.side_effect = TimeoutError("registration ACK timed out")
+    try:
+        worker.register_kv_caches(mock_io.kv_caches)
+        with pytest.raises(ConnectionError, match="register_kv_caches"):
+            worker.on_kv_cache_ready()
+        mock_io.heartbeat.assert_not_called()
+        mock_io.transfer.close.assert_called_once_with()
+    finally:
+        worker.shutdown()
+
+
+def test_worker_without_ready_hook_keeps_legacy_registration(
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Old engines warn, register immediately, and start heartbeat on first I/O."""
+    monkeypatch.delattr(KVConnectorBase_V1, "on_kv_cache_ready")
+    monkeypatch.setattr(connector_mod.logger, "handlers", [caplog.handler])
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        assert "on_kv_cache_ready" in caplog.text
+        assert "Upgrade vLLM" in caplog.text
+        mock_io.transfer.register.assert_not_called()
+        worker.register_kv_caches(mock_io.kv_caches)
+        mock_io.transfer.register.assert_called_once()
+        worker.register_kv_caches(mock_io.kv_caches)
+        assert mock_io.transfer.register.call_count == 2
+        mock_io.heartbeat.assert_not_called()
+        worker.worker_adapter.submit_retrieve_request(
+            "request",
+            LoadStoreOp(
+                token_bytes=pack_token_ids([1, 2, 3, 4]),
+                block_ids=[[2]],
+                end=4,
+            ),
+            None,
+        )
+        mock_io.transfer.submit_retrieve.assert_called_once()
+        mock_io.heartbeat.return_value.start.assert_called_once_with()
+        assert worker.get_finished(set()) == (set(), {"request"})
+    finally:
+        worker.shutdown()

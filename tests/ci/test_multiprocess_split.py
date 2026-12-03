@@ -8,6 +8,7 @@ Run without loading the torch-dependent tests/conftest.py:
 # Standard
 from pathlib import Path
 from typing import Any
+import json
 import os
 import shutil
 import subprocess
@@ -64,6 +65,7 @@ def test_split_manifest_schema_and_tiers() -> None:
     pr_smoke_names = {w["workload"] for w in workloads if w["tier"] == "pr-smoke"}
     assert pr_smoke_names == {
         "cpu_e2e_validation",
+        "client_wheel",
         "cache_stats",
         "lazy_offload",
         "http_api",
@@ -77,7 +79,7 @@ def test_smoke_pipeline_only_contains_0_or_1_gpu_pr_smoke() -> None:
     smoke = yaml.safe_load(SMOKE_PIPELINE_PATH.read_text(encoding="utf-8"))
     steps = _collect_steps(smoke)
     command_steps = [s for s in steps if "command" in s]
-    assert len(command_steps) == 6
+    assert len(command_steps) == 8
 
     trigger_steps = [s for s in steps if "trigger" in s]
     assert len(trigger_steps) == 0
@@ -85,11 +87,18 @@ def test_smoke_pipeline_only_contains_0_or_1_gpu_pr_smoke() -> None:
     text = SMOKE_PIPELINE_PATH.read_text(encoding="utf-8")
     assert '"nvidia.com/gpu": "2"' not in text
     assert '"nvidia.com/gpu": "4"' not in text
-    assert "sglang" not in text
+
+    sglang_steps = [s for s in command_steps if "sglang" in json.dumps(s).lower()]
+    assert len(sglang_steps) == 1
+    assert "matrix" not in sglang_steps[0]
+    assert "run.sh client_wheel" in str(sglang_steps[0].get("command", ""))
+    pod_spec = sglang_steps[0]["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod_spec["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == "1"
 
     commands = " ".join(str(s.get("command", "")) for s in command_steps)
     for expected in (
         "run.sh lm_eval",
+        "run.sh client_wheel",
         "run.sh restart_recovery",
         "run.sh cache_stats",
         "run.sh lazy_offload",

@@ -10,7 +10,7 @@ on:
       - "lmcache/v1/distributed/l2_adapters/aerospike_l2_adapter.py"
       - "setup.py"
       - "tests/aerospike_ce.conf.template"
-      - "tests/v1/distributed/test_aerospike_*"
+      - "tests/v1/distributed/l2_adapters/aerospike/**"
       - ".github/workflows/aerospike_integration.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -22,7 +22,7 @@ on:
       - "lmcache/v1/distributed/l2_adapters/aerospike_l2_adapter.py"
       - "setup.py"
       - "tests/aerospike_ce.conf.template"
-      - "tests/v1/distributed/test_aerospike_*"
+      - "tests/v1/distributed/l2_adapters/aerospike/**"
       - ".github/workflows/aerospike_integration.yml"
   workflow_dispatch:
 
@@ -134,7 +134,7 @@ jobs:
 
       - name: Integration tests
         run: |
-          pytest tests/v1/distributed/test_aerospike_l2_integration.py -v --tb=short
+          pytest tests/v1/distributed/l2_adapters/aerospike/test_aerospike_l2_integration.py -v --tb=short
 
       - name: Stop Aerospike CE
         if: always()
