@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -17,6 +18,7 @@
 
 #include "mem_alloc.h"
 
+constexpr size_t MiB = 1ULL << 20;
 constexpr size_t GiB = 1ULL << 30;
 struct Registration {
   uintptr_t ptr;
@@ -25,11 +27,10 @@ struct Registration {
 };
 std::vector<Registration> registrations;
 std::vector<uintptr_t> unregistrations;
-std::map<void*, size_t> mappings;
-std::map<void*, size_t> pinned;
+std::map<uintptr_t, size_t> mappings;
+std::map<uintptr_t, size_t> pinned;
 int fail_register = -1;
 int fail_unregister = -1;
-bool fail_alloc = false;
 cudaError_t pending_error = cudaSuccess;
 size_t alloc_size = 0;
 unsigned int alloc_flags = 0;
@@ -44,13 +45,27 @@ extern "C" void* __wrap_mmap(void* addr, size_t size, int prot, int flags,
   flags &= ~MAP_HUGETLB;
   void* ptr = __real_mmap(addr, size, prot, flags | MAP_NORESERVE, fd, offset);
   assert(ptr != MAP_FAILED);
-  mappings.emplace(ptr, size);
+  mappings.emplace(reinterpret_cast<uintptr_t>(ptr), size);
   return ptr;
 }
 
+// A range may be unmapped in pieces, but never while the driver still holds a
+// registration inside it: that would leave the registration pointing at
+// addresses the process can map again.
 extern "C" int __wrap_munmap(void* ptr, size_t size) {
-  assert(mappings.at(ptr) == size);
-  mappings.erase(ptr);
+  const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+  auto mapping = mappings.upper_bound(start);
+  assert(mapping != mappings.begin());
+  --mapping;
+  const uintptr_t map_start = mapping->first;
+  const uintptr_t map_end = map_start + mapping->second;
+  assert(size > 0 && start + size <= map_end);
+  for (const auto& [reg_start, reg_size] : pinned)
+    assert(reg_start + reg_size <= start || start + size <= reg_start);
+  mappings.erase(mapping);
+  if (map_start < start) mappings.emplace(map_start, start - map_start);
+  if (start + size < map_end)
+    mappings.emplace(start + size, map_end - start - size);
   return __real_munmap(ptr, size);
 }
 
@@ -60,10 +75,17 @@ extern "C" long __wrap_syscall(long number, ...) {
   return 0;
 }
 
+// The driver limit this allocator works around: one 16-byte entry per 4 KiB
+// page of a registration, in a table that may not exceed INT_MAX bytes.
+bool exceeds_driver_limit(size_t size) {
+  return (size / 4096 + (size % 4096 != 0)) * 16 > size_t(INT_MAX);
+}
+
 cudaError_t cudaHostAlloc(void** ptr, size_t size, unsigned int flags) {
   alloc_size = size;
   alloc_flags = flags;
-  if (fail_alloc) return pending_error = cudaErrorMemoryAllocation;
+  if (exceeds_driver_limit(size))
+    return pending_error = cudaErrorMemoryAllocation;
   *ptr = std::malloc(1);
   assert(*ptr != nullptr);
   return cudaSuccess;
@@ -78,19 +100,22 @@ cudaError_t cudaFreeHost(void* ptr) {
 cudaError_t cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
   assert(pending_error == cudaSuccess);
   registrations.push_back({reinterpret_cast<uintptr_t>(ptr), size, flags});
-  if (static_cast<int>(registrations.size()) - 1 == fail_register)
+  if (static_cast<int>(registrations.size()) - 1 == fail_register ||
+      exceeds_driver_limit(size))
     return pending_error = cudaErrorMemoryAllocation;
-  assert(size > 0 && size <= 64 * GiB);
+  assert(size > 0);
   assert(reinterpret_cast<uintptr_t>(ptr) % 4096 == 0);
-  assert(pinned.emplace(ptr, size).second);
+  assert(pinned.emplace(reinterpret_cast<uintptr_t>(ptr), size).second);
   return cudaSuccess;
 }
 
+// An injected failure leaves the range registered, as a real one may.
 cudaError_t cudaHostUnregister(void* ptr) {
   unregistrations.push_back(reinterpret_cast<uintptr_t>(ptr));
-  assert(pinned.erase(ptr) == 1);
+  assert(pinned.count(reinterpret_cast<uintptr_t>(ptr)) == 1);
   if (static_cast<int>(unregistrations.size()) - 1 == fail_unregister)
     return pending_error = cudaErrorMemoryAllocation;
+  pinned.erase(reinterpret_cast<uintptr_t>(ptr));
   return cudaSuccess;
 }
 
@@ -109,7 +134,6 @@ void reset() {
   registrations.clear();
   unregistrations.clear();
   fail_register = fail_unregister = -1;
-  fail_alloc = false;
   alloc_size = 0;
   free_calls = 0;
 }
@@ -133,9 +157,37 @@ void check_reverse_cleanup(size_t count) {
     assert(unregistrations[i] == registrations[count - i - 1].ptr);
 }
 
+// The registrations tile [base, base + size) and each fits the driver limit.
+// Callers may rely on pinned_registration_span(): a transfer that stays
+// between two multiples of it never leaves one registration.
+void check_registered_pool(uintptr_t base, size_t size, unsigned int flags) {
+  const size_t span = pinned_registration_span(size);
+  assert(span > 0);
+  size_t covered = 0;
+  for (const auto& registration : registrations) {
+    assert(registration.ptr == base + covered);
+    assert(registration.flags == flags);
+    assert(covered % span == 0);
+    covered += registration.size;
+  }
+  assert(covered == size);
+  assert(pinned.size() == registrations.size());
+}
+
+// The one range whose unregister was made to fail must stay mapped and is the
+// only thing left behind. Release it so the next case starts clean.
+void expect_only_stale_range(uintptr_t ptr) {
+  assert(pinned.size() == 1 && pinned.count(ptr) == 1);
+  const size_t size = pinned.at(ptr);
+  assert(mappings.size() == 1 && mappings.at(ptr) == size);
+  pinned.clear();
+  assert(__wrap_munmap(reinterpret_cast<void*>(ptr), size) == 0);
+}
+
 int main() {
-  // Below the wall, including zero and all allocation flags, retain CUDA's API.
-  for (size_t size : {size_t(0), size_t(4096), 512 * GiB - 1}) {
+  const size_t limit = 512 * GiB - 4096;  // largest single registration
+  // Up to the limit, including zero and all allocation flags, keep CUDA's API.
+  for (size_t size : {size_t(0), size_t(4096), limit}) {
     for (unsigned int flags : {0u, 1u, 2u, 3u, 4u, 7u}) {
       reset();
       auto ptr = alloc_pinned_ptr(size, flags);
@@ -145,28 +197,24 @@ int main() {
       assert(free_calls == 1);
     }
   }
-  // Exact boundary, full chunks, and a tail that is not page-sized.
-  for (size_t size : {512 * GiB, 520 * GiB, 512 * GiB + 17}) {
+  // Past the limit by one byte, exact chunks, and a tail that is not
+  // page-sized: the pool is registered in pieces the driver accepts.
+  for (size_t size :
+       {limit + 1, 512 * GiB - 1, 512 * GiB, 520 * GiB, 512 * GiB + 17}) {
     for (unsigned int flags : {0u, 1u, 2u, 3u}) {
       reset();
       auto ptr = alloc_pinned_ptr(size, flags);
       assert(alloc_size == 0);
-      size_t covered = 0;
-      for (const auto& registration : registrations) {
-        assert(registration.ptr == ptr + covered);
-        assert(registration.flags == flags);
-        covered += registration.size;
-      }
-      assert(covered == size);
+      assert(registrations.size() > 1);
+      check_registered_pool(ptr, size, flags);
       free_pinned_ptr(ptr);
       assert(free_calls == 0);
       check_reverse_cleanup(registrations.size());
     }
   }
-  // Do not silently discard WriteCombined or unknown flags at the boundary.
+  // Do not silently discard WriteCombined or unknown flags past the limit.
   for (unsigned int flags : {4u, 7u, 8u}) {
     reset();
-    fail_alloc = true;
     expect_failure([&] { alloc_pinned_ptr(512 * GiB, flags); },
                    "cudaHostAlloc");
     assert(alloc_flags == flags && registrations.empty());
@@ -181,17 +229,57 @@ int main() {
     auto ptr = alloc_pinned_ptr(520 * GiB, 0);
     free_pinned_ptr(ptr);
   }
-  // An unregister error must not prevent cleanup of the other chunks.
+  // An unregister error must not prevent cleanup of the other chunks, and the
+  // range that may still be registered stays mapped.
   reset();
   auto ptr = alloc_pinned_ptr(520 * GiB, 0);
   fail_unregister = 0;
   expect_failure([&] { free_pinned_ptr(ptr); }, "cudaHostUnregister");
   check_reverse_cleanup(9);
+  expect_only_stale_range(unregistrations[0]);
+  // The same holds when rolling back a failed registration.
   reset();
   fail_register = 3;
   fail_unregister = 0;
   expect_failure([] { alloc_pinned_ptr(520 * GiB, 0); }, "cudaHostRegister");
   check_reverse_cleanup(3);
+  expect_only_stale_range(unregistrations[0]);
+
+  // A pool the driver accepts whole keeps its single registration, however
+  // large, so it has no internal boundary for a transfer to cross.
+  for (size_t size : {size_t(4096), 100 * GiB, 512 * GiB - 2 * MiB}) {
+    reset();
+    auto pool = alloc_hugepage_pinned_ptr(size, 3);
+    const size_t mapped = mappings.at(pool);
+    assert(registrations.size() == 1 && registrations[0].size == mapped);
+    assert(pinned_registration_span(mapped) == mapped);
+    check_registered_pool(pool, mapped, 3);
+    free_hugepage_pinned_ptr(pool, size);
+    check_reverse_cleanup(1);
+  }
+  // Past the limit, the mmap-backed pools are registered in pieces as well.
+  // (The NUMA and shm variants touch every page, so they stay small below.)
+  for (int failure : {-1, 5}) {
+    reset();
+    fail_register = failure;
+    if (failure >= 0) {
+      expect_failure([] { alloc_hugepage_pinned_ptr(520 * GiB, 0); },
+                     "cudaHostRegister");
+      check_reverse_cleanup(failure);
+      continue;
+    }
+    auto pool = alloc_hugepage_pinned_ptr(520 * GiB, 0);
+    assert(registrations.size() > 1);
+    check_registered_pool(pool, 520 * GiB, 0);
+    free_hugepage_pinned_ptr(pool, 520 * GiB);
+    check_reverse_cleanup(registrations.size());
+  }
+  reset();
+  auto pool = alloc_hugepage_pinned_ptr(520 * GiB, 0);
+  fail_unregister = 2;
+  expect_failure([&] { free_hugepage_pinned_ptr(pool, 520 * GiB); },
+                 "cudaHostUnregister");
+  expect_only_stale_range(unregistrations[2]);
 
   // Small NUMA, hugepage and shm pools use matching register/unregister paths.
   for (bool fail : {false, true}) {
@@ -236,5 +324,5 @@ int main() {
   }
   reset();
   std::cout
-      << "Host allocator boundary, flags, rollback and cleanup checks passed\n";
+      << "Host allocator limit, flags, rollback and cleanup checks passed\n";
 }
