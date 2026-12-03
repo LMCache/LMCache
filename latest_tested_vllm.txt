@@ -1,4 +1,4 @@
-0.35.0rc1.dev17+g16463f0f3
-short_sha=16463f0f3
-full_sha=16463f0f386fe6260fb6c0c037f28f687c8a122b
-archive_index_url=https://wheels.vllm.ai/16463f0f386fe6260fb6c0c037f28f687c8a122b/cu132
+0.35.0rc1.dev110+g2bb7eba33
+short_sha=2bb7eba33
+full_sha=2bb7eba33984ce19999b3118142b1a32b2f2cb37
+archive_index_url=https://wheels.vllm.ai/2bb7eba33984ce19999b3118142b1a32b2f2cb37/cu132
