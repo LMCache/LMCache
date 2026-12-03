@@ -147,8 +147,13 @@ class RetrieveDMAContexts:
                 flushed yet are aborted first.
         """
         contexts = list(self._contexts.values())
-        if not transfers_ran or not contexts:
-            on_done(transfers_ran)
+        if not transfers_ran:
+            for context in contexts:
+                context.abort()
+            on_done(False)
+            return
+        if not contexts:
+            on_done(True)
             return
         results: list[bool] = []
 
@@ -157,8 +162,13 @@ class RetrieveDMAContexts:
             if len(results) == len(contexts):
                 on_done(all(results))
 
-        for context in contexts:
-            context.flush(context_done)
+        for index, context in enumerate(contexts):
+            try:
+                context.flush(context_done)
+            except Exception:
+                for unflushed in contexts[index + 1 :]:
+                    unflushed.abort()
+                raise
 
 
 _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(

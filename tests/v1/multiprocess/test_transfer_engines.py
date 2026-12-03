@@ -267,15 +267,6 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(
     assert done == [result]
 
 
-def test_a_step_of_objects_a_peer_owns_is_not_implemented(cache_context):
-    """Inside a retrieve and outside one."""
-    step = _step([_peer()], [torch.arange(2)], [])
-    with pytest.raises(NotImplementedError):
-        run_step(NIC, cache_context, step)
-    with retrieve_dma_contexts(), pytest.raises(NotImplementedError):
-        run_step(NIC, cache_context, step)
-
-
 def test_an_off_stream_step_outside_a_retrieve_is_an_error(nic_engine, cache_context):
     """Nothing would flush its context later; not a missing feature."""
     with pytest.raises(RuntimeError, match="retrieve_dma_contexts") as error:

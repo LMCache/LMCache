@@ -289,4 +289,4 @@ def spanning_step(obj: BorrowedMemoryObj, log: list[Any]) -> StepTransfer:
 
 def kernels(log: list[Any]) -> list[Any]:
     """The kernel entries of a log, in order."""
-    return [entry for entry in log if entry[0] == "kernels"]
+    return [e for e in log if isinstance(e, tuple) and e[0] == "kernels"]

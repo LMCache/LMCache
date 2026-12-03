@@ -48,8 +48,7 @@ class TransferEngine(enum.Enum):
     NVME_DMA = "nvme_dma"
     """Storage-backed object: a file read or write against GPU memory."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory. Not
-    implemented yet."""
+    """Object a peer owns: a transfer-channel read into GPU memory."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -149,7 +148,7 @@ def stage(
 
     Raises:
         ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
@@ -231,7 +230,7 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
             queued on return.
     """

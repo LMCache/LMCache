@@ -18,9 +18,11 @@ unlock:   after the copy                   unlock:   after the last local reader
 
 **Status: the adapter is not selectable yet.** This document covers the
 adapter (L2 adapter type `p2p_gdr`) and its read interface. Nothing in the
-server creates one: the load mode that selects it, the shadow L1 the server
-adds for it, and the retrieve path that reads borrowed objects into GPU
-memory land in follow-up changes. Borrowed objects are indexed by a DRAM
+server creates one: the load mode that selects it and the shadow L1 the
+server adds for it land in a follow-up change. The retrieve path that reads
+borrowed objects into GPU memory is `NicDmaContext`
+([copy paths](../../multiprocess/lmcache_driven_transfer_copy_paths.md)).
+Borrowed objects are indexed by a DRAM
 shadow L1
 ([`../l1_manager/l1-manager-types.md`](../l1_manager/l1-manager-types.md)),
 which the adapter wants through its memory tags `((DRAM, SHADOW),)`.
