@@ -518,10 +518,10 @@ def test_legacy_engine_exception_during_poll_preserves_freed_handle_state() -> N
 
     orig_check = engine.transfer_check_status
 
-    def flaky_check(bid: int) -> int:
-        if bid == batch1:
+    def flaky_check(batch_id: int) -> int:
+        if batch_id == batch1:
             raise RuntimeError("transient poll failure")
-        return orig_check(bid)
+        return orig_check(batch_id)
 
     engine.transfer_check_status = flaky_check  # type: ignore[method-assign]
     with pytest.raises(RuntimeError, match="transient poll failure"):
