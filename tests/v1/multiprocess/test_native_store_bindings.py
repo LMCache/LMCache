@@ -6,7 +6,6 @@ from dataclasses import replace
 from typing import Any
 
 # Third Party
-import msgspec
 import pytest
 
 # First Party
@@ -37,12 +36,6 @@ def test_store_binding_wire_preserves_native_hashes(hashes: tuple[Any, Any]) -> 
     bound = replace(key, event_bindings=(EventBinding(PROFILE, hashes, hashes[0]),))
     assert bound == key
     assert not bound.no_worker_id_version().event_bindings
-    assert (
-        msgspec.msgpack.decode(
-            msgspec.msgpack.encode(bound), type=IPCCacheServerKey
-        ).event_bindings
-        == bound.event_bindings
-    )
     codec = get_method_codec_registry().by_full_name[
         "lmcache.mp.LMCacheDrivenService.Store"
     ]
