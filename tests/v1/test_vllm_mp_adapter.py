@@ -263,7 +263,7 @@ def _make_worker_adapter(
         )
     return LMCacheMPWorkerAdapter(
         server_url="tcp://127.0.0.1:0",
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy,
@@ -626,7 +626,7 @@ def test_scheduler_adapter_does_not_autostart(monkeypatch) -> None:
 
     LMCacheMPSchedulerAdapter(
         server_urls=["tcp://localhost:5555"],
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(),
@@ -661,7 +661,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
 
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=servers,
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=ParallelStrategy(
@@ -705,7 +705,7 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", FakeHeartbeatThread)
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=[server],
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(),
@@ -751,7 +751,7 @@ def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
 
     LMCacheMPWorkerAdapter(
         server_url="tcp://localhost:5555",
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(vllm_worker_id=0),
@@ -787,7 +787,7 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
 
     LMCacheMPWorkerAdapter(
         server_url="tcp://localhost:5555",
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         # Rank 1 must wait rather than race rank 0 for server ownership.
@@ -812,7 +812,7 @@ def test_legacy_worker_adapter_does_not_autostart(monkeypatch) -> None:
 
     LMCacheMPWorkerAdapter(
         "tcp://localhost:5555",
-        MagicMock(name="zmq_context"),
+        MagicMock(name="context"),
         "test-model",
         1,
         0,
@@ -851,7 +851,7 @@ def test_worker_adapter_does_not_shutdown_autostarted_server_on_init_failure(
     with pytest.raises(ConnectionError, match="Cannot reach the LMCache MP server"):
         LMCacheMPWorkerAdapter(
             server_url="tcp://localhost:5555",
-            context=MagicMock(name="zmq_context"),
+            context=MagicMock(name="context"),
             model_name="test-model",
             vllm_block_size=16,
             parallel_strategy=_parallel_strategy(),
@@ -1891,7 +1891,7 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
     )
     adapter = _NullingTransferCtxAdapter(
         server_url="tcp://127.0.0.1:0",
-        context=MagicMock(name="zmq_context"),
+        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy,

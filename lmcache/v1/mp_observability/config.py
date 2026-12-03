@@ -44,8 +44,7 @@ class ObservabilityConfig:
     grpc_metrics_enabled: bool | None = None
     """Register gRPC Python runtime metrics with the OTel provider.
 
-    ``None`` means the MP server resolves this from its request transport:
-    enabled for gRPC, disabled for ZMQ. Non-MP callers leave it disabled
+    ``None`` means the MP server enables them. Non-MP callers leave it disabled
     unless they opt in explicitly.
     """
 
@@ -388,24 +387,6 @@ def parse_args_to_observability_config(
         raise ValueError("--extra-logging-interval must be > 0.")
 
     return config
-
-
-def resolve_grpc_metrics_enabled(
-    grpc_metrics_enabled: bool | None,
-    transport: str,
-) -> bool:
-    """Resolve the gRPC runtime metrics auto setting for a request transport.
-
-    Args:
-        grpc_metrics_enabled: User/programmatic setting. ``None`` means auto.
-        transport: MP request transport name.
-
-    Returns:
-        True when gRPC runtime metrics should be registered.
-    """
-    if grpc_metrics_enabled is not None:
-        return grpc_metrics_enabled
-    return transport == "grpc"
 
 
 def init_observability(

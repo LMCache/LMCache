@@ -17,7 +17,6 @@ from lmcache.v1.mp_observability.config import (
     add_observability_args,
     init_observability,
     parse_args_to_observability_config,
-    resolve_grpc_metrics_enabled,
 )
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
@@ -41,12 +40,6 @@ class TestExtraLoggingArgs:
     def test_disable_grpc_metrics(self):
         config = _parse(["--disable-grpc-metrics"])
         assert config.grpc_metrics_enabled is False
-
-    def test_grpc_metrics_auto_resolves_from_transport(self):
-        assert resolve_grpc_metrics_enabled(None, "grpc") is True
-        assert resolve_grpc_metrics_enabled(None, "zmq") is False
-        assert resolve_grpc_metrics_enabled(False, "grpc") is False
-        assert resolve_grpc_metrics_enabled(True, "zmq") is True
 
     def test_flags(self):
         config = _parse(["--enable-extra-logging", "--extra-logging-interval", "2.5"])

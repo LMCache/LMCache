@@ -9,8 +9,8 @@ class InvalidRequestError(ValueError):
 class MPServerUnavailableError(TimeoutError, ConnectionError):
     """The server went away before it answered a request.
 
-    It is also a ``TimeoutError`` because over ZMQ the same failure shows up
-    as a timeout, and callers catch it as one.
+    It is also a ``TimeoutError`` so callers that catch timeouts also handle a
+    lost server.
 
     Args:
         code: The gRPC status code name, such as ``"UNAVAILABLE"``.

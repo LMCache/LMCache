@@ -12,10 +12,9 @@ def get_ip():
     """
     Get the local IP address of the machine.
 
-    Kept here because it is used by the multiprocess coordinator; the ZMQ
-    helpers and IPC socket-path builder moved to
-    ``lmcache.inprocess.v1.rpc_utils`` in the external LMCache_inprocess
-    package.
+    Kept here because it is used by the multiprocess coordinator; the IPC
+    socket-path builder moved to ``lmcache.inprocess.v1.rpc_utils`` in the
+    external LMCache_inprocess package.
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:

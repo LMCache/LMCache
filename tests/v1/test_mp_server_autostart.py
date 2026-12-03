@@ -51,7 +51,7 @@ class FakeProcess:
 
 
 class FakeFuture:
-    """Minimal future double for ZMQ health checks."""
+    """Minimal future double for health checks."""
 
     def __init__(
         self,
@@ -319,7 +319,7 @@ def test_config_import_works_without_torch() -> None:
         "--http-host=0.0.0.0",
         "--http-ho=0.0.0.0",
         "--transport grpc",
-        "--transport=zmq",
+        "--transport=grpc",
     ],
 )
 def test_config_rejects_endpoint_server_args(server_args: str) -> None:
@@ -345,7 +345,7 @@ def test_config_rejects_endpoint_server_args(server_args: str) -> None:
     ],
 )
 def test_config_rejects_ipv6_hosts(server_host: str) -> None:
-    """Accepting an IPv6 host must not imply unsupported ZMQ IPv6 transport."""
+    """Autostart rejects IPv6 hosts before launching a server."""
     with pytest.raises(ValueError, match="IPv6 is not supported"):
         MPServerAutostartConfig.from_extra_config(
             extra_config={"lmcache.mp.autostart": True},

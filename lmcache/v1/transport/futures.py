@@ -171,9 +171,7 @@ class MessagingFuture(Generic[T]):
         """Set a request exception and mark this future as complete.
 
         Note:
-            The ZMQ client uses this method for local outbound failures before a
-            request reaches the server. Asynchronous transports such as gRPC can
-            also use it to propagate RPC failures.
+            The gRPC client uses this method to propagate RPC failures.
 
         Args:
             exception: Failure raised while processing the request.

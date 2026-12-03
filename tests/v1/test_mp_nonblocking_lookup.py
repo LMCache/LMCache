@@ -9,7 +9,6 @@ import threading
 
 # Third Party
 import pytest
-import zmq
 
 # First Party
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_module
@@ -116,7 +115,7 @@ HEARTBEATS: list[NoopHeartbeatThread] = []
 def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
     """Construct public adapters against controllable old-peer clients."""
     adapters: list[LMCacheMPSchedulerAdapter] = []
-    context = zmq.Context()
+    context = object()
     HEARTBEATS.clear()
     monkeypatch.setattr(adapter_module, "HeartbeatThread", NoopHeartbeatThread)
 
@@ -154,7 +153,6 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
     yield create
     for adapter in adapters:
         adapter.shutdown()
-    context.term()
 
 
 def submit(adapter: LMCacheMPSchedulerAdapter, clients: list[Client]) -> None:

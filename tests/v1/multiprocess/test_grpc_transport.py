@@ -781,7 +781,7 @@ def test_call_fails_like_a_timeout_when_the_server_goes_away(
     grpc_server_mode: str,
 ) -> None:
     """A call the server never answers because it went away fails with an
-    error that callers catching ``TimeoutError``, as they do for ZMQ, handle."""
+    error that callers catching ``TimeoutError`` handle."""
     entered = threading.Event()
     release = threading.Event()
 
@@ -1081,7 +1081,7 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
 
 @pytest.mark.parametrize("grpc_server_mode", ["sync", "aio"])
 def test_second_server_cannot_bind_a_served_port(grpc_server_mode: str) -> None:
-    """Like ZMQ, a second server fails instead of sharing the first one's port."""
+    """A second server fails instead of sharing the first one's port."""
     first = build_grpc_request_server(
         [],
         MPServerConfig(
