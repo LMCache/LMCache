@@ -8,8 +8,6 @@ from __future__ import annotations
 import json
 
 # First Party
-from lmcache import torch_dev
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
@@ -18,8 +16,6 @@ from lmcache.v1.distributed.l2_adapters.config import (
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
-
-logger = init_logger(__name__)
 
 _LMCACHE_ONLY_KEYS = {
     "type",
@@ -84,14 +80,6 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         )
 
 
-def _visible_gpu_count() -> int:
-    try:
-        return max(0, torch_dev.device_count()) if torch_dev.is_available() else 0
-    except Exception:
-        logger.exception("RawBlock could not detect the local GPU count")
-        return 0
-
-
 def _create_raw_block_adapter(
     config: L2AdapterConfigBase, l1_memory_desc: L1MemoryDesc | None = None
 ) -> L2AdapterInterface:
@@ -118,7 +106,6 @@ def _create_raw_block_adapter(
     native = RawBlockConnector(
         setup_config=json.dumps(config.setup_config),
         l1=l1,
-        gpu_count=_visible_gpu_count,
         num_workers=config.num_workers,
         per_op_workers=config.per_op_workers,
     )

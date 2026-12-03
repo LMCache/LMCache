@@ -554,6 +554,25 @@ impl Kind {
     }
 }
 
+fn fdp_rank_quota(py: Python<'_>, policy: &str) -> usize {
+    if policy != "cache_salt_rank" {
+        return 0;
+    }
+    // Use the device runtime selected by LMCache and its process visibility.
+    let detected = (|| -> PyResult<usize> {
+        let runtime = py.import("lmcache")?.getattr("torch_dev")?;
+        if !runtime.call_method0("is_available")?.is_truthy()? {
+            return Ok(0);
+        }
+        let count: isize = runtime.call_method0("device_count")?.extract()?;
+        Ok(count.max(0) as usize)
+    })();
+    detected.unwrap_or_else(|error| {
+        eprintln!("RawBlock could not detect the local GPU count: {error}");
+        0
+    })
+}
+
 struct Placement {
     discovered: Vec<(u16, u16)>,
     ids: Vec<i32>,
@@ -1337,13 +1356,11 @@ impl RawBlockConnector {
 #[pymethods]
 impl RawBlockConnector {
     #[new]
-    #[pyo3(signature = (setup_config, l1=None, gpu_count=None,
-                        num_workers=None, per_op_workers=None))]
+    #[pyo3(signature = (setup_config, l1=None, num_workers=None, per_op_workers=None))]
     fn new(
         py: Python<'_>,
         setup_config: &str,
         l1: Option<(usize, usize, usize)>,
-        gpu_count: Option<&Bound<'_, PyAny>>,
         num_workers: Option<usize>,
         per_op_workers: Option<HashMap<String, usize>>,
     ) -> PyResult<Self> {
@@ -1463,12 +1480,7 @@ impl RawBlockConnector {
         } else {
             Vec::new()
         };
-        let gpu_count = match gpu_count {
-            Some(detect) if cfg.fdp_data_placement_policy == "cache_salt_rank" => {
-                detect.call0()?.extract()?
-            }
-            _ => 0,
-        };
+        let rank_quota = fdp_rank_quota(py, &cfg.fdp_data_placement_policy);
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -1484,7 +1496,7 @@ impl RawBlockConnector {
                 discovered,
                 ids,
                 assignments: HashMap::new(),
-                rank_quota: gpu_count,
+                rank_quota,
                 fallback_count: 0,
                 fallback_samples: BTreeSet::new(),
             }),
@@ -1877,6 +1889,52 @@ mod tests {
         index.recycle(1);
         assert_eq!(index.take_slot(Some(7), true), Some(1));
         assert_eq!(index.take_slot(Some(7), true), Some(0));
+    }
+
+    #[test]
+    fn rank_quota_uses_lmcache_runtime_only_for_rank_placement() {
+        use pyo3::types::PyModule;
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let fake = PyModule::from_code(
+                py,
+                cr#"from types import SimpleNamespace
+calls = []
+def count():
+    calls.append("count")
+    return 2
+def fail():
+    calls.append("fail")
+    raise RuntimeError("probe unavailable")
+torch_dev = SimpleNamespace(is_available=lambda: True, device_count=count)
+"#,
+                c"",
+                c"raw_block_rank_test",
+            )
+            .unwrap();
+            let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+            let original = modules.get_item("lmcache").ok();
+            modules.set_item("lmcache", &fake).unwrap();
+            let prefix = fdp_rank_quota(py, "cache_salt_prefix");
+            let rank = fdp_rank_quota(py, "cache_salt_rank");
+            let runtime = fake.getattr("torch_dev").unwrap();
+            runtime
+                .setattr("device_count", fake.getattr("fail").unwrap())
+                .unwrap();
+            let failed = fdp_rank_quota(py, "cache_salt_rank");
+            let unavailable = py.eval(c"lambda: False", None, None).unwrap();
+            runtime.setattr("is_available", unavailable).unwrap();
+            let no_device = fdp_rank_quota(py, "cache_salt_rank");
+            if let Some(original) = original {
+                modules.set_item("lmcache", original).unwrap();
+            } else {
+                modules.del_item("lmcache").unwrap();
+            }
+            assert_eq!([prefix, rank, failed, no_device], [0, 2, 0, 0]);
+            let calls: Vec<String> = fake.getattr("calls").unwrap().extract().unwrap();
+            assert_eq!(calls, ["count", "fail"]);
+        });
     }
 
     #[test]
