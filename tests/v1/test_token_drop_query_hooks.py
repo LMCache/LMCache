@@ -195,6 +195,68 @@ def test_cleanup_restores_class_defined_forward(bypass_vllm_version_check, monke
     recorder.hooks.remove()
 
 
+def test_second_query_hook_on_same_layer_is_rejected(hooked_layers):
+    recorder, layers, original_forwards = hooked_layers
+    layer = layers["layer0"]
+    installed_forward = layer.impl.forward
+
+    class UnhookedBackend:
+        def forward(self, *_args):
+            return None
+
+        def __setattr__(self, name, value):
+            if name == "forward":
+                pytest.fail("Conflicting install modified an unhooked layer")
+            super().__setattr__(name, value)
+
+    unhooked_layer = SimpleNamespace(impl=UnhookedBackend())
+    second_hooks = TokenDropQueryHooks()
+    second_capture = Mock()
+
+    with pytest.raises(RuntimeError, match="Query hook already installed on layer0"):
+        second_hooks.install(
+            ["unhooked", "layer0"],
+            {"unhooked": unhooked_layer, "layer0": layer},
+            second_capture,
+        )
+
+    assert layer.impl.forward is installed_forward
+    second_hooks.remove()
+    assert layer.impl.forward is installed_forward
+
+    query = torch.ones(2, 2, 3)
+    output = torch.empty_like(query)
+    layer.impl.forward(
+        layer, query, query, query, None, SimpleNamespace(num_actual_tokens=1), output
+    )
+    assert torch.equal(recorder.captured_queries_by_layer["layer0"], query[:1])
+    second_capture.assert_not_called()
+
+    recorder.hooks.remove()
+    assert layer.impl.forward is original_forwards["layer0"]
+
+
+@pytest.mark.parametrize("instance_override", [False, True])
+def test_remove_preserves_replaced_forward(
+    bypass_vllm_version_check, instance_override
+):
+    class Backend:
+        def forward(self, *_args):
+            return None
+
+    impl = Backend()
+    if instance_override:
+        impl.forward = Mock()
+    layer = SimpleNamespace(impl=impl)
+    hooks = TokenDropQueryHooks()
+    hooks.install(["layer0"], {"layer0": layer}, Mock())
+
+    replacement = Mock()
+    impl.forward = replacement
+    hooks.remove()
+    assert impl.forward is replacement
+
+
 def test_query_capture_failure_prevents_attention_forward(hooked_layers, monkeypatch):
     recorder, layers, _ = hooked_layers
     layer = layers["layer0"]

@@ -169,7 +169,10 @@ class TokenDropQueryHooks:
         self._restore_state: dict[
             str,
             tuple[
-                AttentionImpl[FlashAttentionMetadata], Callable[..., torch.Tensor], bool
+                AttentionImpl[FlashAttentionMetadata],
+                Callable[..., torch.Tensor],
+                bool,
+                Callable[..., torch.Tensor],
             ],
         ] = {}
 
@@ -182,7 +185,8 @@ class TokenDropQueryHooks:
         """Install query capture hooks on attention layers.
 
         Requires FlashAttention with FULL CUDA Graph replay disabled.
-        Repeated installs are no-ops. Failed installs roll back.
+        Repeated installs on this instance are no-ops. Failed installs roll back.
+        Check all target layers for existing query hooks before installing any.
 
         Args:
             layer_names: Layers to hook.
@@ -191,27 +195,23 @@ class TokenDropQueryHooks:
                 read-only view of the post-RoPE Q tensor.
 
         Raises:
-            RuntimeError: Unsupported vLLM version.
+            RuntimeError: Unsupported vLLM version or a query hook already installed.
             KeyError: Missing layer.
         """
         _check_vllm_version()
         if self._restore_state:
             return
 
+        marker = "_lmcache_token_drop_query_hook"
         restore_state = {}
         for layer_name in layer_names:
             attention_impl = cast(
                 "AttentionImpl[FlashAttentionMetadata]",
                 no_compile_layers[layer_name].impl,
             )
-            restore_state[layer_name] = (
-                attention_impl,
-                attention_impl.forward,
-                "forward" in vars(attention_impl),
-            )
-
-        self._restore_state = restore_state
-        for attention_impl, original_forward, _ in restore_state.values():
+            original_forward = attention_impl.forward
+            if getattr(original_forward, marker, False) is True:
+                raise RuntimeError(f"Query hook already installed on {layer_name}")
 
             def forward_with_query_capture(
                 attn_layer: Attention,
@@ -239,23 +239,36 @@ class TokenDropQueryHooks:
                     **kwargs,
                 )
 
+            setattr(forward_with_query_capture, marker, True)
+            restore_state[layer_name] = (
+                attention_impl,
+                original_forward,
+                "forward" in vars(attention_impl),
+                forward_with_query_capture,
+            )
+
+        self._restore_state = restore_state
+        for attention_impl, _, _, installed_forward in restore_state.values():
             try:
-                attention_impl.forward = forward_with_query_capture
+                attention_impl.forward = installed_forward
             except Exception:
                 # Roll back earlier hooks if a later layer rejects installation.
                 self.remove()
                 raise
 
     def remove(self) -> None:
-        """Remove hooks and restore the original forwards."""
+        """Restore only forwards that still point to this instance's wrappers."""
         for (
             attention_impl,
             original_forward,
             had_instance_forward_override,
+            installed_forward,
         ) in self._restore_state.values():
+            if vars(attention_impl).get("forward") is not installed_forward:
+                continue
             if had_instance_forward_override:
                 attention_impl.forward = original_forward
-            elif "forward" in vars(attention_impl):
+            else:
                 # Remove the instance override to restore the original class method.
                 delattr(attention_impl, "forward")
         self._restore_state.clear()
