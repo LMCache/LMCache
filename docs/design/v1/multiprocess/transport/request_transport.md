@@ -305,9 +305,9 @@ L2 events, access events and salted hash interoperability are outside scope.
 A profiled client can attach `event_bindings` to the STORE key. Each binding
 uses the original engine hash representation (bytes, signed 64-bit integer,
 or unsigned 64-bit integer), the first parent and its registration profile.
-gRPC represents each hash with a protobuf oneof. ZMQ uses MessagePack.
-An unbound gRPC key omits the repeated field. A ZMQ dataclass key gains an
-empty MessagePack array by default; its RPC frame count stays the same.
+gRPC represents each hash with a protobuf oneof, and the bindings are
+field 12 of `IpcCacheServerKey`. An unbound key omits the repeated field, so
+its request bytes are unchanged.
 Converting a STORE key to a lookup key drops the bindings. Key equality and
 storage hashes exclude the binding fields. With the event channel enabled,
 a conflicting descriptor is rejected with the existing unary error envelope.
