@@ -1,0 +1,1624 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! RawBlock object index and the native connector that owns it.
+
+use super::RawBlockDevice;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyByteArray, PyBytes, PyDict};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const SLOT_MAGIC: &[u8; 8] = b"LMCBLK01";
+const SLOT_HEADER_LEN: usize = 24;
+
+fn nvme_transfer_limit(path: &str, align: usize) -> PyResult<usize> {
+    let namespace = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("ng"))
+        .filter(|name| {
+            name.split_once('n').is_some_and(|(ctrl, ns)| {
+                !ctrl.is_empty()
+                    && !ns.is_empty()
+                    && ctrl
+                        .bytes()
+                        .chain(ns.bytes())
+                        .all(|byte| byte.is_ascii_digit())
+            })
+        })
+        .ok_or_else(|| {
+            PyValueError::new_err("expected an NVMe generic namespace (ng<ctrl>n<ns>)")
+        })?;
+    let queue = Path::new("/sys/block").join(format!("nvme{namespace}/queue"));
+    let limit = |name| -> Option<usize> {
+        std::fs::read_to_string(queue.join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let kb = limit("max_hw_sectors_kb")
+        .filter(|size| *size > 0)
+        .ok_or_else(|| {
+            PyRuntimeError::new_err(format!("cannot resolve max_hw_sectors_kb for {path}"))
+        })?;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let segment_bytes = limit("max_segments")
+        .filter(|n| *n > 0 && page > 0)
+        .map_or(usize::MAX, |n| n.saturating_mul(page as usize));
+    Ok((kb.saturating_mul(1024).min(segment_bytes) / align * align).max(align))
+}
+
+fn slot_header(key: &str, size: usize) -> [u8; SLOT_HEADER_LEN] {
+    let identity = blake2b_simd::Params::new()
+        .hash_length(8)
+        .hash(key.as_bytes());
+    let mut header = [0; SLOT_HEADER_LEN];
+    header[..8].copy_from_slice(SLOT_MAGIC);
+    header[8..16].copy_from_slice(identity.as_bytes());
+    header[16..].copy_from_slice(&(size as u64).to_le_bytes());
+    header
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Entry {
+    offset: u64,
+    size: usize,
+    #[serde(default)]
+    shape: Value,
+    #[serde(default)]
+    dtype: Value,
+    #[serde(default)]
+    fmt: Value,
+    #[serde(default)]
+    cached_positions: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    version: u32,
+    device_path: String,
+    capacity_bytes: u64,
+    block_align: usize,
+    header_bytes: usize,
+    slot_bytes: usize,
+    meta_total_bytes: u64,
+    meta_magic: String,
+    meta_version: u32,
+    data_base_offset: u64,
+    next_slot: u64,
+    entries: BTreeMap<String, Entry>,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    device_path: String,
+    capacity_bytes: u64,
+    block_align: usize,
+    header_bytes: usize,
+    slot_bytes: usize,
+    meta_total_bytes: u64,
+    meta_magic: String,
+    meta_version: u32,
+    use_odirect: bool,
+    use_uring_cmd: bool,
+    io_engine: String,
+    iouring_queue_depth: usize,
+    max_data_transfer_size: i64,
+    enable_zero_copy: bool,
+    meta_checkpoint_interval_sec: u64,
+    meta_idle_quiet_ms: u64,
+    meta_enable_periodic: bool,
+    load_checkpoint_on_init: bool,
+    meta_verify_on_load: bool,
+    fdp_enabled: bool,
+    fdp_placement_ids: Option<Vec<i32>>,
+    fdp_data_placement_policy: String,
+    fdp_slot_reuse_policy: String,
+    meta_checkpoint_placement_id: Option<i32>,
+    num_store_workers: usize,
+    num_lookup_workers: usize,
+    num_load_workers: usize,
+}
+
+struct Change {
+    keys: Vec<String>,
+    bytes_per_key: usize,
+    capacity: Option<u64>,
+}
+
+enum Record {
+    Change(Change),
+    Done(u64, Outcome),
+}
+
+enum Outcome {
+    Store(bool, u64),
+    Lookup(Vec<bool>),
+    Load(Vec<bool>, Vec<String>),
+    Delete,
+}
+
+struct Index {
+    entries: BTreeMap<String, Entry>,
+    pins: HashMap<String, usize>,
+    pending: HashMap<String, bool>, // true when deletion cancelled the write
+    readers: HashMap<u64, usize>,
+    retired: HashSet<u64>,
+    quarantined: HashSet<u64>,
+    last_payload_uecc: Option<String>,
+    free: BTreeMap<u64, (u64, Option<i32>)>,
+    free_by_placement: HashMap<i32, BTreeSet<u64>>,
+    release_count: u64,
+    affinity_hits: u64,
+    affinity_fallbacks: u64,
+    placements: HashMap<u64, i32>,
+    next_slot: u64,
+    max_slots: u64,
+    sequence: u64,
+    generation: u64,
+    persisted: u64,
+    dirty_since: Option<Instant>,
+    activity: Instant,
+    records: VecDeque<Record>,
+}
+
+impl Index {
+    fn new(max_slots: u64) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            pins: HashMap::new(),
+            pending: HashMap::new(),
+            readers: HashMap::new(),
+            retired: HashSet::new(),
+            quarantined: HashSet::new(),
+            last_payload_uecc: None,
+            free: BTreeMap::new(),
+            free_by_placement: HashMap::new(),
+            release_count: 0,
+            affinity_hits: 0,
+            affinity_fallbacks: 0,
+            placements: HashMap::new(),
+            next_slot: 0,
+            max_slots,
+            sequence: 0,
+            generation: 0,
+            persisted: 0,
+            dirty_since: None,
+            activity: Instant::now(),
+            records: VecDeque::new(),
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.generation += 1;
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    fn take_slot(&mut self, placement: Option<i32>, affinity: bool) -> Option<u64> {
+        let preferred = placement
+            .filter(|_| affinity)
+            .and_then(|id| self.free_by_placement.get(&id))
+            .and_then(|slots| slots.last().copied());
+        let slot =
+            if let Some(released) = preferred.or_else(|| self.free.keys().next_back().copied()) {
+                let (slot, prior) = self.free.remove(&released).unwrap();
+                if let Some(id) = prior {
+                    let releases = self.free_by_placement.get_mut(&id).unwrap();
+                    releases.remove(&released);
+                    if releases.is_empty() {
+                        self.free_by_placement.remove(&id);
+                    }
+                }
+                if affinity && placement.is_some() {
+                    if preferred.is_some() {
+                        self.affinity_hits += 1;
+                    } else {
+                        self.affinity_fallbacks += 1;
+                    }
+                }
+                slot
+            } else if self.next_slot < self.max_slots {
+                let slot = self.next_slot;
+                self.next_slot += 1;
+                slot
+            } else {
+                return None;
+            };
+        if let Some(id) = placement {
+            self.placements.insert(slot, id);
+        } else {
+            self.placements.remove(&slot);
+        }
+        Some(slot)
+    }
+
+    fn recycle(&mut self, slot: u64) {
+        if self.quarantined.contains(&slot) {
+            return;
+        }
+        if self.readers.contains_key(&slot) {
+            self.retired.insert(slot);
+        } else {
+            let placement = self.placements.get(&slot).copied();
+            let order = self.release_count;
+            self.release_count += 1;
+            self.free.insert(order, (slot, placement));
+            if let Some(id) = placement {
+                self.free_by_placement.entry(id).or_default().insert(order);
+            }
+        }
+    }
+
+    fn finish_read(&mut self, slot: u64) {
+        if let Some(count) = self.readers.get_mut(&slot) {
+            *count -= 1;
+            if *count == 0 {
+                self.readers.remove(&slot);
+                if self.retired.remove(&slot) {
+                    self.recycle(slot);
+                }
+            }
+        }
+    }
+
+    fn lookup(&mut self, keys: &[String]) -> Vec<bool> {
+        keys.iter()
+            .map(|key| {
+                let hit = self.entries.contains_key(key);
+                if hit {
+                    *self.pins.entry(key.clone()).or_default() += 1;
+                }
+                hit
+            })
+            .collect()
+    }
+
+    fn unlock(&mut self, keys: &[String]) {
+        for key in keys {
+            if let Some(count) = self.pins.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    self.pins.remove(key);
+                }
+            }
+        }
+    }
+
+    fn change(&mut self, keys: Vec<String>, bytes_per_key: usize, capacity: Option<u64>) {
+        self.records.push_back(Record::Change(Change {
+            keys,
+            bytes_per_key,
+            capacity,
+        }));
+    }
+}
+
+struct Work {
+    id: u64,
+    keys: Vec<String>,
+    kind: Kind,
+}
+
+enum Kind {
+    Store(Vec<Py<PyAny>>, Vec<Option<i32>>),
+    Lookup,
+    Load(Vec<Py<PyAny>>),
+    Delete,
+}
+
+impl Kind {
+    fn failed(&self, len: usize) -> Outcome {
+        match self {
+            Kind::Store(..) => Outcome::Store(false, 0),
+            Kind::Lookup => Outcome::Lookup(vec![false; len]),
+            Kind::Load(..) => Outcome::Load(vec![false; len], Vec::new()),
+            Kind::Delete => Outcome::Delete,
+        }
+    }
+}
+
+struct Placement {
+    discovered: Vec<(u16, u16)>,
+    ids: Vec<i32>,
+    assignments: HashMap<String, HashMap<i64, i32>>,
+    rank_quota: usize,
+    fallback_count: u64,
+    fallback_samples: BTreeSet<String>,
+}
+
+impl Placement {
+    fn assign(&mut self, bucket: &str, rank: i64, per_rank: bool) -> Option<i32> {
+        let assigned = self.try_assign(bucket, rank, per_rank);
+        if assigned.is_none() {
+            if self.fallback_count == 0 {
+                eprintln!("RawBlock: no FDP placement for cache salt bucket {bucket:?}; using default placement");
+            }
+            self.fallback_count += 1;
+            if self.fallback_samples.len() < 64 {
+                self.fallback_samples.insert(bucket.to_owned());
+            }
+        }
+        assigned
+    }
+
+    fn try_assign(&mut self, bucket: &str, rank: i64, per_rank: bool) -> Option<i32> {
+        if let Some(current) = self.assignments.get(bucket) {
+            if let Some(&id) = current.get(&rank) {
+                return Some(id);
+            }
+            if per_rank && current.len() >= self.rank_quota {
+                return None;
+            }
+        } else if per_rank && self.rank_quota == 0 {
+            return None;
+        }
+        let used: usize = self.assignments.values().map(HashMap::len).sum();
+        let id = *self.ids.get(used)?;
+        self.assignments
+            .entry(bucket.to_owned())
+            .or_default()
+            .insert(rank, id);
+        Some(id)
+    }
+}
+
+struct Backend {
+    device: RawBlockDevice,
+    config: Config,
+    capacity: u64,
+    chunk_limit: usize,
+    state: Mutex<Index>,
+    placement: Mutex<Placement>,
+    checkpoint_lock: Mutex<()>,
+    stop_checkpoint: (Mutex<bool>, Condvar),
+    event_fd: super::FdGuard,
+    encode: Py<PyAny>,
+    decode: Py<PyAny>,
+}
+
+impl Backend {
+    fn slot(&self, offset: u64) -> u64 {
+        (offset - self.config.meta_total_bytes) / self.config.slot_bytes as u64
+    }
+
+    fn usable(&self, index: &Index) -> u64 {
+        (index.max_slots - index.quarantined.len() as u64) * self.config.slot_bytes as u64
+    }
+
+    fn delete(&self, keys: Vec<String>) {
+        let mut state = self.state.lock().unwrap();
+        let mut removed = Vec::new();
+        for key in keys {
+            if state.pins.contains_key(&key) {
+                continue;
+            }
+            if let Some(pending) = state.pending.get_mut(&key) {
+                *pending = true;
+            }
+            if let Some(entry) = state.entries.remove(&key) {
+                state.recycle(self.slot(entry.offset));
+                removed.push(key);
+            }
+        }
+        if !removed.is_empty() {
+            state.mark_dirty();
+            state.change(removed, 0, None);
+        }
+    }
+
+    fn restore(&self, py: Python<'_>) -> PyResult<()> {
+        let cfg = &self.config;
+        let Some((sequence, payload)) = self.device.read_checkpoint(
+            py,
+            cfg.meta_total_bytes,
+            cfg.meta_magic.as_bytes(),
+            cfg.meta_version,
+            Some(self.chunk_limit),
+        )?
+        else {
+            return Ok(());
+        };
+        let doc: Checkpoint = match serde_json::from_slice(payload.as_bytes()) {
+            Ok(doc) => doc,
+            Err(err) => {
+                eprintln!("RawBlock ignoring invalid checkpoint: {err}");
+                return Ok(());
+            }
+        };
+        let max_slots = self.state.lock().unwrap().max_slots;
+        if doc.version != 1
+            || doc.device_path != cfg.device_path
+            || doc.block_align != cfg.block_align
+            || doc.header_bytes != cfg.header_bytes
+            || doc.slot_bytes != cfg.slot_bytes
+            || doc.meta_total_bytes != cfg.meta_total_bytes
+            || doc.data_base_offset != cfg.meta_total_bytes
+            || doc.meta_magic != cfg.meta_magic
+            || doc.meta_version != cfg.meta_version
+            || doc.next_slot > max_slots
+        {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let mut entries = BTreeMap::new();
+        let eligible = doc.entries.into_iter().filter(|(_, entry)| {
+            entry
+                .offset
+                .checked_sub(cfg.meta_total_bytes)
+                .is_some_and(|relative| {
+                    relative % cfg.slot_bytes as u64 == 0
+                        && self.slot(entry.offset) < doc.next_slot
+                        && entry.size > 0
+                        && entry.size <= cfg.slot_bytes - cfg.header_bytes
+                })
+        });
+        let mut eligible = eligible.peekable();
+        while eligible.peek().is_some() {
+            let batch: Vec<_> = eligible.by_ref().take(64).collect();
+            let mut valid = vec![true; batch.len()];
+            if cfg.meta_verify_on_load {
+                let headers = batch
+                    .iter()
+                    .map(|_| {
+                        PyByteArray::new_with(py, cfg.header_bytes, |buf| {
+                            buf.fill(0);
+                            Ok(())
+                        })
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let results = self.read_batch(
+                    py,
+                    batch.iter().map(|(_, entry)| entry.offset).collect(),
+                    headers
+                        .iter()
+                        .map(|header| header.clone().into_any())
+                        .collect(),
+                    vec![cfg.header_bytes; batch.len()],
+                );
+                for (i, ((key, entry), (ok, _))) in batch.iter().zip(results).enumerate() {
+                    // These arrays are private and transport I/O has completed.
+                    valid[i] = ok
+                        && unsafe { headers[i].as_bytes() }[..SLOT_HEADER_LEN]
+                            == slot_header(key, entry.size);
+                }
+            }
+            for ((key, entry), valid) in batch.into_iter().zip(valid) {
+                if valid && seen.insert(self.slot(entry.offset)) {
+                    entries.insert(key, entry);
+                }
+            }
+        }
+        let mut index = self.state.lock().unwrap();
+        index.entries = entries;
+        index.sequence = sequence;
+        index.next_slot = doc.next_slot;
+        for slot in (0..doc.next_slot).filter(|slot| !seen.contains(slot)) {
+            index.recycle(slot);
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self, force: bool) -> PyResult<()> {
+        let _writer = self.checkpoint_lock.lock().unwrap();
+        let cfg = &self.config;
+        let (doc, generation, sequence) = {
+            let index = self.state.lock().unwrap();
+            if index.generation == index.persisted {
+                return Ok(());
+            }
+            let idle = index.pending.is_empty()
+                && index.readers.is_empty()
+                && index.activity.elapsed() >= Duration::from_millis(cfg.meta_idle_quiet_ms);
+            let overdue = index.dirty_since.is_some_and(|since| {
+                since.elapsed() >= Duration::from_secs(cfg.meta_checkpoint_interval_sec.max(1))
+            });
+            if !force && !idle && !overdue {
+                return Ok(());
+            }
+            let doc = Checkpoint {
+                version: 1,
+                device_path: cfg.device_path.clone(),
+                capacity_bytes: self.capacity,
+                block_align: cfg.block_align,
+                header_bytes: cfg.header_bytes,
+                slot_bytes: cfg.slot_bytes,
+                meta_total_bytes: cfg.meta_total_bytes,
+                meta_magic: cfg.meta_magic.clone(),
+                meta_version: cfg.meta_version,
+                data_base_offset: cfg.meta_total_bytes,
+                next_slot: index.next_slot,
+                entries: index.entries.clone(),
+            };
+            (doc, index.generation, index.sequence + 1)
+        };
+        let payload =
+            serde_json::to_vec(&doc).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Python::with_gil(|py| {
+            self.device.write_checkpoint(
+                py,
+                cfg.meta_total_bytes,
+                cfg.meta_magic.as_bytes(),
+                cfg.meta_version,
+                sequence,
+                &payload,
+                cfg.meta_checkpoint_placement_id,
+                Some(self.chunk_limit),
+            )
+        })?;
+        let mut index = self.state.lock().unwrap();
+        index.sequence = sequence;
+        index.persisted = generation;
+        index.dirty_since = (generation != index.generation).then(Instant::now);
+        Ok(())
+    }
+}
+
+struct Io<'py> {
+    offset: u64,
+    buffer: Bound<'py, PyAny>,
+    len: usize,
+    placement: Option<i32>,
+}
+
+impl Backend {
+    fn transfers(
+        &self,
+        py: Python<'_>,
+        input: Vec<Io<'_>>,
+        write: bool,
+    ) -> Vec<(bool, Option<String>)> {
+        let align = if self.device.use_odirect || self.device.use_uring_cmd {
+            self.config.block_align
+        } else {
+            1
+        };
+        let mut outcomes = vec![(true, None); input.len()];
+        let mut chunks = Vec::new();
+        for (index, item) in input.into_iter().enumerate() {
+            let parts = (|| -> PyResult<_> {
+                let view = py
+                    .import("builtins")?
+                    .getattr("memoryview")?
+                    .call1((item.buffer,))?
+                    .call_method1("cast", ("B",))?;
+                let mut parts = Vec::new();
+                for start in (0..item.len).step_by(self.chunk_limit) {
+                    let logical = (item.len - start).min(self.chunk_limit);
+                    let physical = logical.next_multiple_of(align);
+                    // Include owned padding if present. The device uses a bounce
+                    // buffer when a view doesn't span the physical transfer.
+                    let end = start
+                        + if self.config.enable_zero_copy {
+                            physical
+                        } else {
+                            logical
+                        };
+                    let slice = pyo3::types::PySlice::new(py, start as isize, end as isize, 1);
+                    parts.push((
+                        index,
+                        item.offset + start as u64,
+                        view.get_item(slice)?,
+                        logical,
+                        physical,
+                        item.placement,
+                    ));
+                }
+                Ok(parts)
+            })();
+            match parts {
+                Ok(parts) => chunks.extend(parts),
+                Err(_) => outcomes[index].0 = false,
+            }
+        }
+        if self.device.use_iouring {
+            for batch in chunks.chunks(64) {
+                let offsets = batch.iter().map(|c| c.1).collect();
+                let buffers = batch.iter().map(|c| c.2.clone()).collect();
+                let lengths = batch.iter().map(|c| c.4).collect();
+                let result = if write {
+                    self.device.batched_write(
+                        py,
+                        offsets,
+                        buffers,
+                        lengths,
+                        Some(batch.iter().map(|c| c.5).collect()),
+                        Some(batch.iter().map(|c| c.3).collect()),
+                    )
+                } else {
+                    self.device.batched_read(py, offsets, buffers, lengths)
+                }
+                .and_then(|id| self.device.wait_iouring_exceptions(py, id));
+                match result {
+                    Ok((success, errors)) if success.len() == batch.len() => {
+                        for ((index, ..), ok) in batch.iter().zip(success) {
+                            outcomes[*index].0 &= ok;
+                        }
+                        if !write {
+                            for (failed, error) in errors {
+                                if failed < batch.len()
+                                    && error.is_instance_of::<super::NvmeUnrecoveredReadError>(py)
+                                {
+                                    outcomes[batch[failed].0].1 = Some(error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (index, ..) in batch {
+                            outcomes[*index].0 = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (index, offset, buffer, logical, physical, _) in chunks {
+                let result = if write {
+                    self.device.pwrite_from_buffer(
+                        py,
+                        offset,
+                        &buffer,
+                        Some(logical),
+                        Some(physical),
+                    )
+                } else {
+                    self.device
+                        .pread_into(py, offset, &buffer, logical, Some(physical))
+                };
+                outcomes[index].0 &= result.is_ok();
+            }
+        }
+        outcomes
+    }
+
+    fn read_batch(
+        &self,
+        py: Python<'_>,
+        offsets: Vec<u64>,
+        buffers: Vec<Bound<'_, PyAny>>,
+        lengths: Vec<usize>,
+    ) -> Vec<(bool, Option<String>)> {
+        let input = offsets
+            .into_iter()
+            .zip(buffers)
+            .zip(lengths)
+            .map(|((offset, buffer), len)| Io {
+                offset,
+                buffer,
+                len,
+                placement: None,
+            })
+            .collect();
+        self.transfers(py, input, false)
+    }
+
+    fn snapshot_metadata(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        size: usize,
+    ) -> PyResult<Entry> {
+        let metadata = obj.getattr("metadata")?;
+        let shape = metadata.getattr("shape")?.extract::<Option<Vec<i64>>>()?;
+        let dtype = metadata.getattr("dtype")?;
+        let format = metadata.getattr("fmt")?;
+        let positions = metadata.getattr("cached_positions")?;
+        let cached_positions = if positions.is_none() {
+            Value::Null
+        } else {
+            let text: String = py
+                .import("json")?
+                .call_method1("dumps", (positions.call_method0("tolist")?,))?
+                .extract()?;
+            serde_json::from_str(&text).map_err(|e| PyValueError::new_err(e.to_string()))?
+        };
+        Ok(Entry {
+            offset: 0,
+            size,
+            shape: serde_json::json!(shape),
+            dtype: if dtype.is_none() {
+                Value::Null
+            } else {
+                Value::String(dtype.str()?.extract()?)
+            },
+            fmt: if format.is_none() {
+                Value::Null
+            } else {
+                Value::String(format.getattr("name")?.extract()?)
+            },
+            cached_positions,
+        })
+    }
+
+    fn buffer<'py>(&self, obj: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, usize)> {
+        let view = obj.getattr("byte_array")?;
+        let len = view.len()?;
+        if self.config.enable_zero_copy
+            && self.device.use_iouring
+            && (self.device.use_odirect || self.device.use_uring_cmd)
+            && !len.is_multiple_of(self.config.block_align)
+        {
+            let span = len.next_multiple_of(self.config.block_align);
+            let tensor = obj.getattr("raw_tensor")?;
+            if !tensor.is_none()
+                && tensor.getattr("nbytes")?.extract::<usize>()? >= span
+                && obj.call_method0("get_physical_size")?.extract::<usize>()? >= span
+            {
+                let ptr = obj.getattr("data_ptr")?.extract::<usize>()?;
+                if ptr != 0 && ptr.is_multiple_of(self.config.block_align) {
+                    // Work owns obj until every submitted transfer completes.
+                    // Tensor and allocator bounds both cover the extended view.
+                    let raw = unsafe {
+                        pyo3::ffi::PyMemoryView_FromMemory(
+                            ptr as *mut libc::c_char,
+                            span as isize,
+                            pyo3::ffi::PyBUF_WRITE,
+                        )
+                    };
+                    let physical = unsafe { Bound::from_owned_ptr_or_err(obj.py(), raw)? };
+                    return Ok((physical, len));
+                }
+            }
+        }
+        Ok((view, len))
+    }
+
+    fn store(&self, keys: &[String], objs: Vec<Py<PyAny>>, placements: &[Option<i32>]) -> Outcome {
+        let mut results = vec![false; keys.len()];
+        let mut charged = 0;
+        Python::with_gil(|py| {
+            let cfg = &self.config;
+            let group_size = if self.device.use_iouring { 64 } else { 1 };
+            for start in (0..keys.len()).step_by(group_size) {
+                let mut writes = Vec::new();
+                let mut items = Vec::new();
+                let mut duplicates = Vec::new();
+                for i in start..(start + group_size).min(keys.len()) {
+                    let key = &keys[i];
+                    let obj = objs[i].bind(py);
+                    let Ok((buffer, size)) = self.buffer(obj) else {
+                        continue;
+                    };
+                    if size == 0 || size > cfg.slot_bytes - cfg.header_bytes {
+                        continue;
+                    }
+                    let Ok(mut entry) = self.snapshot_metadata(py, obj, size) else {
+                        continue;
+                    };
+                    let placement = placements[i];
+                    let mut state = self.state.lock().unwrap();
+                    if state.entries.contains_key(key) {
+                        results[i] = true;
+                        continue;
+                    }
+                    if state.pending.contains_key(key) {
+                        if items.iter().any(|(other, _, _)| keys[*other] == *key) {
+                            duplicates.push(i);
+                        }
+                        continue;
+                    }
+                    let Some(slot) =
+                        state.take_slot(placement, cfg.fdp_slot_reuse_policy == "pid_affinity")
+                    else {
+                        continue;
+                    };
+                    state.pending.insert(key.clone(), false);
+                    entry.offset = cfg.meta_total_bytes + slot * cfg.slot_bytes as u64;
+                    writes.push(Io {
+                        offset: entry.offset + cfg.header_bytes as u64,
+                        buffer,
+                        len: size,
+                        placement,
+                    });
+                    items.push((i, slot, entry));
+                }
+                // Publish the slot header only after its payload completes.
+                let payloads = self.transfers(py, writes, true);
+                let payloads_ok =
+                    !self.device.use_iouring || payloads.iter().all(|result| result.0);
+                let mut headers = Vec::new();
+                let mut header_indices = Vec::new();
+                for (item, ((i, _, entry), (payload_ok, _))) in
+                    items.iter().zip(payloads).enumerate()
+                {
+                    if payloads_ok && payload_ok {
+                        let header = slot_header(&keys[*i], entry.size);
+                        let mut block = vec![0; cfg.header_bytes];
+                        block[..SLOT_HEADER_LEN].copy_from_slice(&header);
+                        headers.push(Io {
+                            offset: entry.offset,
+                            buffer: PyBytes::new(py, &block).into_any(),
+                            len: block.len(),
+                            placement: placements[*i],
+                        });
+                        header_indices.push(item);
+                    }
+                }
+                let published: HashSet<_> = header_indices
+                    .into_iter()
+                    .zip(self.transfers(py, headers, true))
+                    .filter_map(|(i, (ok, _))| ok.then_some(i))
+                    .collect();
+                let group_ok = !self.device.use_iouring || published.len() == items.len();
+                let mut state = self.state.lock().unwrap();
+                let mut committed = Vec::new();
+                for (item, (i, slot, entry)) in items.into_iter().enumerate() {
+                    let key = &keys[i];
+                    if state.pending.remove(key) == Some(false)
+                        && group_ok
+                        && published.contains(&item)
+                    {
+                        state.entries.insert(key.clone(), entry);
+                        results[i] = true;
+                        committed.push(key.clone());
+                    } else {
+                        state.recycle(slot);
+                    }
+                }
+                for i in duplicates {
+                    results[i] = state.entries.contains_key(&keys[i]);
+                }
+                state.activity = Instant::now();
+                if !committed.is_empty() {
+                    charged += committed.len() as u64 * cfg.slot_bytes as u64;
+                    state.mark_dirty();
+                    state.change(committed, cfg.slot_bytes, None);
+                }
+            }
+        });
+        Outcome::Store(results.into_iter().all(|ok| ok), charged)
+    }
+
+    fn load(&self, keys: &[String], objs: Vec<Py<PyAny>>) -> Outcome {
+        let mut results = vec![false; keys.len()];
+        let mut accessed = Vec::new();
+        Python::with_gil(|py| {
+            let mut reads = Vec::new();
+            let mut items = Vec::new();
+            for (i, key) in keys.iter().enumerate() {
+                let Ok((buffer, cap)) = self.buffer(objs[i].bind(py)) else {
+                    continue;
+                };
+                let mut state = self.state.lock().unwrap();
+                let Some(entry) = state.entries.get(key).cloned() else {
+                    continue;
+                };
+                if cap < entry.size {
+                    continue;
+                }
+                *state.readers.entry(self.slot(entry.offset)).or_default() += 1;
+                reads.push(Io {
+                    offset: entry.offset + self.config.header_bytes as u64,
+                    buffer,
+                    len: entry.size,
+                    placement: None,
+                });
+                items.push((i, entry));
+            }
+            for ((i, entry), (ok, uecc)) in items.into_iter().zip(self.transfers(py, reads, false))
+            {
+                let key = &keys[i];
+                let current = {
+                    let mut state = self.state.lock().unwrap();
+                    let slot = self.slot(entry.offset);
+                    let current = state
+                        .entries
+                        .get(key)
+                        .is_some_and(|current| current.offset == entry.offset);
+                    if let Some(error) = uecc.filter(|_| state.quarantined.insert(slot)) {
+                        eprintln!(
+                            "RawBlock quarantined slot {slot} on {}: {error}",
+                            self.config.device_path
+                        );
+                        state.last_payload_uecc = Some(error);
+                        let removed = if current {
+                            state.entries.remove(key);
+                            state.pins.remove(key);
+                            vec![key.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let capacity = self.usable(&state);
+                        state.mark_dirty();
+                        state.change(removed, 0, Some(capacity));
+                    }
+                    state.finish_read(slot);
+                    state.activity = Instant::now();
+                    current
+                };
+                if ok && current && self.restore_positions(py, objs[i].bind(py), &entry).is_ok() {
+                    results[i] = true;
+                    accessed.push(key.clone());
+                }
+            }
+        });
+        Outcome::Load(results, accessed)
+    }
+
+    fn restore_positions(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        entry: &Entry,
+    ) -> PyResult<()> {
+        let positions = if entry.cached_positions.is_null() {
+            py.None()
+        } else {
+            let list = py
+                .import("json")?
+                .call_method1("loads", (entry.cached_positions.to_string(),))?;
+            let torch = py.import("torch")?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("dtype", torch.getattr("long")?)?;
+            torch
+                .getattr("tensor")?
+                .call((list,), Some(&kwargs))?
+                .unbind()
+        };
+        obj.getattr("metadata")?
+            .setattr("cached_positions", positions)
+    }
+}
+
+impl Backend {
+    fn encode(&self, py: Python<'_>, keys: &[Py<PyAny>]) -> PyResult<Vec<String>> {
+        keys.iter()
+            .map(|key| self.encode.call1(py, (key,))?.extract(py))
+            .collect()
+    }
+
+    fn decode<'py>(&self, py: Python<'py>, keys: Vec<String>) -> Vec<Bound<'py, PyAny>> {
+        keys.into_iter()
+            .filter_map(|key| self.decode.call1(py, (key,)).ok().map(|k| k.into_bound(py)))
+            .collect()
+    }
+
+    fn complete(&self, id: u64, outcome: Outcome) {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .push_back(Record::Done(id, outcome));
+        self.signal();
+    }
+
+    fn signal(&self) {
+        let one = 1u64.to_ne_bytes();
+        loop {
+            // The fd remains open for the lifetime of Backend.
+            if unsafe { libc::write(self.event_fd.fd, one.as_ptr().cast(), one.len()) } >= 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return;
+            }
+        }
+    }
+}
+
+struct Lane {
+    submit: mpsc::Sender<Work>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Lane {
+    fn start(backend: &Arc<Backend>, count: usize) -> Self {
+        let (submit, queue) = mpsc::channel::<Work>();
+        let queue = Arc::new(Mutex::new(queue));
+        let workers = (0..count)
+            .map(|_| {
+                let queue = queue.clone();
+                let backend = backend.clone();
+                thread::spawn(move || loop {
+                    let work = queue.lock().unwrap().recv();
+                    let Ok(Work { id, keys, kind }) = work else {
+                        break;
+                    };
+                    let unavailable = backend.device.worker_error().is_some();
+                    let result = match kind {
+                        Kind::Store(objs, placements) if !unavailable => {
+                            backend.store(&keys, objs, &placements)
+                        }
+                        Kind::Lookup if !unavailable => {
+                            Outcome::Lookup(backend.state.lock().unwrap().lookup(&keys))
+                        }
+                        Kind::Load(objs) if !unavailable => backend.load(&keys, objs),
+                        Kind::Delete => {
+                            backend.delete(keys);
+                            Outcome::Delete
+                        }
+                        kind => kind.failed(keys.len()),
+                    };
+                    backend.complete(id, result);
+                })
+            })
+            .collect();
+        Self { submit, workers }
+    }
+
+    fn drain(self) {
+        drop(self.submit);
+        for thread in self.workers {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Running {
+    backend: Arc<Backend>,
+    lanes: [Lane; 4],
+    checkpoint_worker: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    fn close(self) {
+        let (stop, wake) = &self.backend.stop_checkpoint;
+        *stop.lock().unwrap() = true;
+        wake.notify_one();
+        if let Some(worker) = self.checkpoint_worker {
+            let _ = worker.join();
+        }
+        for lane in self.lanes {
+            lane.drain();
+        }
+        if let Err(err) = self.backend.checkpoint(true) {
+            eprintln!("RawBlock checkpoint failed during close: {err}");
+        }
+    }
+}
+
+#[pyclass]
+pub(super) struct RawBlockConnector {
+    running: Option<Running>,
+    closed_status: Option<Py<PyDict>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl RawBlockConnector {
+    fn running(&self) -> PyResult<&Running> {
+        self.running
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("RawBlock connector is closed"))
+    }
+
+    fn submit(&self, lane: usize, keys: Vec<String>, kind: Kind) -> PyResult<u64> {
+        if keys.is_empty() {
+            return Err(PyValueError::new_err("keys must be non-empty"));
+        }
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let running = self.running()?;
+        if running.backend.device.worker_error().is_some() && !matches!(kind, Kind::Delete) {
+            running.backend.complete(id, kind.failed(keys.len()));
+        } else {
+            running.lanes[lane]
+                .submit
+                .send(Work { id, keys, kind })
+                .map_err(|_| PyRuntimeError::new_err("RawBlock worker stopped"))?;
+        }
+        Ok(id)
+    }
+}
+
+#[pymethods]
+impl RawBlockConnector {
+    #[new]
+    #[pyo3(signature = (config, encode_key, decode_key, l1_region=None, gpu_count=0))]
+    fn new(
+        py: Python<'_>,
+        config: &str,
+        encode_key: Py<PyAny>,
+        decode_key: Py<PyAny>,
+        l1_region: Option<(usize, usize)>,
+        gpu_count: usize,
+    ) -> PyResult<Self> {
+        let cfg: Config =
+            serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let align = cfg.block_align;
+        let meta_len = cfg.meta_total_bytes;
+        if !align.is_power_of_two()
+            || align < 32
+            || cfg.slot_bytes <= cfg.header_bytes
+            || cfg.header_bytes < SLOT_HEADER_LEN
+            || !cfg.slot_bytes.is_multiple_of(align)
+            || !cfg.header_bytes.is_multiple_of(align)
+            || !meta_len.is_multiple_of(align as u64)
+            || [
+                cfg.num_store_workers,
+                cfg.num_lookup_workers,
+                cfg.num_load_workers,
+            ]
+            .contains(&0)
+        {
+            return Err(PyValueError::new_err(
+                "invalid RawBlock geometry or worker count",
+            ));
+        }
+        let device = RawBlockDevice::new_internal(
+            cfg.device_path.clone(),
+            true,
+            cfg.use_odirect && !cfg.use_uring_cmd,
+            align,
+            cfg.io_engine == "io_uring",
+            cfg.use_uring_cmd,
+            Some(cfg.io_engine.clone()),
+            cfg.iouring_queue_depth,
+        )?;
+        super::checkpoint::CheckpointLayout::new(
+            meta_len,
+            align,
+            cfg.meta_magic
+                .as_bytes()
+                .try_into()
+                .map_err(|_| PyValueError::new_err("checkpoint magic must be eight bytes"))?,
+            cfg.meta_version,
+        )?;
+        let capacity = if cfg.capacity_bytes == 0 {
+            device.size
+        } else {
+            cfg.capacity_bytes.min(device.size)
+        };
+        let slots = capacity.saturating_sub(meta_len) / cfg.slot_bytes as u64;
+        if slots == 0 || meta_len > device.size {
+            return Err(PyValueError::new_err(
+                "raw block capacity too small for a data slot",
+            ));
+        }
+        let chunk_limit = if cfg.max_data_transfer_size > 0 {
+            cfg.max_data_transfer_size as usize
+        } else if cfg.use_uring_cmd {
+            nvme_transfer_limit(&cfg.device_path, align)?
+        } else {
+            (1024 * 1024_usize).max(align)
+        };
+        if !chunk_limit.is_multiple_of(align) {
+            return Err(PyValueError::new_err(
+                "transfer limit must align to block size",
+            ));
+        }
+        if device.use_iouring && cfg.enable_zero_copy {
+            if let Some((address, size)) = l1_region.filter(|(ptr, size)| {
+                *ptr > 0
+                    && ptr.is_multiple_of(align)
+                    && *size > 0
+                    && size.is_multiple_of(align)
+                    && ptr.checked_add(*size).is_some()
+            }) {
+                let max_region = (1usize << 30).max(align);
+                let offsets = (0..size).step_by(max_region);
+                let (ptrs, lengths): (Vec<_>, Vec<_>) = offsets
+                    .map(|start| (address + start, (size - start).min(max_region)))
+                    .unzip();
+                if let Err(err) = device.register_fixed_buffers(ptrs, lengths) {
+                    eprintln!("RawBlock: using ordinary I/O after fixed buffer registration failed: {err}");
+                }
+            }
+        }
+        let discovered = if cfg.fdp_enabled {
+            device.fetch_fdp_status()?
+        } else {
+            Vec::new()
+        };
+        let reported: Vec<_> = discovered
+            .iter()
+            .map(|(id, _)| i32::from(*id))
+            .filter(|id| *id != 0)
+            .collect();
+        let ids = if cfg.fdp_enabled {
+            if cfg
+                .meta_checkpoint_placement_id
+                .is_some_and(|id| !reported.contains(&id))
+            {
+                return Err(PyRuntimeError::new_err(
+                    "metadata placement identifier not reported by device",
+                ));
+            }
+            let ids = cfg.fdp_placement_ids.clone().unwrap_or_else(|| {
+                reported
+                    .iter()
+                    .copied()
+                    .filter(|id| Some(*id) != cfg.meta_checkpoint_placement_id)
+                    .collect()
+            });
+            if ids.is_empty()
+                || ids.iter().any(|id| {
+                    !reported.contains(id) || Some(*id) == cfg.meta_checkpoint_placement_id
+                })
+            {
+                return Err(PyRuntimeError::new_err(
+                    "no valid FDP data placement identifiers",
+                ));
+            }
+            ids
+        } else {
+            Vec::new()
+        };
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let backend = Arc::new(Backend {
+            event_fd: super::FdGuard::new(fd),
+            device,
+            capacity,
+            chunk_limit,
+            state: Mutex::new(Index::new(slots)),
+            config: cfg,
+            placement: Mutex::new(Placement {
+                discovered,
+                ids,
+                assignments: HashMap::new(),
+                rank_quota: gpu_count,
+                fallback_count: 0,
+                fallback_samples: BTreeSet::new(),
+            }),
+            checkpoint_lock: Mutex::new(()),
+            stop_checkpoint: (Mutex::new(false), Condvar::new()),
+            encode: encode_key,
+            decode: decode_key,
+        });
+        if backend.config.load_checkpoint_on_init {
+            backend.restore(py)?;
+        }
+        let cfg = &backend.config;
+        let lanes = [
+            cfg.num_store_workers,
+            cfg.num_lookup_workers,
+            cfg.num_load_workers,
+            1,
+        ]
+        .map(|count| Lane::start(&backend, count));
+        let checkpoint_worker = cfg.meta_enable_periodic.then(|| {
+            let backend = backend.clone();
+            thread::spawn(move || {
+                let (stop, wake) = &backend.stop_checkpoint;
+                loop {
+                    let (stopped, _) = wake
+                        .wait_timeout_while(
+                            stop.lock().unwrap(),
+                            Duration::from_millis(100),
+                            |stop| !*stop,
+                        )
+                        .unwrap();
+                    if *stopped {
+                        break;
+                    }
+                    drop(stopped);
+                    if let Err(err) = backend.checkpoint(false) {
+                        eprintln!("RawBlock checkpoint failed: {err}");
+                    }
+                }
+            })
+        });
+        Ok(Self {
+            running: Some(Running {
+                backend,
+                lanes,
+                checkpoint_worker,
+            }),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+            closed_status: None,
+        })
+    }
+
+    fn event_fd(&self) -> PyResult<i32> {
+        Ok(self.running()?.backend.event_fd.fd)
+    }
+
+    fn submit_batch_set(
+        &self,
+        py: Python<'_>,
+        keys: Vec<Py<PyAny>>,
+        objs: Vec<Py<PyAny>>,
+    ) -> PyResult<u64> {
+        if keys.len() != objs.len() {
+            return Err(PyValueError::new_err(
+                "keys and objects must have the same length",
+            ));
+        }
+        let backend = &self.running()?.backend;
+        let encoded = backend.encode(py, &keys)?;
+        let mut placements = vec![None; keys.len()];
+        let policy = backend.config.fdp_data_placement_policy.as_str();
+        if backend.config.fdp_enabled && policy != "none" {
+            for (placement, key) in placements.iter_mut().zip(keys) {
+                let key = key.bind(py);
+                let salt: String = key
+                    .getattr("cache_salt")?
+                    .call_method0("casefold")?
+                    .extract()?;
+                let Some((bucket, _)) = salt.split_once(':') else {
+                    continue;
+                };
+                if !bucket.is_empty() {
+                    let per_rank = policy == "cache_salt_rank";
+                    let rank = if per_rank {
+                        key.getattr("kv_rank")?.extract::<i64>()? & 255
+                    } else {
+                        0
+                    };
+                    *placement = backend
+                        .placement
+                        .lock()
+                        .unwrap()
+                        .assign(bucket, rank, per_rank);
+                }
+            }
+        }
+        self.submit(0, encoded, Kind::Store(objs, placements))
+    }
+
+    fn submit_batch_exists(&self, py: Python<'_>, keys: Vec<Py<PyAny>>) -> PyResult<u64> {
+        self.submit(1, self.running()?.backend.encode(py, &keys)?, Kind::Lookup)
+    }
+
+    fn submit_batch_get(
+        &self,
+        py: Python<'_>,
+        keys: Vec<Py<PyAny>>,
+        objs: Vec<Py<PyAny>>,
+    ) -> PyResult<u64> {
+        if keys.len() != objs.len() {
+            return Err(PyValueError::new_err(
+                "keys and objects must have the same length",
+            ));
+        }
+        self.submit(
+            2,
+            self.running()?.backend.encode(py, &keys)?,
+            Kind::Load(objs),
+        )
+    }
+
+    fn submit_batch_delete(&self, py: Python<'_>, keys: Vec<Py<PyAny>>) -> PyResult<u64> {
+        self.submit(3, self.running()?.backend.encode(py, &keys)?, Kind::Delete)
+    }
+
+    fn submit_unlock(&self, py: Python<'_>, keys: Vec<Py<PyAny>>) -> PyResult<()> {
+        let backend = &self.running()?.backend;
+        let keys = backend.encode(py, &keys)?;
+        backend.state.lock().unwrap().unlock(&keys);
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn inventory(&self, py: Python<'_>) -> PyResult<(u64, Vec<(Py<PyAny>, usize)>)> {
+        let backend = &self.running()?.backend;
+        let (capacity, keys) = {
+            let state = backend.state.lock().unwrap();
+            (
+                backend.usable(&state),
+                state.entries.keys().cloned().collect(),
+            )
+        };
+        let inventory = backend
+            .decode(py, keys)
+            .into_iter()
+            .map(|key| (key.unbind(), backend.config.slot_bytes))
+            .collect();
+        Ok((capacity, inventory))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn drain_completions(
+        &self,
+        py: Python<'_>,
+        apply_inventory: &Bound<'_, PyAny>,
+        notify_accessed: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<(u64, bool, &'static str, Py<PyAny>)>> {
+        let backend = &self.running()?.backend;
+        let mut counter = [0u8; 8];
+        loop {
+            // eventfd is non-blocking: draining may race a worker's signal.
+            if unsafe {
+                libc::read(
+                    backend.event_fd.fd,
+                    counter.as_mut_ptr().cast(),
+                    counter.len(),
+                )
+            } >= 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        let records = std::mem::take(&mut backend.state.lock().unwrap().records);
+        let mut results = Vec::new();
+        for record in records {
+            match record {
+                Record::Change(change) => {
+                    let keys = backend.decode(py, change.keys);
+                    if let Err(error) =
+                        apply_inventory.call1((keys, change.bytes_per_key, change.capacity))
+                    {
+                        error.write_unraisable(py, Some(apply_inventory));
+                    }
+                }
+                Record::Done(id, outcome) => {
+                    let (ok, result) = match outcome {
+                        Outcome::Store(ok, bytes) => {
+                            (ok, bytes.into_pyobject(py)?.into_any().unbind())
+                        }
+                        Outcome::Lookup(bitmap) => {
+                            (true, bitmap.into_pyobject(py)?.into_any().unbind())
+                        }
+                        Outcome::Load(bitmap, keys) => {
+                            if !keys.is_empty() {
+                                if let Err(error) =
+                                    notify_accessed.call1((backend.decode(py, keys),))
+                                {
+                                    error.write_unraisable(py, Some(notify_accessed));
+                                }
+                            }
+                            (true, bitmap.into_pyobject(py)?.into_any().unbind())
+                        }
+                        Outcome::Delete => (true, py.None()),
+                    };
+                    results.push((id, ok, "", result));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn report_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(status) = &self.closed_status {
+            return status.bind(py).copy();
+        }
+        let backend = &self.running()?.backend;
+        let state = backend.state.lock().unwrap();
+        let placement = backend.placement.lock().unwrap();
+        let status = PyDict::new(py);
+        let core = PyDict::new(py);
+        let error = backend.device.worker_error();
+        status.set_item("is_healthy", error.is_none())?;
+        status.set_item("fdp_enabled", backend.config.fdp_enabled)?;
+        status.set_item("fdp_placement_ids", placement.ids.clone())?;
+        status.set_item("fdp_discovered_status", placement.discovered.clone())?;
+        let ranks = &backend.config.fdp_data_placement_policy == "cache_salt_rank";
+        let buckets: HashMap<_, _> = if ranks {
+            HashMap::new()
+        } else {
+            placement
+                .assignments
+                .iter()
+                .map(|(bucket, ids)| (bucket, ids[&0]))
+                .collect()
+        };
+        status.set_item("fdp_cache_salt_bucket_separator", ":")?;
+        status.set_item("fdp_cache_salt_bucket_placements", buckets)?;
+        status.set_item(
+            "fdp_cache_salt_rank_placements",
+            if ranks {
+                placement.assignments.clone()
+            } else {
+                HashMap::new()
+            },
+        )?;
+        status.set_item("fdp_cache_salt_fallback_count", placement.fallback_count)?;
+        status.set_item(
+            "fdp_cache_salt_fallback_buckets",
+            placement.fallback_samples.iter().collect::<Vec<_>>(),
+        )?;
+        status.set_item(
+            "fdp_cache_salt_rank_max_placements_per_bucket",
+            placement.rank_quota,
+        )?;
+        status.set_item(
+            "fdp_data_placement_policy",
+            &backend.config.fdp_data_placement_policy,
+        )?;
+        status.set_item(
+            "fdp_slot_reuse_policy",
+            &backend.config.fdp_slot_reuse_policy,
+        )?;
+        core.set_item("is_healthy", error.is_none())?;
+        core.set_item("worker_error", error)?;
+        core.set_item("metadata_seq", state.sequence)?;
+        core.set_item("usable_capacity_bytes", backend.usable(&state))?;
+        core.set_item("indexed_key_count", state.entries.len())?;
+        core.set_item("quarantined_slot_count", state.quarantined.len())?;
+        core.set_item("io_engine", &backend.config.io_engine)?;
+        core.set_item("device_path", &backend.config.device_path)?;
+        core.set_item("block_align", backend.config.block_align)?;
+        core.set_item("header_bytes", backend.config.header_bytes)?;
+        core.set_item("meta_total_bytes", backend.config.meta_total_bytes)?;
+        core.set_item("use_odirect", backend.config.use_odirect)?;
+        core.set_item("use_uring_cmd", backend.config.use_uring_cmd)?;
+        core.set_item("enable_zero_copy", backend.config.enable_zero_copy)?;
+        core.set_item("locked_key_count", state.pins.len())?;
+        core.set_item("inflight_key_count", state.pending.len())?;
+        core.set_item("free_slot_count", state.free.len())?;
+        core.set_item("next_slot", state.next_slot)?;
+        core.set_item("max_slots", state.max_slots)?;
+        core.set_item("metadata_dirty_total", state.generation)?;
+        core.set_item("metadata_persisted", state.persisted)?;
+        core.set_item(
+            "fdp_slot_affinity_enabled",
+            backend.config.fdp_slot_reuse_policy == "pid_affinity",
+        )?;
+        core.set_item("fdp_slot_affinity_hit_count", state.affinity_hits)?;
+        core.set_item("fdp_slot_affinity_fallback_count", state.affinity_fallbacks)?;
+        core.set_item("slot_bytes", backend.config.slot_bytes)?;
+        core.set_item("last_payload_uecc", &state.last_payload_uecc)?;
+        let (registered, registered_bytes) = backend.device.fixed_buffer_status();
+        core.set_item("fixed_buffers_registered", registered)?;
+        core.set_item("fixed_buffer_registered_bytes", registered_bytes)?;
+        status.set_item("core", core)?;
+        Ok(status)
+    }
+
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.running.is_some() {
+            let status = self.report_status(py)?;
+            let core = status.get_item("core")?.unwrap();
+            status.set_item("is_healthy", false)?;
+            core.set_item("is_healthy", false)?;
+            core.set_item("fixed_buffers_registered", false)?;
+            core.set_item("fixed_buffer_registered_bytes", 0)?;
+            self.closed_status = Some(status.unbind());
+            let running = self.running.take().unwrap();
+            py.allow_threads(|| running.close());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RawBlockConnector {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            Python::with_gil(|py| {
+                py.allow_threads(|| running.close());
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_slot_waits_for_readers_and_keeps_runtime_placement() {
+        let mut index = Index::new(2);
+        assert_eq!(index.take_slot(Some(7), true), Some(0));
+        assert_eq!(index.take_slot(Some(8), true), Some(1));
+        index.readers.insert(0, 2);
+        index.recycle(0);
+        index.recycle(1);
+        index.finish_read(0);
+        assert_eq!(index.take_slot(Some(7), true), Some(1));
+        assert_eq!(index.take_slot(Some(7), true), None);
+        index.finish_read(0);
+        index.recycle(1);
+        assert_eq!(index.take_slot(Some(7), true), Some(1));
+        assert_eq!(index.take_slot(Some(7), true), Some(0));
+    }
+
+    #[test]
+    fn rank_placement_is_stable_and_fallback_is_bounded() {
+        let mut placements = Placement {
+            discovered: vec![],
+            ids: vec![7, 9],
+            assignments: HashMap::new(),
+            rank_quota: 1,
+            fallback_count: 0,
+            fallback_samples: BTreeSet::new(),
+        };
+        assert_eq!(placements.assign("tenant", 0, true), Some(7));
+        assert_eq!(placements.assign("tenant", 1, true), None);
+        assert_eq!(placements.assign("tenant", 0, true), Some(7));
+        assert_eq!(placements.assign("other", 1, true), Some(9));
+        for i in 0..68 {
+            assert_eq!(placements.assign(&format!("unassigned-{i}"), 0, true), None);
+        }
+        assert_eq!(placements.fallback_count, 69);
+        assert_eq!(placements.fallback_samples.len(), 64);
+    }
+}

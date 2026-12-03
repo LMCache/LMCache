@@ -211,7 +211,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._key_sizes: dict[ObjectKey, int] = {}
         self._inventory_lock = threading.Lock()
         if connector_owns_state:
-            self._max_capacity_bytes, self._key_sizes = native_client.inventory()
+            self._max_capacity_bytes, recovered = native_client.inventory()
+            self._key_sizes = dict(recovered)
             self._record_stored_bytes(
                 list(self._key_sizes), list(self._key_sizes.values())
             )
@@ -296,10 +297,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         group_layout_descs: dict[int, MemoryLayoutDesc],
     ) -> L2TaskId:
-        connector_keys: list[ObjectKey] | list[str] = keys
-        if not self._connector_owns_state:
-            encoded_keys = [_object_key_to_string(key) for key in keys]
-            connector_keys = encoded_keys
+        connector_keys = self._connector_keys(keys)
 
         with self._lock:
             task_id = self._get_next_task_id()
@@ -375,12 +373,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         if not keys or not self._has_delete:
             return
 
-        key_strings = [_object_key_to_string(k) for k in keys]
+        connector_keys = self._connector_keys(keys)
         done_event = threading.Event()
 
         with self._lock:
             task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_delete(key_strings))
+            future_id = int(self._client.submit_batch_delete(connector_keys))
             self._pending_ops[future_id] = (
                 self._OP_DELETE,
                 task_id,
@@ -503,16 +501,19 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 sizes = [self._key_sizes.pop(key, 0) for key in keys]
                 self._notify_keys_deleted(keys, sizes)
 
-    def _io_arguments(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> Any:
+    def _connector_keys(self, keys: list[ObjectKey]) -> list[ObjectKey] | list[str]:
         if self._connector_owns_state:
-            return keys, objects
-        return (
-            [_object_key_to_string(key) for key in keys],
-            [
-                _obj_to_memoryview(obj, self._pad_buffers_to_alignment)
-                for obj in objects
-            ],
-        )
+            return keys
+        return [_object_key_to_string(key) for key in keys]
+
+    def _io_arguments(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> Any:
+        keys_for_connector = self._connector_keys(keys)
+        if self._connector_owns_state:
+            return keys_for_connector, objects
+        buffers = [
+            _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
+        ]
+        return keys_for_connector, buffers
 
     def _get_next_task_id(self) -> L2TaskId:
         """Increment and return the next task ID.
@@ -589,7 +590,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
                     if op_type == self._OP_STORE:
                         if self._connector_owns_state:
-                            self._completed_stores[task_id] = result_bools
+                            self._completed_stores[task_id] = L2StoreResult(
+                                ok, int(result_bools)
+                            )
                             has_store_completion = True
                             continue
                         store_info = self._pending_store_sizes.pop(fid, None)

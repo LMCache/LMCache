@@ -89,8 +89,7 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
 
 - ``raw_block`` is a server-owned MP adapter. It does **not** support
   per-TP device-path mappings in MP mode.
-- Set ``"type": "raw_block_native"`` to use the native connector adapter. It
-  uses the same configuration fields and on-disk format as ``raw_block``.
+- ``raw_block`` remains ``"type": "raw_block"`` for all supported engines.
 - ``raw_block`` owns on-device slot allocation, checkpointing, and recovery
   through ``RawBlockCore``. Slot reclamation is driven by the shared/global
   L2 eviction controller or explicit ``delete()`` calls.

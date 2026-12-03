@@ -16,6 +16,7 @@
 //!   enqueuing; violations result in an immediate Python `ValueError`.
 
 pub mod checkpoint;
+mod object_store;
 
 use pyo3::exceptions::{
     PyDeprecationWarning, PyMemoryError, PyOSError, PyRuntimeError, PyValueError,
@@ -4147,6 +4148,7 @@ fn lmcache_rust_raw_block_io(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()
         py.get_type::<NvmeUnrecoveredReadError>(),
     )?;
     m.add_class::<RawBlockDevice>()?;
+    m.add_class::<object_store::RawBlockConnector>()?;
     Ok(())
 }
 
