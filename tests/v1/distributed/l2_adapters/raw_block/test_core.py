@@ -74,7 +74,10 @@ def test_batch_roundtrip_and_duplicate(tmp_path: Path, engine: str, direct: bool
         adapter.close()
 
 
-def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
+@pytest.mark.parametrize("direct", [False, True])
+def test_recover_legacy_checkpoint_and_reuse_stale_slot(
+    tmp_path: Path, direct: bool
+) -> None:
     # Write a version-1 slot and index image using the original Python format.
     # The second checkpoint entry points to a header from a different key.
     # Third Party
@@ -83,9 +86,12 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
     path = make_raw_block_file(tmp_path)
     block_align = header_bytes = 4096
     meta_total_bytes, slot_bytes = 1024 * 1024, 64 * 1024
-    capacity_bytes = meta_total_bytes + 2 * slot_bytes
+    extra_keys = [make_object_key(i, cache_salt="tenant") for i in range(20, 35)]
+    slot_count = 2 + len(extra_keys)
+    capacity_bytes = meta_total_bytes + slot_count * slot_bytes
     meta_magic, meta_version = "LMCIDX01", 1
     config = _make_config(str(path), capacity_bytes=capacity_bytes)
+    config.setup_config["use_odirect"] = direct
     good = ObjectKey(
         b"legacy-1",
         "org/模型-SEP-%",
@@ -98,11 +104,11 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
     payload = b"old raw-block payload"
     entries = {}
     with path.open("r+b") as image:
-        for slot, key in enumerate((good, stale)):
+        for slot, key in enumerate([good, stale, *extra_keys]):
             encoded = legacy_raw_block_key(key)
             offset = meta_total_bytes + slot * slot_bytes
             entries[encoded] = {"offset": offset, "size": len(payload)}
-            identity = encoded if slot == 0 else "reused-slot"
+            identity = "reused-slot" if key == stale else encoded
             image.seek(offset)
             image.write(
                 struct.pack(
@@ -127,7 +133,7 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
             "meta_magic": meta_magic,
             "meta_version": meta_version,
             "data_base_offset": meta_total_bytes,
-            "next_slot": 2,
+            "next_slot": slot_count,
             "entries": entries,
         }
         device.write_checkpoint(
@@ -140,22 +146,31 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
     finally:
         device.close()
 
-    adapter = create_l2_adapter_from_registry(config)
+    try:
+        adapter = create_l2_adapter_from_registry(config)
+    except OSError as error:
+        if direct and is_skip_safe_device_setup_error(error):
+            pytest.skip(f"POSIX O_DIRECT unavailable: {error}")
+        raise
     try:
         usage = adapter.get_usage()
-        assert usage.total_capacity_bytes == 2 * slot_bytes
-        assert usage.total_bytes_used == slot_bytes
-        assert usage.bytes_by_cache_salt == {"tenant": slot_bytes}
-        _, hits = _run_lookup(adapter, [good, stale])
-        assert hits is not None and hits.get_indices_list() == [0]
-        adapter.submit_unlock([good])
+        assert usage.total_capacity_bytes == slot_count * slot_bytes
+        used_bytes = (slot_count - 1) * slot_bytes
+        assert usage.total_bytes_used == used_bytes
+        assert usage.bytes_by_cache_salt == {"tenant": used_bytes}
+        _, hits = _run_lookup(adapter, [good, stale, *extra_keys])
+        assert hits is not None and hits.get_indices_list() == [
+            0,
+            *range(2, slot_count),
+        ]
+        adapter.submit_unlock([good, *extra_keys])
         obj = make_memory_obj(bytes(len(payload)))
         _, loaded = _run_load(adapter, [good], [obj])
         assert loaded is not None and loaded.test(0)
         assert memory_obj_bytes(obj) == payload
         assert _run_store(adapter, [stale], [make_memory_obj(payload)])
-        assert adapter.get_usage().total_bytes_used == 2 * slot_bytes
-        adapter.delete([good, stale])
+        assert adapter.get_usage().total_bytes_used == slot_count * slot_bytes
+        adapter.delete([good, stale, *extra_keys])
         assert adapter.get_usage().bytes_by_cache_salt == {}
     finally:
         adapter.close()
@@ -166,6 +181,8 @@ def test_checkpoint_can_run_while_adapter_is_open(tmp_path: Path) -> None:
     config = _make_config(str(path))
     config.setup_config["meta_enable_periodic"] = True
     config.setup_config["meta_idle_quiet_ms"] = 0
+    config.setup_config["meta_checkpoint_interval_sec"] = 2
+    started = time.monotonic()
     adapter = create_l2_adapter_from_registry(config)
     try:
         key = make_object_key(1)
@@ -174,6 +191,7 @@ def test_checkpoint_can_run_while_adapter_is_open(tmp_path: Path) -> None:
         while adapter.report_status()["core"]["metadata_seq"] == 0:
             assert time.monotonic() < deadline
             time.sleep(0.05)
+        assert time.monotonic() - started >= 2
         reader_config = _make_config(str(path))
         reader = create_l2_adapter_from_registry(reader_config)
         try:
