@@ -198,10 +198,6 @@ With ``--grpc-server-mode native`` the server is still a ``grpc.Server``, but
 it sits behind the native front on a private Unix socket: ``context.peer()``
 in its handlers is that socket, not the client.
 
-A module that implements only the removed ``register_zmq_services`` registrar
-fails at startup with a migration error. Register its services with
-``register_grpc_services`` instead.
-
 Envelope client calls
 ---------------------
 

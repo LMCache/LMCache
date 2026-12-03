@@ -6,31 +6,19 @@ This transport carries control and cache-operation requests; it is separate
 from ``--supported-transfer-mode``, which controls how KV data moves between
 the engine worker and the LMCache server.
 
-.. note::
-
-   ``lmcache server`` serves gRPC only. Both ``tcp://host:port`` and a bare
-   ``host:port`` connect to that gRPC listener. To upgrade a deployment that
-   still runs ``--transport zmq``, follow :ref:`mp-migrating-from-zmq`.
-
-Transport schemes
------------------
+Endpoints
+---------
 
 .. list-table::
    :header-rows: 1
-   :widths: 30 25 45
+   :widths: 40 60
 
    * - Endpoint
-     - Transport
-     - Status
-   * - ``host:port``, ``grpc://host:port`` or ``grpc+unix:///path``
-     - gRPC
-     - **Default.** A URL without a scheme is read as gRPC.
-   * - ``tcp://host:port``
-     - gRPC over TCP
-     - Alias for ``grpc://host:port``.
-   * - ``ipc://path`` or ``inproc://name``
-     - Removed
-     - Use ``grpc://host:port`` with the standard LMCache server.
+     - Meaning
+   * - ``grpc://host:port`` or ``host:port``
+     - gRPC over TCP. A URL without a scheme is read as ``grpc://``.
+   * - ``grpc+unix:///path``
+     - gRPC over a Unix domain socket.
 
 gRPC implementation and schema development
 ------------------------------------------
@@ -102,8 +90,7 @@ Mutual TLS can add encryption and certificate-based peer identity to gRPC
 without replacing the API-key verifier.
 
 For multiple servers, set ``lmcache.mp.server_urls`` to a list such as
-``grpc://host1:5555,grpc://host2:5555``. Each entry may also use the
-legacy ``tcp://`` alias. Every listed server must have a gRPC listener.
+``grpc://host1:5555,grpc://host2:5555``.
 
 
 IPC descriptor compatibility
@@ -119,40 +106,3 @@ engine-driven tensor-data path uses a separate typed inline codec that shares
 the descriptor dtype allowlist. API-key authentication is optional and does
 not replace transport encryption; keep unauthenticated or insecure endpoints
 restricted to trusted networks.
-
-.. _mp-migrating-from-zmq:
-
-Migrating from ZMQ
-------------------
-
-The release that switched the default to gRPC still supported ZMQ on both
-sides. Later releases removed it: ``tcp://host:port`` now connects to gRPC, and
-the server rejects ``--transport zmq`` at startup.
-
-1. Move the server and its engines to gRPC together while using a release
-   that supports both transports. Start the server with:
-
-   .. code-block:: bash
-
-      lmcache server --transport grpc --host 0.0.0.0 --port 5555
-
-   Set the endpoint explicitly on clients from the transition release, since
-   ``tcp://`` still selects ZMQ there:
-
-   .. code-block:: json
-
-      {"lmcache.mp.host": "grpc://lmcache-server", "lmcache.mp.port": 5555}
-
-2. Upgrade the clients. Existing ``grpc://`` endpoints continue to work.
-   Configurations using ``tcp://`` can keep their address when connecting to
-   a gRPC server. Replace ``ipc://`` and ``inproc://`` with ``grpc://host:port``.
-   The same rules apply to ``bench server --rpc-url`` and SGLang's ``mp_host``.
-   Restart engine pods after changing their configuration.
-
-Clients from LMCache 0.5.7 and earlier can wait for their full
-``lmcache.mp.mq_timeout`` (300 seconds by default) when pointed at the
-wrong transport. Upgrade these clients to a release that supports an explicit
-gRPC endpoint before switching their server.
-
-The request transport is independent of KV data transfer. The NIXL and
-Mooncake handshakes continue to use ``pyzmq``.

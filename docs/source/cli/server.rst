@@ -49,8 +49,7 @@ Commonly used flags include:
      - Description
    * - ``--transport grpc``
      - Request transport exposed by the server (default and only choice:
-       ``grpc``). ``zmq`` was removed and is rejected at startup; see
-       :ref:`mp-migrating-from-zmq`.
+       ``grpc``).
    * - ``--host HOST``
      - Bind address for the server.
    * - ``--port PORT``

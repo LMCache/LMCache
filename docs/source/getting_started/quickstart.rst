@@ -52,7 +52,7 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
             Start vLLM with the MP connector in a separate terminal. Point the
             connector at the server above via ``lmcache.mp.host`` /
             ``lmcache.mp.port`` in ``kv_connector_extra_config``. The host may
-            use ``grpc://``, the ``tcp://`` alias, or a bare host.
+            use ``grpc://`` or be a bare host.
             See :doc:`/mp/request_transport` for the supported addresses:
 
             .. code-block:: bash
@@ -397,8 +397,6 @@ host, pass ``lmcache.mp.host`` / ``lmcache.mp.port`` in
 
    vllm serve Qwen/Qwen3-8B --kv-transfer-config \
      '{"kv_connector":"LMCacheMPConnector", "kv_role":"kv_both", "kv_connector_extra_config": {"lmcache.mp.host": "grpc://10.0.0.1", "lmcache.mp.port": 6555}}'
-
-An existing ``tcp://10.0.0.1`` connector host also reaches this gRPC server.
 
 **CPU-only (no GPU)** -- the server runs with a ``StubCPUDevice`` and shares
 KV tensors with vLLM over POSIX shared memory. Start ``lmcache server``

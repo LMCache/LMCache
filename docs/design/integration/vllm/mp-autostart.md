@@ -16,7 +16,7 @@ multi-node deployments, remote servers, crash recovery, or automatic restart.
 
 vLLM creates worker KV connectors before the scheduler KV connector. Starting
 the MP server from the scheduler would make workers race the server startup and
-potentially time out while creating their message queue clients.
+potentially time out while creating their request clients.
 
 To avoid that ordering problem, the worker adapter owns startup:
 
@@ -54,15 +54,12 @@ The launcher uses the connector's resolved server URL. When
 `lmcache.mp.server_urls` is set, `lmcache.mp.host` and `lmcache.mp.port` are
 ignored, including during auto-start. Otherwise the connector builds the URL
 from those host/port settings.
-A bare endpoint, `grpc://`, and `tcp://` all start the server with
-`--transport grpc`. Autostart binds a local TCP port on `localhost` or
+A bare endpoint and `grpc://` both start a gRPC server. Autostart binds a local TCP port on `localhost` or
 `127.0.0.1`. Unix socket and IPv6 endpoints raise `ValueError` before probing
 or starting a process. Endpoint CLI flags
-`--host`, `--port`, `--http-host`, and `--transport` are rejected in
-`server_args` because the autostarted server must bind the same local endpoint,
-over the same transport, that the connector will use. Constructing an
-`MPServerAutostartConfig` with any transport other than `grpc` raises
-`ValueError` before the launcher can start a process.
+`--host`, `--port`, and `--http-host` are rejected in `server_args` because
+the autostarted server must bind the same local endpoint that the connector
+will use.
 
 Required server sizing options, such as `--l1-size-gb` and `--eviction-policy`,
 remain explicit in `server_args`; the connector does not infer them from the
