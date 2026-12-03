@@ -50,7 +50,10 @@ from lmcache.v1.mp_coordinator.cache_events import EVENTS_TRACE_BATCH
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.events_replay import EventsTrace
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 CHUNK_SIZE = 4
@@ -258,7 +261,9 @@ def keys_of(
         One key per whole chunk, in order.
     """
     hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-    keys, _ = resolve_object_keys(hasher, model_name, 1, list(token_ids), cache_salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(hasher, list(token_ids)), model_name, 1, cache_salt
+    )
     return keys
 
 
