@@ -350,6 +350,7 @@ class MPServerLauncher:
     def start(
         self,
         server_url: str,
+        *,
         api_key: str | None = None,
     ) -> None:
         """Start the MP server if it is not already reachable.
@@ -401,6 +402,7 @@ class MPServerLauncher:
     def wait_until_healthy(
         self,
         server_url: str,
+        *,
         api_key: str | None = None,
     ) -> None:
         """Wait for the MP server to become reachable.
@@ -503,6 +505,7 @@ class MPServerLauncher:
 
 def is_mp_server_healthy(
     server_url: str,
+    *,
     timeout: float = _PING_TIMEOUT_SECONDS,
     api_key: str | None = None,
 ) -> bool:

@@ -634,7 +634,7 @@ def test_launcher_without_server_package_fails_before_spawning(monkeypatch) -> N
     )
 
     with pytest.raises(RuntimeError, match="full lmcache distribution"):
-        MPServerLauncher(config).start("grpc://localhost:5555", MagicMock())
+        MPServerLauncher(config).start("grpc://localhost:5555")
 
     popen_mock.assert_not_called()
 
@@ -658,7 +658,7 @@ def test_launcher_starts_command_and_waits_until_healthy(
         server_port=5555,
     )
 
-    MPServerLauncher(config).start("grpc://localhost:5555", MagicMock())
+    MPServerLauncher(config).start("grpc://localhost:5555")
 
     popen_mock.assert_called_once()
     command = popen_mock.call_args.args[0]
