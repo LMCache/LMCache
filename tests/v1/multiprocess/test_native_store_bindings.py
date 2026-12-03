@@ -148,3 +148,74 @@ def test_event_loss_discards_native_binding_even_with_pending_store() -> None:
     bus.stop()
     assert module.read_kv_events("model", 0, 8).lost
     assert module.get_store_binding(obj) is None
+
+
+_FIRST = EventBinding(PROFILE, (10, 11), None)
+_SECOND = EventBinding(PROFILE, (12, 13), 11)
+
+
+@pytest.mark.parametrize(
+    ("start", "num_objects", "bindings", "match"),
+    [
+        pytest.param(
+            0,
+            2,
+            (_FIRST, replace(_SECOND, parent_block_hash=99)),
+            "parent",
+            id="broken-chain",
+        ),
+        pytest.param(
+            0,
+            2,
+            (_FIRST, replace(_SECOND, block_hashes=(12, 13, 14))),
+            "geometry",
+            id="wrong-hash-count",
+        ),
+        pytest.param(0, 2, (_FIRST,), "chunk range", id="missing-binding"),
+        pytest.param(2, 1, (_SECOND,), "chunk range", id="unaligned-start"),
+    ],
+)
+def test_malformed_bindings_reject_the_store_without_binding(
+    start: int, num_objects: int, bindings: tuple[EventBinding, ...], match: str
+) -> None:
+    module, _ = _event_module()
+    objects = [_event_key(i + 1) for i in range(num_objects)]
+    end = start + 4 * num_objects
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, tuple(range(8)), start=start, end=end, request_id="bad"
+    )
+    with pytest.raises(InvalidRequestError, match=match):
+        module.bind_store(
+            replace(key, event_bindings=bindings), objects, PROFILE, 4, "bad"
+        )
+    assert all(module.get_store_binding(obj) is None for obj in objects)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: EventBinding(PROFILE, (), None), id="empty"),
+        pytest.param(
+            lambda: EventBinding(PROFILE, [1, 2], None),  # type: ignore[arg-type]
+            id="mutable-hashes",
+        ),
+        pytest.param(lambda: EventBinding(PROFILE, (1, b"x"), None), id="mixed"),
+        pytest.param(lambda: EventBinding(PROFILE, (1, 2), b"p"), id="mixed-parent"),
+        pytest.param(lambda: EventBinding(PROFILE, (2**64, 1), None), id="above-u64"),
+        pytest.param(
+            lambda: EventBinding(PROFILE, (-(2**63) - 1, 1), None), id="below-i64"
+        ),
+        pytest.param(
+            lambda: replace(
+                IPCCacheServerKey.from_token_ids(
+                    "model", 1, 0, (1, 2), start=0, end=2, request_id="id"
+                ),
+                event_bindings=[_FIRST],  # type: ignore[arg-type]
+            ),
+            id="mutable-bindings",
+        ),
+    ],
+)
+def test_invalid_binding_values_fail_at_construction(build: Any) -> None:
+    with pytest.raises(ValueError):
+        build()
