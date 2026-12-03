@@ -17,6 +17,7 @@ from lmcache.cli.commands.bench.engine_bench.interactive.schema import (
     ConfigItem,
 )
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
+    CLI_CARRYOVER_ATTRS,
     InteractiveState,
 )
 from lmcache.cli.commands.bench.engine_bench.interactive.terminal import (
@@ -377,9 +378,8 @@ def run_interactive(args: argparse.Namespace) -> argparse.Namespace:
         print(f"  {YELLOW}Quit without running.{RESET}")
         sys.exit(0)
 
-    # Carry over output settings from original CLI args
     ns = state.to_namespace()
-    for attr in ("output_dir", "seed", "no_csv", "json", "quiet", "format", "output"):
+    for attr in CLI_CARRYOVER_ATTRS:
         cli_val = getattr(args, attr, None)
         if cli_val is not None:
             setattr(ns, attr, cli_val)
