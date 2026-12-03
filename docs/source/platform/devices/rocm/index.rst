@@ -32,6 +32,17 @@ no effect on other platforms.
   tensor-parallel size 8, a single thread performed the same as eight.
   Data-parallel deployments and several engines sharing one server were not
   measured.
+- **Do not set the variable for the serving engine.** Its stream waits would
+  block the engine's host thread. An engine started from the same shell or
+  container as the server inherits the server's environment, so set the
+  variable inline on the ``lmcache server`` command as shown above. Do not
+  ``export`` it, and do not set it for a whole container that also runs the
+  engine.
 - With ``--isolated-ipc`` the variable is ignored and a warning is logged.
 - An event still pending after 10 seconds falls back to the wait on the GPU,
   with a warning in the server log.
+- **Limitation on ROCm releases before 7.14.** There the wait on the GPU is a
+  kernel that holds a compute unit. After the fallback above, an engine kernel
+  that needs every compute unit still cannot run. From ROCm 7.14 on the wait
+  is a barrier in the GPU's command processor instead of a kernel, so the
+  fallback does not block such a kernel.

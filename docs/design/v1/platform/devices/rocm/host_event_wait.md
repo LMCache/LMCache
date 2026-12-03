@@ -45,10 +45,21 @@ enqueue copies                               queued on the stream
 - If the event is still pending after 10 s, `wait_event` logs a warning and
   queues the stream wait, as the default backend does. Ordering is kept; only
   that transfer loses the workaround. 10 s is far above an engine step (well
-  under a second), so reaching it means the producer is stuck or gone.
+  under a second), so reaching it means the producer is stuck or gone. See
+  [Limitation](#limitation-rocm-before-714) for ROCm before 7.14.
 
 Every other operation is inherited from `DefaultEventIPCBackend` over
 `torch.cuda`.
+
+## Limitation: ROCm before 7.14
+
+Before ROCm 7.14 a stream wait on an imported event is a kernel that holds a
+compute unit. After the fallback at the timeout, a producer kernel that needs
+every compute unit still cannot run.
+
+From ROCm 7.14 on the stream wait is a barrier in the command processor
+([rocm-systems#5575](https://github.com/ROCm/rocm-systems/pull/5575)) instead
+of a kernel, so the fallback does not block such a kernel.
 
 ## Selection
 
