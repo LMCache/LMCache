@@ -415,6 +415,50 @@ var _ = Describe("LMCachePodInjector", func() {
 			Expect(findVolume(out, testDevShmVolumeName)).To(BeNil())
 		})
 
+		It("injects into a command-override container when allow-command-override is \"true\"", func() {
+			wrapper := []string{"/bin/sh", "-ec", `test -d "$MODEL_DIR"; exec vllm serve "$@"`, "vllm"}
+			injector := newLMCacheInjector(true)
+			pod := lmcachePod(func(p *corev1.Pod) {
+				p.Spec.Containers[0].Command = wrapper
+				p.Annotations[LMCacheAnnotationAllowCommandOverride] = valueTrue
+			})
+
+			resp := injector.Handle(ctx, makeRequest(pod))
+			out := applyResponse(pod, resp)
+			c := findContainer(out, testContainerVLLM)
+			Expect(c).NotTo(BeNil())
+
+			By("injected, with no skip reason")
+			Expect(out.Annotations[LMCacheAnnotationInjected]).To(Equal(valueTrue))
+			Expect(out.Annotations).NotTo(HaveKey(LMCacheAnnotationSkipReason))
+
+			By("args carry --kv-transfer-config; the user's args are preserved")
+			Expect(argsFlagValue(c.Args, lmcFlagKVTransferConfig)).To(ContainSubstring("LMCacheMPConnector"))
+			Expect(argsFlagValue(c.Args, "--model")).To(Equal("Qwen/Qwen2.5-0.5B"))
+
+			By("command is left untouched")
+			Expect(c.Command).To(Equal(wrapper))
+
+			By("the rest of the connection wiring is applied")
+			Expect(envValue(c, pythonHashSeedEnvName)).To(Equal(pythonHashSeedValue))
+			Expect(findVolumeMount(c, testDevShmVolumeName)).NotTo(BeNil())
+		})
+
+		It("still skips a command-override container when allow-command-override is not \"true\"", func() {
+			injector := newLMCacheInjector(true)
+			pod := lmcachePod(func(p *corev1.Pod) {
+				p.Spec.Containers[0].Command = []string{"/bin/sh", "-c", "exec vllm serve"}
+				p.Annotations[LMCacheAnnotationAllowCommandOverride] = "false"
+			})
+
+			resp := injector.Handle(ctx, makeRequest(pod))
+			out := applyResponse(pod, resp)
+
+			Expect(out.Annotations[LMCacheAnnotationSkipReason]).To(Equal(SkipReasonCommandOverride))
+			Expect(out.Annotations).NotTo(HaveKey(LMCacheAnnotationInjected))
+			Expect(findVolume(out, testDevShmVolumeName)).To(BeNil())
+		})
+
 		It("skips + stamps target-container-not-found for an unknown container name", func() {
 			injector := newLMCacheInjector(true)
 			pod := lmcachePod(func(p *corev1.Pod) {

@@ -191,7 +191,9 @@ The webhook mutates **Pods**, not the Deployment, so verify on a pod
 (`kubectl get pod -l app=vllm-lmcache -o yaml | grep -E "lmcache-dev-shm|hostIPC|kv-transfer-config|lmcache-injected"`).
 If nothing was injected, check the pod's `lmcache.ai/lmcache-skip-reason`
 annotation (`command-override`, `kv-transfer-config-present`, `engine-not-found`,
-or `target-container-not-found`).
+or `target-container-not-found`). A `command` wrapper that forwards its args to
+`vllm serve` (`sh -c '...; exec vllm serve "$@"'`) can opt back in with the pod
+annotation `lmcache.ai/lmcache-allow-command-override: "true"`.
 
 ## CacheBlend
 
@@ -204,7 +206,9 @@ architecture and the full field reference.
 Quick start: deploy an engine, then opt a vLLM pod in with the label
 `lmcache.ai/cacheblend-inject: "true"` and the annotation
 `lmcache.ai/cacheblend-engine: "<engine>"` on its pod template (launch vLLM via the
-image ENTRYPOINT — a `sh -c` wrapper is skipped). Editable samples:
+image ENTRYPOINT — a `sh -c` wrapper is skipped unless the pod sets
+`lmcache.ai/cacheblend-allow-command-override: "true"` because the wrapper
+forwards its args to `vllm serve`). Editable samples:
 
 - [`config/samples/lmcache_v1alpha1_cacheblendengine.yaml`](config/samples/lmcache_v1alpha1_cacheblendengine.yaml) — the `CacheBlendEngine`
 - [`config/samples/vllm_cacheblend_deployment.yaml`](config/samples/vllm_cacheblend_deployment.yaml) — an opted-in vLLM Deployment

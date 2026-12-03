@@ -534,7 +534,10 @@ webhook then applies:
 
 The webhook **skips** (stamping `lmcache.ai/cacheblend-skip-reason`) when: the
 target container overrides `command` (a `sh -c` wrapper — appended args wouldn't
-reach `vllm serve`); the user already supplies `--kv-transfer-config` (not
+reach `vllm serve`) and the pod does not set
+`lmcache.ai/cacheblend-allow-command-override: "true"` (the opt-in for a wrapper
+that forwards its args, e.g. `exec vllm serve "$@"`; `command` is never
+modified); the user already supplies `--kv-transfer-config` (not
 clobbered); the named engine's connection ConfigMap doesn't exist; the engine's
 `injection.payloadImage` resolves to an empty reference (`payload-image-unset`);
 the pod's `lmcache.ai/pd-role` annotation carries a value other than

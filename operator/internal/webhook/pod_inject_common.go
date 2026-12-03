@@ -62,7 +62,9 @@ const (
 	SkipReasonEngineNotFound = "engine-not-found"
 
 	// SkipReasonCommandOverride is stamped when the target container overrides
-	// command, so appended args may never reach `vllm serve`.
+	// command, so appended args may never reach `vllm serve`. A pod can opt out
+	// of this gate with the injector's allow-command-override annotation when
+	// its command forwards its args to `vllm serve`.
 	SkipReasonCommandOverride = "command-override"
 
 	// SkipReasonKVTransferConfigPresent is stamped when the user already supplies
@@ -78,7 +80,7 @@ const (
 	SkipReasonUnknownPDRole = "unknown-pd-role"
 )
 
-// injectionKeys is one injector's annotation key set. It mirrors the same four
+// injectionKeys is one injector's annotation key set. It mirrors the same five
 // concerns for each injector (CacheBlend / LMCache) so the shared gate, skip,
 // and stamp helpers are key-set agnostic.
 type injectionKeys struct {
@@ -91,6 +93,11 @@ type injectionKeys struct {
 	injected string
 	// skipReason records why injection was skipped (fail-open).
 	skipReason string
+	// allowCommandOverride, when set to "true" on the pod, lets injection
+	// proceed into a target container that overrides command. The pod then
+	// vouches that its command forwards the container args to `vllm serve`
+	// (e.g. `sh -c '...; exec vllm serve "$@"'`).
+	allowCommandOverride string
 }
 
 // gate decodes the pod and applies the shared idempotency + opt-in gates. When
@@ -123,7 +130,8 @@ func (k injectionKeys) gate(
 // prepareInjection performs the resolution shared by both injectors: read the
 // engine's <engine>-connection ConfigMap (existence gate, fail-open), resolve
 // the target container (annotation override > specDefault > first), and apply
-// the command-override gate. When ok is false the caller must return resp (a
+// the command-override gate (bypassed when the pod sets the injector's
+// allow-command-override annotation to "true"). When ok is false the caller must return resp (a
 // skip + stamp, or an internal error). Otherwise it returns the kv-transfer-config
 // JSON string and the target container index.
 //
@@ -180,11 +188,27 @@ func prepareInjection(
 	}
 
 	if len(pod.Spec.Containers[idx].Command) > 0 {
-		log.Info("Skipped injection: target container overrides command",
-			"engine", engineName, "container", pod.Spec.Containers[idx].Name)
-		return "", 0, keys.skip(req, pod, SkipReasonCommandOverride), false
+		if !keys.commandOverrideAllowed(pod) {
+			log.Info("Skipped injection: target container overrides command",
+				"engine", engineName, "container", pod.Spec.Containers[idx].Name)
+			return "", 0, keys.skip(req, pod, SkipReasonCommandOverride), false
+		}
+		log.Info("Injecting despite command override: pod allows it",
+			"engine", engineName, "container", pod.Spec.Containers[idx].Name,
+			"annotation", keys.allowCommandOverride)
 	}
 	return kvJSON, idx, admission.Response{}, true
+}
+
+// commandOverrideAllowed reports whether the pod opted out of the
+// command-override gate by setting the injector's allow-command-override
+// annotation to "true" (surrounding whitespace ignored). Any other value,
+// including an absent annotation, keeps the gate.
+func (k injectionKeys) commandOverrideAllowed(pod *corev1.Pod) bool {
+	if k.allowCommandOverride == "" {
+		return false
+	}
+	return strings.TrimSpace(pod.Annotations[k.allowCommandOverride]) == valueTrue
 }
 
 // applyIPCSharing wires the pod for cross-pod CUDA IPC with the node-local

@@ -172,6 +172,34 @@ var _ = Describe("prepareInjection", func() {
 		Expect(pod.Annotations[keys.skipReason]).To(Equal(SkipReasonCommandOverride))
 	})
 
+	It("proceeds past a command override when the pod sets allow-command-override", func() {
+		pod.Spec.Containers[0].Command = []string{"/bin/sh", "-c"}
+		pod.Annotations[keys.allowCommandOverride] = valueTrue
+		cm := resources.BuildConnectionConfigMap(engine)
+		c := clientWithCM(cm).Build()
+		req := buildAdmissionRequest(pod)
+
+		kvJSON, idx, _, ok := prepareInjection(ctx, c, req, pod, keys, testEngineName, testNamespace, nil, "")
+
+		Expect(ok).To(BeTrue())
+		Expect(idx).To(Equal(0))
+		Expect(kvJSON).NotTo(BeEmpty())
+		Expect(pod.Annotations).NotTo(HaveKey(keys.skipReason))
+	})
+
+	It("keeps the CommandOverride skip when allow-command-override is not \"true\"", func() {
+		pod.Spec.Containers[0].Command = []string{"/bin/sh", "-c"}
+		pod.Annotations[keys.allowCommandOverride] = "yes"
+		cm := resources.BuildConnectionConfigMap(engine)
+		c := clientWithCM(cm).Build()
+		req := buildAdmissionRequest(pod)
+
+		_, _, _, ok := prepareInjection(ctx, c, req, pod, keys, testEngineName, testNamespace, nil, "")
+
+		Expect(ok).To(BeFalse())
+		Expect(pod.Annotations[keys.skipReason]).To(Equal(SkipReasonCommandOverride))
+	})
+
 	It("returns error response when ConfigMap Get fails with non-404", func() {
 		// Use a client whose scheme does not know ConfigMaps → triggers a scheme
 		// error which the fake client surfaces as an internal error.

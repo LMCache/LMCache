@@ -54,6 +54,13 @@ const (
 
 	// LMCacheAnnotationSkipReason records why injection was skipped (fail-open).
 	LMCacheAnnotationSkipReason = "lmcache.ai/lmcache-skip-reason"
+
+	// LMCacheAnnotationAllowCommandOverride, set to "true", lets injection
+	// proceed into a target container that overrides command. Use it only when
+	// the command forwards the container args to `vllm serve`
+	// (e.g. `sh -c '...; exec vllm serve "$@"'`); otherwise the injected
+	// --kv-transfer-config never reaches vLLM.
+	LMCacheAnnotationAllowCommandOverride = "lmcache.ai/lmcache-allow-command-override"
 )
 
 // LMCacheLabelInject is the opt-in label the MutatingWebhookConfiguration's
@@ -68,6 +75,8 @@ var lmCacheKeys = injectionKeys{
 	container:  LMCacheAnnotationContainer,
 	injected:   LMCacheAnnotationInjected,
 	skipReason: LMCacheAnnotationSkipReason,
+
+	allowCommandOverride: LMCacheAnnotationAllowCommandOverride,
 }
 
 // +kubebuilder:webhook:path=/mutate-lmcache--v1-pod,mutating=true,failurePolicy=ignore,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mlmcachepod.lmcache.ai,admissionReviewVersions=v1,reinvocationPolicy=Never
@@ -102,7 +111,8 @@ type LMCachePodInjector struct {
 // returns a JSON patch. It short-circuits to an unchanged Allowed response for
 // non-opted-in or already-injected pods, and stamps a skip-reason annotation
 // (still Allowed, fail-open) when it declines to mutate (engine missing, command
-// override, target container missing, or user-supplied --kv-transfer-config).
+// override without the allow-command-override annotation, target container
+// missing, or user-supplied --kv-transfer-config).
 func (p *LMCachePodInjector) Handle(ctx context.Context, req admission.Request) admission.Response {
 	log := ctrl.LoggerFrom(ctx)
 

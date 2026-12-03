@@ -520,6 +520,26 @@ var _ = Describe("CacheBlendPodInjector", func() {
 			Expect(findVolume(out, testDevShmVolumeName)).To(BeNil())
 			Expect(out.Spec.InitContainers).To(BeEmpty())
 		})
+
+		It("injects into a command-override container when allow-command-override is \"true\"", func() {
+			wrapper := []string{"/bin/sh", "-ec", `exec vllm serve "$@"`, "vllm"}
+			engine := newTestEngine(nil)
+			injector := newPodInjector(engine, true)
+			pod := vllmPod(func(p *corev1.Pod) {
+				p.Spec.Containers[0].Command = wrapper
+				p.Annotations[AnnotationAllowCommandOverride] = valueTrue
+			})
+
+			resp := injector.Handle(ctx, makeRequest(pod))
+			out := applyResponse(pod, resp)
+			c := findContainer(out, "vllm")
+			Expect(c).NotTo(BeNil())
+
+			Expect(out.Annotations[AnnotationInjected]).To(Equal(valueTrue))
+			Expect(out.Annotations).NotTo(HaveKey(AnnotationSkipReason))
+			Expect(argsFlagValue(c.Args, cbFlagKVTransferConfig)).NotTo(BeEmpty())
+			Expect(c.Command).To(Equal(wrapper))
+		})
 	})
 
 	Describe("append-or-replace arg semantics", func() {

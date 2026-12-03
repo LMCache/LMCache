@@ -318,7 +318,17 @@ Add the opt-in label and the engine-binding annotation to the pod template, and
 launch vLLM via the image **ENTRYPOINT** (args only) -- a
 ``command: ["/bin/sh", "-c", ...]`` wrapper is skipped (the webhook stamps
 ``lmcache.ai/lmcache-skip-reason=command-override`` because appended args would
-not reach ``vllm serve``):
+not reach ``vllm serve``).  If your wrapper forwards the container args to
+``vllm serve``, opt back in with the pod annotation
+``lmcache.ai/lmcache-allow-command-override: "true"``; the webhook then injects
+as usual and leaves ``command`` untouched:
+
+.. code-block:: yaml
+
+    command: ["/bin/sh", "-ec", 'test -d "$MODEL_DIR"; exec vllm serve "$@"', "vllm"]
+    args: ["<your-model>", "--port", "8000"]   # the webhook appends --kv-transfer-config here
+
+The plain example below launches via the image ENTRYPOINT:
 
 .. code-block:: yaml
 
@@ -383,7 +393,9 @@ If nothing was injected, check the pod's ``lmcache.ai/lmcache-skip-reason``
 annotation:
 
 - ``command-override`` -- the pod uses a ``sh -c`` wrapper, so injected args
-  would not reach ``vllm serve``.
+  would not reach ``vllm serve``.  Set
+  ``lmcache.ai/lmcache-allow-command-override: "true"`` if the wrapper
+  forwards its args (``exec vllm serve "$@"``).
 - ``kv-transfer-config-present`` -- the user already supplied
   ``--kv-transfer-config``; the webhook does not clobber it.
 - ``engine-not-found`` -- the ``<engine>-connection`` ConfigMap is missing
@@ -1280,7 +1292,9 @@ The webhook mutates **Pods**, not the Deployment, so inspect a pod:
       grep -E "initContainers|cb-plugin|PYTHONPATH|kv-transfer-config|cacheblend-injected|skip-reason"
 
 If nothing was injected, check the pod's ``lmcache.ai/cacheblend-skip-reason``
-annotation: ``command-override`` (a ``sh -c`` wrapper was used),
+annotation: ``command-override`` (a ``sh -c`` wrapper was used; set
+``lmcache.ai/cacheblend-allow-command-override: "true"`` if it forwards its args
+to ``vllm serve``),
 ``kv-transfer-config-present`` (you set your own), ``engine-not-found`` (the
 ``<name>-connection`` ConfigMap is missing), ``payload-image-unset`` (the
 engine's ``injection.payloadImage`` has no repository), or

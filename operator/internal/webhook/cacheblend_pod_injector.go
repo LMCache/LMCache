@@ -54,6 +54,13 @@ const (
 
 	// AnnotationSkipReason records why injection was skipped (fail-open).
 	AnnotationSkipReason = "lmcache.ai/cacheblend-skip-reason"
+
+	// AnnotationAllowCommandOverride, set to "true", lets injection proceed
+	// into a target container that overrides command. Use it only when the
+	// command forwards the container args to `vllm serve`
+	// (e.g. `sh -c '...; exec vllm serve "$@"'`); otherwise the injected
+	// CacheBlend args never reach vLLM.
+	AnnotationAllowCommandOverride = "lmcache.ai/cacheblend-allow-command-override"
 )
 
 // CacheBlendLabelInject is the opt-in label the MutatingWebhookConfiguration's
@@ -75,6 +82,8 @@ var cacheBlendKeys = injectionKeys{
 	container:  AnnotationContainer,
 	injected:   AnnotationInjected,
 	skipReason: AnnotationSkipReason,
+
+	allowCommandOverride: AnnotationAllowCommandOverride,
 }
 
 // +kubebuilder:webhook:path=/mutate--v1-pod,mutating=true,failurePolicy=ignore,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mcacheblendpod.lmcache.ai,admissionReviewVersions=v1,reinvocationPolicy=Never
