@@ -263,7 +263,17 @@ class InitResp(HandshakeMsgBase):
     metadata: HixlChannelMetadata
 
 
-HandshakeMsg = InitReq | InitResp
+class ErrorResp(HandshakeMsgBase):
+    """Report a rejected handshake while allowing subsequent requests.
+
+    Args:
+        error: Description of the failure on the responding peer.
+    """
+
+    error: str
+
+
+HandshakeMsg = InitReq | InitResp | ErrorResp
 
 
 ############################################################
@@ -476,7 +486,8 @@ class HixlTransferChannelClient(TransferChannelClient):
 class HixlTransferChannelServer(TransferChannelServer):
     """Exchange peer metadata over a ZMQ REP socket.
 
-    A failed request stops the service loop.
+    Request decoding and admission failures receive an error reply so the
+    listener can continue. Transport failures stop the service loop.
     """
 
     def __init__(self, context: HixlTransferChannelContext, listen_url: str) -> None:
@@ -516,7 +527,7 @@ class HixlTransferChannelServer(TransferChannelServer):
         self._socket.close(linger=0)
 
     def _serve_loop(self) -> None:
-        """Receive, dispatch and reply until stopped or a request fails."""
+        """Reply to requests until stopped or a fatal service error occurs."""
         poller = zmq.Poller()
         poller.register(self._socket, zmq.POLLIN)
         while self._running:
@@ -525,14 +536,17 @@ class HixlTransferChannelServer(TransferChannelServer):
                 if self._socket not in events:
                     continue
                 req_bytes = self._socket.recv()
-                req = msgspec.msgpack.decode(req_bytes, type=HandshakeMsg)
-                resp = self._handle_msg(req)
+                try:
+                    req = msgspec.msgpack.decode(req_bytes, type=HandshakeMsg)
+                    resp = self._handle_msg(req)
+                except (ValueError, RuntimeError) as exc:
+                    logger.exception("Failed to process HIXL handshake request")
+                    resp = ErrorResp(error=str(exc))
+                # REP must send a reply before it can receive another request.
                 self._socket.send(msgspec.msgpack.encode(resp))
             except Exception:
                 if self._running:
                     logger.exception("Error in HIXL transfer channel server loop")
-                # Without an error reply, REP cannot receive another request
-                # after a handler fails. Leave recovery to the caller.
                 self._running = False
 
     def _handle_msg(self, req: HandshakeMsg) -> HandshakeMsg:
@@ -677,7 +691,8 @@ class HixlTransferChannelContext(TransferChannelContext):
 
         Raises:
             ValueError: The address, response or peer metadata is invalid.
-            RuntimeError: The Context is closed or Client setup fails.
+            RuntimeError: The Context is closed, the peer rejects the handshake,
+                or Client setup fails.
             LMCacheTimeoutError: The handshake reply times out.
             HixlError: Native Connect fails.
             zmq.ZMQError: The handshake transport fails.
@@ -978,6 +993,10 @@ class HixlTransferChannelContext(TransferChannelContext):
             response = msgspec.msgpack.decode(
                 self._recv_handshake(socket, server_url), type=HandshakeMsg
             )
+            if isinstance(response, ErrorResp):
+                raise RuntimeError(
+                    f"HIXL handshake with {server_url!r} failed: {response.error}"
+                )
             if not isinstance(response, InitResp):
                 raise ValueError("Expected HIXL InitResp")
         finally:
