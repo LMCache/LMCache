@@ -236,9 +236,9 @@ def is_xpu_memory_ipc_available() -> bool:
 def is_xpu_event_ipc_available() -> bool:
     """Return whether the opt-in torch XPU event IPC API is usable.
 
-    Delegates the capability probe to
-    :class:`~lmcache.v1.platform.devices.xpu.event_ipc.XpuEventIPCBackend`
-    so the event requirement is expressed in exactly one place.
+    Delegates the capability probe to the registered XPU backend's
+    ``check_event_support`` so the event requirement is expressed in
+    exactly one place.
 
     Returns:
         ``True`` when the feature is enabled and ``torch.xpu.Event``
@@ -247,11 +247,13 @@ def is_xpu_event_ipc_available() -> bool:
     if not is_xpu_handle_transfer_enabled() or not is_torch_xpu_available():
         return False
     # First Party
-    from lmcache.v1.platform.devices.xpu.event_ipc import (
-        check_torch_xpu_event_support,
-    )
+    from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 
-    return check_torch_xpu_event_support()
+    try:
+        get_event_ipc_backend("xpu").check_event_support("xpu")
+    except RuntimeError:
+        return False
+    return True
 
 
 def is_xpu_handle_transfer_available() -> bool:
