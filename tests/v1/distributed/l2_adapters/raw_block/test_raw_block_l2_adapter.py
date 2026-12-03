@@ -26,8 +26,10 @@ from lmcache.v1.distributed.internal_api import (
     L2AdapterListener,
 )
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
+from lmcache.v1.distributed.l2_adapters.factory import (
+    create_l2_adapter_from_registry,
+)
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-    RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
 )
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
@@ -209,9 +211,16 @@ def test_raw_block_forwards_setup_config_to_rust(monkeypatch):
         "lmcache_rust_raw_block_io",
         SimpleNamespace(RawBlockConnector=connector),
     )
-    monkeypatch.setattr(RawBlockL2Adapter.__base__, "__init__", MagicMock())
+    adapter_factory = MagicMock()
+    monkeypatch.setattr(
+        "lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter."
+        "NativeConnectorL2Adapter",
+        adapter_factory,
+    )
 
-    RawBlockL2Adapter(config)
+    assert create_l2_adapter_from_registry(config) is adapter_factory.return_value
+    assert adapter_factory.call_args.args[0] is connector.return_value
+    assert adapter_factory.call_args.kwargs["connector_owns_state"] is True
 
     passed = connector.call_args.kwargs
     assert json.loads(passed["setup_config"]) == {
@@ -239,7 +248,7 @@ def test_raw_block_l2_adapter_buffered_iouring_accepts_unaligned_l1(tmp_path):
     )
     desc = L1MemoryDesc(ptr=0x4000, size=8192, align_bytes=1024)
     try:
-        RawBlockL2Adapter(config, desc).close()
+        create_l2_adapter_from_registry(config, desc).close()
     except OSError as error:
         if is_skip_safe_device_setup_error(error):
             pytest.skip(f"io_uring is unavailable on this runner: {error}")
@@ -274,7 +283,7 @@ def test_raw_block_l2_adapter_uring_cmd_rejects_regular_file():
             f.truncate(8 * 1024 * 1024)
 
         with pytest.raises(ValueError, match="NVMe namespace character device"):
-            RawBlockL2Adapter(
+            create_l2_adapter_from_registry(
                 _make_config(
                     dev_path,
                     io_engine="io_uring",
@@ -290,7 +299,7 @@ def test_raw_block_l2_adapter_store_lookup_load_roundtrip():
         with open(dev_path, "wb") as f:
             f.truncate(8 * 1024 * 1024)
 
-        adapter = RawBlockL2Adapter(_make_config(dev_path))
+        adapter = create_l2_adapter_from_registry(_make_config(dev_path))
         try:
             key1 = _create_object_key(1)
             key_miss = _create_object_key(2)
@@ -336,7 +345,7 @@ def test_raw_block_l2_adapter_delete_respects_lock_until_unlock(tmp_path):
     with image.open("wb") as f:
         f.truncate(8 * 1024 * 1024)
     config = _make_config(str(image))
-    adapter = RawBlockL2Adapter(config)
+    adapter = create_l2_adapter_from_registry(config)
     key = _create_object_key(11)
     try:
         assert _run_store(adapter, [key], [_create_memory_obj()])
@@ -366,7 +375,7 @@ def test_raw_block_l2_adapter_uses_global_eviction_accounting():
 
         slot_bytes = 64 * 1024
         capacity_bytes = (1 * 1024 * 1024) + slot_bytes
-        adapter = RawBlockL2Adapter(
+        adapter = create_l2_adapter_from_registry(
             _make_config(
                 dev_path,
                 slot_bytes=slot_bytes,
@@ -427,7 +436,7 @@ def test_raw_block_partial_store_retry_charges_each_slot_once(tmp_path: Path) ->
     with image.open("wb") as device:
         device.truncate(8 * 1024 * 1024)
     config = _make_config(str(image))
-    adapter = RawBlockL2Adapter(config)
+    adapter = create_l2_adapter_from_registry(config)
     slot_bytes = cast(int, config.setup_config["slot_bytes"])
     meta_total_bytes = cast(int, config.setup_config["meta_total_bytes"])
     listener = _RecordingListener()
@@ -471,7 +480,7 @@ def test_raw_block_l2_adapter_listener_errors_do_not_block_eventfds():
         with open(dev_path, "wb") as f:
             f.truncate(8 * 1024 * 1024)
 
-        adapter = RawBlockL2Adapter(_make_config(dev_path))
+        adapter = create_l2_adapter_from_registry(_make_config(dev_path))
         adapter.register_listener(_FailingListener())
 
         try:
@@ -507,13 +516,13 @@ def test_raw_block_l2_adapter_recovery_from_checkpoint():
         key = _create_object_key(31)
         obj = _create_memory_obj(fill_value=31.0)
 
-        adapter1 = RawBlockL2Adapter(config)
+        adapter1 = create_l2_adapter_from_registry(config)
         try:
             assert _run_store(adapter1, [key], [obj]) is True
         finally:
             adapter1.close()
 
-        adapter2 = RawBlockL2Adapter(config)
+        adapter2 = create_l2_adapter_from_registry(config)
         try:
             _, lookup_bitmap = _run_lookup(adapter2, [key])
             assert lookup_bitmap is not None
@@ -541,13 +550,13 @@ def test_raw_block_l2_adapter_recovery_seeds_usage_by_cache_salt():
         key = _create_object_key(33, cache_salt="u1")
         obj = _create_memory_obj(fill_value=33.0)
 
-        adapter1 = RawBlockL2Adapter(config)
+        adapter1 = create_l2_adapter_from_registry(config)
         try:
             assert _run_store(adapter1, [key], [obj]) is True
         finally:
             adapter1.close()
 
-        adapter2 = RawBlockL2Adapter(config)
+        adapter2 = create_l2_adapter_from_registry(config)
         try:
             usage = adapter2.get_usage()
             assert usage.total_bytes_used == slot_bytes
@@ -576,13 +585,13 @@ def test_raw_block_l2_adapter_recovered_keys_seed_l2_eviction_state():
         key = _create_object_key(34)
         obj = _create_memory_obj(fill_value=34.0)
 
-        adapter1 = RawBlockL2Adapter(config)
+        adapter1 = create_l2_adapter_from_registry(config)
         try:
             assert _run_store(adapter1, [key], [obj]) is True
         finally:
             adapter1.close()
 
-        adapter2 = RawBlockL2Adapter(config)
+        adapter2 = create_l2_adapter_from_registry(config)
         try:
             state = L2AdapterEvictionState(
                 0,
@@ -613,13 +622,13 @@ def test_raw_block_l2_adapter_recovers_unknown_checkpoint_dtype():
         key = _create_object_key(35)
         obj = _create_complex_memory_obj(fill_value=1 + 2j)
 
-        adapter1 = RawBlockL2Adapter(config)
+        adapter1 = create_l2_adapter_from_registry(config)
         try:
             assert _run_store(adapter1, [key], [obj]) is True
         finally:
             adapter1.close()
 
-        adapter2 = RawBlockL2Adapter(config)
+        adapter2 = create_l2_adapter_from_registry(config)
         try:
             load_buffer = _create_complex_memory_obj(fill_value=0j)
             _, load_bitmap = _run_load(adapter2, [key], [load_buffer])

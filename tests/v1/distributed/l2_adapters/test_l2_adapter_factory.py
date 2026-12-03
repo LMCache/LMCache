@@ -124,8 +124,8 @@ class TestFactoryRegistry:
     )
     def test_create_raw_block_via_registry(self):
         # First Party
-        from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-            RawBlockL2Adapter,
+        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+            NativeConnectorL2Adapter,
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -143,8 +143,11 @@ class TestFactoryRegistry:
                 )
             )
             adapter = create_l2_adapter_from_registry(config)
-            assert isinstance(adapter, RawBlockL2Adapter)
-            adapter.close()
+            try:
+                assert type(adapter) is NativeConnectorL2Adapter
+                assert adapter.report_status()["type"] == "RawBlockL2Adapter"
+            finally:
+                adapter.close()
 
     def test_duplicate_factory_raises(self):
         """Registering the same factory name twice should

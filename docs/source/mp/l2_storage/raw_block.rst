@@ -205,7 +205,7 @@ attempted once during adapter initialization.
 
 If registration fails, the adapter logs a warning and continues with ordinary
 io_uring. The adapter can therefore remain healthy even when fixed buffers
-are inactive. Check ``RawBlockL2Adapter.report_status()["core"]`` for:
+are inactive. These fields are reported under ``core`` in the adapter status.
 
 - ``fixed_buffers_registered``: ``true`` only after successful kernel
   registration.
