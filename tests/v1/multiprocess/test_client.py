@@ -101,7 +101,7 @@ def test_business_callers_create_clients_through_factory() -> None:
     )
     implementation_tests = {
         repo_root
-        / "tests/v1/distributed/l2_adapters/test_p2p_l2_adapter_integration.py",
+        / "tests/v1/distributed/l2_adapters/p2p/test_p2p_l2_adapter_integration.py",
         repo_root / "tests/v1/multiprocess/test_client.py",
         repo_root / "tests/v1/multiprocess/test_mq.py",
         repo_root / "tests/v1/multiprocess/test_kv_event_registration.py",
