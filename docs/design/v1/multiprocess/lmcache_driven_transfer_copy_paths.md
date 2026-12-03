@@ -307,8 +307,7 @@ sequenceDiagram
 - **Close.** Waits for the reads in flight and the queued kernels, then
   deregisters and frees the slots. If a read outlived its lease and has not
   stopped, the slots stay registered.
-- **Not done.** Store; the region size is not yet rounded to the transfer
-  channel's alignment; nothing in the server selects the borrowing adapter
+- **Not done.** Store; nothing in the server selects the borrowing adapter
   yet, so no object reaches this context outside tests.
 
 ## Problem
