@@ -27,6 +27,7 @@ from lmcache.v1.common.utils import (
     get_concrete_engine_kv_shape_from_shape_desc,
     get_engine_kv_shape_description,
 )
+from lmcache.v1.platform.base.dma_resources import SlotStaging
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
@@ -212,6 +213,37 @@ class BaseCacheContext(ABC):
         Overrides retain successful registrations until close drains the stream.
         """
         return None
+
+    def allocate_dma_staging(self, slots: int, alignment: int = 1) -> SlotStaging:
+        """Allocate staging slots for a DMA that does not share the context's.
+
+        Args:
+            slots: Number of slots; each holds one chunk, laid out like the
+                context's own slots.
+            alignment: Each slot starts on a multiple of this many bytes.
+
+        Returns:
+            The slots, in one allocation the DMA may register with its driver.
+        """
+        manager = self.kv_layer_groups_manager
+        return SlotStaging(
+            [
+                self.get_kernel_group_shape_dtype(self.lmcache_tokens_per_chunk, idx)
+                for idx in range(manager.num_kernel_groups)
+            ],
+            [group.kernel_group_indices for group in manager.object_groups],
+            self.device,
+            slots,
+            alignment,
+        )
+
+    def create_dma_stream(self) -> Any:
+        """Return a stream for a DMA to own; by default the context's stream.
+
+        The DMA orders it against the context's stream and drains it before
+        the context closes.
+        """
+        return self.stream
 
     def attach_dma_contexts(self, contexts: Mapping[Hashable, AttachedDMA]) -> None:
         """Hold the DMA contexts until the context closes.

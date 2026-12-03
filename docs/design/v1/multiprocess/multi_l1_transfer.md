@@ -55,11 +55,34 @@ transfer package, so it sees them as `AttachedDMA` objects that only need
 
 ## Adding resources to an engine
 
-An engine that needs streams or slots of its own subclasses `DMAContext`:
-create them in `__init__`, release them in `close`, use them in
-`transfer_run` or `run_step`. Nothing outside its module changes: the step's
-callables take the staging they read from (`StagingBuffer`). GDS overlap
-(#5701) is the first such case, as an `NvmeDmaContext`.
+An engine that needs a stream or staging slots of its own (GDS overlap in
+#5701, the NIC DMA's reads) gets them from the cache context and keeps them
+in its `DMAContext` subclass. Nothing outside the engine's module changes:
+the step's callables take the staging they read from (`StagingBuffer`).
+
+```python
+# lmcache/v1/platform/base  (names no engine)
+class BaseCacheContext:
+    def allocate_dma_staging(self, slots, alignment=1) -> SlotStaging: ...
+    def create_dma_stream(self): ...     # a new stream on the device
+
+# an engine's module
+class NvmeDmaContext(DMAContext):
+    def __init__(self, engine, cache_context):
+        super().__init__(engine, cache_context)
+        self._stream = cache_context.create_dma_stream()
+        self._staging = cache_context.allocate_dma_staging(slots, alignment=4096)
+        register_gds_gpu_buffer(self._staging.buffer)
+
+    def close(self): ...                 # drain its stream, deregister
+    def transfer_run(self, run): ...     # its own path
+```
+
+- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each slot starts on a multiple of `alignment` bytes. `buffer` is the one allocation, for the engine's driver to register.
+- `create_dma_stream` returns a new stream on `cuda` (also `rocm`), `gcu`, `musa`, `npu` and `cpu` (a `StubStream`); a backend without the override returns the context's own stream.
+- The engine orders its stream against the cache context's stream and drains it in `close`, which runs before the cache context releases its KV mappings.
+
+No engine uses these yet.
 
 ## Which engine
 
@@ -107,5 +130,5 @@ can become `NvmeDmaContext.transfer_run`.
 ## Not done here
 
 - A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
-- Streams and slots per engine, and their ordering: they come with the engine that first needs them (#5701).
+- An engine that uses a stream or slots of its own, and the ordering between streams: #5701 is the first.
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.

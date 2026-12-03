@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The DMA contexts a cache context holds until it closes."""
+"""The staging and streams a cache context gives a DMA, and the DMA contexts
+it holds until it closes."""
 
 # Standard
 from collections.abc import Iterator
@@ -31,6 +32,45 @@ def context() -> Iterator[CPUCacheContext]:
         cache_context.close()
         for wrapper in wrappers:
             shm_unlink(wrapper.shm_name)
+
+
+def test_dma_staging_holds_what_the_contexts_own_slots_hold(context):
+    staging = context.allocate_dma_staging(3)
+    for slot in range(3):
+        own = staging.get_temp_object_group_buffer(slot, 0)
+        assert own.numel() == context.get_temp_object_group_buffer(0, 0).numel()
+        shape, dtype = context.get_kernel_group_shape_dtype(CHUNK, 0)
+        kernel_view = staging.get_temp_kernel_group_buffer(slot, 0)
+        assert (kernel_view.shape, kernel_view.dtype) == (shape, dtype)
+        assert kernel_view.data_ptr() == own.data_ptr()
+    with pytest.raises(ValueError):
+        staging.get_temp_object_group_buffer(3, 0)
+    # Memory of its own, in one allocation a driver can register.
+    start, size = staging.buffer.data_ptr(), staging.buffer.numel()
+    first = staging.get_temp_object_group_buffer(0, 0)
+    assert first.data_ptr() == start
+    assert size == 3 * first.numel()
+    assert staging.get_temp_staging_buffer(size).data_ptr() == start
+    assert staging.get_temp_staging_buffer(size + 1) is None
+
+
+def test_dma_staging_slots_start_on_the_alignment(context):
+    slot_bytes = context.get_temp_object_group_buffer(0, 0).numel()
+    alignment = 10000
+    assert slot_bytes % alignment
+    staging = context.allocate_dma_staging(2, alignment=alignment)
+    start = staging.buffer.data_ptr()
+    offsets = [
+        staging.get_temp_object_group_buffer(slot, 0).data_ptr() - start
+        for slot in range(2)
+    ]
+    assert offsets == [0, -(-slot_bytes // alignment) * alignment]
+    assert staging.get_temp_object_group_buffer(1, 0).numel() == slot_bytes
+
+
+def test_a_dma_stream_is_not_the_contexts_stream(context):
+    first, second = context.create_dma_stream(), context.create_dma_stream()
+    assert len({id(first), id(second), id(context.stream)}) == 3
 
 
 class _Attached:

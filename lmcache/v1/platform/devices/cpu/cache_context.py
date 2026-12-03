@@ -458,3 +458,7 @@ class CPUCacheContext(BaseCacheContext):
             slot_bytes = numels * group.dtype.itemsize
             total += slot_bytes // compress_ratio
         return total
+
+    def create_dma_stream(self) -> StubStream:
+        """Return a new stream on the device for a DMA to own."""
+        return StubStream(device="cpu")
