@@ -357,21 +357,14 @@ impl Config {
     }
 }
 
-struct Change {
-    keys: Vec<String>,
-    bytes_per_key: usize,
-    capacity: Option<u64>,
-}
-
 enum Record {
-    Change(Change),
+    Change(bool, Vec<String>, Option<u64>),
     Done(u64, Outcome),
 }
 
 enum Outcome {
     Store(bool, u64),
-    Lookup(Vec<bool>),
-    Load(Vec<bool>, Vec<String>),
+    Bitmap(Vec<bool>, Vec<String>),
     Delete,
 }
 
@@ -520,14 +513,6 @@ impl Index {
             }
         }
     }
-
-    fn change(&mut self, keys: Vec<String>, bytes_per_key: usize, capacity: Option<u64>) {
-        self.records.push_back(Record::Change(Change {
-            keys,
-            bytes_per_key,
-            capacity,
-        }));
-    }
 }
 
 struct Work {
@@ -547,8 +532,7 @@ impl Kind {
     fn failed(&self, len: usize) -> Outcome {
         match self {
             Kind::Store(..) => Outcome::Store(false, 0),
-            Kind::Lookup => Outcome::Lookup(vec![false; len]),
-            Kind::Load(..) => Outcome::Load(vec![false; len], Vec::new()),
+            Kind::Lookup | Kind::Load(..) => Outcome::Bitmap(vec![false; len], Vec::new()),
             Kind::Delete => Outcome::Delete,
         }
     }
@@ -657,7 +641,9 @@ impl Backend {
         }
         if !removed.is_empty() {
             state.mark_dirty();
-            state.change(removed, 0, None);
+            state
+                .records
+                .push_back(Record::Change(false, removed, None));
         }
     }
 
@@ -1116,7 +1102,9 @@ impl Backend {
                 if !committed.is_empty() {
                     charged += committed.len() as u64 * cfg.slot_bytes as u64;
                     state.mark_dirty();
-                    state.change(committed, cfg.slot_bytes, None);
+                    state
+                        .records
+                        .push_back(Record::Change(true, committed, None));
                 }
             }
         });
@@ -1174,7 +1162,9 @@ impl Backend {
                         };
                         let capacity = self.usable(&state);
                         state.mark_dirty();
-                        state.change(removed, 0, Some(capacity));
+                        state
+                            .records
+                            .push_back(Record::Change(false, removed, Some(capacity)));
                     }
                     state.finish_read(slot);
                     state.activity = Instant::now();
@@ -1186,7 +1176,7 @@ impl Backend {
                 }
             }
         });
-        Outcome::Load(results, accessed)
+        Outcome::Bitmap(results, accessed)
     }
 
     fn restore_positions(
@@ -1236,15 +1226,9 @@ impl Backend {
     }
 
     fn signal(&self) {
-        let one = 1u64.to_ne_bytes();
-        loop {
-            // The fd remains open for the lifetime of Backend.
-            if unsafe { libc::write(self.event_fd.fd, one.as_ptr().cast(), one.len()) } >= 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                return;
-            }
-        }
+        while unsafe { libc::eventfd_write(self.event_fd.fd, 1) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
     }
 }
 
@@ -1272,7 +1256,7 @@ impl Lane {
                             backend.store(&keys, objs, &placements)
                         }
                         Kind::Lookup if !unavailable => {
-                            Outcome::Lookup(backend.state.lock().unwrap().lookup(&keys))
+                            Outcome::Bitmap(backend.state.lock().unwrap().lookup(&keys), Vec::new())
                         }
                         Kind::Load(objs) if !unavailable => backend.load(&keys, objs),
                         Kind::Delete => {
@@ -1618,55 +1602,59 @@ impl RawBlockConnector {
         Ok(())
     }
 
-    fn initial_inventory<'py>(&self, py: Python<'py>) -> PyResult<(u64, Bound<'py, PyDict>)> {
+    #[allow(clippy::type_complexity)]
+    fn inventory<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(u64, Vec<Bound<'py, PyAny>>, Vec<usize>)> {
         let backend = &self.running()?.backend;
         let (capacity, keys) = {
             let state = backend.state.lock().unwrap();
-            (
-                backend.usable(&state),
-                state.entries.keys().cloned().collect(),
-            )
+            let mut keys: BTreeSet<_> = state.entries.keys().cloned().collect();
+            // Subscribers see the index as of the last drain. Pending events
+            // will reach them through the ordinary notification path.
+            for record in state.records.iter().rev() {
+                if let Record::Change(stored, changed_keys, _) = record {
+                    for key in changed_keys {
+                        if *stored {
+                            keys.remove(key);
+                        } else {
+                            keys.insert(key.clone());
+                        }
+                    }
+                }
+            }
+            (backend.usable(&state), keys.into_iter().collect())
         };
-        let inventory = PyDict::new(py);
-        for key in backend.decode(py, keys) {
-            inventory.set_item(key, backend.config.slot_bytes)?;
-        }
-        Ok((capacity, inventory))
+        let keys = backend.decode(py, keys);
+        let sizes = vec![backend.config.slot_bytes; keys.len()];
+        Ok((capacity, keys, sizes))
     }
 
     #[allow(clippy::type_complexity)]
     fn drain_completions(
         &self,
         py: Python<'_>,
-        apply_inventory: &Bound<'_, PyAny>,
+        notify_stored: &Bound<'_, PyAny>,
+        notify_deleted: &Bound<'_, PyAny>,
         notify_accessed: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<(u64, bool, &'static str, Py<PyAny>)>> {
         let backend = &self.running()?.backend;
-        let mut counter = [0u8; 8];
-        loop {
-            // eventfd is non-blocking: draining may race a worker's signal.
-            if unsafe {
-                libc::read(
-                    backend.event_fd.fd,
-                    counter.as_mut_ptr().cast(),
-                    counter.len(),
-                )
-            } >= 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                break;
-            }
-        }
+        let mut counter = 0;
+        while unsafe { libc::eventfd_read(backend.event_fd.fd, &mut counter) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
         let records = std::mem::take(&mut backend.state.lock().unwrap().records);
         let mut results = Vec::new();
         for record in records {
-            match record {
-                Record::Change(change) => {
-                    let keys = backend.decode(py, change.keys);
-                    if let Err(error) =
-                        apply_inventory.call1((keys, change.bytes_per_key, change.capacity))
-                    {
-                        error.write_unraisable(py, Some(apply_inventory));
+            let notified = match record {
+                Record::Change(stored, keys, capacity) => {
+                    let keys = backend.decode(py, keys);
+                    let sizes = vec![backend.config.slot_bytes; keys.len()];
+                    if stored {
+                        notify_stored.call1((keys, sizes))
+                    } else {
+                        notify_deleted.call1((keys, sizes, capacity))
                     }
                 }
                 Record::Done(id, outcome) => {
@@ -1674,10 +1662,7 @@ impl RawBlockConnector {
                         Outcome::Store(ok, bytes) => {
                             (ok, bytes.into_pyobject(py)?.into_any().unbind())
                         }
-                        Outcome::Lookup(bitmap) => {
-                            (true, bitmap.into_pyobject(py)?.into_any().unbind())
-                        }
-                        Outcome::Load(bitmap, keys) => {
+                        Outcome::Bitmap(bitmap, keys) => {
                             if !keys.is_empty() {
                                 if let Err(error) =
                                     notify_accessed.call1((backend.decode(py, keys),))
@@ -1690,7 +1675,11 @@ impl RawBlockConnector {
                         Outcome::Delete => (true, py.None()),
                     };
                     results.push((id, ok, "", result));
+                    continue;
                 }
+            };
+            if let Err(error) = notified {
+                error.write_unraisable(py, None);
             }
         }
         Ok(results)

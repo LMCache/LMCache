@@ -22,7 +22,6 @@ from __future__ import annotations
 
 # Standard
 from collections import Counter, defaultdict
-from collections.abc import Sequence
 from functools import cache
 from typing import Any
 import ctypes
@@ -126,9 +125,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
           -> list[tuple[int, bool, str, list[bool]|None]]
       - close()
 
-    ``initial_inventory()`` returns capacity and bytes per key, opting into
-    ObjectKey/MemoryObj requests, native unlock and status, and inventory/access
-    callbacks during drain. Store completions report bytes written.
+    ``inventory()`` opts into ObjectKey/MemoryObj requests, native unlock and
+    status, byte-count store completions, and callbacks for ordered events.
     """
 
     # Operation type tags for the pending-ops map
@@ -208,16 +206,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # sizes) so we can pass them to ``_notify_keys_deleted``. Aggregate
         # and per-user totals live in the base class — see ``get_usage``.
         self._key_sizes: dict[ObjectKey, int] = {}
-        self._inventory_lock = None
-        self._native_unlock = self._native_status = None
-        self._drain_args: tuple[Any, ...] = ()
-        snapshot = getattr(type(native_client), "initial_inventory", None)
-        if callable(snapshot):
-            self._max_capacity_bytes, self._key_sizes = snapshot(native_client)
-            keys, sizes = list(self._key_sizes), list(self._key_sizes.values())
+        self._prepare_request = self._prepare_legacy_request
+        self._native_unlock = self._native_status = self._snapshot = None
+        self._drain = lambda: native_client.drain_completions()
+        if callable(getattr(type(native_client), "inventory", None)):
+            self._snapshot = native_client.inventory
+            self._max_capacity_bytes, keys, sizes = self._snapshot()
             self._record_stored_bytes(keys, sizes)
-            self._inventory_lock = threading.Lock()
-            self._drain_args = (self._update_inventory, self._notify_keys_accessed)
+            self._notification_lock = threading.Lock()
+            self._prepare_request = lambda keys, objects=None: (keys, objects, None)
+            self._drain = self._drain_inventory
             self._native_unlock = native_client.submit_unlock
             self._native_status = native_client.report_status
         # Pending store sizes: native future_id -> (keys, per_key_sizes).
@@ -419,15 +417,14 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
 
     def register_listener(self, listener: L2AdapterListener) -> None:
-        if self._inventory_lock is None:
+        if self._snapshot is None:
             return super().register_listener(listener)
-        with self._inventory_lock:
+        with self._notification_lock:
+            _, keys, sizes = self._snapshot()
             super().register_listener(listener)
-            if self._key_sizes:
+            if keys:
                 try:
-                    listener.on_l2_keys_stored(
-                        list(self._key_sizes), list(self._key_sizes.values())
-                    )
+                    listener.on_l2_keys_stored(keys, sizes)
                 except Exception:
                     logger.exception("Connector inventory replay failed")
 
@@ -485,29 +482,29 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Internal helpers
     # ---------------------------------------------------------------
 
-    def _update_inventory(
-        self, keys: list[ObjectKey], occupied_bytes: int, capacity_bytes: int | None
-    ) -> None:
-        assert self._inventory_lock is not None
-        with self._inventory_lock:
-            if capacity_bytes is not None:
-                with self._usage_lock:
-                    self._max_capacity_bytes = capacity_bytes
-            if occupied_bytes:
-                self._key_sizes.update(dict.fromkeys(keys, occupied_bytes))
-                self._notify_keys_stored(keys, [occupied_bytes] * len(keys))
-            elif keys:
-                sizes = [self._key_sizes.pop(key, 0) for key in keys]
-                self._notify_keys_deleted(keys, sizes)
+    def _drain_inventory(self) -> Any:
+        with self._notification_lock:
+            return self._client.drain_completions(
+                self._notify_keys_stored,
+                self._notify_native_deletion,
+                self._notify_keys_accessed,
+            )
 
-    def _prepare_request(
-        self, keys: list[ObjectKey], objects: Sequence[MemoryObj] = ()
+    def _notify_native_deletion(
+        self, keys: list[ObjectKey], sizes: list[int], capacity: int | None
+    ) -> None:
+        if capacity is not None:
+            with self._usage_lock:
+                self._max_capacity_bytes = capacity
+        if keys:
+            self._notify_keys_deleted(keys, sizes)
+
+    def _prepare_legacy_request(
+        self, keys: list[ObjectKey], objects: list[MemoryObj] | None = None
     ) -> tuple[list[ObjectKey] | list[str], Any, list[ObjectKey] | None]:
-        if self._inventory_lock is not None:
-            return keys, objects, None
         wire_keys = [_object_key_to_string(key) for key in keys]
         pad = self._pad_buffers_to_alignment
-        buffers = [_obj_to_memoryview(obj, pad) for obj in objects]
+        buffers = [_obj_to_memoryview(obj, pad) for obj in objects or ()]
         return wire_keys, buffers, list(keys)
 
     def _get_next_task_id(self) -> L2TaskId:
@@ -531,7 +528,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 continue
 
             try:
-                completions = self._client.drain_completions(*self._drain_args)
+                completions = self._drain()
             except Exception:
                 logger.exception("drain_completions failed")
                 continue
