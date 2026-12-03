@@ -2,7 +2,6 @@
 """Tests for the XPU cache context's BaseCacheContext contract."""
 
 # Standard
-from types import SimpleNamespace
 from typing import Any, cast
 
 # Third Party
@@ -14,27 +13,15 @@ from lmcache.v1.common.buffer_registration import BufferRegistration
 from lmcache.v1.platform.cache_context import create_cache_context
 from lmcache.v1.platform.devices.xpu.cache_context import XPUCacheContext
 
+requires_xpu = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="requires an XPU device",
+)
+
 
 def test_implements_every_abstract_method() -> None:
     """A base-class method left unimplemented makes the context uninstantiable."""
     assert not XPUCacheContext.__abstractmethods__
-
-
-def test_temp_staging_buffer_is_prefix_of_staging_buffer() -> None:
-    """The region starts at the buffer's first byte; too large a request is None."""
-    ctx = object.__new__(XPUCacheContext)
-    staging = torch.arange(16, dtype=torch.uint8)
-    ctx._temp_buffer = cast(Any, SimpleNamespace(buffer=staging))
-
-    region = ctx.get_temp_staging_buffer(10)
-    assert region is not None
-    assert region.data_ptr() == staging.data_ptr()
-    assert region.dtype == torch.uint8
-    assert region.numel() == 10
-
-    whole = ctx.get_temp_staging_buffer(16)
-    assert whole is not None and whole.numel() == 16
-    assert ctx.get_temp_staging_buffer(17) is None
 
 
 class _FakeIPCWrapper:
@@ -50,10 +37,7 @@ class _FakeIPCWrapper:
         pass
 
 
-@pytest.mark.skipif(
-    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
-    reason="requires an XPU device",
-)
+@requires_xpu
 def test_create_cache_context_forwards_object_group_transfer() -> None:
     """The server passes its copy callback at construction; the base
     ``transfer_object_group`` must reach it on XPU."""
@@ -62,14 +46,8 @@ def test_create_cache_context_forwards_object_group_transfer() -> None:
     def transfer(ctx: Any, block_ids: Any, memory_objs: Any, **kw: Any) -> None:
         calls.append((ctx, kw))
 
-    kv = [
-        _FakeIPCWrapper(
-            torch.zeros(2, 4, 16, 2, 64, dtype=torch.bfloat16, device="xpu")
-        )
-        for _ in range(2)
-    ]
     ctx = create_cache_context(
-        cast(Any, kv), 16, object_group_transfer=cast(Any, transfer)
+        cast(Any, _xpu_kv_caches()), 16, object_group_transfer=cast(Any, transfer)
     )
     try:
         assert isinstance(ctx, XPUCacheContext)
@@ -89,32 +67,62 @@ def test_create_cache_context_forwards_object_group_transfer() -> None:
         ctx.close()
 
 
-@pytest.mark.skipif(
-    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
-    reason="requires an XPU device",
-)
-def test_create_cache_context_registers_full_staging_buffer() -> None:
-    """The server's registration gets the whole staging buffer once, and
-    ``close`` deregisters that same buffer."""
-    calls: list[tuple[str, torch.Tensor]] = []
+class _RecordingRegistration(BufferRegistration):
+    """Records the buffers the context registers and deregisters."""
 
-    class _Registration(BufferRegistration):
-        def register(self, buffer: torch.Tensor) -> None:
-            calls.append(("register", buffer))
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, torch.Tensor]] = []
 
-        def deregister(self, buffer: torch.Tensor) -> None:
-            calls.append(("deregister", buffer))
+    def register(self, buffer: torch.Tensor) -> None:
+        self.calls.append(("register", buffer))
 
-    kv = [
+    def deregister(self, buffer: torch.Tensor) -> None:
+        self.calls.append(("deregister", buffer))
+
+
+def _xpu_kv_caches() -> list[_FakeIPCWrapper]:
+    return [
         _FakeIPCWrapper(
             torch.zeros(2, 4, 16, 2, 64, dtype=torch.bfloat16, device="xpu")
         )
         for _ in range(2)
     ]
-    ctx = create_cache_context(cast(Any, kv), 16, buffer_registration=_Registration())
+
+
+@requires_xpu
+def test_create_cache_context_registers_full_staging_buffer() -> None:
+    """The server's registration gets the whole staging buffer once, and
+    ``close`` deregisters that same buffer."""
+    registration = _RecordingRegistration()
+    ctx = create_cache_context(
+        cast(Any, _xpu_kv_caches()), 16, buffer_registration=registration
+    )
     assert isinstance(ctx, XPUCacheContext)
-    staging = ctx._temp_buffer.buffer
-    assert [name for name, _ in calls] == ["register"]
+    assert [name for name, _ in registration.calls] == ["register"]
+    staging = registration.calls[0][1]
+    # Whole buffer: every staging region fits in it, and nothing larger does.
+    whole = ctx.get_temp_staging_buffer(staging.numel())
+    assert whole is not None and whole.data_ptr() == staging.data_ptr()
+    assert ctx.get_temp_staging_buffer(staging.numel() + 1) is None
     ctx.close()
-    assert [name for name, _ in calls] == ["register", "deregister"]
-    assert all(buf is staging for _, buf in calls)
+    assert [name for name, _ in registration.calls] == ["register", "deregister"]
+    assert registration.calls[1][1] is staging
+
+
+@requires_xpu
+def test_temp_staging_buffer_is_prefix_of_staging_buffer() -> None:
+    """The region starts at the buffer's first byte; too large a request is None."""
+    registration = _RecordingRegistration()
+    ctx = create_cache_context(
+        cast(Any, _xpu_kv_caches()), 16, buffer_registration=registration
+    )
+    try:
+        staging = registration.calls[0][1]
+        region = ctx.get_temp_staging_buffer(10)
+        assert region is not None
+        assert region.data_ptr() == staging.data_ptr()
+        assert region.dtype == torch.uint8
+        assert region.numel() == 10
+        assert ctx.get_temp_staging_buffer(staging.numel() + 1) is None
+    finally:
+        ctx.close()
