@@ -22,6 +22,7 @@ from __future__ import annotations
 
 # Standard
 from collections import Counter, defaultdict
+from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 from typing import Any
 import ctypes
@@ -208,14 +209,15 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._key_sizes: dict[ObjectKey, int] = {}
         self._prepare_request = self._prepare_legacy_request
         self._native_unlock = self._native_status = self._snapshot = None
-        self._drain = lambda: native_client.drain_completions()
+        self._notification_lock: AbstractContextManager[object] = nullcontext()
+        self._drain_args: tuple[Any, ...] = ()
         if callable(getattr(type(native_client), "inventory", None)):
             self._snapshot = native_client.inventory
             self._max_capacity_bytes, keys, sizes = self._snapshot()
             self._record_stored_bytes(keys, sizes)
             self._notification_lock = threading.Lock()
             self._prepare_request = lambda keys, objects=None: (keys, objects, None)
-            self._drain = self._drain_inventory
+            self._drain_args = (self._notify_keys_stored, self._notify_keys_deleted)
             self._native_unlock = native_client.submit_unlock
             self._native_status = native_client.report_status
         # Pending store sizes: native future_id -> (keys, per_key_sizes).
@@ -337,7 +339,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        connector_keys, buffers, tracked = self._prepare_request(keys, objects)
+        connector_keys, buffers, _ = self._prepare_request(keys, objects)
 
         with self._lock:
             task_id = self._get_next_task_id()
@@ -346,7 +348,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 self._OP_LOAD,
                 task_id,
                 len(keys),
-                tracked,
+                list(keys),
             )
 
         return task_id
@@ -482,23 +484,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Internal helpers
     # ---------------------------------------------------------------
 
-    def _drain_inventory(self) -> Any:
-        with self._notification_lock:
-            return self._client.drain_completions(
-                self._notify_keys_stored,
-                self._notify_native_deletion,
-                self._notify_keys_accessed,
-            )
-
-    def _notify_native_deletion(
-        self, keys: list[ObjectKey], sizes: list[int], capacity: int | None
-    ) -> None:
-        if capacity is not None:
-            with self._usage_lock:
-                self._max_capacity_bytes = capacity
-        if keys:
-            self._notify_keys_deleted(keys, sizes)
-
     def _prepare_legacy_request(
         self, keys: list[ObjectKey], objects: list[MemoryObj] | None = None
     ) -> tuple[list[ObjectKey] | list[str], Any, list[ObjectKey] | None]:
@@ -528,7 +513,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 continue
 
             try:
-                completions = self._drain()
+                with self._notification_lock:
+                    completions = self._client.drain_completions(*self._drain_args)
             except Exception:
                 logger.exception("drain_completions failed")
                 continue
@@ -655,7 +641,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             if keys_stored:
                 self._publish_keys_stored(keys_stored, sizes_stored)
             if keys_accessed:
-                self._notify_keys_accessed(keys_accessed)
+                try:
+                    self._notify_keys_accessed(keys_accessed)
+                except Exception:
+                    logger.exception("L2 access notification failed")
             if keys_deleted:
                 self._notify_keys_deleted(keys_deleted, sizes_deleted)
             # Unblock any synchronous ``delete()`` callers only AFTER
