@@ -220,28 +220,52 @@ STORE [kC, B)                         blocks: ceil(B / T)        one object per 
 
 ### Speculative decoding
 
-Draft tokens are written past the prompt end, so the grid tail (`B <= P - 1`)
-stays safe under EAGLE / MTP:
+With EAGLE / MTP, the model also runs on draft tokens placed after the prompt.
+The question is whether that work can change what a tail reads. Example with
+`C = 32`, `g = 16`, `P = 50` and two draft tokens per step:
 
-- **Attention**: draft rows land at positions `>= P`, never in `[kC, B)`.
-  Both the grid and the exact tail are stored.
-- **Align-mode Mamba hybrids**: the grid tail reads vLLM's boundary-state
-  block. vLLM offers only blocks it has hashed for its own prefix cache, and
-  relocates only unhashed speculative blocks
-  (`MambaManager._relocate_speculative_block` asserts this), so a draft token
-  never reaches an offered snapshot. The exact
-  tail would read the running Mamba block, which the drafted tokens advance
-  past `P` and vLLM relocates between steps, so it is not stored: a
-  disaggregated decode then hits the grid tail and recomputes fewer than `g`
-  tokens.
-- **Other Mamba modes** (`mamba_cache_mode="all"`): rejected at startup. vLLM
-  offers no boundary-state block there, so both tails would read the running
-  Mamba block from the block table, which draft tokens advance past `P`.
-  (`"none"` is rejected for every Mamba hybrid, with or without a draft.)
+```text
+tokens   0               32       48  50
+         |   full chunk   |  tail  |  ..|  new and draft tokens ->
+                                   ^   ^
+                        grid tail end  P
 
-Each tail's last position still holds draft-layer KV computed from the token
-after `B`, as with any full chunk; that affects draft acceptance only, not
-outputs.
+grid tail  [32, 48)   stored for every request
+exact tail [32, 50)   stored only for a request that ends at its prompt
+```
+
+| Model | Grid tail | Exact tail |
+|---|---|---|
+| Attention | stored | stored |
+| Align-mode Mamba hybrid | stored | not stored |
+| Mamba hybrid in `mamba_cache_mode="all"` | rejected at startup | rejected at startup |
+
+**Attention.** Attention keeps one KV row per token. Decode and draft tokens
+write rows 50 and up; the tails read rows 32-47 and 32-49. They never
+overlap, so both tails are stored.
+
+**Align-mode Mamba.** Mamba keeps one running state that every token updates,
+not one row per token.
+
+- Grid tail: for the state at 48, vLLM makes a separate snapshot copy (the
+  boundary-state block) and hands it to the connector. Drafts never touch the
+  copy: vLLM offers only blocks it has hashed, and relocates only unhashed
+  speculative blocks (`MambaManager._relocate_speculative_block` asserts
+  this). The grid tail is stored.
+- Exact tail: there is no snapshot at 50. LMCache would read the live state
+  block, which the drafts may already have advanced past 50, and which
+  vLLM may have moved to another block. It could save the wrong state under
+  the key for 50, so the exact tail is skipped. A later decode hits the grid
+  tail `[32, 48)` instead and recomputes tokens 48-49 (fewer than `g`).
+
+**Mamba in `mamba_cache_mode="all"`.** vLLM makes no snapshot copies in this
+mode, so both tails would read the live state block, which drafts can
+advance. LMCache refuses to start with `save_unfull_chunk` and a draft model.
+(`"none"` is rejected for every Mamba hybrid, with or without a draft.)
+
+One side effect is shared with every full chunk: the draft model's KV at a
+tail's last position was computed from the token after the tail. A later hit
+can lower draft acceptance a little but never changes the output.
 
 ### Lookup
 
