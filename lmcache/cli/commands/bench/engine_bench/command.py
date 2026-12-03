@@ -23,6 +23,7 @@ from lmcache.cli.commands.bench.engine_bench.config import (
 )
 from lmcache.cli.commands.bench.engine_bench.interactive import run_interactive
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
+    CLI_CARRYOVER_ATTRS,
     InteractiveState,
 )
 from lmcache.cli.commands.bench.engine_bench.progress import ProgressMonitor
@@ -540,16 +541,7 @@ def _resolve_args(args: argparse.Namespace) -> argparse.Namespace:
         state = InteractiveState.load_json(config_path)
         state.merge_cli_args(args)
         resolved = state.to_namespace()
-        # Carry over output flags from CLI
-        for attr in (
-            "output_dir",
-            "seed",
-            "no_csv",
-            "json",
-            "quiet",
-            "format",
-            "output",
-        ):
+        for attr in CLI_CARRYOVER_ATTRS:
             cli_val = getattr(args, attr, None)
             if cli_val is not None:
                 setattr(resolved, attr, cli_val)

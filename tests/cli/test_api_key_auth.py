@@ -21,7 +21,11 @@ import pytest
 
 # First Party
 from lmcache.cli.commands import register_commands
+from lmcache.cli.commands.bench.engine_bench import command as engine_bench_command
 from lmcache.cli.commands.bench.engine_bench import config as engine_bench_config
+from lmcache.cli.commands.bench.engine_bench import (
+    interactive as engine_bench_interactive,
+)
 from lmcache.cli.commands.bench.engine_bench.workloads import (
     create_workload,
 )
@@ -79,6 +83,11 @@ _ENGINE_BENCH_STATUS = json.dumps(
 
 # An engine URL nothing listens on: reaching it would fail the test.
 _ENGINE_URL = "http://127.0.0.1:1"
+
+
+class _StopBeforeEngine(Exception):
+    """Ends a ``bench engine`` run before it contacts the engine."""
+
 
 # Captured before the coordinator fixture patches ``httpx.AsyncClient``.
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -236,6 +245,65 @@ def test_bench_engine_unauthorized_names_how_to_supply_a_key(
     assert "LMCACHE_API_KEY" in str(error.value)
     assert "--api-key-file" in str(error.value)
     assert "Cannot connect" not in str(error.value)
+
+
+def test_bench_engine_config_replay_keeps_the_api_key_file(
+    auth_server: AuthServer, tmp_path: Path
+) -> None:
+    """``bench engine --config`` still sends the key from ``--api-key-file``.
+
+    Replaying a config rebuilds the arguments from the file; the key file is a
+    command-line flag only and must survive that. The run stops once the
+    workload would be built, before any engine traffic.
+    """
+    auth_server.responses["/status"] = _ENGINE_BENCH_STATUS
+    replay = tmp_path / "replay.json"
+    replay.write_text(json.dumps({"model": _MODEL, "workload": "long-doc-qa"}))
+    args = _parse(
+        [
+            "bench", "engine",
+            "--config", str(replay),
+            "--engine-url", _ENGINE_URL,
+            "--lmcache-url", auth_server.url,
+            "--api-key-file", str(write_key_file(tmp_path)),
+        ]
+    )  # fmt: skip
+
+    with (
+        patch.object(
+            engine_bench_command, "create_workload", side_effect=_StopBeforeEngine
+        ),
+        pytest.raises(_StopBeforeEngine),
+    ):
+        engine_bench_command.run_engine_bench(MagicMock(), args)
+
+    assert auth_server.requests == [("/status", BEARER)]
+
+
+def test_bench_engine_interactive_setup_keeps_the_api_key_file(
+    auth_server: AuthServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The arguments interactive setup returns still carry ``--api-key-file``."""
+    auth_server.responses["/status"] = _ENGINE_BENCH_STATUS
+    # Accept every value given on the command line without prompting.
+    monkeypatch.setattr(
+        engine_bench_interactive, "_gather_config", lambda state, headers: True
+    )
+    args = _parse(
+        [
+            "bench", "engine",
+            "--engine-url", _ENGINE_URL,
+            "--lmcache-url", auth_server.url,
+            "--model", _MODEL,
+            "--workload", "long-doc-qa",
+            "--api-key-file", str(write_key_file(tmp_path)),
+        ]
+    )  # fmt: skip
+
+    resolved = engine_bench_interactive.run_interactive(args)
+    engine_bench_config.parse_args_to_config(resolved)
+
+    assert auth_server.requests == [("/status", BEARER)]
 
 
 def test_kv_tier_pressure_reads_lmcache_counters_with_the_key(
