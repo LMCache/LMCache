@@ -1152,7 +1152,7 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        ``LMCACHE_API_KEY_FILE`` fallback.
    * - ``lmcache.mp.mq_timeout``
      - ``300.0``
-     - Timeout (seconds) for blocking message-queue requests, including
+     - Timeout (seconds) for blocking requests to the LMCache server, including
        the initial chunk-size query and KV cache
        registration/unregistration. If the server does not respond within
        this window, the connector raises ``ConnectionError`` on startup.

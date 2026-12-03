@@ -254,7 +254,7 @@ What is captured (and what is not)
 
 - KV tensor bytes. Replay exercises bookkeeping and controller logic;
   payloads at replay time are zeros.
-- Calls inside the ``MPCacheServer``, the message queue, or any
+- Calls inside the ``MPCacheServer``, the request transport, or any
   GPU-copy code. These layers are **out of scope** for the storage
   trace level.
 
@@ -277,7 +277,7 @@ carries a relative timestamp, a wall-clock timestamp, the
 fully-qualified call site (``qualname``), and an argument dict.
 
 The format is deliberately extensible: future trace **levels**
-(``mq``, ``gpu``) will share this layout and use the ``level`` header
+(``request``, ``gpu``) will share this layout and use the ``level`` header
 field to discriminate. Additional captured ops add new ``qualname``
 strings without bumping the format version.
 

@@ -67,7 +67,7 @@ the EventBus stop path — no ``--stop-tracing`` command needed.
 - **KV tensor bytes.** Replay exercises bookkeeping and controller
   logic; payloads at replay time are zeros. The trace file stays
   bounded even for long runs.
-- Calls inside ``MPCacheServer``, the message queue, or GPU-copy code.
+- Calls inside ``MPCacheServer``, the request transport, or GPU-copy code.
   Those layers are out of scope for the ``storage`` trace level.
 
 **Overhead:**
@@ -320,7 +320,7 @@ changes (new arguments on a traced method, new codec tags) bump the
 schema version; framing changes bump the format version.
 
 **Extensibility.** The format is designed to accommodate future
-trace **levels** (``mq``, ``gpu``). Adding a new traced method in an
+trace **levels** (``request``, ``gpu``). Adding a new traced method in an
 existing level requires only decorating it on the recording side and
 registering a handler on the replay side — no format changes.
 

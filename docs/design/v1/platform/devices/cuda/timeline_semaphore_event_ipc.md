@@ -91,19 +91,19 @@ Deliberate differences:
 - **Same-process import works** (resolved via a local registry).
 - **Dead peer = unbounded wait, same as CUDA events.** No event backend
   has a timeout on the event leg (`cudaEventSynchronize` has none either);
-  peer-death detection belongs to the message-queue timeouts, and
+  peer-death detection belongs to the request timeouts (`mq_timeout`), and
   `DeviceMessagingFuture.wait()` already documents that its timeout covers
   only the message, not the device event.
 
 ## Possible extension: force-releasing a dead peer's waiters ("poison")
 
 Unlike CUDA events, this design *could* offer an escape hatch, because the
-completion state is plain memory the waiting side can write: on an mq
+completion state is plain memory the waiting side can write: on a request
 timeout, write a huge value into the slot to satisfy every pending and
 future wait, retire the slot from allocation, and fail later imports of
 that `(handle, slot)` pair closed (a live peer still recording there would
 otherwise look complete before its GPU work ran). A prototype was
-implemented and tested, then removed as unused until the mq-timeout wiring
+implemented and tested, then removed as unused until the request-timeout wiring
 exists. Two empirically verified requirements for reviving it:
 
 - The release write must be a `cuStreamWriteValue64` on a never-blocked
@@ -149,7 +149,7 @@ backend resolution, which caches the choice — from `lmcache.mp.isolated_ipc`
 processes must select the same backend: the wire carries no backend
 negotiation, and the handle formats are mutually unparsable (64 vs 81
 bytes), so a mismatch fails loudly at `import_event` on whichever side
-receives the foreign handle (the exporter side hangs until its mq timeout
+receives the foreign handle (the exporter side hangs until its request timeout
 when the failure is on the server).
 
 ## Integration constraints
