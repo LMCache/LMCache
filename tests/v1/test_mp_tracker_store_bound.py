@@ -48,9 +48,11 @@ def _lookup(tracker: LMCacheMPRequestTracker, vllm_hit: int, lmcache_hit: int):
     tracker.num_stored_tokens = lmcache_hit
 
 
-def _store_range(tracker: LMCacheMPRequestTracker) -> tuple[int, int] | None:
+def _store_range(
+    tracker: LMCacheMPRequestTracker, lookahead_tokens: int = 0
+) -> tuple[int, int] | None:
     meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-        tracker, CHUNK, GROUP_TOKENS_PER_BLOCK
+        tracker, CHUNK, GROUP_TOKENS_PER_BLOCK, lookahead_tokens=lookahead_tokens
     )
     if meta is None:
         return None
@@ -93,3 +95,29 @@ def test_without_engine_position_falls_back_to_hits():
     _lookup(tracker, vllm_hit=112, lmcache_hit=64)
     tracker.increase_num_scheduled_tokens(188)
     assert _store_range(tracker) == (64, 192)
+
+
+def test_lookahead_holds_back_chunk_until_next_token_exists():
+    """A chunk is not saved until the token after it exists."""
+    token_ids = list(range(256))
+    request = SimpleNamespace(
+        request_id="req-la",
+        cache_salt="",
+        lora_request=None,
+        prompt_token_ids=list(range(256)),
+        all_token_ids=ConstantList(token_ids),
+        num_prompt_tokens=256,
+        mm_features=[],
+        sampling_params=SimpleNamespace(extra_args=None, max_tokens=16),
+    )
+    tracker = LMCacheMPRequestTracker(request)
+    tracker.append_block_ids((list(range(1, 5)), list(range(101, 117))))
+    tracker.increase_num_scheduled_tokens(256)
+    tracker.update_num_engine_computed_tokens(0, 256)
+    assert _store_range(tracker, lookahead_tokens=1) == (0, 192)
+
+    # The first decode step samples the token after the prompt.
+    token_ids.append(256)
+    tracker.increase_num_scheduled_tokens(1)
+    tracker.update_num_engine_computed_tokens(256, 1)
+    assert _store_range(tracker, lookahead_tokens=1) == (192, 256)

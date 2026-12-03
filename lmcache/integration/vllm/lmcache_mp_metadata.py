@@ -365,6 +365,7 @@ class LMCacheMPRequestMetadata:
         group_tokens_per_block: list[int],
         *,
         save_decode_cache: bool = False,
+        lookahead_tokens: int = 0,
     ) -> "LMCacheMPRequestMetadata | None":
         """
         Generate the store metadata for the current request tracker.
@@ -380,6 +381,8 @@ class LMCacheMPRequestMetadata:
             save_decode_cache: Whether to store chunks containing generated
                 tokens. Defaults to storing only complete chunks within the
                 initial prompt, including when decode fills its partial tail.
+            lookahead_tokens: How many tokens vLLM needs after a block before
+                it can hash it (speculative decoding). A chunk waits for them.
 
         Returns:
             Metadata for newly storable chunks, or None when no complete
@@ -430,7 +433,7 @@ class LMCacheMPRequestMetadata:
             default=0,
         )
         min_available_tokens = min(
-            len(tracker.all_token_ids),
+            len(tracker.all_token_ids) - lookahead_tokens,
             allocated_tokens,
             computed_tokens,
         )
