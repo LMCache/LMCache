@@ -1648,10 +1648,10 @@ impl RawBlockConnector {
                 Record::Change(stored, keys, capacity) => {
                     let keys = backend.decode(py, keys);
                     let sizes = vec![backend.config.slot_bytes; keys.len()];
-                    if stored {
-                        notify_stored.call1((keys, sizes))
-                    } else {
-                        notify_deleted.call1((keys, sizes, capacity))
+                    match (stored, capacity) {
+                        (true, _) => notify_stored.call1((keys, sizes)),
+                        (false, Some(bytes)) => notify_deleted.call1((keys, sizes, bytes)),
+                        (false, None) => notify_deleted.call1((keys, sizes)),
                     }
                 }
                 Record::Done(id, outcome) => {

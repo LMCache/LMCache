@@ -480,7 +480,7 @@ class L2AdapterInterface(ABC):
         """Update byte accounting and notify listeners that ``keys`` were
         deleted. ``sizes[i]`` is the byte size of ``keys[i]`` (typically
         the same value the adapter passed to ``_notify_keys_stored``).
-        An optional ``capacity_bytes`` updates usable capacity with the deletions.
+        Set ``capacity_bytes`` to replace usable capacity, even if no key was deleted.
 
         Per-cache_salt buckets that drop to zero are removed so the
         ``bytes_by_cache_salt`` snapshot in ``AdapterUsage`` stays compact.
@@ -503,6 +503,8 @@ class L2AdapterInterface(ABC):
         with self._usage_lock:
             if capacity_bytes is not None:
                 self._max_capacity_bytes = capacity_bytes
+                if not keys:
+                    return
             self._total_bytes_used -= total_delta
             if self._total_bytes_used < 0:
                 logger.warning(
@@ -522,8 +524,6 @@ class L2AdapterInterface(ABC):
                     self._bytes_by_cache_salt.pop(salt, None)
                 else:
                     self._bytes_by_cache_salt[salt] = new_total
-        if capacity_bytes is not None and not keys:
-            return
         for listener in self._listeners:
             listener.on_l2_keys_deleted(keys)
         self._event_bus.publish(
