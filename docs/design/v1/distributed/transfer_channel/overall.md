@@ -210,7 +210,7 @@ points:
   hanging forever. The server's `_serve_loop` polls with a 1 s timeout so it can
   observe shutdown.
 
-## HIXL implementation
+## hixl implementation
 
 `impl/hixl_impl.py` registers the `hixl` factory. Selecting it loads CANN's
 official `hixl` Python package and the ACL context helpers from
@@ -222,10 +222,16 @@ Notable points:
   the exact base and size supplied in `L1MemoryDesc`, which must describe a
   fixed, contiguous ACL Host allocation. It owns the Engine, registration
   handle and peer connections; the allocator owns the underlying bytes.
-- **Handshake and connection reuse.** A ZMQ `REQ`/`REP` exchange carries peer
-  identity, Engine ID and L1 memory range in `InitReq`/`InitResp`. The receiving
-  server registers a reverse Client before replying. The context reuses
-  connections with matching metadata and rejects conflicting peer metadata.
+- **Handshake and peer lifecycle.** A ZMQ `REQ`/`REP` exchange carries peer
+  identity, Engine ID and L1 memory range in `InitReq`/`InitResp`. After
+  receiving peer metadata, both active and passive paths use the Engine lock
+  to establish the native connection and register the Client together. The
+  context reuses an active Client with matching metadata and rejects conflicts.
+  Peer URL lookup ignores an optional `tcp://` prefix. Removing a peer closes
+  its Client, disconnects its native link (treating `NOT_CONNECTED` / `103902`
+  as already disconnected) and removes its connection record so a restarted
+  peer can rejoin at the same address. If native disconnect fails, the context
+  retains the record for retry and rejects re-admission while cleanup is pending.
 - **Byte-addressed transfers.** READ and WRITE share one asynchronous submission
   path. It validates local and remote ranges and matching sizes, then adds
   each byte offset to its buffer's base address to build native descriptors.
@@ -242,15 +248,17 @@ Notable points:
   `RuntimeError`s, separate from HIXL query errors and transfer status `FAILED`.
 - **ACL context and concurrency.** Native calls use a borrowed ACL context on
   the calling thread. Each Client serializes native submission, polling and
-  close with its task lock. The Context's Engine lock protects connection
-  management and cleanup; submission and polling do not take that lock.
+  close with its task lock. The Context's Engine lock serializes peer
+  admission, removal and cleanup; submission and polling do not take that lock.
+  Lock ordering is strictly Engine lock before Client lock (used during peer
+  removal); Client operations never acquire the Engine lock.
 - **Cleanup and ownership.** Normal Context shutdown stops the handshake
-  Server and closes registered Clients before disconnecting peers,
-  deregistering L1 and finalizing the Engine. Waiting for a current API call
-  does not drain asynchronous transfers. Callers must stop local transfers
-  and remote access before closing, and keep L1, the borrowed ACL context and
-  the caller-owned runtime alive through cleanup. The channel neither frees
-  L1 nor resets the device.
+  Server and closes registered Clients before disconnecting remaining peers
+  (ignoring `NOT_CONNECTED` / `103902`), deregistering L1 and finalizing the
+  Engine. Waiting for a current API call does not drain asynchronous transfers.
+  Callers must stop local transfers and remote access before closing, and keep
+  L1, the borrowed ACL context and the caller-owned runtime alive through
+  cleanup. The channel neither frees L1 nor resets the device.
 
 **Scope.** HIXL supports transfers through the registered L1 Host buffer only.
 Additional local memory regions and direct NPU device memory transfers are
