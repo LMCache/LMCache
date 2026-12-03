@@ -10,8 +10,8 @@ import torch
 
 # First Party
 from lmcache import device_ops
-from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.common.kv_layer_groups import PerRequestRingGroup
+from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     select_engine,
@@ -65,7 +65,7 @@ def get_unfull_chunk_layout_desc(
         entry per kernel group with a lead block (see
         :func:`has_unfull_chunk_lead_block`), then one byte entry per
         per-request ring group the object group carries (see
-        :func:`get_unfull_chunk_ring_groups`); the full-chunk layout itself
+        :func:`_unfull_chunk_ring_groups`); the full-chunk layout itself
         when there is neither.
 
     Notes:
@@ -96,39 +96,12 @@ def get_unfull_chunk_layout_desc(
                 torch.Size((*shapes[index][:-2], slots_per_block, shapes[index][-1]))
             )
             dtypes.append(dtypes[index])
-    for ring_group in get_unfull_chunk_ring_groups(
+    for ring_group in _unfull_chunk_ring_groups(
         cache_context, object_group_id, carries_rings
     ):
         shapes.append(torch.Size((1, len(ring_group.layers), 1, ring_group.page_bytes)))
         dtypes.append(torch.uint8)
     return MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
-
-
-def get_unfull_chunk_ring_groups(
-    cache_context: BaseCacheContext, object_group_id: int, carries_rings: bool
-) -> list[PerRequestRingGroup]:
-    """Return the per-request ring groups an object group's unfull chunk carries.
-
-    Args:
-        cache_context: The cache context containing the KV cache information.
-        object_group_id: Index of the object group.
-        carries_rings: Whether the tail carries the per-request rings.
-
-    Returns:
-        Every ring group for object group 0 of a tail that carries rings,
-        none otherwise.
-
-    Notes:
-        A ring holds the open compression group at the request's last
-        computed token, so only a tail ending off the prefix-cache grid
-        needs it: vLLM requires the grid to be a multiple of every
-        compression ratio, so a grid boundary closes every group. The tail
-        key hashes its token count, so a key always has one layout. One
-        object group carries the rings, so a tail adds them once.
-    """
-    if object_group_id != 0 or not carries_rings:
-        return []
-    return cache_context.kv_layer_groups_manager.per_request_ring_groups
 
 
 def trim_and_stage_unfull_chunk_block_ids(
@@ -235,7 +208,7 @@ def get_unfull_chunk_staging_buffer(
     kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[
         object_group_id
     ].kernel_group_indices
-    if not get_unfull_chunk_ring_groups(
+    if not _unfull_chunk_ring_groups(
         cache_context, object_group_id, carries_rings
     ) and not any(
         has_unfull_chunk_lead_block(cache_context, kernel_group_id)
@@ -296,7 +269,7 @@ def transfer_unfull_chunk(
         if has_unfull_chunk_lead_block(cache_context, kernel_group_id)
     ]
     carries_rings = bool(ring_block_ids)
-    ring_groups = get_unfull_chunk_ring_groups(
+    ring_groups = _unfull_chunk_ring_groups(
         cache_context, object_group_id, carries_rings
     )
     ring_offsets: list[int] = []
@@ -419,3 +392,27 @@ def split_unfull_chunk_block_ids(
         [ids[n:] for ids, n in zip(kernel_block_ids, full_lengths, strict=True)]
         + block_ids[num_kernel_groups:],
     )
+
+
+def _unfull_chunk_ring_groups(
+    cache_context: BaseCacheContext, object_group_id: int, carries_rings: bool
+) -> list[PerRequestRingGroup]:
+    """Return the per-request ring groups an object group's unfull chunk carries.
+
+    Args:
+        cache_context: The cache context containing the KV cache information.
+        object_group_id: Index of the object group.
+        carries_rings: Whether the tail carries the per-request rings.
+
+    Returns:
+        Every ring group for object group 0 of a tail that carries rings,
+        none otherwise.
+
+    Notes:
+        The scheduler decides which tails carry the rings from the tail's
+        token count, which the tail key hashes, so a key always has one
+        layout. One object group carries the rings, so a tail adds them once.
+    """
+    if object_group_id != 0 or not carries_rings:
+        return []
+    return cache_context.kv_layer_groups_manager.per_request_ring_groups
