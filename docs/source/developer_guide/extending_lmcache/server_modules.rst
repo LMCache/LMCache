@@ -258,7 +258,7 @@ while later layers are still being loaded. Once per engine instance, a unary
 call sets up a pool of device events. Each retrieve is then one affinity call,
 so it never runs at the same time as the client's other store and retrieve
 requests. Progress frames travel on a channel the plug-in owns, such as a
-ZMQ PUB socket it binds itself:
+socket it binds itself:
 
 .. code-block:: text
 

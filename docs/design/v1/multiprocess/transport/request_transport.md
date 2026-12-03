@@ -37,8 +37,8 @@ the server starts.
 
 The gRPC client detects a closed connection and raises `MPServerUnavailableError`
 from `lmcache/v1/transport/errors.py`. This is both a `TimeoutError` and a
-`ConnectionError`, so timeout handlers written for the removed ZMQ client still
-work and event streams still end with a `ConnectionError`. When a gRPC server
+`ConnectionError`, so existing timeout handlers still work and event streams
+still end with a `ConnectionError`. When a gRPC server
 answers with any other error status, the client raises `MPRequestError` with
 the status code and message instead of grpcio's own error.
 
