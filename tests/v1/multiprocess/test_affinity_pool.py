@@ -10,7 +10,10 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+from lmcache.v1.multiprocess.affinity_pool import (
+    AffinityThreadPool,
+    current_worker_poster,
+)
 from lmcache.v1.transport.futures import Deferred
 
 
@@ -324,3 +327,42 @@ def test_cancelled_deferred_fails_the_future():
     with pytest.raises(CancelledError):
         future.result(timeout=5)
     pool.shutdown()
+
+
+def test_there_is_no_worker_poster_off_a_worker():
+    assert current_worker_poster() is None
+
+
+def test_a_posted_callback_runs_on_its_worker_while_a_key_is_held():
+    """Another thread hands work back to the worker that owns a cache
+    context, even while that worker's task waits for its Deferred."""
+    pool = AffinityThreadPool(max_workers=1, thread_name_prefix="post")
+    pending: Deferred[int] = Deferred()
+    posters: list = []
+
+    started = threading.Event()
+
+    def task() -> Deferred[int]:
+        posters.append(current_worker_poster())
+        started.set()
+        return pending
+
+    future = pool.submit(task, affinity_key=0)
+    ran = threading.Event()
+    threads: list[str] = []
+    assert started.wait(5)
+    posters[0](lambda: (threads.append(threading.current_thread().name), ran.set()))
+    assert ran.wait(5)
+    assert threads == ["post-0"] and not future.done()
+    pending.set_result(3)
+    assert future.result(timeout=5) == 3
+    pool.shutdown()
+
+
+def test_a_callback_posted_after_shutdown_is_dropped():
+    pool = AffinityThreadPool(max_workers=1)
+    poster = pool.submit(current_worker_poster, affinity_key=0).result(timeout=5)
+    pool.shutdown()
+    ran: list[bool] = []
+    poster(lambda: ran.append(True))
+    assert ran == []

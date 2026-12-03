@@ -25,6 +25,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    RetrieveDMAContexts,
     retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
@@ -396,3 +397,45 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         transfer_key="test",
     )
     assert calls == [("gpu_dma", (0, 2))]
+
+
+class _RecordingContext(DMAContext):
+    """Logs its flush and abort under a name; its flush may raise."""
+
+    def __init__(self, name: str, log: list, error: Exception | None = None) -> None:
+        super().__init__(MagicMock(), MagicMock())
+        self._name, self._log, self._error = name, log, error
+
+    def flush(self, on_done) -> None:
+        self._log.append(("flush", self._name))
+        if self._error is not None:
+            raise self._error
+        on_done(True)
+
+    def abort(self) -> None:
+        self._log.append(("abort", self._name))
+
+
+def test_a_failed_retrieve_aborts_its_contexts_in_place_of_the_flush():
+    """A context outlives the retrieve, so steps it kept must not reach the
+    next one."""
+    log: list = []
+    done: list[bool] = []
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _RecordingContext("gpu", log))
+    contexts.get(NIC, lambda: _RecordingContext("nic", log))
+    contexts.flush(False, done.append)
+    assert log == [("abort", "gpu"), ("abort", "nic")]
+    assert done == [False]
+
+
+def test_a_flush_that_raises_aborts_the_contexts_not_flushed_yet():
+    log: list = []
+    done: list[bool] = []
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _RecordingContext("gpu", log, RuntimeError("boom")))
+    contexts.get(NIC, lambda: _RecordingContext("nic", log))
+    with pytest.raises(RuntimeError, match="boom"):
+        contexts.flush(True, done.append)
+    assert log == [("flush", "gpu"), ("abort", "nic")]
+    assert done == []
