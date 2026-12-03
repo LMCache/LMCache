@@ -123,7 +123,7 @@ class ExtraConfigDefault(enum.Enum):
         obj.default = default
         return obj
 
-    # Timeout (seconds) for blocking MQ requests: initial
+    # Timeout (seconds) for blocking server requests: initial
     # chunk-size query, KV cache registration/unregistration,
     # and other synchronous operations.
     mq_timeout = 300.0
@@ -862,7 +862,7 @@ class LMCacheMPSchedulerAdapter:
         replies in flight. Returns the matched token count once every server
         has reported, or None while the prefetch is in progress.
 
-        A LOOKUP or status RPC that is not answered within the MQ timeout
+        A LOOKUP or status RPC that is not answered within ``mq_timeout``
         marks that server unhealthy and makes this return 0 from then on,
         matching the behaviour of a timed-out synchronous submit.
 

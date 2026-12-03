@@ -99,7 +99,7 @@ def _patch_request_client_factory(
 def worker_with_transfer_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[AtomMPWorkerAdapter, MagicMock, dict[str, torch.Tensor]]:
-    """Construct a worker with its MQ and transfer boundaries stubbed."""
+    """Construct a worker with its request client and transfer boundaries stubbed."""
     client = MagicMock(name="req_client")
     transfer_context = MagicMock(name="transfer_context")
     _patch_request_client_factory(monkeypatch, client)
@@ -166,7 +166,7 @@ def _make_adapter(
 
 
 def _mock_client(worker: AtomMPWorkerAdapter) -> MagicMock:
-    """Expose the fixture-provided MQ mock with its assertion helpers."""
+    """Expose the fixture-provided request client mock with its assertion helpers."""
     return cast(MagicMock, worker._client)
 
 
@@ -356,7 +356,7 @@ def test_atom_adapter_constructor_closes_client_on_failure(
     adapter_kind: str,
     failure_kind: str,
 ) -> None:
-    """GET_CHUNK_SIZE and validation failures do not leak the MQ client."""
+    """GET_CHUNK_SIZE and validation failures do not leak the request client."""
     client = MagicMock(name="req_client")
     _patch_request_client_factory(monkeypatch, client)
     if failure_kind == "chunk_query":

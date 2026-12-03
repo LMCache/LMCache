@@ -61,7 +61,7 @@ class EmitterIdentity:
         ip: The address the server advertised, empty when it deferred to
             its outbound address.
         http_port: Its HTTP port; ``0`` when it ran no HTTP frontend.
-        mq_port: Its message-queue port; ``0`` when P2P was off.
+        mq_port: Its P2P control RPC port; ``0`` when P2P was off.
     """
 
     instance_id: str

@@ -71,7 +71,7 @@ class FakeFuture:
 
 
 class FakeRequestClient:
-    """Minimal message queue client double for health checks."""
+    """Minimal request client double for health checks."""
 
     instances: list["FakeRequestClient"] = []
     future = FakeFuture(True)

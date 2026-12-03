@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Public-API unit tests for LMCache MP vLLM adapters. The MQ boundary is
+"""Public-API unit tests for LMCache MP vLLM adapters. The request client is
 stubbed (see ``fake_adapter``); no GPU or live server needed. End-to-end
 recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 
@@ -59,7 +59,7 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
 )
 
 
-class FakeMQClient:
+class FakeRequestClient:
     """MessageQueueClient double that records close calls."""
 
     def __init__(self, *_args, **_kwargs) -> None:
@@ -370,7 +370,7 @@ def _patch_transfer_context_factory(
 
 def _patch_request_client_factory(
     monkeypatch: pytest.MonkeyPatch,
-    client: MagicMock | FakeMQClient,
+    client: MagicMock | FakeRequestClient,
 ) -> None:
     """Make the transport-neutral factory return the supplied client double."""
     factory = MagicMock(name="request_client_factory")
@@ -618,7 +618,7 @@ def test_scheduler_adapter_does_not_autostart(monkeypatch) -> None:
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", maybe_start)
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    _patch_request_client_factory(monkeypatch, FakeMQClient())
+    _patch_request_client_factory(monkeypatch, FakeRequestClient())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
     LMCacheMPSchedulerAdapter(
@@ -721,8 +721,8 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
     )
 
 
-def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
-    """Actual worker 0 ensures the MP server is ready before MQ connects."""
+def test_worker_zero_autostarts_before_request_client(monkeypatch) -> None:
+    """Actual worker 0 ensures the MP server is ready before the client connects."""
     events: list[str] = []
     launcher = MagicMock(name="launcher")
 
@@ -731,15 +731,17 @@ def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
         assert kwargs["server_url"] == "grpc://localhost:5555"
         return launcher
 
-    class RecordingMQClient(FakeMQClient):
+    class RecordingRequestClient(FakeRequestClient):
         def __init__(self, *_args, **_kwargs) -> None:
-            events.append("mq_client")
+            events.append("request_client")
             super().__init__(*_args, **_kwargs)
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", fake_maybe_start)
     wait_for_server = MagicMock(name="wait_for_mp_server_from_url")
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", RecordingMQClient)
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory, "create", RecordingRequestClient
+    )
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
@@ -751,12 +753,12 @@ def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
         extra_config={"lmcache.mp.autostart": True},
     )
 
-    assert events == ["maybe_start", "mq_client"]
+    assert events == ["maybe_start", "request_client"]
     wait_for_server.assert_not_called()
     launcher.shutdown.assert_not_called()
 
 
-def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
+def test_nonzero_worker_waits_before_request_client(monkeypatch) -> None:
     """Nonzero vLLM worker ranks wait even when ``kv_worker_id`` is zero."""
     events: list[str] = []
 
@@ -764,9 +766,9 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
         events.append("wait_for_server")
         assert kwargs["server_url"] == "grpc://localhost:5555"
 
-    class RecordingMQClient(FakeMQClient):
+    class RecordingRequestClient(FakeRequestClient):
         def __init__(self, *_args, **_kwargs) -> None:
-            events.append("mq_client")
+            events.append("request_client")
             super().__init__(*_args, **_kwargs)
 
     maybe_start = MagicMock(name="maybe_start_mp_server_from_url")
@@ -774,7 +776,9 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
     monkeypatch.setattr(
         adapter_mod, "wait_for_mp_server_from_url", fake_wait_for_server
     )
-    monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", RecordingMQClient)
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory, "create", RecordingRequestClient
+    )
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
@@ -787,7 +791,7 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
         extra_config={"lmcache.mp.autostart": True},
     )
 
-    assert events == ["wait_for_server", "mq_client"]
+    assert events == ["wait_for_server", "request_client"]
     maybe_start.assert_not_called()
 
 
@@ -796,7 +800,7 @@ def test_worker_adapter_does_not_shutdown_autostarted_server_on_init_failure(
 ) -> None:
     """Worker init failure does not call the launcher's shutdown method."""
     launcher = MagicMock(name="launcher")
-    fake_client = FakeMQClient()
+    fake_client = FakeRequestClient()
 
     monkeypatch.setattr(
         adapter_mod,
@@ -842,7 +846,7 @@ def test_register_kv_caches_updates_kv_caches_and_submits(fake_adapter):
 
 
 def test_register_kv_caches_raises_connection_error_on_timeout(fake_adapter):
-    """Public register_kv_caches surfaces ConnectionError on MQ timeout."""
+    """Public register_kv_caches surfaces ConnectionError on request timeout."""
     adapter, _send_mock, future = fake_adapter
     future.result.side_effect = TimeoutError("server down")
 

@@ -493,8 +493,7 @@ def add_mp_server_args(
         "--grpc-server-workers",
         type=int,
         default=32,
-        help="Worker threads for gRPC request dispatch. Only used by "
-        "--transport grpc. Default is 32.",
+        help="Worker threads for gRPC request dispatch. Default is 32.",
     )
     mp_group.add_argument(
         "--grpc-server-mode",
@@ -504,7 +503,7 @@ def add_mp_server_args(
         "loop and hands only the handlers to worker threads. native does the "
         "HTTP/2 and gRPC framing in Rust, off the GIL, and needs the "
         "pygrpc-native package. auto picks native when pygrpc-native is "
-        "installed and aio otherwise. Used by --transport grpc and by the "
+        "installed and aio otherwise. Used by the request server and by the "
         "P2P listener. "
         "Default is auto.",
     )

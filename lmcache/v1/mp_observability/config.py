@@ -149,7 +149,7 @@ def add_observability_args(
         help=(
             "Disable gRPC Python runtime metrics. Has no effect when "
             "--disable-metrics is set. By default, MP server enables "
-            "these metrics only when --transport grpc is selected."
+            "these metrics."
         ),
     )
     group.add_argument(

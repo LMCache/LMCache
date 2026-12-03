@@ -35,11 +35,12 @@ _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
 def _load_mp_health_dependencies() -> "_RequestClientFactory":
-    """Load MQ health probe dependencies when a probe is executed.
+    """Load health probe dependencies when a probe is executed.
 
-    The MQ modules may require torch through transitive imports, while most of
-    this module only parses config or builds process commands. Keeping these
-    imports lazy lets config-only callers import this launcher without torch.
+    The request client modules may require torch through transitive imports,
+    while most of this module only parses config or builds process commands.
+    Keeping these imports lazy lets config-only callers import this launcher
+    without torch.
 
     Returns:
         The transport client factory used to send a PING request.

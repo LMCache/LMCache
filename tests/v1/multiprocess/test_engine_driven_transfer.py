@@ -2730,7 +2730,7 @@ def test_engine_driven_context_shm_close_defers_release_past_drain_timeout() -> 
         shm_unlink(shm_name)
 
 
-def test_engine_driven_context_shm_store_retrieve_flow_with_mocked_mq() -> None:
+def test_engine_driven_context_shm_store_retrieve_flow_with_mocked_client() -> None:
     shm_name = f"lmcache_test_flow_{os.getpid()}"
     addr = _create_shm_segment(shm_name, 4096)
     slots = [

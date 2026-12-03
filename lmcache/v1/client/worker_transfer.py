@@ -262,7 +262,7 @@ class TransferContext(ABC):
 
     Concrete implementations encapsulate how worker-side store/retrieve
     operations are transmitted to the multiprocess server. Device-handle paths
-    return event-aware futures backed by MQ requests, while CPU paths may perform
+    return event-aware futures backed by server requests, while CPU paths may perform
     gather/scatter synchronously and return already-resolved futures.
     """
 
@@ -524,7 +524,7 @@ class TransferContext(ABC):
 
 
 class LMCacheDrivenTransferContext(TransferContext):
-    """LMCache-driven IPC + MQ future transport context.
+    """LMCache-driven IPC + request-future transport context.
 
     In this mode the serving engine provides device handles (accelerator IPC,
     or SHM wrappers for CPU with IPC-like semantics) and the LMCache server
@@ -846,7 +846,7 @@ class EngineDrivenTransferContext(TransferContext):
 
     In this mode the engine (worker side) owns the data movement: the
     worker adapter gathers/packs KV into CPU buffers, commits via
-    message-queue, and the server side persists/rehydrates from storage.
+    server requests, and the server side persists/rehydrates from storage.
     """
 
     def __init__(self, instance_id: int, req_client: RequestClient) -> None:
