@@ -9,10 +9,13 @@ import os
 import pytest
 
 # First Party
-from lmcache.v1.distributed.l2_adapters.raw_block import (
-    RawBlockCore,
-    RawBlockCoreConfig,
-    encode_object_key,
+from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+    RawBlockL2Adapter,
+    RawBlockL2AdapterConfig,
+)
+from tests.v1.distributed.l2_adapters.raw_block.test_raw_block_l2_adapter import (
+    _run_lookup,
+    _run_store,
 )
 from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
     RAW_BLOCK_CI_BLOCK_ALIGN,
@@ -78,15 +81,15 @@ def _select_checkpoint_placement_id(device_path: str) -> int:
     raise AssertionError("pytest.skip should not return")
 
 
-def _make_checkpoint_probe_core(
+def _make_checkpoint_probe_adapter(
     device_path: str,
     *,
     load_checkpoint_on_init: bool,
     meta_checkpoint_placement_id: int | None,
-) -> RawBlockCore:
-    """Create a small destructive RawBlockCore over the configured NVMe device."""
-    return RawBlockCore(
-        RawBlockCoreConfig(
+) -> RawBlockL2Adapter:
+    """Create a small destructive RawBlockL2Adapter over the configured NVMe device."""
+    return RawBlockL2Adapter(
+        RawBlockL2AdapterConfig(
             device_path=device_path,
             capacity_bytes=RAW_BLOCK_CI_META_TOTAL_BYTES + RAW_BLOCK_CI_SLOT_BYTES * 16,
             block_align=RAW_BLOCK_CI_BLOCK_ALIGN,
@@ -95,7 +98,7 @@ def _make_checkpoint_probe_core(
             use_odirect=False,
             enable_zero_copy=False,
             meta_total_bytes=RAW_BLOCK_CI_META_TOTAL_BYTES,
-            meta_magic=b"LMCIDX01",
+            meta_magic="LMCIDX01",
             meta_version=1,
             meta_checkpoint_interval_sec=60,
             meta_idle_quiet_ms=0,
@@ -116,39 +119,38 @@ def test_uring_cmd_checkpoint_write_with_metadata_placement() -> None:
 
     This test writes raw-block metadata and one data slot to the configured NVMe
     namespace character device. Run it only on a device reserved for destructive
-    raw-block testing. Unit tests cover the fake-device placement call boundary;
-    this probe validates the real device write/reload path.
+    raw-block testing. The probe validates the device write and reload path.
     """
     device_path = _require_destructive_checkpoint_device()
     placement_id = _select_checkpoint_placement_id(device_path)
-    key = encode_object_key(make_object_key(9001))
+    key = make_object_key(9001)
 
-    core = None
+    adapter = None
     recovered = None
     try:
-        core = _make_checkpoint_probe_core(
+        adapter = _make_checkpoint_probe_adapter(
             device_path,
             load_checkpoint_on_init=False,
             meta_checkpoint_placement_id=placement_id,
         )
-        result = core.put_many([key], [make_memory_obj(b"checkpoint-probe")])
-        assert result.results == [True]
-        core.checkpoint_now()
-        core.close()
-        core = None
+        assert _run_store(adapter, [key], [make_memory_obj(b"checkpoint-probe")])
+        adapter.close()
+        adapter = None
 
-        recovered = _make_checkpoint_probe_core(
+        recovered = _make_checkpoint_probe_adapter(
             device_path,
             load_checkpoint_on_init=True,
             meta_checkpoint_placement_id=None,
         )
-        assert recovered.contains_key(key.encoded)
+        _, hits = _run_lookup(recovered, [key])
+        assert hits is not None and hits.test(0)
+        recovered.submit_unlock([key])
     except OSError as e:
         if e.errno in {errno.EACCES, errno.ENOSYS, errno.ENOTTY, errno.EPERM}:
             pytest.skip(f"FDP checkpoint probe unavailable on {device_path}: {e}")
         raise
     finally:
-        if core is not None:
-            core.close()
+        if adapter is not None:
+            adapter.close()
         if recovered is not None:
             recovered.close()

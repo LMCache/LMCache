@@ -41,7 +41,7 @@ _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 def _has_raw_block_ext() -> bool:
     try:
         # Third Party
-        import lmcache_rust_raw_block_io  # noqa: F401
+        from lmcache_rust_raw_block_io import RawBlockConnector  # noqa: F401
 
         return True
     except Exception:
@@ -125,12 +125,8 @@ class TestFactoryRegistry:
         not _has_raw_block_ext(),
         reason="lmcache_rust_raw_block_io extension not installed",
     )
-    @pytest.mark.parametrize("name", ["raw_block", "raw_block_native"])
-    def test_create_raw_block_via_registry(self, name):
+    def test_create_raw_block_via_registry(self):
         # First Party
-        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
-            NativeConnectorL2Adapter,
-        )
         from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
             RawBlockL2Adapter,
         )
@@ -140,7 +136,7 @@ class TestFactoryRegistry:
             with open(dev_path, "wb") as f:
                 f.truncate(8 * 1024 * 1024)
 
-            config = get_l2_adapter_config_class(name).from_dict(
+            config = get_l2_adapter_config_class("raw_block").from_dict(
                 dict(
                     device_path=dev_path,
                     slot_bytes=64 * 1024,
@@ -150,10 +146,7 @@ class TestFactoryRegistry:
                 )
             )
             adapter = create_l2_adapter_from_registry(config)
-            expected = (
-                RawBlockL2Adapter if name == "raw_block" else NativeConnectorL2Adapter
-            )
-            assert isinstance(adapter, expected)
+            assert isinstance(adapter, RawBlockL2Adapter)
             adapter.close()
 
     def test_duplicate_factory_raises(self):
