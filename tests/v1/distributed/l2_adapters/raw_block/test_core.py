@@ -1410,6 +1410,42 @@ def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
 
 
 @requires_rust_raw_block_io
+def test_raw_block_core_reports_skipped_checkpoints_in_status(tmp_path):
+    path = make_raw_block_file(tmp_path)
+    config = replace(make_raw_block_core_config(path), meta_total_bytes=64 * 1024)
+    core = RawBlockCore(config)
+
+    def put(chunk_ids: range) -> None:
+        specs = [encode_object_key(make_object_key(i)) for i in chunk_ids]
+        objects = [make_memory_obj(b"x" * 64) for _ in chunk_ids]
+        assert core.put_many(specs, objects).results == [True] * len(specs)
+
+    try:
+        put(range(10))
+        core.checkpoint_now()
+        status = core.report_status()
+        assert status["metadata_checkpoint_skipped_count"] == 0
+        assert (
+            0
+            < status["metadata_last_payload_bytes"]
+            <= status["metadata_payload_capacity_bytes"]
+        )
+
+        # The index no longer fits in one metadata copy, so the checkpoint is
+        # skipped. The status should show it, not only the log.
+        put(range(10, 500))
+        core.checkpoint_now()
+        status = core.report_status()
+        assert status["metadata_checkpoint_skipped_count"] == 1
+        assert (
+            status["metadata_last_payload_bytes"]
+            > status["metadata_payload_capacity_bytes"]
+        )
+    finally:
+        core.close()
+
+
+@requires_rust_raw_block_io
 def test_raw_block_core_periodic_checkpoint_runs_without_idle_gap(tmp_path):
     path = make_raw_block_file(tmp_path)
     # The device is never quiet for this long, as under steady traffic.
