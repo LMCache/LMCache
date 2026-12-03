@@ -220,7 +220,6 @@ def test_raw_block_forwards_setup_config_to_rust(monkeypatch):
 
     assert create_l2_adapter_from_registry(config) is adapter_factory.return_value
     assert adapter_factory.call_args.args[0] is connector.return_value
-    assert adapter_factory.call_args.kwargs["connector_owns_state"] is True
 
     passed = connector.call_args.kwargs
     assert json.loads(passed["setup_config"]) == {

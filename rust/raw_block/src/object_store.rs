@@ -1618,8 +1618,7 @@ impl RawBlockConnector {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn inventory(&self, py: Python<'_>) -> PyResult<(u64, Vec<(Py<PyAny>, usize)>)> {
+    fn initial_inventory<'py>(&self, py: Python<'py>) -> PyResult<(u64, Bound<'py, PyDict>)> {
         let backend = &self.running()?.backend;
         let (capacity, keys) = {
             let state = backend.state.lock().unwrap();
@@ -1628,11 +1627,10 @@ impl RawBlockConnector {
                 state.entries.keys().cloned().collect(),
             )
         };
-        let inventory = backend
-            .decode(py, keys)
-            .into_iter()
-            .map(|key| (key.unbind(), backend.config.slot_bytes))
-            .collect();
+        let inventory = PyDict::new(py);
+        for key in backend.decode(py, keys) {
+            inventory.set_item(key, backend.config.slot_bytes)?;
+        }
         Ok((capacity, inventory))
     }
 
