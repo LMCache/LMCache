@@ -811,13 +811,26 @@ Source: ``lmcache/v1/distributed/config.py``
      - ``default``
      - L2 prefetch policy.  Determines which adapter loads each key
        when multiple adapters have it.
-       The ``default`` policy picks the first adapter (lowest index) and
-       keeps prefetched keys in L1.
+       The ``default`` policy keeps prefetched keys in L1.
        The ``skip_l1`` policy uses the same load plan, but prefetched keys
        are temporary (deleted after the reader finishes);
        ``--enable-p2p-write`` selects it automatically.
        Choices: ``default``, ``skip_l1``.  ``retain`` is a deprecated alias
        of ``default``.
+   * - ``--l2-prefetch-source-priority``
+     - (unset)
+     - With the built-in policies, choose ``p2p_first`` to prefer peer L1 or
+       ``storage_first`` to prefer a non-peer backend when both hold a key.
+       Local L1 takes priority. If several local L1 managers hit, the lowest
+       manager index wins. Among adapters, the lowest index wins by default
+       and breaks ties within each source class. Leave this option unset for
+       external prefetch policies.
+
+       If the peer lookup misses, a storage hit can serve the key. If both
+       hit and the peer is selected, the controller releases the storage read
+       lock. A subsequent peer load failure counts as a miss for this prefetch
+       without a retry from storage. The stored copy remains available for a
+       later request.
    * - ``--l2-prefetch-inflight-watermark``
      - ``0.5``
      - Fraction of L1 capacity, in (0, 1], that in-flight prefetch

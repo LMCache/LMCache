@@ -264,7 +264,10 @@ class StorageManager:
                 ],
                 l2_adapters=list(self._l2_adapters.values()),
                 adapter_descriptors=list(self._adapter_descriptors.values()),
-                policy=create_prefetch_policy(config.prefetch_policy),
+                policy=create_prefetch_policy(
+                    config.prefetch_policy,
+                    source_priority=config.l2_prefetch_source_priority,
+                ),
                 inflight_watermark=config.prefetch_inflight_watermark,
             )
             self._prefetch_controller.start()

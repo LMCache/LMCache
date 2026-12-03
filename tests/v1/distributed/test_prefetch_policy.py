@@ -26,8 +26,14 @@ from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    L2PrefetchSourcePriority,
+)
+from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     BufferOnlyPrefetchPolicy,
     DefaultPrefetchPolicy,
@@ -185,6 +191,40 @@ def _assert_plan_contract(
 
 
 class TestDefaultPrefix:
+    @pytest.mark.parametrize(
+        ("priority", "peer_index", "fs_index", "expected_index"),
+        [
+            ("p2p_first", 1, 0, 1),
+            ("storage_first", 0, 1, 1),
+            (None, 1, 0, 0),
+            (None, 0, 1, 0),
+        ],
+    )
+    def test_peer_and_fs_hit_same_chunk(
+        self,
+        priority: L2PrefetchSourcePriority | None,
+        peer_index: int,
+        fs_index: int,
+        expected_index: int,
+    ) -> None:
+        """An explicit preference wins over index order on an overlapping hit."""
+        peer = P2PL2AdapterConfig("localhost:8500", "localhost:8501")
+        fs = FSL2AdapterConfig(base_path="/cache")
+        descriptors = {
+            peer_index: L2AdapterDescriptor(index=peer_index, config=peer),
+            fs_index: L2AdapterDescriptor(index=fs_index, config=fs),
+        }
+        hits = _state({peer_index: [_row(1, 0)], fs_index: [_row(1, 0)]})
+        policy = create_prefetch_policy("default", source_priority=priority)
+
+        plan = policy.plan_load(
+            [_group(1)], MapState(), hits, {}, descriptors, "prefix"
+        )
+
+        assert _snapshot(plan.l2_planned_keys, [peer_index, fs_index]) == {
+            expected_index: [[0]]
+        }
+
     def test_l1_hit_is_served_from_l1_not_l2(self) -> None:
         """A cell held by both tiers is planned from L1 only."""
         groups = [_group(4)]

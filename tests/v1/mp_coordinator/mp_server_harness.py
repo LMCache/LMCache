@@ -315,6 +315,7 @@ class MPServer:
         coordinator_url: The coordinator it registers and reports to.
         l2: Its L2 backends, in ``--l2-adapter`` order.
         l1_size_gb: Its L1 size.
+        extra_args: Additional server CLI options.
     """
 
     def __init__(
@@ -324,11 +325,13 @@ class MPServer:
         coordinator_url: str,
         l2: Sequence[L2Backend],
         l1_size_gb: float = L1_SIZE_GB,
+        extra_args: Sequence[str] = (),
     ) -> None:
         self.instance_id = instance_id
         self._l1_size_gb = l1_size_gb
         self._coordinator_url = coordinator_url
         self._l2 = tuple(l2)
+        self._extra_args = tuple(extra_args)
         self._rpc_port = _free_port()
         self._http_port = _free_port()
         self._workdir = workdir
@@ -454,7 +457,7 @@ class MPServer:
         ]
         for backend in self._l2:
             command += ["--l2-adapter", backend.to_flag()]
-        return command
+        return [*command, *self._extra_args]
 
     def _registered(self) -> bool:
         """Whether the coordinator lists the server."""
@@ -497,6 +500,7 @@ def running_server(
     instance_id: str,
     l2: Sequence[L2Backend],
     l1_size_gb: float = L1_SIZE_GB,
+    extra_args: Sequence[str] = (),
 ) -> Iterator[MPServer]:
     """Run one registered server for the duration of the block.
 
@@ -506,11 +510,12 @@ def running_server(
         instance_id: Its identity on the coordinator.
         l2: Its L2 backends; the node-local one first.
         l1_size_gb: Its L1 size.
+        extra_args: Additional server CLI options.
 
     Yields:
         The running server. Its trace is complete once the block exits.
     """
-    server = MPServer(instance_id, workdir, coordinator_url, l2, l1_size_gb)
+    server = MPServer(instance_id, workdir, coordinator_url, l2, l1_size_gb, extra_args)
     try:
         server.start()
         yield server
