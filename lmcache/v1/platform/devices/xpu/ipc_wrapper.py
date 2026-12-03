@@ -93,45 +93,6 @@ def is_xpu_handle_transfer_enabled() -> bool:
     )
 
 
-def _warn_if_ptrace_restricted() -> None:
-    """Warn when Yama will refuse the import and nothing has granted access.
-
-    Called only when :data:`ENV_MP_SERVER_PID` is unset. Reading the sysctl
-    cannot prove the import will fail -- the server may hold
-    ``CAP_SYS_PTRACE`` -- so this only warns, and surfaces it in the
-    worker's log where an operator looks first, rather than leaving a bare
-    ``EPERM`` in the server's log.
-    """
-    try:
-        with open("/proc/sys/kernel/yama/ptrace_scope") as handle:
-            scope = handle.read().strip()
-    except OSError:
-        # No Yama LSM compiled in; classic ptrace permissions apply.
-        return
-    if scope == "0":
-        return
-    if scope in ("2", "3"):
-        # PR_SET_PTRACER is ignored at these scopes, so do not advertise it.
-        logger.warning(
-            "Yama ptrace_scope=%s, which PR_SET_PTRACER cannot relax, so the "
-            "LMCache server will fail to import this worker's XPU handles. "
-            "Scope 2 requires the server to hold CAP_SYS_PTRACE; scope 3 "
-            "forbids ptrace outright. %s",
-            scope,
-            PIDFD_PRECONDITION_HINT,
-        )
-        return
-    logger.warning(
-        "Yama ptrace_scope=%s and %s is unset, so the LMCache server will "
-        "likely fail to import this worker's XPU handles with EPERM. Set "
-        "%s=<server pid>, or =any, or run the host with ptrace_scope=0. %s",
-        scope,
-        ENV_MP_SERVER_PID,
-        ENV_MP_SERVER_PID,
-        PIDFD_PRECONDITION_HINT,
-    )
-
-
 def grant_server_ptrace_access() -> None:
     """Nominate the LMCache server as this worker's permitted tracer.
 
@@ -140,12 +101,14 @@ def grant_server_ptrace_access() -> None:
     exporter. Under the default Yama ``ptrace_scope=1`` the exporting
     process must name its tracer through ``prctl(PR_SET_PTRACER, ...)``.
 
-    Reads the server's PID from :data:`ENV_MP_SERVER_PID`, which the
-    operator sets when starting an external standalone server. The literal
-    ``"any"`` maps to ``PR_SET_PTRACER_ANY`` for deployments where the PID
-    is not knowable; that is still far narrower than lowering the host-wide
-    ``ptrace_scope``. When the variable is unset this is a no-op, which is
-    correct under ``ptrace_scope=0``.
+    Level Zero drivers from NEO 25.35 already call
+    ``prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)`` when they create a
+    context, so with those drivers the worker is traceable by any
+    same-user process and this is optional. Reads the server's PID from
+    :data:`ENV_MP_SERVER_PID`: a PID narrows the driver's grant to that
+    server, and the literal ``"any"`` maps to ``PR_SET_PTRACER_ANY`` for
+    older drivers when the PID is not knowable. When the variable is unset
+    this is a no-op.
 
     Runs at most once per process and never raises: the grant is only one
     of several ways the precondition can be met, so a failure is logged and
@@ -159,7 +122,6 @@ def grant_server_ptrace_access() -> None:
 
     raw = os.environ.get(ENV_MP_SERVER_PID, "").strip()
     if not raw:
-        _warn_if_ptrace_restricted()
         return
 
     if raw.lower() == "any":

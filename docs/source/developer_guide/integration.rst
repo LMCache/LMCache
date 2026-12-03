@@ -94,21 +94,30 @@ SYCL IPC on Level Zero imports the worker's allocation with ``pidfd_getfd(2)``,
 which the kernel gates on ptrace access. Both processes must therefore run as
 the same user on one Linux host (5.6 or newer) in the same PID namespace.
 Under the default Yama ``ptrace_scope=1`` the worker must nominate the
-server as its permitted tracer. Start the standalone server first and pass its
-PID to vLLM; the worker then issues ``prctl(PR_SET_PTRACER, ...)`` before it
-exports any handle:
+server as its permitted tracer, because the server is never the worker's
+ancestor, not even when vLLM auto-starts it. Level Zero drivers from NEO
+25.35 do this themselves: when the vLLM XPU worker creates a context, the
+driver calls ``prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)``, so the LMCache
+server, external or auto-started, may call ``pidfd_getfd`` on the worker
+with no setting. ``PR_SET_PTRACER_ANY`` lets any process of the same user
+ptrace the worker, not only the LMCache server.
+
+To narrow that grant to the server alone, or on older drivers, start the
+standalone server first and pass its PID to vLLM; the worker then issues
+``prctl(PR_SET_PTRACER, <pid>)`` before it exports any handle, replacing the
+driver's grant:
 
 .. code-block:: bash
 
    lmcache_server ... &
    export LMCACHE_MP_SERVER_PID=$!
 
-Set ``LMCACHE_MP_SERVER_PID=any`` when the PID is not knowable. That maps to
-``PR_SET_PTRACER_ANY``, which still exposes only this worker, unlike lowering
-the host-wide ``ptrace_scope``. Leave the variable unset when the host already
-runs with ``ptrace_scope=0``, or when the server is auto-started by vLLM
-rather than externally. Two caveats: the PID is interpreted in the worker's
-PID namespace, and restarting the server invalidates the grant.
+On older drivers, set ``LMCACHE_MP_SERVER_PID=any`` when the PID is not
+knowable. That maps to ``PR_SET_PTRACER_ANY``, with the same exposure as
+above: any process of the same user may ptrace this worker. Unlike lowering
+the host-wide ``ptrace_scope``, other processes stay protected. Two caveats:
+the PID is interpreted in the worker's PID namespace, and restarting the
+server invalidates the grant.
 
 For the same reason ``isolated_ipc`` is not supported on XPU, and LMCache
 rejects that combination at registration time rather than failing later
