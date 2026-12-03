@@ -234,7 +234,6 @@ def test_raw_block_forwards_setup_config_to_rust(monkeypatch):
     assert passed.keys() == {
         "setup_config",
         "l1",
-        "gpu_count",
         "num_workers",
         "per_op_workers",
     }

@@ -147,9 +147,10 @@ and ``per_op_workers`` go at the top level.
   does not affect FDP placement. For example, ``batch:app-a`` and
   ``batch:app-b`` share the ``batch`` bucket: local rank 0 from both
   applications shares one placement identifier, local rank 1 shares another,
-  and so on. Each bucket can use at most the detected visible GPU count worth
-  of placement identifiers. Extra ranks, or buckets that cannot obtain an
-  identifier, store with no FDP directive.
+  and so on. Each bucket can use at most one placement identifier per device
+  visible to LMCache's active runtime. Extra ranks, or buckets that cannot
+  obtain an identifier, store with no FDP directive. If runtime detection
+  fails or reports no devices, rank placement uses no FDP directives.
 - Sharing placement identifiers within a bucket can be intentional because the
   available FDP placement-identifier pool is finite. Operators can assign the
   same prefix to applications with similar cache lifetimes, or use a distinct
