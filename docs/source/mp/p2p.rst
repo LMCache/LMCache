@@ -162,36 +162,14 @@ For Ascend device RoCE, use ``MC_TE_PROTOCOL=ascend`` and the configuration in
 HIXL on Ascend
 ~~~~~~~~~~~~~~
 
-Enable P2P with ``--p2p-advertise-url`` and select
-``--p2p-transfer-engine hixl``. This backend provides READ and WRITE
-transfers using CANN's official ``hixl`` and ``acl`` Python packages.
-Use CANN 9.2.0 or a later stable release that supplies these packages;
-see :doc:`/platform/devices/npu/p2p` for version details and environment
-checks. These packages are loaded when the HIXL context is created.
+Select the native Ascend HIXL backend with ``--p2p-transfer-engine hixl`` (requires
+CANN 9.2.0 or later with the official ``hixl`` and ``acl`` Python packages, and
+LMCache built with ``BUILD_WITH_ASCEND=1``). Set ``LMCACHE_HIXL_ENGINE_ID`` to a
+unique, reachable ``IP:port`` distinct from ``--p2p-advertise-url``, and use
+ordinary non-lazy ACL Host L1 memory (``--no-l1-use-lazy --shm-name ""``).
 
-Each MP server using this backend selects one logical NPU and registers
-its single local DRAM L1 buffer. Set ``LMCACHE_HIXL_ENGINE_ID`` to a unique,
-reachable ``IP:port`` for the native HIXL listener, separate from
-``--p2p-advertise-url``. ``LMCACHE_HIXL_DEVICE_ID`` selects the logical device
-within the process's visible devices and defaults to ``0``.
-
-The Ascend HIXL backend requires ordinary non-lazy DRAM L1 backed by
-ACL Host memory. Build LMCache with Ascend support so its
-``lmcache.npu_ops`` pinned allocator provides this allocation.
-
-Explicitly pass ``--no-l1-use-lazy``, leave ``--shm-name`` empty (the default),
-and keep hugepages disabled. When using ``--l1-manager`` JSON, set
-``"use_lazy": false`` on the local DRAM entry, with an empty ``shm_name``
-and ``use_hugepages`` disabled. Selecting ``hixl`` does not automatically
-change these allocation settings.
-
-The L1 allocation must remain alive until the transfer channel has closed.
-Stop local transfers and remote access before shutdown. Extra registered
-regions and direct NPU device memory transfers are not supported by this
-backend.
-
-See :doc:`/platform/devices/npu/p2p` for Ascend prerequisites, HIXL and
-Mooncake TE startup commands, transfer benchmarks, and remote-hit checks.
+See :doc:`/platform/devices/npu/p2p` for Ascend prerequisites, full environment
+variables, transfer benchmarks, and deployment commands.
 
 Running a multi-node deployment
 -------------------------------
