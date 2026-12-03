@@ -22,11 +22,6 @@ from __future__ import annotations
 # Third Party
 import torch
 
-# Resolved once: ``torch._C`` does not change after import.
-_CONSTRUCT_XPU_TENSOR = getattr(
-    torch._C, "_construct_XPU_Tensor_From_Storage_And_Metadata", None
-)
-
 
 def contiguous_row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     """Return element strides for a contiguous row-major tensor.
@@ -175,14 +170,17 @@ def construct_xpu_tensor_from_data_pointer(
     # same bits; passing the unsigned value raises TypeError.
     signed_pointer = pointer - (1 << 64) if pointer >= (1 << 63) else pointer
     storage = construct_storage(signed_pointer, resolved_device, storage_bytes)
-    if _CONSTRUCT_XPU_TENSOR is not None:
+    construct_tensor = getattr(
+        torch._C, "_construct_XPU_Tensor_From_Storage_And_Metadata", None
+    )
+    if construct_tensor is not None:
         metadata = {
             "size": tuple(int(size) for size in shape),
             "stride": tuple(int(step) for step in resolved_stride),
             "dtype": dtype,
             "storage_offset": int(storage_offset),
         }
-        return _CONSTRUCT_XPU_TENSOR(metadata, storage)
+        return construct_tensor(metadata, storage)
     tensor = torch.empty((), dtype=dtype, device=resolved_device)
     tensor.set_(
         storage,

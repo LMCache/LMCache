@@ -12,18 +12,42 @@ import torch
 # First Party
 from lmcache.v1.platform.devices.xpu import tensor_from_ptr
 
+# Torch's XPU metadata constructor; torch-xpu 2.14 does not provide it.
+XPU_TENSOR_CTOR = "_construct_XPU_Tensor_From_Storage_And_Metadata"
+
 
 def test_contiguous_strides() -> None:
     """The helper reports standard dense element strides."""
     assert tensor_from_ptr.contiguous_row_major_strides((2, 3, 4)) == (12, 4, 1)
 
 
-def test_storage_nbytes_covers_strided_view() -> None:
+def test_storage_spans_last_addressable_element(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The storage must span the last addressable element, not just the extent."""
+    sizes: list[int] = []
+
+    def construct_storage(ptr: int, device: object, nbytes: int) -> object:
+        sizes.append(nbytes)
+        return object()
+
+    monkeypatch.setattr(
+        torch._C,
+        "_construct_storage_from_data_pointer",
+        construct_storage,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch._C, XPU_TENSOR_CTOR, lambda metadata, storage: None, raising=False
+    )
+    for shape in ((2, 3), (0, 3), (3, 0)):
+        tensor_from_ptr.construct_xpu_tensor_from_data_pointer(
+            0xABCD, shape, torch.float32, "xpu:0", stride=(4, 1)
+        )
     # Rows are 4 elements apart but only 3 are read, so the last element sits
-    # at 1 * 4 + 2 = 6 -> 7 elements -> 28 bytes for float32.
-    assert tensor_from_ptr._storage_nbytes((2, 3), torch.float32, (4, 1), 0) == 28
-    assert tensor_from_ptr._storage_nbytes((0, 3), torch.float32, (4, 1), 0) == 0
+    # at 1 * 4 + 2 = 6 -> 7 elements -> 28 bytes for float32. An empty view
+    # addresses nothing, whichever dimension is zero.
+    assert sizes == [28, 0, 0]
 
 
 def test_constructs_non_owning_view_with_metadata(
@@ -53,7 +77,7 @@ def test_constructs_non_owning_view_with_metadata(
         raising=False,
     )
     monkeypatch.setattr(torch, "empty", fake_empty)
-    monkeypatch.setattr(tensor_from_ptr, "_CONSTRUCT_XPU_TENSOR", None)
+    monkeypatch.delattr(torch._C, XPU_TENSOR_CTOR, raising=False)
 
     result = tensor_from_ptr.construct_xpu_tensor_from_data_pointer(
         0xABCD,
@@ -103,7 +127,7 @@ def test_wraps_level_zero_pointer_above_int64_max(
         raising=False,
     )
     monkeypatch.setattr(torch, "empty", lambda *a, **k: FakeTensor())
-    monkeypatch.setattr(tensor_from_ptr, "_CONSTRUCT_XPU_TENSOR", None)
+    monkeypatch.delattr(torch._C, XPU_TENSOR_CTOR, raising=False)
 
     high_pointer = 0xFFFFE38F1C000000
     tensor_from_ptr.construct_xpu_tensor_from_data_pointer(
@@ -155,7 +179,7 @@ def test_prefers_xpu_constructor_when_available(
         construct_storage,
         raising=False,
     )
-    monkeypatch.setattr(tensor_from_ptr, "_CONSTRUCT_XPU_TENSOR", construct_tensor)
+    monkeypatch.setattr(torch._C, XPU_TENSOR_CTOR, construct_tensor, raising=False)
     monkeypatch.setattr(torch, "empty", fail_empty)
 
     high_pointer = 0xFFFFE38F1C000000
@@ -192,7 +216,7 @@ def test_prefers_xpu_constructor_when_available(
         pytest.param(
             "xpu_constructor",
             marks=pytest.mark.skipif(
-                tensor_from_ptr._CONSTRUCT_XPU_TENSOR is None,
+                not hasattr(torch._C, XPU_TENSOR_CTOR),
                 reason="torch lacks _construct_XPU_Tensor_From_Storage_And_Metadata",
             ),
         ),
@@ -207,7 +231,7 @@ def test_real_xpu_view_aliases_allocation(
     two's-complement wrap against the real torch binding.
     """
     if path == "set_fallback":
-        monkeypatch.setattr(tensor_from_ptr, "_CONSTRUCT_XPU_TENSOR", None)
+        monkeypatch.delattr(torch._C, XPU_TENSOR_CTOR, raising=False)
     base = torch.arange(16, dtype=torch.float32, device="xpu")
 
     view = tensor_from_ptr.construct_xpu_tensor_from_data_pointer(
@@ -266,13 +290,31 @@ def test_resolves_current_device_when_index_omitted(
     The storage and the tensor aliasing it must agree on the index, so
     ``xpu`` must not reach ``_construct_storage_from_data_pointer`` unindexed.
     """
+    devices: list[object] = []
+
+    def construct_storage(ptr: int, device: object, nbytes: int) -> object:
+        devices.append(device)
+        return object()
+
+    monkeypatch.setattr(
+        torch._C,
+        "_construct_storage_from_data_pointer",
+        construct_storage,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch._C, XPU_TENSOR_CTOR, lambda metadata, storage: None, raising=False
+    )
     monkeypatch.setattr(
         torch,
         "xpu",
         SimpleNamespace(is_available=lambda: True, current_device=lambda: 3),
     )
-    assert tensor_from_ptr._normalize_device("xpu") == torch.device("xpu", 3)
-    assert tensor_from_ptr._normalize_device(1) == torch.device("xpu", 1)
+    for device in ("xpu", 1):
+        tensor_from_ptr.construct_xpu_tensor_from_data_pointer(
+            0xABCD, (2,), torch.float32, device
+        )
+    assert devices == [torch.device("xpu", 3), torch.device("xpu", 1)]
 
 
 def test_rejects_invalid_pointer_dtype_and_device() -> None:
