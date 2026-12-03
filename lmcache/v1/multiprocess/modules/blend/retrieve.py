@@ -9,10 +9,12 @@ import time
 if TYPE_CHECKING:
     # Standard
     from collections import OrderedDict
+    import threading
     import weakref
 
     # First Party
     from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+    from lmcache.v1.multiprocess.modules.blend.lookup import SparseReadLocks
     from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
         LMCacheDrivenTransferModule,
     )
@@ -105,7 +107,9 @@ class RetrieveMixin:
 
     if TYPE_CHECKING:
         # State owned by BlendModule.__init__; declared so the mixin type-checks.
-        UNRETRIEVED_KEYS_EXTRA: str
+        _cb_unretrieved_locks: dict[str, SparseReadLocks]
+        _cb_sparse_owners: dict[str, dict[ObjectKey, int] | None]
+        _cb_jobs_lock: threading.Lock
         _ctx: "MPCacheServerContext"
         _event_bus: Any
         _transfer_module: "LMCacheDrivenTransferModule"
@@ -771,23 +775,11 @@ class RetrieveMixin:
                     f"/{len(cb_match_result)} match(es) beyond "
                     f"slot_bound={slot_bound}",
                 )
-        # L2 opt: take the lookup's obj_keys stash (once; later calls
-        # re-resolve). ``get``, not ``get_or_create``: a retrieve after
-        # session end must not recreate ownership state.
-        session = self._ctx.session_manager.get(key.request_id)
-        _stash = (
-            session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
-            if session is not None
-            else None
-        )
-        cached = _stash["per_hash"] if _stash else None
-        l1_owners = (
-            _stash.get("l1_owners")
-            if _stash
-            else session.extras.get("cb.sparse_l1_owners")
-            if session
-            else None
-        )
+        # Take once; owners remain available to later TP ranks and retrieves.
+        with self._cb_jobs_lock:
+            _stash = self._cb_unretrieved_locks.pop(key.request_id, None)
+            l1_owners = self._cb_sparse_owners.get(key.request_id)
+        cached = _stash.per_hash if _stash else None
         # One key per (hash, read group), chunk-major; the stash holds every
         # rank's keys only so the unretrieved ones can be released below.
         all_obj_keys = _cb_chunk_major_object_keys(

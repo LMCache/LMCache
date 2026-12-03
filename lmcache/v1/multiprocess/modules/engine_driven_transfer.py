@@ -614,8 +614,6 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             group_keys=group_keys,
             skipped_chunks=skipped_chunks,
         )
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        session.extras["store_start_time"] = time.perf_counter()
         self._start_transfer(
             key,
             instance_id,
@@ -663,8 +661,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
         last_page = chunk_count == 0
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        st = None
+        elapsed = None
         result = False
         try:
             chunk_range = self._page_range(
@@ -681,18 +678,17 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
         finally:
             if last_page or not result:
-                st = session.extras.pop("store_start_time", None)
-                self._finish_transfer(
+                elapsed = self._finish_transfer(
                     key, instance_id, EventType.MP_STORE_START, result
                 )
-        if last_page and st is not None and result:
+        if last_page and elapsed is not None and result:
             num_tokens = (
                 len(self._resolve_single_group_obj_keys(key)) * entry.chunk_size
             )
             logger.info(
                 "Stored %d tokens in %.3f seconds",
                 num_tokens,
-                time.perf_counter() - st,
+                elapsed,
             )
         return result
 
@@ -806,18 +802,15 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     key, instance_id, chunk_start, end, window_keys, window_firsts
                 )
             raise
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        if chunk_start == 0:
-            session.extras["retrieve_start_time"] = time.perf_counter()
-            if response.success:
-                self._start_transfer(
-                    key,
-                    instance_id,
-                    entry,
-                    EventType.MP_RETRIEVE_START,
-                    response.context,
-                    window_keys,
-                )
+        if chunk_start == 0 and response.success:
+            self._start_transfer(
+                key,
+                instance_id,
+                entry,
+                EventType.MP_RETRIEVE_START,
+                response.context,
+                window_keys,
+            )
         if whole:
             return response
         if not (response.success and response.data):
@@ -903,8 +896,6 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             Whether the transfer is recorded as successful.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        st = session.extras.pop("retrieve_start_time", None)
         with self._lock:
             unread = self._unread_retrieve_pages.pop(
                 (instance_id, key.request_id, key), None
@@ -916,15 +907,17 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             result = strategy.commit_retrieve(key=key, instance_id=instance_id)
             result = result and unread is None and not failed
         finally:
-            self._finish_transfer(key, instance_id, EventType.MP_RETRIEVE_START, result)
-        if st is not None:
+            elapsed = self._finish_transfer(
+                key, instance_id, EventType.MP_RETRIEVE_START, result
+            )
+        if elapsed is not None:
             num_tokens = (
                 len(self._resolve_single_group_obj_keys(key)) * entry.chunk_size
             )
             logger.info(
                 "Retrieved %d tokens in %.3f seconds",
                 num_tokens,
-                time.perf_counter() - st,
+                elapsed,
             )
         return result
 
@@ -1027,14 +1020,16 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         instance_id: int,
         start_type: EventType,
         success: bool,
-    ) -> None:
-        """Finish a prepared transfer, including failed commits."""
+    ) -> float | None:
+        """Finish a prepared transfer and return its elapsed seconds, if pending."""
         with self._lock:
             pending = self._pending_transfers.pop(
                 (start_type, instance_id, key.request_id, key), None
             )
         if pending is not None:
             self._publish_transfer_end(pending[0], success)
+            return time.monotonic() - pending[1]
+        return None
 
     def _publish_transfer_end(self, start: Event, success: bool) -> None:
         """Close a transfer; failed or abandoned transfers report zero volume."""

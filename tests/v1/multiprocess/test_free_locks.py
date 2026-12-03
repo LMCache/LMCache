@@ -24,6 +24,7 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
 )
 from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.multiprocess.lookup_ledger import LookupLockLedger
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.transport.rpc import get_rpc_spec
@@ -150,10 +151,11 @@ def _make_free_locks_ctx(
     ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
         shard_replication_desc
     )
-    session = ctx.session_manager.get_or_create.return_value
-    session.prefetch_hit_chunks = hit_chunks
-    session.prefetch_locked_gids = tuple(locked_gids)
-    session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
+    ctx.lookup_ledger = LookupLockLedger()
+    ctx.lookup_ledger.begin_lookup(_free_locks_key(1024, start=lookup_start, end=1024))
+    ctx.lookup_ledger.record_prefetch_result(
+        "req-sw", hit_chunks, tuple(locked_gids), {}
+    )
     return ctx
 
 
@@ -169,6 +171,8 @@ def test_server_free_lookup_locks_calls_finish_read_prefetched():
 
     # Build a key
     key = create_cache_key(0).no_worker_id_version()
+    ctx.lookup_ledger.begin_lookup(key)
+    ctx.lookup_ledger.record_prefetch_result(key.request_id, 1, (0,), {})
 
     sentinel_obj_keys = [MagicMock()]
     with patch(
@@ -336,11 +340,6 @@ def test_server_free_lookup_locks_without_result_releases_nothing():
 def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
-    session = ctx.session_manager.get_or_create.return_value
-    session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
-        setattr(session, "prefetch_hit_chunks", hit),
-        setattr(session, "prefetch_locked_gids", gids),
-    )
     owners = {"owner-map": 1}
     ctx.get_read_owners.return_value = owners
     ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
@@ -365,7 +364,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    session.record_prefetch_result.assert_called_once_with(2, (0,), owners)
+    assert ctx.lookup_ledger.lock_state("req-sw").owners == owners
     assert "req-sw" not in module._prefetch_jobs
     ctx.event_bus.publish.assert_called_once()
     assert (
@@ -403,9 +402,7 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
 
     ctx.storage_manager.finish_read_prefetched.assert_not_called()
     assert "req-sw" in module._prefetch_jobs
-    (
-        ctx.session_manager.get_or_create.return_value.record_prefetch_result
-    ).assert_not_called()
+    assert ctx.lookup_ledger.lock_state("req-sw").hit_chunks == -1
 
 
 def test_server_free_lookup_locks_no_matching_chunks():

@@ -63,6 +63,15 @@ _PrefixLegSubmit = tuple[
 
 
 @dataclass
+class SparseReadLocks:
+    """Sparse lookup reservation across TP ranks, with retained L1 owners."""
+
+    key: IPCCacheServerKey
+    per_hash: dict[bytes, list[ObjectKey]]
+    owners: dict[ObjectKey, int] | None
+
+
+@dataclass
 class _CBUnifiedJob:
     """Per-request poll state for non-blocking cb_unified_lookup.
 
@@ -104,8 +113,9 @@ class LookupMixin:
 
     if TYPE_CHECKING:
         # State owned by BlendModule.__init__ and the sibling mixins.
-        UNRETRIEVED_KEYS_EXTRA: str
-        CACHED_CHUNKS_EXTRA: str
+        _cb_unretrieved_locks: dict[str, SparseReadLocks]
+        _cb_sparse_owners: dict[str, dict[ObjectKey, int] | None]
+        _cb_cached_chunks: dict[str, set[int]]
         _ctx: "MPCacheServerContext"
         _event_bus: Any
         _cb_jobs: dict[str, "_CBUnifiedJob"]
@@ -354,23 +364,22 @@ class LookupMixin:
                 for r in found_cb_match_result
                 if r.hash in per_hash_obj_keys
             }
-            session = self._ctx.session_manager.get_or_create(key.request_id)
-            # A repeat lookup replaces the stash; release the superseded
-            # reservation first or its locks leak.
-            prev = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
+            self._ctx.session_manager.get_or_create(key.request_id)
+            # A repeated lookup must release the superseded reservation;
+            # otherwise only the replacement can be reached at session end.
+            with self._cb_jobs_lock:
+                prev = self._cb_unretrieved_locks.get(key.request_id)
+                self._cb_unretrieved_locks[key.request_id] = SparseReadLocks(
+                    key, cache_entry, l1_owners
+                )
+                self._cb_sparse_owners[key.request_id] = l1_owners
             if prev:
                 finish_lookup_read(
                     self._ctx,
-                    key,
-                    [k for ks in prev["per_hash"].values() for k in ks],
-                    prev.get("l1_owners"),
+                    prev.key,
+                    [k for ks in prev.per_hash.values() for k in ks],
+                    prev.owners,
                 )
-            session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
-                "key": key,
-                "per_hash": cache_entry,
-                "l1_owners": l1_owners,
-            }
-            session.extras["cb.sparse_l1_owners"] = l1_owners
 
         return found_cb_match_result
 
@@ -456,7 +465,7 @@ class LookupMixin:
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
         session = self._ctx.session_manager.get_or_create(rid)
         session.update_from_key(key)
-        session.begin_lookup(key)
+        self._ctx.lookup_ledger.begin_lookup(key)
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
             external_request_id=rid,
@@ -507,8 +516,9 @@ class LookupMixin:
             leading, retained = 0, ([] if segmented else None)
         # Publish the lock model so free_lookup_locks releases exactly what
         # this leg locked.
-        session = self._ctx.session_manager.get_or_create(rid)
-        session.record_prefetch_result(leading, job.prefix_lock_gids, owners)
+        self._ctx.lookup_ledger.record_prefetch_result(
+            rid, leading, job.prefix_lock_gids, owners
+        )
         self._event_bus.publish(
             Event(
                 event_type=EventType.CB_PREFIX_LOOKUP_END,
@@ -802,10 +812,10 @@ class LookupMixin:
         if getattr(self, "_dedup_content_kv", False) and (found or segmented_tail):
             # Chunk indices whose tokens are all already cached (verified
             # loadable by the sparse/segmented legs); the store skips them.
-            session = self._ctx.session_manager.get_or_create(rid)
-            session.extras[self.CACHED_CHUNKS_EXTRA] = covered_chunks(
-                found + segmented_tail, chunk_size
-            )
+            self._ctx.session_manager.get_or_create(rid)
+            cached_chunks = covered_chunks(found + segmented_tail, chunk_size)
+            with self._cb_jobs_lock:
+                self._cb_cached_chunks[rid] = cached_chunks
         return CBUnifiedLookupResult(
             prefix_coverage_tokens=prefix_tokens,
             non_prefix_segments=found,

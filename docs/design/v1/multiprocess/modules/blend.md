@@ -69,7 +69,7 @@ covers, `request_id` (session tracking), and `worker_id` (TP rank).
   `(old_st, old_ed, cur_st, cur_ed, hash)`) — already sparse-prefetched,
   so the retrieve set equals this set. A chunk repeated in the prompt yields
   one segment per non-overlapping occurrence, so segments may share a `hash`.
-- Side effects: sparse read locks taken and stashed on the session for the
+- Side effects: sparse read locks taken and stashed on the module for the
   retrieve.
 
 **`cb_retrieve_pre_computed(key, matches, gpu_block_ids, instance_id,
@@ -146,8 +146,10 @@ A chunk missing **any** rank's or **any** read group's key is dropped whole
 and takes a stale strike (evicted from the matcher at the strike threshold;
 see [Fingerprint eviction](#fingerprint-eviction));
 the rest of the request proceeds. The found set's object keys are stashed in
-`Session.extras` for the retrieve; whatever no retrieve consumes is released
-by the session-destroy listener.
+`BlendModule` for the retrieve; whatever no retrieve consumes is released
+by the session-destroy listener. Retained L1 owners stay available to later TP
+ranks after the first retrieve takes the reservation. Content-dedup coverage
+lives in the same feature state and is removed on session destruction.
 
 ## Fingerprint eviction
 
