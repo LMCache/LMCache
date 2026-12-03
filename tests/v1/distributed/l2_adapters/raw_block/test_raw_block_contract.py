@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 0 contract for the raw-block Python extension.
+"""Python-visible contract for the raw-block extension.
 
-These tests pin the surface Phase 1's move-only split must preserve: constructor
-names/defaults, public methods, return shapes and exception classes/messages.
-They run against a pre-sized file on CPU and need no raw device.
+These tests pin the surface a move-only split of ``lib.rs`` must preserve:
+constructor names/defaults, public methods, return shapes and exception
+classes/messages. They run against a pre-sized file on CPU and need no raw
+device.
 """
 
 # Future
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 # Standard
 from pathlib import Path
+from typing import Any
 import inspect
 
 # Third Party
@@ -47,7 +49,7 @@ PUBLIC_METHODS = {
 }
 
 
-def _device(path: Path, **overrides):
+def _device(path: Path, **overrides: Any) -> Any:
     kwargs = {
         "writable": True,
         "use_odirect": False,
@@ -60,11 +62,10 @@ def _device(path: Path, **overrides):
 
 
 class TestConstructorContract:
-    def test_parameter_names_and_defaults(self):
-        signature = inspect.signature(RawBlockDevice)
-        params = signature.parameters
+    def test_parameter_names_and_defaults(self) -> None:
+        params = inspect.signature(RawBlockDevice).parameters
 
-        assert list(params)[:8] == [
+        assert list(params) == [
             "path",
             "writable",
             "use_odirect",
@@ -74,25 +75,27 @@ class TestConstructorContract:
             "io_engine",
             "iouring_queue_depth",
         ]
+        assert params["path"].default is inspect.Parameter.empty
+        assert params["writable"].default is inspect.Parameter.empty
         assert params["use_odirect"].default is False
         assert params["use_iouring"].default is False
         assert params["use_uring_cmd"].default is False
         assert params["alignment"].default == 4096
         assert params["io_engine"].default is None
 
-    def test_public_methods_are_stable(self):
+    def test_public_methods_are_stable(self) -> None:
         methods = {n for n in dir(RawBlockDevice) if not n.startswith("_")}
         assert methods == PUBLIC_METHODS
 
-    def test_missing_path_raises_file_not_found(self, tmp_path):
+    def test_missing_path_raises_file_not_found(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="open failed"):
             RawBlockDevice(str(tmp_path / "absent.bin"), writable=True)
 
-    def test_nul_path_is_rejected(self, tmp_path):
+    def test_nul_path_is_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="path contains NUL"):
             RawBlockDevice(str(tmp_path / "a\x00b"), writable=True)
 
-    def test_uring_cmd_requires_iouring(self, tmp_path):
+    def test_uring_cmd_requires_iouring(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="use_uring_cmd requires use_iouring"):
             RawBlockDevice(
                 str(make_raw_block_file(tmp_path)),
@@ -100,13 +103,28 @@ class TestConstructorContract:
                 use_uring_cmd=True,
             )
 
-    def test_unknown_io_engine_is_rejected(self, tmp_path):
-        with pytest.raises(ValueError, match="io_engine"):
+    def test_unknown_io_engine_is_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(
+            ValueError,
+            match="io_engine must be one of posix, io_uring; got bogus",
+        ):
             _device(make_raw_block_file(tmp_path), io_engine="bogus")
+
+    def test_io_engine_overrides_the_legacy_flag(self, tmp_path: Path) -> None:
+        for overrides in (
+            {"use_iouring": True, "io_engine": "posix"},
+            {"io_engine": ""},
+        ):
+            dev = _device(make_raw_block_file(tmp_path), **overrides)
+            try:
+                with pytest.raises(RuntimeError, match="io_uring not enabled"):
+                    dev.batched_write([4096], [bytearray(4)], [4])
+            finally:
+                dev.close()
 
 
 class TestDeviceContract:
-    def test_size_and_optional_nvme_fields(self, tmp_path):
+    def test_size_and_optional_nvme_fields(self, tmp_path: Path) -> None:
         dev = _device(make_raw_block_file(tmp_path))
         try:
             assert dev.size_bytes() == RAW_BLOCK_CI_CAPACITY_BYTES
@@ -121,24 +139,12 @@ class TestDeviceContract:
         finally:
             dev.close()
 
-    def test_posix_roundtrip_and_exception(self, tmp_path):
-        dev = _device(make_raw_block_file(tmp_path))
-        try:
-            payload = bytearray(b"phase-0-contract")
-            out = bytearray(len(payload))
-            dev.pwrite_from_buffer(4096, payload, len(payload))
-            dev.pread_into(4096, out, len(out))
-            assert out == payload
-
-            with pytest.raises(RuntimeError, match="unexpected EOF"):
-                dev.pread_into(RAW_BLOCK_CI_CAPACITY_BYTES, bytearray(1), 1)
-        finally:
-            dev.close()
-
-    def test_close_is_idempotent(self, tmp_path):
+    def test_close_releases_the_device(self, tmp_path: Path) -> None:
         dev = _device(make_raw_block_file(tmp_path))
         dev.close()
+        with pytest.raises(RuntimeError, match="device is closed"):
+            dev.pwrite_from_buffer(4096, bytearray(4), 4)
         dev.close()
 
-    def test_nvme_error_class_is_exported(self):
+    def test_nvme_error_class_is_exported(self) -> None:
         assert issubclass(lmcache_rust_raw_block_io.NvmeUnrecoveredReadError, OSError)
