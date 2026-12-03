@@ -272,3 +272,21 @@ def test_protocol_signatures_match_default_backend():
     for name in proto_methods:
         assert callable(getattr(DefaultEventIPCBackend, name))
         assert inspect.signature(getattr(DefaultEventIPCBackend, name)) is not None
+
+
+def test_default_backend_eviction_calls_hook() -> None:
+    """Aged-out events are handed to the eviction hook, in FIFO order."""
+    backend = DefaultEventIPCBackend(
+        event_module=_FakeEventModule(),
+        device_type="fake",
+        exported_event_ring_size=2,
+    )
+    evicted: list[object] = []
+    backend._on_event_evicted = evicted.append  # type: ignore[method-assign]
+
+    events = [backend.create_event(_Device("fake")) for _ in range(3)]
+    for event in events:
+        backend.export_event(event, _Device("fake"))
+
+    assert evicted == events[:1]
+    assert list(backend._exported_events) == events[1:]
