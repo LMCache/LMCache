@@ -322,6 +322,18 @@ def is_windowed_group(group: Any) -> bool:
     )
 
 
+def is_non_align_mamba_group(group: Any) -> bool:
+    """Return whether the group holds Mamba layers outside align mode.
+
+    Such a group gets no boundary-state snapshots from vLLM: its state at any
+    token count is the running block in the block table.
+    """
+    return any(
+        _is_mamba_spec(spec) and group_mamba_cache_mode(group, spec) != "align"
+        for spec in group_specs(group)
+    )
+
+
 def tokens_per_group_block(group: Any, dcp_size: int) -> int:
     """Return the global tokens one block id of the group covers (see
     :func:`get_tokens_per_block`)."""

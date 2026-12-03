@@ -68,6 +68,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     group_prefix_replay_tokens,
     group_specs,
     is_align_mode_mamba_group,
+    is_non_align_mamba_group,
     is_per_request_state_group,
     is_scratch_group,
     is_windowed_group,
@@ -636,6 +637,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # vLLM's num_hash_lookahead_tokens under lazy offload; 0 otherwise, since
     # eager stores read no vLLM block hashes.
     _num_hash_lookahead_tokens: int = 0
+    # Draft tokens per step; 0 when speculative decoding is off.
+    _num_speculative_tokens: int = 0
 
     def __init__(
         self,
@@ -710,15 +713,25 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
         spec_config = getattr(vllm_config, "speculative_config", None)
+        self._num_speculative_tokens = (
+            spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
+        )
         if (
             self._save_unfull_chunk
-            and spec_config is not None
-            and (spec_config.num_speculative_tokens or 0) > 0
+            and self._num_speculative_tokens > 0
+            and kv_cache_config is not None
+            and any(
+                is_non_align_mamba_group(group)
+                for group in kv_cache_config.kv_cache_groups
+            )
         ):
-            # Draft rows sit past the prompt end in relocated Mamba blocks,
-            # so the state at the prompt end is not isolated.
+            # Draft tokens are written past the prompt end, so attention rows
+            # and align-mode boundary-state snapshots of an unfull chunk stay
+            # intact. Other Mamba modes have no snapshot: a tail would read
+            # the running state block, which draft tokens advance.
             raise ValueError(
-                "lmcache.mp.save_unfull_chunk does not support speculative decoding"
+                "lmcache.mp.save_unfull_chunk supports speculative decoding "
+                "only for attention models and align-mode Mamba hybrids"
             )
         if (
             self._save_unfull_chunk
@@ -903,11 +916,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # Align-mode Mamba keeps one speculative block per draft token at
             # the tail of a request's block list.
-            spec_config = getattr(vllm_config, "speculative_config", None)
             self._mamba_relocation_window = (
-                spec_config.num_speculative_tokens or 0
-                if mamba_cache_mode == "align" and spec_config is not None
-                else 0
+                self._num_speculative_tokens if mamba_cache_mode == "align" else 0
             )
 
             # GPU block pool reference
@@ -2400,6 +2410,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._unfull_chunk_grid,
             boundary_state_blocks,
             self._boundary_state_groups,
+            num_speculative_tokens=self._num_speculative_tokens,
         ):
             if pool is not None and boundary_state_block_ids:
                 pool.touch(
