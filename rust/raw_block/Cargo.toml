@@ -18,3 +18,4 @@ extension-module = ["pyo3/extension-module"]
 pyo3 = "0.24"
 libc = "0.2"
 io-uring = "0.7"
+crc32fast = "1.4"
