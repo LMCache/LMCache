@@ -81,15 +81,19 @@ class XpuDeviceSpec(DeviceSpec):
 
     @property
     def event_ipc_backend(self) -> "EventIPCBackend":
-        """Return the torch XPU event IPC backend."""
+        """Return the default event IPC backend bound to ``torch.xpu``."""
         backend = self._event_backend_cache
         if backend is None:
-            # First Party
-            from lmcache.v1.platform.devices.xpu.event_ipc import (
-                XpuEventIPCBackend,
-            )
+            # Third Party
+            import torch
 
-            backend = XpuEventIPCBackend()
+            # First Party
+            from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+
+            backend = DefaultEventIPCBackend(
+                event_module=torch.xpu,
+                device_type=self.device_type,
+            )
             self._event_backend_cache = backend
         return backend
 
