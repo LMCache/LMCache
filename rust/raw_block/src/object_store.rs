@@ -6,7 +6,7 @@ use super::RawBlockDevice;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -97,6 +97,7 @@ struct Checkpoint {
 }
 
 #[derive(Deserialize)]
+#[serde(default)]
 struct Config {
     device_path: String,
     capacity_bytes: u64,
@@ -108,7 +109,10 @@ struct Config {
     meta_version: u32,
     use_odirect: bool,
     use_uring_cmd: bool,
+    #[serde(deserialize_with = "optional_string")]
     io_engine: String,
+    use_iouring: Option<bool>,
+    use_uring: Option<bool>,
     iouring_queue_depth: usize,
     max_data_transfer_size: i64,
     enable_zero_copy: bool,
@@ -119,12 +123,237 @@ struct Config {
     meta_verify_on_load: bool,
     fdp_enabled: bool,
     fdp_placement_ids: Option<Vec<i32>>,
+    #[serde(deserialize_with = "optional_string")]
     fdp_data_placement_policy: String,
+    #[serde(deserialize_with = "optional_string")]
     fdp_slot_reuse_policy: String,
     meta_checkpoint_placement_id: Option<i32>,
     num_store_workers: usize,
     num_lookup_workers: usize,
     num_load_workers: usize,
+}
+
+fn optional_string<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(input)?.unwrap_or_default())
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device_path: String::new(),
+            capacity_bytes: 0,
+            block_align: 4096,
+            header_bytes: 4096,
+            slot_bytes: 0,
+            meta_total_bytes: 256 * 1024 * 1024,
+            meta_magic: "LMCIDX01".to_owned(),
+            meta_version: 1,
+            use_odirect: true,
+            use_uring_cmd: false,
+            io_engine: String::new(),
+            use_iouring: None,
+            use_uring: None,
+            iouring_queue_depth: 256,
+            max_data_transfer_size: 0,
+            enable_zero_copy: true,
+            meta_checkpoint_interval_sec: 60,
+            meta_idle_quiet_ms: 100,
+            meta_enable_periodic: true,
+            load_checkpoint_on_init: true,
+            meta_verify_on_load: true,
+            fdp_enabled: false,
+            fdp_placement_ids: None,
+            fdp_data_placement_policy: String::new(),
+            fdp_slot_reuse_policy: String::new(),
+            meta_checkpoint_placement_id: None,
+            num_store_workers: 2,
+            num_lookup_workers: 1,
+            num_load_workers: 4,
+        }
+    }
+}
+
+impl Config {
+    fn parse(input: &str) -> PyResult<Self> {
+        let setup: Value = serde_json::from_str(input)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if setup.get("per_tp_device_paths").is_some() {
+            return Err(PyValueError::new_err(
+                "per_tp_device_paths is not supported in MP raw_block mode",
+            ));
+        }
+        let mut cfg: Self = serde_json::from_value(setup)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if cfg.device_path.is_empty() {
+            return Err(PyValueError::new_err(
+                "device_path must be a non-empty string",
+            ));
+        }
+        let align = cfg.block_align;
+        if !align.is_power_of_two() || align < 32 {
+            return Err(PyValueError::new_err(
+                "block_align must be a power of two >= 32",
+            ));
+        }
+        if cfg.slot_bytes <= cfg.header_bytes || !cfg.slot_bytes.is_multiple_of(align) {
+            return Err(PyValueError::new_err(
+                "slot_bytes must exceed header_bytes and be a multiple of block_align",
+            ));
+        }
+        if cfg.header_bytes < SLOT_HEADER_LEN || !cfg.header_bytes.is_multiple_of(align) {
+            return Err(PyValueError::new_err(
+                "invalid header_bytes for block_align",
+            ));
+        }
+        if !cfg.meta_total_bytes.is_multiple_of(align as u64) {
+            return Err(PyValueError::new_err(
+                "meta_total_bytes must be a multiple of block_align",
+            ));
+        }
+        if cfg.capacity_bytes > 0 && cfg.capacity_bytes <= cfg.meta_total_bytes {
+            return Err(PyValueError::new_err(
+                "capacity_bytes must leave space for at least one slot",
+            ));
+        }
+        if cfg.iouring_queue_depth == 0 {
+            return Err(PyValueError::new_err("iouring_queue_depth must be > 0"));
+        }
+
+        if cfg.io_engine.is_empty() {
+            cfg.io_engine = if cfg.use_iouring == Some(true) || cfg.use_uring == Some(true) {
+                "io_uring"
+            } else {
+                "posix"
+            }
+            .to_owned();
+        }
+        cfg.io_engine.make_ascii_lowercase();
+        match cfg.io_engine.as_str() {
+            "io_uring" => {}
+            "posix" if !cfg.use_uring_cmd => {}
+            "posix" => {
+                return Err(PyValueError::new_err(
+                    "use_uring_cmd requires io_uring io_engine",
+                ))
+            }
+            _ => return Err(PyValueError::new_err("io_engine must be posix or io_uring")),
+        }
+
+        cfg.validate_placement()?;
+        Ok(cfg)
+    }
+
+    fn validate_placement(&mut self) -> PyResult<()> {
+        if self.fdp_enabled && !self.use_uring_cmd {
+            return Err(PyValueError::new_err(
+                "fdp_enabled requires use_uring_cmd=true",
+            ));
+        }
+        if let Some(id) = self.meta_checkpoint_placement_id {
+            if !self.use_uring_cmd {
+                return Err(PyValueError::new_err(
+                    "meta_checkpoint_placement_id requires use_uring_cmd=true",
+                ));
+            }
+            if !(1..=u16::MAX as i32).contains(&id) {
+                return Err(PyValueError::new_err(
+                    "meta_checkpoint_placement_id must be a non-zero 16-bit identifier",
+                ));
+            }
+        }
+        if self.fdp_enabled {
+            if let Some(ids) = &self.fdp_placement_ids {
+                let unique: HashSet<_> = ids.iter().copied().collect();
+                if ids.is_empty() || ids.iter().any(|id| !(1..=u16::MAX as i32).contains(id)) {
+                    return Err(PyValueError::new_err(
+                        "fdp_placement_ids must contain non-zero 16-bit identifiers",
+                    ));
+                }
+                if unique.len() != ids.len() {
+                    return Err(PyValueError::new_err(
+                        "fdp_placement_ids must not contain duplicates",
+                    ));
+                }
+                if self
+                    .meta_checkpoint_placement_id
+                    .is_some_and(|id| unique.contains(&id))
+                {
+                    return Err(PyValueError::new_err(
+                        "meta_checkpoint_placement_id must not overlap with fdp_placement_ids",
+                    ));
+                }
+            }
+        } else {
+            self.fdp_placement_ids = None;
+        }
+
+        for (value, field, default, allowed) in [
+            (
+                &mut self.fdp_data_placement_policy,
+                "fdp_data_placement_policy",
+                "cache_salt_prefix",
+                &["none", "cache_salt_prefix", "cache_salt_rank"][..],
+            ),
+            (
+                &mut self.fdp_slot_reuse_policy,
+                "fdp_slot_reuse_policy",
+                "pid_affinity",
+                &["none", "pid_affinity"][..],
+            ),
+        ] {
+            if value.is_empty() {
+                *value = if self.fdp_enabled { default } else { "none" }.to_owned();
+            }
+            value.make_ascii_lowercase();
+            if !allowed.contains(&value.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "{field} must be one of: {}",
+                    allowed.join(", ")
+                )));
+            }
+            if value != "none" && !self.fdp_enabled {
+                return Err(PyValueError::new_err(format!(
+                    "{field} requires fdp_enabled=true"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_counts(
+        &self,
+        num_workers: Option<usize>,
+        per_op_workers: &HashMap<String, usize>,
+    ) -> PyResult<[usize; 4]> {
+        let mut lanes = [
+            self.num_store_workers,
+            self.num_lookup_workers,
+            self.num_load_workers,
+            1,
+        ];
+        let names = ["store", "lookup", "retrieve", "delete"];
+        if let Some(unknown) = per_op_workers
+            .keys()
+            .find(|key| !names.contains(&key.as_str()))
+        {
+            return Err(PyValueError::new_err(format!(
+                "unknown per_op_workers lane: {unknown}"
+            )));
+        }
+        for (count, lane) in lanes.iter_mut().zip(names) {
+            *count = per_op_workers
+                .get(lane)
+                .copied()
+                .or(num_workers)
+                .unwrap_or(*count);
+            if *count == 0 {
+                return Err(PyValueError::new_err(format!(
+                    "{lane} worker count must be > 0"
+                )));
+            }
+        }
+        Ok(lanes)
+    }
 }
 
 struct Change {
@@ -1109,35 +1338,28 @@ impl RawBlockConnector {
 #[pymethods]
 impl RawBlockConnector {
     #[new]
-    #[pyo3(signature = (config, encode_key, decode_key, l1_region=None, gpu_count=0))]
+    #[pyo3(signature = (setup_config, encode_key, decode_key, l1=None, gpu_count=None,
+                        num_workers=None, per_op_workers=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
-        config: &str,
+        setup_config: &str,
         encode_key: Py<PyAny>,
         decode_key: Py<PyAny>,
-        l1_region: Option<(usize, usize)>,
-        gpu_count: usize,
+        l1: Option<(usize, usize, usize)>,
+        gpu_count: Option<&Bound<'_, PyAny>>,
+        num_workers: Option<usize>,
+        per_op_workers: Option<HashMap<String, usize>>,
     ) -> PyResult<Self> {
-        let cfg: Config =
-            serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let cfg = Config::parse(setup_config)?;
+        let worker_counts = cfg.worker_counts(num_workers, &per_op_workers.unwrap_or_default())?;
         let align = cfg.block_align;
         let meta_len = cfg.meta_total_bytes;
-        if !align.is_power_of_two()
-            || align < 32
-            || cfg.slot_bytes <= cfg.header_bytes
-            || cfg.header_bytes < SLOT_HEADER_LEN
-            || !cfg.slot_bytes.is_multiple_of(align)
-            || !cfg.header_bytes.is_multiple_of(align)
-            || !meta_len.is_multiple_of(align as u64)
-            || [
-                cfg.num_store_workers,
-                cfg.num_lookup_workers,
-                cfg.num_load_workers,
-            ]
-            .contains(&0)
+        if (cfg.use_odirect || cfg.use_uring_cmd)
+            && l1.is_some_and(|(_, _, l1_align)| l1_align < align)
         {
             return Err(PyValueError::new_err(
-                "invalid RawBlock geometry or worker count",
+                "raw_block requires l1_align_bytes >= block_align for direct I/O",
             ));
         }
         let device = RawBlockDevice::new_internal(
@@ -1183,13 +1405,15 @@ impl RawBlockConnector {
             ));
         }
         if device.use_iouring && cfg.enable_zero_copy {
-            if let Some((address, size)) = l1_region.filter(|(ptr, size)| {
-                *ptr > 0
-                    && ptr.is_multiple_of(align)
-                    && *size > 0
-                    && size.is_multiple_of(align)
-                    && ptr.checked_add(*size).is_some()
-            }) {
+            if let Some((address, size)) =
+                l1.map(|(ptr, size, _)| (ptr, size)).filter(|(ptr, size)| {
+                    *ptr > 0
+                        && ptr.is_multiple_of(align)
+                        && *size > 0
+                        && size.is_multiple_of(align)
+                        && ptr.checked_add(*size).is_some()
+                })
+            {
                 let max_region = (1usize << 30).max(align);
                 let offsets = (0..size).step_by(max_region);
                 let (ptrs, lengths): (Vec<_>, Vec<_>) = offsets
@@ -1239,6 +1463,12 @@ impl RawBlockConnector {
         } else {
             Vec::new()
         };
+        let gpu_count = match gpu_count {
+            Some(detect) if cfg.fdp_data_placement_policy == "cache_salt_rank" => {
+                detect.call0()?.extract()?
+            }
+            _ => 0,
+        };
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -1267,13 +1497,7 @@ impl RawBlockConnector {
             backend.restore(py)?;
         }
         let cfg = &backend.config;
-        let lanes = [
-            cfg.num_store_workers,
-            cfg.num_lookup_workers,
-            cfg.num_load_workers,
-            1,
-        ]
-        .map(|count| Lane::start(&backend, count));
+        let lanes = worker_counts.map(|count| Lane::start(&backend, count));
         let checkpoint_worker = cfg.meta_enable_periodic.then(|| {
             let backend = backend.clone();
             thread::spawn(move || {
@@ -1583,6 +1807,65 @@ impl Drop for RawBlockConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_setup(mut keys: serde_json::Value) -> PyResult<Config> {
+        keys["device_path"] = serde_json::json!("/dev/null");
+        keys["slot_bytes"] = serde_json::json!(65536);
+        Config::parse(&keys.to_string())
+    }
+
+    #[test]
+    fn setup_uses_native_defaults_and_accepts_legacy_engine_flags() {
+        use serde_json::json;
+
+        let defaults = parse_setup(json!({})).unwrap();
+        assert_eq!(defaults.io_engine, "posix");
+        assert_eq!(defaults.meta_magic, "LMCIDX01");
+        assert_eq!(defaults.meta_total_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            defaults.worker_counts(None, &HashMap::new()).unwrap(),
+            [2, 1, 4, 1]
+        );
+        let overrides = HashMap::from([("retrieve".to_owned(), 2)]);
+        assert_eq!(
+            defaults.worker_counts(Some(3), &overrides).unwrap(),
+            [3, 3, 2, 3]
+        );
+
+        for key in ["use_iouring", "use_uring"] {
+            let cfg = parse_setup(json!({key: true})).unwrap();
+            assert_eq!(cfg.io_engine, "io_uring");
+        }
+        let explicit = parse_setup(json!({"io_engine": "POSIX", "use_iouring": true})).unwrap();
+        assert_eq!(explicit.io_engine, "posix");
+    }
+
+    #[test]
+    fn setup_checks_alignment_engine_and_fdp_before_opening_device() {
+        use serde_json::json;
+
+        for invalid in [
+            json!({"block_align": 4095}),
+            json!({"iouring_queue_depth": 0}),
+            json!({"io_engine": "uring"}),
+            json!({"use_uring_cmd": true}),
+            json!({"fdp_enabled": true}),
+            json!({"fdp_slot_reuse_policy": "pid_affinity"}),
+            json!({"meta_checkpoint_placement_id": 1}),
+            json!({"io_engine": "io_uring", "use_uring_cmd": true, "meta_checkpoint_placement_id": 0}),
+            json!({"io_engine": "io_uring", "use_uring_cmd": true, "fdp_enabled": true,
+                   "fdp_placement_ids": [1, 2], "meta_checkpoint_placement_id": 2}),
+        ] {
+            assert!(parse_setup(invalid.clone()).is_err(), "{invalid}");
+        }
+        let fdp = parse_setup(json!({
+            "io_engine": "io_uring", "use_uring_cmd": true, "fdp_enabled": true,
+            "fdp_placement_ids": [1, 2], "meta_checkpoint_placement_id": 7,
+        }))
+        .unwrap();
+        assert_eq!(fdp.fdp_data_placement_policy, "cache_salt_prefix");
+        assert_eq!(fdp.fdp_slot_reuse_policy, "pid_affinity");
+    }
 
     #[test]
     fn deleted_slot_waits_for_readers_and_keeps_runtime_placement() {

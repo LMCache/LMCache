@@ -44,21 +44,21 @@ def _make_adapter(tmp_path: Path) -> RawBlockL2Adapter:
         pytest.skip("Rust RawBlock connector unavailable")
     path = make_raw_block_file(tmp_path)
     config = RawBlockL2AdapterConfig(
-        device_path=str(path),
-        capacity_bytes=RAW_BLOCK_CI_CAPACITY_BYTES,
-        block_align=RAW_BLOCK_CI_BLOCK_ALIGN,
-        header_bytes=RAW_BLOCK_CI_HEADER_BYTES,
-        slot_bytes=RAW_BLOCK_CI_SLOT_BYTES,
-        meta_total_bytes=RAW_BLOCK_CI_META_TOTAL_BYTES,
-        use_odirect=False,
-        enable_zero_copy=False,
-        meta_enable_periodic=False,
-        meta_idle_quiet_ms=0,
-        io_engine="posix",
-        iouring_queue_depth=8,
-        num_store_workers=1,
-        num_lookup_workers=1,
-        num_load_workers=1,
+        {
+            "device_path": str(path),
+            "capacity_bytes": RAW_BLOCK_CI_CAPACITY_BYTES,
+            "block_align": RAW_BLOCK_CI_BLOCK_ALIGN,
+            "header_bytes": RAW_BLOCK_CI_HEADER_BYTES,
+            "slot_bytes": RAW_BLOCK_CI_SLOT_BYTES,
+            "meta_total_bytes": RAW_BLOCK_CI_META_TOTAL_BYTES,
+            "use_odirect": False,
+            "enable_zero_copy": False,
+            "meta_enable_periodic": False,
+            "meta_idle_quiet_ms": 0,
+            "io_engine": "posix",
+            "iouring_queue_depth": 8,
+        },
+        num_workers=1,
     )
     return RawBlockL2Adapter(config)
 
@@ -121,156 +121,3 @@ def test_raw_block_l2_adapter_delete_makes_key_miss(tmp_path):
         assert lookup_bitmap.test(0) is False
     finally:
         adapter.close()
-
-
-def _make_fdp_config(
-    *,
-    placement_ids: list[int] | None = None,
-    data_placement_policy: str | None = None,
-    slot_reuse_policy: str | None = None,
-    meta_checkpoint_placement_id: int | None = None,
-) -> RawBlockL2AdapterConfig:
-    return RawBlockL2AdapterConfig(
-        device_path="/dev/ng0n1",
-        capacity_bytes=RAW_BLOCK_CI_CAPACITY_BYTES,
-        block_align=RAW_BLOCK_CI_BLOCK_ALIGN,
-        header_bytes=RAW_BLOCK_CI_HEADER_BYTES,
-        slot_bytes=RAW_BLOCK_CI_SLOT_BYTES,
-        meta_total_bytes=RAW_BLOCK_CI_META_TOTAL_BYTES,
-        use_odirect=False,
-        enable_zero_copy=False,
-        meta_enable_periodic=False,
-        meta_idle_quiet_ms=0,
-        io_engine="io_uring",
-        use_uring_cmd=True,
-        iouring_queue_depth=8,
-        fdp_enabled=True,
-        fdp_placement_ids=placement_ids,
-        fdp_data_placement_policy=data_placement_policy,
-        fdp_slot_reuse_policy=slot_reuse_policy,
-        meta_checkpoint_placement_id=meta_checkpoint_placement_id,
-        num_store_workers=1,
-        num_lookup_workers=1,
-        num_load_workers=1,
-    )
-
-
-def test_raw_block_meta_checkpoint_placement_id_requires_uring_cmd() -> None:
-    with pytest.raises(ValueError, match="meta_checkpoint_placement_id requires"):
-        RawBlockL2AdapterConfig.from_dict(
-            {
-                "device_path": "/tmp/raw-block",
-                "slot_bytes": RAW_BLOCK_CI_SLOT_BYTES,
-                "io_engine": "posix",
-                "meta_checkpoint_placement_id": 7,
-            }
-        )
-
-
-def test_raw_block_meta_checkpoint_placement_id_rejects_zero() -> None:
-    with pytest.raises(ValueError, match="placement identifier 0"):
-        _make_fdp_config(meta_checkpoint_placement_id=0)
-
-
-def test_raw_block_meta_checkpoint_placement_id_must_not_overlap_data_ids() -> None:
-    with pytest.raises(ValueError, match="must not overlap"):
-        _make_fdp_config(
-            placement_ids=[1, 7],
-            meta_checkpoint_placement_id=7,
-        )
-
-
-def test_raw_block_fdp_requires_uring_cmd_config():
-    with pytest.raises(ValueError, match="fdp_enabled requires"):
-        RawBlockL2AdapterConfig(
-            device_path="/dev/ng0n1",
-            slot_bytes=RAW_BLOCK_CI_SLOT_BYTES,
-            io_engine="posix",
-            use_uring_cmd=False,
-            fdp_enabled=True,
-        )
-
-
-def test_raw_block_fdp_disabled_ignores_placement_ids() -> None:
-    config = RawBlockL2AdapterConfig(
-        device_path="/tmp/raw-block",
-        slot_bytes=RAW_BLOCK_CI_SLOT_BYTES,
-        fdp_enabled=False,
-        fdp_placement_ids=[0, 1],
-    )
-
-    assert config.fdp_enabled is False
-    assert config.fdp_placement_ids is None
-    assert config.fdp_data_placement_policy == "none"
-    assert config.fdp_slot_reuse_policy == "none"
-
-
-def test_raw_block_fdp_data_placement_policy_requires_fdp_enabled() -> None:
-    with pytest.raises(ValueError, match="requires fdp_enabled=true"):
-        RawBlockL2AdapterConfig(
-            device_path="/tmp/raw-block",
-            slot_bytes=RAW_BLOCK_CI_SLOT_BYTES,
-            fdp_enabled=False,
-            fdp_data_placement_policy="cache_salt_prefix",
-        )
-
-
-def test_raw_block_fdp_data_placement_policy_rejects_unknown_value() -> None:
-    with pytest.raises(ValueError, match="fdp_data_placement_policy"):
-        _make_fdp_config(data_placement_policy="bucket_shuffle")
-
-
-def test_raw_block_fdp_slot_reuse_policy_defaults_to_pid_affinity() -> None:
-    config = _make_fdp_config()
-
-    assert config.fdp_slot_reuse_policy == "pid_affinity"
-
-
-def test_raw_block_fdp_slot_reuse_policy_can_be_disabled() -> None:
-    config = _make_fdp_config(slot_reuse_policy="none")
-
-    assert config.fdp_slot_reuse_policy == "none"
-
-
-def test_raw_block_fdp_slot_reuse_policy_requires_fdp_enabled() -> None:
-    with pytest.raises(ValueError, match="requires fdp_enabled=true"):
-        RawBlockL2AdapterConfig(
-            device_path="/tmp/raw-block",
-            slot_bytes=RAW_BLOCK_CI_SLOT_BYTES,
-            fdp_enabled=False,
-            fdp_slot_reuse_policy="pid_affinity",
-        )
-
-
-def test_raw_block_fdp_slot_reuse_policy_rejects_unknown_value() -> None:
-    with pytest.raises(ValueError, match="fdp_slot_reuse_policy"):
-        _make_fdp_config(slot_reuse_policy="pid_strict")
-
-
-def test_raw_block_fdp_slot_reuse_policy_from_dict() -> None:
-    config = RawBlockL2AdapterConfig.from_dict(
-        {
-            "device_path": "/dev/ng0n1",
-            "slot_bytes": RAW_BLOCK_CI_SLOT_BYTES,
-            "io_engine": "io_uring",
-            "use_uring_cmd": True,
-            "fdp_enabled": True,
-            "fdp_slot_reuse_policy": "none",
-        }
-    )
-
-    assert config.fdp_slot_reuse_policy == "none"
-
-
-def test_raw_block_fdp_from_dict_validates_enabled_id_elements() -> None:
-    with pytest.raises(ValueError, match="fdp_placement_ids must contain"):
-        RawBlockL2AdapterConfig.from_dict(
-            {
-                "device_path": "/dev/ng0n1",
-                "slot_bytes": RAW_BLOCK_CI_SLOT_BYTES,
-                "io_engine": "io_uring",
-                "use_uring_cmd": True,
-                "fdp_enabled": True,
-                "fdp_placement_ids": [1, "x"],
-            }
-        )

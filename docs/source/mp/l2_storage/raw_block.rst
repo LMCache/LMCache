@@ -17,6 +17,12 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
     # exact match, e.g. for 0.5.7:
     pip install lmcache==0.5.7 lmcache-rust-raw-block-io==0.5.7
 
+Put RawBlock settings in ``setup_config``. Existing flat ``--l2-adapter``
+configurations still work. A setting in ``setup_config`` takes precedence over
+the same flat setting. Rust applies backend defaults and validates these settings
+when the adapter opens. Common settings such as ``eviction``, ``num_workers``,
+and ``per_op_workers`` go at the top level.
+
 **Required fields:**
 
 - ``device_path``: Raw device path or pre-sized file path.
@@ -243,7 +249,7 @@ A bare ``127.0.0.1:5555`` also selects the default gRPC request transport.
 .. code-block:: bash
 
     # Basic raw_block with posix I/O
-    --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "block_align": 4096, "header_bytes": 4096, "meta_total_bytes": 268435456, "use_odirect": true, "num_store_workers": 2, "num_lookup_workers": 1, "num_load_workers": 4}'
+    --l2-adapter '{"type": "raw_block", "setup_config": {"device_path": "/dev/nvme0n1", "slot_bytes": 1048576}, "per_op_workers": {"store": 2, "lookup": 1, "retrieve": 4}}'
 
     # With io_uring
     --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "io_engine": "io_uring", "iouring_queue_depth": 256, "use_odirect": true}'

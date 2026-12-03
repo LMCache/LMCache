@@ -97,10 +97,7 @@ class TestFactoryRegistry:
 
     def test_raw_block_factory_is_registered(self):
         config = RawBlockL2AdapterConfig(
-            device_path="/tmp/raw-block-dev",
-            slot_bytes=64 * 1024,
-            use_odirect=False,
-            meta_enable_periodic=False,
+            {"device_path": "/tmp/raw-block-dev", "slot_bytes": 64 * 1024},
         )
         name = get_type_name_for_config(config)
         assert name == "raw_block"
