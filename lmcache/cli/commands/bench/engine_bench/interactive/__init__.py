@@ -7,7 +7,6 @@ returns a complete ``argparse.Namespace`` ready for the orchestrator.
 """
 
 # Standard
-from collections.abc import Mapping
 from typing import cast
 import argparse
 import sys
@@ -170,16 +169,15 @@ def _prompt_action(allow_back: bool) -> object:
     )
 
 
-def _resolve_before_export(
-    state: InteractiveState, lmcache_headers: Mapping[str, str]
-) -> None:
+def _resolve_before_export(state: InteractiveState, args: argparse.Namespace) -> None:
     """Resolve tokens_per_gb_kvcache and model before exporting.
 
     If the user provided an LMCache URL, query the server to get
     ``tokens_per_gb_kvcache`` so the exported config is standalone.
     If the model is empty and an engine URL is available, auto-detect it.
-    ``lmcache_headers`` authenticate to the LMCache server and are not
-    exported.
+    The LMCache key named by *args* is loaded only for that query, so
+    setup never needs a usable key when it does not contact LMCache, and
+    the key is never exported.
     """
     # First Party
     from lmcache.cli.commands.bench.engine_bench.config import (
@@ -202,7 +200,9 @@ def _resolve_before_export(
     lmcache_url = state.get("lmcache_url", "")
     if lmcache_url and not state.is_set("tokens_per_gb_kvcache"):
         try:
-            tokens = resolve_tokens_per_gb(lmcache_url, model, lmcache_headers)
+            tokens = resolve_tokens_per_gb(
+                lmcache_url, model, lmcache_auth_headers(args)
+            )
             state.set("tokens_per_gb_kvcache", tokens)
         except RuntimeError as e:
             print(
@@ -211,9 +211,9 @@ def _resolve_before_export(
             )
 
 
-def _handle_export(state: InteractiveState, lmcache_headers: Mapping[str, str]) -> None:
+def _handle_export(state: InteractiveState, args: argparse.Namespace) -> None:
     """Prompt for filename, resolve values, save JSON, and exit."""
-    _resolve_before_export(state, lmcache_headers)
+    _resolve_before_export(state, args)
     # No allow_back here, so the return is always a plain string.
     filename = cast(
         str,
@@ -288,7 +288,7 @@ def _gate_text(section: str, state: InteractiveState) -> tuple[str, str]:
     return _GATE_TEXT[section]
 
 
-def _gather_config(state: InteractiveState, lmcache_headers: Mapping[str, str]) -> bool:
+def _gather_config(state: InteractiveState, args: argparse.Namespace) -> bool:
     """Drive the question loop until the user starts, exports, or quits.
 
     Walks required items, the general/workload gates, and the summary, while
@@ -296,7 +296,8 @@ def _gather_config(state: InteractiveState, lmcache_headers: Mapping[str, str]) 
     are tracked outside ``state`` so they never leak into the exported config.
 
     Returns True to start the benchmark, False to quit.  Exits the process
-    directly on export.
+    directly on export.  *args* are the command-line arguments, used to load
+    the LMCache key if an export queries the LMCache server.
     """
     gates: dict[str, str] = {}
     # Trail of committed answers, for stepping back.  Item keys are stored as
@@ -320,7 +321,7 @@ def _gather_config(state: InteractiveState, lmcache_headers: Mapping[str, str]) 
                 step_back()
                 continue
             if action == "export":
-                _handle_export(state, lmcache_headers)  # exits
+                _handle_export(state, args)  # exits
             return action == "start"
 
         if isinstance(question, ConfigItem):
@@ -367,7 +368,7 @@ def run_interactive(args: argparse.Namespace) -> argparse.Namespace:
     print(f"  {YELLOW}Type < to go back · Ctrl-C to exit{RESET}")
 
     try:
-        start = _gather_config(state, lmcache_auth_headers(args))
+        start = _gather_config(state, args)
     except (KeyboardInterrupt, EOFError):
         print()
         print(f"  {YELLOW}Setup cancelled.{RESET}")
