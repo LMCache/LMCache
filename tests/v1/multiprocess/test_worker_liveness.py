@@ -915,14 +915,14 @@ def test_unknown_and_expired_token_bindings_skip_stores(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("transport", "grpc_server_mode"),
     [
-        ("zmq", "sync"),
+        ("grpc", "sync"),
         ("grpc", "sync"),
         ("grpc", "aio"),
         pytest.param("grpc", "native", marks=requires_pygrpc_native),
     ],
 )
 def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
-    transport: Literal["zmq", "grpc"],
+    transport: Literal["grpc"],
     grpc_server_mode: Literal["sync", "aio", "native"],
 ) -> None:
     """Real sockets: one subscription pushes store/remove and wakes on shutdown."""

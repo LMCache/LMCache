@@ -34,7 +34,6 @@ _ServerModuleDecorated = TypeVar(
 )
 _SERVER_MODULE_HANDLER_ATTR = "__lmcache_server_module_handler__"
 _GRPC_SERVICE_REGISTRAR = "register_grpc_services"
-_ZMQ_SERVICE_REGISTRAR = "register_zmq_services"
 
 
 @dataclass(frozen=True)
@@ -372,18 +371,6 @@ def register_grpc_services(
     Raises:
         TypeError: If a module exposes a non-callable registrar attribute.
     """
-    for module in modules:
-        if not hasattr(module, _GRPC_SERVICE_REGISTRAR) and hasattr(
-            module, _ZMQ_SERVICE_REGISTRAR
-        ):
-            raise ValueError(
-                f"{type(module).__name__} implements {_ZMQ_SERVICE_REGISTRAR} "
-                f"but not {_GRPC_SERVICE_REGISTRAR}: the ZMQ request transport "
-                "was removed, so the plugin must expose its services over "
-                "gRPC. See "
-                "https://docs.lmcache.ai/mp/request_transport.html"
-                "#mp-migrating-from-zmq"
-            )
     _register_transport_services(modules, server, _GRPC_SERVICE_REGISTRAR)
 
 

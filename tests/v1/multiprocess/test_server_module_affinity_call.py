@@ -136,9 +136,9 @@ def test_router_status_lists_affinity_methods() -> None:
     }
 
 
-@pytest.mark.parametrize("transport", ["zmq", "grpc"])
+@pytest.mark.parametrize("transport", ["grpc"])
 def test_affinity_call_holds_back_later_affinity_requests(
-    transport: Literal["zmq", "grpc"],
+    transport: Literal["grpc"],
 ) -> None:
     """The call runs on the client's affinity thread, can report progress
     before it returns, and holds back the client's later affinity requests."""

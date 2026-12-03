@@ -33,12 +33,10 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
     make_request_client,
     make_scheduler_adapter,
 )
-from tests.v1.multiprocess.test_mq import (
-    create_cache_key,
-)
 from tests.v1.multiprocess.transport_test_utils import (
     REQUEST_TRANSPORTS,
     RequestTransport,
+    create_cache_key,
     request_server_url,
     start_lookup_request_server,
 )
@@ -91,7 +89,7 @@ def test_free_locks_request_transport(request_transport: RequestTransport) -> No
     handler = _FreeLocksHandler()
     server_url = request_server_url(
         request_transport,
-        15570 if request_transport == "zmq" else 15571,
+        15571,
     )
     server = start_lookup_request_server(request_transport, server_url, handler)
     client = RequestClientFactory.create(server_url)

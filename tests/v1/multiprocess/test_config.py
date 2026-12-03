@@ -156,12 +156,6 @@ def test_transport_defaults_to_grpc():
     assert MPServerConfig().transport == "grpc"
 
 
-def test_the_zmq_transport_is_rejected_with_a_migration_error():
-    """ZMQ was removed from the server; the error has to say what to use."""
-    with pytest.raises(SystemExit):
-        _parse_mp(["--transport", "zmq"])
-
-
 def test_null_block_id_defaults_to_zero():
     assert _parse_mp([]).null_block_id == 0
     assert MPServerConfig().null_block_id == 0

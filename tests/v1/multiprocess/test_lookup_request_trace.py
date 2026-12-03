@@ -17,8 +17,8 @@ def test_lookup_event_carries_key_token_ids():
     """The handler attaches the key's token ids, unpacked."""
     ctx = MagicMock()
     ctx.chunk_size = 256
-    ctx.event_bus.has_subscribers.side_effect = (
-        lambda event_type: event_type is EventType.MP_LOOKUP
+    ctx.event_bus.has_subscribers.side_effect = lambda event_type: (
+        event_type is EventType.MP_LOOKUP
     )
     ctx.layout_desc_registry.find.return_value = MagicMock(dtypes=[], shapes=[])
     ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(

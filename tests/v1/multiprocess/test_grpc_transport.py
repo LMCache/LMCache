@@ -401,7 +401,6 @@ import sys
 
 banned = (
     "lmcache.v1.client.transport.zmq_impl",
-    "lmcache.v1.multiprocess.transport.zmq_impl",
 )
 
 

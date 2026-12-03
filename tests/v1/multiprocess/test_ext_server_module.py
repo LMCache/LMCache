@@ -103,13 +103,9 @@ class _FakePluginTransportServiceModule(_FakePluginModule):
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
         self.grpc_server: object | None = None
-        self.zmq_server: object | None = None
 
     def register_grpc_services(self, server: object) -> None:
         self.grpc_server = server
-
-    def register_zmq_services(self, server: object) -> None:
-        self.zmq_server = server
 
 
 class _FakeTransferReplacement(LMCacheDrivenTransferModule):
@@ -308,17 +304,6 @@ def test_transport_service_registrars_are_called() -> None:
     register_grpc_services([module], grpc_server)
 
     assert module.grpc_server is grpc_server
-
-
-def test_a_zmq_only_plugin_is_rejected_with_a_migration_error() -> None:
-    """The ZMQ request transport is gone, so a ZMQ-only plugin cannot work."""
-
-    class ZmqOnlyModule:
-        def register_zmq_services(self, server: object) -> None:
-            raise AssertionError("must not be called")
-
-    with pytest.raises(ValueError, match="ZMQ request transport was removed"):
-        register_grpc_services([ZmqOnlyModule()], object())
 
 
 def test_transport_service_registrars_must_be_callable() -> None:

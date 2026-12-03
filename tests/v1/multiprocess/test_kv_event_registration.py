@@ -9,13 +9,11 @@ from unittest.mock import MagicMock
 # Third Party
 import msgspec
 import pytest
-import zmq
 
 # First Party
 from lmcache.utils import EngineType
 from lmcache.v1.client.transport.errors import MPRequestError
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.transport.zmq_impl.mq_client import MessageQueueClient
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import KVEventProfile
@@ -26,16 +24,8 @@ from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import InvalidRequestError
-from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.grpc.method_registry import (
     get_method_codec_registry,
-)
-from lmcache.v1.transport.zmq.codec import msgspec_encode
-from lmcache.v1.transport.zmq.wire import (
-    ZMQ_ERROR_OPERATION,
-    decode_error_response,
-    decode_operation,
-    encode_operation,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache.v1.transport.grpc._proto_gen.lmcache_driven_service_pb2 as transfer_pb2
@@ -199,7 +189,6 @@ def test_profile_cannot_change_instance_namespace(
 @pytest.mark.parametrize(
     ("transport", "mode"),
     [
-        ("zmq", "sync"),
         ("grpc", "sync"),
         ("grpc", "aio"),
         pytest.param("grpc", "native", marks=requires_pygrpc_native),
@@ -207,7 +196,7 @@ def test_profile_cannot_change_instance_namespace(
 )
 def test_registration_errors_reach_client_and_leave_server_usable(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
-    transport: Literal["zmq", "grpc"],
+    transport: Literal["grpc"],
     mode: Literal["sync", "aio", "native"],
 ) -> None:
     """Invalid registrations fail with a reason, not a timeout, on real sockets."""
@@ -220,22 +209,16 @@ def test_registration_errors_reach_client_and_leave_server_usable(
         max_cpu_workers=1,
     )
     server: Any = create_request_server([module, cast(Any, RejectingModule())], config)
-    url = (
-        server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
-        if transport == "zmq"
-        else f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    url = f"grpc://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    client = RequestClientFactory.create(url)
     try:
         assert client.register_kv_cache(*_payload()).result(timeout=5) == PROFILE
         with pytest.raises(MPRequestError) as error:
             client.register_kv_cache(*_payload(2, KVEventProfile("other", 16))).result(
                 timeout=5
             )
-        expected_code = (
-            "INVALID_ARGUMENT" if transport == "grpc" else "invalid_argument"
-        )
+        expected_code = "INVALID_ARGUMENT"
         assert error.value.code == expected_code
         assert (
             "KV event profile conflicts with registration 1 "
@@ -245,39 +228,11 @@ def test_registration_errors_reach_client_and_leave_server_usable(
             client.clear(False).result(timeout=5)
         assert rejected.value.code == expected_code
         assert "clear rejected without changing state" in rejected.value.details
-        if transport == "zmq":
-            with zmq.Context.instance().socket(zmq.DEALER) as socket:
-                socket.setsockopt(zmq.RCVTIMEO, 5000)
-                socket.connect(url)
-                # Old seven-field registration must receive an explicit arity error.
-                socket.send_multipart(
-                    [
-                        msgspec.msgpack.encode(7),
-                        encode_operation("register_kv_cache"),
-                        *[msgspec_encode(v, type(v)) for v in _payload()[:-1]],
-                    ]
-                )
-                _, operation, payload = socket.recv_multipart()
-                assert decode_operation(operation) == ZMQ_ERROR_OPERATION
-                decoded = decode_error_response(payload)
-                assert decoded.code == "invalid_argument" and "count" in decoded.message
         assert client.register_kv_cache(*_payload(2)).result(timeout=5) == PROFILE
         assert len(created) == module.tracked_instance_count() == 2
         client.unregister_kv_cache(1).result(timeout=5)
         client.unregister_kv_cache(2).result(timeout=5)
         assert client.register_kv_cache(*_payload(3, None)).result(timeout=5) is None
-        if transport == "zmq":
-            with zmq.Context.instance().socket(zmq.DEALER) as socket:
-                socket.setsockopt(zmq.RCVTIMEO, 5000)
-                socket.connect(url)
-                prefix = [
-                    msgspec.msgpack.encode(8),
-                    encode_operation("register_kv_cache"),
-                ]
-                socket.send_multipart(
-                    prefix + [msgspec_encode(v, type(v)) for v in _payload(4, None)]
-                )
-                assert socket.recv_multipart() == prefix
     finally:
         client.close()
         server.close()
@@ -317,18 +272,3 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
     assert codec.request_decoder(native)[-1] == PROFILE
-
-
-def test_zmq_missing_profile_reports_arity_not_union_attribute_error() -> None:
-    client = MessageQueueClient(
-        "inproc://missing-profile-test", context=zmq.Context.instance()
-    )
-    try:
-        future: MessagingFuture[Any] | MessagingStream[Any] = client.submit_request(
-            "register_kv_cache", list(_payload()[:-1])
-        )
-        assert isinstance(future, MessagingFuture)
-        with pytest.raises(ValueError, match="Payload count mismatch"):
-            future.result(timeout=5)
-    finally:
-        client.close()

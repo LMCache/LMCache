@@ -106,34 +106,6 @@ def test_factory_defers_zmq_environment_resolution_to_client_builder(
     create.assert_called_once_with("tcp://localhost:5555", context=None, api_key=None)
 
 
-@pytest.mark.parametrize("source", ["cli", *KEY_ENV_VARS])
-def test_request_server_factory_builds_zmq_server_with_configured_keys(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    source: str,
-) -> None:
-    """Configured keys reach the ZMQ server instead of being downgraded."""
-    key_file = tmp_path / "key"
-    key_file.write_text("request-secret\n")
-    config = MPServerConfig(transport="zmq")
-    if source == "cli":
-        config.api_key_files = [str(key_file)]
-    else:
-        monkeypatch.setenv(
-            source, str(key_file) if source.endswith("_FILE") else "request-secret"
-        )
-    zmq_server_module = importlib.import_module(
-        "lmcache.v1.multiprocess.transport.zmq_impl.server"
-    )
-    build = MagicMock()
-    monkeypatch.setattr(zmq_server_module, "build_zmq_request_server", build)
-
-    result = create_request_server([], config)
-
-    assert result is build.return_value
-    build.assert_called_once_with([], config)
-
-
 @pytest.mark.parametrize(
     ("server_url", "normalized_url"),
     [
@@ -219,24 +191,6 @@ def test_request_server_factory_builds_grpc_server_with_configured_keys(
 
     assert result is build.return_value
     build.assert_called_once()
-
-
-def test_request_server_factory_selects_zmq_server(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    zmq_server_module = importlib.import_module(
-        "lmcache.v1.multiprocess.transport.zmq_impl.server"
-    )
-    server = MagicMock(name="zmq_request_server")
-    build = MagicMock(return_value=server)
-    modules: list[EngineModule] = []
-    config = MPServerConfig(transport="zmq")
-    monkeypatch.setattr(zmq_server_module, "build_zmq_request_server", build)
-
-    result = create_request_server(modules, config)
-
-    assert result is server
-    build.assert_called_once_with(modules, config)
 
 
 @requires_pygrpc_native
