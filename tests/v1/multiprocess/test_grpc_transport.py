@@ -24,10 +24,6 @@ from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
-from lmcache.v1.client.transport.errors import (
-    MPRequestError,
-    MPServerUnavailableError,
-)
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.transport.grpc_impl.client import (
     GrpcMultiprocessClient,
@@ -78,6 +74,10 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
     validate_method_handler,
 )
 from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
+from lmcache.v1.transport.errors import (
+    MPRequestError,
+    MPServerUnavailableError,
+)
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc import proto_codec
 from lmcache.v1.transport.grpc.codecs import (
@@ -143,7 +143,6 @@ class _Calls:
     lookup: tuple[IPCCacheServerKey, int] | None = None
     allocation: tuple[int, str, list[BlockAllocationRecord]] | None = None
     clear_force: bool | None = None
-    chunk_negotiation: int | None = None
 
 
 @pytest.fixture(params=_GRPC_SERVER_MODES)
@@ -198,21 +197,36 @@ def grpc_client(
             requires_client_affinity=True,
         )
         def prepare_retrieve(
-            self, key: IPCCacheServerKey, instance_id: int
+            self,
+            key: IPCCacheServerKey,
+            instance_id: int,
+            chunk_start: int = 0,
+            chunk_count: int = 0,
         ) -> PrepareRetrieveResponse:
             assert key.request_configs == {"blend": True}
             assert instance_id == 7
+            assert (chunk_start, chunk_count) == (2, 3)
             return PrepareRetrieveResponse(
                 success=True,
                 data=b"retrieved",
                 context={"slot": 3},
             )
 
+        @request_handler(
+            HandlerType.BLOCKING,
+            requires_client_affinity=True,
+        )
+        def commit_retrieve(
+            self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
+        ) -> bool:
+            return failed
+
         @request_handler()
         def register_kv_cache_engine_driven_context(
             self, payload: RegisterEngineDrivenContextPayload
         ) -> RegisterEngineDrivenContextResponse:
             assert payload.num_physical_slots == 32
+            assert payload.chunk_size == 32
             assert payload.fused_kv
             assert [layout.fused_kv for layout in payload.group_layouts] == [
                 True,
@@ -227,11 +241,6 @@ def grpc_client(
         @request_handler(HandlerType.BLOCKING)
         def clear(self, force: bool = False) -> None:
             calls.clear_force = force
-
-        @request_handler()
-        def negotiate_chunk_size(self, required_chunk_alignment: int) -> int:
-            calls.chunk_negotiation = required_chunk_alignment
-            return 640
 
         @request_handler(operation="noop")
         def debug(self) -> str:
@@ -325,13 +334,6 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
         clear_codec.request_encoder((), {"force": True})
     ) == (True,)
 
-    negotiate_codec = registry.by_full_name[
-        "lmcache.mp.ManagementService.NegotiateChunkSize"
-    ]
-    assert negotiate_codec.operation == "negotiate_chunk_size"
-    assert negotiate_codec.payload_types == (int,)
-    assert negotiate_codec.response_type is int
-
     registration_codec = registry.by_full_name[
         "lmcache.mp.EngineDrivenService.RegisterKvCacheEngineDrivenContext"
     ]
@@ -346,6 +348,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
             "hidden_dim_size": 128,
             "dtype_str": "float16",
             "use_mla": False,
+            "chunk_size": 32,
             "num_physical_slots": 32,
         },
     )
@@ -359,6 +362,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
             hidden_dim_size=128,
             dtype_str="float16",
             use_mla=False,
+            chunk_size=32,
             num_physical_slots=32,
         ),
     )
@@ -459,7 +463,7 @@ import sys
 
 banned = (
     "cachetools",
-    "lmcache.utils",
+    "lmcache.v1.distributed.utils",
     "lmcache.v1.transport.futures",
     "lmcache.v1.transport.request_client",
 )
@@ -725,11 +729,13 @@ def test_generated_grpc_services_communicate_end_to_end(
             "skipped": [[0, 1], [], [3]],
         }
     )
-    assert client.prepare_retrieve(key, 7).result(5) == PrepareRetrieveResponse(
+    assert client.prepare_retrieve(key, 7, 2, 3).result(5) == PrepareRetrieveResponse(
         success=True,
         data=b"retrieved",
         context={"slot": 3},
     )
+    assert client.commit_retrieve(key, 7, True).result(5) is True
+    assert client.commit_retrieve(key, 7).result(5) is False
     registration = client.register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=7,
@@ -740,10 +746,13 @@ def test_generated_grpc_services_communicate_end_to_end(
             hidden_dim_size=128,
             dtype_str="float16",
             use_mla=False,
+            chunk_size=32,
             num_physical_slots=32,
             group_layouts=[
-                GroupLayout(32, 256, "float16", 16, fused_kv=True),
-                GroupLayout(32, 128, "float16", 16),
+                GroupLayout(
+                    32, 256, "float16", 16, num_physical_slots=32, fused_kv=True
+                ),
+                GroupLayout(32, 128, "float16", 16, num_physical_slots=32),
             ],
             fused_kv=True,
         )
@@ -754,8 +763,6 @@ def test_generated_grpc_services_communicate_end_to_end(
     assert calls.clear_force is False
     assert client.clear(force=True).result(5) is None
     assert calls.clear_force is True
-    assert client.negotiate_chunk_size(640).result(5) == 640
-    assert calls.chunk_negotiation == 640
     assert client.noop().result(5) == "ok"
 
     records = [BlockAllocationRecord("request", [4], [5, 6])]
@@ -958,9 +965,10 @@ def test_auto_server_mode_follows_pygrpc_native(
         worker.close(wait=True)
 
 
+@pytest.mark.parametrize("failure", ["read", "encode"])
 @pytest.mark.parametrize("grpc_server_mode", _GRPC_SERVER_MODES)
 def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
-    grpc_server_mode: str,
+    grpc_server_mode: str, failure: str
 ) -> None:
     subscriptions = 0
 
@@ -980,6 +988,8 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
                     sent = True
                     return KVEventBatch(True, attempt, attempt, False, [])
                 if attempt == 1:
+                    if failure == "encode":
+                        return cast(KVEventBatch, object())
                     raise RuntimeError("event bus failed")
                 closed.wait()
                 raise StopIteration
