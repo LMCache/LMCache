@@ -15,7 +15,6 @@ import time
 from lmcache.lmcache_native import PeriodicEventNotifier
 from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.logging import init_logger, lmcache_deprecate
-from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
     L1BackendType,
@@ -320,26 +319,13 @@ class StorageManager:
         """
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
-        obj_bytes = get_size_bytes(layout_desc.shapes, layout_desc.dtypes)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
         for owner, group in targets.items():
             mgr = self._l1_managers_by_id[owner]
             requester = self._eviction_requesters.get(owner)
-            if requester is not None and group and obj_bytes > 0:
-                needed_bytes = len(group) * obj_bytes
-                used_bytes, total_bytes = mgr.get_memory_usage()
-                free_bytes = max(0, total_bytes - used_bytes)
-                if free_bytes < needed_bytes:
-                    reclaimed = requester(needed_bytes, 0.5)
-                    logger.debug(
-                        "StorageManager.reserve_write triggered on-demand L1 "
-                        "eviction on owner=%d (free_bytes=%d < needed_bytes=%d, "
-                        "completed=%s).",
-                        owner,
-                        free_bytes,
-                        needed_bytes,
-                        reclaimed,
-                    )
+            obj_bytes = mgr.get_object_physical_size(layout_desc)
+            # Attempt reservation before reclaiming space so duplicate keys
+            # return KEY_NOT_WRITABLE without evicting resident data.
             batch_res = mgr.reserve_write(
                 keys=group,
                 is_temporary=[is_temporary] * len(group),
@@ -355,41 +341,65 @@ class StorageManager:
                 if oom_sub:
                     retry_needed = len(oom_sub) * obj_bytes
                     used_bytes, total_bytes = mgr.get_memory_usage()
+                    capacity_bytes = max(total_bytes, mgr.get_capacity_bytes())
+                    non_evictable = mgr.get_non_evictable_bytes()
                     free_bytes = max(0, total_bytes - used_bytes)
-                    reclaimed = requester(free_bytes + retry_needed, 0.5)
-                    logger.debug(
-                        "StorageManager.reserve_write retrying %d OOM keys "
-                        "(%d bytes) on owner=%d after on-demand eviction "
-                        "(free_bytes=%d, completed=%s).",
-                        len(oom_sub),
-                        retry_needed,
-                        owner,
-                        free_bytes,
-                        reclaimed,
-                    )
-                    batch_res.update(
-                        mgr.reserve_write(
-                            keys=oom_sub,
-                            is_temporary=[is_temporary] * len(oom_sub),
-                            layout_desc=layout_desc,
-                            tag=_L1_WRITE_TAG,
-                        )
-                    )
-                    still_oom = [
-                        k for k in oom_sub if batch_res[k][0] == L1Error.OUT_OF_MEMORY
-                    ]
-                    if still_oom:
-                        post_used, post_total = mgr.get_memory_usage()
+                    if retry_needed > capacity_bytes - non_evictable:
                         logger.warning(
-                            "StorageManager.reserve_write still failed with "
-                            "OUT_OF_MEMORY for %d/%d keys on owner=%d after "
-                            "on-demand eviction (used_bytes=%d/%d).",
-                            len(still_oom),
-                            len(group),
+                            "StorageManager.reserve_write skipping on-demand "
+                            "eviction on owner=%d: retry_needed=%d exceeds "
+                            "unpinned capacity (capacity=%d, non_evictable=%d) "
+                            "for %d/%d keys.",
                             owner,
-                            post_used,
-                            post_total,
+                            retry_needed,
+                            capacity_bytes,
+                            non_evictable,
+                            len(oom_sub),
+                            len(group),
                         )
+                    else:
+                        target_free = (
+                            retry_needed
+                            if free_bytes < retry_needed
+                            else min(total_bytes, free_bytes + retry_needed)
+                        )
+                        reclaimed = requester(target_free, 0.5)
+                        logger.debug(
+                            "StorageManager.reserve_write retrying %d OOM keys "
+                            "(%d bytes, target_free=%d) on owner=%d after "
+                            "on-demand eviction (free_bytes=%d, completed=%s).",
+                            len(oom_sub),
+                            retry_needed,
+                            target_free,
+                            owner,
+                            free_bytes,
+                            reclaimed,
+                        )
+                        batch_res.update(
+                            mgr.reserve_write(
+                                keys=oom_sub,
+                                is_temporary=[is_temporary] * len(oom_sub),
+                                layout_desc=layout_desc,
+                                tag=_L1_WRITE_TAG,
+                            )
+                        )
+                        still_oom = [
+                            k
+                            for k in oom_sub
+                            if batch_res[k][0] == L1Error.OUT_OF_MEMORY
+                        ]
+                        if still_oom:
+                            post_used, post_total = mgr.get_memory_usage()
+                            logger.warning(
+                                "StorageManager.reserve_write still failed with "
+                                "OUT_OF_MEMORY for %d/%d keys on owner=%d after "
+                                "on-demand eviction (used_bytes=%d/%d).",
+                                len(still_oom),
+                                len(group),
+                                owner,
+                                post_used,
+                                post_total,
+                            )
             reserve_result.update(batch_res)
 
         # Report in request order, whatever grouping the policy chose.

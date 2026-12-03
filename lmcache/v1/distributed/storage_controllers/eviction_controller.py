@@ -145,6 +145,17 @@ class L1EvictionController(EvictionController):
                 self._thread.is_alive(),
             )
             return False
+        if min_free_bytes > 0:
+            _, total_bytes = self._l1_manager.get_memory_usage()
+            capacity_bytes = max(total_bytes, self._l1_manager.get_capacity_bytes())
+            if capacity_bytes > 0 and min_free_bytes > capacity_bytes:
+                logger.debug(
+                    "Skipping on-demand L1 eviction (min_free_bytes=%d > "
+                    "capacity_bytes=%d): request cannot fit in L1.",
+                    min_free_bytes,
+                    capacity_bytes,
+                )
+                return False
         with self._wake_cv:
             if min_free_bytes > self._requested_free_bytes:
                 self._requested_free_bytes = min_free_bytes
@@ -251,7 +262,11 @@ class L1EvictionController(EvictionController):
             usage = 0 if total_bytes == 0 else used_bytes / total_bytes
             free_bytes = max(0, total_bytes - used_bytes)
             above_watermark = usage >= watermark
-            on_demand = requested_free > 0 and free_bytes < requested_free
+            on_demand = (
+                requested_free > 0
+                and requested_free <= total_bytes
+                and free_bytes < requested_free
+            )
 
             if not above_watermark and not on_demand:
                 logger.debug(
@@ -299,12 +314,61 @@ class L1EvictionController(EvictionController):
                 reason,
                 effective_ratio,
             )
-            actions = self._eviction_policy.get_eviction_actions(
-                effective_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
-            )
-            for action in actions:
-                self.execute_eviction_action(action)
+            # Eviction policies interpret ratio as a fraction of key count,
+            # not bytes. Under mixed object sizes, repeat while actual free
+            # bytes increase until requested_free is met or deadline elapses.
+            loop_deadline = time.monotonic() + 0.5
+            pass_num = 0
+            while not self._stop_flag.is_set():
+                pass_num += 1
+                actions = self._eviction_policy.get_eviction_actions(
+                    effective_ratio,
+                    key_eligible_filter=self._l1_manager.is_key_evictable,
+                )
+                if not actions:
+                    if on_demand:
+                        logger.debug(
+                            "L1 on-demand eviction pass %d stopped: no "
+                            "evictable keys (free_bytes=%d, requested_free=%d).",
+                            pass_num,
+                            free_bytes,
+                            requested_free,
+                        )
+                    break
+                for action in actions:
+                    self.execute_eviction_action(action)
+                if not on_demand:
+                    break
+                used_bytes, total_bytes = self._l1_manager.get_memory_usage()
+                new_free_bytes = max(0, total_bytes - used_bytes)
+                if new_free_bytes >= requested_free:
+                    break
+                if new_free_bytes <= free_bytes:
+                    logger.debug(
+                        "L1 on-demand eviction pass %d made no free-byte "
+                        "progress (free_bytes=%d, requested_free=%d); stopping.",
+                        pass_num,
+                        new_free_bytes,
+                        requested_free,
+                    )
+                    break
+                if time.monotonic() >= loop_deadline:
+                    logger.warning(
+                        "L1 on-demand eviction reached 0.5s pass deadline "
+                        "after %d passes (free_bytes=%d < requested_free=%d).",
+                        pass_num,
+                        new_free_bytes,
+                        requested_free,
+                    )
+                    break
+                free_bytes = new_free_bytes
+                deficit_bytes = requested_free - free_bytes
+                next_needed = (
+                    min(1.0, (deficit_bytes / used_bytes) * 1.05 + 0.01)
+                    if used_bytes > 0
+                    else 1.0
+                )
+                effective_ratio = min(1.0, max(next_needed, effective_ratio * 2.0))
             self._publish_triggered(usage, watermark)
             with self._wake_cv:
                 if batch_seq > self._completed_seq:

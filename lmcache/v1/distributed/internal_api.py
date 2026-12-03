@@ -349,6 +349,10 @@ class L1ManagerInterface(Protocol):
         """Whether eviction may delete the key now."""
         ...
 
+    def is_key_resident(self, key: ObjectKey) -> bool:
+        """Whether ``key`` currently has a readable resident object in this L1."""
+        ...
+
     def get_memory_usage(self) -> tuple[int, int]:
         """Return ``(used_bytes, total_bytes)``."""
         ...
@@ -363,6 +367,22 @@ class L1ManagerInterface(Protocol):
 
     def get_prefetch_locked_bytes(self) -> int:
         """Return bytes of tracked objects that are still read-locked."""
+        ...
+
+    def get_prefetch_admission_usage(self, held_bytes: int) -> tuple[int, int]:
+        """Return physical staging and prefetch-locked bytes after the caller's
+        logical-byte credit for earlier legs of its lookup."""
+        ...
+
+    def get_non_evictable_bytes(
+        self, protect_keys: set[ObjectKey] | None = None
+    ) -> int:
+        """Return pinned physical bytes, including any resident keys the caller
+        will protect during lookup. Each allocation counts once."""
+        ...
+
+    def get_object_physical_size(self, layout_desc: MemoryLayoutDesc) -> int:
+        """Return the allocator-aligned physical footprint in bytes for one object."""
         ...
 
     def get_capacity_bytes(self) -> int:

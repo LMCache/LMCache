@@ -12,6 +12,7 @@ import weakref
 # First Party
 from lmcache.lmcache_native import TTLLock
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     L1BackendType,
     MemoryLayoutDesc,
@@ -219,9 +220,13 @@ class BaseL1Manager(L1ManagerInterface):
         self._staging: dict[ObjectKey, dict[str, L1ObjectState]] = {}
         # Bytes held by staging objects (kept in sync with ``_staging``).
         self._staging_bytes: int = 0
+        self._staging_physical_bytes = 0
         # Objects a prefetch read-locked for a request that has not consumed
         # them yet.
         self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
+        # All resident objects that currently hold (or recently held) a read
+        # lock from any caller (prefetch, L2 store, direct reserve_read).
+        self._read_locked: dict[ObjectKey, L1ObjectState] = {}
 
         self._memory_manager = memory_manager
 
@@ -342,6 +347,7 @@ class BaseL1Manager(L1ManagerInterface):
             # overhead (TTLLock is C++ std::atomic).
             for _ in range(total):
                 entry.read_lock.lock()
+            self._read_locked[key] = entry
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
@@ -440,6 +446,7 @@ class BaseL1Manager(L1ManagerInterface):
                 )
                 ret[key] = L1Error.KEY_IN_WRONG_STATE
                 self._prefetch_locked.pop(key, None)
+                self._read_locked.pop(key, None)
                 continue
 
             # TODO(perf): support a count argument in
@@ -449,6 +456,7 @@ class BaseL1Manager(L1ManagerInterface):
                 entry.read_lock.unlock()
             if not entry.read_lock.is_locked():
                 self._prefetch_locked.pop(key, None)
+                self._read_locked.pop(key, None)
             if entry.is_temporary and not entry.read_lock.is_locked():
                 need_to_free.append(entry.memory_obj)
                 need_to_free_keys.append(key)
@@ -746,6 +754,7 @@ class BaseL1Manager(L1ManagerInterface):
                 entry = resident
             for _ in range(total):
                 entry.read_lock.lock()
+            self._read_locked[key] = entry
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
 
         self._memory_manager.free(discarded)
@@ -823,6 +832,7 @@ class BaseL1Manager(L1ManagerInterface):
             need_to_free.append(entry.memory_obj)
             del self._objects[key]
             self._prefetch_locked.pop(key, None)
+            self._read_locked.pop(key, None)
             ret[key] = L1Error.SUCCESS
             successful_keys.append(key)
 
@@ -920,6 +930,7 @@ class BaseL1Manager(L1ManagerInterface):
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
             self._prefetch_locked.clear()
+            self._read_locked.clear()
             for listener in self._registered_listeners:
                 listener.on_l1_keys_deleted_by_manager(all_keys)
             self._event_bus.publish(
@@ -958,6 +969,7 @@ class BaseL1Manager(L1ManagerInterface):
         for key in keys_to_clear:
             del self._objects[key]
             self._prefetch_locked.pop(key, None)
+            self._read_locked.pop(key, None)
 
         if keys_to_clear:
             self._free_and_report_deleted(keys_to_clear, objs_to_free)
@@ -1005,6 +1017,13 @@ class BaseL1Manager(L1ManagerInterface):
         return any(
             not staged.write_lock.is_locked() for staged in list(per_tag.values())
         )
+
+    def is_key_resident(self, key: ObjectKey) -> bool:
+        """Return whether ``key`` currently has a resident object in this L1.
+
+        Does not acquire the global L1Manager lock (advisory check).
+        """
+        return key in self._objects
 
     def get_memory_usage(self) -> tuple[int, int]:
         """Get the current memory usage of L1 cache.
@@ -1062,14 +1081,91 @@ class BaseL1Manager(L1ManagerInterface):
             read-locked. Part of :meth:`get_memory_usage`'s used bytes, and
             disjoint from :meth:`get_staging_memory_usage`.
         """
-        self._prefetch_locked = {
-            key: entry
-            for key, entry in self._prefetch_locked.items()
-            if self._objects.get(key, None) is entry and entry.read_lock.is_locked()
-        }
+        self._prune_prefetch_locks()
         return sum(
             entry.memory_obj.get_size() for entry in self._prefetch_locked.values()
         )
+
+    @l1_mgr_synchronized
+    def get_prefetch_admission_usage(self, held_bytes: int) -> tuple[int, int]:
+        """Return physical staging and prefetch-locked bytes for admission.
+
+        Args:
+            held_bytes: Logical bytes held by earlier legs of this lookup.
+
+        Returns:
+            Staging bytes and the remaining prefetch lock charge. When the
+            caller owns all tracked bytes, its credit also covers their padding.
+        """
+        self._prune_prefetch_locks()
+        locked = self._prefetch_locked.values()
+        if (
+            held_bytes
+            and sum(entry.memory_obj.get_size() for entry in locked) <= held_bytes
+        ):
+            return self._staging_physical_bytes, 0
+        physical = sum(entry.memory_obj.get_physical_size() for entry in locked)
+        return self._staging_physical_bytes, max(0, physical - held_bytes)
+
+    @l1_mgr_synchronized
+    def get_non_evictable_bytes(
+        self, protect_keys: set[ObjectKey] | None = None
+    ) -> int:
+        """Return physical bytes currently pinned in L1 and ineligible for eviction.
+
+        Includes active uncommitted staging reservations and every resident
+        object holding at least one active read lock (from prefetch, L2 store,
+        or direct ``reserve_read`` callers). Scans only active staging and
+        read-locked entries (never the full resident table).
+
+        Args:
+            protect_keys: Additional resident keys this lookup will read-lock.
+
+        Returns:
+            Physical bytes unavailable for new allocations once the keys are pinned.
+        """
+        staging_phy = sum(
+            staged.memory_obj.get_physical_size()
+            for per_tag in self._staging.values()
+            for staged in per_tag.values()
+            if staged.write_lock.is_locked()
+        )
+        self._read_locked = {
+            key: entry
+            for key, entry in self._read_locked.items()
+            if self._objects.get(key, None) is entry and entry.read_lock.is_locked()
+        }
+        read_locked_phy = sum(
+            entry.memory_obj.get_physical_size() for entry in self._read_locked.values()
+        )
+        protected = sum(
+            entry.memory_obj.get_physical_size()
+            for key in protect_keys or ()
+            if key not in self._read_locked
+            and (entry := self._objects.get(key)) is not None
+        )
+        return staging_phy + read_locked_phy + protected
+
+    def get_object_physical_size(self, layout_desc: MemoryLayoutDesc) -> int:
+        """Return the allocator-aligned physical footprint in bytes for one object.
+
+        Args:
+            layout_desc: The memory layout description of the object.
+
+        Returns:
+            Aligned physical byte size occupied in this L1's allocator.
+        """
+        raw_bytes = get_size_bytes(layout_desc.shapes, layout_desc.dtypes)
+        if raw_bytes <= 0:
+            return 0
+        align = (
+            self._config.gds_l1_config.align_bytes
+            if self._config.gds_l1_config is not None
+            else self._config.memory_config.align_bytes
+        )
+        if align <= 1:
+            return raw_bytes
+        return ((raw_bytes + align - 1) // align) * align
 
     def get_capacity_bytes(self) -> int:
         """Return the current declared L1 capacity in bytes.
@@ -1106,7 +1202,9 @@ class BaseL1Manager(L1ManagerInterface):
             self._objects.clear()
             self._staging.clear()
             self._staging_bytes = 0
+            self._staging_physical_bytes = 0
             self._prefetch_locked.clear()
+            self._read_locked.clear()
 
         self._memory_manager.close()
         with BaseL1Manager._gauge_lock:
@@ -1203,11 +1301,20 @@ class BaseL1Manager(L1ManagerInterface):
             return None
         return per_tag.get(tag, None)
 
+    def _prune_prefetch_locks(self) -> None:
+        """Discard expired prefetch locks while holding the manager lock."""
+        self._prefetch_locked = {
+            key: entry
+            for key, entry in self._prefetch_locked.items()
+            if self._objects.get(key) is entry and entry.read_lock.is_locked()
+        }
+
     def _put_staging(self, key: ObjectKey, tag: str, entry: L1ObjectState) -> None:
         """Store ``entry`` as ``tag``'s staging object for ``key``."""
         self._staging.setdefault(key, {})[tag] = entry
         entry.staging_charge = entry.memory_obj.get_size()
         self._staging_bytes += entry.staging_charge
+        self._staging_physical_bytes += entry.memory_obj.get_physical_size()
 
     def _pop_staging(self, key: ObjectKey, tag: str) -> L1ObjectState:
         """Remove and return ``tag``'s staging object for ``key``.
@@ -1219,6 +1326,7 @@ class BaseL1Manager(L1ManagerInterface):
         if not per_tag:
             del self._staging[key]
         self._staging_bytes -= entry.staging_charge
+        self._staging_physical_bytes -= entry.memory_obj.get_physical_size()
         entry.staging_charge = 0
         return entry
 

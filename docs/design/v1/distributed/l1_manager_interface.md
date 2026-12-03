@@ -12,9 +12,12 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
 - Members are exactly the calls the callers make today: reserve and finish
   for writes and reads, including the combined `finish_write_and_reserve_read`
   and `finish_write_and_delete`; `unsafe_read`, `delete`, `clear`,
-  `touch_keys`, `is_key_evictable`, `register_listener`; `get_memory_usage`,
+  `touch_keys`, `is_key_evictable`, `is_key_resident`, `register_listener`;
+  `get_memory_usage`,
   `get_staging_memory_usage`, `track_prefetch_locked`,
-  `get_prefetch_locked_bytes`, `get_capacity_bytes`, `get_l1_memory_desc`,
+  `get_prefetch_locked_bytes`, `get_prefetch_admission_usage`,
+  `get_non_evictable_bytes`,
+  `get_object_physical_size`, `get_capacity_bytes`, `get_l1_memory_desc`,
   `get_memory_tags`, `report_status`, `memcheck`, `close`; and the
   `l1_manager_id`, `config` and `backend_type` (`L1BackendType`) properties.
   An implementation that cannot honour a call answers with the documented
@@ -27,6 +30,13 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   (`_devdax_l1()`); `add_l2_adapter` checks `memory_region_count()` only when
   the affinity L1 is a `DevDaxL1Manager`. `test_l1_interface.py` asserts
   these names are not part of the contract.
+- `get_prefetch_admission_usage(held_bytes)` gives the allocator bytes held by
+  staging and by prefetch readers. The earlier-leg credit is expressed in
+  logical bytes; when it covers all tracked readers it also covers their
+  padding. Existing logical byte counters retain their reporting semantics.
+- `get_non_evictable_bytes(protect_keys)` includes current pins and any local
+  resident hits that the proposed lookup would pin. A shadow L1 reports zero
+  local bytes and requires a fresh borrow for each request.
 - `get_capacity_bytes()` is one number per manager: the boot-configured size
   for DRAM and GDS, the live ACTIVE-arena sum for Device-DAX. `StorageManager`
   sums it per `backend_type` for capacity reporting.
