@@ -144,12 +144,13 @@ or to save the copy through host memory. Requirements and limits:
   (the NIC must be able to write into GPU memory).
 * ``--enable-p2p-write`` is refused: a borrowing server does not store into
   peers.
-* Every server must use the same ``--l1-read-ttl-seconds``, and it must be
-  more than 1 s above ``--p2p-load-timeout``; the server refuses to start
-  otherwise. The borrower trusts its own TTL for how long a borrowed chunk
-  stays valid.
-* The borrower allocates a GPU staging buffer of about 512 MiB per KV cache
-  on its first borrowed retrieve.
+* ``--l1-read-ttl-seconds`` must be more than 1 s above
+  ``--p2p-load-timeout``; the server refuses to start otherwise.
+* Every server must use the same ``--l1-read-ttl-seconds``. Nothing checks
+  this: the borrower trusts its own TTL for how long a borrowed chunk stays
+  valid, so a peer with a shorter TTL could reuse the bytes too early.
+* On its first borrowed retrieve, the borrower allocates a GPU staging buffer
+  per KV cache: at least 512 MiB, more when two batches of chunks need more.
 
 Transfer engine backends
 ------------------------
