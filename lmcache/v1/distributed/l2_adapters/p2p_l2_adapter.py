@@ -660,8 +660,8 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
     The owner's read lock is kept while readers here use an object. Each
     lookup hit adds a reservation for its key; :meth:`submit_load_task` binds
     the shadow L1's placeholder to one, which becomes the object's lease;
-    :meth:`submit_unlock` returns the rest. A subclass binds a placeholder to
-    the bytes in :meth:`_bind_borrowed_object`.
+    :meth:`submit_unlock` returns the ones a request did not bind. A subclass
+    binds a placeholder to the bytes in :meth:`_bind_borrowed_object`.
 
     Thread model: lookups, loads and ``submit_unlock`` run on the prefetch
     thread, which ``delete_l2_adapter`` drains before ``close``. A lease ends
@@ -702,6 +702,10 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         self._unlock_sent_at = 0.0
         self._load_results: dict[L2TaskId, Bitmap] = {}
         self._next_load_task = 0
+        # Per key, the bound reservations whose unlock from the prefetch
+        # controller is still to come. The lease returns those, so that
+        # unlock must not take another request's reservation.
+        self._unlocks_due_after_bind: dict[ObjectKey, int] = {}
         super().__init__(config)
 
     def submit_lookup_and_lock_task(
@@ -752,6 +756,9 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
             )
             self._bind_borrowed_object(cast(BorrowedMemoryObj, obj), address, lease)
             self._pop_reservation(key)
+            self._unlocks_due_after_bind[key] = (
+                self._unlocks_due_after_bind.get(key, 0) + 1
+            )
             with self._borrow_lock:
                 self._leases.add(record)
             bitmap.set(i)
@@ -762,19 +769,25 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         return task_id
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
-        """Return one reservation per key to the owner.
+        """Return one unborrowed reservation per key to the owner.
+
+        The caller unlocks every key of a load once, bound or not. For a
+        bound key that call returns nothing: its lease returns the
+        reservation, and the ones still queued belong to other requests.
 
         Args:
             keys: Keys whose reservation to return; a key with none is skipped.
         """
-        PeerL2AdapterBase.submit_unlock(
-            self,
-            _unexpired(
-                (key, self._pop_reservation(key))
-                for key in keys
-                if self._reservations.get(key)
-            ),
-        )
+        returned: list[tuple[ObjectKey, float]] = []
+        for key in keys:
+            due = self._unlocks_due_after_bind.get(key, 0)
+            if due > 1:
+                self._unlocks_due_after_bind[key] = due - 1
+            elif due == 1:
+                del self._unlocks_due_after_bind[key]
+            elif self._reservations.get(key):
+                returned.append((key, self._pop_reservation(key)))
+        PeerL2AdapterBase.submit_unlock(self, _unexpired(returned))
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Return which keys of a load task were bound, once.
