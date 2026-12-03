@@ -2,13 +2,15 @@
 """Registration loss must trigger recovery even without a server outage."""
 
 # Standard
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 import threading
 
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.client import heartbeat as heartbeat_module
 from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
 from lmcache.v1.transport.futures import MessagingFuture
 
@@ -23,6 +25,74 @@ def test_registration_probe_works_when_a_legacy_server_ignores_unknown_rpcs() ->
     assert probe_worker_registration(client, 0.1, 42, "register_kv_cache") is True
     client.ping_registered.assert_not_called()
     client.ping.assert_called_once_with(42)
+
+
+@pytest.mark.parametrize(
+    "supports_registration_probe", [False, True], ids=["legacy", "registration-aware"]
+)
+def test_capability_discovery_and_probe_share_timeout(
+    monkeypatch: pytest.MonkeyPatch, supports_registration_probe: bool
+) -> None:
+    """Use the time left after discovery for either kind of health probe."""
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(heartbeat_module, "time", SimpleNamespace(monotonic=clock))
+    client = MagicMock()
+    features = ["ping_registered"] if supports_registration_probe else []
+
+    def discover(*, timeout: float) -> list[str]:
+        assert timeout == 1.0
+        clock.return_value = 10.75
+        return features
+
+    client.get_experimental.return_value.result.side_effect = discover
+    client.ping.return_value.result.return_value = True
+    client.ping_registered.return_value.result.return_value = True
+
+    assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is True
+    if supports_registration_probe:
+        client.ping_registered.return_value.result.assert_called_once_with(timeout=0.25)
+        client.ping.assert_not_called()
+    else:
+        client.ping.return_value.result.assert_called_once_with(timeout=0.25)
+        client.ping_registered.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "discovery_times_out", [False, True], ids=["reply-at-deadline", "unanswered"]
+)
+def test_expired_discovery_leaves_no_time_for_a_probe(
+    monkeypatch: pytest.MonkeyPatch, discovery_times_out: bool
+) -> None:
+    """Leave health unconfirmed when discovery uses the entire timeout."""
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(heartbeat_module, "time", SimpleNamespace(monotonic=clock))
+    client = MagicMock()
+
+    def discover(*, timeout: float) -> list[str]:
+        clock.return_value += timeout
+        if discovery_times_out:
+            raise TimeoutError("capability discovery timed out")
+        return ["ping_registered"]
+
+    client.get_experimental.return_value.result.side_effect = discover
+    client.ping_registered.return_value.result.return_value = True
+
+    assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is None
+    client.ping.assert_not_called()
+    client.ping_registered.assert_not_called()
+
+
+def test_missing_registration_and_probe_timeout_return_distinct_results() -> None:
+    """Only a confirmed missing registration should return False."""
+    client = MagicMock()
+    client.get_experimental.return_value.result.return_value = ["ping_registered"]
+    result = client.ping_registered.return_value.result
+    result.return_value = False
+    assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is False
+
+    result.side_effect = TimeoutError("registration probe timed out")
+    assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is None
+    client.ping.assert_not_called()
 
 
 @pytest.mark.parametrize("first_recovery", [True, False])
