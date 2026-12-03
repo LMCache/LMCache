@@ -42,13 +42,14 @@ if [[ "${L1_USE_LAZY:-true}" == "false" ]]; then
 fi
 KV_TRANSFER_CONFIG="$(
     LMCACHE_PORT="${LMCACHE_PORT}" \
+    LMCACHE_REQUEST_SCHEME="${LMCACHE_REQUEST_SCHEME}" \
     SERVER_ARGS="${SERVER_ARGS}" \
     python3 - <<'PY'
 import json
 import os
 
 extra_config = {
-    "lmcache.mp.host": "grpc://localhost",
+    "lmcache.mp.host": f"{os.environ['LMCACHE_REQUEST_SCHEME']}://localhost",
     "lmcache.mp.port": int(os.environ["LMCACHE_PORT"]),
     "lmcache.mp.mq_timeout": 60,
     "lmcache.mp.autostart": True,
@@ -122,13 +123,13 @@ if ! grep -q "LMCache MP server became healthy" "$VLLM_LOG"; then
     exit 1
 fi
 
-LMCACHE_PORT="${LMCACHE_PORT}" python3 - <<'PY'
+LMCACHE_PORT="${LMCACHE_PORT}" LMCACHE_REQUEST_SCHEME="${LMCACHE_REQUEST_SCHEME}" python3 - <<'PY'
 import os
 import sys
 
 from lmcache.integration.vllm.mp_server_launcher import is_mp_server_healthy
 
-server_url = f"grpc://localhost:{os.environ['LMCACHE_PORT']}"
+server_url = f"{os.environ['LMCACHE_REQUEST_SCHEME']}://localhost:{os.environ['LMCACHE_PORT']}"
 if not is_mp_server_healthy(server_url, timeout=5.0):
     print(f"FAIL: auto-started MP server is not healthy at {server_url}", file=sys.stderr)
     sys.exit(1)

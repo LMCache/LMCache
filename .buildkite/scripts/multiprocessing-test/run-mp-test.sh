@@ -21,6 +21,7 @@ if [[ "$LMCACHE_REQUEST_TRANSPORT" != grpc ]]; then
     echo "Unsupported LMCACHE_REQUEST_TRANSPORT='$LMCACHE_REQUEST_TRANSPORT'. Use grpc." >&2
     exit 1
 fi
+export LMCACHE_REQUEST_SCHEME="grpc"
 
 # Track the overall test result
 TEST_RESULT=0
