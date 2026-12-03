@@ -26,12 +26,11 @@ registered separately from this transport setup and use the
 
 When `ObservabilityConfig.grpc_metrics_enabled` resolves to true,
 `init_otel_metrics()` also registers gRPC Python's official OpenTelemetry
-observability plugin with the same `MeterProvider`. The MP server resolves the
-default (`None`) from the request transport: enabled for gRPC, the default
-transport, and disabled for the deprecated ZMQ. These metrics come from gRPC Core rather than the LMCache EventBus and
-therefore use the upstream `grpc.*` namespace instead of the `lmcache_mp.*`
-prefix. The integration depends on `grpcio-observability`, which upstream
-currently distributes for Linux.
+observability plugin with the same `MeterProvider`. The MP server enables it by
+default (`None`). These metrics come from gRPC Core rather than the LMCache
+EventBus and therefore use the upstream `grpc.*` namespace instead of the
+`lmcache_mp.*` prefix. The integration depends on `grpcio-observability`, which
+upstream currently distributes for Linux.
 
 All MP server metrics use the `lmcache_mp.` prefix (mp = multiprocess), distinct from the main
 engine's `lmcache.` namespace. On Prometheus, `.` is converted to `_` and counters get

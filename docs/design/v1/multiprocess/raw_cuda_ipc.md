@@ -31,15 +31,13 @@ the device-agnostic `DeviceIPCWrapper` base (see
 full hierarchy). Sharing a single base is load-bearing for the wire
 format:
 
-- `KVCache = list[DeviceIPCWrapper]` is the registered msgspec type for
-  `REGISTER_KV_CACHE`. msgspec does **not** support unions of custom
-  ext-encoded types — adding a parallel class with its own ext code
-  would force a wider decoder type and break either round-trip or the
-  existing `DeviceIPCWrapper` consumers.
-- The customized serializer (`_CUSTOMERIZED_SERIALIZERS` in
-  `lmcache/v1/transport/zmq/codec.py`) is keyed on
-  `DeviceIPCWrapper` and dispatched by `isinstance`, so every subclass
-  instance encodes through the same path with **ext code 1**.
+- `KVCache = list[DeviceIPCWrapper]` is the payload type of
+  `REGISTER_KV_CACHE`, carried as a `repeated DeviceIpcWrapper` field.
+  A parallel class outside this hierarchy would need its own message
+  codec and a wider payload type.
+- The gRPC message codec (`lmcache/v1/transport/grpc/codecs/common.py`)
+  is registered for `DeviceIPCWrapper` with subclasses included, so
+  every subclass instance encodes through the same path.
 - `Serialize` emits an explicit, versioned descriptor tag. On the receiving
   side `Deserialize` selects the concrete subclass from a local allowlist and
   `to_tensor` dispatches to the correct override.

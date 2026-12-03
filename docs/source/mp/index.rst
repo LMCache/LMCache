@@ -57,8 +57,8 @@ LMCache ships two server entry points:
    * - Entry Point
      - Description
    * - ``lmcache server``
-     - **Recommended.** Configurable request transport (gRPC by default, or
-       the deprecated ZMQ) + FastAPI HTTP frontend; see :doc:`http_api`.
+     - **Recommended.** gRPC request server + FastAPI HTTP frontend; see
+       :doc:`http_api`.
    * - ``python3 -m lmcache.v1.multiprocess.server``
      - (Legacy) Request server with no HTTP endpoints; same
        ``--engine-type`` / ``--supported-transfer-mode`` flags as
@@ -72,13 +72,8 @@ High-Level Architecture
 
 .. code-block:: text
 
-                   RequestServer factory (transport/server_factory.py)
-                        |                              |
-                        | --transport grpc (default)   | --transport zmq
-                        v                              v
-    RequestClient --> gRPC server                MessageQueueServer <-- Legacy ZMQ client
-                        |                              |
-                        +--------------+---------------+
+    RequestClient --> gRPC server (transport/server_factory.py)
+                                       |
                                        | dispatch by operation name
                                        v
     EngineModule handlers owned by MPCacheServer (server.py)
@@ -119,9 +114,8 @@ classes to the same graph and lifecycle; their configuration comes from
 transfer, lookup, management, P2P, and blend modules; opt-in modules under
 ``plugin_modules/`` (for example ``qstore``) join the same graph only when
 named by ``--server-module``. The
-compositor then creates the ZMQ or gRPC request server selected by
-``--transport``, registers module handlers and optional transport services,
-and blocks in a keep-alive loop.
+compositor then creates the gRPC request server, registers module handlers and
+optional gRPC services, and blocks in a keep-alive loop.
 
 **``modules/blend.py``** -- Defines ``BlendModule``, the paged-aware
 blend pipeline that enables non-prefix KV cache reuse (e.g. across
@@ -147,11 +141,9 @@ part of the same process, and any configured runtime plugins are spawned by
 Request Operations
 ------------------
 
-Workers call typed operations over gRPC. The handler scheduling contract is transport-neutral.
-
-Legacy ZMQ clients use msgspec multipart messages over DEALER/ROUTER sockets.
-gRPC clients encode the same operations with protobuf. Both dispatch by operation
-name; see :doc:`request_transport` for endpoint selection and wire details.
+Workers call typed operations over gRPC, encoded with protobuf and dispatched by
+operation name. The handler scheduling contract is transport-neutral; see
+:doc:`request_transport` for endpoint selection and wire details.
 
 **RPC operations** (declared by typed methods on ``RequestClient``):
 
@@ -288,8 +280,8 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
 
 **Handler types:**
 
-- **SERIALIZED** -- Run one at a time by the request transport (the ZMQ main
-  loop or the gRPC serialized-handler lock) for fast, non-blocking work.
+- **SERIALIZED** -- Run one at a time under the gRPC serialized-handler lock
+  for fast, non-blocking work.
 - **BLOCKING** -- Dispatched to a normal or client-affinity thread pool (may
   involve GPU copies or I/O).
 
@@ -557,9 +549,6 @@ Adding a new RPC
 2. Add the gRPC protobuf request, response, and service method.
 3. Add a same-named ``@request_handler`` on the appropriate ``EngineModule``.
 
-Existing ZMQ operations retain their frozen numeric wire IDs. New operations
-use their string name and do not extend the legacy compatibility table.
-
 Key Source Files
 ----------------
 
@@ -585,9 +574,6 @@ Key Source Files
      - ``RequestServer`` interface
    * - ``lmcache/v1/multiprocess/transport/server_factory.py``
      - Transport-neutral request-server construction boundary
-   * - ``lmcache/v1/multiprocess/transport/zmq_impl/server.py``
-     - ZMQ ``HandlerSpec`` and ``ThreadPoolType`` definitions, per-module
-       handler adapters, and message queue server construction
    * - ``lmcache/v1/transport/grpc/protos/``
      - Protobuf wire contracts for the gRPC request transport
    * - ``lmcache/v1/transport/grpc/_proto_gen/``
