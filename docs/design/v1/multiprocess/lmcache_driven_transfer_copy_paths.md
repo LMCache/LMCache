@@ -307,8 +307,10 @@ sequenceDiagram
 - **Close.** Waits for the reads in flight and the queued kernels, then
   deregisters and frees the slots. If a read outlived its lease and has not
   stopped, the slots stay registered.
-- **Not done.** Store; nothing in the server selects the borrowing adapter
-  yet, so no object reaches this context outside tests.
+- **Turned on by** `--p2p-load-mode gdr`, which makes the P2P controller
+  borrow peers' objects into a DRAM shadow L1 (see
+  [GDR peer adapter](../distributed/l2_adapters/gdr_peer_l2_adapter.md)).
+- **Not done.** Store.
 
 ## Problem
 
