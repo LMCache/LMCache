@@ -9,8 +9,10 @@ options, the write pattern, and the server's answer to a verify request.
 
 # Standard
 from types import SimpleNamespace
+from typing import NoReturn
 import argparse
 import itertools
+import sys
 import threading
 
 # Third Party
@@ -19,11 +21,13 @@ import torch
 
 # First Party
 from lmcache.tools.transfer_channel_benchmark import benchmark
+from lmcache.tools.transfer_channel_benchmark.__main__ import main as benchmark_main
 from lmcache.tools.transfer_channel_benchmark.config import (
     BenchmarkConfig,
     add_benchmark_arguments,
     build_config,
 )
+from lmcache.v1.distributed.config import L1MemoryManagerConfig
 
 _control_ports = itertools.count(27610)
 
@@ -72,6 +76,43 @@ def test_shm_name_is_parsed(args: list[str], expected: str | None) -> None:
     """Distinguish omitted, empty and named SHM configuration."""
     cfg = _parse(["--role", "client", *args])
     assert cfg.shm_name == expected
+
+
+def test_cli_passes_empty_shm_name_to_l1_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep an explicit empty SHM name through CLI parsing and L1 configuration."""
+
+    class ConfigCaptured(Exception):
+        pass
+
+    def capture_config(config: L1MemoryManagerConfig) -> NoReturn:
+        assert config.shm_name == ""
+        # Stop before allocating memory or loading the native transfer backend.
+        raise ConfigCaptured
+
+    monkeypatch.setattr(benchmark, "L1MemoryManager", capture_config)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "transfer-channel-benchmark",
+            "--role",
+            "server",
+            "--transfer-channel-type",
+            "hixl",
+            "--shm-name",
+            "",
+            "--buffer-size",
+            "16MB",
+            "--num-objects",
+            "1",
+            "--num-source-objects",
+            "1",
+        ],
+    )
+    with pytest.raises(ConfigCaptured):
+        benchmark_main()
 
 
 # =========================================================

@@ -936,7 +936,7 @@ class HixlTransferChannelContext(TransferChannelContext):
                             self._mem_handle = None
                 except RuntimeError:
                     logger.exception(
-                        "Failed to deregister HIXL L1 range at %s",
+                        "Failed to deregister HIXL L1 range at %d",
                         self._l1_memory_desc.ptr,
                     )
             try:
