@@ -277,7 +277,7 @@ carries a relative timestamp, a wall-clock timestamp, the
 fully-qualified call site (``qualname``), and an argument dict.
 
 The format is deliberately extensible: future trace **levels**
-(``request``, ``gpu``) will share this layout and use the ``level`` header
+(``mq``, ``gpu``) will share this layout and use the ``level`` header
 field to discriminate. Additional captured ops add new ``qualname``
 strings without bumping the format version.
 

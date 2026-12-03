@@ -197,6 +197,19 @@ def test_config_rejects_nonfinite_timeout(timeout: float | str) -> None:
         )
 
 
+def test_config_rejects_non_grpc_transport_before_launch() -> None:
+    """A manually constructed config must select a listener the probe can reach."""
+    with pytest.raises(ValueError, match="grpc"):
+        MPServerAutostartConfig(
+            enabled=True,
+            host="localhost",
+            port=5555,
+            wait_timeout=90,
+            server_args=(),
+            transport="http",
+        )
+
+
 @pytest.mark.parametrize("port", [True, 65536, "65536"])
 def test_config_rejects_invalid_tcp_port(port: int | str) -> None:
     """A server cannot bind a boolean or an out-of-range TCP port."""
@@ -254,6 +267,8 @@ def test_grpc_url_starts_a_grpc_server(monkeypatch: pytest.MonkeyPatch) -> None:
         "6555",
         "--http-host",
         "127.0.0.1",
+        "--transport",
+        "grpc",
         "--grpc-server-mode",
         "aio",
     ]
@@ -292,6 +307,8 @@ def test_config_import_works_without_torch() -> None:
         "--http-host 0.0.0.0",
         "--http-host=0.0.0.0",
         "--http-ho=0.0.0.0",
+        "--transport grpc",
+        "--transport=grpc",
     ],
 )
 def test_config_rejects_endpoint_server_args(server_args: str) -> None:
@@ -674,6 +691,8 @@ def test_launcher_starts_command_and_waits_until_healthy(
         "5555",
         "--http-host",
         "localhost",
+        "--transport",
+        "grpc",
     ]
 
 

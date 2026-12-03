@@ -27,7 +27,7 @@ contracts see [EVENTS.md](EVENTS.md).
   decorated call).
 - Recording is opt-in via a single CLI flag on `lmcache server`.
 - The on-disk format is forwards-extensible: future trace **levels**
-  (`request`, `gpu`) can land without breaking the file layout or replay CLI.
+  (`mq`, `gpu`) can land without breaking the file layout or replay CLI.
 - The decorator (`@enable_tracing`) is reusable on any future public API
   layer; instrumenting request handlers later requires no new event types or
   format changes.
@@ -272,7 +272,7 @@ Length-prefixed frames keep the reader simple and let truncated tails
 |-------|------|---------|
 | `magic` | `bytes` (`LMCT`) | Sanity check; reader rejects non-matching files |
 | `format_version` | `int` (1) | Bumped on incompatible **framing** layout changes (length prefix, struct shape). Reader rejects unknown versions |
-| `level` | `str` (`storage` or `events`) | Trace level discriminator; replay drivers dispatch on it. Future `request` / `gpu` levels will share this format |
+| `level` | `str` (`storage` or `events`) | Trace level discriminator; replay drivers dispatch on it. Future `mq` / `gpu` levels will share this format |
 | `trace_schema_version` | `int` (2) | Bumped on incompatible changes to the captured API surface (e.g. a traced method's args change, a codec wire form changes). Owned by the trace subsystem, not tied to `lmcache.__version__`; reader rejects mismatches for `storage` traces only; `events` payloads use `cache_event_schema_version` |
 | `t_mono_start` | `float` | `time.monotonic()` at recorder construction; record `t_mono` is relative to this |
 | `t_wall_start` | `float` | `time.time()` at construction, for absolute correlation with external logs |
@@ -484,14 +484,14 @@ those layers are intentionally out of scope.
 `Header.level` is checked by the replay driver via `header_level`
 on the result; the driver refuses a file of another level. Each level
 has its own replayer and command: `lmcache trace replay` for `storage`,
-`lmcache trace replay-events` for `events` (§12). A future `request` level
+`lmcache trace replay-events` for `events` (§12). A future `mq` level
 would add a third; the file format itself does not change.
 
 ---
 
 ## 10. Extensibility seams
 
-Future request / GPU trace levels reuse this design without breaking the
+Future MQ / GPU trace levels reuse this design without breaking the
 file format:
 
 1. **`level` header field** — the same `Header` carries the

@@ -28,7 +28,7 @@ _WAIT_TIMEOUT_KEY = "lmcache.mp.autostart.wait_timeout"
 _SERVER_PACKAGE = "lmcache.v1.multiprocess"
 _DEFAULT_WAIT_TIMEOUT = 90.0
 _LOCAL_HOSTS = {"localhost", "127.0.0.1"}
-_DISALLOWED_SERVER_ARGS = {"--host", "--port", "--http-host"}
+_DISALLOWED_SERVER_ARGS = {"--host", "--port", "--http-host", "--transport"}
 _PING_TIMEOUT_SECONDS = 1.0
 _POLL_INTERVAL_SECONDS = 0.5
 _SHUTDOWN_TIMEOUT_SECONDS = 10.0
@@ -37,10 +37,9 @@ _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 def _load_mp_health_dependencies() -> "_RequestClientFactory":
     """Load health probe dependencies when a probe is executed.
 
-    The request client modules may require torch through transitive imports,
-    while most of this module only parses config or builds process commands.
-    Keeping these imports lazy lets config-only callers import this launcher
-    without torch.
+    The request modules may require torch through transitive imports, while most of
+    this module only parses config or builds process commands. Keeping these
+    imports lazy lets config-only callers import this launcher without torch.
 
     Returns:
         The transport client factory used to send a PING request.
@@ -263,6 +262,14 @@ class MPServerAutostartConfig:
     port: int
     wait_timeout: float
     server_args: tuple[str, ...]
+    transport: str = "grpc"
+
+    def __post_init__(self) -> None:
+        """Require a listener compatible with the connector's gRPC client."""
+        if self.transport != "grpc":
+            raise ValueError(
+                f"Unsupported MP autostart transport {self.transport!r}. Use grpc."
+            )
 
     @classmethod
     def from_extra_config(
@@ -270,6 +277,7 @@ class MPServerAutostartConfig:
         extra_config: object | None,
         server_host: str,
         server_port: int | str,
+        transport: str = "grpc",
     ) -> "MPServerAutostartConfig":
         """Build auto-start configuration from vLLM connector extra config.
 
@@ -279,13 +287,14 @@ class MPServerAutostartConfig:
                 prefixed with grpc://, from the resolved connector
                 endpoint.
             server_port: Port from the connector's resolved server endpoint.
+            transport: Server transport for an enabled launcher. Must be ``grpc``.
 
         Returns:
             Parsed ``MPServerAutostartConfig``.
 
         Raises:
             ValueError: If a configured value is invalid, including an IPv6 or
-                non-local host when auto-start is enabled.
+                non-local host or a non-gRPC transport when auto-start is enabled.
         """
         enabled = is_mp_server_autostart_enabled(extra_config)
         if not enabled:
@@ -314,10 +323,11 @@ class MPServerAutostartConfig:
             port=port,
             wait_timeout=wait_timeout,
             server_args=server_args,
+            transport=transport,
         )
 
     def command(self) -> list[str]:
-        """Build the HTTP MP server command.
+        """Build the HTTP MP server command with the configured request transport.
 
         Returns:
             Command arguments suitable for ``subprocess.Popen``.
@@ -332,6 +342,8 @@ class MPServerAutostartConfig:
             str(self.port),
             "--http-host",
             self.host,
+            "--transport",
+            self.transport,
             *self.server_args,
         ]
 

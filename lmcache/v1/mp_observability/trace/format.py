@@ -60,7 +60,7 @@ class Header(msgspec.Struct, tag="header", omit_defaults=True):
     level: str
     """Trace level: ``"storage"`` (StorageManager calls) or ``"events"``
     (the cache-event stream an MP server emits for the coordinator).
-    Future levels (``"request"``, ``"gpu"``) will share this format."""
+    Future levels (``"mq"``, ``"gpu"``) will share this format."""
 
     trace_schema_version: int
     """:data:`TRACE_SCHEMA_VERSION` at record time, enforced for storage

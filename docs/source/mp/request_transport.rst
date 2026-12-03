@@ -106,3 +106,6 @@ engine-driven tensor-data path uses a separate typed inline codec that shares
 the descriptor dtype allowlist. API-key authentication is optional and does
 not replace transport encryption; keep unauthenticated or insecure endpoints
 restricted to trusted networks.
+
+The request transport is independent of KV data transfer. The NIXL and
+Mooncake handshakes continue to use ``pyzmq``.

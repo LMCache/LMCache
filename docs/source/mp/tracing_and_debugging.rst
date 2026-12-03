@@ -320,7 +320,7 @@ changes (new arguments on a traced method, new codec tags) bump the
 schema version; framing changes bump the format version.
 
 **Extensibility.** The format is designed to accommodate future
-trace **levels** (``request``, ``gpu``). Adding a new traced method in an
+trace **levels** (``mq``, ``gpu``). Adding a new traced method in an
 existing level requires only decorating it on the recording side and
 registering a handler on the replay side — no format changes.
 
