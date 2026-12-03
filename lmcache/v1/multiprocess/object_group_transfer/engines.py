@@ -17,9 +17,13 @@ import torch
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l1_manager import get_l1_memory_tags
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    BulkyTransfer,
+    StepTransfer,
+)
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
-    TransferRun,
+    current_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaContext,
@@ -31,10 +35,6 @@ from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaEngine,
-)
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    TransferStep,
-    current_dma_contexts,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -178,24 +178,24 @@ def get_dma_context(
     return cast(DMAContext, cache_context.dma_context(engine))
 
 
-def transfer_run(
-    engine: TransferEngine, cache_context: BaseCacheContext, run: TransferRun
+def maybe_execute_bulky_transfer(
+    engine: TransferEngine, cache_context: BaseCacheContext, transfer: BulkyTransfer
 ) -> bool:
     """Let an engine's context move a whole run by a path of its own.
 
     Args:
         engine: The engine of the run's objects.
         cache_context: The transfer's cache context.
-        run: The run.
+        transfer: The run.
 
     Returns:
         False if nothing was done: the run is then staged per batch.
     """
-    return get_dma_context(cache_context, engine).transfer_run(run)
+    return get_dma_context(cache_context, engine).maybe_execute_bulky_transfer(transfer)
 
 
 def run_step(
-    engine: TransferEngine, cache_context: BaseCacheContext, step: TransferStep
+    engine: TransferEngine, cache_context: BaseCacheContext, step: StepTransfer
 ) -> None:
     """Run one step with its engine's context.
 

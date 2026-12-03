@@ -9,9 +9,9 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
 | `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `transfer_run` / `run_step`, which give a run or a step to the engine's context |
-| `dma_context.py` | `DMAContext`: one engine's side of a cache context (its staging slots; `transfer_run`, `run_step`, `flush`, `close`), and `TransferRun`. See [multi_l1_transfer.md](multi_l1_transfer.md) |
-| `transfer_step.py` | `TransferStep` (one batch: objects, kernels, direction), the `StagingBuffer` it lands in, `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses) |
+| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `maybe_execute_bulky_transfer` / `run_step`, which give a run or a step to the engine's context |
+| `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
+| `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `run_step`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, whose `run_step` raises `NotImplementedError` too |
@@ -49,10 +49,10 @@ peer owns select `NicDmaEngine`, whose `stage` raises
 
 A retrieve moves a group in steps: one kernel batch of full chunks, or the
 unfull chunk. `run_staged_loop` and `transfer_unfull_chunk` describe each as
-a `TransferStep` and give it to `engines.run_step(engine, context, step)`:
+a `StepTransfer` and give it to `engines.run_step(engine, context, step)`:
 
 ```python
-TransferStep(
+StepTransfer(
     memory_objs,   # the objects to stage, all of one engine
     block_ids,     # the block ids the kernels use
     staging_regions,  # staging -> one region per object
@@ -171,9 +171,9 @@ every single-L1 deployment sees: the result is the same as before the split.
 
 `transfer_kv_per_object_group` is called once per object group. It splits
 the chunks into runs and offers each run to its engine's context
-(`transfer_run`); a run the context does not take is staged per batch. The
+(`maybe_execute_bulky_transfer`); a run the context does not take is staged per batch. The
 direct copy and the native plan bypass `stage`, so they are
-`GpuDmaContext.transfer_run`'s own choice.
+`GpuDmaContext.maybe_execute_bulky_transfer`'s own choice.
 
 ```mermaid
 flowchart TD

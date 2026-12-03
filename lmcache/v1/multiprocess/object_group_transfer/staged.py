@@ -20,13 +20,13 @@ from lmcache.v1.mp_observability.event_bus import (
     get_event_bus,
     is_observability_enabled,
 )
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    StagingBuffer,
+    StepTransfer,
+)
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
-)
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    StagingBuffer,
-    TransferStep,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -327,7 +327,7 @@ def _batch_step(
     first: int,
     memory_objs: Sequence[MemoryObj],
     direction: "lmcache_native.TransferDirection",
-) -> TransferStep:
+) -> StepTransfer:
     """Return the step of one batch: chunks first to batch_len."""
 
     def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
@@ -348,7 +348,7 @@ def _batch_step(
             staging,
         )
 
-    return TransferStep(
+    return StepTransfer(
         memory_objs, block_ids_gpu, staging_regions, launch_kernels, direction
     )
 
@@ -362,7 +362,7 @@ def run_staged_loop(
     skip_first_n_tokens: int,
     direction: "lmcache_native.TransferDirection",
     *,
-    run_step: Callable[[TransferStep], None],
+    run_step: Callable[[StepTransfer], None],
     chunk_range: tuple[int, int] | None = None,
 ) -> None:
     """Stage and transfer chunks one batch at a time, with any engine.

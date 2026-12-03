@@ -23,7 +23,11 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     gpu_dma,
     transfer_kv_per_object_group,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAContext,
+    retrieve_dma_contexts,
+)
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     run_step,
@@ -33,10 +37,6 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    TransferStep,
-    retrieve_dma_contexts,
-)
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
@@ -154,7 +154,7 @@ def test_staging_an_object_a_peer_owns_is_not_implemented():
 
 def _step(
     memory_objs: list, block_ids: list[torch.Tensor], calls: list
-) -> TransferStep:
+) -> StepTransfer:
     """A step that records what it is asked, with one region per object."""
 
     def staging_regions(staging: object) -> list:
@@ -164,7 +164,7 @@ def _step(
     def launch_kernels(staging: object, ids: list[torch.Tensor]) -> None:
         calls.append(("launch", staging, ids))
 
-    return TransferStep(
+    return StepTransfer(
         memory_objs,
         block_ids,
         staging_regions,
@@ -192,9 +192,9 @@ class _OffStreamEngine:
         class _Context(DMAContext):
             def __init__(self) -> None:
                 super().__init__(MagicMock(), cache_context)
-                self._steps: list[TransferStep] = []
+                self._steps: list[StepTransfer] = []
 
-            def run_step(self, step: TransferStep) -> None:
+            def run_step(self, step: StepTransfer) -> None:
                 self._steps.append(step)
 
             def flush(self, on_done) -> None:

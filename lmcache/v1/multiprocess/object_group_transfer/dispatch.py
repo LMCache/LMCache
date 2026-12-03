@@ -11,11 +11,11 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import TransferRun
+from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    maybe_execute_bulky_transfer,
     run_step,
     split_into_runs,
-    transfer_run,
 )
 from lmcache.v1.multiprocess.object_group_transfer.staged import run_staged_loop
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -61,7 +61,7 @@ def transfer_kv_per_object_group(
         NotImplementedError: If an object is owned by a peer.
     """
     for engine, start, end in split_into_runs(memory_objs):
-        run = TransferRun(
+        transfer = BulkyTransfer(
             memory_objs,
             object_group_id,
             (start, end),
@@ -72,7 +72,7 @@ def transfer_kv_per_object_group(
             block_ids_gpu,
             block_ids_host,
         )
-        if transfer_run(engine, cache_context, run):
+        if maybe_execute_bulky_transfer(engine, cache_context, transfer):
             continue
         run_staged_loop(
             cache_context,

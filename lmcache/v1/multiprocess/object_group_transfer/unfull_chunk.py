@@ -12,13 +12,13 @@ import torch
 from lmcache import device_ops
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    StagingBuffer,
+    StepTransfer,
+)
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     select_engine,
-)
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import (
-    StagingBuffer,
-    TransferStep,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -270,7 +270,7 @@ def transfer_unfull_chunk(
     run_step(
         engine,
         cache_context,
-        TransferStep(
+        StepTransfer(
             [memory_obj], block_ids_gpu, staging_regions, launch_kernels, direction
         ),
     )

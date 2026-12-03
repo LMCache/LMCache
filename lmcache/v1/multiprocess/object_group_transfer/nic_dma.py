@@ -14,8 +14,8 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
-from lmcache.v1.multiprocess.object_group_transfer.transfer_step import TransferStep
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -47,7 +47,7 @@ class NicDmaEngine:
 class NicDmaContext(DMAContext):
     """Context for objects a peer owns. Not implemented yet."""
 
-    def run_step(self, step: TransferStep) -> None:
+    def run_step(self, step: StepTransfer) -> None:
         """Reject the step, retrieve or store: no engine moves these yet.
 
         Args:

@@ -25,10 +25,10 @@ One `DMAContext` per engine, built once per cache context and closed with it.
 class DMAContext:                   # the on-stream default
     def __init__(self, engine, cache_context): ...
 
-    def transfer_run(self, run: TransferRun) -> bool:
+    def maybe_execute_bulky_transfer(self, run: BulkyTransfer) -> bool:
         """Move a whole run by a path of its own. Default: False."""
 
-    def run_step(self, step: TransferStep) -> None:
+    def run_step(self, step: StepTransfer) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
     def flush(self, on_done) -> None: ...   # reports when all is queued
@@ -38,7 +38,7 @@ class DMAContext:                   # the on-stream default
 | | GPU DMA | NVMe DMA | NIC DMA |
 |---|---|---|---|
 | context class | `GpuDmaContext` | `DMAContext` | `NicDmaContext` |
-| `transfer_run` | direct copy, else native plan, else False | default (False) | default |
+| `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | default (False) | default |
 | `run_step` | default | default | rejects the step: not implemented |
 
 Every context stages in the cache context's slots and queues on its one
@@ -75,7 +75,7 @@ class NvmeDmaContext(DMAContext):
         register_gds_gpu_buffer(self._staging.buffer)
 
     def close(self): ...                 # drain its stream, deregister
-    def transfer_run(self, run): ...     # its own path
+    def maybe_execute_bulky_transfer(self, run): ...     # its own path
 ```
 
 - `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each slot starts on a multiple of `alignment` bytes. `buffer` is the one allocation, for the engine's driver to register.
@@ -115,16 +115,16 @@ L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
 ```python
 # transfer_kv_per_object_group
 for engine, start, end in split_into_runs(memory_objs):
-    run = TransferRun(...)
-    if transfer_run(engine, cache_context, run):    # the engine's own path
+    run = BulkyTransfer(...)
+    if maybe_execute_bulky_transfer(engine, cache_context, run):    # the engine's own path
         continue
     run_staged_loop(..., run_step=partial(run_step, engine, cache_context))
 ```
 
-`run_staged_loop` builds one `TransferStep` per batch, for stores too
-(`direction`), and names no engine. `transfer_run` returning False before it
+`run_staged_loop` builds one `StepTransfer` per batch, for stores too
+(`direction`), and names no engine. `maybe_execute_bulky_transfer` returning False before it
 did anything is the shape #5701's `stage_overlapped` has today, so that body
-can become `NvmeDmaContext.transfer_run`.
+can become `NvmeDmaContext.maybe_execute_bulky_transfer`.
 
 
 ## Not done here
