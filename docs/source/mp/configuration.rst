@@ -1188,13 +1188,13 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - Publish request snapshots. See :ref:`mp-request-snapshot`.
    * - ``lmcache.mp.shared_prefix_wait_ms``
      - ``0``
-     - Maximum wait in milliseconds from the first request's lookup. New
-       requests sharing all full chunks before their last token may wait for
-       its GPU prefix to become readable. A miss or a shorter hit releases
-       them to look up their own prefix. Zero disables waiting. Requires vLLM
-       prefix caching, a resolved hash block size and eager prefetch disabled.
-       A slow lookup or restore can add up to the configured wait before a
-       follower proceeds at the next scheduling opportunity.
+     - Once vLLM allocates GPU blocks to restore all full chunks before the
+       last token, new requests sharing those chunks may wait for the GPU
+       prefix to become readable. Requests arriving during an unresolved
+       lookup or a partial hit proceed independently. The wait limit is measured
+       in milliseconds from the restoring request's original lookup. Zero
+       disables waiting. Requires vLLM prefix caching, a resolved hash block
+       size and eager prefetch disabled.
    * - ``lmcache.mp.request_snapshot_interval_ms``
      - ``0``
      - Minimum interval in ms (nonnegative integer); ``0`` reports every step.

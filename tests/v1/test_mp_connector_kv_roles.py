@@ -387,7 +387,7 @@ def test_deferred_prefix_lookup_holds_no_read_locks(
 
 
 @pytest.mark.parametrize("hit", [0, 4])
-def test_deferred_prefix_lookup_resumes_on_insufficient_hit(
+def test_matching_lookups_proceed_on_pending_or_short_hit(
     mock_io: SimpleNamespace, hit: int
 ) -> None:
     connector = _prefix_connector(500)
@@ -398,14 +398,39 @@ def test_deferred_prefix_lookup_resumes_on_insufficient_hit(
     adapter.check_lookup_result.return_value = None
     try:
         assert connector.get_num_new_matched_tokens(owner, 0) == (None, True)
-        assert connector.get_num_new_matched_tokens(follower, 0) == (None, False)
+        assert connector.get_num_new_matched_tokens(follower, 0) == (None, True)
         adapter.check_lookup_result.return_value = hit
         assert connector.get_num_new_matched_tokens(owner, 0) == (hit, bool(hit))
         adapter.check_lookup_result.return_value = None
         assert connector.get_num_new_matched_tokens(later, 0) == (None, True)
-        # The follower cannot join a second wait for the same prefix.
         assert connector.get_num_new_matched_tokens(follower, 0) == (None, True)
         assert adapter.maybe_submit_lookup_request.call_args.args[0] == "f"
+    finally:
+        connector.shutdown()
+
+
+def test_wait_uses_first_allocated_full_hit(mock_io: SimpleNamespace) -> None:
+    """An unresolved request cannot block or retire another request's restore."""
+    connector = _prefix_connector(500)
+    adapter = mock_io.scheduler
+    slow, hit, early, late = (_request(rid) for rid in ("slow", "hit", "early", "late"))
+    for req in (slow, hit, early, late):
+        req.block_hashes = [b"a", b"b", b"c"]
+    adapter.check_lookup_result.side_effect = lambda rid: 8 if rid == "hit" else None
+    try:
+        assert connector.get_num_new_matched_tokens(slow, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(hit, 0) == (8, True)
+        assert connector.get_num_new_matched_tokens(early, 0) == (None, True)
+        connector.update_state_after_alloc(
+            hit, MagicMock(get_block_ids=lambda: ([1, 2],)), 8
+        )
+        connector.request_finished(slow, [])
+        # An in-flight lookup continues, while a fresh arrival can wait.
+        assert connector.get_num_new_matched_tokens(early, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(late, 0) == (None, False)
+        adapter.check_lookup_result.side_effect = None
+        adapter.check_lookup_result.return_value = 8
+        assert connector.get_num_new_matched_tokens(late, 8) == (0, False)
     finally:
         connector.shutdown()
 

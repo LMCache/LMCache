@@ -97,14 +97,18 @@ prompt token. Requests can share the wait only when that boundary, vLLM's
 chained block hash, cache salt and LMCache matching tags agree. Streaming
 inputs, preempted requests and unrepresentable boundaries use ordinary lookups.
 
+Requests look up their own prefixes while the earlier LOOKUP is pending, or
+while vLLM has yet to allocate GPU blocks for a full hit. The first request
+allocated a restore covering the boundary can then be reused by later arrivals.
+Several early arrivals may therefore issue independent restores.
+
 A follower waits **before** submitting its own LOOKUP, so it holds no server
 read locks during the wait. It continues as soon as its vLLM prefix-cache hit
-covers the boundary. Only vLLM can publish readable GPU blocks. If the first
-request misses, has a shorter hit, finishes or fails, the follower proceeds
-with its own normal lookup. The deadline starts at the first lookup. Each
-follower stays associated with that one attempt and cannot join a later wait
-for the same prefix. A matching cold burst can wait for the first miss.
-Messages, workers and GPU block ownership follow the existing protocol.
+covers the boundary. Only vLLM can publish readable GPU blocks. If the owner
+finishes or fails, the follower proceeds with ordinary lookup. The deadline
+starts at the owner's original lookup, including time spent awaiting allocation.
+Each follower stays associated with that one attempt and cannot join a later
+wait for the same prefix.
 
 ## Threading
 

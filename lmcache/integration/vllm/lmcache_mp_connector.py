@@ -1744,8 +1744,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         condition = num_external_tokens > 0 and tracker.needs_retrieve()
-        if self._shared_prefix_wait_s and not condition:
-            self._forget_prefix_restore(request.request_id)
+        if self._shared_prefix_wait_s:
+            flight = self._request_restores.get(request.request_id)
+            if not condition:
+                self._forget_prefix_restore(request.request_id)
+            elif (
+                flight is not None
+                and flight.owner == request.request_id
+                and tracker.num_lmcache_hit_tokens >= flight.key[0]
+            ):
+                # Concurrent lookups may resolve out of order. The first full
+                # restore with GPU blocks is the one later requests can wait on.
+                self._prefix_restores.setdefault(flight.key, flight)
         if tracker.state == LMCacheMPRequestState.PREFETCHING:
             # If need to retrieve, change to WAITING_FOR_LOAD
             # Otherwise, change to READY
@@ -2391,7 +2401,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 flight = _PrefixRestore(
                     key, rid, time.monotonic() + self._shared_prefix_wait_s
                 )
-                self._prefix_restores[key] = flight
             self._request_restores[rid] = flight
         # Keep the original deadline even if a later request starts another restore.
         return (
@@ -2403,7 +2412,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _forget_prefix_restore(self, request_id: str) -> None:
         flight = self._request_restores.pop(request_id, None)
-        if flight is not None and flight.owner == request_id:
+        if (
+            flight is not None
+            and flight.owner == request_id
+            and self._prefix_restores.get(flight.key) is flight
+        ):
             del self._prefix_restores[flight.key]
 
     def _cleanup_request_tracker(self, request_id: str) -> None:
