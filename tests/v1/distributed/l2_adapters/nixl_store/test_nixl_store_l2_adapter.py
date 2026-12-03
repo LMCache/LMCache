@@ -165,6 +165,34 @@ def _drain_scheduled_unlocks(adpt: NixlStoreL2Adapter, barrier_key: ObjectKey) -
 # =============================================================================
 
 
+@pytest.mark.parametrize("mem_config", [None, "auto", "dram"])
+def test_hf3fs_registers_l1_through_copy(mem_config: str | None) -> None:
+    """HF3FS registers L1 with mem_config dram, however the config is built."""
+    backend_params = {"file_path": "/tmp/nixl", "use_direct_io": "false"}
+    if mem_config is not None:
+        backend_params["mem_config"] = mem_config
+    config = NixlStoreL2AdapterConfig(
+        backend="HF3FS", backend_params=backend_params, pool_size=1
+    )
+    assert config.backend_params["mem_config"] == "dram"
+
+
+def test_hf3fs_rejects_zero_copy_registration() -> None:
+    """HF3FS zero-copy registration is rejected when the config is parsed."""
+    with pytest.raises(ValueError, match="dram_zc"):
+        NixlStoreL2AdapterConfig.from_dict(
+            {
+                "backend": "HF3FS",
+                "backend_params": {
+                    "file_path": "/tmp/nixl",
+                    "use_direct_io": "false",
+                    "mem_config": "dram_zc",
+                },
+                "pool_size": 1,
+            }
+        )
+
+
 @pytest.fixture
 def pages_per_file():
     return 1
