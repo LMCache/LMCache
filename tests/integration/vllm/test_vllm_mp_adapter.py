@@ -1556,15 +1556,22 @@ def test_heartbeat_lazy_start_wires_callback_before_start(fake_adapter) -> None:
 def test_worker_probes_selected_registration_and_skips_released_kv(
     fake_adapter, monkeypatch: pytest.MonkeyPatch, engine_driven: bool
 ) -> None:
-    """Sleep uses ordinary PING and never treats released KV as missing."""
+    """Active KV is checked directly and sleep uses ordinary PING."""
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
-    client.get_experimental.return_value.result.return_value = ["ping_registered"]
+    client.get_experimental.return_value.result.side_effect = TimeoutError(
+        "capability discovery timed out"
+    )
     if engine_driven:
         adapter.transfer_ctx = MagicMock(spec=EngineDrivenTransferContext)
     adapter.submit_store_request("start-probe", _op([[0]]), None)
     probe = FakeHeartbeatThread.instances[0].probe_callback
     assert probe is not None
+    client.ping_registered.return_value.result.return_value = True
+    assert probe() is True
+    client.get_experimental.assert_not_called()
+    client.ping_registered.reset_mock()
+
     client.ping_registered.return_value.result.return_value = False
     assert probe() is False
     expected_type = (
@@ -1588,7 +1595,6 @@ def test_worker_rebuilds_context_when_registration_is_missing(
     """The real heartbeat must recover a healthy worker whose entry was reaped."""
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
-    client.get_experimental.return_value.result.return_value = ["ping_registered"]
     client.ping_registered.return_value.result.return_value = False
     old = contexts[0]
     replacement = MagicMock()
