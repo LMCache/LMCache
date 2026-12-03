@@ -30,7 +30,7 @@ from lmcache.integration.sglang.unified_lmcache_mp_connector import (
 )
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.kv_format import detect_format
-from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ipc_key_to_object_keys,
@@ -125,6 +125,55 @@ def _submit_store(
     )
     assert operation is not None
     return operation
+
+
+def test_linker_uses_packed_prefix_for_lookup_retrieve_and_store() -> None:
+    """Packed inputs retain token-based offsets and cache identity across RPCs."""
+    client = Mock()
+    client.lookup.return_value.query.return_value = True
+    client.query_prefetch_status.return_value.query.return_value = True
+    client.query_prefetch_status.return_value.result.return_value = 16
+    packed = pack_token_ids(list(range(18)))
+
+    with _store_connector(client=client, revision="revision") as (
+        connector,
+        transfer,
+        _,
+    ):
+        lookup = connector.submit_lookup(
+            "lookup", packed, local_hit_tokens=8, cache_salt="tenant"
+        )
+        assert connector.poll_lookup(lookup) is None
+        assert connector.poll_lookup(lookup) == 16
+        connector.free_lookup_locks("lookup", start=0, end=8)
+        connector.submit_load(lookup, torch.arange(4, 12), local_hit_tokens=8)
+        store = connector.submit_store(
+            "store",
+            packed,
+            torch.arange(12, 20),
+            device_indices_start=8,
+            store_start=8,
+            cache_salt="tenant",
+        )
+        assert store is not None
+
+        keys = (
+            client.lookup.call_args.args[0],
+            client.free_lookup_locks.call_args.args[0],
+            transfer.submit_retrieve.call_args.args[1],
+            transfer.submit_store.call_args.args[1],
+        )
+        assert [(key.start, key.end) for key in keys] == [
+            (0, 16),
+            (0, 8),
+            (8, 16),
+            (8, 16),
+        ]
+        assert all(key.token_bytes == packed for key in keys)
+        assert all(key.cache_salt == "tenant" for key in keys)
+        assert all(
+            key.request_configs["lmcache.tag.revision"] == "revision" for key in keys
+        )
 
 
 def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
