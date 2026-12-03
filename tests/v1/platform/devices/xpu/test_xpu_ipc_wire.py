@@ -24,8 +24,6 @@ from lmcache.v1.transport.zmq.codec import (
     get_customized_encoder,
 )
 
-pytestmark = pytest.mark.no_shared_allocator
-
 METADATA = TensorMetadata("float32", (2, 3), (3, 1), 0, "device-uuid")
 HANDLE = (0, b"h" * 64, 24, 0, b"/refcounter", 0, b"e" * 64, False)
 
