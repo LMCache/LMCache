@@ -79,6 +79,17 @@ class _Resume:
     deferred: "Future[Any]"
 
 
+@dataclass
+class _Call:
+    """A callback posted to a worker from any thread."""
+
+    callback: Callable[[], None]
+
+
+# post, on a pool worker's thread only.
+_worker_local = threading.local()
+
+
 def current_worker_poster() -> Callable[[Callable[[], None]], None] | None:
     """Return a way to run a callback later on the calling pool worker.
 
@@ -89,7 +100,7 @@ def current_worker_poster() -> Callable[[Callable[[], None]], None] | None:
     Returns:
         post(callback), or None if the caller is not a pool worker.
     """
-    raise NotImplementedError
+    return getattr(_worker_local, "post", None)
 
 
 class AffinityThreadPool:
@@ -166,11 +177,17 @@ class AffinityThreadPool:
 
                 result.add_done_callback(resume)
 
+        def post(callback: Callable[[], None]) -> None:
+            q.put(_Call(callback))
+
+        _worker_local.post = post
         while True:
             item = q.get()
             if item is _SHUTDOWN:
                 break
-            if isinstance(item, _Resume):
+            if isinstance(item, _Call):
+                item.callback()
+            elif isinstance(item, _Resume):
                 resumed = held.pop(item.key)
                 _complete_from(resumed.future, item.deferred)
                 while resumed.waiting and item.key not in held:

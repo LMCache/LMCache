@@ -26,6 +26,7 @@ from tests.v1.multiprocess.nic_dma_test_utils import (
     FakeKernelEvent,
     FakeTransport,
     chunk_step,
+    kernels,
     payload_of,
     shadow_tags,
     wait_until,
@@ -52,15 +53,14 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     ended: list[dict] = []
     transport = FakeTransport(log)
     objs = [transport.borrowed(), transport.borrowed()]
-    monkeypatch.setattr(
-        nic_dma, "get_transfer_channel_context", lambda: transport, raising=False
-    )
-    monkeypatch.setattr(
-        nic_dma,
-        "record_completion_event",
-        lambda device, stream: FakeKernelEvent(),
-        raising=False,
-    )
+    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: transport)
+    events: list[FakeKernelEvent] = []
+
+    def record_completion_event(device: object, stream: object) -> FakeKernelEvent:
+        events.append(FakeKernelEvent())
+        return events[-1]
+
+    monkeypatch.setattr(nic_dma, "record_completion_event", record_completion_event)
     monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", _NoopDispatcher)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda c, b: b)
@@ -132,6 +132,8 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     for read in transport.reads:
         if not read.is_finished():
             read.finish(False)
+    for event in events:
+        event.complete = True
     entry.close()
     pool.shutdown()
 
@@ -146,7 +148,7 @@ def test_a_retrieve_of_borrowed_objects_is_answered_after_they_were_scattered(
     (read,) = server.transport.wait_for_reads(1)
     assert [obj for obj, _ in read.targets] == server.objs
     assert not reply.done()
-    assert not set(_COMPLETION) & set(server.log)
+    assert not any(entry in _COMPLETION for entry in server.log)
 
     read.finish(True)
     assert reply.result(timeout=5) == (b"completion-handle", True)
@@ -165,7 +167,7 @@ def test_a_retrieve_whose_peer_read_fails_is_answered_false(server) -> None:
     (read,) = server.transport.wait_for_reads(1)
     read.finish(False)
     assert reply.result(timeout=5) == (b"completion-handle", False)
-    assert [entry for entry in server.log if entry[0] == "kernels"] == []
+    assert kernels(server.log) == []
     assert server.log.count("finish_read_by_owner") == 1
     assert server.ended[-1]["num_tokens"] == 0
 

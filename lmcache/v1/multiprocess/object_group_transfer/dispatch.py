@@ -58,7 +58,7 @@ def transfer_kv_per_object_group(
 
     Raises:
         ValueError: If a None entry is found on retrieve.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     for engine, start, end in split_into_runs(cache_context, memory_objs):
         transfer = BulkyTransfer(

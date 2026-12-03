@@ -1,7 +1,6 @@
 # DMA Transfer Interface: One DMAContext per Engine
 
-Status: **implemented** for GPU DMA and NVMe DMA; NIC DMA is a placeholder
-that rejects its steps. The copy paths are described in
+Status: **implemented**. The copy paths are described in
 [lmcache_driven_transfer_copy_paths.md](lmcache_driven_transfer_copy_paths.md).
 
 Goal: several L1s can be enabled at once. Shared transfer code branches on no
@@ -49,6 +48,7 @@ class DMAContext:                   # the on-stream default
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
     def flush(self, on_done) -> None: ...   # reports when all is queued
+    def abort(self) -> None: ...            # the retrieve failed: drop kept steps
     def close(self) -> None: ...            # release what it holds
 ```
 
@@ -56,10 +56,12 @@ class DMAContext:                   # the on-stream default
 |---|---|---|---|
 | context class | `GpuDmaContext` | `DMAContext` | `NicDmaContext` |
 | `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | default (False) | default |
-| `run_step` | default | default | rejects the step: not implemented |
+| `run_step` | default | default | keeps the step |
+| `flush` | default | default | reads the kept steps, then queues their kernels |
+| `abort` | default | default | drops the kept steps |
 
-Every context stages in the cache context's slots and queues on its one
-stream, so allocation, GDS registration and order are exactly as before.
+GPU DMA and NVMe DMA stage in the cache context's slots; NIC DMA has slots
+of its own. All queue on the cache context's one stream.
 
 `register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
 whatever its `_create_cache_context` hook returned, so an override of the

@@ -62,12 +62,8 @@ def nic(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         events.append(FakeKernelEvent())
         return events[-1]
 
-    monkeypatch.setattr(
-        nic_dma, "get_transfer_channel_context", lambda: transport, raising=False
-    )
-    monkeypatch.setattr(
-        nic_dma, "record_completion_event", record_completion_event, raising=False
-    )
+    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: transport)
+    monkeypatch.setattr(nic_dma, "record_completion_event", record_completion_event)
     monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
     engine = NicDmaEngine()
     cache_context = FakeCacheContext(max_batch_size=2)
@@ -109,6 +105,8 @@ def nic(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     for read in transport.reads:
         if not read.is_finished():
             read.finish(False)
+    for event in events:
+        event.complete = True
     context.close()
     engine.close()
     pool.shutdown()
@@ -237,6 +235,23 @@ def test_a_lease_that_ends_mid_read_fails_the_retrieve_and_keeps_its_slots(
     wait_until(lambda: bool(later))
     assert later == [(True, _WORKER)]
     assert len(kernels(nic.log)) == 2
+
+
+def test_a_retrieve_fails_at_once_when_no_slots_can_become_free(nic) -> None:
+    """Both halves hold a read that outlived its lease and may never stop:
+    the next retrieve is not left waiting for them."""
+    for started in (1, 2):
+        objs = [nic.transport.borrowed() for _ in range(2)]
+        done = nic.retrieve(chunk_step(objs, nic.log))
+        nic.transport.wait_for_reads(started)
+        nic.transport.end_lease(objs[0])
+        wait_until(done.__len__)
+
+    objs = [nic.transport.borrowed() for _ in range(2)]
+    done = nic.retrieve(chunk_step(objs, nic.log))
+    wait_until(done.__len__)
+    assert done == [(False, _WORKER)]
+    assert len(nic.transport.reads) == 2
 
 
 def test_a_retrieve_that_failed_before_its_flush_leaves_nothing_behind(nic) -> None:
