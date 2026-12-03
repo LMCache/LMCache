@@ -13,7 +13,7 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.distributed.key_codec import encode_raw_block_key
+from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.l2_adapters.factory import (
     create_l2_adapter_from_registry,
 )
@@ -26,6 +26,7 @@ from tests.v1.distributed.l2_adapters.raw_block.test_raw_block_l2_adapter import
 )
 from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
     is_skip_safe_device_setup_error,
+    legacy_raw_block_key,
     make_aligned_memory_obj,
     make_memory_obj,
     make_object_key,
@@ -85,12 +86,20 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
     capacity_bytes = meta_total_bytes + 2 * slot_bytes
     meta_magic, meta_version = "LMCIDX01", 1
     config = _make_config(str(path), capacity_bytes=capacity_bytes)
-    good, stale = [make_object_key(i, cache_salt="tenant") for i in (10, 11)]
+    good = ObjectKey(
+        b"legacy-1",
+        "org/模型-SEP-%",
+        -1,
+        1 << 80,
+        "tenant",
+        tags={"é": "😀", "ascii": "line\nline"},
+    )
+    stale = make_object_key(11, cache_salt="tenant")
     payload = b"old raw-block payload"
     entries = {}
     with path.open("r+b") as image:
         for slot, key in enumerate((good, stale)):
-            encoded = encode_raw_block_key(key)
+            encoded = legacy_raw_block_key(key)
             offset = meta_total_bytes + slot * slot_bytes
             entries[encoded] = {"offset": offset, "size": len(payload)}
             identity = encoded if slot == 0 else "reused-slot"
@@ -146,6 +155,8 @@ def test_recover_legacy_checkpoint_and_reuse_stale_slot(tmp_path: Path):
         assert memory_obj_bytes(obj) == payload
         assert _run_store(adapter, [stale], [make_memory_obj(payload)])
         assert adapter.get_usage().total_bytes_used == 2 * slot_bytes
+        adapter.delete([good, stale])
+        assert adapter.get_usage().bytes_by_cache_salt == {}
     finally:
         adapter.close()
 

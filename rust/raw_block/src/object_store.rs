@@ -2,6 +2,7 @@
 
 //! RawBlock object index and the native connector that owns it.
 
+use super::key_codec::{decode_key, encode_key};
 use super::RawBlockDevice;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -608,8 +609,7 @@ struct Backend {
     checkpoint_lock: Mutex<()>,
     stop_checkpoint: (Mutex<bool>, Condvar),
     event_fd: super::FdGuard,
-    encode: Py<PyAny>,
-    decode: Py<PyAny>,
+    object_key_type: Py<PyAny>,
 }
 
 impl Backend {
@@ -1195,16 +1195,15 @@ impl Backend {
     }
 }
 
-impl Backend {
-    fn encode(&self, py: Python<'_>, keys: &[Py<PyAny>]) -> PyResult<Vec<String>> {
-        keys.iter()
-            .map(|key| self.encode.call1(py, (key,))?.extract(py))
-            .collect()
-    }
+fn encode_keys(py: Python<'_>, keys: &[Py<PyAny>]) -> PyResult<Vec<String>> {
+    keys.iter().map(|key| encode_key(key.bind(py))).collect()
+}
 
+impl Backend {
     fn decode<'py>(&self, py: Python<'py>, keys: Vec<String>) -> Vec<Bound<'py, PyAny>> {
+        let object_key_type = self.object_key_type.bind(py);
         keys.into_iter()
-            .filter_map(|key| self.decode.call1(py, (key,)).ok().map(|k| k.into_bound(py)))
+            .filter_map(|key| decode_key(object_key_type, &key).ok())
             .collect()
     }
 
@@ -1338,20 +1337,21 @@ impl RawBlockConnector {
 #[pymethods]
 impl RawBlockConnector {
     #[new]
-    #[pyo3(signature = (setup_config, encode_key, decode_key, l1=None, gpu_count=None,
+    #[pyo3(signature = (setup_config, l1=None, gpu_count=None,
                         num_workers=None, per_op_workers=None))]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         setup_config: &str,
-        encode_key: Py<PyAny>,
-        decode_key: Py<PyAny>,
         l1: Option<(usize, usize, usize)>,
         gpu_count: Option<&Bound<'_, PyAny>>,
         num_workers: Option<usize>,
         per_op_workers: Option<HashMap<String, usize>>,
     ) -> PyResult<Self> {
         let cfg = Config::parse(setup_config)?;
+        let object_key_type = py
+            .import("lmcache.v1.distributed.api")?
+            .getattr("ObjectKey")?
+            .unbind();
         let worker_counts = cfg.worker_counts(num_workers, &per_op_workers.unwrap_or_default())?;
         let align = cfg.block_align;
         let meta_len = cfg.meta_total_bytes;
@@ -1490,8 +1490,7 @@ impl RawBlockConnector {
             }),
             checkpoint_lock: Mutex::new(()),
             stop_checkpoint: (Mutex::new(false), Condvar::new()),
-            encode: encode_key,
-            decode: decode_key,
+            object_key_type,
         });
         if backend.config.load_checkpoint_on_init {
             backend.restore(py)?;
@@ -1547,7 +1546,7 @@ impl RawBlockConnector {
             ));
         }
         let backend = &self.running()?.backend;
-        let encoded = backend.encode(py, &keys)?;
+        let encoded = encode_keys(py, &keys)?;
         let mut placements = vec![None; keys.len()];
         let policy = backend.config.fdp_data_placement_policy.as_str();
         if backend.config.fdp_enabled && policy != "none" {
@@ -1579,7 +1578,7 @@ impl RawBlockConnector {
     }
 
     fn submit_batch_exists(&self, py: Python<'_>, keys: Vec<Py<PyAny>>) -> PyResult<u64> {
-        self.submit(1, self.running()?.backend.encode(py, &keys)?, Kind::Lookup)
+        self.submit(1, encode_keys(py, &keys)?, Kind::Lookup)
     }
 
     fn submit_batch_get(
@@ -1593,20 +1592,16 @@ impl RawBlockConnector {
                 "keys and objects must have the same length",
             ));
         }
-        self.submit(
-            2,
-            self.running()?.backend.encode(py, &keys)?,
-            Kind::Load(objs),
-        )
+        self.submit(2, encode_keys(py, &keys)?, Kind::Load(objs))
     }
 
     fn submit_batch_delete(&self, py: Python<'_>, keys: Vec<Py<PyAny>>) -> PyResult<u64> {
-        self.submit(3, self.running()?.backend.encode(py, &keys)?, Kind::Delete)
+        self.submit(3, encode_keys(py, &keys)?, Kind::Delete)
     }
 
     fn submit_unlock(&self, py: Python<'_>, keys: Vec<Py<PyAny>>) -> PyResult<()> {
         let backend = &self.running()?.backend;
-        let keys = backend.encode(py, &keys)?;
+        let keys = encode_keys(py, &keys)?;
         backend.state.lock().unwrap().unlock(&keys);
         Ok(())
     }

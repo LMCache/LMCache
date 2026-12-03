@@ -16,6 +16,7 @@
 //!   enqueuing; violations result in an immediate Python `ValueError`.
 
 pub mod checkpoint;
+mod key_codec;
 mod object_store;
 
 use pyo3::exceptions::{

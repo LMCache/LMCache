@@ -152,18 +152,6 @@ def decode_storage_key(
     )
 
 
-def encode_raw_block_key(key: ObjectKey) -> str:
-    """Preserve the RawBlock key stored in checkpoints and slot identities."""
-    return format_storage_key(
-        key, "{quoted_model}@{rank}@{group}@{hash}{suffix}", rank_format="#010x"
-    )
-
-
-def decode_raw_block_key(encoded: str) -> ObjectKey:
-    """Recover a RawBlock key, including percent-escaped model names."""
-    return decode_storage_key(encoded, model_decoder=urllib.parse.unquote)
-
-
 def decode_fs_filename(filename: str) -> ObjectKey:
     """Recover a Python/native FS key; reject invalid suffixes and fields."""
     if not filename.endswith(".data"):
