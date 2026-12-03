@@ -213,6 +213,12 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    @property
+    def align_bytes(self) -> int:
+        """Bytes a region passed to register_memory_region must start and
+        end on (the L1 alignment)."""
+        raise NotImplementedError
+
     def register_memory_region(
         self, ptr: int, size: int, device_id: int | None = None
     ) -> int:

@@ -92,6 +92,8 @@ def payload_of(obj: BorrowedMemoryObj) -> bytes:
 class FakeTransport:
     """The transfer channel context and the peers behind it."""
 
+    align_bytes = CHUNK_BYTES
+
     def __init__(self, log: list[Any]) -> None:
         self._log = log
         self._lock = threading.Lock()
@@ -105,6 +107,7 @@ class FakeTransport:
     def register_memory_region(
         self, ptr: int, size: int, device_id: int | None = None
     ) -> int:
+        assert ptr % self.align_bytes == 0 and size % self.align_bytes == 0
         region = next(self._region_ids)
         self.regions[region] = (ptr, size)
         return region

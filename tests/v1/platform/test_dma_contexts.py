@@ -66,6 +66,9 @@ def test_dma_staging_slots_start_on_the_alignment(context):
     ]
     assert offsets == [0, -(-slot_bytes // alignment) * alignment]
     assert staging.get_temp_object_group_buffer(1, 0).numel() == slot_bytes
+    # A driver that registers the whole buffer needs both ends aligned.
+    assert start % alignment == 0
+    assert staging.buffer.numel() % alignment == 0
 
 
 def test_a_dma_stream_is_not_the_contexts_stream(context):

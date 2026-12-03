@@ -415,8 +415,10 @@ class NicDmaContext(DMAContext):
         self._half_slots = max(
             cache_context.max_batch_size, NIC_STAGING_BYTES // chunk_bytes // 2
         )
-        slots = cache_context.allocate_dma_staging(2 * self._half_slots)
         transfer_channel = get_transfer_channel_context()
+        slots = cache_context.allocate_dma_staging(
+            2 * self._half_slots, transfer_channel.align_bytes
+        )
         self._region_id = transfer_channel.register_memory_region(
             slots.buffer.data_ptr(), slots.buffer.numel(), slots.buffer.device.index
         )
