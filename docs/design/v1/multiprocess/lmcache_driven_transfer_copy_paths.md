@@ -172,8 +172,9 @@ every single-L1 deployment sees: the result is the same as before the split.
 
 `transfer_kv_per_object_group` is called once per object group. It splits
 the chunks into runs and offers each run to its engine's context
-(`maybe_execute_bulky_transfer`); a run the context does not take is staged per batch. The
-direct copy and the native plan bypass `stage`, so they are
+as a `BulkyTransfer` (`maybe_execute_bulky_transfer`); a run the context does
+not take is staged per batch, one `StepTransfer` each. The direct copy and
+the native plan bypass `stage`, so they are
 `GpuDmaContext.maybe_execute_bulky_transfer`'s own choice.
 
 ```mermaid

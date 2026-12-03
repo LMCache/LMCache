@@ -16,17 +16,34 @@ Scope: retrieve for every engine; store for GPU DMA and NVMe DMA.
 - An engine had no object that lives with the cache context, so it had nowhere to keep streams or staging slots of its own.
 - `select_engine` tested the object's class, so every `BorrowedMemoryObj` went to NIC DMA, also a borrow from shared CXL memory, which has a host pointer.
 
+## Transfers
+
+`transfer_kv_per_object_group` cuts an object group's chunks into runs of
+consecutive chunks of one engine.
+
+```python
+# lmcache/v1/multiprocess/object_group_transfer/api.py
+BulkyTransfer(memory_objs, object_group_id, chunk_range, skip_first_n_tokens,
+              direction, batch_size, transfer_key, block_ids_gpu, block_ids_host)
+StepTransfer(memory_objs, block_ids, staging_regions, launch_kernels, direction)
+```
+
+- A `BulkyTransfer` is one run, offered to its engine as a whole.
+- If the engine does not take it, the run is split into `StepTransfer`s, one per batch: the objects to stage and the kernels of that batch. The unfull chunk is one step too.
+- `StagingBuffer` (same file) is where a step's objects land; a cache context is one.
+
 ## The context
 
-One `DMAContext` per engine, built once per cache context and closed with it.
+One `DMAContext` per engine, with the same lifecycle as the owning cache
+context: built once for it and closed with it.
 
 ```python
 # lmcache/v1/multiprocess/object_group_transfer/dma_context.py
 class DMAContext:                   # the on-stream default
     def __init__(self, engine, cache_context): ...
 
-    def maybe_execute_bulky_transfer(self, run: BulkyTransfer) -> bool:
-        """Move a whole run by a path of its own. Default: False."""
+    def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
+        """Move the whole run by a path of its own. Default: False."""
 
     def run_step(self, step: StepTransfer) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
@@ -52,6 +69,10 @@ contexts (`attach_dma_contexts`, `dma_context(kind)`) and its `close` closes
 them first (`close_dma_contexts`). `lmcache/v1/platform` cannot import the
 transfer package, so it sees them as `AttachedDMA` objects that only need
 `close`.
+
+`dma_context.py` also holds `RetrieveDMAContexts` and
+`retrieve_dma_contexts`, which note the contexts one retrieve used and flush
+them.
 
 ## Adding resources to an engine
 
@@ -117,18 +138,18 @@ L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
 
 ```python
 # transfer_kv_per_object_group
-for engine, start, end in split_into_runs(memory_objs):
-    run = BulkyTransfer(...)
-    if maybe_execute_bulky_transfer(engine, cache_context, run):    # the engine's own path
+for engine, start, end in split_into_runs(cache_context, memory_objs):
+    transfer = BulkyTransfer(...)
+    if maybe_execute_bulky_transfer(engine, cache_context, transfer):  # its own path
         continue
     run_staged_loop(..., run_step=partial(run_step, engine, cache_context))
 ```
 
 `run_staged_loop` builds one `StepTransfer` per batch, for stores too
-(`direction`), and names no engine. `maybe_execute_bulky_transfer` returning False before it
-did anything is the shape #5701's `stage_overlapped` has today, so that body
-can become `NvmeDmaContext.maybe_execute_bulky_transfer`.
-
+(`direction`), and names no engine. `maybe_execute_bulky_transfer` returning
+False before it did anything is the shape #5701's `stage_overlapped` has
+today, so that body can become
+`NvmeDmaContext.maybe_execute_bulky_transfer`.
 
 ## Not done here
 
