@@ -42,8 +42,10 @@ logger = init_logger(__name__)
 # 6 MiB and 80 MiB chunks alike.
 NIC_STAGING_BYTES = 512 << 20
 # The watcher's pause between polls: it doubles while nothing completes.
+# A read lands within a few ms and every late look adds to the time to
+# first token, so the pause stays short while something is watched.
 _POLL_MIN_S = 50e-6
-_POLL_MAX_S = 1e-3
+_POLL_MAX_S = 200e-6
 
 
 class NicDmaEngine:
@@ -263,6 +265,8 @@ class NicDmaContext(DMAContext):
         self._watcher = engine
         self._slots: SlotStaging | None = None
         self._half_slots = 0
+        # Bytes from one slot's start to the next one's.
+        self._slot_stride = 0
         self._transfer_channel: TransferChannelContext | None = None
         self._region_id = -1
         self._kept: list[_KeptStep] = []
@@ -314,10 +318,8 @@ class NicDmaContext(DMAContext):
                 )
         skipped = probe.first_chunk or 0
         end = max(region.data_ptr() + region.nbytes for region in regions)
-        covered = sum(
-            _slot_start(slots, slot) < end
-            for slot in range(skipped, 2 * self._half_slots)
-        )
+        first = _slot_start(slots, 0) + skipped * self._slot_stride
+        covered = -(-(end - first) // self._slot_stride)
         if covered > self._half_slots:
             raise ValueError(
                 f"A step of {covered} staging slots, {self._half_slots} per wave"
@@ -419,6 +421,7 @@ class NicDmaContext(DMAContext):
             slots.buffer.data_ptr(), slots.buffer.numel(), slots.buffer.device.index
         )
         self._transfer_channel = transfer_channel
+        self._slot_stride = _slot_start(slots, 1) - _slot_start(slots, 0)
         self._slots = slots
         logger.info(
             "NIC staging: %d slots, %d MiB on %s",
