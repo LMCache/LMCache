@@ -39,46 +39,31 @@ def test_all_rpc_contracts_have_explicit_named_methods() -> None:
 
 
 # test-import: allow -- AST contract check intentionally scans checkout sources.
-def test_business_callers_respect_request_transport_boundaries() -> None:
-    """Worker clients use the factory, and the legacy listener stays server-side."""
+def test_business_callers_create_clients_through_factory() -> None:
+    """Product code outside the client transport builds clients via the factory."""
     repo_root = repo_path()
     product = repo_root / "lmcache"
     client_transport = product / "v1/client/transport"
-    server_transport = product / "v1/multiprocess/transport"
-    implementation_tests = {
-        repo_root / "tests/v1/multiprocess/test_mq.py",
-        repo_root / "tests/v1/multiprocess/test_zmq_auth.py",
-    }
+    forbidden_modules = ["lmcache.v1.client.transport.grpc_impl"]
     violations: list[str] = []
-    for source_root in (product, repo_root / "tests"):
-        for path in source_root.rglob("*.py"):
-            forbidden_modules = []
-            if (
-                not path.is_relative_to(server_transport)
-                and path not in implementation_tests
-            ):
-                forbidden_modules.append("lmcache.v1.multiprocess.transport.zmq_impl")
-            if source_root == product and not path.is_relative_to(client_transport):
-                forbidden_modules.append("lmcache.v1.client.transport.grpc_impl")
-            if not forbidden_modules:
+    for path in product.rglob("*.py"):
+        if path.is_relative_to(client_transport):
+            continue
+        package = ".".join(path.relative_to(repo_root).parent.parts)
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = resolve_name("." * node.level + (node.module or ""), package)
+                imports = [f"{module}.{alias.name}" for alias in node.names]
+            elif isinstance(node, ast.Import):
+                imports = [alias.name for alias in node.names]
+            else:
                 continue
-            package = ".".join(path.relative_to(repo_root).parent.parts)
-            tree = ast.parse(path.read_text())
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    module = resolve_name(
-                        "." * node.level + (node.module or ""), package
-                    )
-                    imports = [f"{module}.{alias.name}" for alias in node.names]
-                elif isinstance(node, ast.Import):
-                    imports = [alias.name for alias in node.names]
-                else:
-                    continue
-                if any(
-                    name == module or name.startswith(f"{module}.")
-                    for name in imports
-                    for module in forbidden_modules
-                ):
-                    violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+            if any(
+                name == module or name.startswith(f"{module}.")
+                for name in imports
+                for module in forbidden_modules
+            ):
+                violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
 
     assert violations == []

@@ -71,7 +71,6 @@ from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.ipc_policy import set_isolated_ipc
-from lmcache.v1.transport.zmq import ZMQ_MIGRATION_DOC_URL
 
 if TYPE_CHECKING:
     # First Party
@@ -481,7 +480,9 @@ def _start_cache_server(
             raise ValueError(
                 f"unsupported request transport {transport!r}: the MP server "
                 "speaks gRPC only. Start it with --transport grpc and point "
-                f"clients at grpc://host:port. See {ZMQ_MIGRATION_DOC_URL}"
+                "clients at grpc://host:port. See "
+                "https://docs.lmcache.ai/mp/request_transport.html"
+                "#mp-migrating-from-zmq"
             )
         server: RequestServer = create_request_server(
             modules_for_service(components.modules, "worker"),

@@ -383,31 +383,6 @@ def test_module_annotations_cover_and_match_generated_grpc_methods() -> None:
         validate_method_handler(codec, handlers[codec.operation])
 
 
-def test_grpc_imports_do_not_load_zmq_runtime() -> None:
-    """The gRPC transport imports without loading the ZMQ runtime."""
-    script = r"""
-import importlib.abc
-import sys
-
-banned = (
-    "lmcache.v1.multiprocess.transport.zmq_impl",
-)
-
-
-class LegacyProtocolBlocker(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if any(fullname == name or fullname.startswith(name + ".") for name in banned):
-            raise ImportError(f"gRPC imported legacy module: {fullname}")
-        return None
-
-
-sys.meta_path.insert(0, LegacyProtocolBlocker())
-import lmcache.v1.client.transport.grpc_impl.client
-import lmcache.v1.multiprocess.transport.grpc_impl.server
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
-
-
 def test_grpc_client_import_does_not_load_server_implementation() -> None:
     """Creating a gRPC request client loads no server code, lazily or not."""
     script = r"""

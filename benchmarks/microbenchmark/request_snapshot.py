@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Benchmark snapshot preparation and per-server ZMQ encoding.
+"""Benchmark snapshot preparation and per-server gRPC request encoding.
 
 Run with LMCache and vLLM installed::
 
@@ -41,7 +41,11 @@ import torch  # noqa: F401 -- initialize torch before native LMCache imports
 from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 from lmcache.v1.multiprocess.custom_types import RequestSnapshot, RequestSnapshotEntry
-from lmcache.v1.multiprocess.transport.zmq_impl.mq import msgspec_encode
+from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
+
+_REPORT_SNAPSHOT = get_method_codec_registry().by_full_name[
+    "lmcache.mp.ManagementService.ReportRequestSnapshot"
+]
 
 
 def connector_config(mode: str, interval_ms: int) -> VllmConfig:
@@ -148,7 +152,9 @@ def measure(
                     report_steps.append(step)
                     started = time.perf_counter_ns()
                     for _ in range(workload.servers):
-                        payload = msgspec_encode(snapshot, RequestSnapshot)
+                        payload = _REPORT_SNAPSHOT.request_encoder(
+                            (snapshot,), {}
+                        ).SerializeToString()
                         encoded_bytes += len(payload)
                     encoding_ns.append(time.perf_counter_ns() - started)
                     # Exclude payload cleanup from callback timing.

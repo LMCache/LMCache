@@ -18,28 +18,19 @@ def create_request_server(
     modules: list[EngineModule],
     mp_config: MPServerConfig,
 ) -> RequestServer:
-    """Create a configured request server for the selected transport.
+    """Create the configured gRPC request server.
 
     Args:
         modules: Ordered business modules composing the cache server.
-        mp_config: Multiprocess server configuration selecting ZMQ or gRPC.
-            Both transports load the same accepted request keys and enforce
-            them on every request; keys also protect the HTTP API.
+        mp_config: Multiprocess server configuration. Accepted request keys
+            are enforced on every request; they also protect the HTTP API.
 
     Returns:
         Configured, but not yet started, request server.
     """
-    if mp_config.transport == "grpc":
-        # First Party
-        from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
-            build_grpc_request_server,
-        )
-
-        return build_grpc_request_server(modules, mp_config)
-
     # First Party
-    from lmcache.v1.multiprocess.transport.zmq_impl.server import (
-        build_zmq_request_server,
+    from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+        build_grpc_request_server,
     )
 
-    return build_zmq_request_server(modules, mp_config)
+    return build_grpc_request_server(modules, mp_config)

@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 # Third Party
 import msgspec
 import pytest
-import zmq
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -25,13 +24,6 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
 from lmcache.v1.transport.grpc.method_registry import (
     get_method_codec_registry,
-)
-from lmcache.v1.transport.zmq.codec import msgspec_encode
-from lmcache.v1.transport.zmq.wire import (
-    ZMQ_ERROR_OPERATION,
-    decode_error_response,
-    decode_operation,
-    encode_operation,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache.v1.transport.grpc._proto_gen.lmcache_driven_service_pb2 as transfer_pb2
@@ -245,32 +237,6 @@ def test_registration_errors_reach_client_and_leave_server_usable(
         assert client.register_kv_cache(*_payload(3, None)).result(timeout=5) is None
     finally:
         client.close()
-        server.close()
-
-
-def test_legacy_zmq_server_handles_registration_frames(
-    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
-) -> None:
-    """A legacy worker receives an arity error and can retry a full registration."""
-    module, _ = registration
-    config = MPServerConfig(transport="zmq", host="127.0.0.1", port=0)
-    server: Any = create_request_server([module], config)
-    server.start()
-    try:
-        with zmq.Context.instance().socket(zmq.DEALER) as peer:
-            peer.setsockopt(zmq.RCVTIMEO, 5000)
-            peer.setsockopt(zmq.LINGER, 0)
-            peer.connect(server.socket.getsockopt_string(zmq.LAST_ENDPOINT))
-            header = [msgspec.msgpack.encode(7), encode_operation("register_kv_cache")]
-            values = [msgspec_encode(v, type(v)) for v in _payload(4, None)]
-            peer.send_multipart(header + values[:7])
-            _, operation, payload = peer.recv_multipart()
-            assert decode_operation(operation) == ZMQ_ERROR_OPERATION
-            error = decode_error_response(payload)
-            assert error.code == "invalid_argument" and "count" in error.message
-            peer.send_multipart(header + values)
-            assert peer.recv_multipart() == header
-    finally:
         server.close()
 
 
