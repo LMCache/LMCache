@@ -364,7 +364,7 @@ enum Record {
 
 enum Outcome {
     Store(bool, u64),
-    Bitmap(Vec<bool>, Vec<String>),
+    Bitmap(Vec<bool>),
     Delete,
 }
 
@@ -532,7 +532,7 @@ impl Kind {
     fn failed(&self, len: usize) -> Outcome {
         match self {
             Kind::Store(..) => Outcome::Store(false, 0),
-            Kind::Lookup | Kind::Load(..) => Outcome::Bitmap(vec![false; len], Vec::new()),
+            Kind::Lookup | Kind::Load(..) => Outcome::Bitmap(vec![false; len]),
             Kind::Delete => Outcome::Delete,
         }
     }
@@ -1113,7 +1113,6 @@ impl Backend {
 
     fn load(&self, keys: &[String], objs: Vec<Py<PyAny>>) -> Outcome {
         let mut results = vec![false; keys.len()];
-        let mut accessed = Vec::new();
         Python::with_gil(|py| {
             let mut reads = Vec::new();
             let mut items = Vec::new();
@@ -1172,11 +1171,10 @@ impl Backend {
                 };
                 if ok && current && self.restore_positions(py, objs[i].bind(py), &entry).is_ok() {
                     results[i] = true;
-                    accessed.push(key.clone());
                 }
             }
         });
-        Outcome::Bitmap(results, accessed)
+        Outcome::Bitmap(results)
     }
 
     fn restore_positions(
@@ -1256,7 +1254,7 @@ impl Lane {
                             backend.store(&keys, objs, &placements)
                         }
                         Kind::Lookup if !unavailable => {
-                            Outcome::Bitmap(backend.state.lock().unwrap().lookup(&keys), Vec::new())
+                            Outcome::Bitmap(backend.state.lock().unwrap().lookup(&keys))
                         }
                         Kind::Load(objs) if !unavailable => backend.load(&keys, objs),
                         Kind::Delete => {
@@ -1637,7 +1635,6 @@ impl RawBlockConnector {
         py: Python<'_>,
         notify_stored: &Bound<'_, PyAny>,
         notify_deleted: &Bound<'_, PyAny>,
-        notify_accessed: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<(u64, bool, &'static str, Py<PyAny>)>> {
         let backend = &self.running()?.backend;
         let mut counter = 0;
@@ -1662,14 +1659,7 @@ impl RawBlockConnector {
                         Outcome::Store(ok, bytes) => {
                             (ok, bytes.into_pyobject(py)?.into_any().unbind())
                         }
-                        Outcome::Bitmap(bitmap, keys) => {
-                            if !keys.is_empty() {
-                                if let Err(error) =
-                                    notify_accessed.call1((backend.decode(py, keys),))
-                                {
-                                    error.write_unraisable(py, Some(notify_accessed));
-                                }
-                            }
+                        Outcome::Bitmap(bitmap) => {
                             (true, bitmap.into_pyobject(py)?.into_any().unbind())
                         }
                         Outcome::Delete => (true, py.None()),
