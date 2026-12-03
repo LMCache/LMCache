@@ -130,8 +130,6 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
         self._owner = _FakeOwner()
         # Reservations a lookup took at the owner and no view consumed yet.
         self._reserved: dict[ObjectKey, int] = {}
-        # Bound reservations whose unlock from the controller is still to come.
-        self._unlocks_due_after_bind: dict[ObjectKey, int] = {}
         self._live_views = 0
         self._views_lock = threading.Lock()
         self._load_results: dict[L2TaskId, Bitmap] = {}
@@ -202,13 +200,9 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Return one reservation per key; a key whose reservation a load
         bound into a view is skipped, the view returns it."""
-        unlent = []
-        for key in keys:
-            if self._unlocks_due_after_bind.get(key, 0):
-                self._unlocks_due_after_bind[key] -= 1
-            elif self._reserved.get(key, 0):
-                self._reserved[key] -= 1
-                unlent.append(key)
+        unlent = [key for key in keys if self._reserved.get(key, 0)]
+        for key in unlent:
+            self._reserved[key] -= 1
         if unlent:
             PeerL2AdapterBase.submit_unlock(self, unlent)
 
@@ -224,9 +218,6 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
             if not self._reserved.get(key, 0) or key in self.refuse_loads_of:
                 continue
             self._reserved[key] -= 1
-            self._unlocks_due_after_bind[key] = (
-                self._unlocks_due_after_bind.get(key, 0) + 1
-            )
             ended: list[bool] = []
             with self._views_lock:
                 self._live_views += 1

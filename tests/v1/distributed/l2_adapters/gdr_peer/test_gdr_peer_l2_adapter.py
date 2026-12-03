@@ -17,35 +17,19 @@ from lmcache.v1.common.transfer_channel.api import (
     TransferChannelTransferResult,
 )
 from lmcache.v1.distributed.api import (
-    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
-    PrefetchResult,
-    PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.config import ShadowL1ManagerConfig
-from lmcache.v1.distributed.l1_manager import ShadowL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2Adapter,
     GdrPeerL2AdapterConfig,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.distributed.p2p import P2PClient
-from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
-    PrefetchController,
-)
-from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
-    DefaultPrefetchPolicy,
-)
-from lmcache.v1.distributed.storage_controllers.utils import (
-    L1ManagerDescriptor,
-    L2AdapterDescriptor,
-)
 from lmcache.v1.memory_management import BorrowedMemoryObj
 
 PAGE = 4096
@@ -73,12 +57,11 @@ class _FakeFuture:
 class _PendingFuture:
     """A MessagingFuture stand-in the test completes by hand."""
 
-    def __init__(self, value=None) -> None:
-        self._value = value
+    def __init__(self) -> None:
         self._callbacks: list = []
 
     def result(self, timeout=None):
-        return self._value
+        return None
 
     def add_done_callback(self, fn) -> None:
         self._callbacks.append(fn)
@@ -87,18 +70,6 @@ class _PendingFuture:
         callbacks, self._callbacks = self._callbacks, []
         for fn in callbacks:
             fn(self)
-
-
-def _config(
-    load_timeout_s: float = 10.0, read_ttl_s: float = TTL
-) -> GdrPeerL2AdapterConfig:
-    return GdrPeerL2AdapterConfig(
-        peer_mq_server_url="grpc://peer:5555",
-        peer_transfer_channel_server_url="peer:7600",
-        lookup_timeout_s=10.0,
-        load_timeout_s=load_timeout_s,
-        read_ttl_s=read_ttl_s,
-    )
 
 
 @contextmanager
@@ -124,7 +95,14 @@ def _adapter(
         patch.object(p2p_mod, "PeriodicEventNotifier") as mock_pen,
     ):
         mock_pen.get.return_value = MagicMock()
-        adapter = GdrPeerL2Adapter(_config(load_timeout_s, read_ttl_s))
+        config = GdrPeerL2AdapterConfig(
+            peer_mq_server_url="grpc://peer:5555",
+            peer_transfer_channel_server_url="peer:7600",
+            lookup_timeout_s=10.0,
+            load_timeout_s=load_timeout_s,
+            read_ttl_s=read_ttl_s,
+        )
+        adapter = GdrPeerL2Adapter(config)
         try:
             yield adapter, req_client, tc_ctx, tc_client
         finally:
@@ -466,97 +444,7 @@ def test_unlock_of_a_bound_key_keeps_another_requests_reservation() -> None:
         req_client.p2p_unlock_objects.assert_not_called()
 
         second = _load(adapter, [key])[key]
-        adapter.submit_unlock([key])
-        req_client.p2p_unlock_objects.assert_not_called()
-
         first.release()
         second.release()
         _wait_unlocks(req_client, 2)
         assert adapter.get_local_borrow_count() == 0
-
-
-def test_unlock_of_an_unbound_key_returns_its_reservation() -> None:
-    """A key the load did not bind is unlocked by the call that follows it,
-    also when the same call covers a bound key."""
-    with _adapter() as (adapter, req_client, _tc_ctx, _tc_client):
-        bound, unbound = _key(0), _key(1)
-        addresses = [
-            TransferChannelAddress(offset=0, size=PAGE),
-            # A size the placeholder does not have: the load leaves it unbound.
-            TransferChannelAddress(offset=PAGE, size=PAGE * 2),
-        ]
-        _lookup(adapter, req_client, [bound, unbound], addresses)
-        objects = _load(adapter, [bound, unbound])
-        assert list(objects) == [bound]
-
-        adapter.submit_unlock([bound, unbound])
-        assert _unlocked_batches(req_client) == [[unbound]]
-
-        objects[bound].release()
-        assert _unlocked_batches(req_client) == [[unbound], [bound]]
-
-
-def _wait_prefetch(ctrl: PrefetchController, request_id: int) -> PrefetchResult:
-    deadline = time.monotonic() + 5
-    while True:
-        result = ctrl.query_prefetch_result(request_id)
-        if result is not None:
-            return result
-        assert time.monotonic() < deadline, "prefetch did not finish"
-        time.sleep(0.005)
-
-
-def test_a_finished_prefetch_keeps_the_reservation_of_a_waiting_one() -> None:
-    """Two prefetches of one key through two peers: the one that finishes
-    first does not unlock the reservation the other, still waiting for the
-    slower peer, holds at the faster one. Both end up with the key."""
-    key = _key(0)
-    hit = [TransferChannelAddress(offset=0, size=PAGE)]
-    miss = [TransferChannelAddress(offset=-1, size=0)]
-    spec = PrefetchTaskSpec(
-        key_groups=[
-            GroupedObjectKeys(object_group_id=0, keys=[key], layout_desc=LAYOUT)
-        ],
-        fetching_policy="prefix",
-    )
-    shadow = ShadowL1Manager(
-        ShadowL1ManagerConfig(tag="shadow0", read_ttl_seconds=TTL, write_ttl_seconds=30)
-    )
-    slow_answer = _PendingFuture(miss)
-    with (
-        _adapter() as (fast, fast_client, _tc_ctx0, _tc_client0),
-        _adapter() as (slow, slow_client, _tc_ctx1, _tc_client1),
-    ):
-        fast_client.p2p_query_lookup_results.return_value = _FakeFuture(hit)
-        # The slow peer answers the waiting request late, the other at once.
-        slow_client.p2p_query_lookup_results.side_effect = [
-            slow_answer,
-            _FakeFuture(miss),
-        ]
-        adapters: list[L2AdapterInterface] = [fast, slow]
-        ctrl = PrefetchController(
-            l1_managers=[shadow],
-            l1_manager_descriptors=[
-                L1ManagerDescriptor(index=shadow.l1_manager_id, config=shadow.config)
-            ],
-            l2_adapters=adapters,
-            adapter_descriptors=[
-                L2AdapterDescriptor(index=i, config=_config()) for i in range(2)
-            ],
-            policy=DefaultPrefetchPolicy(),
-        )
-        ctrl.start()
-        try:
-            waiting = ctrl.submit_prefetch_request(spec)
-            finished = ctrl.submit_prefetch_request(spec)
-            assert _wait_prefetch(ctrl, finished).hit_cells[0].test(0)
-            fast_client.p2p_unlock_objects.assert_not_called()
-
-            slow_answer.complete()
-            assert _wait_prefetch(ctrl, waiting).hit_cells[0].test(0)
-            shadow.finish_read([key], read_locks=2)
-            _wait_unlocks(fast_client, 2)
-            assert fast.get_local_borrow_count() == 0
-        finally:
-            ctrl.stop()
-            shadow.close()

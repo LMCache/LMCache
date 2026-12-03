@@ -33,10 +33,8 @@ which the adapter wants through its memory tags `((DRAM, SHADOW),)`.
 - Each lookup hit adds one reservation for its key.
 - `submit_load_task` binds the shadow L1's `BorrowedMemoryObj` placeholder to
   one reservation, which becomes the object's lease. Nothing is copied.
-- `submit_unlock` returns the reservations that were not borrowed. The
-  prefetch controller unlocks every key of a load once, bound or not; for a
-  bound key that call returns nothing, so it never takes a reservation another
-  request of the same key still holds.
+- `submit_unlock` returns the reservations that were not borrowed. For a key
+  the load bound it returns nothing, also when another request holds one.
 - Ending a lease fires the unlock RPC without waiting for the answer, so
   `finish_read` never blocks on the owner.
 - `close` refuses while a lease is live or a read is in flight; the caller
