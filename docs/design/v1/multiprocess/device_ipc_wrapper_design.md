@@ -26,7 +26,7 @@ DeviceIPCWrapper                        base: contract + (de)serialize
 └── MusaIPCWrapper                      musa  — TorchMUSA memory IPC
 ```
 
-All of them live behind a single msgspec ext code 1 and a single `KVCache = list[DeviceIPCWrapper]` wire type, so new device backends can be added as further siblings without touching the wire format.
+All of them share a single gRPC message codec registered for `DeviceIPCWrapper` and a single `KVCache = list[DeviceIPCWrapper]` wire type, so new device backends can be added as further siblings without touching the wire format.
 
 ## What the base class owns
 

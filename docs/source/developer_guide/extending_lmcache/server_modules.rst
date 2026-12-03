@@ -25,7 +25,7 @@ status, cleanup, and shared
 
 For small control-plane calls that do not need a first-class service, plugins
 may use the stable ``SERVER_MODULE_CALL`` envelope. The core wire contract
-stays fixed across transports:
+stays fixed:
 
 - ``method`` is a namespaced string such as ``"my_package.echo"``.
 - ``payload`` is plugin-owned request bytes.
