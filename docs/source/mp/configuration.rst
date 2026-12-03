@@ -893,7 +893,8 @@ logging, tracing).
      - off
      - Skip gRPC Python runtime metrics while keeping LMCache metrics enabled.
        By default, the MP server enables these metrics only for
-       ``--transport grpc``.
+       ``--transport grpc`` and leaves them off with the aio gRPC server,
+       which grpcio-observability can deadlock.
    * - ``--disable-logging``
      - off
      - Skip logging subscribers.

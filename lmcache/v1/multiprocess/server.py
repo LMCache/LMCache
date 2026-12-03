@@ -68,6 +68,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.base import RequestServer
+from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+    resolve_grpc_server_mode,
+)
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.ipc_policy import set_isolated_ipc
@@ -376,6 +379,7 @@ def _start_cache_server(
         obs_config.grpc_metrics_enabled = resolve_grpc_metrics_enabled(
             obs_config.grpc_metrics_enabled,
             mp_config.transport,
+            resolve_grpc_server_mode(mp_config.grpc_server_mode),
         )
 
     event_bus = init_observability(

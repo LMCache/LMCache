@@ -18,10 +18,13 @@ if TYPE_CHECKING:
     from lmcache.v1.mp_observability.event_bus import EventBus
 
 # First Party
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.gc_monitor import GCMonitorConfig
 from lmcache.v1.mp_observability.subscribers.logging.lookup_hash import (
     LookupHashLogConfig,
 )
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -45,7 +48,8 @@ class ObservabilityConfig:
     """Register gRPC Python runtime metrics with the OTel provider.
 
     ``None`` means the MP server resolves this from its request transport:
-    enabled for gRPC, disabled for ZMQ. Non-MP callers leave it disabled
+    enabled for gRPC, disabled for ZMQ and for the aio gRPC server, where
+    grpcio-observability can deadlock. Non-MP callers leave it disabled
     unless they opt in explicitly.
     """
 
@@ -150,7 +154,8 @@ def add_observability_args(
         help=(
             "Disable gRPC Python runtime metrics. Has no effect when "
             "--disable-metrics is set. By default, MP server enables "
-            "these metrics only when --transport grpc is selected."
+            "these metrics only when --transport grpc is selected and the "
+            "gRPC server mode is not aio."
         ),
     )
     group.add_argument(
@@ -393,19 +398,34 @@ def parse_args_to_observability_config(
 def resolve_grpc_metrics_enabled(
     grpc_metrics_enabled: bool | None,
     transport: str,
+    grpc_server_mode: str,
 ) -> bool:
-    """Resolve the gRPC runtime metrics auto setting for a request transport.
+    """Resolve the gRPC runtime metrics auto setting for the MP server.
+
+    Auto turns the metrics on for the gRPC transport, except with the aio
+    server: there grpcio-observability can deadlock the event loop against
+    its export thread (grpc/grpc#43522).
 
     Args:
-        grpc_metrics_enabled: User/programmatic setting. ``None`` means auto.
+        grpc_metrics_enabled: User/programmatic setting. None means auto.
         transport: MP request transport name.
+        grpc_server_mode: Resolved gRPC server mode: sync, aio or native.
 
     Returns:
         True when gRPC runtime metrics should be registered.
     """
     if grpc_metrics_enabled is not None:
         return grpc_metrics_enabled
-    return transport == "grpc"
+    if transport != "grpc":
+        return False
+    if grpc_server_mode == "aio":
+        logger.info(
+            "gRPC runtime metrics are off with the aio gRPC server: "
+            "grpcio-observability can deadlock it "
+            "(https://github.com/grpc/grpc/issues/43522)."
+        )
+        return False
+    return True
 
 
 def init_observability(

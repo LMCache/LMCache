@@ -42,11 +42,23 @@ class TestExtraLoggingArgs:
         config = _parse(["--disable-grpc-metrics"])
         assert config.grpc_metrics_enabled is False
 
-    def test_grpc_metrics_auto_resolves_from_transport(self):
-        assert resolve_grpc_metrics_enabled(None, "grpc") is True
-        assert resolve_grpc_metrics_enabled(None, "zmq") is False
-        assert resolve_grpc_metrics_enabled(False, "grpc") is False
-        assert resolve_grpc_metrics_enabled(True, "zmq") is True
+    @pytest.mark.parametrize(
+        ("setting", "transport", "server_mode", "expected"),
+        [
+            (None, "grpc", "sync", True),
+            (None, "grpc", "native", True),
+            # grpcio-observability can deadlock an aio server (grpc/grpc#43522).
+            (None, "grpc", "aio", False),
+            (None, "zmq", "sync", False),
+            (False, "grpc", "sync", False),
+            (True, "grpc", "aio", True),
+            (True, "zmq", "aio", True),
+        ],
+    )
+    def test_grpc_metrics_auto_resolution(
+        self, setting, transport, server_mode, expected
+    ):
+        assert resolve_grpc_metrics_enabled(setting, transport, server_mode) is expected
 
     def test_flags(self):
         config = _parse(["--enable-extra-logging", "--extra-logging-interval", "2.5"])

@@ -28,7 +28,13 @@ When `ObservabilityConfig.grpc_metrics_enabled` resolves to true,
 `init_otel_metrics()` also registers gRPC Python's official OpenTelemetry
 observability plugin with the same `MeterProvider`. The MP server resolves the
 default (`None`) from the request transport: enabled for gRPC, the default
-transport, and disabled for the deprecated ZMQ. These metrics come from gRPC Core rather than the LMCache EventBus and
+transport, and disabled for the deprecated ZMQ. It also stays disabled with
+the aio gRPC server: there the event loop calls into the plugin while holding
+the GIL and blocks on the plugin's buffer mutex, whose holder, the export
+thread, waits for the GIL, so the server hangs for good
+([grpc/grpc#43522](https://github.com/grpc/grpc/issues/43522), open as of
+grpcio-observability 1.86.0). The sync server releases the GIL on that path and
+the native server does not use gRPC Core, so both keep the default. These metrics come from gRPC Core rather than the LMCache EventBus and
 therefore use the upstream `grpc.*` namespace instead of the `lmcache_mp.*`
 prefix. The integration depends on `grpcio-observability`, which upstream
 currently distributes for Linux.

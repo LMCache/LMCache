@@ -824,6 +824,16 @@ the server. Use
 ``--disable-grpc-metrics`` to suppress the integration explicitly while
 keeping LMCache's EventBus metrics enabled.
 
+With the aio gRPC server (``--grpc-server-mode aio``, or ``auto`` without
+``pygrpc-native`` installed) LMCache leaves the plugin off. Under concurrent
+load the plugin can deadlock an aio server for good: the event loop holds the
+GIL and waits for the plugin's buffer mutex, while the plugin's export thread
+holds that mutex and waits for the GIL. This is upstream issue
+`grpc/grpc#43522 <https://github.com/grpc/grpc/issues/43522>`_, open as of
+grpcio-observability 1.86.0. The sync and native server modes keep the
+metrics. Setting ``ObservabilityConfig.grpc_metrics_enabled=True`` still turns
+the plugin on with the aio server.
+
 The plugin buffers its stats and flushes them from a Python thread, holding the
 GIL for the whole batch. With the upstream default of 0.5 seconds, each flush
 can stall requests for several milliseconds under load, so LMCache sets
