@@ -117,7 +117,6 @@ def _create_raw_block_adapter(
                 MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL,
             ),
             type_name="RawBlockL2Adapter",
-            connector_owns_state=True,
         )
     except Exception:
         native.close()
