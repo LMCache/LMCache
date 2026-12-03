@@ -109,7 +109,7 @@ def _json_safe(value: object) -> object:
     return value
 
 
-async def _request_validation_error(
+async def _handle_request_validation_error(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     """Answer an invalid request with 422, like FastAPI's default handler.
@@ -346,7 +346,7 @@ def create_app(
                 await asyncio.gather(*timers, return_exceptions=True)
 
     app = FastAPI(title="LMCache MP Coordinator", version="1.0.0", lifespan=lifespan)
-    app.add_exception_handler(RequestValidationError, _request_validation_error)
+    app.add_exception_handler(RequestValidationError, _handle_request_validation_error)
     app.state.ctx = ctx
     # Out-of-context collaborator kept on app.state directly.
     app.state.config = config

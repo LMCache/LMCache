@@ -103,12 +103,15 @@ def test_negative_limit_rejected():
     ("path", "field"),
     [("/quota/user-a", "limit_gb"), ("/quota/config", "default_limit_gb")],
 )
-@pytest.mark.parametrize("value", ["1e300", "Infinity", "NaN"])
-def test_limit_not_convertible_to_bytes_rejected(path, field, value):
-    """A limit with no finite byte count is a validation error, not a 500.
+@pytest.mark.parametrize(
+    "value", ["1e10", "1e300", "1e400", "Infinity", "-Infinity", "NaN"]
+)
+def test_limit_out_of_range_rejected(path, field, value):
+    """A limit above ``MAX_QUOTA_LIMIT_BYTES`` is a validation error, not a 500.
 
-    ``Infinity`` and ``NaN`` are Python ``json`` extensions, and ``1e300``
-    GiB overflows to infinity when converted to bytes.
+    ``1e10`` GiB is finite in bytes but above the cap; ``1e300`` overflows
+    when converted to bytes; ``1e400`` is valid JSON that parses to ``inf``;
+    ``Infinity``, ``-Infinity`` and ``NaN`` are Python ``json`` extensions.
     """
     with _client() as client:
         resp = client.put(

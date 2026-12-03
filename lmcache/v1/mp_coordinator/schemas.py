@@ -13,7 +13,6 @@ This module holds HTTP models only.
 from typing import Annotated
 import base64
 import ipaddress
-import sys
 
 # Third Party
 from pydantic import (
@@ -29,6 +28,7 @@ import numpy as np
 # First Party
 from lmcache.v1.distributed.api import EncodedObjectKey  # noqa: F401  re-exported
 from lmcache.v1.distributed.api import Tier, validate_identity_tags
+from lmcache.v1.distributed.quota_manager import MAX_QUOTA_LIMIT_GB
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
 from lmcache.v1.mp_coordinator.views.key_directory import Placement
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
@@ -46,9 +46,6 @@ def _validate_matching_tags(value: dict[str, str]) -> dict[str, str]:
 MatchingTags = Annotated[dict[str, str], AfterValidator(_validate_matching_tags)]
 
 _URL_HOST_DELIMITERS = frozenset("/\\:?#@[]")
-# The largest GiB limit whose byte count is still a finite float. Scaling
-# by a power of two is exact, so every limit up to this one converts.
-_MAX_QUOTA_LIMIT_GB = sys.float_info.max / 1024**3
 
 
 def _validate_instance_host(value: str) -> str:
@@ -199,12 +196,11 @@ class SetQuotaRequest(BaseModel):
     """Body of ``PUT /quota/{cache_salt}``.
 
     Attributes:
-        limit_gb: Non-negative byte budget in GiB, small enough that its
-            byte count is a finite float.
+        limit_gb: Byte budget in GiB, from 0 to ``MAX_QUOTA_LIMIT_GB``.
         tier: Cache tier the quota applies to (only ``l2`` is supported today).
     """
 
-    limit_gb: float = Field(ge=0.0, le=_MAX_QUOTA_LIMIT_GB)
+    limit_gb: float = Field(ge=0.0, le=MAX_QUOTA_LIMIT_GB)
     tier: Tier = Tier.L2
 
 
@@ -232,7 +228,7 @@ class QuotaConfigRequest(BaseModel):
         tier: Cache tier the config applies to (only ``l2`` today).
     """
 
-    default_limit_gb: float | None = Field(default=None, ge=0.0, le=_MAX_QUOTA_LIMIT_GB)
+    default_limit_gb: float | None = Field(default=None, ge=0.0, le=MAX_QUOTA_LIMIT_GB)
     tier: Tier = Tier.L2
 
 

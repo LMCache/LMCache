@@ -18,6 +18,9 @@ import math
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+# First Party
+from lmcache.v1.distributed.quota_manager import MAX_QUOTA_LIMIT_GB
+
 router = APIRouter()
 
 
@@ -68,7 +71,11 @@ def _get_storage_manager(request: Request) -> Any:
 async def set_quota(cache_salt: str, request: Request) -> Any:
     """Create or update a quota for the given ``cache_salt``.
 
-    Body: ``{"limit_gb": <float>}`` (required, non-negative).
+    Body: ``{"limit_gb": <float>}`` (required).
+
+    Returns 400 if the body is not valid JSON or has no ``limit_gb``, or if
+    ``limit_gb`` is not numeric, not finite, negative, or above
+    ``MAX_QUOTA_LIMIT_GB``. Returns 503 if the engine is not initialized.
     """
     sm = _get_storage_manager(request)
     if isinstance(sm, JSONResponse):
@@ -104,17 +111,15 @@ async def set_quota(cache_salt: str, request: Request) -> Any:
             content={"error": "limit_gb must be non-negative"},
         )
 
-    limit_bytes = limit_gb * (1024**3)
-    if not math.isfinite(limit_bytes):
-        # A finite ``limit_gb`` can still overflow to ``inf`` here.
+    if limit_gb > MAX_QUOTA_LIMIT_GB:
         return JSONResponse(
             status_code=400,
-            content={"error": "limit_gb is too large"},
+            content={"error": f"limit_gb is too large (at most {MAX_QUOTA_LIMIT_GB})"},
         )
 
     salt = _unescape_salt(cache_salt)
     try:
-        sm.quota_manager.set_quota(salt, int(limit_bytes))
+        sm.quota_manager.set_quota(salt, int(limit_gb * (1024**3)))
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
     return {

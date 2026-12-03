@@ -138,11 +138,13 @@ class TestPutQuota:
         assert resp.status_code == 400
         assert "finite" in resp.json()["error"]
 
-    def test_limit_too_large_for_bytes_is_400(self, client):
-        """A finite ``limit_gb`` whose byte count overflows a float would
-        reach ``int(inf)`` and raise a 500; reject it cleanly instead."""
+    @pytest.mark.parametrize("limit_gb", [1e10, 1e300])
+    def test_limit_above_max_is_400(self, client, limit_gb):
+        """A limit above ``MAX_QUOTA_LIMIT_BYTES`` is rejected. ``1e300``
+        also overflows a float when converted to bytes, which used to
+        raise a 500."""
         c, engine, _ = client
-        resp = c.put("/quota/alice", json={"limit_gb": 1e300})
+        resp = c.put("/quota/alice", json={"limit_gb": limit_gb})
         assert resp.status_code == 400
         assert "too large" in resp.json()["error"]
         assert not engine.storage_manager.quota_manager.has_quota("alice")

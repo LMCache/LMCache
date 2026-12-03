@@ -798,8 +798,8 @@ Set / read the default limit applied to salts with no explicit quota entry.
      - ``null`` (the boot default) exempts unquota'd salts from eviction;
        ``0`` arms strict allowlist enforcement (all unquota'd bytes become
        evictable next cycle); a positive value grants every unquota'd salt
-       that byte budget. A number must be ``>= 0`` and small enough that
-       its byte count fits in a float.
+       that byte budget. A number must be from ``0`` to ``8589934591``
+       (``2**63 - 1`` bytes).
    * - ``tier``
      - string
      - Optional (default ``l2``). Only ``l2`` is supported today.
@@ -813,8 +813,8 @@ Set / read the default limit applied to salts with no explicit quota entry.
 **HTTP status codes:**
 
 - ``200``: applied.
-- ``422``: request body fails field-level validation, including a negative,
-  non-finite, or too-large ``default_limit_gb``.
+- ``422``: request body fails field-level validation, including a
+  ``default_limit_gb`` that is not a number from ``0`` to ``8589934591``.
 - ``503``: the metadata file (``--metadata-path``) could not be written; the
   change was undone, so retry once the storage is fixed.
 
@@ -849,8 +849,8 @@ empty salt).
    * - ``limit_gb``
      - float
      - Byte budget in GiB; must be ``>= 0`` (``0`` clears the tenant's data on
-       the next eviction cycle) and small enough that its byte count fits in
-       a float.
+       the next eviction cycle) and at most ``8589934591`` (``2**63 - 1``
+       bytes).
    * - ``tier``
      - string
      - Optional (default ``l2``). Cache tier the quota applies to; only ``l2`` is
@@ -865,8 +865,9 @@ empty salt).
 **HTTP status codes:**
 
 - ``200``: quota applied.
-- ``422``: request body fails field-level validation, including a negative,
-  non-finite, or too-large ``limit_gb``.
+- ``400``: ``tier`` is not ``l2``.
+- ``422``: request body fails field-level validation, including a ``limit_gb``
+  that is not a number from ``0`` to ``8589934591``.
 - ``503``: the metadata file (``--metadata-path``) could not be written; the
   change was undone, so retry once the storage is fixed.
 
