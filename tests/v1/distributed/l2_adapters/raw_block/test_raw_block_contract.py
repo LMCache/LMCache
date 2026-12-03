@@ -49,6 +49,31 @@ PUBLIC_METHODS = {
 }
 
 
+PUBLIC_METHOD_SIGNATURES = {
+    "batched_read": "(self, /, offsets, buffers, total_lens)",
+    "batched_write": (
+        "(self, /, offsets, buffers, total_lens, placement_ids=None, payload_lens=None)"
+    ),
+    "close": "(self, /)",
+    "fetch_fdp_status": "(self, /)",
+    "fixed_buffer_status": "(self, /)",
+    "nvme_lba_shift": "(self, /)",
+    "nvme_lba_size": "(self, /)",
+    "nvme_nsid": "(self, /)",
+    "pread_into": "(self, /, offset, out, payload_len, total_len=None)",
+    "pwrite_from_buffer": ("(self, /, offset, data, payload_len=None, total_len=None)"),
+    "read_uring": "(self, /, offset, data, payload_len, total_len=None)",
+    "register_fixed_buffers": "(self, /, buffer_ptrs, buffer_sizes)",
+    "size_bytes": "(self, /)",
+    "wait_iouring": "(self, /, batch_id)",
+    "wait_iouring_exceptions": "(self, /, batch_id)",
+    "worker_error": "(self, /)",
+    "write_uring": (
+        "(self, /, offset, data, payload_len, total_len=None, placement_id=None)"
+    ),
+}
+
+
 def _device(path: Path, **overrides: Any) -> Any:
     kwargs = {
         "writable": True,
@@ -86,6 +111,10 @@ class TestConstructorContract:
     def test_public_methods_are_stable(self) -> None:
         methods = {n for n in dir(RawBlockDevice) if not n.startswith("_")}
         assert methods == PUBLIC_METHODS
+
+    def test_public_method_signatures_are_stable(self) -> None:
+        for name, expected in PUBLIC_METHOD_SIGNATURES.items():
+            assert str(inspect.signature(getattr(RawBlockDevice, name))) == expected
 
     def test_missing_path_raises_file_not_found(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="open failed"):
