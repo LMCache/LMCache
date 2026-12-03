@@ -632,9 +632,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
     # appends. The scheduler role sets it from the vLLM config.
     _mamba_relocation_window: int = 0
-    # Tokens a store waits for past a chunk's end; nonzero only under lazy
-    # offload on a vLLM that hashes a block late.
-    _store_lookahead_tokens: int = 0
+    # vLLM's num_hash_lookahead_tokens under lazy offload; 0 otherwise, since
+    # eager stores read no vLLM block hashes.
+    _num_hash_lookahead_tokens: int = 0
 
     def __init__(
         self,
@@ -863,7 +863,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # tokens exist, and lazy offload skips blocks without a hash. So wait for
         # those tokens before saving (older vLLM has no such field: use 0).
         if self.lazy_offload:
-            self._store_lookahead_tokens = getattr(
+            self._num_hash_lookahead_tokens = getattr(
                 vllm_config, "num_hash_lookahead_tokens", 0
             )
         if self.lazy_offload and self._save_unfull_chunk:
@@ -2115,7 +2115,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
-                lookahead_tokens=self._store_lookahead_tokens,
+                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
             )
             if r_meta is not None:
                 # In lazy_offload mode, add to pending queue instead of immediate store
@@ -2174,7 +2174,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
-                lookahead_tokens=self._store_lookahead_tokens,
+                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
             )
 
             if r_meta is not None:

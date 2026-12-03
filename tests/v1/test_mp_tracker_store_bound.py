@@ -49,10 +49,13 @@ def _lookup(tracker: LMCacheMPRequestTracker, vllm_hit: int, lmcache_hit: int):
 
 
 def _store_range(
-    tracker: LMCacheMPRequestTracker, lookahead_tokens: int = 0
+    tracker: LMCacheMPRequestTracker, num_hash_lookahead_tokens: int = 0
 ) -> tuple[int, int] | None:
     meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-        tracker, CHUNK, GROUP_TOKENS_PER_BLOCK, lookahead_tokens=lookahead_tokens
+        tracker,
+        CHUNK,
+        GROUP_TOKENS_PER_BLOCK,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
     if meta is None:
         return None
@@ -114,10 +117,10 @@ def test_lookahead_holds_back_chunk_until_next_token_exists():
     tracker.append_block_ids((list(range(1, 5)), list(range(101, 117))))
     tracker.increase_num_scheduled_tokens(256)
     tracker.update_num_engine_computed_tokens(0, 256)
-    assert _store_range(tracker, lookahead_tokens=1) == (0, 192)
+    assert _store_range(tracker, num_hash_lookahead_tokens=1) == (0, 192)
 
     # The first decode step samples the token after the prompt.
     token_ids.append(256)
     tracker.increase_num_scheduled_tokens(1)
     tracker.update_num_engine_computed_tokens(256, 1)
-    assert _store_range(tracker, lookahead_tokens=1) == (192, 256)
+    assert _store_range(tracker, num_hash_lookahead_tokens=1) == (192, 256)
