@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 __all__ = ["_blocked_scale_views", "_format_spec"]
 
 # First Party
-from lmcache.v1.common.kv_format.types import transfer_word_bytes
+from lmcache.v1.common.kv_format.types import blocked_scale_geometry
 
 
 def _blocked_scale_views(
@@ -39,12 +39,11 @@ def _blocked_scale_views(
         ``[NB, BS, row - scale_units]`` and ``[NB, BS, scale_units]``.
     """
     num_blocks, block_size, row = blocks.shape
-    # The per-token scale is one transfer word (fp32 for the indexer, 8 B of UE8M0
-    # for the V4 main KV), the native kernels' contract.
-    scale_units = (
-        transfer_word_bytes(row * blocks.element_size()) // blocks.element_size()
-    )
-    val_units = row - scale_units
+    # Widths come from the shared geometry helper (fp32 scale for the indexer,
+    # 8 B of UE8M0 for the V4 main KV), the native kernels' contract.
+    elem = blocks.element_size()
+    value_bytes, scale_bytes = blocked_scale_geometry(row * elem)
+    val_units, scale_units = value_bytes // elem, scale_bytes // elem
     # ``view`` rather than ``flatten``: a copy would silently drop the writes.
     flat = blocks.view(num_blocks, block_size * row)
     vals = flat[:, : block_size * val_units].unflatten(1, (block_size, val_units))

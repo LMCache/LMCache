@@ -69,3 +69,30 @@ def transfer_word_bytes(row_bytes: int) -> int:
 def is_blocked_scale_row(row_bytes: int) -> bool:
     """Whether ``row_bytes``-wide uint8 rows are a blocked-scale record."""
     return int(row_bytes) in BLOCKED_SCALE_ROWS
+
+
+def blocked_scale_geometry(row_bytes: int) -> tuple[int, int]:
+    """Split one blocked-scale record into its value and scale widths.
+
+    The single place that knows the geometry: every backend that repacks a
+    blocked-scale page (native kernels, the torch fallback, device backends)
+    must take the widths from here instead of assuming a 4-byte scale.
+
+    Args:
+        row_bytes: Bytes of one token's record (values plus scale).
+
+    Returns:
+        ``(value_bytes, scale_bytes)``: 132 -> (128, 4), 68 -> (64, 4),
+        584 -> (576, 8). The scale is one transfer word.
+
+    Raises:
+        ValueError: If ``row_bytes`` is not a known blocked-scale record.
+    """
+    row_bytes = int(row_bytes)
+    if not is_blocked_scale_row(row_bytes):
+        raise ValueError(
+            f"{row_bytes}-byte rows are not a blocked-scale record "
+            f"(known: {sorted(BLOCKED_SCALE_ROWS)})"
+        )
+    scale_bytes = transfer_word_bytes(row_bytes)
+    return row_bytes - scale_bytes, scale_bytes

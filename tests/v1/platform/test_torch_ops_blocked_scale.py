@@ -14,6 +14,7 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import EngineKVFormat, TransferDirection
+from lmcache.v1.common.kv_format.types import blocked_scale_geometry
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import torch_ops
 
@@ -106,3 +107,17 @@ def test_block_transfer_gathers_token_major_rows(record) -> None:
     _block_transfer(dst, chunks, block_ids, TransferDirection.H2D)
     for layer in range(_NL):
         assert torch.equal(dst[layer], src[layer])
+
+
+@pytest.mark.parametrize(
+    ("row_bytes", "expected"),
+    [(132, (128, 4)), (68, (64, 4)), (584, (576, 8))],
+)
+def test_blocked_scale_geometry_known_records(row_bytes, expected):
+    assert blocked_scale_geometry(row_bytes) == expected
+
+
+def test_blocked_scale_geometry_rejects_unknown_rows():
+    """A width that is not a blocked-scale record fails instead of guessing."""
+    with pytest.raises(ValueError, match="not a blocked-scale record"):
+        blocked_scale_geometry(656)
