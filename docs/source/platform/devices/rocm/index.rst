@@ -1,10 +1,6 @@
 ROCm
 ====
 
-.. note::
-
-   Device-specific documentation will be added by the backend maintainers.
-
 Host event wait
 ---------------
 
@@ -36,8 +32,6 @@ no effect on other platforms.
   tensor-parallel size 8, a single thread performed the same as eight.
   Data-parallel deployments and several engines sharing one server were not
   measured.
-- **Do not set the variable for the serving engine.** Its stream waits would
-  block the engine's host thread.
 - With ``--isolated-ipc`` the variable is ignored and a warning is logged.
 - An event still pending after 10 seconds falls back to the wait on the GPU,
   with a warning in the server log.
