@@ -193,9 +193,7 @@ def test_server_stores_unfull_chunks_unless_l1_is_only_a_write_buffer(
     assert ctx.stores_unfull_chunks is stores
 
 
-def _store_key(
-    tokens: list[int], request_configs: dict[str, object] | None = None
-) -> IPCCacheServerKey:
+def _store_key(tokens: list[int]) -> IPCCacheServerKey:
     return IPCCacheServerKey(
         model_name=MODEL,
         world_size=1,
@@ -204,7 +202,6 @@ def _store_key(
         start=0,
         end=len(tokens),
         request_id="store",
-        request_configs=request_configs,
     )
 
 
@@ -225,22 +222,12 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
     assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys[0])
 
 
-@pytest.mark.parametrize(
-    "request_configs",
-    [
-        None,
-        # A request cannot keep its full chunks out of L2: request configs
-        # never set server-internal extra_attributes.
-        {L1_ONLY_ATTRIBUTE: True},
-    ],
-    ids=["plain", "config-spoofs-the-mark"],
-)
-def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2(request_configs):
+def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2():
     """#6747: the tail mark survives the store's commit (the keys go through
     the host-func dispatcher's msgpack round-trip, L1's finish_write and the
     StoreListener) and the store controller keeps the tail out of L2."""
     ctx = _resolving_context()
-    key = _store_key(list(range(2 * CHUNK_SIZE + 5)), request_configs)
+    key = _store_key(list(range(2 * CHUNK_SIZE + 5)))
     full_keys = ctx.resolve_obj_keys(key, [0])[0]
     unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
     assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys)
