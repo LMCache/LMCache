@@ -60,7 +60,7 @@ def transfer_kv_per_object_group(
         ValueError: If a None entry is found on retrieve.
         NotImplementedError: If an object is owned by a peer.
     """
-    for engine, start, end in split_into_runs(memory_objs):
+    for engine, start, end in split_into_runs(cache_context, memory_objs):
         transfer = BulkyTransfer(
             memory_objs,
             object_group_id,

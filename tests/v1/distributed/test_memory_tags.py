@@ -20,10 +20,7 @@ from lmcache.v1.distributed.config import (
     parse_args,
 )
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
-from lmcache.v1.distributed.l1_manager import (
-    create_l1_manager,
-    get_l1_memory_tags,
-)
+from lmcache.v1.distributed.l1_manager import create_l1_manager
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -151,24 +148,6 @@ def test_l1_manager_tags(
         assert manager.get_memory_tags() == expected
     finally:
         manager.close()
-
-
-def test_l1_memory_tags_are_found_by_manager_id() -> None:
-    """The id is the owner tag on the manager's memory objects."""
-    manager = create_l1_manager(
-        L1ManagerConfig(
-            memory_config=L1MemoryManagerConfig(
-                size_in_bytes=1 << 20, use_lazy=False, shm_name=""
-            ),
-            eviction=EvictionConfig(eviction_policy="LRU"),
-        )
-    )
-    try:
-        assert get_l1_memory_tags(manager.l1_manager_id) == DRAM
-    finally:
-        manager.close()
-    with pytest.raises(LookupError):
-        get_l1_memory_tags(manager.l1_manager_id)
 
 
 # ---------------------------------------------------------------------------

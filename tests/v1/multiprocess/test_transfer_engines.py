@@ -19,7 +19,6 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
-    engines,
     gpu_dma,
     transfer_kv_per_object_group,
 )
@@ -55,10 +54,9 @@ _TAGS_BY_L1 = {
 }
 
 
-@pytest.fixture(autouse=True)
-def l1_tags(monkeypatch) -> None:
-    """L1 managers 1 to 6, known by their memory tags only."""
-    monkeypatch.setattr(engines, "get_l1_memory_tags", _TAGS_BY_L1.__getitem__)
+def _cache_context() -> MagicMock:
+    """A cache context whose storage manager has L1 managers 1 to 6."""
+    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__)
 
 
 def _owned_by(l1_manager_id: int | None) -> MemoryObj:
@@ -101,12 +99,12 @@ def _objects(pattern: str) -> list[MemoryObj | None]:
     ],
 )
 def test_engine_follows_the_memory_tags_of_the_objects_l1(l1_manager_id, expected):
-    assert select_engine(_owned_by(l1_manager_id)) is expected
+    assert select_engine(_cache_context(), _owned_by(l1_manager_id)) is expected
 
 
 def test_an_l1_with_unmapped_tags_selects_no_engine():
     with pytest.raises(KeyError):
-        select_engine(_owned_by(6))
+        select_engine(_cache_context(), _owned_by(6))
 
 
 def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
@@ -129,7 +127,7 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
         lambda *a, **k: plans.append(k["chunk_range"]),
     )
     transfer_kv_per_object_group(
-        attach_dma_contexts(MagicMock(), monkeypatch),
+        _cache_context(),
         block_ids_gpu=[MagicMock()],
         memory_objs=[obj],
         object_group_id=0,
@@ -176,7 +174,7 @@ def _step(
 @pytest.fixture
 def cache_context(monkeypatch) -> MagicMock:
     """A mocked cache context with a context for every engine."""
-    return attach_dma_contexts(MagicMock(), monkeypatch)
+    return _cache_context()
 
 
 class _OffStreamEngine:
@@ -326,7 +324,7 @@ def test_a_retrieve_is_queued_once_after_every_context_reported(
     ],
 )
 def test_chunks_split_into_consecutive_same_engine_runs(pattern, expected):
-    assert split_into_runs(_objects(pattern)) == expected
+    assert split_into_runs(_cache_context(), _objects(pattern)) == expected
 
 
 def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
@@ -346,7 +344,7 @@ def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
         lambda *a, **k: calls.append((k["run_step"].args[0].value, k["chunk_range"])),
     )
     transfer_kv_per_object_group(
-        attach_dma_contexts(MagicMock(), monkeypatch),
+        _cache_context(),
         block_ids_gpu=[MagicMock()],
         memory_objs=_objects(pattern),
         object_group_id=0,
@@ -388,7 +386,7 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         lambda *a, **k: calls.append((k["run_step"].args[0].value, k["chunk_range"])),
     )
     transfer_kv_per_object_group(
-        attach_dma_contexts(MagicMock(), monkeypatch),
+        _cache_context(),
         block_ids_gpu=[MagicMock()],
         memory_objs=_objects("hh"),
         object_group_id=0,

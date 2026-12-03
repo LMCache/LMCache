@@ -147,7 +147,8 @@ object fails at its first such step with `NotImplementedError`, as before
 | `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
 
 `select_engine` reads the owner id on the object (`get_l1_manager`), asks
-`get_l1_memory_tags` for that L1's tags and looks the engine up in
+the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
+handed over in `build_dma_contexts`) and looks the engine up in
 `ENGINE_BY_MEMORY_TAGS`. The object's class decides nothing: a
 `BorrowedMemoryObj` of a `(CXL, SHADOW)` L1 has a host pointer and is moved by
 GPU DMA. Tags without an entry raise `KeyError`.

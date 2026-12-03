@@ -15,7 +15,6 @@
 from lmcache.v1.distributed.l1_manager.base import (
     MAX_READ_LOCK_COUNT,
     L1ObjectState,
-    get_l1_memory_tags,
     l1_mgr_synchronized,
     next_l1_manager_id,
     validate_read_locks,
@@ -38,7 +37,6 @@ __all__ = [
     "ShadowL1Manager",
     "create_l1_manager",
     "create_l1_managers",
-    "get_l1_memory_tags",
     "l1_mgr_synchronized",
     "next_l1_manager_id",
     "validate_read_locks",

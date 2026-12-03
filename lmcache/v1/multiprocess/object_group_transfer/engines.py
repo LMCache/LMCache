@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Hashable, Protocol, Sequence, cast
+from typing import Callable, Hashable, Protocol, Sequence, cast
 import enum
 
 # Third Party
@@ -15,7 +15,6 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
-from lmcache.v1.distributed.l1_manager import get_l1_memory_tags
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -36,7 +35,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaEngine,
 )
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -63,10 +62,26 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 }
 
 
-def select_engine(memory_obj: MemoryObj) -> TransferEngine:
+class _L1TagLookup:
+    """The storage manager's L1 tag lookup, held with the DMA contexts."""
+
+    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
+        self.get_l1_memory_tags = get_l1_memory_tags
+
+    def close(self) -> None:
+        """Nothing to release."""
+
+
+_L1_TAG_LOOKUP = "l1_tag_lookup"
+
+
+def select_engine(
+    cache_context: BaseCacheContext, memory_obj: MemoryObj
+) -> TransferEngine:
     """Return the engine for the memory tags of the object's L1.
 
     Args:
+        cache_context: The transfer's cache context.
         memory_obj: An L1 object.
 
     Returns:
@@ -74,13 +89,14 @@ def select_engine(memory_obj: MemoryObj) -> TransferEngine:
         L1 owns (host memory).
 
     Raises:
-        LookupError: The owning L1 is closed.
+        LookupError: The storage manager has no L1 with the owner's id.
         KeyError: No engine moves objects with the L1's tags.
     """
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
-    return ENGINE_BY_MEMORY_TAGS[get_l1_memory_tags(l1_manager_id)]
+    lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
+    return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
 
 
 class DMAEngine(Protocol):
@@ -145,7 +161,10 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 """Each engine's context class."""
 
 
-def build_dma_contexts(cache_context: BaseCacheContext) -> None:
+def build_dma_contexts(
+    cache_context: BaseCacheContext,
+    get_l1_memory_tags: Callable[[int], MemoryTags],
+) -> None:
     """Build and attach one context per engine.
 
     Call once, before the first transfer. register_kv_cache does, for
@@ -153,16 +172,21 @@ def build_dma_contexts(cache_context: BaseCacheContext) -> None:
 
     Args:
         cache_context: A cache context without DMA contexts.
+        get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
+            storage manager; select_engine asks it.
 
     Raises:
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
-    contexts: dict[Hashable, DMAContext] = {}
+    contexts: dict[Hashable, AttachedDMA] = {
+        _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
+    }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
-            contexts[engine] = context_type(_ENGINES[engine], cache_context)
-            rollback.callback(contexts[engine].close)
+            context = context_type(_ENGINES[engine], cache_context)
+            contexts[engine] = context
+            rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)
         rollback.pop_all()
 
@@ -226,11 +250,13 @@ def run_step(
 
 
 def split_into_runs(
+    cache_context: BaseCacheContext,
     memory_objs: Sequence[MemoryObj | None],
 ) -> list[tuple[TransferEngine, int, int]]:
     """Split a group's chunks into consecutive same-engine runs.
 
     Args:
+        cache_context: The transfer's cache context.
         memory_objs: One object per chunk; a None entry joins the next
             object's run, or the previous run at the end.
 
@@ -238,7 +264,7 @@ def split_into_runs(
         ``(engine, start, end)`` per run, in chunk order.
     """
     engines: list[TransferEngine | None] = [
-        None if memory_obj is None else select_engine(memory_obj)
+        None if memory_obj is None else select_engine(cache_context, memory_obj)
         for memory_obj in memory_objs
     ]
     following: TransferEngine | None = None

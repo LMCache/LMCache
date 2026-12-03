@@ -65,7 +65,7 @@ def harness(monkeypatch):
         "stage",
         lambda self, *args: fake_stage(TransferEngine.NVME_DMA, *args),
     )
-    attach_dma_contexts(cc, monkeypatch)
+    attach_dma_contexts(cc)
     return cc, log
 
 

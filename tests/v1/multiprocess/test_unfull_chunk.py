@@ -343,7 +343,9 @@ def test_unfull_chunk_round_trip_carries_the_window_lead_block(
             multi_layer_block_kv_transfer=torch_ops.multi_layer_block_kv_transfer
         ),
     )
-    stub = attach_dma_contexts(_StubCacheContext(windows=(CHUNK_SIZE, 8)), monkeypatch)
+    stub = attach_dma_contexts(
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+    )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
     key = _unfull_keys(TokenHasher(chunk_size=CHUNK_SIZE), list(range(9)), 9)[0]

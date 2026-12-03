@@ -242,7 +242,7 @@ def transfer_unfull_chunk(
     Notes:
         Always staged, by the engine ``memory_obj`` selects.
     """
-    engine = select_engine(memory_obj)
+    engine = select_engine(cache_context, memory_obj)
 
     def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
         # The caller resolved the context's own region already.

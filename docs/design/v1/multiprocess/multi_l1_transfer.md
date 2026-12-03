@@ -44,7 +44,7 @@ class DMAContext:                   # the on-stream default
 Every context stages in the cache context's slots and queues on its one
 stream, so allocation, GDS registration and order are exactly as before.
 
-`register_kv_cache` calls `build_dma_contexts(cache_context)` once, on
+`register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
 whatever its `_create_cache_context` hook returned, so an override of the
 hook needs no change. Code that creates a cache context itself calls it
 before the first transfer; a second call raises. The cache context holds the
@@ -98,16 +98,19 @@ ENGINE_BY_MEMORY_TAGS = {
     (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer
 }
 
-def select_engine(memory_obj) -> TransferEngine:
+def select_engine(cache_context, memory_obj) -> TransferEngine:
     l1_manager_id = memory_obj.get_l1_manager()     # stamped at reserve
     if l1_manager_id is None:                       # no L1 owns it: host memory
         return GPU_DMA
     return ENGINE_BY_MEMORY_TAGS[get_l1_memory_tags(l1_manager_id)]
 ```
 
-`get_l1_memory_tags(l1_manager_id)` (`lmcache/v1/distributed/l1_manager`)
-returns the tags of the open L1 with that id and raises `LookupError` for a
-closed one. Every L1 that exists today selects the engine it did before. No
+`get_l1_memory_tags` is `StorageManager.get_l1_memory_tags`: the storage
+manager owns the id-to-L1 mapping. `register_kv_cache` hands the method to
+`build_dma_contexts(cache_context, get_l1_memory_tags)`, which keeps it with
+the cache context's DMA contexts, so the transfer package needs no storage
+manager and no global. An id the storage manager does not know raises
+`LookupError`. Every L1 that exists today selects the engine it did before. No
 L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
 
 ## Dispatch

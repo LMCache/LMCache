@@ -153,7 +153,7 @@ def test_missing_host_block_ids_is_unsupported(native):
 
 def _dispatch(monkeypatch, block_ids_host):
     """Run ``transfer_kv_per_object_group`` with both planners stubbed out."""
-    cc = attach_dma_contexts(_cache_context([_FMT_ELIGIBLE]), monkeypatch)
+    cc = attach_dma_contexts(_cache_context([_FMT_ELIGIBLE]))
     direct = MagicMock()
     staged = MagicMock()
     monkeypatch.setattr(gpu_dma, "run_direct_transfer", direct)
