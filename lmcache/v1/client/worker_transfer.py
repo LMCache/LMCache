@@ -32,6 +32,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.kv_format import get_spec_class
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
@@ -1040,6 +1041,9 @@ class EngineDrivenTransferContext(TransferContext):
                         window_chunks=max(window_chunks, 0),
                         recurrent=kernel_group.recurrent_state,
                         num_physical_slots=window_slots,
+                        fused_kv=get_spec_class(
+                            kernel_group.engine_kv_format
+                        ).is_fused_packed,
                     )
                 )
                 group_states.append(
@@ -1097,6 +1101,7 @@ class EngineDrivenTransferContext(TransferContext):
                     chunk_size=chunk_tokens,
                     num_physical_slots=num_physical_slots,
                     group_layouts=group_layouts,
+                    fused_kv=get_spec_class(engine_kv_format).is_fused_packed,
                 )
             )
         )

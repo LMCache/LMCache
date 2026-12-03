@@ -331,6 +331,7 @@ class GroupLayout(msgspec.Struct):
             (Mamba/GDN/linear attention) rather than per-token attention KV.
         num_physical_slots: Physical slots stored per chunk, after windowing
             and slot compression.
+        fused_kv: Whether the single plane holds interleaved K and V.
     """
 
     num_layers: int
@@ -342,6 +343,7 @@ class GroupLayout(msgspec.Struct):
     kv_size: int = 0
     window_chunks: int = 0
     recurrent: bool = False
+    fused_kv: bool = False
 
 
 class RegisterEngineDrivenContextPayload(msgspec.Struct):
@@ -355,8 +357,9 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         num_layers: Number of model layers.
         hidden_dim_size: Flattened hidden dimension per token.
         dtype_str: Torch dtype name (e.g. ``"float16"``).
-        use_mla: Whether the worker KV format is MLA.
+        use_mla: Whether storage has one KV plane.
         chunk_size: Effective logical tokens per LMCache chunk.
+        fused_kv: Whether the legacy single group interleaves K and V.
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
@@ -376,6 +379,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     chunk_size: int
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
+    fused_kv: bool = False
 
 
 @dataclass
