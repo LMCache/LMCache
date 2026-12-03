@@ -358,8 +358,9 @@ def _patch_transfer_context_factory(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         contexts.append(ctx)
         return ctx
@@ -909,8 +910,9 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)
@@ -927,11 +929,21 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
     contexts[1].close.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "extra_config,expected_set_id",
+    [
+        ({}, "env-set"),
+        ({"lmcache.mp.worker_set_id": "config-set"}, "config-set"),
+        ({"lmcache.mp.worker_set_id": ""}, None),
+    ],
+)
 def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
-    fake_adapter, monkeypatch
+    fake_adapter, monkeypatch, extra_config, expected_set_id
 ):
     """CPU-only capability fallback registers without requiring an event."""
-    adapter, req_client, _ = fake_adapter
+    _, req_client, _ = fake_adapter
+    monkeypatch.setenv("LMCACHE_WORKER_SET_ID", "env-set")
+    adapter = _make_worker_adapter(extra_config=extra_config)
     monkeypatch.setattr(
         "lmcache.v1.client.worker_transfer._supports_async_primitives",
         lambda: False,
@@ -947,7 +959,8 @@ def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
 
     assert adapter.kv_caches is cpu_kv
     req_client.register_kv_cache_engine_driven_context.assert_called_once()
-    assert len(req_client.register_kv_cache_engine_driven_context.call_args.args) == 1
+    (payload,) = req_client.register_kv_cache_engine_driven_context.call_args.args
+    assert payload.worker_set_id == expected_set_id
     assert adapter.create_recorded_event() is None
 
 
@@ -1201,8 +1214,9 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         req_client: RequestClient,
         mode: str | None,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del instance_id, req_client, fd_channel_path
+        del instance_id, req_client, fd_channel_path, worker_set_id
         calls.append(("create_transfer_context", is_isolated_ipc(), mode))
         return transfer_ctx
 
@@ -2001,8 +2015,9 @@ def test_recover_after_shutdown_discards_registered_ctx(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
         contexts.append(ctx)
@@ -2249,8 +2264,9 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)

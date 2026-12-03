@@ -43,7 +43,18 @@ Worker-set cleanup
 
 Set ``LMCACHE_WORKER_SET_ID`` to the same value for workers that should be
 cleaned up together. LMCache sends the ID on primary KV registration and
-re-registration. An unset or empty value leaves the worker outside any set.
+re-registration. In vLLM, you can also set the ID in ``kv_transfer_config``:
+
+.. code-block:: json
+
+   {
+     "kv_connector_extra_config": {
+       "lmcache.mp.worker_set_id": "worker-set-1"
+     }
+   }
+
+The connector value takes precedence over the environment variable. An explicit
+empty string leaves the worker outside any set.
 
 For example, set the following on the vLLM container to use its Pod UID:
 
