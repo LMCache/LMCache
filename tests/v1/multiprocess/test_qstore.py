@@ -483,8 +483,8 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     transfers: list[int] = []
     module = _module(ctx)
     cache_context = MagicMock()
-    cache_context.transfer_object_group.side_effect = lambda *a, object_group_id, **kw: (
-        transfers.append(object_group_id)
+    cache_context.transfer_object_group.side_effect = (
+        lambda *a, object_group_id, **kw: transfers.append(object_group_id)
     )
     cache_context.kv_layer_groups_manager.num_object_groups = 1
     cache_context.kv_layer_groups_manager.num_kernel_groups = 1
