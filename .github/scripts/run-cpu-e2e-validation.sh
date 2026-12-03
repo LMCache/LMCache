@@ -344,6 +344,9 @@ start_vllm() {
   # reset_prefix_cache is a vLLM development endpoint. This E2E uses it to
   # exercise connector-managed cache reset through the vLLM HTTP server.
   export VLLM_SERVER_DEV_MODE=1
+  # Split-KV reductions can change greedy output between cold and cached
+  # prefill. Keep them disabled by default for exact output comparisons.
+  export VLLM_CPU_ATTN_SPLIT_KV="${VLLM_CPU_ATTN_SPLIT_KV:-0}"
   export VLLM_CPU_KVCACHE_SPACE="${VLLM_CPU_KVCACHE_SPACE}"
   export LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE}"
   # Force non-MLA attention backend when the matrix profile asks for it.
