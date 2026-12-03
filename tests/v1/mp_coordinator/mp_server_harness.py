@@ -4,7 +4,8 @@
 - :func:`running_coordinator` serves a coordinator on a thread.
 - :func:`running_server` starts ``lmcache server`` as a subprocess from the
   test's own interpreter, waits until the coordinator lists it, and records
-  its cache events in an ``events``-level trace.
+  its cache events in an ``events``-level trace. It uses the server's default
+  gRPC request transport without overriding ``--transport``.
 - :class:`KVClient` is one inference worker: it registers a small paged KV
   cache, which on CPU sits in POSIX shared memory, and stores token sequences
   over the server's request port, as ``lmcache bench server --mode cpu`` does.
@@ -36,10 +37,9 @@ import uvicorn
 import zmq
 
 # First Party
-from lmcache.utils import EngineType
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -50,7 +50,10 @@ from lmcache.v1.mp_coordinator.cache_events import EVENTS_TRACE_BATCH
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.events_replay import EventsTrace
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 CHUNK_SIZE = 4
@@ -258,7 +261,9 @@ def keys_of(
         One key per whole chunk, in order.
     """
     hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-    keys, _ = resolve_object_keys(hasher, model_name, 1, list(token_ids), cache_salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(hasher, list(token_ids)), model_name, 1, cache_salt
+    )
     return keys
 
 
@@ -333,8 +338,8 @@ class MPServer:
 
     @property
     def rpc_url(self) -> str:
-        """The request port a :class:`KVClient` connects to."""
-        return f"tcp://127.0.0.1:{self._rpc_port}"
+        """The gRPC endpoint served by the server's default transport."""
+        return f"grpc://127.0.0.1:{self._rpc_port}"
 
     @property
     def http_url(self) -> str:
@@ -425,8 +430,6 @@ class MPServer:
             str(self._rpc_port),
             "--http-port",
             str(self._http_port),
-            "--transport",
-            "zmq",
             "--chunk-size",
             str(CHUNK_SIZE),
             "--l1-size-gb",

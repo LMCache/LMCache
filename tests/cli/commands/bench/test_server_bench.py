@@ -38,13 +38,13 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.token_codec import unpack_token_ids
-from lmcache.v1.kv_layer_groups import (
+from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     KVLayerGroupInfo,
     parse_kvcache_shape_spec,
 )
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
+from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.zmq.wire import decode_operation
@@ -479,6 +479,34 @@ class TestCommandArguments:
         args = parser.parse_args(["bench", "server", "--no-isolated-ipc"])
         assert parse_args_to_config(args).isolated_ipc is False
 
+    def test_null_block_id_flag_reaches_config(
+        self,
+        parser: argparse.ArgumentParser,
+    ) -> None:
+        # First Party
+        from lmcache.cli.commands.bench.server_bench.config import (
+            parse_args_to_config,
+        )
+
+        args = parser.parse_args(["bench", "server", "--null-block-id", "3"])
+        assert parse_args_to_config(args).null_block_id == 3
+        args = parser.parse_args(["bench", "server"])
+        assert parse_args_to_config(args).null_block_id == 0
+
+    def test_out_of_pool_null_block_ids_parse_like_on_the_server(
+        self,
+        parser: argparse.ArgumentParser,
+    ) -> None:
+        # First Party
+        from lmcache.cli.commands.bench.server_bench.config import (
+            parse_args_to_config,
+        )
+
+        args = parser.parse_args(["bench", "server", "--null-block-id", "-1"])
+        assert parse_args_to_config(args).null_block_id == -1
+        args = parser.parse_args(["bench", "server", "--null-block-id", "-2"])
+        assert parse_args_to_config(args).null_block_id == -2
+
     def test_isolated_ipc_rejected_in_cpu_mode(
         self,
         parser: argparse.ArgumentParser,
@@ -721,7 +749,7 @@ class TestAllocateKVCache:
         wrong tensors for layers in later groups.
         """
         # First Party
-        from lmcache.v1.kv_layer_groups import KVLayerGroupInfo
+        from lmcache.v1.common.kv_layer_groups import KVLayerGroupInfo
 
         # Group A: 3 layers of (2, 2, 2, 8, 16), float16
         # Group B: 2 layers of (1, 2, 2, 4, 32), bfloat16
@@ -891,7 +919,7 @@ class TestAllocShapeContract:
 
     def test_mla_alloc_shape_is_rank3(self) -> None:
         # First Party
-        from lmcache.v1.kv_layer_groups import KVLayerGroupInfo
+        from lmcache.v1.common.kv_layer_groups import KVLayerGroupInfo
 
         group = KVLayerGroupInfo(
             layer_indices=[0, 1],
@@ -915,7 +943,7 @@ class TestAllocShapeContract:
 
     def test_classical_alloc_shape_is_rank5(self) -> None:
         # First Party
-        from lmcache.v1.kv_layer_groups import KVLayerGroupInfo
+        from lmcache.v1.common.kv_layer_groups import KVLayerGroupInfo
 
         group = KVLayerGroupInfo(
             layer_indices=[0],
@@ -1558,7 +1586,7 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
         assert result.failed_worker_ranks == ((0,) if times_out else ())
         call = getattr(transport, operation)
         call.assert_called_once()
-        assert call.call_args.args[1:4] == (1000, [[0, 1]], b"producer-handle")
+        assert call.call_args.args[1:4] == (1000, [[1, 2]], b"producer-handle")
         assert backend_calls[:3] == ["create", "record", "export"]
         assert "wait" in backend_calls
         assert ("synchronize" in backend_calls) is not times_out

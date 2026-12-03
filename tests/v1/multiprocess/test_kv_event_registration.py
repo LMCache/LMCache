@@ -11,19 +11,17 @@ import msgspec
 import pytest
 
 # First Party
-from lmcache.utils import EngineType
-from lmcache.v1.client.transport.errors import MPRequestError
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import KVEventProfile
+from lmcache.v1.common.custom_types import EngineType, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
-from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
 from lmcache.v1.transport.grpc.method_registry import (
     get_method_codec_registry,
 )
@@ -44,9 +42,21 @@ class RejectingModule:
 
 
 def _payload(
-    instance: int = 1, profile: KVEventProfile | None = PROFILE
+    instance: int = 1,
+    profile: KVEventProfile | None = PROFILE,
+    chunk_size: int | None = None,
 ) -> tuple[Any, ...]:
-    return (instance, [], "model", 2, EngineType.VLLM, {}, [GROUP], profile)
+    return (
+        instance,
+        [],
+        "model",
+        2,
+        EngineType.VLLM,
+        {},
+        [GROUP],
+        profile,
+        chunk_size,
+    )
 
 
 @pytest.fixture
@@ -55,7 +65,7 @@ def registration(
 ) -> Iterator[tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]]]:
     """Stub device boundaries; retain actual registration/layout state."""
     context = MagicMock()
-    context.chunk_size = 256
+    context.default_chunk_size = 256
     context.hash_algorithm_name = "blake3"
     context.layout_desc_registry = LayoutDescRegistry()
     created: list[MagicMock] = []
@@ -248,7 +258,17 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
         world_size=2,
         engine_type="vllm",
     )
-    payload: tuple[Any, ...] = (1, [], "model", 2, EngineType.VLLM, {}, [], None)
+    payload: tuple[Any, ...] = (
+        1,
+        [],
+        "model",
+        2,
+        EngineType.VLLM,
+        {},
+        [],
+        None,
+        None,
+    )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
     assert codec.request_decoder(request) == payload
@@ -261,14 +281,18 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     qstore = get_method_codec_registry().by_full_name[
         "lmcache.mp.QStoreService.RegisterQCache"
     ]
+    qstore_payload = (*payload[:7], None)
     assert (
-        qstore.request_encoder(payload[:-1], {}).SerializeToString()
+        qstore.request_encoder(qstore_payload, {}).SerializeToString()
         == old.SerializeToString()
     )
     assert (
-        qstore.request_decoder(qstore.request_encoder(payload[:-1], {})) == payload[:-1]
+        qstore.request_decoder(qstore.request_encoder(qstore_payload, {}))
+        == qstore_payload
     )
     assert qstore.response_encoder(None).SerializeToString() == b""
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
-    assert codec.request_decoder(native)[-1] == PROFILE
+    decoded = codec.request_decoder(native)
+    assert decoded[-2] == PROFILE
+    assert decoded[-1] is None

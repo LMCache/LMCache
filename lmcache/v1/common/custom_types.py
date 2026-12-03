@@ -2,6 +2,7 @@
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 # Third Party
@@ -329,19 +330,18 @@ class GroupLayout(msgspec.Struct):
         recurrent: Whether the group's pages hold recurrent state snapshots
             (Mamba/GDN/linear attention) rather than per-token attention KV.
         num_physical_slots: Physical slots stored per chunk, after windowing
-            and slot compression. ``None`` retains the legacy one-slot-per-token
-            layout derived from ``window_tokens``.
+            and slot compression.
     """
 
     num_layers: int
     hidden_dim_size: int
     dtype_str: str
     tokens_per_block: int
+    num_physical_slots: int
     window_tokens: int = 0
     kv_size: int = 0
     window_chunks: int = 0
     recurrent: bool = False
-    num_physical_slots: int | None = None
 
 
 class RegisterEngineDrivenContextPayload(msgspec.Struct):
@@ -356,9 +356,9 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         hidden_dim_size: Flattened hidden dimension per token.
         dtype_str: Torch dtype name (e.g. ``"float16"``).
         use_mla: Whether the worker KV format is MLA.
+        chunk_size: Effective logical tokens per LMCache chunk.
         num_physical_slots: Number of physical KV slots gathered into one
-            LMCache chunk. ``None`` accepts the legacy protocol, where the
-            server assumed one physical slot per logical token.
+            LMCache chunk.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
@@ -373,7 +373,8 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     hidden_dim_size: int
     dtype_str: str
     use_mla: bool
-    num_physical_slots: int | None = None
+    chunk_size: int
+    num_physical_slots: int
     group_layouts: list[GroupLayout] = []
 
 
@@ -416,6 +417,48 @@ class BlockAllocationRecord:
     req_id: str
     new_block_ids: list[int]
     new_token_ids: list[int]
+
+
+@dataclass(frozen=True)
+class RequestSnapshotEntry:
+    """Copied scheduler observations for one active request.
+
+    Attributes:
+        request_id: Request identifier within the scheduler.
+        token_ids: Raw observed tokens, including generated tokens when present.
+            These are observations, not a resolved LMCache cache key.
+        priority: Scheduler priority; smaller values have higher priority in vLLM.
+        arrival_time: Request arrival time used by vLLM.
+        status: Name of the observed scheduler request status.
+    """
+
+    request_id: str
+    token_ids: tuple[int, ...]
+    priority: int
+    arrival_time: float
+    status: str
+
+
+@dataclass(frozen=True)
+class RequestSnapshot:
+    """Immutable, best-effort snapshot of requests observed by one scheduler.
+
+    A snapshot is not the complete scheduler queue and its entries do not
+    guarantee execution order. Receivers may observe loss or reordering.
+
+    Attributes:
+        scheduler_id: Unique identifier for one scheduler adapter lifetime.
+        sequence: Increasing snapshot number within that scheduler lifetime.
+        model_name: Model served by the scheduler.
+        scheduling_policy: Scheduler policy name, such as ``fcfs`` or ``priority``.
+        requests: Active request observations; empty means none remain.
+    """
+
+    scheduler_id: str
+    sequence: int
+    model_name: str
+    scheduling_policy: str
+    requests: tuple[RequestSnapshotEntry, ...]
 
 
 @dataclass
@@ -500,3 +543,11 @@ class KVEventBatch:
     next_cursor: int
     lost: bool
     events: list[KVEventRecord]
+
+
+class EngineType(Enum):
+    VLLM = "vllm"
+    ATOM = "atom"
+    SGLANG = "sglang"
+    TRTLLM = "trtllm"
+    MOCK = "mock"
