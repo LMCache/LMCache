@@ -985,7 +985,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """
         super().submit_unlock(keys)
         for key in keys:
-            # Another request that looked the key up still loads from it.
             others = self._locked_lookups.pop(key, 1) - 1
             if others > 0:
                 self._locked_lookups[key] = others

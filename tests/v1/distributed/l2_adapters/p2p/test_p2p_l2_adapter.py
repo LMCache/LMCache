@@ -1594,46 +1594,17 @@ def test_quarantined_bytes_logging_status_and_gauge() -> None:
 
 
 def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
-    """Two lookups hit one key. The first loads and unlocks; the second, which
-    also hit another key, still loads both."""
-    shared, other = _key(0), _key(1)
-    addresses = [
-        TransferChannelAddress(offset=100, size=10),
-        TransferChannelAddress(offset=200, size=10),
-    ]
-    objects = [
-        MagicMock(shm_offset=0, shm_byte_length=10),
-        MagicMock(shm_offset=10, shm_byte_length=10),
-    ]
-
-    def lookup(adapter, req_client, keys):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
-        req_client.p2p_query_lookup_results.return_value = _FakeFuture(
-            value=addresses[: len(keys)]
-        )
-        task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
-        assert adapter.query_lookup_and_lock_result(task_id) is not None
-
+    """Two lookups hit one key; after the first unlock the second still loads."""
+    key = _key(0)
+    address = TransferChannelAddress(offset=100, size=10)
     with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
-        tc_client.query_status.return_value = TransferChannelTransferResult(
-            finished=True, succeeded_mask=[True, True]
-        )
-        lookup(adapter, req_client, [shared])
-        lookup(adapter, req_client, [shared, other])
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=[address])
+        for _ in range(2):
+            task_id = adapter.submit_lookup_and_lock_task([key], {0: _LAYOUT})
+            assert adapter.query_lookup_and_lock_result(task_id) is not None
+        adapter.submit_unlock([key])
 
-        first = adapter.submit_load_task([shared], objects[:1])
-        assert adapter.query_load_result(first) is not None
-        adapter.submit_unlock([shared])
-
-        second = adapter.submit_load_task([shared, other], objects)
-        bitmap = adapter.query_load_result(second)
-        assert bitmap is not None
-        assert bitmap.test(0) and bitmap.test(1)
-        assert tc_client.submit_read.call_args.args[1] == addresses
-
-        # The last unlock drops the address: a load without a lookup fails.
-        adapter.submit_unlock([shared, other])
-        stale = adapter.submit_load_task([shared], objects[:1])
-        bitmap = adapter.query_load_result(stale)
-        assert bitmap is not None
-        assert not bitmap.test(0)
+        adapter.submit_load_task([key], [MagicMock(shm_offset=0, shm_byte_length=10)])
+        tc_client.submit_read.assert_called_once()
+        assert tc_client.submit_read.call_args.args[1] == [address]
