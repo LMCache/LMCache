@@ -280,15 +280,45 @@ def test_bench_engine_config_replay_keeps_the_api_key_file(
     assert auth_server.requests == [("/status", BEARER)]
 
 
+def _answer_interactive_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    answers: dict[str, object],
+    action: str,
+    export_path: Path | None = None,
+) -> None:
+    """Script the ``bench engine`` interactive setup without a terminal.
+
+    Each question is answered from *answers* by config key (an unexpected
+    question fails the test), every optional section keeps its defaults, and
+    the final menu picks *action*. An export is saved to *export_path*.
+    """
+    monkeypatch.setattr(
+        engine_bench_interactive,
+        "_prompt_for_item",
+        lambda item, allow_back: answers[item.key],
+    )
+    monkeypatch.setattr(
+        engine_bench_interactive,
+        "_prompt_gate",
+        lambda name, detail, allow_back: "use defaults",
+    )
+    monkeypatch.setattr(
+        engine_bench_interactive, "_prompt_action", lambda allow_back: action
+    )
+    monkeypatch.setattr(engine_bench_interactive, "_print_summary", lambda state: None)
+    monkeypatch.setattr(
+        engine_bench_interactive,
+        "prompt_text",
+        lambda *args, **kwargs: str(export_path),
+    )
+
+
 def test_bench_engine_interactive_setup_keeps_the_api_key_file(
     auth_server: AuthServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The arguments interactive setup returns still carry ``--api-key-file``."""
     auth_server.responses["/status"] = _ENGINE_BENCH_STATUS
-    # Accept every value given on the command line without prompting.
-    monkeypatch.setattr(
-        engine_bench_interactive, "_gather_config", lambda state, headers: True
-    )
+    _answer_interactive_setup(monkeypatch, {}, action="start")
     args = _parse(
         [
             "bench", "engine",
@@ -304,6 +334,77 @@ def test_bench_engine_interactive_setup_keeps_the_api_key_file(
     engine_bench_config.parse_args_to_config(resolved)
 
     assert auth_server.requests == [("/status", BEARER)]
+
+
+@pytest.mark.parametrize(
+    "both_env_vars", [False, True], ids=["missing-file", "both-env-vars"]
+)
+def test_bench_engine_interactive_setup_without_lmcache_ignores_the_key(
+    both_env_vars: bool,
+    auth_server: AuthServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Interactive setup with no LMCache URL never loads the key.
+
+    A key setting a client cannot load (an unreadable file, or both variables
+    set as during a server key rotation) only matters for a run that contacts
+    LMCache; without one the user can still type tokens per GB by hand.
+    """
+    if both_env_vars:
+        monkeypatch.setenv("LMCACHE_API_KEY", API_KEY)
+        monkeypatch.setenv("LMCACHE_API_KEY_FILE", str(write_key_file(tmp_path)))
+    else:
+        monkeypatch.setenv("LMCACHE_API_KEY_FILE", str(tmp_path / "missing"))
+    _answer_interactive_setup(
+        monkeypatch,
+        {"has_lmcache": False, "tokens_per_gb_kvcache": 1000},
+        action="start",
+    )
+    args = _parse(
+        [
+            "bench", "engine",
+            "--engine-url", _ENGINE_URL,
+            "--model", _MODEL,
+            "--workload", "long-doc-qa",
+        ]
+    )  # fmt: skip
+
+    resolved = engine_bench_interactive.run_interactive(args)
+
+    assert resolved.tokens_per_gb_kvcache == 1000
+    assert auth_server.requests == []
+
+
+def test_bench_engine_interactive_export_reads_the_kv_layout_with_the_key(
+    auth_server: AuthServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exporting from interactive setup sizes the config from LMCache with the key.
+
+    The key file itself is not written to the exported config.
+    """
+    auth_server.responses["/status"] = _ENGINE_BENCH_STATUS
+    exported = tmp_path / "exported.json"
+    key_file = write_key_file(tmp_path)
+    _answer_interactive_setup(monkeypatch, {}, action="export", export_path=exported)
+    args = _parse(
+        [
+            "bench", "engine",
+            "--engine-url", _ENGINE_URL,
+            "--lmcache-url", auth_server.url,
+            "--model", _MODEL,
+            "--workload", "long-doc-qa",
+            "--api-key-file", str(key_file),
+        ]
+    )  # fmt: skip
+
+    with pytest.raises(SystemExit) as exit_info:
+        engine_bench_interactive.run_interactive(args)
+
+    assert exit_info.value.code == 0
+    assert auth_server.requests == [("/status", BEARER)]
+    assert json.loads(exported.read_text())["tokens_per_gb_kvcache"] == 1024
+    assert str(key_file) not in exported.read_text()
 
 
 def test_kv_tier_pressure_reads_lmcache_counters_with_the_key(
