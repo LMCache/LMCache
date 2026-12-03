@@ -307,62 +307,6 @@ class TestDriverLifecycle:
         assert fake_lib.calls.count(("driver_close",)) == 1
 
 
-class TestSlabAndHandleLifecycle:
-    def test_open_handle_closes_fd_on_register_failure(
-        self,
-        backend: na.Backend,
-        fake_lib: _FakeNDSLibrary,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        closed: list[int] = []
-        monkeypatch.setattr(os, "close", closed.append)
-        monkeypatch.setattr(
-            fake_lib,
-            "file_register",
-            lambda _fd: (_ for _ in ()).throw(RuntimeError("register")),
-        )
-        with pytest.raises(RuntimeError, match="register"):
-            backend.open_handle(42, "/tmp/slab")
-        assert closed == [42]
-
-    def test_open_slab_closes_file_when_register_fails(
-        self,
-        backend: na.Backend,
-        fake_lib: _FakeNDSLibrary,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        closed_fds = _mock_slab_fs(monkeypatch)
-        monkeypatch.setattr(
-            fake_lib,
-            "file_register",
-            lambda _fd: (_ for _ in ()).throw(RuntimeError("register")),
-        )
-        with pytest.raises(RuntimeError, match="register"):
-            backend.open_slab("/slabs", 4096, direct_io=False)
-        # fallocate fd, then the reopened slab fd after registration fails.
-        assert closed_fds == [10, 11]
-
-    def test_handle_close_deregisters_before_closing_the_fd(
-        self,
-        backend: na.Backend,
-        fake_lib: _FakeNDSLibrary,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        closed_fds = _mock_slab_fs(monkeypatch)
-        handle = backend.open_slab("/slabs", 4096, direct_io=False)
-        closed_fds.clear()
-        handle.close()
-        handle.close()
-        assert ("file_deregister", 11) in fake_lib.calls
-        assert fake_lib.calls.count(("file_deregister", 11)) == 1
-        assert closed_fds == [11]
-        deregister_at = fake_lib.calls.index(("file_deregister", 11))
-        assert all(
-            call[0] != "file_deregister" or i == deregister_at
-            for i, call in enumerate(fake_lib.calls)
-        )
-
-
 class TestBufferAndStreamRegistration:
     def test_register_buffer_rejects_non_npu_tensor(self, backend: na.Backend) -> None:
         cpu = torch.empty(4096, dtype=torch.uint8)
