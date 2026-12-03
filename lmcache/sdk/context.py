@@ -774,9 +774,22 @@ class LMCacheSDKContext:
 
                 # Now transfer
                 end = min(total_tokens, num_prefetched_tokens)
+                start = max(start_token_id, self.windowed_range(end)[0])
+                locked_start = self.windowed_range(num_prefetched_tokens)[0]
+                if locked_start > start:
+                    logger.warning(
+                        "Token %d for request_id=%s is outside the cached sliding "
+                        "window [%d, %d); returning None.",
+                        start,
+                        request_id,
+                        locked_start,
+                        num_prefetched_tokens,
+                    )
+                    self.end_session(request_id)
+                    return None
                 key = self._create_key(
                     token_ids=list(tokens[:end]),
-                    start=max(start_token_id, self.windowed_range(end)[0]),
+                    start=start,
                     end=end,
                     request_id=request_id,
                     cache_salt=cache_salt,

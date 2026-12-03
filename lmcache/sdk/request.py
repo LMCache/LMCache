@@ -520,6 +520,11 @@ class LMCacheRequestStream:
         # (chunk-aligned) didn't return.
         self._suffix_tokens = list(self.tokens[cached_len:]) + self._suffix_tokens
         new_kv, new_tokens = fn(tensors, self.tokens[:cached_len])
+        if self._kv_state is not None and len(new_tokens) % kv_ctx.chunk_size:
+            raise LMCacheRequestStreamError(
+                f"modify must return a multiple of {kv_ctx.chunk_size} tokens, "
+                f"got {len(new_tokens)}"
+            )
         self.update(
             kind=LMCacheSDKCacheKind.KV,
             kv=new_kv,
