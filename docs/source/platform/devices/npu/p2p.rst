@@ -164,7 +164,7 @@ your model recipe in :doc:`lmcache_driven`.
        LMCACHE_DEVICE_BACKEND=npu \
        LMCACHE_HIXL_ENGINE_ID="$NODE_IP:6100" \
        lmcache server \
-       --host 0.0.0.0 --port 5555 --http-host "$NODE_IP" --http-port 8080 \
+       --host 0.0.0.0 --port 5555 --http-host 0.0.0.0 --http-port 8080 \
        --instance-id "$INSTANCE_ID" \
        --chunk-size 4096 \
        --l1-size-gb 50 \

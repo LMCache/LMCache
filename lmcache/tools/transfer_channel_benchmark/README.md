@@ -39,11 +39,7 @@ The HIXL backend uses CANN's official `hixl` and `acl` Python packages.
 Build LMCache with Ascend support (`BUILD_WITH_ASCEND=1`) to provide
 the ACL Host allocator in `lmcache.npu_ops`.
 Use the regular benchmark entry point on both server and client with
-`--transfer-channel-type hixl --shm-name ""`, and omit `--use-lazy`:
-
-```bash
-python -m lmcache.tools.transfer_channel_benchmark --help
-```
+`--transfer-channel-type hixl --shm-name ""`, and omit `--use-lazy`.
 
 See [P2P KV Cache Sharing on Ascend](../../../docs/source/platform/devices/npu/p2p.rst)
 for the required environment, memory configuration, and HIXL / Mooncake TE commands.
