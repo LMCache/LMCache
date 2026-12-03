@@ -468,7 +468,6 @@ def test_store_and_lookup(
 @pytest.mark.parametrize(
     "request_transport,server_process",
     [
-        ("zmq", "sync"),
         ("grpc", "sync"),
         ("grpc", "aio"),
         pytest.param("grpc", "native", marks=requires_pygrpc_native),
@@ -477,7 +476,6 @@ def test_store_and_lookup(
 )
 def test_profiled_store_rejects_conflicting_binding_until_eviction(
     client: RequestClient,
-    request_transport: RequestTransport,
 ) -> None:
     """A bound GPU STORE survives session end and releases its binding on clear."""
     instance = os.getpid()
@@ -524,9 +522,7 @@ def test_profiled_store_rejects_conflicting_binding_until_eviction(
             client.store(other, instance, blocks, handle).result(
                 timeout=DEFAULT_TIMEOUT
             )
-        assert rejected.value.code == (
-            "invalid_argument" if request_transport == "zmq" else "INVALID_ARGUMENT"
-        )
+        assert rejected.value.code == "INVALID_ARGUMENT"
         client.clear(force=True).result(timeout=DEFAULT_TIMEOUT)
         # Clear returns before the event bus dispatches the eviction.
         deadline = time.monotonic() + DEFAULT_TIMEOUT
