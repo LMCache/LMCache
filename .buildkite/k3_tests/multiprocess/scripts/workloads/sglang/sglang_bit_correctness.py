@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare SGLang DSV4 GPU cache and LMCache results in three stages.
+"""Compare SGLang GPU cache and LMCache results in three stages.
 
 Cold prefill populates both caches. A GPU-cached request supplies the numerical
 reference. Flush only the GPU cache before restoring the prefix from LMCache;
@@ -15,10 +15,17 @@ import math
 import os
 import re
 import time
+import uuid
 
 # Third Party
 from transformers import AutoTokenizer
 import requests
+
+# Per-workload (sliding-window tokens, ranks that retrieve their own KV).
+_WORKLOADS = {
+    "hma_dsv4_correctness": (0, 1),
+    "ergo_correctness": (512, 4),
+}
 
 
 @dataclass
@@ -110,7 +117,7 @@ def main(
     """Run the SGLang comparison using the multiprocess harness environment.
 
     Args:
-        workload: Must be hma_dsv4_correctness, using 256-token cache alignment.
+        workload: One of the supported workloads using 256-token cache alignment.
         transfer_mode: Must be lmcache_driven; requires multi-group registration.
         output_tokens: Positive number of generated tokens required per stage.
 
@@ -121,13 +128,13 @@ def main(
     """
     if output_tokens <= 0:
         raise ValueError("Output token count must be positive")
-    if workload != "hma_dsv4_correctness" or transfer_mode != "lmcache_driven":
-        raise ValueError("SGLang requires the LMCache-driven DSV4 workload")
+    if workload not in _WORKLOADS or transfer_mode != "lmcache_driven":
+        raise ValueError("Expected a supported SGLang LMCache-driven workload")
+    sliding_window, retrieve_ranks = _WORKLOADS[workload]
     model = os.environ["MODEL"]
     chunk_size = int(os.environ["CHUNK_SIZE"])
-    # DSV4's heterogeneous logical block sizes align together at 256 tokens.
     if chunk_size != 256:
-        raise ValueError("LMCache chunk size must equal the positive cache alignment")
+        raise ValueError("Expected a 256-token LMCache chunk size")
     base_url = f"http://127.0.0.1:{os.environ.get('SGLANG_PORT', '8000')}"
     build_id = os.environ["BUILD_ID"]
     log = Path(os.environ.get("LMCACHE_LOG", f"/tmp/build_{build_id}_lmcache.log"))
@@ -146,15 +153,27 @@ def main(
         f"Record {i:03d}: Station Cedar-{i} keeps its backup batteries in room "
         f"{100 + i}. The maintenance team checks cooling, power, and network "
         "connections each Monday. A green indicator means the last check passed."
-        for i in range(16)
+        for i in range(32 if workload == "ergo_correctness" else 16)
     )
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
     prompt = (
         "Read the following operations notes.\n"
         + notes
         + "\nSummarize the routine maintenance procedure in three sentences."
     )
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    if workload == "ergo_correctness":
+        # Third Party
+        from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+        tokenizer = ErgoTokenizer.from_pretrained(model)
+        # Align the GPU and LMCache reusable prefix and leave one token to run.
+        prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)[
+            : 4 * chunk_size + 1
+        ]
+        if len(prompt_ids) != 4 * chunk_size + 1:
+            raise ValueError("Ergo test prompt must contain four chunks plus one token")
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+        prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
     if len(prompt_ids) + output_tokens > int(os.environ.get("MAX_MODEL_LEN", "8192")):
         raise ValueError("Prompt and output exceed max model length")
     request = {
@@ -169,6 +188,8 @@ def main(
         "top_logprobs_num": 100,
         "return_text_in_logprobs": False,
     }
+    if workload == "ergo_correctness":
+        request["cache_salt"] = uuid.uuid4().hex
     (output / "request.json").write_text(json.dumps(request, indent=2))
     results = []
     previous_retrieved = 0
@@ -198,12 +219,12 @@ def main(
                 if details is not None:
                     raise ValueError("Cold SGLang request reported cache sources")
             else:
-                gpu_hits, storage_hits = details["device"], details["storage"]
+                gpu_hits, storage_hits = details["device"], details.get("storage", 0)
                 if details["host"] != 0:
                     raise ValueError("Unexpected SGLang host-cache hits")
             if (
                 meta["cached_tokens"] != gpu_hits + storage_hits
-                or storage_hits != retrieved - previous_retrieved
+                or storage_hits * retrieve_ranks != retrieved - previous_retrieved
                 or meta["completion_tokens"] != output_tokens
             ):
                 raise ValueError("SGLang cache or completion accounting differs")
@@ -233,7 +254,7 @@ def main(
         results[1],
         results[2],
         chunk_size,
-        0,
+        sliding_window,
         output_tokens=output_tokens,
     )
     print(
@@ -247,7 +268,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "workload",
         nargs="?",
-        choices=("hma_dsv4_correctness",),
+        choices=tuple(_WORKLOADS),
         default="hma_dsv4_correctness",
     )
     parser.add_argument(

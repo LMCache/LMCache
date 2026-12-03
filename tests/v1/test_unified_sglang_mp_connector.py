@@ -43,13 +43,21 @@ def _store_connector(
     parallel_axis: str = "single",
     *,
     revision: str | None = None,
+    model_type: str = "qwen3",
+    kv_dtype: torch.dtype = torch.bfloat16,
     client: Mock | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
+    allocator = Mock()
+    allocator.get_kvcache.return_value.dtype = kv_dtype
+    storage_dtype = torch.bfloat16 if kv_dtype == torch.bfloat16 else torch.uint8
     adapter = Mock()
     adapter.resolve_registered_groups.return_value = [
         SGLangKVComponentGroup(
-            "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
+            "full",
+            (torch.empty(32, 2, 3, dtype=storage_dtype),),
+            tokens_per_block=4,
+            slots_per_block=4,
         )
     ]
     adapter.is_mla_enabled.return_value = False
@@ -86,7 +94,11 @@ def _store_connector(
     ):
         connector = UnifiedLMCacheMPConnector(
             config_file=None,
-            model_config=SimpleNamespace(model_path="test-model", revision=revision),
+            model_config=SimpleNamespace(
+                model_path="test-model",
+                revision=revision,
+                hf_config=SimpleNamespace(model_type=model_type),
+            ),
             tp_size=2 if parallel_axis == "tp" else 1,
             tp_rank=rank if parallel_axis == "tp" else 0,
             tp_group=dist.group.WORLD if parallel_axis == "tp" else None,
@@ -94,7 +106,7 @@ def _store_connector(
             pp_rank=rank if parallel_axis == "pp" else 0,
             pp_group=dist.group.WORLD if parallel_axis == "pp" else None,
             page_size=4,
-            token_to_kv_pool_allocator=Mock(),
+            token_to_kv_pool_allocator=allocator,
             req_to_token_pool=Mock(),
             tree_components=(),
             mamba_component=None,
@@ -254,7 +266,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._needs_store_progress_reset = False
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
-    connector._model_revision = None
+    connector._model_identity_tags = {}
     connector.tp_size = 1
     connector.pp_size = 1
     connector.tp_group = None
@@ -319,7 +331,11 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         ):
             connector = UnifiedLMCacheMPConnector(
                 config_file=None,
-                model_config=SimpleNamespace(model_path="test-model", revision=None),
+                model_config=SimpleNamespace(
+                    model_path="test-model",
+                    revision=None,
+                    hf_config=SimpleNamespace(model_type="qwen3"),
+                ),
                 tp_size=1,
                 tp_rank=0,
                 tp_group=None,
@@ -1645,6 +1661,54 @@ class TestSGLangModelRevision(unittest.TestCase):
                 self.assertEqual(
                     dict(lookup_identity.tags),
                     {"revision": revision} if revision is not None else {},
+                )
+                identities.add(lookup_identity)
+
+        self.assertEqual(len(identities), 3)
+
+    def test_ergo_kv_format_partitions_cache_objects(self) -> None:
+        """The same checkpoint with BF16 or either FP8 KV format uses distinct keys."""
+        tokens = list(range(16))
+        revision = "a" * 40
+        identities = set()
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2):
+            with self.subTest(dtype=dtype):
+                client = Mock()
+                client.lookup.return_value = _ResultFuture(True, None)
+                client.query_prefetch_status.return_value = _ResultFuture(
+                    True, len(tokens)
+                )
+                client.free_lookup_locks.return_value = _ResultFuture(True, None)
+                with _store_connector(
+                    revision=revision, model_type="ergo", kv_dtype=dtype, client=client
+                ) as (connector, transfer, _):
+                    lookup = connector.submit_lookup(
+                        "lookup", tokens, local_hit_tokens=8, cache_salt=""
+                    )
+                    self.assertIsNone(connector.poll_lookup(lookup))
+                    self.assertEqual(connector.poll_lookup(lookup), len(tokens))
+                    connector.free_lookup_locks("lookup", start=0, end=8)
+                    _submit_store(connector, 16, "store")
+
+                keys = (
+                    client.lookup.call_args.args[0],
+                    client.free_lookup_locks.call_args.args[0],
+                    transfer.submit_store.call_args.args[1],
+                )
+                lookup_identity, release_identity, store_identity = (
+                    ipc_key_to_object_keys(
+                        key, [b"\xab" * 32], [0], DEFAULT_SHARD_REPLICATION_DESC
+                    )[0][0].identity
+                    for key in keys
+                )
+                self.assertEqual(lookup_identity, store_identity)
+                self.assertEqual(lookup_identity, release_identity)
+                self.assertEqual(
+                    dict(lookup_identity.tags),
+                    {
+                        "revision": revision,
+                        "kv_dtype": str(dtype).removeprefix("torch."),
+                    },
                 )
                 identities.add(lookup_identity)
 

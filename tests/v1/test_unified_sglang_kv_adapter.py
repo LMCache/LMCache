@@ -211,6 +211,47 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
         self.assertEqual(groups[0].tensor_rows_per_block, (4, 4))
         self.assertEqual(groups[1].sliding_window_size, 8)
 
+    def test_ergo_registers_full_and_swa_kv_at_tp4(self) -> None:
+        """Ergo's 16 full and 48 SWA layers use distinct NHD pools at TP=4."""
+        page_size = 64
+        for storage_dtype in (torch.bfloat16, torch.uint8):
+            with self.subTest(storage_dtype=storage_dtype):
+                full = torch.empty((32, page_size * 2, 2, 128), dtype=storage_dtype)
+                swa = torch.empty((96, page_size, 2, 128), dtype=storage_dtype)
+                kv_pool = SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=list(full[:16]),
+                        v_buffer=list(full[16:]),
+                        kv_cache_layout="nhd",
+                    ),
+                    swa_kv_pool=SimpleNamespace(
+                        k_buffer=list(swa[:48]),
+                        v_buffer=list(swa[48:]),
+                        kv_cache_layout="nhd",
+                    ),
+                )
+                adapter = self._make_adapter(
+                    kv_pool=kv_pool,
+                    tree_components=(_ComponentType.FULL, _ComponentType.SWA),
+                    page_size=page_size,
+                    sliding_window_size=511,
+                )
+
+                full_group, swa_group = adapter.resolve_registered_groups()
+
+                self.assertEqual(full_group.sliding_window_size, -1)
+                self.assertEqual(swa_group.sliding_window_size, 512)
+                self.assertEqual(full_group.tensor_rows_per_block, (page_size,) * 32)
+                self.assertEqual(swa_group.tensor_rows_per_block, (page_size,) * 96)
+                self.assertEqual(
+                    tuple(t.data_ptr() for t in full_group.kv_tensors),
+                    tuple(t.data_ptr() for t in full),
+                )
+                self.assertEqual(
+                    tuple(t.data_ptr() for t in swa_group.kv_tensors),
+                    tuple(t.data_ptr() for t in swa),
+                )
+
     def test_resolve_registered_groups_keeps_dsa_in_full_group(self) -> None:
         """A DSA indexer remains a sidecar in FULL's block-ID space."""
         full = torch.arange(8 * 4).reshape(8, 4)

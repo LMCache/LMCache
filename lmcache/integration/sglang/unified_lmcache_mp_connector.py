@@ -248,7 +248,16 @@ class UnifiedLMCacheMPConnector:
         )
 
         self.model_name = model_config.model_path
-        self._model_revision: str | None = model_config.revision
+        self._model_identity_tags: dict[str, str] = {}
+        if model_config.revision:
+            self._model_identity_tags["lmcache.tag.revision"] = model_config.revision
+        if model_config.hf_config.model_type == "ergo":
+            # Ergo serves the same checkpoint with BF16 or FP8 KV. Tag both
+            # formats so legacy, untagged objects cannot leak across formats.
+            kv_dtype = token_to_kv_pool_allocator.get_kvcache().dtype
+            self._model_identity_tags["lmcache.tag.kv_dtype"] = str(
+                kv_dtype
+            ).removeprefix("torch.")
         (
             self.tp_size,
             self.tp_rank,
@@ -664,11 +673,8 @@ class UnifiedLMCacheMPConnector:
         worker_id: Optional[int],
         request_configs: Optional[dict[str, Any]] = None,
     ) -> IPCCacheServerKey:
-        if self._model_revision:
-            request_configs = {
-                **(request_configs or {}),
-                "lmcache.tag.revision": self._model_revision,
-            }
+        if self._model_identity_tags:
+            request_configs = {**(request_configs or {}), **self._model_identity_tags}
         return IPCCacheServerKey.from_token_ids(
             model_name=self.model_name,
             world_size=self.kv_world_size,
