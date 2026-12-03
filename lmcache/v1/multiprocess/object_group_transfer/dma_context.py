@@ -93,6 +93,12 @@ class DMAContext(ABC):
         """
         on_done(True)
 
+    def abort(self) -> None:
+        """Drop the steps kept since the last flush; nothing to do on-stream.
+
+        Called in place of flush when the retrieve failed.
+        """
+
     @abstractmethod
     def close(self) -> None:
         """Release what the engine holds; called once, by the cache context."""
@@ -131,10 +137,14 @@ class RetrieveDMAContexts:
         transfer.
 
         Args:
-            transfers_ran: Whether every transfer ran; if not, nothing is
-                flushed.
+            transfers_ran: Whether every transfer ran; if not, the contexts
+                are aborted and nothing is flushed.
             on_done: Called once, on the calling thread: True if every step
                 was queued.
+
+        Raises:
+            Exception: What a context's flush raised; the contexts not
+                flushed yet are aborted first.
         """
         contexts = list(self._contexts.values())
         if not transfers_ran or not contexts:

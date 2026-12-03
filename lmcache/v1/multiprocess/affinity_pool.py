@@ -75,6 +75,19 @@ class _Resume:
     deferred: "Future[Any]"
 
 
+def current_worker_poster() -> Callable[[Callable[[], None]], None] | None:
+    """Return a way to run a callback later on the calling pool worker.
+
+    The callback may be posted from any thread. It runs on the worker
+    between tasks, also while a key of that worker waits for a Deferred,
+    and is dropped once the pool is shut down. It must not raise.
+
+    Returns:
+        post(callback), or None if the caller is not a pool worker.
+    """
+    raise NotImplementedError
+
+
 class AffinityThreadPool:
     """Thread pool that routes tasks to workers by affinity key.
 
