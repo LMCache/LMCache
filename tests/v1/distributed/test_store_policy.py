@@ -158,7 +158,7 @@ def make_peer_descriptor(
 ) -> L2AdapterDescriptor:
     """Create the descriptor of a P2P adapter for one peer."""
     config = P2PL2AdapterConfig(
-        peer_mq_server_url=f"tcp://peer{index}:5555",
+        peer_mq_server_url=f"grpc://peer{index}:5555",
         peer_transfer_channel_server_url=f"peer{index}:7600",
         write_enabled=write_enabled,
         write_l1_usage_threshold=threshold,

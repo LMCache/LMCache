@@ -36,7 +36,7 @@ class _RecordingFactory:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str | None]] = []
 
-    def create(self, url: str, *, context: object = None, api_key: str | None = None):
+    def create(self, url: str, *, api_key: str | None = None):
         self.calls.append((url, api_key))
         client = MagicMock()
         # The adapters await a future from the server-size query, not a value.
@@ -90,8 +90,7 @@ class TestAdaptersUseIt:
         path = _key_file(tmp_path)
 
         LMCacheMPSchedulerAdapter(
-            ["tcp://one:5555", "tcp://two:5555"],
-            context=object(),
+            ["grpc://one:5555", "grpc://two:5555"],
             model_name="m",
             vllm_block_size=16,
             parallel_strategy=ParallelStrategy(1, 0, 1, 1, 1),
@@ -99,8 +98,8 @@ class TestAdaptersUseIt:
         )
 
         assert factory.calls == [
-            ("tcp://one:5555", "server-side-key"),
-            ("tcp://two:5555", "server-side-key"),
+            ("grpc://one:5555", "server-side-key"),
+            ("grpc://two:5555", "server-side-key"),
         ]
 
     def test_scheduler_clients_fall_back_without_the_setting(
@@ -110,14 +109,13 @@ class TestAdaptersUseIt:
         monkeypatch.setattr(adapter_mod, "RequestClientFactory", factory)
 
         LMCacheMPSchedulerAdapter(
-            ["tcp://one:5555"],
-            context=object(),
+            ["grpc://one:5555"],
             model_name="m",
             vllm_block_size=16,
             parallel_strategy=ParallelStrategy(1, 0, 1, 1, 1),
         )
 
-        assert factory.calls == [("tcp://one:5555", None)]
+        assert factory.calls == [("grpc://one:5555", None)]
 
     def test_worker_client_receives_the_configured_key(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -127,12 +125,11 @@ class TestAdaptersUseIt:
         path = _key_file(tmp_path)
 
         LMCacheMPWorkerAdapter(
-            server_url="tcp://one:5555",
-            context=object(),
+            server_url="grpc://one:5555",
             model_name="m",
             vllm_block_size=16,
             parallel_strategy=ParallelStrategy(1, 0, 1, 1, 1),
             extra_config={"lmcache.mp.api_key_file": path},
         )
 
-        assert factory.calls == [("tcp://one:5555", "server-side-key")]
+        assert factory.calls == [("grpc://one:5555", "server-side-key")]

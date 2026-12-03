@@ -338,7 +338,7 @@ class LMCacheSDKContext:
 
     @property
     def mq_timeout(self) -> float:
-        """Return the message queue timeout of the context."""
+        """Return the request timeout of the context."""
         return self._mq_timeout
 
     @property

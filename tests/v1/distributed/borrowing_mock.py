@@ -36,7 +36,7 @@ class BorrowingMockL2AdapterConfig(PeerL2AdapterConfigBase):
     """Config of the borrowing mock; the peer URL is never dialed."""
 
     def __init__(self, lookup_timeout_s: float = 10.0) -> None:
-        super().__init__("tcp://fake-owner:0", lookup_timeout_s)
+        super().__init__("grpc://fake-owner:0", lookup_timeout_s)
 
     @classmethod
     def from_dict(cls, d: dict) -> "BorrowingMockL2AdapterConfig":

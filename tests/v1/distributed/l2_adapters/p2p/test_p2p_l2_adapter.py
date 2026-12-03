@@ -249,13 +249,13 @@ def test_config_writes_are_off_by_default():
         },
         {
             "type": "p2p",
-            "peer_mq_server_url": "tcp://peer:5555",
+            "peer_mq_server_url": "grpc://peer:5555",
             "peer_transfer_channel_server_url": "peer:7600",
             "write_l1_usage_threshold": 0,
         },
         {
             "type": "p2p",
-            "peer_mq_server_url": "tcp://peer:5555",
+            "peer_mq_server_url": "grpc://peer:5555",
             "peer_transfer_channel_server_url": "peer:7600",
             "write_l1_usage_threshold": 1.5,
         },

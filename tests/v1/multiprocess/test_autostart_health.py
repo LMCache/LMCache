@@ -37,7 +37,7 @@ def test_autostart_health_real_transport(start_server: bool) -> None:
         if not enabled:
             server.close()
         try:
-            assert is_mp_server_healthy(endpoint, None, timeout=1) is enabled
+            assert is_mp_server_healthy(endpoint, timeout=1) is enabled
         finally:
             if enabled:
                 server.close()

@@ -143,8 +143,7 @@ def _event_adapter(
 
     client.subscribe_kv_events.side_effect = subscribe
     adapter = LMCacheMPSchedulerAdapter(
-        server_urls=[f"tcp://127.0.0.1:{index}" for index in range(n_servers)],
-        context=MagicMock(),
+        server_urls=[f"grpc://127.0.0.1:{index}" for index in range(n_servers)],
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy or _parallel_strategy(),
@@ -262,8 +261,7 @@ def _make_worker_adapter(
             n_servers=1,
         )
     return LMCacheMPWorkerAdapter(
-        server_url="tcp://127.0.0.1:0",
-        context=MagicMock(name="context"),
+        server_url="grpc://127.0.0.1:0",
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy,
@@ -468,7 +466,6 @@ def snapshot_scheduler(
     )
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=list(clients),
-        context=MagicMock(),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=ParallelStrategy(
@@ -625,8 +622,7 @@ def test_scheduler_adapter_does_not_autostart(monkeypatch) -> None:
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
     LMCacheMPSchedulerAdapter(
-        server_urls=["tcp://localhost:5555"],
-        context=MagicMock(name="context"),
+        server_urls=["grpc://localhost:5555"],
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(),
@@ -639,7 +635,7 @@ def test_scheduler_adapter_does_not_autostart(monkeypatch) -> None:
 
 def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) -> None:
     """The first lookup starts and retains every server heartbeat exactly once."""
-    servers = ["tcp://server-a:5555", "tcp://server-b:5555"]
+    servers = ["grpc://server-a:5555", "grpc://server-b:5555"]
     clients: dict[str, MagicMock] = {
         server: MagicMock(name=f"req_client[{server}]", spec=RequestClient)
         for server in servers
@@ -661,7 +657,6 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
 
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=servers,
-        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=ParallelStrategy(
@@ -692,7 +687,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
 
 
 def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> None:
-    server = "tcp://server-a:5555"
+    server = "grpc://server-a:5555"
     client = MagicMock(name="req_client", spec=RequestClient)
     client.lookup.return_value = MagicMock(name="lookup_future")
     monkeypatch.setattr(
@@ -705,7 +700,6 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", FakeHeartbeatThread)
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=[server],
-        context=MagicMock(name="context"),
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(),
@@ -734,7 +728,7 @@ def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
 
     def fake_maybe_start(**kwargs):
         events.append("maybe_start")
-        assert kwargs["server_url"] == "tcp://localhost:5555"
+        assert kwargs["server_url"] == "grpc://localhost:5555"
         return launcher
 
     class RecordingMQClient(FakeMQClient):
@@ -750,8 +744,7 @@ def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     LMCacheMPWorkerAdapter(
-        server_url="tcp://localhost:5555",
-        context=MagicMock(name="context"),
+        server_url="grpc://localhost:5555",
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(vllm_worker_id=0),
@@ -769,7 +762,7 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
 
     def fake_wait_for_server(**kwargs):
         events.append("wait_for_server")
-        assert kwargs["server_url"] == "tcp://localhost:5555"
+        assert kwargs["server_url"] == "grpc://localhost:5555"
 
     class RecordingMQClient(FakeMQClient):
         def __init__(self, *_args, **_kwargs) -> None:
@@ -786,8 +779,7 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     LMCacheMPWorkerAdapter(
-        server_url="tcp://localhost:5555",
-        context=MagicMock(name="context"),
+        server_url="grpc://localhost:5555",
         model_name="test-model",
         vllm_block_size=16,
         # Rank 1 must wait rather than race rank 0 for server ownership.
@@ -811,8 +803,7 @@ def test_legacy_worker_adapter_does_not_autostart(monkeypatch) -> None:
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     LMCacheMPWorkerAdapter(
-        "tcp://localhost:5555",
-        MagicMock(name="context"),
+        "grpc://localhost:5555",
         "test-model",
         1,
         0,
@@ -850,8 +841,7 @@ def test_worker_adapter_does_not_shutdown_autostarted_server_on_init_failure(
 
     with pytest.raises(ConnectionError, match="Cannot reach the LMCache MP server"):
         LMCacheMPWorkerAdapter(
-            server_url="tcp://localhost:5555",
-            context=MagicMock(name="context"),
+            server_url="grpc://localhost:5555",
             model_name="test-model",
             vllm_block_size=16,
             parallel_strategy=_parallel_strategy(),
@@ -1890,8 +1880,7 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
         n_servers=1,
     )
     adapter = _NullingTransferCtxAdapter(
-        server_url="tcp://127.0.0.1:0",
-        context=MagicMock(name="context"),
+        server_url="grpc://127.0.0.1:0",
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy,
@@ -2436,8 +2425,7 @@ def test_kv_event_reconnect_is_delayed_and_shutdown_stops_receiver(
 
     client.subscribe_kv_events.side_effect = subscribe
     adapter = LMCacheMPSchedulerAdapter(
-        ["tcp://127.0.0.1:0"],
-        MagicMock(),
+        ["grpc://127.0.0.1:0"],
         "test-model",
         16,
         _parallel_strategy(),
@@ -2500,7 +2488,7 @@ def test_disabled_events_do_not_subscribe_or_start_heartbeat(
     """Events off leaves scheduler startup and lookup heartbeat behavior unchanged."""
     _, client, _ = fake_adapter
     adapter = LMCacheMPSchedulerAdapter(
-        ["tcp://127.0.0.1:0"], MagicMock(), "test-model", 16, _parallel_strategy()
+        ["grpc://127.0.0.1:0"], "test-model", 16, _parallel_strategy()
     )
     try:
         assert adapter.get_kv_events() == []

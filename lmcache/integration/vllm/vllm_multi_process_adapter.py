@@ -470,7 +470,7 @@ def _normalize_adapter_init_args(
             legacy KV worker id from older vLLM MP connectors.
         legacy_block_size: The legacy vLLM block size passed positionally by
             older vLLM MP connectors.
-        mq_timeout: Timeout in seconds for synchronous message queue requests.
+        mq_timeout: Timeout in seconds for synchronous requests.
 
     Returns:
         A tuple of normalized ``(vllm_block_size, parallel_strategy,
@@ -598,7 +598,6 @@ class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
         server_urls: list[str],
-        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -613,7 +612,6 @@ class LMCacheMPSchedulerAdapter:
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
-            context: Legacy caller context, ignored by gRPC.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
@@ -622,7 +620,7 @@ class LMCacheMPSchedulerAdapter:
                 connectors pass the KV worker id here.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -648,9 +646,7 @@ class LMCacheMPSchedulerAdapter:
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
         self.req_clients: dict[str, RequestClient] = {
-            url: RequestClientFactory.create(
-                url, context=context, api_key=request_api_key
-            )
+            url: RequestClientFactory.create(url, api_key=request_api_key)
             for url in self._server_urls
         }
         self._nonblocking_lookup_status = (
@@ -1336,7 +1332,6 @@ class LMCacheMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -1351,7 +1346,6 @@ class LMCacheMPWorkerAdapter:
 
         Args:
             server_url: LMCache multiprocess request server URL.
-            context: Legacy caller context, ignored by gRPC.
             model_name: The model name used for LMCache keys.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
@@ -1359,7 +1353,7 @@ class LMCacheMPWorkerAdapter:
                 legacy KV worker id from older vLLM connectors.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -1396,14 +1390,12 @@ class LMCacheMPWorkerAdapter:
                 self._mp_server_launcher = maybe_start_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             elif supports_autostart:
                 wait_for_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             cfg = _resolve_extra_config(extra_config)
@@ -1429,7 +1421,6 @@ class LMCacheMPWorkerAdapter:
             self._mp_transfer_mode = None
         self.req_client = RequestClientFactory.create(
             server_url,
-            context=context,
             api_key=_connector_request_api_key(extra_config),
         )
         self._mq_timeout = mq_timeout

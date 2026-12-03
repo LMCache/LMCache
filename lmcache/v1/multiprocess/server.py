@@ -471,15 +471,6 @@ def _start_cache_server(
         InitializeL2ConnectorUsage(event_bus, ctx.storage_manager)
         InitializeL1Usage(event_bus, ctx.storage_manager)
 
-        transport = mp_config.transport
-        if transport != "grpc":
-            raise ValueError(
-                f"unsupported request transport {transport!r}: the MP server "
-                "speaks gRPC only. Start it with --transport grpc and point "
-                "clients at grpc://host:port. See "
-                "https://docs.lmcache.ai/mp/request_transport.html"
-                "#mp-migrating-from-zmq"
-            )
         server: RequestServer = create_request_server(
             modules_for_service(components.modules, "worker"),
             mp_config,
@@ -488,7 +479,7 @@ def _start_cache_server(
 
         logger.info(
             "LMCache %s cache server is running on %s:%d",
-            transport,
+            mp_config.transport,
             mp_config.host,
             mp_config.port,
         )

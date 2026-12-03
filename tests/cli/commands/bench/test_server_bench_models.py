@@ -22,7 +22,7 @@ from lmcache.cli.commands.bench.server_bench.config import (
 
 def _args(**overrides: object) -> argparse.Namespace:
     values: dict[str, object] = {
-        "rpc_url": "tcp://localhost:5555",
+        "rpc_url": "grpc://localhost:5555",
         "url": "http://localhost:8080",
         "mode": "gpu",
         "transfer_mode": "auto",

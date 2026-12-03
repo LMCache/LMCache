@@ -36,19 +36,12 @@ def clear_key_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(variable, raising=False)
 
 
-@pytest.mark.parametrize("server_url", ["ipc:///tmp/lmcache.sock", "inproc://lmcache"])
-def test_removed_zmq_endpoint_explains_migration(server_url: str) -> None:
-    with pytest.raises(ValueError, match="grpc://host:port"):
-        RequestClientFactory.create(server_url)
-
-
 @pytest.mark.parametrize(
     ("server_url", "normalized_url"),
     [
         ("localhost:5555", "grpc://localhost:5555"),
         ("grpc://localhost:5555", "grpc://localhost:5555"),
-        ("tcp://localhost:5555", "grpc://localhost:5555"),
-        ("TCP://localhost:5555", "grpc://localhost:5555"),
+        ("GRPC://localhost:5555", "grpc://localhost:5555"),
         ("GRPC+UNIX:///tmp/lmcache.sock", "grpc+unix:///tmp/lmcache.sock"),
     ],
 )
@@ -59,13 +52,12 @@ def test_factory_normalizes_grpc_endpoint(
 ) -> None:
     client = MagicMock(name="grpc_request_client")
     create = MagicMock(return_value=client)
-    context = object()
     monkeypatch.setattr(grpc_impl, "create_request_client", create)
 
-    result = RequestClientFactory.create(server_url, context=context)
+    result = RequestClientFactory.create(server_url)
 
     assert result is client
-    create.assert_called_once_with(normalized_url, context=context, api_key=None)
+    create.assert_called_once_with(normalized_url, api_key=None)
 
 
 def test_factory_passes_explicit_grpc_api_key(
@@ -79,12 +71,12 @@ def test_factory_passes_explicit_grpc_api_key(
     result = RequestClientFactory.create("grpc://localhost:5555", api_key="secret")
 
     assert result is client
-    create.assert_called_once_with(
-        "grpc://localhost:5555", context=None, api_key="secret"
-    )
+    create.assert_called_once_with("grpc://localhost:5555", api_key="secret")
 
 
-@pytest.mark.parametrize("server_url", ["", "grpc://", "http://localhost:5555"])
+@pytest.mark.parametrize(
+    "server_url", ["", "grpc://", "http://localhost:5555", "tcp://localhost:5555"]
+)
 def test_factory_rejects_invalid_or_unsupported_urls(server_url: str) -> None:
     with pytest.raises(ValueError):
         RequestClientFactory.create(server_url)

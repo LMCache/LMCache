@@ -177,11 +177,9 @@ def test_client_rejects_bad_export_id(
 @pytest.mark.parametrize(
     ("url", "port"),
     [
-        ("tcp://localhost:5555", 5555),
-        ("tcp://10.0.0.1:16555", 16555),
+        ("grpc://localhost:5555", 5555),
+        ("grpc://10.0.0.1:16555", 16555),
         ("localhost:6000", 6000),
-        ("grpc://host:7000", 7000),
-        ("ipc:///tmp/lmcache.sock", None),
         ("grpc+unix:///tmp/lmcache.sock", None),
     ],
 )

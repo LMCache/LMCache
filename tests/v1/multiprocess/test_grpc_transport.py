@@ -3,7 +3,6 @@
 
 # Standard
 from collections.abc import Iterator
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -18,7 +17,6 @@ import time
 import grpc
 import pytest
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.kv_event_subscriber import (
@@ -662,29 +660,6 @@ def test_response_encoder_compiles_its_codec_once(
     assert len(compiled) == after_first
 
 
-def test_tcp_alias_preserves_caller_context() -> None:
-    """A legacy endpoint can ping a gRPC server and leave its caller's context open."""
-
-    class Health:
-        @request_handler()
-        def ping(self, instance_id: int | None) -> bool:
-            return instance_id is None
-
-    server = GrpcMultiprocessServer(
-        "grpc://127.0.0.1:0",
-        max_cpu_workers=1,
-        max_gpu_workers=1,
-        grpc_server_workers=1,
-    )
-    with closing(server), zmq.Context() as context:
-        server.add_modules([Health()])
-        server.start()
-        url = f"tcp://127.0.0.1:{server.bound_port}"
-        with closing(RequestClientFactory.create(url, context=context)) as client:
-            assert client.ping(None).result(timeout=5) is True
-        assert not context.closed
-
-
 def test_generated_grpc_services_communicate_end_to_end(
     grpc_client: tuple[RequestClient, _Calls],
 ) -> None:
@@ -1110,31 +1085,3 @@ def test_second_server_cannot_bind_a_served_port(grpc_server_mode: str) -> None:
 
 def _affinity_workers() -> int:
     return sum(t.name.startswith("grpc-affinity") for t in threading.enumerate())
-
-
-@pytest.mark.parametrize("scheme", ["grpc", "tcp"])
-def test_client_reports_a_zmq_server_instead_of_waiting(scheme: str) -> None:
-    """Unary and streaming calls to a ZMQ server fail with a clear error
-    instead of waiting for a gRPC server that never comes, including calls
-    already in flight."""
-    router = zmq.Context.instance().socket(zmq.ROUTER)
-    port = router.bind_to_random_port("tcp://127.0.0.1")
-    client = RequestClientFactory.create(f"{scheme}://127.0.0.1:{port}")
-    try:
-        in_flight = client.noop()
-        stream = client.subscribe_kv_events(1, "model", 0, 16)
-        with pytest.raises(
-            ConnectionError, match="speaks ZMQ.*--transport grpc"
-        ) as error:
-            in_flight.result(timeout=10)
-        assert "use the deprecated tcp://" not in str(error.value).lower()
-        with pytest.raises(ConnectionError, match="speaks ZMQ"):
-            next(stream)
-        with pytest.raises(ConnectionError, match="speaks ZMQ") as first:
-            client.noop().result(timeout=1)
-        with pytest.raises(ConnectionError, match="speaks ZMQ") as second:
-            client.noop().result(timeout=1)
-        assert first.value is not second.value
-    finally:
-        client.close()
-        router.close(linger=0)

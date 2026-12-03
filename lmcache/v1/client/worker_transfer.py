@@ -808,7 +808,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         )
 
     def close(self) -> None:
-        """Release the message queue and cached event-backend state."""
+        """Mark the context closed and drop the cached device and event backend."""
         self._mark_closed()
         self._device = None
         self._event_backend = None

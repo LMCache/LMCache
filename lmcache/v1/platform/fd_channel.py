@@ -350,16 +350,16 @@ def fd_channel_path_for_url(server_url: str) -> str:
     """Return the fd channel socket path of the server at ``server_url``.
 
     Args:
-        server_url: The worker's server URL (``tcp://host:port``,
-            ``grpc://host:port`` or a bare ``host:port``).
+        server_url: The worker's server URL (``grpc://host:port`` or a bare
+            ``host:port``).
 
     Returns:
         :func:`fd_channel_path` of the URL's port, or ``""`` when the URL
-        names no port (``ipc://``, ``inproc://``, ``grpc+unix://``), for
-        which no channel path is defined.
+        names no port (``grpc+unix://``), for which no channel path is
+        defined.
     """
     url = server_url.strip()
     if "://" not in url:
-        url = f"tcp://{url}"
+        url = f"grpc://{url}"
     port = urlsplit(url).port
     return "" if port is None else fd_channel_path(port)

@@ -13,8 +13,7 @@ def _normalize_server_url(server_url: str) -> str:
         server_url: A bare ``host:port`` or a URL with an explicit scheme.
 
     Returns:
-        A ``grpc://`` or ``grpc+unix://`` URL. Bare addresses and the
-        ``tcp://`` alias use ``grpc://``.
+        A ``grpc://`` or ``grpc+unix://`` URL. Bare addresses use ``grpc://``.
 
     Raises:
         ValueError: If the address is empty, or an explicit URL has an
@@ -30,17 +29,10 @@ def _normalize_server_url(server_url: str) -> str:
     scheme = scheme.lower()
     if not scheme or not target:
         raise ValueError(f"Invalid request client server URL: {server_url!r}")
-    if scheme == "tcp":
-        scheme = "grpc"
-    if scheme in ("ipc", "inproc"):
-        raise ValueError(
-            f"The {scheme}:// ZMQ request transport was removed. "
-            "Use grpc://host:port and start the server with --transport grpc."
-        )
     if scheme not in ("grpc", "grpc+unix"):
         raise ValueError(
             f"Unsupported request client URL scheme {scheme!r}. "
-            "Use grpc://host:port, tcp://host:port or grpc+unix:///path."
+            "Use grpc://host:port or grpc+unix:///path."
         )
     return f"{scheme}://{target}"
 
@@ -52,19 +44,16 @@ class RequestClientFactory:
     def create(
         server_url: str,
         *,
-        context: object | None = None,
         api_key: str | None = None,
     ) -> RequestClient:
         """Create a gRPC request client for a multiprocess server.
 
-        Bare ``host:port`` and ``tcp://host:port`` use ``grpc://host:port``.
+        Bare ``host:port`` uses ``grpc://host:port``.
         Use ``grpc+unix:///path`` for a gRPC Unix socket.
 
         Args:
             server_url: Multiprocess server endpoint, optionally without a
                 scheme for the gRPC default.
-            context: Accepted for compatibility with callers that supply a ZMQ
-                context. gRPC ignores it.
             api_key: Optional request credential. When omitted, the client
                 reads the shared key environment variables.
 
@@ -76,5 +65,5 @@ class RequestClientFactory:
                 scheme.
         """
         return grpc_impl.create_request_client(
-            _normalize_server_url(server_url), context=context, api_key=api_key
+            _normalize_server_url(server_url), api_key=api_key
         )
