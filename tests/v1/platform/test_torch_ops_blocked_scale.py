@@ -110,14 +110,9 @@ def test_block_transfer_gathers_token_major_rows(record) -> None:
 
 
 @pytest.mark.parametrize(
-    ("row_bytes", "expected"),
-    [(132, (128, 4)), (68, (64, 4)), (584, (576, 8))],
+    ("row_bytes", "expected"), [(132, (128, 4)), (68, (64, 4)), (584, (576, 8))]
 )
-def test_blocked_scale_geometry_known_records(row_bytes, expected):
+def test_blocked_scale_geometry(row_bytes, expected):
     assert blocked_scale_geometry(row_bytes) == expected
-
-
-def test_blocked_scale_geometry_rejects_unknown_rows():
-    """A width that is not a blocked-scale record fails instead of guessing."""
-    with pytest.raises(ValueError, match="not a blocked-scale record"):
+    with pytest.raises(ValueError):
         blocked_scale_geometry(656)

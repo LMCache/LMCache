@@ -8,15 +8,13 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import EngineKVFormat
+from lmcache.v1.common.kv_format.types import blocked_scale_geometry
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.common.kv_format.specs.base import KVFormatSpec
 
 __all__ = ["_blocked_scale_views", "_format_spec"]
-
-# First Party
-from lmcache.v1.common.kv_format.types import blocked_scale_geometry
 
 
 def _blocked_scale_views(
@@ -39,11 +37,8 @@ def _blocked_scale_views(
         ``[NB, BS, row - scale_units]`` and ``[NB, BS, scale_units]``.
     """
     num_blocks, block_size, row = blocks.shape
-    # Widths come from the shared geometry helper (fp32 scale for the indexer,
-    # 8 B of UE8M0 for the V4 main KV), the native kernels' contract.
     elem = blocks.element_size()
-    value_bytes, scale_bytes = blocked_scale_geometry(row * elem)
-    val_units, scale_units = value_bytes // elem, scale_bytes // elem
+    val_units, scale_units = (b // elem for b in blocked_scale_geometry(row * elem))
     # ``view`` rather than ``flatten``: a copy would silently drop the writes.
     flat = blocks.view(num_blocks, block_size * row)
     vals = flat[:, : block_size * val_units].unflatten(1, (block_size, val_units))
