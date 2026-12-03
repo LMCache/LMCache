@@ -14,18 +14,11 @@ import pytest
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus
+from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.custom_types import RequestSnapshot, RequestSnapshotEntry
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
-
-# Test helpers
-from tests.v1.multiprocess.transport_test_utils import (
-    REQUEST_TRANSPORTS,
-    RequestTransport,
-    request_server_config,
-    request_server_url,
-)
 
 
 def _management(bus: EventBus) -> ManagementModule:
@@ -35,7 +28,6 @@ def _management(bus: EventBus) -> ManagementModule:
     return ManagementModule(context)
 
 
-@pytest.mark.parametrize("request_transport", REQUEST_TRANSPORTS)
 @pytest.mark.parametrize(
     "requests",
     [
@@ -48,10 +40,9 @@ def _management(bus: EventBus) -> ManagementModule:
     ids=["empty", "active"],
 )
 def test_request_snapshot_reaches_subscriber(
-    request_transport: RequestTransport,
     requests: tuple[RequestSnapshotEntry, ...],
 ) -> None:
-    """Both transports preserve copied fields and deliver empty observations."""
+    """gRPC preserves copied fields and delivers empty observations."""
     bus = EventBus()
     received: Queue[Event] = Queue()
     bus.subscribe(EventType.MP_REQUEST_SNAPSHOT, received.put)
@@ -59,9 +50,9 @@ def test_request_snapshot_reaches_subscriber(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = cast(int, sock.getsockname()[1])
-    url = request_server_url(request_transport, port)
+    url = f"grpc://127.0.0.1:{port}"
     server = create_request_server(
-        [module], request_server_config(request_transport, url)
+        [module], MPServerConfig(host="127.0.0.1", port=port, max_cpu_workers=4)
     )
     bus.start()
     server.start()

@@ -337,10 +337,9 @@ def test_management_ping_touches_targets() -> None:
     assert target.touched == [42]
 
 
-@pytest.mark.parametrize("transport", ["zmq", "grpc"])
 @pytest.mark.parametrize("engine_driven", [False, True])
 def test_registration_probe_detects_reaped_context_on_live_server(
-    transport: Literal["zmq", "grpc"], engine_driven: bool
+    engine_driven: bool,
 ) -> None:
     """A successful ordinary PING must not hide a missing KV registration."""
     gpu = _bare_gpu_module()
@@ -358,15 +357,11 @@ def test_registration_probe_detects_reaped_context_on_live_server(
             "register_kv_cache_engine_driven_context": engine,
         },
     )
-    config = MPServerConfig(transport=transport, host="127.0.0.1", port=0)
+    config = MPServerConfig(host="127.0.0.1", port=0)
     server: Any = create_request_server([management], config)
-    url = (
-        f"grpc://127.0.0.1:{server.bound_port}"
-        if transport == "grpc"
-        else server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
-    )
+    url = f"grpc://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    client = RequestClientFactory.create(url)
     registration = (
         "register_kv_cache_engine_driven_context"
         if engine_driven
