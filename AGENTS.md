@@ -109,7 +109,7 @@ Test dependencies: `uv pip install -r requirements/test.txt`
 
 Shared APIs used by the external in-process engine have contract tests under
 `tests/v1/inprocess_contract/`. MP CacheBlend scatter is covered in
-`tests/v1/multiprocess/test_cb_plan_executor_gpu.py`.
+`tests/v1/platform/devices/cuda/test_cb_plan_executor_gpu.py`.
 
 ### CPU-only connector import checks
 
