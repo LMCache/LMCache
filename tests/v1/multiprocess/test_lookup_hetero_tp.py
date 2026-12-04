@@ -632,6 +632,32 @@ def test_ended_request_releases_a_finished_unconsumed_cross_tp_lookup(
     _wait_unlocked(sm, src_keys + dst_keys)
 
 
+def test_free_of_the_tail_after_a_released_lookup_uses_the_current_lookup(
+    mp_ctx: MPCacheServerContext, make_module: ModuleFactory
+) -> None:
+    """A lookup already released (here by a free; a retrieve does the same)
+    is not a replaced lookup: a re-lookup with the same hit then frees its
+    own tail with its own lock set, not the released lookup's read plan."""
+    module = make_module(2, 2, 1)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 1)
+    key = _lookup_key(2)
+    module.lookup(key, 2)
+    assert _poll(module, "req") == HIT_ALL
+    module.free_lookup_locks(key, 2)
+    dst_keys = _store(mp_ctx, 2, 2)
+    module.lookup(key, 2)
+    assert _poll(module, "req") == HIT_ALL
+    assert mp_ctx.get_read_plan("req") == {}
+
+    module.free_lookup_locks(
+        replace(key, end=CHUNK), 2, extra_ranges=((CHUNK, HIT_ALL),)
+    )
+
+    assert _num_locked(sm, dst_keys) == 0
+    assert _num_resident(sm, src_keys) == len(src_keys)
+
+
 def _same_tp_spec(windows: list[int], **kwargs: object) -> PrefetchTaskSpec:
     """A TP-4 lookup's prefetch over chunk hashes ``a`` and ``b``."""
     rows = ipc_key_to_grouped_object_keys(

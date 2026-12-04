@@ -736,6 +736,7 @@ class LookupModule(DiscoverableModule):
                     session.get_read_plan(),
                 )
             )
+            session.note_lookup_released()
         # Each extra range is released as the lookup that locked it: an
         # earlier lookup a re-lookup replaced, or a tail of the current hit.
         # A range ends at that lookup's hit boundary.
@@ -755,6 +756,7 @@ class LookupModule(DiscoverableModule):
             )
             if range_keys:
                 extra_releases.append((range_keys, locks.l1_owners))
+        session.drop_replaced_lookups()
         # A key ending at the unfull chunk the lookup locked releases it too.
         # The lookup's retained owners name every key it locked, so a key
         # ending anywhere else releases no unfull chunk.
