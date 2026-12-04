@@ -30,11 +30,13 @@ import torch
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
+    PrefetchPriority,
     PrefetchResult,
     PrefetchTaskSpec,
     ReadPlan,
@@ -231,19 +233,23 @@ class HeteroTPPlan:
         """Chunks the spec prefetches."""
         return self._spec.group_size
 
-    def cross_tp_spec(self, start: int) -> PrefetchTaskSpec:
+    def cross_tp_spec(self, start: int, held: list[Bitmap]) -> PrefetchTaskSpec:
         """Describe the prefetch of the spec's chunks from ``start`` on.
 
         Args:
             start: Chunks the spec's own prefetch hit; the cross-TP prefetch
                 covers the rest.
+            held: The spec's own prefetch's hit cells, one per spec row; those
+                objects stay read-locked until the cross-TP prefetch has run.
 
         Returns:
             The spec's rows rewritten to the source TP size's ranks and
             layouts. Each source row is read-locked once per destination rank
             that reads it, times the spec's own locks per object, so every
             read of the read plan holds a lock. Policy and tier filters are
-            the spec's own.
+            the spec's own. As a later leg of an admitted lookup it has
+            ``HIGH`` priority, and ``held`` counts as its ``held_bytes``, so
+            new lookups and its own first stage cannot hold it back.
         """
         self._start = start
         readers = Counter(c.src_rank for copies in self._copies for c in copies)
@@ -268,6 +274,12 @@ class HeteroTPPlan:
         return replace(
             self._spec,
             key_groups=[row for rows in self._cross_tp_groups for row in rows],
+            priority=PrefetchPriority.HIGH,
+            held_bytes=sum(
+                hits.popcount()
+                * get_size_bytes(row.layout_desc.shapes, row.layout_desc.dtypes)
+                for hits, row in zip(held, self._spec.key_groups, strict=True)
+            ),
         )
 
     def merge(

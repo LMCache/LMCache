@@ -263,7 +263,7 @@ class HeteroKVView:
                 lookup.result = first
                 return
             try:
-                lookup.cross_spec = lookup.plan.cross_tp_spec(start)
+                lookup.cross_spec = lookup.plan.cross_tp_spec(start, first.hit_cells)
                 lookup.cross_handle = self._sm.submit_prefetch_task(
                     lookup.cross_spec, handle.external_request_id
                 )

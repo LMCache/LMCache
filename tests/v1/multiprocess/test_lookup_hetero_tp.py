@@ -31,6 +31,7 @@ import torch
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     AttnWindowDesc,
@@ -39,6 +40,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchLockMode,
+    PrefetchPriority,
     PrefetchResult,
     PrefetchTaskSpec,
     ReadPlan,
@@ -654,7 +656,7 @@ def test_cross_tp_spec_covers_the_rest_at_the_source_tp(view: HeteroKVView) -> N
     plan = view.plan(_same_tp_spec([-1], allowed_l2_memory_tags=tags))
     assert plan is not None
 
-    spec = plan.cross_tp_spec(1)
+    spec = plan.cross_tp_spec(1, [Bitmap(2) for _ in range(4)])
 
     assert len(spec.key_groups) == 2
     assert [row.keys[0].kv_rank for row in spec.key_groups] == [
@@ -665,6 +667,24 @@ def test_cross_tp_spec_covers_the_rest_at_the_source_tp(view: HeteroKVView) -> N
     # Each TP2 rank holds the heads of two TP4 ranks.
     assert [row.num_kv_readers for row in spec.key_groups] == [2, 2]
     assert spec.allowed_l2_memory_tags == tags
+
+
+def test_cross_tp_spec_goes_ahead_of_new_lookups(view: HeteroKVView) -> None:
+    """The cross-TP prefetch is a later leg of an admitted lookup: it waits
+    ahead of new lookups and is not charged for the first stage's locks."""
+    plan = view.plan(_same_tp_spec([-1]))
+    assert plan is not None
+    hits = []
+    for _row in range(4):
+        hit = Bitmap(2)
+        hit.set(0)
+        hits.append(hit)
+
+    spec = plan.cross_tp_spec(1, hits)
+
+    assert spec.priority is PrefetchPriority.HIGH
+    layout = _layout(4, 4)
+    assert spec.held_bytes == 4 * get_size_bytes(layout.shapes, layout.dtypes)
 
 
 def test_cross_tp_spec_keeps_tags_and_extra_attributes(view: HeteroKVView) -> None:
@@ -691,7 +711,8 @@ def test_cross_tp_spec_keeps_tags_and_extra_attributes(view: HeteroKVView) -> No
     plan = view.plan(tagged)
     assert plan is not None
 
-    keys = [k for row in plan.cross_tp_spec(0).key_groups for k in row.keys]
+    cross = plan.cross_tp_spec(0, [Bitmap(2) for _ in range(4)])
+    keys = [k for row in cross.key_groups for k in row.keys]
 
     assert keys
     assert all(k.identity.tags == {"lora": "adapter"} for k in keys)
