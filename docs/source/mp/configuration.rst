@@ -610,8 +610,9 @@ pages, ``xe`` has to re-map the whole registration; for a large L1 more pages
 move before that finishes, the driver gives up (``VM worker error: -16`` in
 ``dmesg``) and the worker fails with ``UR_RESULT_ERROR_DEVICE_LOST``. Locking
 the pool in the server also protects these worker registrations, because the
-pages themselves are locked. ``--l1-mlock`` keeps the L1 as ordinary anonymous memory (O_DIRECT,
-RDMA registration and memory-cgroup accounting are unchanged) and locks it.
+pages themselves are locked. ``--l1-mlock`` keeps the existing L1 backing
+(anonymous memory, or POSIX shared memory in SHM mode) and only locks it;
+O_DIRECT, RDMA registration and memory-cgroup accounting are unchanged.
 Requirements, checked at startup:
 
 - the node sets ``sysctl -w vm.compact_unevictable_allowed=0``; otherwise

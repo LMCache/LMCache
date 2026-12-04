@@ -331,7 +331,10 @@ class L1MemoryManagerConfig:
             )
         if self.mlock:
             if current_device_spec.backend_name not in _MLOCK_BACKENDS:
-                raise ValueError("l1-mlock is only supported on ROCm and XPU.")
+                supported = ", ".join(_MLOCK_BACKENDS)
+                raise ValueError(
+                    f"l1-mlock is only supported on these backends: {supported}."
+                )
             if self.devdax_path:
                 raise ValueError("l1-mlock cannot be used with l1-devdax-path.")
             with open(_COMPACT_UNEVICTABLE_ALLOWED) as f:
