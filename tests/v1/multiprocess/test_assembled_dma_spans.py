@@ -3,6 +3,7 @@
 copy of non-lazy sources."""
 
 # Standard
+from typing import cast
 from unittest.mock import MagicMock
 
 # Third Party
@@ -238,3 +239,49 @@ def test_lazy_sources_take_a_tensor_copy_without_a_strided_copy(
     assert copies == []
     expected = torch.cat([_rows(low, 8), _rows(high, 8)], dim=1)
     assert torch.equal(out.view(NUM_ROWS, 16), expected)
+
+
+def test_each_kernel_group_lands_at_its_own_offset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With two kernel groups of different row widths, each group's spans
+    read from that group's bytes of the source and write that group's bytes
+    of the chunk."""
+    monkeypatch.setattr(assembled_dma.device_ops, "has_strided_copy", lambda: False)
+    dtype = torch.bfloat16
+    src_shapes = [torch.Size((*ROWS, 4)), torch.Size((*ROWS, 2))]
+    dst_shapes = [torch.Size((*ROWS, 8)), torch.Size((*ROWS, 4))]
+
+    def two_group_source(seed: int) -> MemoryObj:
+        size = sum(s.numel() for s in src_shapes) * dtype.itemsize
+        obj = MagicMock(spec=MemoryObj)
+        obj.get_shapes.return_value = src_shapes
+        obj.get_dtypes.return_value = [dtype, dtype]
+        obj.raw_tensor = ((torch.arange(size) + seed) % 251).to(torch.uint8)
+        obj.parent.return_value = None
+        return obj
+
+    low, high = two_group_source(0), two_group_source(101)
+    chunk = AssembledChunk(
+        (
+            (low, (RowSpan(0, 0, 8), RowSpan(0, 0, 4))),
+            (high, (RowSpan(0, 8, 8), RowSpan(0, 4, 4))),
+        ),
+        MemoryLayoutDesc(dst_shapes, [dtype, dtype]),
+    )
+
+    out = _stage(chunk)
+
+    def group(raw: torch.Tensor, offset: int, row: int) -> torch.Tensor:
+        return raw[offset : offset + NUM_ROWS * row].view(NUM_ROWS, row)
+
+    src0 = NUM_ROWS * 8  # bytes of a source's group 0
+    dst0 = NUM_ROWS * 16  # bytes of the chunk's group 0
+    lo, hi = cast(torch.Tensor, low.raw_tensor), cast(torch.Tensor, high.raw_tensor)
+    assert torch.equal(
+        group(out, 0, 16), torch.cat([group(lo, 0, 8), group(hi, 0, 8)], dim=1)
+    )
+    assert torch.equal(
+        group(out, dst0, 8),
+        torch.cat([group(lo, src0, 4), group(hi, src0, 4)], dim=1),
+    )
