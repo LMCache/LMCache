@@ -520,8 +520,8 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        ``--l1-manager`` key: ``offset_gb``.
    * - ``--l1-mlock``
      - ``False``
-     - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate
-       it. See *Locked L1 on ROCm* below. ``--l1-manager`` key: ``mlock``.
+     - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
+       migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
 
 .. _mp-devdax-l1:
 
@@ -595,14 +595,24 @@ SHM transfer channel is disabled; GDS L1 and ``--l1-mlock`` cannot be
 combined with it. For a persistent Device-DAX tier use the L2 adapter in
 :doc:`l2_storage/dax`.
 
-Locked L1 on ROCm
------------------
+Locked L1 on ROCm and XPU
+-------------------------
 
 On ROCm, ``hipHostRegister`` does not page-lock memory: when the kernel
 migrates a registered L1 page (memory compaction), the driver evicts all GPU
 queues of the server until the mapping is restored, which stalls transfers for
-seconds. ``--l1-mlock`` keeps the L1 as ordinary anonymous memory (O_DIRECT,
-RDMA registration and memory-cgroup accounting are unchanged) and locks it.
+seconds.
+
+On XPU with the Linux ``xe`` driver, registered host memory is a userptr whose
+pages also stay movable. In the engine-driven SHM transfer mode every vLLM
+worker registers the whole SHM L1 pool. When compaction migrates one of its
+pages, ``xe`` has to re-map the whole registration; for a large L1 more pages
+move before that finishes, the driver gives up (``VM worker error: -16`` in
+``dmesg``) and the worker fails with ``UR_RESULT_ERROR_DEVICE_LOST``. Locking
+the pool in the server also protects these worker registrations, because the
+pages themselves are locked. ``--l1-mlock`` keeps the existing L1 backing
+(anonymous memory, or POSIX shared memory in SHM mode) and only locks it;
+O_DIRECT, RDMA registration and memory-cgroup accounting are unchanged.
 Requirements, checked at startup:
 
 - the node sets ``sysctl -w vm.compact_unevictable_allowed=0``; otherwise
@@ -612,8 +622,9 @@ Requirements, checked at startup:
 
 Not covered: explicit page migration (``move_pages``, ``migrate_pages``,
 NUMA balancing), khugepaged when transparent huge pages are ``always``
-(use ``madvise`` or ``never``), and host memory registered by other
-processes such as vLLM. Device-DAX L1 is rejected.
+(use ``madvise`` or ``never``), and other host memory that processes such
+as vLLM register themselves (their registrations of the locked L1 pool are
+covered). Device-DAX L1 is rejected.
 
 GDS L1 Tier
 -----------
@@ -1121,7 +1132,8 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
        then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
        (e.g. ``32``; it must divide every KV cache group's block size).
-       Served from L1 only. Requires the ``lmcache_driven``
+       Served from L1 only, never offloaded to L2; a server whose store
+       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
        transfer mode; not supported with speculative decoding,
        ``lmcache.mp.lazy_offload``, or compressed-attention models with a
        per-request ring (DeepSeek-V4.1, GLM-5.3, Qwen3.8-Flash-Next) yet.
@@ -1183,6 +1195,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        allowing L2-to-L1 KV staging to overlap with scheduler queue wait.
        Resumable requests are skipped because their token IDs may be incomplete
        at enqueue time.
+   * - ``lmcache.mp.request_snapshot``
+     - ``false``
+     - Publish request snapshots. See :ref:`mp-request-snapshot`.
+   * - ``lmcache.mp.request_snapshot_interval_ms``
+     - ``0``
+     - Minimum interval in ms (nonnegative integer); ``0`` reports every step.
    * - ``lmcache.mp.autostart``
      - ``false``
      - Whether vLLM worker 0 should start a local ``lmcache server`` process
@@ -1339,6 +1357,35 @@ auto-start disabled in vLLM:
                 "lmcache.mp.autostart": false
             }
         }'
+
+.. _mp-request-snapshot:
+
+Request snapshots
+~~~~~~~~~~~~~~~~~
+
+Snapshots are disabled by default. Enable them with a 100 ms reporting interval:
+
+.. code-block:: bash
+
+    vllm serve meta-llama/Llama-3.1-8B-Instruct \
+        --kv-transfer-config \
+        '{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"lmcache.mp.request_snapshot": true, "lmcache.mp.request_snapshot_interval_ms": 100}}'
+
+Each snapshot reports request IDs, tokens, priority, arrival time, and status.
+Reporting is independent of eager prefetch and does not change scheduling or
+start cache transfers.
+
+Each scheduler step checks the interval before copying tokens. The first report
+and a transition to empty bypass the interval.
+
+Subscribe to ``EventType.MP_REQUEST_SNAPSHOT`` and read
+``event.metadata["snapshot"]`` with server observability enabled
+(omit ``--disable-observability``). Consumers must handle missed or stale
+snapshots; the server does not retain them.
+
+Reporting requires vLLM's ``on_new_request`` callback and a server supporting
+this RPC.
+See ``docs/design/integration/vllm/request_snapshot.md`` for the contract.
 
 Environment Variables
 ---------------------

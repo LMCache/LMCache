@@ -5,6 +5,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -39,7 +40,13 @@ import lmcache.lmcache_native as lmcache_native
 
 @contextmanager
 def _store_connector(
-    rank: int = 0, parallel_axis: str = "single"
+    rank: int = 0,
+    parallel_axis: str = "single",
+    *,
+    revision: str | None = None,
+    client: Mock | None = None,
+    transfer: Mock | None = None,
+    heartbeat: Mock | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
@@ -54,12 +61,15 @@ def _store_connector(
     vars(adapter_module)["SGLangUnifiedKVAdapter"] = Mock(return_value=adapter)
     config = SimpleNamespace(mp_host="127.0.0.1", mp_port=5555)
     config.get_extra_config_value = lambda _key, default: default
-    client = Mock()
+    if client is None:
+        client = Mock()
     client.get_chunk_size.return_value.result.return_value = 8
-    transfer = Mock()
+    if transfer is None:
+        transfer = Mock()
     transfer.submit_store.return_value.query.return_value = True
     transfer.submit_store.return_value.result.return_value = True
-    heartbeat = Mock(stop_requested=False)
+    if heartbeat is None:
+        heartbeat = Mock(stop_requested=False)
     with (
         patch.dict("sys.modules", {adapter_name: adapter_module}),
         patch(
@@ -81,7 +91,7 @@ def _store_connector(
     ):
         connector = UnifiedLMCacheMPConnector(
             config_file=None,
-            model_config=SimpleNamespace(model_path="test-model"),
+            model_config=SimpleNamespace(model_path="test-model", revision=revision),
             tp_size=2 if parallel_axis == "tp" else 1,
             tp_rank=rank if parallel_axis == "tp" else 0,
             tp_group=dist.group.WORLD if parallel_axis == "tp" else None,
@@ -129,6 +139,77 @@ def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
         heartbeat.start.assert_called_once_with()
 
     heartbeat.stop_and_wait.assert_called_once_with()
+
+
+def _run_staggered_registration(
+    rank: int,
+    rendezvous: str,
+    first_registered: Event,
+    first_heartbeat: Event,
+    peer_fails: bool,
+) -> None:
+    """Run real TP collectives while controlling the two registration RPCs."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    transfer = Mock()
+    heartbeat = Mock(stop_requested=False)
+
+    def register(*_args: object, **_kwargs: object) -> None:
+        if rank == 0:
+            first_registered.set()
+            return
+        assert first_registered.wait(timeout=5)
+        assert not first_heartbeat.wait(timeout=0.5), (
+            "the first rank started its heartbeat before its peer registered"
+        )
+        if peer_fails:
+            raise RuntimeError("registration rejected")
+
+    transfer.register.side_effect = register
+    if rank == 0:
+        heartbeat.start.side_effect = first_heartbeat.set
+    try:
+        if peer_fails:
+            error = "registration rejected" if rank == 1 else "another rank"
+            with pytest.raises(RuntimeError, match=error):
+                with _store_connector(
+                    rank, "tp", transfer=transfer, heartbeat=heartbeat
+                ):
+                    pytest.fail(
+                        "a connector started despite a peer registration failure"
+                    )
+            heartbeat.start.assert_not_called()
+            transfer.unregister.assert_called_once_with()
+            transfer.close.assert_called_once_with()
+        else:
+            with _store_connector(rank, "tp", transfer=transfer, heartbeat=heartbeat):
+                heartbeat.start.assert_called_once_with()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("peer_fails", [False, True])
+def test_startup_heartbeat_waits_for_tp_registration(
+    tmp_path: Path, peer_fails: bool
+) -> None:
+    """Both ranks start heartbeats together or abort if a rank cannot register."""
+    context = mp.get_context("spawn")
+    mp.spawn(
+        _run_staggered_registration,
+        args=(
+            (tmp_path / "rendezvous").as_uri(),
+            context.Event(),
+            context.Event(),
+            peer_fails,
+        ),
+        nprocs=2,
+    )
 
 
 def _run_staggered_recovery(rank: int, rendezvous: str, parallel_axis: str) -> None:
@@ -249,6 +330,9 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._needs_store_progress_reset = False
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
+    connector._model_revision = None
+    connector._active_sessions = set()
+    connector._control_futures = []
     connector.tp_size = 1
     connector.pp_size = 1
     connector.tp_group = None
@@ -313,7 +397,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         ):
             connector = UnifiedLMCacheMPConnector(
                 config_file=None,
-                model_config=SimpleNamespace(model_path="test-model"),
+                model_config=SimpleNamespace(model_path="test-model", revision=None),
                 tp_size=1,
                 tp_rank=0,
                 tp_group=None,
@@ -1570,3 +1654,76 @@ class TestSGLangRecovery:
             nprocs=2,
             join=True,
         )
+
+
+class TestSGLangModelRevision(unittest.TestCase):
+    """Exercise revision isolation through public cache operations."""
+
+    def test_free_lookup_locks_uses_lookup_revision(self) -> None:
+        """Lock release uses the revision of the lookup that acquired the locks."""
+        revision = "a" * 40
+        tokens = list(range(16))
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(True, len(tokens))
+        client.free_lookup_locks.return_value = _ResultFuture(True, None)
+
+        with _store_connector(revision=revision, client=client) as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "request", tokens, local_hit_tokens=8, cache_salt="tenant"
+            )
+            self.assertIsNone(connector.poll_lookup(lookup))
+            self.assertEqual(connector.poll_lookup(lookup), len(tokens))
+            connector.free_lookup_locks("request", start=0, end=8)
+
+        client.free_lookup_locks.assert_called_once()
+        lookup_key = client.lookup.call_args.args[0]
+        release_key = client.free_lookup_locks.call_args.args[0]
+        tag = "lmcache.tag.revision"
+        self.assertEqual((lookup_key.request_configs or {}).get(tag), revision)
+        self.assertEqual((release_key.request_configs or {}).get(tag), revision)
+
+    def test_model_revision_partitions_cache_objects(self) -> None:
+        """Lookup and store agree on the namespace of each model revision."""
+        tokens = list(range(8))
+        revisions = ("a" * 40, "b" * 40)
+        identities = set()
+        for revision in (*revisions, None):
+            with self.subTest(revision=revision):
+                client = Mock()
+                with _store_connector(revision=revision, client=client) as (
+                    connector,
+                    transfer,
+                    _,
+                ):
+                    connector.submit_lookup(
+                        "lookup", tokens, local_hit_tokens=4, cache_salt="tenant"
+                    )
+                    connector.submit_store(
+                        "store",
+                        tokens,
+                        torch.arange(4, 12),
+                        device_indices_start=0,
+                        cache_salt="tenant",
+                    )
+
+                lookup_key = client.lookup.call_args.args[0]
+                store_key = transfer.submit_store.call_args.args[1]
+                self.assertEqual(
+                    lookup_key.request_configs["lmcache.hint.engine_computed_tokens"], 4
+                )
+                lookup_objects = ipc_key_to_object_keys(
+                    lookup_key, [b"\xab" * 32], [0], DEFAULT_SHARD_REPLICATION_DESC
+                )
+                store_objects = ipc_key_to_object_keys(
+                    store_key, [b"\xab" * 32], [0], DEFAULT_SHARD_REPLICATION_DESC
+                )
+                lookup_identity = lookup_objects[0][0].identity
+                self.assertEqual(lookup_identity, store_objects[0][0].identity)
+                self.assertEqual(
+                    dict(lookup_identity.tags),
+                    {"revision": revision} if revision is not None else {},
+                )
+                identities.add(lookup_identity)
+
+        self.assertEqual(len(identities), 3)
