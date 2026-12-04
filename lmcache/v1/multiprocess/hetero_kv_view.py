@@ -12,10 +12,10 @@ instead, and how to read the hit in the asking form) is a plan;
 """
 
 # Standard
-from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import wait as wait_futures
-from typing import Callable, cast
+from collections.abc import Callable
+from dataclasses import dataclass
 import threading
+import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -34,22 +34,43 @@ from lmcache.v1.multiprocess.tp_reshard import HeteroTPPlan, HeteroTPPlanner
 
 logger = init_logger(__name__)
 
-# Concurrent heterogeneous prefetches. Each holds a thread while it waits for
-# its prefetches, so this bounds the prefetches in flight, not CPU use.
-_LOOKUP_WORKERS = 32
+
+@dataclass
+class _Lookup:
+    """A prefetch with a plan, between its stages.
+
+    Attributes:
+        plan: Its cross-TP plan.
+        handle: Its own prefetch at the spec's TP size.
+        lock: Serializes moving it to its next stage.
+        first: The own prefetch's result, once taken.
+        cross_spec: The cross-TP prefetch's spec, once submitted.
+        cross_handle: The cross-TP prefetch, once submitted.
+        result: The answer, once known.
+    """
+
+    plan: HeteroTPPlan
+    handle: PrefetchHandle
+    lock: threading.Lock
+    first: PrefetchResult | None = None
+    cross_spec: PrefetchTaskSpec | None = None
+    cross_handle: PrefetchHandle | None = None
+    result: PrefetchResult | None = None
 
 
 class HeteroKVView:
     """The storage manager's prefetch interface, across heterogeneous engines.
 
     Same contract as :meth:`StorageManager.submit_prefetch_task`,
-    :meth:`StorageManager.query_prefetch_status` and
-    :meth:`StorageManager.wait_prefetch_status`, so a caller swaps it in for
-    the storage manager without other changes. A prefetch that has a plan
-    (see :meth:`plan`) finishes in the background: once its own prefetch is
-    done, the chunks it missed are prefetched in the source form and
-    appended with a read plan, so its result reads as if the spec had hit
-    them itself. Any other prefetch goes straight to the storage manager.
+    :meth:`StorageManager.query_prefetch_status`,
+    :meth:`StorageManager.wait_prefetch_status` and (with the locks handed
+    to a callback) :meth:`StorageManager.abandon_prefetch_task`, so a caller
+    swaps it in for the storage manager without other changes. A prefetch
+    that has a plan (see :meth:`plan`) runs in two stages, moved on by the
+    caller's queries and waits: once its own prefetch is done, the chunks it
+    missed are prefetched in the source form and appended with a read plan,
+    so its result reads as if the spec had hit them itself. No thread waits
+    for a stage. Any other prefetch goes straight to the storage manager.
 
     Args:
         storage_manager: Storage manager serving the prefetches.
@@ -66,13 +87,8 @@ class HeteroKVView:
     ) -> None:
         self._sm = storage_manager
         self._tp = HeteroTPPlanner(registry, source_world_size)
-        # Threads start on first use, so a server that never needs a plan
-        # pays nothing.
-        self._lookups = ThreadPoolExecutor(
-            max_workers=_LOOKUP_WORKERS, thread_name_prefix="hetero-kv-lookup"
-        )
-        # Background prefetches by request id; each owns its handle's result.
-        self._running: dict[int, Future[PrefetchResult]] = {}
+        # Prefetches with a plan by request id, until their result is taken.
+        self._running: dict[int, _Lookup] = {}
         self._running_lock = threading.Lock()
 
     def plan(self, spec: PrefetchTaskSpec) -> HeteroTPPlan | None:
@@ -115,13 +131,16 @@ class HeteroKVView:
         handle = self._sm.submit_prefetch_task(spec, external_request_id)
         if plan is not None:
             with self._running_lock:
-                self._running[handle.prefetch_request_id] = self._lookups.submit(
-                    self._complete, plan, handle
+                self._running[handle.prefetch_request_id] = _Lookup(
+                    plan, handle, threading.Lock()
                 )
         return handle
 
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
         """Query the status of a prefetch submitted through this view.
+
+        A qualifying prefetch moves to its next stage here when its current
+        one is done.
 
         Args:
             handle: The prefetch.
@@ -135,17 +154,23 @@ class HeteroKVView:
             Each result is returned once; later calls for the same handle
             return None.
         """
-        with self._running_lock:
-            future = self._running.get(handle.prefetch_request_id)
-            if future is None:
-                return self._sm.query_prefetch_status(handle)
-            if not future.done():
+        lookup = self._lookup(handle)
+        if lookup is None:
+            return self._sm.query_prefetch_status(handle)
+        with lookup.lock:
+            self._advance(lookup)
+            if lookup.result is None:
                 return None
-            del self._running[handle.prefetch_request_id]
-        return future.result()
+            with self._running_lock:
+                if self._running.get(handle.prefetch_request_id) is not lookup:
+                    return None
+                del self._running[handle.prefetch_request_id]
+            return lookup.result
 
     def wait_prefetch_status(self, handle: PrefetchHandle, timeout: float) -> bool:
         """Block until a prefetch submitted through this view has a result.
+
+        A qualifying prefetch moves through its stages while this waits.
 
         Args:
             handle: The prefetch.
@@ -155,11 +180,19 @@ class HeteroKVView:
             True if a result is available within the timeout, False if the
             wait timed out.
         """
-        with self._running_lock:
-            future = self._running.get(handle.prefetch_request_id)
-        if future is None:
+        lookup = self._lookup(handle)
+        if lookup is None:
             return self._sm.wait_prefetch_status(handle, timeout)
-        return bool(wait_futures([future], timeout).done)
+        deadline = time.monotonic() + timeout
+        while True:
+            with lookup.lock:
+                self._advance(lookup)
+                if lookup.result is not None:
+                    return True
+                stage = lookup.cross_handle or lookup.handle
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._sm.wait_prefetch_status(stage, remaining):
+                return False
 
     def abandon_prefetch_task(
         self,
@@ -169,101 +202,114 @@ class HeteroKVView:
         """Give up a prefetch submitted through this view whose status nobody
         will query.
 
-        Like :meth:`StorageManager.abandon_prefetch_task`, but the locks are
-        handed to ``release`` instead of returned: a qualifying prefetch may
-        still be finishing in the background, and its locks are known only
-        then.
+        Like :meth:`StorageManager.abandon_prefetch_task`, but the locks the
+        caller must release are handed to ``release`` with the read plan of
+        the keys they serve, since a qualifying prefetch's locks are released
+        by its plan. A stage still in progress releases its own locks, as on
+        the storage manager; the cross-TP stage's locks, which no plan serves
+        yet, the view releases itself.
 
         Args:
             handle: The prefetch.
-            release: Called once with the read locks the caller must
-                release (key to the id of the L1 manager holding it) and the
-                read plan of the keys they serve; not called when there are
-                none. It runs now, or on a lookup thread once the prefetch
-                finishes.
+            release: Called with the read locks the caller must release (key
+                to the id of the L1 manager holding it) and their read plan;
+                not called when there are none.
         """
         with self._running_lock:
-            future = self._running.pop(handle.prefetch_request_id, None)
-        if future is None:
+            lookup = self._running.pop(handle.prefetch_request_id, None)
+        if lookup is None:
             l1_owners = self._sm.abandon_prefetch_task(handle)
             if l1_owners:
                 release(l1_owners, {})
             return
+        with lookup.lock:
+            if lookup.result is not None:
+                held, read_plan = lookup.result.l1_owners, lookup.result.read_plan
+            elif lookup.first is None:
+                held, read_plan = self._sm.abandon_prefetch_task(handle), {}
+            else:
+                assert lookup.cross_spec is not None
+                assert lookup.cross_handle is not None
+                self._release_cross_tp(
+                    lookup.cross_spec,
+                    self._sm.abandon_prefetch_task(lookup.cross_handle),
+                )
+                held, read_plan = lookup.first.l1_owners, {}
+            l1_owners = self._sm.unexpired_read_locks(handle, held)
+        if l1_owners:
+            release(l1_owners, read_plan)
 
-        def release_result(done: Future[PrefetchResult]) -> None:
-            result = done.result()
-            l1_owners = self._sm.unexpired_read_locks(handle, result.l1_owners)
-            if l1_owners:
-                release(l1_owners, result.read_plan)
+    def _lookup(self, handle: PrefetchHandle) -> _Lookup | None:
+        """The running prefetch with a plan for ``handle``, if any."""
+        with self._running_lock:
+            return self._running.get(handle.prefetch_request_id)
 
-        future.add_done_callback(release_result)
+    def _advance(self, lookup: _Lookup) -> None:
+        """Move ``lookup`` past every stage that is done, without blocking.
 
-    def close(self) -> None:
-        """Stop the lookup threads after every submitted lookup finishes.
-
-        Must run while the storage manager still serves prefetches: a running
-        lookup waits for its own.
+        Called with ``lookup.lock`` held. A failure of the cross-TP stage
+        answers with the same-TP hit, whose locks are still held.
         """
-        self._lookups.shutdown(wait=True)
-
-    def _complete(self, plan: HeteroTPPlan, handle: PrefetchHandle) -> PrefetchResult:
-        """Wait for the spec's own prefetch, then fill its miss from the source TP.
-
-        Args:
-            plan: The prefetch's cross-TP plan.
-            handle: Handle of the spec's own prefetch.
-
-        Returns:
-            Its result, with the cross-TP chunks appended; it never raises.
-        """
-        first = self._wait(handle)
-        start, _ = fold_unfold_grouped(first.hit_cells, handle.sliding_windows)
-        if start == plan.num_chunks:
-            return first
-        try:
-            spec = plan.cross_tp_spec(start)
-            cross_handle = self._sm.submit_prefetch_task(
-                spec, handle.external_request_id
-            )
-            cross = self._wait(cross_handle)
-            found, _ = fold_unfold_grouped(
-                cross.hit_cells, cross_handle.sliding_windows
-            )
-            if found == 0:
-                return first
+        if lookup.result is not None:
+            return
+        handle = lookup.handle
+        if lookup.first is None:
+            first = self._sm.query_prefetch_status(handle)
+            if first is None:
+                return
+            lookup.first = first
+            start, _ = fold_unfold_grouped(first.hit_cells, handle.sliding_windows)
+            if start == lookup.plan.num_chunks:
+                lookup.result = first
+                return
             try:
-                return plan.merge(first, found, cross)
+                lookup.cross_spec = lookup.plan.cross_tp_spec(start)
+                lookup.cross_handle = self._sm.submit_prefetch_task(
+                    lookup.cross_spec, handle.external_request_id
+                )
             except Exception:
-                # The source locks are this call's to release until a
-                # result holds them.
-                for row in spec.key_groups:
-                    self._sm.finish_read_prefetched(
-                        row.keys[:found],
-                        read_locks=row.num_kv_readers,
-                        l1_owners=cross.l1_owners,
-                    )
-                raise
+                logger.exception(
+                    "Cross-TP prefetch failed for request %s; answering with "
+                    "the same-TP hit",
+                    handle.external_request_id,
+                )
+                lookup.result = first
+                return
+        assert lookup.cross_spec is not None and lookup.cross_handle is not None
+        cross = self._sm.query_prefetch_status(lookup.cross_handle)
+        if cross is None:
+            return
+        found, _ = fold_unfold_grouped(
+            cross.hit_cells, lookup.cross_handle.sliding_windows
+        )
+        lookup.result = lookup.first
+        if found == 0:
+            return
+        try:
+            lookup.result = lookup.plan.merge(lookup.first, found, cross)
         except Exception:
-            # The spec's own locks are still held, so its hit stays a valid
-            # answer.
             logger.exception(
-                "Cross-TP prefetch failed for request %s; answering with the "
-                "same-TP hit",
+                "Cross-TP merge failed for request %s; answering with the same-TP hit",
                 handle.external_request_id,
             )
-            return first
+            # The source locks are this view's to release until a result
+            # holds them.
+            self._release_cross_tp(lookup.cross_spec, cross.l1_owners)
 
-    def _wait(self, handle: PrefetchHandle) -> PrefetchResult:
-        """Block until a storage manager prefetch finishes and take its result.
+    def _release_cross_tp(
+        self, spec: PrefetchTaskSpec, l1_owners: dict[ObjectKey, int]
+    ) -> None:
+        """Release the read locks a cross-TP prefetch holds and no result
+        does: each key the count its row reserved.
 
         Args:
-            handle: The prefetch.
-
-        Returns:
-            Its result.
+            spec: The cross-TP prefetch's spec.
+            l1_owners: Its locks, as key to the id of the L1 manager holding
+                it.
         """
-        # A prefetch always publishes a result; the timeout only bounds each
-        # wait on the condition variable.
-        while not self._sm.wait_prefetch_status(handle, 1.0):
-            pass
-        return cast(PrefetchResult, self._sm.query_prefetch_status(handle))
+        for row in spec.key_groups:
+            keys = [k for k in row.keys if k in l1_owners]
+            if keys:
+                self._sm.finish_read_prefetched(
+                    keys, read_locks=row.num_kv_readers, l1_owners=l1_owners
+                )

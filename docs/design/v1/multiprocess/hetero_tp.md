@@ -75,7 +75,7 @@ the lookup code is the same as without it:
 
 ```
 LookupModule --spec(B keys)--> HeteroKVView --same-TP spec--> StorageManager
-                               (background)  --cross-TP spec->      |
+            --query / wait-->  (next stage)  --cross-TP spec->      |
                                merged result <---------------------+
 ```
 
@@ -88,18 +88,20 @@ LookupModule --spec(B keys)--> HeteroKVView --same-TP spec--> StorageManager
   tier filters; `merge` appends the source hit to the first result and
   attaches the read plan for the chunks it added
   ([Read plan](#read-plan)). Neither step moves bytes.
-- A prefetch with a plan runs on a background thread (`hetero-kv-lookup`, 32
-  threads): wait for the spec's own prefetch; if it missed chunks, submit
-  `cross_tp_spec`, wait for it, then `merge`. The view returns the storage
+- A prefetch with a plan runs in two stages: the spec's own prefetch; if it
+  missed chunks, `cross_tp_spec`, then `merge`. The view returns the storage
   manager's own handle and answers `query`/`wait` for it from the merged
   result, once.
 
-The stages run as one sequential function rather than being advanced by the
-engine's polls, so the lookup keeps no stage state: `query_prefetch_status`
-returns None until every stage is done, and `wait_prefetch_status` waits for
-all of them, with `timeout` covering every stage. Each lookup holds a thread
-while it waits for its prefetches, so the pool size bounds the cross-TP
-lookups in flight; a lookup past that queues before its cross-TP stage.
+The engine's polls move the stages on: `query_prefetch_status` takes a
+finished stage's result and submits the next stage (both without blocking),
+and returns None until the merged result is known; `wait_prefetch_status`
+waits on the current stage's prefetch and moves on until the result is known
+or `timeout`, which covers every stage, runs out. No thread waits for a
+stage, so lookups in flight never queue behind each other. The cost is one
+poll's latency between the stages when the engine only polls. Per lookup,
+the view keeps its plan, its stage's handle and, once taken, the own
+prefetch's result.
 
 ### Locks, free and failures
 
@@ -123,8 +125,15 @@ their keys through it:
   prefix cache shrank) or to the tail of the current hit. A re-lookup
   therefore does not drop the replaced lookup's plan: the session keeps the
   lock set (hit, locked groups, L1 owners, read plan) of each replaced
-  lookup that hit, and a range ending at that hit is released with it, once.
-  Any other range is released as part of the current lookup.
+  lookup that hit and that no retrieve or free has released (the newest
+  first), and a range ending at that hit is released with it, once. Any
+  other range is released as part of the current lookup. A free forgets the
+  kept lock sets: it names every range they left.
+- **A request that ends** with its lookup never consumed abandons it through
+  the view (`abandon_prefetch_task`), which hands the locks the lookup holds
+  back with their read plan: the merged result's, or the own prefetch's when
+  the cross-TP stage is still running; the view releases a running
+  cross-TP stage's own locks itself.
 
 Neither consumer knows the TP sizes or the head mapping.
 
@@ -446,8 +455,8 @@ Unit level:
 
 - **One lookup instead of two stages.** Today a lookup runs two prefetches
   in sequence (B keys, then A keys for the chunks B missed), so it pays two
-  rounds of L1 checks and L2/P2P queries, and `HeteroKVView` needs a thread
-  pool and background futures to chain them. Instead, a prefetch spec could
+  rounds of L1 checks and L2/P2P queries, and `HeteroKVView` keeps stage
+  state per lookup to chain them. Instead, a prefetch spec could
   mark rows as alternatives: B's rows form one alternative and A's rows
   another, and a chunk is served when every row of either alternative hits
   (AND within an alternative, OR across them). The prefetch controller

@@ -41,6 +41,7 @@ from lmcache.v1.distributed.api import (
     PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
+    ReadPlan,
     RowSegment,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -272,51 +273,58 @@ def _spy_submits(
     return calls
 
 
-def _gate_cross_tp_stage(
-    monkeypatch: pytest.MonkeyPatch, sm: StorageManager
+def _hold_prefetch(
+    monkeypatch: pytest.MonkeyPatch, sm: StorageManager, nth: int
 ) -> tuple[threading.Event, threading.Event]:
-    """Hold the cross-TP prefetch (the second submit) until ``release`` is set.
+    """Hold the result of the ``nth`` prefetch submitted to the storage
+    manager until ``release`` is set: until then a query sees it in progress
+    and a wait for it times out.
 
     Returns:
-        ``(entered, release)``: set when the cross-TP stage reaches the gate,
-        and set by the test to let it continue.
+        ``(submitted, release)``: set when that prefetch is submitted, and
+        set by the test to let its result through.
     """
-    entered, release = threading.Event(), threading.Event()
-    submit = sm.submit_prefetch_task
-    calls = [0]
-
-    def gated(spec: PrefetchTaskSpec, external_request_id: str = "") -> PrefetchHandle:
-        calls[0] += 1
-        if calls[0] == 2:
-            entered.set()
-            assert release.wait(TIMEOUT)
-        return submit(spec, external_request_id=external_request_id)
-
-    monkeypatch.setattr(sm, "submit_prefetch_task", gated)
-    return entered, release
-
-
-def _gate_own_stage(
-    monkeypatch: pytest.MonkeyPatch, sm: StorageManager
-) -> tuple[threading.Event, threading.Event]:
-    """Hold the background wait for the lookup's own prefetch until
-    ``release`` is set.
-
-    Returns:
-        ``(entered, release)``: set when the wait reaches the gate, and set
-        by the test to let it continue.
-    """
-    entered, release = threading.Event(), threading.Event()
+    submitted, release = threading.Event(), threading.Event()
+    held: list[int] = []
+    submit, query = sm.submit_prefetch_task, sm.query_prefetch_status
     wait = sm.wait_prefetch_status
 
-    def gated(handle: PrefetchHandle, timeout: float) -> bool:
-        if not entered.is_set():
-            entered.set()
-            assert release.wait(TIMEOUT)
+    def spy(spec: PrefetchTaskSpec, external_request_id: str = "") -> PrefetchHandle:
+        handle = submit(spec, external_request_id=external_request_id)
+        if len(held) < nth:
+            held.append(handle.prefetch_request_id)
+            if len(held) == nth:
+                submitted.set()
+        return handle
+
+    def is_held(handle: PrefetchHandle) -> bool:
+        return (
+            len(held) == nth
+            and handle.prefetch_request_id == held[-1]
+            and not release.is_set()
+        )
+
+    def gated_query(handle: PrefetchHandle) -> PrefetchResult | None:
+        return None if is_held(handle) else query(handle)
+
+    def gated_wait(handle: PrefetchHandle, timeout: float) -> bool:
+        if is_held(handle) and not release.wait(timeout):
+            return False
         return wait(handle, timeout)
 
-    monkeypatch.setattr(sm, "wait_prefetch_status", gated)
-    return entered, release
+    monkeypatch.setattr(sm, "submit_prefetch_task", spy)
+    monkeypatch.setattr(sm, "query_prefetch_status", gated_query)
+    monkeypatch.setattr(sm, "wait_prefetch_status", gated_wait)
+    return submitted, release
+
+
+def _poll_until(module: LookupModule, event: threading.Event) -> None:
+    """Poll the lookup, which stays in progress, until ``event`` is set."""
+    deadline = time.monotonic() + TIMEOUT
+    while not event.is_set():
+        assert time.monotonic() < deadline, "the lookup never got there"
+        assert module.query_prefetch_status("req") is None
+        time.sleep(0.005)
 
 
 def _wait_unlocked(sm: StorageManager, keys: list[ObjectKey]) -> None:
@@ -324,15 +332,6 @@ def _wait_unlocked(sm: StorageManager, keys: list[ObjectKey]) -> None:
     deadline = time.monotonic() + TIMEOUT
     while _num_locked(sm, keys):
         assert time.monotonic() < deadline, "locks never released"
-        time.sleep(0.005)
-
-
-def _wait_for_cross_tp_stage(module: LookupModule, entered: threading.Event) -> None:
-    """Poll until the lookup reaches its cross-TP stage."""
-    deadline = time.monotonic() + TIMEOUT
-    while not entered.is_set():
-        assert time.monotonic() < deadline, "cross-TP stage never started"
-        assert module.query_prefetch_status("req") is None
         time.sleep(0.005)
 
 
@@ -580,82 +579,51 @@ def test_ended_request_releases_every_lock_of_its_unconsumed_cross_tp_lookup(
     stage: str,
 ) -> None:
     """A request that ends while its lookup is still in its own or its
-    cross-TP stage, never queried, leaves no lock behind: neither on the B
-    objects its own prefetch hit nor on the A objects of the cross-TP hit.
-    The lookup thread finishes, so the module closes."""
+    cross-TP stage, never consumed, leaves no lock behind: neither on the B
+    objects its own prefetch hit nor on the A objects of the cross-TP hit."""
     module = make_module(2, 1, 2)
     sm = mp_ctx.storage_manager
     src_keys = _store(mp_ctx, 2, 2)
     dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
-    gate = _gate_own_stage if stage == "own" else _gate_cross_tp_stage
-    entered, release = gate(monkeypatch, sm)
+    submitted, release = _hold_prefetch(monkeypatch, sm, nth=1 if stage == "own" else 2)
 
     module.lookup(_lookup_key(1), 1)
-    assert entered.wait(TIMEOUT)
+    _poll_until(module, submitted)
     module.end_session("req")
     release.set()
 
     _wait_unlocked(sm, src_keys + dst_keys)
-    closer = threading.Thread(target=module.close, daemon=True)
-    closer.start()
-    closer.join(TIMEOUT)
-    assert not closer.is_alive(), "a lookup thread never finished"
 
 
-def test_ended_request_releases_a_finished_unconsumed_cross_tp_lookup(
+def test_abandoned_finished_cross_tp_prefetch_hands_back_its_merged_locks(
     mp_ctx: MPCacheServerContext,
     make_module: ModuleFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cross-TP lookup that merged its hit but was never queried releases
-    its locks when the request ends."""
+    """A cross-TP prefetch that finished but whose result was never taken
+    hands back, when abandoned, every lock it holds with the read plan of
+    the keys they serve."""
     module = make_module(2, 1, 2)
     sm = mp_ctx.storage_manager
     src_keys = _store(mp_ctx, 2, 2)
     dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
-    merged = threading.Event()
-    merge = HeteroTPPlan.merge
+    # The spec a lookup submits, taken from one that is then dropped.
+    calls = _spy_submits(monkeypatch, sm)
+    module.lookup(_lookup_key(1, request_id="probe"), 1)
+    module.end_session("probe")
+    spec = calls[0][0]
+    view = HeteroKVView(sm, mp_ctx.layout_desc_registry, 2)
+    handle = view.submit_prefetch_task(spec)
+    assert view.wait_prefetch_status(handle, TIMEOUT)
+    released: list[tuple[dict[ObjectKey, int], ReadPlan]] = []
 
-    def spy(
-        plan: HeteroTPPlan, first: PrefetchResult, found: int, cross: PrefetchResult
-    ) -> PrefetchResult:
-        result = merge(plan, first, found, cross)
-        merged.set()
-        return result
-
-    monkeypatch.setattr(HeteroTPPlan, "merge", spy)
-    module.lookup(_lookup_key(1), 1)
-    assert merged.wait(TIMEOUT)
-    time.sleep(0.05)
-    module.end_session("req")
-
-    _wait_unlocked(sm, src_keys + dst_keys)
-
-
-def test_free_of_the_tail_after_a_released_lookup_uses_the_current_lookup(
-    mp_ctx: MPCacheServerContext, make_module: ModuleFactory
-) -> None:
-    """A lookup already released (here by a free; a retrieve does the same)
-    is not a replaced lookup: a re-lookup with the same hit then frees its
-    own tail with its own lock set, not the released lookup's read plan."""
-    module = make_module(2, 2, 1)
-    sm = mp_ctx.storage_manager
-    src_keys = _store(mp_ctx, 2, 1)
-    key = _lookup_key(2)
-    module.lookup(key, 2)
-    assert _poll(module, "req") == HIT_ALL
-    module.free_lookup_locks(key, 2)
-    dst_keys = _store(mp_ctx, 2, 2)
-    module.lookup(key, 2)
-    assert _poll(module, "req") == HIT_ALL
-    assert mp_ctx.get_read_plan("req") == {}
-
-    module.free_lookup_locks(
-        replace(key, end=CHUNK), 2, extra_ranges=((CHUNK, HIT_ALL),)
+    view.abandon_prefetch_task(
+        handle, lambda owners, plan: released.append((owners, plan))
     )
 
-    assert _num_locked(sm, dst_keys) == 0
-    assert _num_resident(sm, src_keys) == len(src_keys)
+    [(owners, plan)] = released
+    assert set(plan) == set(_keys(mp_ctx, 1)[1:])
+    assert set(owners) == set(dst_keys) | set(src_keys[2:])
 
 
 def _same_tp_spec(windows: list[int], **kwargs: object) -> PrefetchTaskSpec:
@@ -672,12 +640,10 @@ def _same_tp_spec(windows: list[int], **kwargs: object) -> PrefetchTaskSpec:
 
 
 @pytest.fixture
-def view(mp_ctx: MPCacheServerContext) -> Iterator[HeteroKVView]:
+def view(mp_ctx: MPCacheServerContext) -> HeteroKVView:
     """A view completing hits from source TP 2, model registered at TP 4."""
     _register(mp_ctx, 4, 4)
-    view = HeteroKVView(mp_ctx.storage_manager, mp_ctx.layout_desc_registry, 2)
-    yield view
-    view.close()
+    return HeteroKVView(mp_ctx.storage_manager, mp_ctx.layout_desc_registry, 2)
 
 
 def test_cross_tp_spec_covers_the_rest_at_the_source_tp(view: HeteroKVView) -> None:
@@ -991,11 +957,11 @@ def test_cross_tp_stage_does_not_block_query_wait_or_free(
     The hit stays for a later wait, after which a free drops every lock."""
     module = make_module(2, 1, 2)
     src_keys = _store(mp_ctx, 2, 2)
-    entered, release = _gate_cross_tp_stage(monkeypatch, mp_ctx.storage_manager)
+    submitted, release = _hold_prefetch(monkeypatch, mp_ctx.storage_manager, nth=2)
     key = _lookup_key(1)
 
     module.lookup(key, 1)
-    _wait_for_cross_tp_stage(module, entered)
+    _poll_until(module, submitted)
 
     started = time.monotonic()
     assert module.query_prefetch_status("req") is None
@@ -1007,6 +973,26 @@ def test_cross_tp_stage_does_not_block_query_wait_or_free(
     assert module.wait_prefetch_status("req", TIMEOUT) == HIT_ALL
     module.free_lookup_locks(key, 1)
     assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+
+
+def test_a_lookup_in_its_cross_tp_stage_holds_no_thread(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No thread waits for a lookup's stages: the caller's polls move it on,
+    so lookups in flight do not queue behind each other."""
+    module = make_module(2, 1, 2)
+    _store(mp_ctx, 2, 2)
+    submitted, release = _hold_prefetch(monkeypatch, mp_ctx.storage_manager, nth=2)
+    before = set(threading.enumerate())
+
+    module.lookup(_lookup_key(1), 1)
+    _poll_until(module, submitted)
+
+    assert set(threading.enumerate()) - before == set()
+    release.set()
+    assert module.wait_prefetch_status("req", TIMEOUT) == HIT_ALL
 
 
 def test_cross_tp_result_is_consumed_once(

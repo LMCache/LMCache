@@ -291,11 +291,10 @@ class LookupModule(DiscoverableModule):
         }
 
     def close(self) -> None:
-        """Stop releasing destroyed sessions' lookups and stop cross-TP threads."""
+        """Stop releasing the unconsumed lookups of destroyed sessions."""
         listeners = self._ctx.session_manager.destroy_listeners
         if self._release_unconsumed_lookup in listeners:
             listeners.remove(self._release_unconsumed_lookup)
-        self._prefetch.close()
 
     # -----------------------------------------------------------------
     # Handlers
