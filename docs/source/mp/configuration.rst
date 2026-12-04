@@ -522,6 +522,20 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - ``False``
      - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate
        it. See *Locked L1 on ROCm* below. ``--l1-manager`` key: ``mlock``.
+   * - ``--l1-numa-sharding`` / ``--no-l1-numa-sharding``
+     - ``False``
+     - Opt-in NUMA-aware sharding for pinned-DRAM L1 on multi-NUMA hosts
+       (environment variable: ``LMCACHE_L1_NUMA_SHARDING``; explicit CLI flags
+       take precedence). When enabled, synchronously pins the full
+       ``--l1-size-gb`` pool across process-accessible NUMA nodes using
+       ``MemFree`` water-filling (``--l1-init-size-gb`` has no effect on this
+       path, and startup rolls back if a returned shard base address is not
+       aligned to ``--l1-align-bytes``). Mutually exclusive with
+       ``--l1-manager``, P2P (``--p2p-advertise-url``), single-region L2
+       adapters (``nixl_store``, ``nixl_store_dynamic``, ``mooncake_store``
+       RDMA), ``--supported-transfer-mode`` values other than
+       ``lmcache_driven``, GDS L1 (``--gds-l1-path``), and
+       ``--no-l1-use-lazy`` / ``--l1-use-hugepages`` / ``--l1-devdax-path``.
 
 .. _mp-devdax-l1:
 
