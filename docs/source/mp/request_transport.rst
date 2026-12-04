@@ -38,6 +38,53 @@ Transport schemes
        standard LMCache server binds TCP only, so these have no gRPC
        counterpart; use ``grpc://host:port``.
 
+Worker-set cleanup
+------------------
+
+vLLM, SGLang and ATOM workers can share a ``LMCACHE_WORKER_SET_ID`` value
+to be cleaned up together. They send the ID on primary KV registration.
+TensorRT-LLM currently uses per-instance registration without a set ID. In vLLM, you can also set the ID in ``kv_transfer_config``:
+
+.. code-block:: json
+
+   {
+     "kv_connector_extra_config": {
+       "lmcache.mp.worker_set_id": "worker-set-1"
+     }
+   }
+
+The connector value takes precedence over the environment variable. An explicit
+empty string leaves the worker outside any set.
+
+For example, set the following on the vLLM container to use its Pod UID:
+
+.. code-block:: yaml
+
+   env:
+     - name: LMCACHE_WORKER_SET_ID
+       valueFrom:
+         fieldRef:
+           fieldPath: metadata.uid
+
+Query ``ManagementService.ListWorkerSets`` to discover the IDs currently
+registered on the server. After confirming all workers in a set have stopped,
+call the unregister RPC for the transfer mode with ``worker_set_id``:
+
+- LMCache-driven: ``LMCacheDrivenService.UnregisterKvCache``
+- Engine-driven: ``EngineDrivenService.UnregisterKvCacheEngineDrivenContext``
+
+Supply either ``instance_id`` or a non-empty ``worker_set_id``. Set cleanup acts
+on current primary KV registrations, and retrying an absent set is safe.
+Set cleanup releases primary KV registrations and their mirrored state.
+QStore rings have their own registrations and remain mapped until their own
+unregister or heartbeat reap. Container restarts within a surviving Pod
+continue to use the heartbeat reaper.
+
+The server trusts the caller to confirm worker exit. Unregistering a live set
+can interrupt in-flight transfers. On a shared server, enable request API key
+authentication and restrict access to the request port. Clients with access
+can list and unregister sets.
+
 gRPC implementation and schema development
 ------------------------------------------
 

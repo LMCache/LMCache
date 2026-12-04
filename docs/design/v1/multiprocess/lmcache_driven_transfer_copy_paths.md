@@ -8,12 +8,14 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 |---|---|
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
 | `direct_copy.py` | the `direct` path: eligibility and planner |
-| `staged.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol and `stage`, which calls the engine |
-| `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream |
-| `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes queued on the stream |
-| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError` |
-| `dispatch.py` | `transfer_kv_per_object_group`: picks each run's copy path |
+| `staged_copy.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
+| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `maybe_execute_bulky_transfer` / `run_step`, which give a run or a step to the engine's context |
+| `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
+| `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `run_step`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
+| `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan |
+| `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which stages every batch through `run_step` |
+| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, whose `run_step` raises `NotImplementedError` too |
+| `dispatch.py` | `transfer_kv_per_object_group`: gives each run to its engine's context, else stages it per batch |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
 
 Callers import the public names from the package itself.
@@ -43,11 +45,113 @@ even where the code is short today. `nic_dma.py` is a placeholder: objects a
 peer owns select `NicDmaEngine`, whose `stage` raises
 `NotImplementedError` until the engine is added.
 
-| L1 object | Engine | `stage` | Full-chunk copy path |
+### Retrieve steps: on-stream and off-stream
+
+A retrieve moves a group in steps: one kernel batch of full chunks, or the
+unfull chunk. `run_staged_loop` and `transfer_unfull_chunk` describe each as
+a `StepTransfer` and give it to `engines.run_step(engine, context, step)`:
+
+```python
+StepTransfer(
+    memory_objs,   # the objects to stage, all of one engine
+    block_ids,     # the block ids the kernels use
+    staging_regions,  # staging -> one region per object
+    launch_kernels,   # (staging, block_ids) -> queues the kernels
+    direction,        # H2D: stage, then kernels; D2H: kernels, then stage out
+)
+```
+
+`staging_regions` and `launch_kernels` take the `StagingBuffer` the step
+lands in, so the same
+step works for the context's own buffer and for a buffer an engine owns.
+
+`run_step` names no engine kind. It gives the step to the engine's
+`DMAContext` (`dma_context.py`), which decides when the kernels are queued:
+
+```python
+class DMAContext:                    # the on-stream default
+    def run_step(self, step):        # H2D: stage, then queue the kernels
+        self._engine.stage(
+            step.memory_objs, step.staging_regions(self._staging), H2D
+        )
+        step.launch_kernels(self._staging, step.block_ids)
+    def flush(self, on_done):        # once per retrieve; nothing is pending
+        on_done(True)
+```
+
+| Engine | When its bytes are in the staging | Its context |
+|---|---|---|
+| GPU DMA, NVMe DMA (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
+| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it will keep each step in `run_step` and submit one batched read and the kernels in `flush`. The engine is not implemented yet, so `run_step` raises `NotImplementedError`. |
+
+`engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;
+with `_ENGINES` it is the only place that pairs an engine with its behaviour.
+A new off-stream engine subclasses `DMAContext`, overrides `run_step` and
+`flush`, and is listed there. Contexts are built once per cache context
+(`build_dma_contexts`); `RetrieveDMAContexts` notes the ones a retrieve used.
+
+A caller that can wait does not tell the two apart. It runs the transfers of
+one retrieve inside `retrieve_dma_contexts()` and asks to be called back
+once all of the retrieve's device work is queued on the stream:
+
+```python
+with retrieve_dma_contexts() as dma_contexts:
+    ...  # the retrieve's transfers
+    dma_contexts.flush(transfers_ran, on_done)
+```
+
+`RetrieveDMAContexts` holds the context of each engine the retrieve used.
+
+| The retrieve | `dma_contexts.flush` |
+|---|---|
+| ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `flush` returns. |
+| had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now |
+
+A context that defers takes a completion callback and knows nothing about
+requests or responses. Its contract:
+
+- It calls `on_done` once; a failure is `on_done(False)`. A second call is
+  not guarded against.
+- It calls `on_done` on the thread that called `flush`, so callbacks never
+  race and `RetrieveDMAContexts.flush` counts them without a lock. Calling
+  it after `flush` returned needs something that runs the callback on that
+  thread; nothing does yet.
+- Every step is described against a staging whose slots start at 0, and the
+  next step reuses them. A context that keeps several steps therefore stages
+  each in slots of its own, and passes that staging to the step's
+  `staging_regions` and `launch_kernels`.
+
+The retrieve reaches `run_step` through a context variable and not as an
+argument: a transfer runs as the cache context's `transfer_object_group`
+callback, which takes no such argument on any platform. A transfer outside
+`retrieve_dma_contexts()` has its context flushed as soon as
+the step ran: an on-stream step works as before, and a step whose kernels
+are not queued by then raises `RuntimeError`.
+
+A store is a step with direction D2H: `run_step` queues the kernels first
+and stages out after them.
+
+**The RETRIEVE handler** (`lmcache_driven_transfer.py`) does not open
+`retrieve_dma_contexts()` yet: every transfer flushes its context as it
+runs, which is enough while every context is on-stream. The handler change
+that waits for a deferred flush is a follow-up (#7013).
+
+**Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
+object fails at its first such step with `NotImplementedError`, as before
+(read locks released, the handler returns False).
+
+| Memory tags of the object's L1 | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
-| Host memory (DRAM, DevDAX) | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
-| Storage-backed (`GDSMemoryObject`) | NVMe DMA | file read or write on the stream | `kernel`, per batch |
-| Owned by a peer (`BorrowedMemoryObj`) | NIC DMA | not implemented; raises `NotImplementedError` | none |
+| `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
+| `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
+| `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
+
+`select_engine` reads the owner id on the object (`get_l1_manager`), asks
+the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
+handed over in `build_dma_contexts`) and looks the engine up in
+`ENGINE_BY_MEMORY_TAGS`. The object's class decides nothing: a
+`BorrowedMemoryObj` of a `(CXL, SHADOW)` L1 has a host pointer and is moved by
+GPU DMA. Tags without an entry raise `KeyError`.
 
 `split_into_runs` cuts the group's chunks into consecutive runs of one engine
 and each copy path gets its run as a `[start, end)` chunk range over the full
@@ -67,8 +171,11 @@ every single-L1 deployment sees: the result is the same as before the split.
 ### Dispatch workflow
 
 `transfer_kv_per_object_group` is called once per object group. It splits
-the chunks into runs and picks each run's copy path. The direct copy and the
-native plan bypass `stage`, so only host-memory runs may take them.
+the chunks into runs and offers each run to its engine's context
+as a `BulkyTransfer` (`maybe_execute_bulky_transfer`); a run the context does
+not take is staged per batch, one `StepTransfer` each. The direct copy and
+the native plan bypass `stage`, so they are
+`GpuDmaContext.maybe_execute_bulky_transfer`'s own choice.
 
 ```mermaid
 flowchart TD
@@ -76,8 +183,8 @@ flowchart TD
     D["transfer_kv_per_object_group<br/>one call per object group"]
     S["split_into_runs<br/>select_engine on each chunk's L1 object"]
     R{"next run<br/>engine, start, end"}
-    G1{"host memory, batch memcpy available<br/>and direct_transfer_supported?"}
-    G2{"host memory and native<br/>plan executor available?"}
+    G1{"GpuDmaContext: batch memcpy available<br/>and direct_transfer_supported?"}
+    G2{"GpuDmaContext: native<br/>plan executor available?"}
     GD["run_direct_transfer<br/>one batched copy per chunk,<br/>host memory to or from the pages"]
     GP["run_object_group_transfer_plan<br/>staging copies and kernels<br/>in one native call"]
     L["run_staged_loop, per batch"]
@@ -106,17 +213,18 @@ flowchart TD
     U --> UK
 ```
 
-- **Order.** Runs are issued in chunk order on the context's one stream, so
-  the staging buffer is never used by two runs at once.
+- **Order.** Runs are issued in chunk order, all on the cache context's
+  stream, staged in the cache context's slots.
 - **Host memory** is decided per run, not per group: a run of host-memory
   chunks next to a storage-backed run still takes the direct path.
 - **NVMe DMA** always uses the per-batch loop: its staging step is a file
   read or write, which the native plan cannot issue.
 - **Skipped chunks.** On retrieve the loop does not stage the chunks of a
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
-- **Store.** The loop queues the kernels, then stages out.
-- **NIC DMA** is not implemented: a run of objects a peer owns raises
-  `NotImplementedError`, so the transfer fails.
+- **Store.** Each batch is a D2H step: kernels, then stage out.
+- **NIC DMA** is not implemented: a step of objects a peer owns, retrieve
+  or store, reaches `NicDmaContext.run_step`, which raises
+  `NotImplementedError`.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already
@@ -126,18 +234,19 @@ flowchart TD
 
 ### NIC DMA
 
-A peer's object (`BorrowedMemoryObj`) has no local bytes. The planned engine
-reads it into the object's region of the staging buffer over the transfer
-channel (`read_into(region_id, offset)`), then the block kernel runs as for
-the other engines:
+An object of a `(DRAM, SHADOW)` L1 is owned by a peer and has no local bytes. The planned engine
+is off-stream (see "Retrieve steps"): it reads the objects of a step into
+slots of a staging buffer it owns, over the transfer channel, and launches
+the step's kernels once the reads landed:
 
 ```
-peer DRAM --read_into--> staging slot --kernel--> paged KV
+peer DRAM --transfer channel--> engine's staging slot --kernel--> paged KV
 ```
 
-That engine is not part of this package yet. `NicDmaEngine.stage` raises
-`NotImplementedError`, and `select_engine` already routes peer-owned objects
-to it so the dispatch does not change when it arrives (RFC #6399).
+That engine is not part of this package yet. `select_engine` already routes
+peer-owned objects to `NIC_DMA`, and its steps already go to
+`NicDmaContext`, so the copy paths do not change when it arrives
+(RFC #6399).
 
 ## Problem
 
@@ -233,7 +342,7 @@ There is no configuration knob: the direct path is taken whenever it can be.
 `batch_memcpy_available` reports the build- and driver-level support, resolved
 once at import (`execute_direct_copy_transfer` exported, `batch_memcpy_supported()`
 true), and `direct_transfer_supported` then checks the run of host-memory
-chunks itself -- host block ids present, no GDS-backed object, and every
+chunks itself -- host block ids present, and every
 kernel group of the object group on an eligible layout with a per-layer block
 of at least 32 KB. Anything unmet falls back to `kernel`; an ineligible layout
 or a block under the floor is logged once per layout and geometry, the rest at
@@ -284,9 +393,11 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   layouts and out-of-range ids.
 - `tests/v1/multiprocess/test_direct_transfer_dispatch.py`: eligibility and
   dispatch (CPU only).
-- `tests/v1/multiprocess/test_transfer_engines.py`: object type to engine,
+- `tests/v1/multiprocess/test_transfer_engines.py`: memory tags to engine,
   the split into runs (including missing entries), the routing of each
-  run with its chunk range, and the unimplemented NIC engine (CPU only).
+  run with its chunk range, the unimplemented NIC engine, and `run_step`:
+  an on-stream step is staged then launched, an off-stream step reaches
+  its context at the flush, and `flush` reports each case (CPU only).
 - `tests/v1/multiprocess/test_staged_loop.py`: the per-batch loop's chunk
   range, block-id slices, skipped chunks, missing objects and the order of
   staging and kernels (CPU only, fakes).
