@@ -13,11 +13,7 @@ import torch
 from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_management import (
-    BorrowedMemoryObj,
-    GDSMemoryObject,
-    MemoryObj,
-)
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer import assembled_dma
 import lmcache.lmcache_native as lmcache_native
 
@@ -30,7 +26,6 @@ def _source(
     row: int,
     dtype: torch.dtype = torch.bfloat16,
     rows: tuple[int, ...] = ROWS,
-    kind: type[MemoryObj] = MemoryObj,
     seed: int = 0,
     lazy: bool = False,
 ) -> MemoryObj:
@@ -38,7 +33,7 @@ def _source(
     holding distinct bytes; from the lazy allocator if ``lazy``."""
     shape = torch.Size((*rows, row))
     data = (torch.arange(shape.numel() * dtype.itemsize) + seed) % 251
-    obj = MagicMock(spec=kind)
+    obj = MagicMock(spec=MemoryObj)
     obj.get_shapes.return_value = [shape]
     obj.get_dtypes.return_value = [dtype]
     obj.raw_tensor = data.to(torch.uint8)
@@ -104,9 +99,6 @@ def test_a_span_inside_a_wider_source_row() -> None:
         ((_source(8, torch.float16), RowSpan(0, 0, 16)),),
         # A source with another number of token rows.
         ((_source(8, rows=(2, 3, 5)), RowSpan(0, 0, 16)),),
-        # Sources whose bytes are not in host memory.
-        ((_source(8, kind=GDSMemoryObject), RowSpan(0, 0, 16)),),
-        ((_source(8, kind=BorrowedMemoryObj), RowSpan(0, 0, 16)),),
     ],
     ids=[
         "src-overrun",
@@ -117,16 +109,14 @@ def test_a_span_inside_a_wider_source_row() -> None:
         "nested",
         "dtype",
         "rows",
-        "gds",
-        "borrowed",
     ],
 )
 def test_a_bad_plan_is_refused_before_any_copy(
     parts: tuple[tuple[MemoryObj, RowSpan], ...],
 ) -> None:
-    """A plan that would read or write out of bounds, read a source that is
-    not in host memory, or leave bytes of the chunk unwritten raises before
-    any byte is copied, even when an earlier chunk of the batch is valid."""
+    """A plan that would read or write out of bounds or leave bytes of the
+    chunk unwritten raises before any byte is copied, even when an earlier
+    chunk of the batch is valid."""
     good = _chunk((_source(8), RowSpan(0, 0, 16)))
     bad = _chunk(*parts)
     buffers = [torch.zeros(c.get_size(), dtype=torch.uint8) for c in (good, bad)]

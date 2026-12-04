@@ -20,12 +20,11 @@ from lmcache import device_ops
 from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_management import (
-    BorrowedMemoryObj,
-    GDSMemoryObject,
-    MemoryObj,
+from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    BulkyTransfer,
+    StepTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -107,21 +106,14 @@ def _check_spans(chunk: AssembledChunk) -> None:
     every destination byte exactly once.
 
     Raises:
-        ValueError: If a source's bytes are not in host memory, it differs
-            from the chunk in kernel-group count, dtype or rows, a span
-            leaves its source or destination row, or a kernel group's spans
-            do not tile its destination row.
+        ValueError: If a source differs from the chunk in kernel-group
+            count, dtype or rows, a span leaves its source or destination
+            row, or a kernel group's spans do not tile its destination row.
     """
     layout = chunk.layout
     groups = len(layout.shapes)
     covered: list[list[tuple[int, int]]] = [[] for _ in layout.shapes]
     for obj, spans in chunk.parts:
-        # Storage-backed and peer-owned objects have no local host bytes.
-        if isinstance(obj, (GDSMemoryObject, BorrowedMemoryObj)):
-            raise ValueError(
-                f"Source {type(obj).__name__} is not in host memory; an "
-                "assembled chunk reads host objects only"
-            )
         src_shapes = obj.get_shapes()
         src_dtypes = obj.get_dtypes()
         if len(src_shapes) != groups or len(spans) != groups:
@@ -273,3 +265,30 @@ class AssembledDmaContext(DMAContext):
 
     def close(self) -> None:
         """Nothing to release: it uses the cache context's stream and slots."""
+
+    def _stage(self, step: StepTransfer) -> None:
+        """Refuse the step unless every source is host memory, then stage it.
+
+        A source is host memory when its L1's tags select GPU DMA, as for a
+        plain object (a borrow from shared CXL memory is; a GDS or peer-owned
+        object is not).
+
+        Raises:
+            ValueError: If a source is not host memory; nothing is staged.
+        """
+        # engines imports this module.
+        # First Party
+        from lmcache.v1.multiprocess.object_group_transfer.engines import (
+            TransferEngine,
+            select_engine,
+        )
+
+        for chunk in step.memory_objs:
+            for obj, _ in cast(AssembledChunk, chunk).parts:
+                engine = select_engine(self._cache_context, obj)
+                if engine is not TransferEngine.GPU_DMA:
+                    raise ValueError(
+                        f"An assembled chunk reads host memory only; a "
+                        f"source is moved by {engine.value}"
+                    )
+        super()._stage(step)

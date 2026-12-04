@@ -12,6 +12,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.api import RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import (
@@ -20,6 +21,7 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    assembled_dma,
     dispatch,
     gpu_dma,
     transfer_kv_per_object_group,
@@ -197,6 +199,42 @@ def _step(
         launch_kernels,
         lmcache_native.TransferDirection.H2D,
     )
+
+
+@pytest.mark.parametrize(
+    "l1_manager_id, staged",
+    [
+        (1, True),  # DRAM
+        (5, True),  # a borrow from shared CXL memory: a host pointer
+        (None, True),  # no L1: host memory
+        (2, False),  # GDS
+        (3, False),  # owned by a peer
+    ],
+)
+def test_assembled_sources_must_be_host_memory_by_their_l1_tags(
+    monkeypatch: pytest.MonkeyPatch, l1_manager_id: int | None, staged: bool
+) -> None:
+    """An assembled chunk reads only sources whose L1 tags select GPU DMA,
+    whatever their class; any other source is refused before the step stages
+    or launches anything."""
+    stages: list[tuple] = []
+    monkeypatch.setattr(
+        assembled_dma.AssembledDmaEngine,
+        "stage",
+        lambda self, *args: stages.append(args),
+    )
+    chunk = MagicMock(spec=AssembledChunk)
+    chunk.parts = ((_owned_by(l1_manager_id), (RowSpan(0, 0, 8),)),)
+    calls: list = []
+    step = _step([chunk], [MagicMock()], calls)
+
+    if staged:
+        run_step(ASM, _cache_context(), step)
+        assert len(stages) == 1
+    else:
+        with pytest.raises(ValueError):
+            run_step(ASM, _cache_context(), step)
+        assert stages == [] and not [c for c in calls if c[0] == "launch"]
 
 
 @pytest.fixture

@@ -277,9 +277,11 @@ non-blocking strided tensor copy, which every device supports: a pageable
 source, and every source on a backend without a strided copy, where the
 portable `lmcache_memcpy_2d_async` would go row by row. A tensor copy of a
 pinned source would first gather the columns on the CPU into pageable
-memory, which is why it is not the default. Sources whose bytes are
-not in host memory (storage-backed or peer-owned objects) are refused, and
-every chunk's spans are checked before any copy is queued.
+memory, which is why it is not the default. A source must be host memory
+by the same rule as a plain object: `AssembledDmaContext` refuses a step
+whose sources' L1 tags select an engine other than GPU DMA (a GDS or
+peer-owned object; a borrow from shared CXL memory is allowed). Every
+chunk's spans are checked before any copy is queued.
 
 Assembled chunks always take the kernel path: the dispatcher offers only
 plain host-memory runs to the direct path. On the direct path each
