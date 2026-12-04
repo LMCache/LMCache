@@ -252,7 +252,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._ctx = ctx
         self._cache_contexts: dict[int, ContextEntry] = {}
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
-        # outside the request handlers, so register/unregister/store/retrieve and
+        # off the MQ main loop, so register/unregister/store/retrieve and
         # report_status all serialize through this lock. Held only for dict
         # ops -- never across context creation, layout-registry calls, or
         # empty_cache (leaf-lock invariant: no thread holds two locks).
@@ -583,7 +583,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # NOOP-register: an already-registered instance (e.g. a recovering
         # worker re-registering on its first ping) refreshes its last-seen
         # time so a stale entry is not reaped right after recovery. REGISTER
-        # is a SERIALIZED handler, so it is the sole inserter.
+        # is SERIALIZED on the MQ main loop, so it is the sole inserter.
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
             for registered_id, entry in self._cache_contexts.items():
@@ -786,7 +786,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # The worker can reconnect to a replacement server before its next
             # registration probe. No device work was submitted in that window,
             # so return an empty completion-event handle and a terminal False
-            # response instead of leaving the request future unanswered. Echoing the
+            # response instead of leaving the MQ future unanswered. Echoing the
             # producer handle would make the originating process import its own
             # IPC event, which is invalid on HIP.
             logger.warning(

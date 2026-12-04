@@ -32,6 +32,7 @@ from lmcache.v1.mp_observability.config import (
     add_observability_args,
     init_observability,
     parse_args_to_observability_config,
+    resolve_grpc_metrics_enabled,
 )
 from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.mp_observability.gc_monitor import (
@@ -371,7 +372,10 @@ def _start_cache_server(
     if obs_config.service_instance_id is None:
         obs_config.service_instance_id = mp_config.instance_id
     if obs_config.grpc_metrics_enabled is None:
-        obs_config.grpc_metrics_enabled = True
+        obs_config.grpc_metrics_enabled = resolve_grpc_metrics_enabled(
+            obs_config.grpc_metrics_enabled,
+            mp_config.transport,
+        )
 
     event_bus = init_observability(
         obs_config, start_prometheus_http_server=start_prometheus_http_server
@@ -471,6 +475,7 @@ def _start_cache_server(
         InitializeL2ConnectorUsage(event_bus, ctx.storage_manager)
         InitializeL1Usage(event_bus, ctx.storage_manager)
 
+        transport = mp_config.transport
         server: RequestServer = create_request_server(
             modules_for_service(components.modules, "worker"),
             mp_config,
@@ -479,7 +484,7 @@ def _start_cache_server(
 
         logger.info(
             "LMCache %s cache server is running on %s:%d",
-            mp_config.transport,
+            transport,
             mp_config.host,
             mp_config.port,
         )

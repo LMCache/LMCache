@@ -126,7 +126,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
     ) -> tuple[LMCacheMPSchedulerAdapter, list[Client]]:
         """Return a scheduler and its per-server RPC stubs."""
         clients = [Client() for _ in range(count)]
-        urls = {f"grpc://test-{index}": client for index, client in enumerate(clients)}
+        urls = {f"tcp://test-{index}": client for index, client in enumerate(clients)}
         monkeypatch.setattr(
             adapter_module.RequestClientFactory,
             "create",
@@ -134,6 +134,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         )
         adapter = LMCacheMPSchedulerAdapter(
             list(urls),
+            None,
             "model",
             16,
             ParallelStrategy(count, 0, count, 1, count),

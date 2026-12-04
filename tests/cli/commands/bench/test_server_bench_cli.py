@@ -22,7 +22,7 @@ main(sys.argv[1:])
     "options",
     [
         [],
-        ["--rpc-url", "grpc://localhost:5555"],
+        ["--rpc-url", "tcp://localhost:5555"],
         ["--block-allocation", "random"],
         ["--transfer-timeout", "2.5"],
         ["--help"],

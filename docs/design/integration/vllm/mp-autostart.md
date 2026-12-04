@@ -16,7 +16,7 @@ multi-node deployments, remote servers, crash recovery, or automatic restart.
 
 vLLM creates worker KV connectors before the scheduler KV connector. Starting
 the MP server from the scheduler would make workers race the server startup and
-potentially time out while creating their request clients.
+potentially time out while creating their message queue clients.
 
 To avoid that ordering problem, the worker adapter owns startup:
 
@@ -54,7 +54,7 @@ The launcher uses the connector's resolved server URL. When
 `lmcache.mp.server_urls` is set, `lmcache.mp.host` and `lmcache.mp.port` are
 ignored, including during auto-start. Otherwise the connector builds the URL
 from those host/port settings.
-A bare endpoint and `grpc://` both start the server with
+A bare endpoint, `grpc://`, and `tcp://` all start the server with
 `--transport grpc`. Autostart binds a local TCP port on `localhost` or
 `127.0.0.1`. Unix socket and IPv6 endpoints raise `ValueError` before probing
 or starting a process. Endpoint CLI flags
@@ -110,7 +110,8 @@ this startup convenience feature.
 Unit coverage validates config parsing, local-host restrictions, endpoint flag
 rejection, PING health checks, failure cleanup, the error when no server can
 be started (client-only install), worker-0 ownership,
-non-owner worker waiting, and scheduler connect-only behavior.
+non-owner worker waiting, legacy connector connect-only behavior, and scheduler
+connect-only behavior.
 
 The Buildkite `mp_autostart_tp2` smoke test starts `vllm serve` with TP=2 and
 verifies that the MP server is not pre-existing, is autostarted by vLLM, and

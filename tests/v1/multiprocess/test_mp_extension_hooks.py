@@ -230,7 +230,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
     adapter.instance_id = 42
     adapter.req_client = object()
     adapter._mp_transfer_mode = "lmcache_driven"
-    adapter._server_url = "grpc://localhost:16555"
+    adapter._server_url = "tcp://localhost:16555"
     kv_caches = {"layer.0": object()}
 
     assert adapter._create_transfer_context(kv_caches) == "transfer-context"

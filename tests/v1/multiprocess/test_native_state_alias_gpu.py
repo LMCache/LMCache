@@ -113,7 +113,7 @@ def _transfer(
     block_ids: list[list[int]],
     device: torch.device,
 ) -> bool:
-    """Wait for both the request response and its backend-specific device event."""
+    """Wait for both the MQ response and its backend-specific device event."""
     backend = get_event_ipc_backend(device)
     event = backend.create_event(device)
     backend.record_event(event, None)

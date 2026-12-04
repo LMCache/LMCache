@@ -937,8 +937,8 @@ vLLM Client Configuration
 --------------------------
 
 On the vLLM side, specify the LMCache server host and port via the
-``kv_connector_extra_config`` parameter. The host may use ``grpc://`` or be a
-bare host:
+``kv_connector_extra_config`` parameter. Use a gRPC listener with a bare host,
+``grpc://``, or the legacy ``tcp://`` alias:
 
 .. code-block:: bash
 
@@ -1135,8 +1135,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.host``
      - ``grpc://localhost``
      - Single-server deployment: request transport and host of the LMCache MP
-       server. A bare ``localhost`` / ``127.0.0.1`` is normalized to
-       ``grpc://`` by the connector. Ignored when ``lmcache.mp.server_urls`` is set.
+       server. Both ``grpc://`` and ``tcp://`` use gRPC. A
+       bare ``localhost`` / ``127.0.0.1`` is normalized to ``grpc://`` by the
+       connector. Ignored when ``lmcache.mp.server_urls`` is set.
    * - ``lmcache.mp.port``
      - ``5555``
      - Single-server deployment: port of the LMCache MP server. Must
@@ -1152,7 +1153,7 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        ``LMCACHE_API_KEY_FILE`` fallback.
    * - ``lmcache.mp.mq_timeout``
      - ``300.0``
-     - Timeout (seconds) for blocking requests to the LMCache server, including
+     - Timeout (seconds) for blocking message-queue requests, including
        the initial chunk-size query and KV cache
        registration/unregistration. If the server does not respond within
        this window, the connector raises ``ConnectionError`` on startup.
@@ -1189,7 +1190,7 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - Whether vLLM worker 0 should start a local ``lmcache server`` process
        before workers connect to it. Other local workers wait for the server to
        become reachable. Only ``localhost`` and ``127.0.0.1`` are supported.
-       A bare host and ``grpc://`` both start a gRPC server.
+       A bare host, ``grpc://``, and ``tcp://`` all start a gRPC server.
        IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup.
        Auto-start supports exactly one server endpoint; configuring
        multiple ``lmcache.mp.server_urls`` raises ``ValueError`` during

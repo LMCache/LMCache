@@ -29,14 +29,14 @@ contracts see [EVENTS.md](EVENTS.md).
 - The on-disk format is forwards-extensible: future trace **levels**
   (`mq`, `gpu`) can land without breaking the file layout or replay CLI.
 - The decorator (`@enable_tracing`) is reusable on any future public API
-  layer; instrumenting request handlers later requires no new event types or
+  layer; instrumenting MQ handlers later requires no new event types or
   format changes.
 
 ### Non-goals (deferred to follow-up PRs)
 
 - **No KV tensor data is captured.** Replay exercises bookkeeping and
   controller logic; payloads at replay time are zeros.
-- **No request-handler-, MPCacheServer-, or GPU-copy-level capture.** Those layers
+- **No MQ-, MPCacheServer-, or GPU-copy-level capture.** Those layers
   carry GPU IPC handles and require a swappable GPU-copy abstraction
   that is out of scope.
 - **No runtime enable/disable.** Capture is configured at server
@@ -496,7 +496,7 @@ file format:
 
 1. **`level` header field** — the same `Header` carries the
    discriminator; replay dispatches on it.
-2. **Reusable decorator** — apply `@enable_tracing` to request handlers or
+2. **Reusable decorator** — apply `@enable_tracing` to MQ handlers or
    `MPCacheServer` methods. No new event type, no format change. The
    `qualname` string differentiates them.
 3. **Polymorphic recorder** — `TraceRecorder` ABC accepts new

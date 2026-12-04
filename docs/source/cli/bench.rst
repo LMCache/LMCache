@@ -1115,7 +1115,8 @@ Options
      - Description
    * - ``--rpc-url URL``
      - ``grpc://localhost:5555``
-     - gRPC endpoint of the MP cache server.
+     - gRPC endpoint of the MP cache server. A ``tcp://`` URL is an alias for
+       ``grpc://``.
    * - ``--url URL``
      - ``http://localhost:8080``
      - HTTP endpoint for checksum verification in ``lmcache_driven`` mode.

@@ -6,19 +6,27 @@ This transport carries control and cache-operation requests; it is separate
 from ``--supported-transfer-mode``, which controls how KV data moves between
 the engine worker and the LMCache server.
 
-Endpoints
----------
+.. note::
+
+   ``lmcache server`` serves gRPC by default. Both ``tcp://host:port`` and a
+   bare ``host:port`` connect to that gRPC listener.
+
+Transport schemes
+-----------------
 
 .. list-table::
    :header-rows: 1
-   :widths: 40 60
+   :widths: 30 25 45
 
    * - Endpoint
-     - Meaning
-   * - ``grpc://host:port`` or ``host:port``
-     - gRPC over TCP. A URL without a scheme is read as ``grpc://``.
-   * - ``grpc+unix:///path``
-     - gRPC over a Unix domain socket.
+     - Transport
+     - Status
+   * - ``host:port``, ``grpc://host:port`` or ``grpc+unix:///path``
+     - gRPC
+     - **Default.** A URL without a scheme is read as gRPC.
+   * - ``tcp://host:port``
+     - gRPC over TCP
+     - Alias for ``grpc://host:port``.
 
 gRPC implementation and schema development
 ------------------------------------------
@@ -58,7 +66,7 @@ Start the server on the same host and port:
 Request API-key authentication
 ------------------------------
 
-Request authentication is optional and enforced by the gRPC server.
+Request authentication is optional and enforced by both request transports.
 Accepted server keys come from repeated ``--api-key-file``,
 ``LMCACHE_API_KEY_FILE``, and ``LMCACHE_API_KEY``; the sources are cumulative
 for rotation. Clients send one explicit key or use one of the environment
@@ -90,7 +98,8 @@ Mutual TLS can add encryption and certificate-based peer identity to gRPC
 without replacing the API-key verifier.
 
 For multiple servers, set ``lmcache.mp.server_urls`` to a list such as
-``grpc://host1:5555,grpc://host2:5555``.
+``grpc://host1:5555,grpc://host2:5555``. Each entry may also use the
+legacy ``tcp://`` alias. Every listed server must have a gRPC listener.
 
 
 IPC descriptor compatibility

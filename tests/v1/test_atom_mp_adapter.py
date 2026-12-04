@@ -99,7 +99,7 @@ def _patch_request_client_factory(
 def worker_with_transfer_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[AtomMPWorkerAdapter, MagicMock, dict[str, torch.Tensor]]:
-    """Construct a worker with its request client and transfer boundaries stubbed."""
+    """Construct a worker with its MQ and transfer boundaries stubbed."""
     client = MagicMock(name="req_client")
     transfer_context = MagicMock(name="transfer_context")
     _patch_request_client_factory(monkeypatch, client)
@@ -113,7 +113,8 @@ def worker_with_transfer_context(
     _FakeHeartbeatThread.instances.clear()
 
     worker = AtomMPWorkerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(
@@ -152,13 +153,15 @@ def _make_adapter(
     """Construct the requested ATOM adapter with shared test parameters."""
     if adapter_kind == "scheduler":
         return AtomMPSchedulerAdapter(
-            server_url="grpc://127.0.0.1:5555",
+            server_url="tcp://127.0.0.1:5555",
+            context=MagicMock(name="zmq_context"),
             model_name="atom-test-model",
             block_size=64,
             parallel_config=AtomMPParallelConfig(2, 1, 2),
         )
     return AtomMPWorkerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(2, 1, 2),
@@ -166,7 +169,7 @@ def _make_adapter(
 
 
 def _mock_client(worker: AtomMPWorkerAdapter) -> MagicMock:
-    """Expose the fixture-provided request client mock with its assertion helpers."""
+    """Expose the fixture-provided MQ mock with its assertion helpers."""
     return cast(MagicMock, worker._client)
 
 
@@ -178,7 +181,8 @@ def test_lookup_uses_block_aligned_server_chunk_size(
     client.get_chunk_size.return_value.result.return_value = 250
     _patch_request_client_factory(monkeypatch, client)
     scheduler = AtomMPSchedulerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(2, 1, 2),
@@ -200,7 +204,8 @@ def test_atom_lookup_submits_valid_reader_count(
     _patch_request_client_factory(monkeypatch, client)
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     scheduler = AtomMPSchedulerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(2, 1, 2),
@@ -356,7 +361,7 @@ def test_atom_adapter_constructor_closes_client_on_failure(
     adapter_kind: str,
     failure_kind: str,
 ) -> None:
-    """GET_CHUNK_SIZE and validation failures do not leak the request client."""
+    """GET_CHUNK_SIZE and validation failures do not leak the MQ client."""
     client = MagicMock(name="req_client")
     _patch_request_client_factory(monkeypatch, client)
     if failure_kind == "chunk_query":
@@ -699,7 +704,8 @@ def test_atom_shutdown_discards_late_recovery_registration(
     monkeypatch.setattr(atom_adapter, "HeartbeatThread", _FakeHeartbeatThread)
     _FakeHeartbeatThread.instances.clear()
     worker = AtomMPWorkerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(2, 1, 2),
@@ -772,7 +778,8 @@ def test_atom_heartbeat_publish_and_start_are_one_lifecycle_transition(
     )
     _BlockingStartHeartbeat.instances.clear()
     worker = AtomMPWorkerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(2, 1, 2),
@@ -1018,7 +1025,8 @@ def _hashing_worker(
     )
     monkeypatch.setattr(atom_adapter, "HeartbeatThread", _FakeHeartbeatThread)
     worker = AtomMPWorkerAdapter(
-        server_url="grpc://127.0.0.1:5555",
+        server_url="tcp://127.0.0.1:5555",
+        context=MagicMock(name="zmq_context"),
         model_name="atom-test-model",
         block_size=64,
         parallel_config=AtomMPParallelConfig(world_size=2, worker_id=1, tp_size=2),

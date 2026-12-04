@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Registration contracts through the real module and request transport."""
+"""Registration contracts through the real module and request transports."""
 
 # Standard
 from collections.abc import Iterator

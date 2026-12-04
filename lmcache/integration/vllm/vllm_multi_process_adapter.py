@@ -123,7 +123,7 @@ class ExtraConfigDefault(enum.Enum):
         obj.default = default
         return obj
 
-    # Timeout (seconds) for blocking server requests: initial
+    # Timeout (seconds) for blocking MQ requests: initial
     # chunk-size query, KV cache registration/unregistration,
     # and other synchronous operations.
     mq_timeout = 300.0
@@ -455,6 +455,52 @@ class ParallelStrategy:
         return max(1, self.vllm_world_size // self.n_servers)
 
 
+def _normalize_adapter_init_args(
+    vllm_block_size: int,
+    parallel_strategy: ParallelStrategy | int,
+    legacy_block_size: int | None,
+    mq_timeout: float,
+) -> tuple[int, ParallelStrategy, float, bool]:
+    """Normalize adapter constructor args from old and new vLLM connectors.
+
+    Args:
+        vllm_block_size: The vLLM block size for the current connector API, or
+            the legacy KV world size when ``parallel_strategy`` is an int.
+        parallel_strategy: The current ``ParallelStrategy`` object, or the
+            legacy KV worker id from older vLLM MP connectors.
+        legacy_block_size: The legacy vLLM block size passed positionally by
+            older vLLM MP connectors.
+        mq_timeout: Timeout in seconds for synchronous message queue requests.
+
+    Returns:
+        A tuple of normalized ``(vllm_block_size, parallel_strategy,
+        mq_timeout, supports_autostart)``. ``supports_autostart`` is ``False``
+        for legacy positional callers because they do not provide the actual
+        vLLM worker rank needed for single-owner auto-start.
+
+    Raises:
+        TypeError: If the connector argument shape is not supported.
+    """
+    if isinstance(parallel_strategy, ParallelStrategy):
+        return vllm_block_size, parallel_strategy, mq_timeout, True
+    if not isinstance(parallel_strategy, int) or legacy_block_size is None:
+        raise TypeError(
+            "parallel_strategy must be ParallelStrategy, or legacy "
+            "(kv_world_size, kv_worker_id, block_size) arguments"
+        )
+
+    kv_world_size = int(vllm_block_size)
+    kv_worker_id = int(parallel_strategy)
+    strategy = ParallelStrategy(
+        vllm_world_size=kv_world_size,
+        vllm_worker_id=kv_worker_id,
+        tp_size=kv_world_size,
+        pp_size=1,
+        n_servers=1,
+    )
+    return int(legacy_block_size), strategy, mq_timeout, False
+
+
 @dataclass
 class LoadStoreOp:
     token_bytes: bytes
@@ -552,9 +598,11 @@ class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
         server_urls: list[str],
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
-        parallel_strategy: ParallelStrategy,
+        parallel_strategy: ParallelStrategy | int,
+        legacy_block_size: int | None = None,
         *,
         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
@@ -565,12 +613,16 @@ class LMCacheMPSchedulerAdapter:
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
+            context: Legacy caller context, ignored by gRPC.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
                 The parallel strategy, which includes `kv_world_size`,
-                `kv_worker_id` and so on.
-            mq_timeout: Timeout in seconds for blocking requests.
+                `kv_worker_id` and so on. Older vLLM
+                connectors pass the KV worker id here.
+            legacy_block_size: The vLLM block size passed positionally by
+                older vLLM connectors.
+            mq_timeout: Timeout in seconds for message queue requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -581,11 +633,24 @@ class LMCacheMPSchedulerAdapter:
                 used to resolve the client effective chunk size.
             enable_kv_events: Subscribe to CPU events on every backing server.
         """
+        (
+            vllm_block_size,
+            parallel_strategy,
+            mq_timeout,
+            _supports_autostart,
+        ) = _normalize_adapter_init_args(
+            vllm_block_size,
+            parallel_strategy,
+            legacy_block_size,
+            mq_timeout,
+        )
         assert len(server_urls) >= 1, "At least one server url required"
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
         self.req_clients: dict[str, RequestClient] = {
-            url: RequestClientFactory.create(url, api_key=request_api_key)
+            url: RequestClientFactory.create(
+                url, context=context, api_key=request_api_key
+            )
             for url in self._server_urls
         }
         self._nonblocking_lookup_status = (
@@ -862,7 +927,7 @@ class LMCacheMPSchedulerAdapter:
         replies in flight. Returns the matched token count once every server
         has reported, or None while the prefetch is in progress.
 
-        A LOOKUP or status RPC that is not answered within ``mq_timeout``
+        A LOOKUP or status RPC that is not answered within the MQ timeout
         marks that server unhealthy and makes this return 0 from then on,
         matching the behaviour of a timed-out synchronous submit.
 
@@ -1271,23 +1336,30 @@ class LMCacheMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
-        parallel_strategy: ParallelStrategy,
+        parallel_strategy: ParallelStrategy | int,
+        legacy_block_size: int | None = None,
         *,
         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
     ):
-        """Initialize the worker adapter.
+        """Initialize the worker adapter for current or legacy vLLM callers.
 
         Args:
             server_url: LMCache multiprocess request server URL.
+            context: Legacy caller context, ignored by gRPC.
             model_name: The model name used for LMCache keys.
-            vllm_block_size: The block size used in vLLM.
-            parallel_strategy: Parallel layout of the vLLM workers.
-            mq_timeout: Timeout in seconds for blocking requests.
+            vllm_block_size: The block size used in vLLM, or legacy KV world
+                size when ``parallel_strategy`` is an int.
+            parallel_strategy: Current ``ParallelStrategy`` metadata, or the
+                legacy KV worker id from older vLLM connectors.
+            legacy_block_size: The vLLM block size passed positionally by
+                older vLLM connectors.
+            mq_timeout: Timeout in seconds for message queue requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -1298,24 +1370,40 @@ class LMCacheMPWorkerAdapter:
                 used to resolve the client effective chunk size.
 
         Raises:
+            TypeError: If the connector argument shape is unsupported.
             ValueError: If enabled auto-start configuration is invalid.
             ConnectionError: If auto-start fails or the MP server handshake fails.
         """
+        (
+            vllm_block_size,
+            parallel_strategy,
+            mq_timeout,
+            supports_autostart,
+        ) = _normalize_adapter_init_args(
+            vllm_block_size,
+            parallel_strategy,
+            legacy_block_size,
+            mq_timeout,
+        )
         self._mp_server_launcher = None
         client_minimum_chunk_size: int | None = None
         if extra_config is not None:
-            if parallel_strategy.vllm_worker_id == 0:
+            # Only connectors that pass the actual vLLM worker rank can elect a
+            # unique local server owner.
+            if supports_autostart and parallel_strategy.vllm_worker_id == 0:
                 # Retain the Popen handle without tying it to adapter shutdown.
                 # vLLM process-tree cleanup may still terminate the child server.
                 self._mp_server_launcher = maybe_start_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
+                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
-            else:
+            elif supports_autostart:
                 wait_for_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
+                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             cfg = _resolve_extra_config(extra_config)
@@ -1341,6 +1429,7 @@ class LMCacheMPWorkerAdapter:
             self._mp_transfer_mode = None
         self.req_client = RequestClientFactory.create(
             server_url,
+            context=context,
             api_key=_connector_request_api_key(extra_config),
         )
         self._mq_timeout = mq_timeout

@@ -457,7 +457,7 @@ def test_adapter_free_lookup_locks_sends_request(
     """LMCacheMPSchedulerAdapter.free_lookup_locks should send a FREE_LOOKUP_LOCKS
     request with the correct key payload and extra ranges."""
     client = make_request_client(chunk_size=256)
-    adapter = make_scheduler_adapter(monkeypatch, {"grpc://test:0": client}, 16)
+    adapter = make_scheduler_adapter(monkeypatch, {"tcp://test:0": client}, 16)
 
     adapter.free_lookup_locks(
         packed_token_ids=pack_token_ids(range(512)),
@@ -485,7 +485,7 @@ def test_adapter_free_lookup_locks_key_matches_lookup(
     """The key created by free_lookup_locks should match the key created by
     maybe_submit_lookup_request (no_worker_id_version, same start/end)."""
     client = make_request_client(chunk_size=256)
-    adapter = make_scheduler_adapter(monkeypatch, {"grpc://test:0": client}, 16)
+    adapter = make_scheduler_adapter(monkeypatch, {"tcp://test:0": client}, 16)
     token_ids = list(range(512))
 
     assert adapter.maybe_submit_lookup_request(

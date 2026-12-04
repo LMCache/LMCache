@@ -191,8 +191,9 @@ is described in detail in :doc:`../mp/sdk`.
        model_name="Qwen/Qwen2.5-0.5B-Instruct",
    )
 
-``model_name`` must match the name the server was started for; a mismatch
-shows up as a lookup that never resolves rather than an error.
+Both ``grpc://`` and ``tcp://`` connect to a gRPC listener. ``model_name`` must match the name the
+server was started for; a mismatch shows up as a lookup that never resolves
+rather than an error.
 
 Engine integrations stay at their existing import paths (``lmcache.integration``
 for vLLM, SGLang and TensorRT-LLM adapters) in both distributions. The engine

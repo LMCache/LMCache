@@ -124,12 +124,13 @@ not from "ordered RPC" machinery.
 
 ## Transport implementations
 
-`RequestClientFactory.create` always creates a gRPC client. Any other scheme
-is rejected with `ValueError`.
+`RequestClientFactory.create` always creates a gRPC client. It accepts the
+`context=` keyword used by ATOM and vLLM's fallback connector and leaves the
+caller responsible for that context.
 
 | Scheme | Implementation |
 |---|---|
-| no scheme, `grpc` | gRPC over TCP. vLLM autostart starts a gRPC listener for both. |
+| no scheme, `grpc`, `tcp` | gRPC over TCP. vLLM autostart starts a gRPC listener for all three. |
 | `grpc+unix` | gRPC over a Unix socket |
 
 The gRPC adapter discovers generated service methods from protobuf descriptors.

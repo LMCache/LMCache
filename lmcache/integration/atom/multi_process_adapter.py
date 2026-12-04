@@ -141,6 +141,7 @@ class AtomMPSchedulerAdapter:
     def __init__(
         self,
         server_url: str,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -152,6 +153,7 @@ class AtomMPSchedulerAdapter:
 
         Args:
             server_url: Multiprocess server request endpoint.
+            context: Legacy caller-owned context. gRPC ignores it.
             model_name: Model identifier used in cache keys.
             block_size: Number of tokens in an ATOM cache block.
             parallel_config: ATOM parallel ranks and world sizes.
@@ -161,7 +163,7 @@ class AtomMPSchedulerAdapter:
         Raises:
             ValueError: If the request endpoint is invalid or unsupported.
         """
-        client = RequestClientFactory.create(server_url)
+        client = RequestClientFactory.create(server_url, context=context)
         self._model_name = model_name
         self._parallel = parallel_config
         self._mq_timeout = mq_timeout
@@ -179,7 +181,7 @@ class AtomMPSchedulerAdapter:
                 client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM scheduler request client after init failure",
+                    "Failed to close ATOM scheduler MQ client after init failure",
                     exc_info=True,
                 )
             raise
@@ -309,9 +311,7 @@ class AtomMPSchedulerAdapter:
         try:
             self._client.close()
         except Exception:
-            logger.warning(
-                "Failed to close ATOM scheduler request client", exc_info=True
-            )
+            logger.warning("Failed to close ATOM scheduler MQ client", exc_info=True)
 
     def _create_key(
         self,
@@ -370,6 +370,7 @@ class AtomMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -383,6 +384,7 @@ class AtomMPWorkerAdapter:
 
         Args:
             server_url: Multiprocess server request endpoint.
+            context: Legacy caller-owned context. gRPC ignores it.
             model_name: Model identifier used in cache keys.
             block_size: Number of tokens in an ATOM cache block.
             parallel_config: ATOM parallel ranks and world sizes.
@@ -394,7 +396,7 @@ class AtomMPWorkerAdapter:
         Raises:
             ValueError: If the request endpoint is invalid or unsupported.
         """
-        client = RequestClientFactory.create(server_url)
+        client = RequestClientFactory.create(server_url, context=context)
         self._model_name = model_name
         self._block_size = block_size
         self._parallel = parallel_config
@@ -416,7 +418,7 @@ class AtomMPWorkerAdapter:
                 client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM worker request client after init failure",
+                    "Failed to close ATOM worker MQ client after init failure",
                     exc_info=True,
                 )
             raise
@@ -642,7 +644,7 @@ class AtomMPWorkerAdapter:
                 self._client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM worker request client during shutdown",
+                    "Failed to close ATOM worker MQ client during shutdown",
                     exc_info=True,
                 )
             finally:

@@ -364,7 +364,7 @@ class TraceCacheEventSink(CacheEventSink):
             ip: The IP the emitter advertises to a coordinator, or empty
                 when it defers to its outbound address (``START`` only).
             http_port: The emitter's HTTP port (``START`` only).
-            mq_port: The emitter's P2P control RPC port, ``0`` when P2P is
+            mq_port: The emitter's message-queue port, ``0`` when P2P is
                 off (``START`` only).
         """
         if phase is TraceLifecyclePhase.START:

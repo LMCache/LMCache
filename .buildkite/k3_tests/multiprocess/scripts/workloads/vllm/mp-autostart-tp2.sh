@@ -48,6 +48,7 @@ KV_TRANSFER_CONFIG="$(
 import json
 import os
 
+# Autostart launches a gRPC listener for both grpc:// and legacy tcp:// addresses.
 extra_config = {
     "lmcache.mp.host": f"{os.environ['LMCACHE_REQUEST_SCHEME']}://localhost",
     "lmcache.mp.port": int(os.environ["LMCACHE_PORT"]),
@@ -130,7 +131,7 @@ import sys
 from lmcache.integration.vllm.mp_server_launcher import is_mp_server_healthy
 
 server_url = f"{os.environ['LMCACHE_REQUEST_SCHEME']}://localhost:{os.environ['LMCACHE_PORT']}"
-if not is_mp_server_healthy(server_url, timeout=5.0):
+if not is_mp_server_healthy(server_url, None, timeout=5.0):
     print(f"FAIL: auto-started MP server is not healthy at {server_url}", file=sys.stderr)
     sys.exit(1)
 print(f"MP server responded to PING at {server_url}")

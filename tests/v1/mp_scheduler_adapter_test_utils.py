@@ -94,6 +94,7 @@ def make_scheduler_adapter(
     monkeypatch.setattr(adapter_module, "HeartbeatThread", _NoopHeartbeatThread)
     return LMCacheMPSchedulerAdapter(
         list(clients),
+        None,
         model_name,
         vllm_block_size,
         ParallelStrategy(

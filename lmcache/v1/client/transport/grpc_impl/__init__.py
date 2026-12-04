@@ -15,18 +15,22 @@ if TYPE_CHECKING:
 def create_request_client(
     server_url: str,
     *,
+    context: object | None = None,
     api_key: str | None = None,
 ) -> RequestClient:
     """Create a generated-stub gRPC request client.
 
     Args:
         server_url: gRPC endpoint selected by the request client factory.
+        context: Ignored. Accepted for compatibility with existing clients.
         api_key: Optional explicit request credential. Environment request-key
             sources are used when omitted.
 
     Returns:
         A method-oriented gRPC request client.
     """
+    del context
+
     # First Party
     from lmcache.v1.client.transport.grpc_impl.client import (
         GrpcMultiprocessClient,

@@ -18,19 +18,23 @@ def create_request_server(
     modules: list[EngineModule],
     mp_config: MPServerConfig,
 ) -> RequestServer:
-    """Create the configured gRPC request server.
+    """Create a configured request server for the selected transport.
 
     Args:
         modules: Ordered business modules composing the cache server.
-        mp_config: Multiprocess server configuration. Accepted request keys
-            are enforced on every request; they also protect the HTTP API.
+        mp_config: Multiprocess server configuration selecting the transport.
+            The server loads the accepted request keys and enforces them on
+            every request; keys also protect the HTTP API.
 
     Returns:
         Configured, but not yet started, request server.
     """
-    # First Party
-    from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
-        build_grpc_request_server,
-    )
+    if mp_config.transport == "grpc":
+        # First Party
+        from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+            build_grpc_request_server,
+        )
 
-    return build_grpc_request_server(modules, mp_config)
+        return build_grpc_request_server(modules, mp_config)
+
+    raise ValueError(f"unsupported request transport {mp_config.transport!r}")
