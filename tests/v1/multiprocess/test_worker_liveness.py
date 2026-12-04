@@ -416,7 +416,10 @@ def test_liveness_target_view_does_not_retain_unowned_modules() -> None:
 
     assert removed_ref() is None
     assert list(targets) == [live]
-    drop_mirrored_instance_state(iter(targets), [1, 2])
+    target_iterator = iter(targets)
+    drop_mirrored_instance_state(target_iterator, [])
+    assert live.dropped == []
+    drop_mirrored_instance_state(target_iterator, [1, 2])
     assert live.dropped == [1, 2]
 
 
