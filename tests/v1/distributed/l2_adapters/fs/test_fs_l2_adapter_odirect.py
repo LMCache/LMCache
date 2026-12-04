@@ -50,6 +50,9 @@ class _Buf:
         self._view = memoryview(self._raw)[start : start + len(data)]
         self._view[:] = data
 
+    def get_size(self) -> int:
+        return len(self._view)
+
     @property
     def byte_array(self) -> memoryview:
         return self._view

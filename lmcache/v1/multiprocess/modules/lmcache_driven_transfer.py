@@ -34,6 +34,7 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
@@ -206,6 +207,7 @@ class ContextEntry:
         event_backend: Cached event backend selected for this context's device.
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
+        worker_set_id: ID shared by workers that can be unregistered together.
     """
 
     cache_context: BaseCacheContext
@@ -216,6 +218,7 @@ class ContextEntry:
     has_liveness_signal: bool = False
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
+    worker_set_id: str | None = None
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -234,6 +237,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "lmcache_driven_transfer"
+    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -245,6 +249,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
         )
+        module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
@@ -398,6 +403,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 entry.has_liveness_signal = True
             return entry is not None
 
+    def list_worker_sets(self) -> list[str]:
+        """Return the worker-set IDs of current registrations."""
+        with self._lock:
+            return sorted(
+                {
+                    entry.worker_set_id
+                    for entry in self._cache_contexts.values()
+                    if entry.worker_set_id
+                }
+            )
+
     def tracked_instance_count(self) -> int:
         """Return the number of currently registered instances."""
         with self._lock:
@@ -524,6 +540,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         engine_group_infos: list[EngineGroupInfo],
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
+        worker_set_id: str | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -544,6 +561,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 whether a profile is present. This does not change event output.
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
+            worker_set_id: Optional opaque lifecycle ID for external set cleanup.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -559,6 +577,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Profile validation precedes context creation, layout registration and
         liveness refresh. Rejection leaves existing registrations untouched.
         """
+        worker_set_id = worker_set_id or None
         chunk_size = self._ctx.default_chunk_size if chunk_size is None else chunk_size
         self._ctx.validate_chunk_size(chunk_size)
         if event_profile is not None:
@@ -586,6 +605,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # is SERIALIZED on the MQ main loop, so it is the sole inserter.
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
+            if existing is not None and existing.worker_set_id != worker_set_id:
+                raise InvalidRequestError(
+                    "worker_set_id cannot change for a registered instance"
+                )
             for registered_id, entry in self._cache_contexts.items():
                 same_context = (entry.model_name, entry.world_size) == (
                     model_name,
@@ -678,6 +701,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 has_liveness_signal=False,
                 event_backend=event_backend,
                 event_profile=event_profile,
+                worker_set_id=worker_set_id,
             )
 
         logger.info(
@@ -688,28 +712,56 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         return event_profile
 
     @request_handler()
-    def unregister_kv_cache(self, instance_id: int) -> None:
-        """Unregister the KV cache tensors for a given GPU instance ID.
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> None:
+        """Remove one instance or every current registration in a worker set.
+
+        For set cleanup, the caller must confirm all workers have stopped.
 
         Args:
-            instance_id: The GPU instance ID (such as PID).
+            instance_id: Individual worker ID, mutually exclusive with the set.
+            worker_set_id: Non-empty opaque execution-unit ID, or None.
+
+        Raises:
+            InvalidRequestError: Unless exactly one valid target is supplied.
         """
+        if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
+            raise InvalidRequestError(
+                "Specify exactly one instance_id or non-empty worker_set_id"
+            )
         with self._lock:
-            popped = [
-                e
-                for e in (self._cache_contexts.pop(instance_id, None),)
-                if e is not None
-            ]
-        if not popped:
+            if instance_id is not None:
+                ids = [instance_id] if instance_id in self._cache_contexts else []
+            else:
+                ids = [
+                    iid
+                    for iid, entry in self._cache_contexts.items()
+                    if entry.worker_set_id == worker_set_id
+                ]
+            entries = [self._cache_contexts.pop(iid) for iid in ids]
+        if not entries and instance_id is not None:
             logger.warning(
                 "No registered GPU context found for instance ID %d", instance_id
             )
             return
 
-        # No scalar binding: `popped` must stay the only reference so
-        # _release_entries' reclaim actually unmaps the IPC segments.
-        self._release_entries(popped)
-        logger.info("Unregistered KV cache for GPU ID %d", instance_id)
+        if worker_set_id is not None and ids:
+            logger.warning(
+                "Unregistering worker set %r. All workers must have stopped",
+                worker_set_id,
+            )
+
+        # Keep the entries only in this list so _release_entries can drop the
+        # last references before reclaiming CUDA IPC memory.
+        self._release_entries(entries)
+        for iid in ids:
+            logger.info("Unregistered KV cache for GPU ID %d", iid)
+        if worker_set_id is not None:
+            drop_mirrored_instance_state(self._liveness_targets, ids)
+            logger.info(
+                "Worker set %r released %d GPU instances", worker_set_id, len(ids)
+            )
 
     @request_handler(
         HandlerType.BLOCKING,
@@ -1489,9 +1541,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         Runs inside a store transaction, on its stream, after the producer
         event was waited on. The objects are temporary when
-        ``key.request_configs`` sets ``lmcache.temporary_unfull_chunk``. An
-        object group whose blocks are all null (no real state), or an object
-        larger than the staging buffer, stores nothing.
+        ``key.request_configs`` sets ``lmcache.temporary_unfull_chunk``.
+        Nothing is stored when the server does not store unfull chunks
+        (:attr:`MPCacheServerContext.stores_unfull_chunks`), when an object
+        group's blocks are all null (no real state), or when an object is
+        larger than the staging buffer.
 
         Args:
             cache_context: The worker's cache context.
@@ -1508,6 +1562,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Raises:
             ValueError: If a kernel group has no block for the unfull chunk.
         """
+        if not self._ctx.stores_unfull_chunks:
+            return {}
         manager = cache_context.kv_layer_groups_manager
         block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
             cache_context, block_ids, key.end % chunk_size
