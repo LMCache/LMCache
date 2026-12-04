@@ -1340,7 +1340,8 @@ class StorageManager:
 
         Every L2 adapter is closed even if another fails. If any adapter
         fails to close, the L1 managers are left open, since that adapter
-        may still access L1 buffers.
+        may still access L1 buffers. Shadow L1s close before the adapters,
+        which ends the leases of every borrowed view.
         The periodic event notifier shuts down after the adapters close.
         """
         self._prefetch_controller.stop()
@@ -1349,6 +1350,12 @@ class StorageManager:
         for controller in self._eviction_controllers:
             controller.stop()
         self._l2_eviction_controller.stop()
+
+        # A shadow L1's views hold leases of borrowing adapters, and such an
+        # adapter cannot close under a live lease: end them first.
+        for manager in self._l1_managers:
+            if manager.get_memory_tags().residency is MemoryResidency.SHADOW:
+                manager.close()
 
         with self._adapters_lock:
             adapters = list(self._l2_adapters.items())
