@@ -28,6 +28,7 @@ from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     check_chunk_hash_key,
+    finish_lookup_read,
 )
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -78,6 +79,59 @@ def _key_chunk_hashes(
     if end is not None:
         num_complete = min(num_complete, end // hasher.chunk_size)
     return hashes[start // hasher.chunk_size : num_complete]
+
+
+def _chunk_major_object_keys(
+    per_group: list[list[ObjectKey]],
+    num_chunks: int,
+) -> list[ObjectKey]:
+    """Flatten per-object-group key rows chunk-major.
+
+    ``ipc_key_to_object_keys`` returns one chunk-ordered row per object group,
+    each holding every object of a chunk before the next chunk. LRU recency
+    follows the touch list's order (its first key ends up most recently used),
+    so a group-major flatten makes eviction drop one whole object group before
+    the next and leaves no complete prefix chunk of a hybrid model. Listing
+    chunk 0 of every group first keeps whole prefix chunks together, the same
+    order the prefetch-completion touch uses.
+
+    Groups can hold different object counts per chunk (a replicated or DCP
+    sharded group stores fewer objects than a per-rank one), so each row is
+    sliced with its own stride rather than an element-wise ``zip``.
+
+    Args:
+        per_group: Key rows, one per object group, as returned by
+            :func:`ipc_key_to_object_keys` for the same chunk hashes.
+        num_chunks: Number of chunks every row was expanded from; must be
+            positive.
+
+    Returns:
+        The keys of chunk 0 of every group, then chunk 1, and so on, keeping
+        the row order within each chunk.
+
+    Raises:
+        ValueError: If ``num_chunks`` is not positive or a row does not hold a
+            whole number of chunks.
+    """
+    if num_chunks <= 0:
+        raise ValueError(
+            f"_chunk_major_object_keys: num_chunks must be positive, got {num_chunks}"
+        )
+    strides: list[int] = []
+    for row in per_group:
+        stride, remainder = divmod(len(row), num_chunks)
+        if remainder:
+            raise ValueError(
+                f"_chunk_major_object_keys: a row of {len(row)} objects does "
+                f"not split into {num_chunks} chunks"
+            )
+        strides.append(stride)
+    return [
+        obj_key
+        for chunk_index in range(num_chunks)
+        for row, stride in zip(per_group, strides, strict=True)
+        for obj_key in row[chunk_index * stride : (chunk_index + 1) * stride]
+    ]
 
 
 def resolve_prefetched_obj_keys(
@@ -228,6 +282,7 @@ class LookupModule(DiscoverableModule):
         self._load_policy = load_policy
         self._prefetch_jobs: dict[str, _PrefetchJob] = {}
         self._prefetch_job_lock = threading.Lock()
+        ctx.session_manager.destroy_listeners.append(self._release_unconsumed_lookup)
         self._setup_metrics()
 
     @property
@@ -246,8 +301,10 @@ class LookupModule(DiscoverableModule):
         }
 
     def close(self) -> None:
-        """Release resources owned by this module (no-op)."""
-        pass
+        """Stop releasing the unconsumed lookups of destroyed sessions."""
+        listeners = self._ctx.session_manager.destroy_listeners
+        if self._release_unconsumed_lookup in listeners:
+            listeners.remove(self._release_unconsumed_lookup)
 
     # -----------------------------------------------------------------
     # Handlers
@@ -265,6 +322,9 @@ class LookupModule(DiscoverableModule):
         and registers the job under ``key.request_id`` for later polling
         via query_prefetch_status. When the KV load policy declines the
         request, no prefetch is submitted and the job reports zero hits.
+
+        Before a prefetch that could load from an L2 adapter, publishes the
+        token bindings of the looked-up chunks for cache-event subscribers.
 
         Args:
             key: Cache key with request_id embedded.
@@ -423,18 +483,19 @@ class LookupModule(DiscoverableModule):
 
         # Keep the covered prefix's recency without locking or prefetching
         # it. After the load policy, so a declined lookup leaves no trace.
+        # Chunk-major, so LRU eviction drops trailing chunks of every group
+        # rather than a whole object group (see _chunk_major_object_keys).
         if start_chunk:
             self._ctx.storage_manager.touch_cached_keys(
-                [
-                    obj_key
-                    for group_keys in ipc_key_to_object_keys(
+                _chunk_major_object_keys(
+                    ipc_key_to_object_keys(
                         key,
                         chunk_hashes[:start_chunk],
                         list(range(attn_desc.num_object_groups)),
                         shard_replication_desc,
-                    )
-                    for obj_key in group_keys
-                ]
+                    ),
+                    start_chunk,
+                )
             )
 
         # Prefetch only [start, end); status offsets hits back to absolute.
@@ -454,6 +515,38 @@ class LookupModule(DiscoverableModule):
                 probe_unfull_chunk=True,
             )
             return
+
+        # The prefetch can commit chunks to L1 that this server's engine never
+        # stored: copies loaded from a shared L2 or a P2P peer. Bind their
+        # tokens first, as STORE does, so the cache events can announce them.
+        # Without an L2 adapter nothing can be loaded.
+        if (
+            self._ctx.event_bus.has_subscribers(EventType.MP_TOKENS)
+            and self._ctx.storage_manager.l2_adapters()
+        ):
+            token_ids = unpack_token_ids(key.token_bytes)
+            token_offsets = [
+                (start_chunk + index) * chunk_size
+                for index in range(len(suffix_hashes))
+            ]
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_TOKENS,
+                    session_id=key.request_id,
+                    metadata={
+                        "chunk_hashes": suffix_hashes,
+                        "token_chunks": [
+                            token_ids[offset : offset + chunk_size]
+                            for offset in token_offsets
+                        ],
+                        "token_offsets": token_offsets,
+                        "parent_hashes": [
+                            chunk_hashes[start_chunk - 1] if start_chunk else None,
+                            *suffix_hashes[:-1],
+                        ],
+                    },
+                )
+            )
 
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
@@ -726,6 +819,7 @@ class LookupModule(DiscoverableModule):
         self,
         key: IPCCacheServerKey,
         chunk_hashes: list[bytes],
+        chunk_size: int | None = None,
     ) -> list[ObjectKey]:
         """Resolve every object key of a request across all object groups.
 
@@ -736,6 +830,8 @@ class LookupModule(DiscoverableModule):
         Args:
             key: The IPC key (model/world/worker, salt).
             chunk_hashes: Chunk hashes to resolve keys for.
+            chunk_size: Effective full chunk size when resolving an
+                unfull chunk; adds it to object identity.
 
         Returns:
             The object keys of all groups and kv ranks for ``chunk_hashes``.
@@ -750,6 +846,7 @@ class LookupModule(DiscoverableModule):
             chunk_hashes,
             list(range(attn_desc.num_object_groups)),
             shard_replication_desc,
+            chunk_size,
         )
         return [obj_key for group_keys in per_group for obj_key in group_keys]
 
@@ -803,7 +900,9 @@ class LookupModule(DiscoverableModule):
                 request_id=key.request_id,
                 requested_tokens=requested_tokens,
                 chunk_size=(
-                    chunk_size if chunk_size is not None else self._ctx.chunk_size
+                    chunk_size
+                    if chunk_size is not None
+                    else self._ctx.default_chunk_size
                 ),
                 num_object_groups=num_object_groups,
                 attn_desc=attn_desc,
@@ -1021,6 +1120,7 @@ class LookupModule(DiscoverableModule):
                 group_layout_descs,
                 attn_desc,
                 shard_replication_desc,
+                chunk_size,
             )
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
@@ -1039,6 +1139,30 @@ class LookupModule(DiscoverableModule):
             if hit:
                 return boundary, num_checked, result
         return 0, len(candidate_boundaries), None
+
+    def _release_unconsumed_lookup(self, session: Session) -> None:
+        """Drop the destroyed session's lookup job if its result was never
+        queried, and release the read locks it retained.
+
+        A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
+        releases it, and releasing here too could strip another reader's lock.
+
+        Raises:
+            ValueError: If locks are handed back but the session has no
+                lookup key to release them with.
+        """
+        with self._prefetch_job_lock:
+            job = self._prefetch_jobs.pop(session.request_id, None)
+        if job is None:
+            return
+        l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+        if not l1_owners:
+            return
+        if session.lookup_ipc_key is None:
+            raise ValueError(f"Session {session.request_id} has no lookup key")
+        finish_lookup_read(
+            self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
+        )
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

@@ -4,6 +4,7 @@ kernel launch gets, and the order of staging and kernels. The engine and
 the kernel are faked, so these run without CUDA."""
 
 # Standard
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -13,11 +14,16 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer import staged
-from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
+from lmcache.v1.multiprocess.object_group_transfer import staged_copy
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    TransferEngine,
+    run_step,
+)
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     resolve_chunk_range,
 )
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
 CHUNK = 16
@@ -52,8 +58,14 @@ def harness(monkeypatch):
 
     ops = MagicMock()
     ops.multi_layer_block_kv_transfer.side_effect = fake_kernel
-    monkeypatch.setattr(staged, "device_ops", ops)
-    monkeypatch.setattr(staged, "stage", fake_stage)
+    monkeypatch.setattr(staged_copy, "device_ops", ops)
+    # A step is staged by its engine, through the engine's context.
+    monkeypatch.setattr(
+        NvmeDmaEngine,
+        "stage",
+        lambda self, *args: fake_stage(TransferEngine.NVME_DMA, *args),
+    )
+    attach_dma_contexts(cc)
     return cc, log
 
 
@@ -67,7 +79,7 @@ def _objects(count: int) -> list[MemoryObj | None]:
 
 
 def _run(cc, objs, direction, skip_first_n_tokens=0, chunk_range=None) -> None:
-    staged.run_staged_loop(
+    staged_copy.run_staged_loop(
         cc,
         [torch.arange(len(objs) * BLOCKS_PER_CHUNK)],
         objs,
@@ -75,7 +87,7 @@ def _run(cc, objs, direction, skip_first_n_tokens=0, chunk_range=None) -> None:
         SLOTS,
         skip_first_n_tokens,
         direction,
-        engine=TransferEngine.NVME_DMA,
+        run_step=partial(run_step, TransferEngine.NVME_DMA, cc),
         chunk_range=chunk_range,
     )
 

@@ -70,7 +70,9 @@ def test_transfer_result_default_succeeded_masks_are_independent():
     a = TransferChannelTransferResult(finished=False)
     b = TransferChannelTransferResult(finished=False)
     a.succeeded_mask.append(True)
+    a.undrained_mask.append(True)
     assert b.succeeded_mask == []
+    assert b.undrained_mask == []
 
 
 # =========================================================

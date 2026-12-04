@@ -166,3 +166,7 @@ This orders calls issued through this adapter. It does not add attempt IDs to
 the wire or make arbitrary out-of-order server handler calls safe. Other
 clients must enforce the same ordering before reusing a live request ID, and
 request IDs must not be reused after END while old handlers remain in flight.
+
+When the server removes a session on END_SESSION or TTL expiry, it abandons
+an unconsumed lookup through `StorageManager.abandon_prefetch_task`. A result
+already queried by the client follows the server's read-lock lifetime rules.
