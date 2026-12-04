@@ -518,6 +518,14 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        The range must fit within the device, and offset and size must be
        multiples of the device alignment.
        ``--l1-manager`` key: ``offset_gb``.
+   * - ``--cxl-pool-id``
+     - ``""``
+     - Experimental. Name of the shared CXL pool ``--l1-devdax-path`` belongs
+       to. The slab at ``--l1-devdax-offset-gb`` then starts with one
+       ``--l1-align-bytes`` identity header before the ``--l1-size-gb``
+       payload, so two servers' offsets must be at least size plus alignment
+       apart. Needs ``--l1-align-bytes`` to be a multiple of the device
+       alignment (2097152 for a 2 MiB device).
    * - ``--l1-mlock``
      - ``False``
      - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate

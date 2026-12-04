@@ -304,6 +304,46 @@ the last cached entry is deleted. It accepts real `/dev/dax` devices via
 - Runtime reconfigure maps and unmaps already-provisioned Device-DAX devices;
   it does not perform kernel-level CXL/DAX namespace reconfiguration.
 
+## Shared CXL Slab Identity
+
+With `cxl_pool_id` set (`--cxl-pool-id`), the primary arena is a slab of a
+pool that other hosts map too. Peers borrow its objects in place, so they need
+to know whether the slab they mapped still belongs to the owner that
+advertised it. The check reads the mapped bytes, so it needs no message and no
+change to the transfer-channel address.
+
+```text
+devdax_offset                devdax_offset + align_bytes
+|<------- header ----------->|<------------- payload: size bytes ----------->|
+| sha256(descriptor) | unused| objects, addressed by payload-relative offset |
+```
+
+- `CxlArenaDescriptor(pool_id, offset, size, alignment, session_id)`, next to
+  the allocator, names the
+  slab. `session_id` is new on every open, so a restarted owner is a new slab.
+- The owner writes the descriptor's fingerprint into the header when it maps
+  the slab and zeroes it when it closes.
+- `DevDaxL1Manager.get_cxl_offset(obj)` returns where an object starts in the
+  payload; None for an object in a runtime-added arena, which peers cannot map.
+  A peer gets the descriptor once, when it discovers the owner, and the offset
+  with each lookup hit.
+- `CxlPeerMapping(device_path, descriptor)` is the reader's side: it maps and
+  GPU-registers a peer's slab, refuses a header that does not match, and
+  `is_current()` re-checks the header so views stop being trusted when the
+  owner restarts or closes.
+
+```python
+owner = DevDaxMemoryAllocator(size, "/dev/dax0.0", align_bytes=2 << 20,
+                              pool_id="pool", offset=0)
+peer = CxlPeerMapping("/dev/dax0.0", owner.cxl_arena)   # on another host
+view = peer.view(offset, size)    # offset from get_cxl_offset; no copy
+```
+
+The header is one `align_bytes` long so the payload stays on the device
+alignment: use `--l1-align-bytes 2097152` on a 2 MiB Device-DAX device, and
+leave `size + align_bytes` between the offsets of two slabs. The option exists
+only in the legacy `--l1-*` form.
+
 ## Shared Region Mapping
 
 `SharedDevDaxRegion` (`memory_manager/shared_devdax_region.py`) is a standalone

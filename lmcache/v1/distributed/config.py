@@ -282,6 +282,10 @@ class L1MemoryManagerConfig:
     """ Optional Device-DAX path to use as the L1 backing arena; the whole
     pool then lives on the device. """
 
+    cxl_pool_id: str = ""
+    """Shared-pool identity. When set, the slab at devdax_offset_in_bytes
+    starts with one align_bytes identity header before the payload."""
+
     devdax_offset_in_bytes: int = 0
     """ Page-aligned byte offset into ``devdax_path`` where the L1 mapping
     starts. Lets several servers share one device with disjoint ranges. """
@@ -290,6 +294,16 @@ class L1MemoryManagerConfig:
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm only). """
 
     def __post_init__(self):
+        if self.cxl_pool_id:
+            if self.align_bytes < 4096 or self.align_bytes & (self.align_bytes - 1):
+                raise ValueError("CXL alignment must be a power of two >= 4096")
+            if not self.devdax_path:
+                raise ValueError("cxl-pool-id requires l1-devdax-path")
+            if self.devdax_offset_in_bytes % self.align_bytes:
+                raise ValueError(
+                    "cxl-pool-id requires l1-devdax-offset to be a multiple of "
+                    "l1-align-bytes"
+                )
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
 
         if self.devdax_path is not None:
@@ -1011,6 +1025,15 @@ def add_storage_manager_args(
         ),
     )
 
+    memory_group.add_argument(
+        "--cxl-pool-id",
+        default="",
+        help=(
+            "Shared CXL pool identity. The slab at --l1-devdax-offset-gb then "
+            "starts with one alignment-sized identity header."
+        ),
+    )
+
     # GDS L1 tier (optional, opt-in via --gds-l1-path)
     gds_group = parser.add_argument_group(
         "GDS L1 tier",
@@ -1284,6 +1307,7 @@ def parse_args_to_config(
             devdax_path=args.l1_devdax_path,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
+            cxl_pool_id=args.cxl_pool_id,
         )
     else:
         memory_config = L1MemoryManagerConfig(
@@ -1296,6 +1320,7 @@ def parse_args_to_config(
             devdax_path=args.l1_devdax_path,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
+            cxl_pool_id=args.cxl_pool_id,
         )
 
     gds_l1_config: GdsL1Config | None = None
