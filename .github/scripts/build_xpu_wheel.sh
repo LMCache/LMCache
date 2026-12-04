@@ -62,13 +62,14 @@ if [[ "$INSTALLED_TORCH" != "$REQUESTED_TORCH" ]]; then
 fi
 
 "$PY" -m pip install --no-cache-dir \
-    ninja "setuptools>=77.0.3,<81.0.0" setuptools_scm grpcio==1.78.0 grpcio-tools==1.78.0 wheel pybind11 auditwheel patchelf
+    ninja "setuptools>=77.0.3,<81.0.0" setuptools_scm "setuptools-rust>=1.11,<2" grpcio==1.78.0 grpcio-tools==1.78.0 wheel pybind11 auditwheel patchelf
 "$PY" -c 'import torch; print("BUILD TORCH:", torch.__version__, "xpu:", hasattr(torch, "xpu"), "cxx11abi:", torch._C._GLIBCXX_USE_CXX11_ABI)'
 
 cd /work/LMCache
 rm -rf build dist dist_xpu
 
 export BUILD_WITH_SYCL=1
+. tools/ensure_rust.sh
 "$PY" setup.py bdist_wheel --dist-dir=dist_xpu
 
 # Repair: exclude torch and oneAPI/SYCL runtime libs so the wheel binds to the

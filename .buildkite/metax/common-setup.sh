@@ -72,6 +72,8 @@ uv pip install -r requirements/maca_core.txt \
 uv pip install "mcpy==3.5.3.3" "triton==3.6.0+metax3.8.2.2" \
     --index-url https://repos.metax-tech.com/r/maca-pypi/simple
 
+. tools/ensure_rust.sh
+uv pip install -r requirements/build.txt
 BUILD_WITH_MACA=1 uv pip install -e . --no-build-isolation
 uv pip freeze
 

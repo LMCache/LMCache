@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Source this from the repository root before building LMCache.
+if [ ! -f rust/core/Cargo.toml ]; then
+    return 0
+fi
+
+lmcache_rust_minimum=$(sed -n 's/^rust-version = "\([0-9.]*\)".*/\1/p' rust/core/Cargo.toml)
+if [ -z "$lmcache_rust_minimum" ]; then
+    echo "Cannot determine the minimum Rust version from rust/core/Cargo.toml" >&2
+    return 1
+fi
+
+lmcache_rust_supported() {
+    for lmcache_rust_tool in cargo "${RUSTC-rustc}"; do
+        lmcache_rust_version=$("$lmcache_rust_tool" --version 2>/dev/null) || return 1
+        printf '%s\n' "$lmcache_rust_version" | awk -v minimum="$lmcache_rust_minimum" '
+            NR == 1 {
+                if ($2 !~ /^[0-9]+\.[0-9]+\.[0-9]+/) exit 1
+                split($2, actual, ".")
+                split(minimum, required, ".")
+                for (i = 1; i <= 3; i++) {
+                    if (actual[i]+0 > required[i]+0) exit 0
+                    if (actual[i]+0 < required[i]+0) exit 1
+                }
+            }
+            END { if (NR == 0) exit 1 }
+        ' || return 1
+    done
+}
+
+if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
+    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
+if ! lmcache_rust_supported; then
+    if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]; then
+        (
+            installer=$(curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs) &&
+                printf '%s\n' "$installer" | sh -s -- -y --quiet --profile minimal --no-modify-path --default-toolchain none
+        ) || return 1
+    fi
+    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+    export RUSTUP_TOOLCHAIN=stable
+    if ! lmcache_rust_supported; then
+        rustup toolchain install stable --profile minimal || return 1
+        if ! lmcache_rust_supported; then
+            printf 'Cargo and the selected Rust compiler (%s) must both report version %s or newer\n' \
+                "${RUSTC-rustc}" "$lmcache_rust_minimum" >&2
+            return 1
+        fi
+    fi
+fi
+unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version
+unset -f lmcache_rust_supported
