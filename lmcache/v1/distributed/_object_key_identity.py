@@ -93,7 +93,7 @@ class ObjectKeyIdentity:
             self.__dict__.update(attrs)
         for name, value in slots.items():
             object.__setattr__(self, name, value)
-        if hasattr(self, "tags"):
+        if type(self) is ObjectKeyIdentity and hasattr(self, "tags"):
             object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
         self.__dict__["_identity_initialized"] = True
 

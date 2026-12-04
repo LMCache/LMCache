@@ -2,6 +2,7 @@
 """Typed object identities preserve the existing construction contracts."""
 
 # Standard
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, dataclass, replace
 from types import ModuleType
@@ -130,6 +131,21 @@ def test_pickled_identity_subclass_keeps_type_and_state() -> None:
     assert isinstance(recovered.tags, FrozenDict)
     with pytest.raises(TypeError, match="immutable"):
         recovered.tags["tenant"] = "b"
+
+
+class _IdentityWithDefaultTags(ObjectKeyIdentity):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        object.__setattr__(self, "tags", defaultdict(str, self.tags))
+
+
+def test_pickled_identity_subclass_preserves_default_tag_factory() -> None:
+    identity = _IdentityWithDefaultTags(b"chunk", 7, "model", tags={"tenant": "a"})
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _IdentityWithDefaultTags
+    assert isinstance(recovered.tags, defaultdict)
+    assert recovered.tags == {"tenant": "a"}
+    assert recovered.tags.default_factory is str
 
 
 def test_existing_field_validation_is_preserved() -> None:
