@@ -166,10 +166,8 @@ verify_cache_service() {
     export OUT_B="$OUT_DIR/${phase}_hit.txt"
     export MAX_TOKENS=8
     # A unique prefix prevents a previous workload from supplying the cold run.
-    printf '%s %s\n' "$BUILD_ID" "$phase" > "$PROMPT_FILE"
-    local body="$OUT_DIR/prompt_body.txt"
-    l1_round_trip_build_prompt "$body" "$phase" 4 || return 1
-    cat "$body" >> "$PROMPT_FILE"
+    l1_round_trip_build_prompt "$PROMPT_FILE" "$phase" 4 "${CHUNK_SIZE:-}" \
+        "$BUILD_ID $phase" || return 1
     l1_round_trip_verify_cache_service "$phase" || return 1
 }
 
@@ -211,9 +209,8 @@ wait_for_registrations recover || exit 1
 # Wait for a real store, clearing local KV so fallback cannot hide readiness.
 deadline=$((SECONDS + RECOVER_TIMEOUT))
 PROMPT_FILE="$OUT_DIR/recovery_probe.txt"
-printf '%s recovery probe\n' "$BUILD_ID" > "$PROMPT_FILE"
-l1_round_trip_build_prompt "$OUT_DIR/probe_body.txt" recovery 4 || exit 1
-cat "$OUT_DIR/probe_body.txt" >> "$PROMPT_FILE"
+l1_round_trip_build_prompt "$PROMPT_FILE" recovery 4 "${CHUNK_SIZE:-}" \
+    "$BUILD_ID recovery probe" || exit 1
 MAX_TOKENS=8
 writes_before=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total) || exit 1
 while :; do

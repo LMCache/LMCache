@@ -7,10 +7,13 @@ l1_round_trip_build_prompt() {
     local prompt_file="$1"
     local prompt_suffix="$2"
 
-    python3 - "$prompt_file" "$prompt_suffix" "${3:-80}" <<'PYEOF' || return 1
+    python3 - "$prompt_file" "$prompt_suffix" "${3:-80}" "${4:-}" "${5:-}" \
+        "${ENGINE_PORT:-}" "${MODEL:-}" <<'PYEOF' || return 1
+import json
 import sys
+import urllib.request
 
-prompt_file, prompt_suffix, repetitions = sys.argv[1:4]
+prompt_file, prompt_suffix, repetitions, chunk_size, prefix, port, model = sys.argv[1:]
 paragraph = (
     "The poll() system call waits for one of a set of file descriptors to "
     "become ready to perform I/O. The set of file descriptors to be monitored "
@@ -21,9 +24,46 @@ paragraph = (
     "block until either a file descriptor becomes ready, the call is "
     "interrupted by a signal handler, or the timeout expires. "
 )
+prefix = prefix + "\n" if prefix else ""
+body = paragraph * int(repetitions)
+
+if chunk_size:
+    chunk_size = int(chunk_size)
+    if chunk_size <= 0:
+        raise SystemExit("CHUNK_SIZE must be positive")
+
+    def token_count(body):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/tokenize",
+            data=json.dumps({"model": model, "prompt": prefix + body + prompt_suffix}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)["count"]
+
+    # Leave one trailing token beyond the full cacheable chunk.
+    minimum = chunk_size + 1
+    count = token_count(body)
+    if count < minimum:
+        low = len(body)
+        while count < minimum:
+            body += body
+            next_count = token_count(body)
+            if next_count <= count:
+                raise SystemExit("Tokenizer stopped reporting growth before a full chunk")
+            count = next_count
+        # Trim the expanded body to leave room in the engine context.
+        high = len(body)
+        while high - low > 1:
+            middle = (low + high) // 2
+            if token_count(body[:middle]) >= minimum:
+                high = middle
+            else:
+                low = middle
+        body = body[:high]
+
 with open(prompt_file, "w", encoding="utf-8") as output:
-    output.write(paragraph * int(repetitions))
-    output.write(prompt_suffix)
+    output.write(prefix + body + prompt_suffix)
 PYEOF
     echo "Prompt built ($(wc -w < "$prompt_file") words)."
     echo ""
