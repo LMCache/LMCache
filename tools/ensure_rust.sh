@@ -12,7 +12,7 @@ if [ -z "$lmcache_rust_minimum" ]; then
 fi
 
 lmcache_rust_supported() {
-    for lmcache_rust_tool in cargo "${RUSTC-${CARGO_BUILD_RUSTC-rustc}}"; do
+    for lmcache_rust_tool in "${CARGO:-cargo}" "${RUSTC-${CARGO_BUILD_RUSTC-rustc}}"; do
         lmcache_rust_version=$("$lmcache_rust_tool" --version 2>/dev/null) || return 1
         printf '%s\n' "$lmcache_rust_version" | awk -v minimum="$lmcache_rust_minimum" '
             NR == 1 {
@@ -45,6 +45,7 @@ if ! lmcache_rust_supported; then
     if ! lmcache_stable_rustc=$(rustup which --toolchain stable rustc 2>/dev/null) ||
         ! lmcache_stable_cargo=$(rustup which --toolchain stable cargo 2>/dev/null) || ! (
         PATH="${lmcache_stable_cargo%/*}:$PATH"
+        CARGO="$lmcache_stable_cargo"
         RUSTC="$lmcache_stable_rustc"
         lmcache_rust_supported
     ); then
@@ -53,6 +54,7 @@ if ! lmcache_rust_supported; then
         lmcache_stable_cargo=$(rustup which --toolchain stable cargo) || return 1
     fi
     export PATH="${lmcache_stable_cargo%/*}:$PATH"
+    export CARGO="$lmcache_stable_cargo"
     export RUSTC="$lmcache_stable_rustc"
     if ! lmcache_rust_supported; then
         printf 'Cargo and the selected Rust compiler (%s) must both report version %s or newer\n' \
