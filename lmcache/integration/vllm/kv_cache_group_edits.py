@@ -65,6 +65,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
 )
+from lmcache.v1.common.kv_format.detectors.vllm import resolve_vllm_kv_layout
 from lmcache.v1.common.kv_format.types import KV_LAYOUT_NAMES
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints
@@ -227,17 +228,27 @@ def _synthetic_attention_page_view(
     num_blocks: int,
     block_size: int,
     page_size_bytes: int,
+    layout_hints: LayoutHints,
 ) -> torch.Tensor:
-    """Re-view ``base`` as one opaque logical page per block.
+    """Re-view base as one opaque logical page per block.
 
-    The result is ``(num_blocks, 2, block_size, 1, head_size)`` in ``base``'s
-    dtype, starting at ``base``'s storage offset. Axis 1 holds two equal byte
-    slabs of the page, not semantic K and V. A list of these tensors detects
-    as ``NL_X_NB_TWO_BS_NH_HS`` (format 2).
+    The result is in base's dtype, starts at base's storage offset and steps
+    one page per block. Its shape follows the resolved kv_layout hint, so the
+    vLLM detector reads block_size and the single head from the right axes:
+
+    - NHD / BLNHC: (num_blocks, 2, block_size, 1, head_size), format
+      NL_X_NB_TWO_BS_NH_HS.
+    - HND / BLHNC: (num_blocks, 2, 1, block_size, head_size), format
+      NL_X_NB_TWO_NH_BS_HS.
+
+    With one head both orders address the same bytes. Axis 1 holds two equal
+    byte slabs of the page, not semantic K and V.
 
     Raises:
-        ValueError: If the page does not factor into the synthetic shape.
+        ValueError: If the page does not factor into the synthetic shape, or
+            the kv_layout hint is not supported.
     """
+    kv_layout = resolve_vllm_kv_layout(layout_hints)
     elems_per_page = page_size_bytes // base.element_size()
     num_heads, head_size = _synthetic_attention_shape(elems_per_page, block_size)
     flat = base.as_strided(
@@ -245,7 +256,9 @@ def _synthetic_attention_page_view(
         (elems_per_page, 1),
         storage_offset=int(base.storage_offset()),
     )
-    return flat.reshape(num_blocks, 2, block_size, num_heads, head_size)
+    if kv_layout in ("HND", "BLHNC"):
+        return flat.view(num_blocks, 2, num_heads, block_size, head_size)
+    return flat.view(num_blocks, 2, block_size, num_heads, head_size)
 
 
 class KVCacheGroupEdit(ABC):
@@ -305,7 +318,8 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
     window == block_size: only the last matched block is ever consumed. The
     edit reinterprets the page buffer as one
     ``[#blocks, 2, block_size, 1, head_size]`` tensor in the conv state's
-    dtype, with ``head_size`` derived to fill the page exactly.
+    dtype, with ``head_size`` derived to fill the page exactly. Under an HND
+    or BLHNC hint the block_size and head axes swap.
 
     The view's dims are addressing metadata only; the bytes are opaque
     (conv | ssm | pad, not K/V), so content-aware processing does not apply.
@@ -333,7 +347,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
         # vLLM lays out one padded page per block as (conv | ssm | pad). The
         # conv state's leading dim is the block count and its per-block stride
@@ -357,6 +371,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
             int(conv_state.shape[0]),
             int(spec.block_size),
             int(spec.page_size_bytes),
+            layout_hints,
         )
 
 
@@ -477,6 +492,8 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
 
         ``[#blocks / 17, 2, 544, 1, head_size']``
 
+    (NHD order; under an HND or BLHNC hint the 544 and 1 axes swap.)
+
     Backends advertising ``MultipleOf(16)`` (FlashAttention) page at the
     logical size directly and never need the edit.
 
@@ -519,27 +536,26 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
-        """Re-view ``kv_cache`` at logical-block granularity.
+        """Re-view kv_cache at logical-block granularity.
 
-        The tensor is kernel-paged, either as ``(num_kernel_pages, 2,
-        kernel_block_size, num_kv_heads, head_size)`` (vLLM <= 0.25.x) or as
-        ``(num_kernel_pages, num_kv_heads, kernel_block_size, 2 * head_size)``
-        (vLLM >= 0.26.0); the result is ``(num_logical_blocks, 2,
-        spec.block_size, num_heads, head_size)`` over the same storage.
+        The tensor is kernel-paged, either as (num_kernel_pages, 2,
+        kernel_block_size, num_kv_heads, head_size) (vLLM <= 0.25.x) or as
+        (num_kernel_pages, num_kv_heads, kernel_block_size, 2 * head_size)
+        (vLLM >= 0.26.0). The result is one opaque logical page per block over
+        the same storage, shaped for the kv_layout hint (see
+        _synthetic_attention_page_view).
 
-        A rank-4 tensor is re-viewed in memory order, since vLLM registers it
-        as a permute view of the backend's physical layout. A rank-5 tensor
-        must already be contiguous in logical order.
+        Both ranks are re-viewed in memory order, since vLLM registers them as
+        a permute view of the backend's physical layout.
 
         Raises:
             ValueError: If the layout is not a recognized kernel-paged shape,
                 the sizes do not divide evenly, the pages are not contiguous
-                (in memory order for rank 4, logical order for rank 5), or the
-                kernel pages of one logical block do not tile its page bytes
-                exactly (which would indicate an undeclared packed layout that
-                must not be edited).
+                in memory order, the kernel pages of one logical block do not
+                tile its page bytes exactly (an undeclared packed layout that
+                must not be edited), or the kv_layout hint is not supported.
         """
         if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim not in (5, 4):
             got = (
@@ -578,44 +594,30 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                 f"{ratio} kernel pages ({kernel_page_bytes * ratio} bytes) do "
                 f"not tile the logical page ({spec.page_size_bytes} bytes)"
             )
-        if kv_cache.ndim == 4:
-            # vLLM registers the rank-4 tensor as a permute view of the
-            # backend's physical layout (get_kv_cache_stride_order), so it need
-            # not be contiguous. Pages only tile by byte range in memory order:
-            # re-view dims outermost-first by stride (a no-op if contiguous).
-            ordered = attempt_permute_to_contiguous_view(kv_cache)
-            if not isinstance(ordered, torch.Tensor) or not ordered.is_contiguous():
-                raise ValueError(
-                    "kernel-paged attention KV tensor must be contiguous in "
-                    "memory order to re-view as logical pages (shape "
-                    f"{tuple(kv_cache.shape)}, strides {tuple(kv_cache.stride())})"
-                )
-            if ordered.shape[0] != num_kernel_pages:
-                raise ValueError(
-                    f"expected a num-blocks-first KV cache layout; outermost "
-                    f"memory dim is {ordered.shape[0]}, not the kernel page "
-                    f"count {num_kernel_pages}"
-                )
-        else:
-            # Rank 5 deliberately keeps the stricter logical-order guard.
-            # Extending the rank-4 memory-order normalization to rank 5 would
-            # let a permuted tensor (vLLM <= 0.25.x under HND) re-view
-            # successfully and then be misread downstream: the edited view is
-            # NHD-shaped, so the HND detector branch reads its block size from
-            # the synthetic ``num_heads`` axis and resolves 1. Failing loudly
-            # here is strictly better than that silent corruption.
-            ordered = kv_cache
-            if not ordered.is_contiguous():
-                raise ValueError(
-                    "kernel-paged attention KV tensor must be contiguous to "
-                    "re-view as logical pages"
-                )
+        # vLLM registers the tensor as a permute view of the backend's physical
+        # layout (get_kv_cache_stride_order), e.g. rank 5 under HND on <= 0.25.x.
+        # Pages only tile by byte range in memory order, so re-view dims
+        # outermost-first by stride (a no-op if contiguous).
+        ordered = attempt_permute_to_contiguous_view(kv_cache)
+        if not isinstance(ordered, torch.Tensor) or not ordered.is_contiguous():
+            raise ValueError(
+                "kernel-paged attention KV tensor must be contiguous in "
+                "memory order to re-view as logical pages (shape "
+                f"{tuple(kv_cache.shape)}, strides {tuple(kv_cache.stride())})"
+            )
+        if ordered.shape[0] != num_kernel_pages:
+            raise ValueError(
+                f"expected a num-blocks-first KV cache layout; outermost "
+                f"memory dim is {ordered.shape[0]}, not the kernel page "
+                f"count {num_kernel_pages}"
+            )
 
         return _synthetic_attention_page_view(
             ordered,
             num_kernel_pages // ratio,
             logical_block_size,
             int(spec.page_size_bytes),
+            layout_hints,
         )
 
 
@@ -971,7 +973,8 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
 
     That is the same opaque rank-5 page produced by
     :class:`_SubpagedAttentionViewEdit`, so registration detects
-    ``NL_X_NB_TWO_BS_NH_HS`` (format 2). Axis 1 is the first and second half
+    ``NL_X_NB_TWO_BS_NH_HS`` (format 2), or NL_X_NB_TWO_NH_BS_HS under an
+    HND or BLHNC hint. Axis 1 is the first and second half
     of each logical page, not semantic K and V. Separate dense K-only and
     V-only views at the scheduler block size are not possible without a copy.
 
@@ -1004,7 +1007,7 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
         """Re-view interleaved kernel pages at logical-block granularity.
 
@@ -1045,6 +1048,7 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
             num_kernel_pages // ratio,
             logical_block_size,
             page_size_bytes,
+            layout_hints,
         )
 
 
