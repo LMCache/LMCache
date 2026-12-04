@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import cache
+from itertools import groupby
 from typing import Any
 import ctypes
 import select
@@ -203,9 +204,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Pending delete events for synchronous delete() calls
         self._pending_delete_events: dict[L2TaskId, threading.Event] = {}
 
-        # Legacy connectors use these sizes for delete accounting. Connectors
-        # with ordered callbacks use them for listener replay.
+        # Legacy connectors use these sizes for delete accounting.
         self._key_sizes: dict[ObjectKey, int] = {}
+        # Native replay keeps each live key's size and store batch in event order.
+        self._native_inventory: dict[ObjectKey, tuple[int, object]] = {}
         self._prepare_request = self._prepare_legacy_request
         self._native_unlock = self._native_status = None
         self._notification_lock: AbstractContextManager[object] = nullcontext()
@@ -215,7 +217,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._drain_args: tuple[Any, ...] = ()
         if callable(getattr(type(native_client), "inventory", None)):
             self._max_capacity_bytes, keys, sizes = native_client.inventory()
-            self._key_sizes.update(zip(keys, sizes, strict=True))
+            self._remember_native_store_batch(keys, sizes)
             self._record_stored_bytes(keys, sizes)
             # Native store and delete callbacks dispatch while draining under this lock.
             self._notification_lock = threading.RLock()
@@ -431,12 +433,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         registration = object()
         pending: list[Callable[[L2AdapterListener], None]] = []
         with self._notification_lock:
-            keys = list(self._key_sizes)
-            sizes = list(self._key_sizes.values())
+            inventory = list(self._native_inventory.items())
             self._replay_notifications[registration] = pending
 
         try:
-            if keys:
+            for _, entries in groupby(inventory, key=lambda entry: entry[1][1]):
+                keys: list[ObjectKey] = []
+                sizes: list[int] = []
+                for key, (size, _) in entries:
+                    keys.append(key)
+                    sizes.append(size)
                 try:
                     listener.on_l2_keys_stored(keys, sizes)
                 except Exception:
@@ -526,16 +532,24 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Internal helpers
     # ---------------------------------------------------------------
 
+    def _remember_native_store_batch(
+        self, keys: list[ObjectKey], sizes: list[int]
+    ) -> None:
+        batch = object()
+        for key, size in zip(keys, sizes, strict=True):
+            self._native_inventory.pop(key, None)
+            self._native_inventory[key] = (size, batch)
+
     # Native callbacks run under _notification_lock, which also guards replay.
     def _on_native_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
-        self._key_sizes.update(zip(keys, sizes, strict=True))
+        self._remember_native_store_batch(keys, sizes)
         self._notify_keys_stored(keys, sizes)
 
     def _on_native_keys_deleted(
         self, keys: list[ObjectKey], sizes: list[int], capacity_bytes: int | None = None
     ) -> None:
         for key in keys:
-            self._key_sizes.pop(key, None)
+            self._native_inventory.pop(key, None)
         self._notify_keys_deleted(keys, sizes, capacity_bytes)
 
     def _prepare_legacy_request(
