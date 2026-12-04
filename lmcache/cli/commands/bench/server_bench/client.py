@@ -832,6 +832,7 @@ class ServerBenchClient:
         self._req_client = RequestClientFactory.create(
             config.rpc_url,
             context=self._zmq_context,
+            api_key=config.api_key,
         )
 
         self._chunk_size = _get_chunk_size(self._req_client)
