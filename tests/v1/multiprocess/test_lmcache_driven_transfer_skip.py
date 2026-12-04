@@ -11,13 +11,17 @@
 # Standard
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, call
+from unittest.mock import ANY, MagicMock, call
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
+from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.distributed.api import RowSegment
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -441,6 +445,102 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
         call(cache_context.cupy_stream, "finish_read_by_owner", completion),
     ]
     module.context.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def _retrieve_with_read_plan(
+    monkeypatch: pytest.MonkeyPatch, missing: set[str]
+) -> tuple[
+    bool, LMCacheDrivenTransferModule, list, list, dict[str, MagicMock], MagicMock
+]:
+    """Retrieve two chunks whose second the lookup read from objects ``s0``
+    and ``s1`` (one span each); ``missing`` keys are not readable.
+
+    Returns:
+        Whether it succeeded, the module, its reads and transfers, the
+        objects by key, and the stream-callback mock.
+    """
+    module, reads, transfers = _make_module(monkeypatch, 2, [-1])
+    layout = MemoryLayoutDesc([torch.Size((2, 1, 4, 8))], [torch.bfloat16])
+    monkeypatch.setattr(mod, "get_layout_desc", lambda *a, **kw: layout)
+    spans = (RowSpan(0, 0, 8),), (RowSpan(0, 8, 8),)
+    # Keys are plain strings in this double.
+    module.context.get_read_plan.return_value = {
+        "g0c1": (
+            RowSegment(cast(Any, "s0"), spans[0]),
+            RowSegment(cast(Any, "s1"), spans[1]),
+        ),
+    }
+    owners = {"g0c0": 1, "s0": 1, "s1": 1}
+    module.context.get_read_owners.return_value = owners
+    objs = {k: MagicMock(get_size=MagicMock(return_value=10)) for k in owners}
+
+    def read(keys: list[str], l1_owners: dict | None = None) -> tuple[list, list]:
+        reads.append(list(keys))
+        found = [k for k in keys if k not in missing]
+        return found, [objs[k] for k in found]
+
+    module.context.storage_manager.unsafe_read = MagicMock(side_effect=read)
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    _, ok = module.retrieve(
+        SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        ),
+        1,
+        [[1, 2]],
+        b"producer",
+    )
+    return ok, module, reads, transfers, objs, callback
+
+
+def test_retrieve_reads_a_planned_chunk_from_its_source_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk with a read-plan entry is read as its source objects and
+    staged as one assembled chunk of them, and the retrieve releases one
+    lock per source read instead of the chunk's own key."""
+    ok, module, reads, transfers, objs, _ = _retrieve_with_read_plan(
+        monkeypatch, missing=set()
+    )
+
+    assert ok
+    assert reads == [["g0c0", "s0", "s1"]]
+    [(_group, staged)] = transfers
+    assert staged[0] is objs["g0c0"]
+    assert isinstance(staged[1], AssembledChunk)
+    assert [obj for obj, _ in staged[1].parts] == [objs["s0"], objs["s1"]]
+    assert [spans for _, spans in staged[1].parts] == [
+        (RowSpan(0, 0, 8),),
+        (RowSpan(0, 8, 8),),
+    ]
+    sm = cast(MagicMock, module.context.storage_manager)
+    sm.prepare_read_completion.assert_called_once_with(
+        ["g0c0", "s0", "s1"], {"g0c0": 1, "s0": 1, "s1": 1}
+    )
+
+
+def test_retrieve_with_a_missing_source_still_releases_every_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a source object of a planned chunk cannot be read, the retrieve
+    fails without staging anything and still releases every lock it holds,
+    on the source objects as well."""
+    ok, module, _reads, transfers, _objs, callback = _retrieve_with_read_plan(
+        monkeypatch, missing={"s1"}
+    )
+
+    assert not ok
+    assert transfers == []
+    sm = cast(MagicMock, module.context.storage_manager)
+    sm.prepare_read_completion.assert_called_once_with(
+        ["g0c0", "s0", "s1"], {"g0c0": 1, "s0": 1, "s1": 1}
+    )
+    released = [
+        c for c in callback.call_args_list if c.args[1] == "finish_read_by_owner"
+    ]
+    assert released == [
+        call(ANY, "finish_read_by_owner", sm.prepare_read_completion.return_value)
+    ]
 
 
 # ------------------------------------------------------------------ #
