@@ -30,12 +30,18 @@ from lmcache.cli.commands.bench.engine_bench.workloads import (
     create_workload,
 )
 from lmcache.cli.commands.bench.engine_bench.workloads import kv_tier_pressure as ktp
+from lmcache.cli.commands.bench.server_bench import client as server_bench_client
 from lmcache.cli.commands.bench.server_bench import config as server_bench_config
 from lmcache.cli.commands.bench.server_bench.helpers import _query_checksum
 from lmcache.cli.main import main
+from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.mp_coordinator.app import create_app
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.http_auth import CoordinatorAuthenticationConfig
+from lmcache.v1.multiprocess.request_handler import request_handler
+from lmcache.v1.multiprocess.transport.grpc_impl.server import (
+    GrpcMultiprocessServer,
+)
 
 # Local
 from .commands.bench.engine_bench.fake_tokenizer import make_fake_tokenizer
@@ -87,6 +93,22 @@ _ENGINE_URL = "http://127.0.0.1:1"
 
 class _StopBeforeEngine(Exception):
     """Ends a ``bench engine`` run before it contacts the engine."""
+
+
+class _StopBeforeTransfers(Exception):
+    """Ends ``bench server`` startup before it registers KV caches."""
+
+
+class _ChunkSizeModule:
+    """Answers the first RPC ``bench server`` sends and counts the calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @request_handler()
+    def get_chunk_size(self) -> int:
+        self.calls += 1
+        return 256
 
 
 # Captured before the coordinator fixture patches ``httpx.AsyncClient``.
@@ -476,6 +498,55 @@ def test_bench_server_checksums_carry_the_key(
     _query_checksum(config.http_url, [0], 1, 1000, config.http_headers)
 
     assert auth_server.requests == [("/cache/checksums", BEARER)]
+    assert API_KEY not in repr(config)
+
+
+@KEY_SOURCES
+def test_bench_server_rpcs_carry_the_key(
+    source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``bench server`` store/retrieve RPCs authenticate to the MP server.
+
+    A gRPC MP server that requires the key answers ``get_chunk_size``, the
+    first RPC of startup; startup then stops before KV cache registration.
+    Without the key the server rejects the call before it reaches the module.
+    """
+    for name in KEY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    flags = _key_source(source, monkeypatch, tmp_path)
+    module = _ChunkSizeModule()
+    server = GrpcMultiprocessServer(
+        "grpc://127.0.0.1:0",
+        max_cpu_workers=1,
+        max_gpu_workers=1,
+        grpc_server_workers=2,
+        authentication=APIKeyVerifier([API_KEY]),
+    )
+    server.add_modules([module])
+    server.start()
+    try:
+        args = _parse(
+            [
+                "bench", "server",
+                "--rpc-url", f"grpc://127.0.0.1:{server.bound_port}",
+                "--transfer-mode", "lmcache_driven",
+                *flags,
+            ]
+        )  # fmt: skip
+        config = server_bench_config.parse_args_to_config(args)
+        monkeypatch.setattr(
+            server_bench_client,
+            "create_transfer_context",
+            MagicMock(side_effect=_StopBeforeTransfers),
+        )
+        client = server_bench_client.ServerBenchClient(config, lambda message: None)
+
+        with pytest.raises(_StopBeforeTransfers):
+            client.start()
+    finally:
+        server.close()
+
+    assert module.calls == 1
     assert API_KEY not in repr(config)
 
 

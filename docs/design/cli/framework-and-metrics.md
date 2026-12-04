@@ -424,6 +424,17 @@ the same loader the server and coordinator use to call each other. An
 unreadable key file exits `2` before any request. Use `UNAUTHORIZED_HINT` in
 the `401` error so users learn how to supply the key.
 
+A command that also opens a request-transport client
+(`RequestClientFactory.create`) passes `lmcache_api_key(args)` as its
+`api_key`. Without it the client reads only the environment variables, so a
+key given with `--api-key-file` would reach the HTTP requests but not the
+RPCs, which the server rejects:
+
+```python
+api_key = lmcache_api_key(args)  # None when no key is configured
+client = RequestClientFactory.create(rpc_url, api_key=api_key)
+```
+
 The LMCache key is a credential for LMCache only:
 
 - A command that calls only an inference engine (`describe engine`,
@@ -431,9 +442,11 @@ The LMCache key is a credential for LMCache only:
 - A command that calls both (`bench engine` with `--lmcache-url`,
   `bench quality run` with `--capture-blend-metrics`) registers it and sends
   the headers on the LMCache requests only.
-- Headers never go into a config that is written to a results directory or
-  printed. `bench server` keeps them in a `repr=False` field for that reason.
+- The key never goes into a config that is written to a results directory
+  or printed. `bench server` keeps it in a `repr=False` field for that
+  reason.
 
 A request that sends no key is easy to miss in review, since it works against
-an unauthenticated server. When adding an HTTP call, check every `urlopen`,
-`httpx` and `requests` call in `lmcache/cli` that reaches the same service.
+an unauthenticated server. When adding a call, check every `urlopen`,
+`httpx`, `requests` and `RequestClientFactory.create` call in `lmcache/cli`
+that reaches the same service.

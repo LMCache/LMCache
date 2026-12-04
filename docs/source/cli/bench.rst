@@ -1129,7 +1129,8 @@ Options
        skips them. Local round-trip verification still runs in both modes.
    * - ``--api-key-file PATH``
      - *(unset)*
-     - API key sent with the checksum queries to ``--url``. Defaults to
+     - API key sent with the store/retrieve RPCs to ``--rpc-url`` and the
+       checksum queries to ``--url``. Defaults to
        ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
        :ref:`cli-authentication`.
    * - ``--mode {gpu,cpu}``

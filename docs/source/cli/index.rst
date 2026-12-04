@@ -98,12 +98,14 @@ Authentication
 
 When the MP server or coordinator is started with an API key, every route
 except its liveness check answers ``401`` without one. Every command that
-calls those services sends the key as ``Authorization: Bearer <key>``:
+calls those services sends the key: as ``Authorization: Bearer <key>`` on
+HTTP requests, and as request-transport credentials on RPCs:
 
 * ``describe kvcache``, ``kvcache``, ``quota``, and ``query coordinator``;
 * ``bench engine`` and ``bench quality run``, on their requests to
   ``--lmcache-url`` and ``--capture-blend-metrics``;
-* ``bench server``, on its checksum queries to ``--url``;
+* ``bench server``, on its RPCs to ``--rpc-url`` and its checksum queries
+  to ``--url``;
 * ``trace replay-events``, to ``--coordinator-url``.
 
 The key is read from, in order:

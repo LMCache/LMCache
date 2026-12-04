@@ -14,7 +14,10 @@ import urllib.request
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import API_KEY_ENV_VAR
-from lmcache.v1.transport.auth import request_client_auth_headers
+from lmcache.v1.transport.auth import (
+    load_request_client_api_key,
+    request_client_auth_headers,
+)
 
 logger = init_logger(__name__)
 
@@ -55,13 +58,40 @@ def add_api_key_file_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def lmcache_auth_headers(args: argparse.Namespace) -> dict[str, str]:
-    """Build the headers that authenticate a CLI request to an LMCache service.
+def lmcache_api_key(args: argparse.Namespace) -> str | None:
+    """Load the API key a CLI command sends to an LMCache service.
 
     ``--api-key-file`` takes precedence; otherwise the key comes from the
     environment variables the MP server and coordinator also read. Loading
-    reuses :func:`lmcache.v1.transport.auth.request_client_auth_headers`, so
-    the CLI sends a key exactly like the services do to each other.
+    reuses :func:`lmcache.v1.transport.auth.load_request_client_api_key`, so
+    the CLI picks a key exactly like the services do for each other. Commands
+    that open a request-transport client pass this key to it; HTTP requests
+    use :func:`lmcache_auth_headers`.
+
+    Args:
+        args: Parsed arguments of a command that registered
+            :func:`add_api_key_file_arg`.
+
+    Returns:
+        The key, or ``None`` when no key is configured.
+
+    Raises:
+        SystemExit: With status 2 when the key file cannot be read or holds
+            no single key, or when both key environment variables are set.
+    """
+    api_key_file = getattr(args, "api_key_file", None)
+    key_files = (api_key_file,) if api_key_file else ()
+    try:
+        return load_request_client_api_key(key_files=key_files)
+    except (OSError, ValueError) as exc:
+        logger.error("Cannot load the API key: %s", exc)
+        sys.exit(2)
+
+
+def lmcache_auth_headers(args: argparse.Namespace) -> dict[str, str]:
+    """Build the headers that authenticate a CLI request to an LMCache service.
+
+    The key is loaded by :func:`lmcache_api_key`, with the same precedence.
 
     Args:
         args: Parsed arguments of a command that registered
@@ -72,16 +102,13 @@ def lmcache_auth_headers(args: argparse.Namespace) -> dict[str, str]:
         is configured.
 
     Raises:
-        SystemExit: With status 2 when the key file cannot be read or holds
-            no single key, or when both key environment variables are set.
+        SystemExit: With status 2 when the key cannot be loaded, as
+            :func:`lmcache_api_key` describes.
     """
-    api_key_file = getattr(args, "api_key_file", None)
-    key_files = (api_key_file,) if api_key_file else ()
-    try:
-        return request_client_auth_headers(key_files)
-    except (OSError, ValueError) as exc:
-        logger.error("Cannot load the API key: %s", exc)
-        sys.exit(2)
+    api_key = lmcache_api_key(args)
+    if api_key is None:
+        return {}
+    return request_client_auth_headers(api_key=api_key)
 
 
 def normalize_url(url: str) -> str:
