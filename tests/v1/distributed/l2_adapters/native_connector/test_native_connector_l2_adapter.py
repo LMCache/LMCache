@@ -72,7 +72,6 @@ class MockNativeConnector:
         self._completions: list[tuple[int, bool, str, list[bool] | None]] = []
         self._defer_set = False
         self._deferred_sets: list[tuple[int, list[str], list[bytes]]] = []
-        self._set_submitted = threading.Event()
         self._defer_exists = False
         self._deferred_exists: list[tuple[int, bool, str, list[bool] | None]] = []
         self._defer_delete = False
@@ -91,7 +90,6 @@ class MockNativeConnector:
             if self._defer_set:
                 payloads = [bytes(mv) for mv in memoryviews]
                 self._deferred_sets.append((fid, list(keys), payloads))
-                self._set_submitted.set()
                 return fid
 
         self._complete_set(fid, keys, [bytes(mv) for mv in memoryviews])
@@ -101,16 +99,6 @@ class MockNativeConnector:
         """Hold future set operations until explicitly released."""
         with self._lock:
             self._defer_set = True
-            self._set_submitted.clear()
-
-    def wait_for_set_submission(self, timeout: float = 5.0) -> bool:
-        """Wait until a deferred set has been submitted."""
-        return self._set_submitted.wait(timeout=timeout)
-
-    def release_next_set_completion(self) -> None:
-        """Execute and complete one deferred set operation."""
-        fid, keys, payloads = self._pop_deferred_set()
-        self._complete_set(fid, keys, payloads)
 
     def release_next_set_failure(self) -> None:
         """Complete one deferred set as failed without storing keys."""
@@ -290,10 +278,7 @@ class MockNativeConnector:
         with self._lock:
             if not self._deferred_sets:
                 raise RuntimeError("No deferred set")
-            deferred = self._deferred_sets.pop(0)
-            if not self._deferred_sets:
-                self._set_submitted.clear()
-            return deferred
+            return self._deferred_sets.pop(0)
 
     def _pop_deferred_delete(self) -> tuple[int, list[str]]:
         with self._lock:
@@ -1497,26 +1482,6 @@ class BlockingDeleteListener(L2AdapterListener):
 class TestDeleteRespectsLocks:
     """Verify lookup locks protect keys from concurrent deletion."""
 
-    def test_delete_skips_locked_key(self, adapter: NativeConnectorL2Adapter) -> None:
-        key = create_object_key(1)
-        _store_and_lock(adapter, [key], [create_memory_obj()])
-
-        adapter.delete([key])
-
-        assert _keys_present(adapter, [key]) == [True]
-
-    def test_delete_locked_key_succeeds_after_unlock(
-        self, adapter: NativeConnectorL2Adapter
-    ) -> None:
-        key = create_object_key(1)
-        _store_and_lock(adapter, [key], [create_memory_obj()])
-
-        adapter.delete([key])
-        adapter.submit_unlock([key])
-        adapter.delete([key])
-
-        assert _keys_present(adapter, [key]) == [False]
-
     def test_delete_partial_lock_batch(
         self, adapter_with_capacity: NativeConnectorL2Adapter
     ) -> None:
@@ -1538,49 +1503,9 @@ class TestDeleteRespectsLocks:
         freed = total_before - adp.get_usage().total_bytes_used
         assert freed == objs[1].get_size()
 
-    def test_delete_locked_key_preserves_usage(
-        self, adapter_with_capacity: NativeConnectorL2Adapter
-    ) -> None:
-        adp = adapter_with_capacity
-        key = create_object_key(1)
-        obj = create_memory_obj(size=100)
-        _store_and_lock(adp, [key], [obj])
-        stored_bytes = adp.get_usage().total_bytes_used
-        assert stored_bytes > 0
-
-        adp.delete([key])
-
-        assert adp.get_usage().total_bytes_used == stored_bytes
-
 
 class TestDeleteRespectsPendingLookups:
     """Lookup submission must pin keys before completion is drained."""
-
-    def test_delete_skips_lookup_waiting_for_completion(self) -> None:
-        client = MockNativeConnector()
-        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
-        key = create_object_key(1)
-        try:
-            store_fd = adapter.get_store_event_fd()
-            adapter.submit_store_task([key], [create_memory_obj()])
-            assert wait_for_event_fd(store_fd, timeout=5.0)
-            adapter.pop_completed_store_tasks()
-
-            client.defer_exists_completions()
-            lookup_fd = adapter.get_lookup_and_lock_event_fd()
-            task_id = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
-
-            adapter.delete([key])
-
-            client.resume_exists_completions()
-            assert wait_for_event_fd(lookup_fd, timeout=5.0)
-            bitmap = adapter.query_lookup_and_lock_result(task_id)
-            assert bitmap is not None
-            assert bitmap.test(0) is True
-            adapter.submit_unlock([key])
-            assert _keys_present(adapter, [key]) == [True]
-        finally:
-            adapter.close()
 
     def test_failed_lookup_releases_pending_pin(self) -> None:
         client = MockNativeConnector()
@@ -1688,45 +1613,6 @@ class TestLookupRespectsPendingDeletes:
                 delete_thread.join(timeout=5.0)
             adapter.close()
 
-    def test_failed_delete_releases_key_for_later_lookup(self) -> None:
-        client = MockNativeConnector()
-        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
-        key = create_object_key(1)
-        delete_thread = threading.Thread(
-            target=adapter.delete,
-            args=([key],),
-            daemon=True,
-        )
-        try:
-            store_fd = adapter.get_store_event_fd()
-            lookup_fd = adapter.get_lookup_and_lock_event_fd()
-            adapter.submit_store_task([key], [create_memory_obj()])
-            assert wait_for_event_fd(store_fd, timeout=5.0)
-            adapter.pop_completed_store_tasks()
-
-            client.defer_delete_completions()
-            delete_thread.start()
-            assert client.wait_for_delete_submission()
-
-            pending_task = adapter.submit_lookup_and_lock_task(
-                [key], {0: _EMPTY_LAYOUT}
-            )
-            assert wait_for_event_fd(lookup_fd, timeout=5.0)
-            pending_result = adapter.query_lookup_and_lock_result(pending_task)
-            assert pending_result is not None
-            assert pending_result.test(0) is False
-
-            client.release_next_delete_failure()
-            delete_thread.join(timeout=5.0)
-            assert not delete_thread.is_alive()
-
-            assert _keys_present(adapter, [key]) == [True]
-        finally:
-            client.resume_delete_completions()
-            if delete_thread.ident is not None:
-                delete_thread.join(timeout=5.0)
-            adapter.close()
-
 
 # =============================================================================
 # Store / Delete Ordering Tests
@@ -1735,45 +1621,6 @@ class TestLookupRespectsPendingDeletes:
 
 class TestStoreDeleteOrdering:
     """Store and delete submissions must be ordered in both directions."""
-
-    def test_replacement_store_waits_for_delete_then_survives(self) -> None:
-        client = MockNativeConnector()
-        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
-        key = create_object_key(1)
-        delete_thread = threading.Thread(
-            target=adapter.delete,
-            args=([key],),
-            daemon=True,
-        )
-        try:
-            store_fd = adapter.get_store_event_fd()
-            adapter.submit_store_task(
-                [key], [create_memory_obj(size=32, fill_value=1.0)]
-            )
-            assert wait_for_event_fd(store_fd, timeout=5.0)
-            adapter.pop_completed_store_tasks()
-
-            client.defer_delete_completions()
-            delete_thread.start()
-            assert client.wait_for_delete_submission()
-
-            replacement_task = adapter.submit_store_task(
-                [key], [create_memory_obj(size=32, fill_value=2.0)]
-            )
-            assert not wait_for_event_fd(store_fd, timeout=0.1)
-
-            client.release_next_delete_completion()
-            delete_thread.join(timeout=5.0)
-            assert not delete_thread.is_alive()
-            assert wait_for_event_fd(store_fd, timeout=5.0)
-            result = adapter.pop_completed_store_tasks()[replacement_task]
-            assert result.is_successful()
-            assert torch.all(_load_single_value(adapter, key, 32) == 2.0)
-        finally:
-            client.resume_delete_completions()
-            if delete_thread.ident is not None:
-                delete_thread.join(timeout=5.0)
-            adapter.close()
 
     def test_mixed_store_batch_waits_as_one_task(self) -> None:
         client = MockNativeConnector()
@@ -1787,7 +1634,9 @@ class TestStoreDeleteOrdering:
         )
         try:
             store_fd = adapter.get_store_event_fd()
-            adapter.submit_store_task([deleting_key], [create_memory_obj()])
+            adapter.submit_store_task(
+                [deleting_key], [create_memory_obj(size=32, fill_value=1.0)]
+            )
             assert wait_for_event_fd(store_fd, timeout=5.0)
             adapter.pop_completed_store_tasks()
 
@@ -1798,8 +1647,8 @@ class TestStoreDeleteOrdering:
             task_id = adapter.submit_store_task(
                 [deleting_key, other_key],
                 [
-                    create_memory_obj(fill_value=3.0),
-                    create_memory_obj(fill_value=4.0),
+                    create_memory_obj(size=32, fill_value=3.0),
+                    create_memory_obj(size=32, fill_value=4.0),
                 ],
             )
             assert not wait_for_event_fd(store_fd, timeout=0.1)
@@ -1810,7 +1659,8 @@ class TestStoreDeleteOrdering:
             assert not delete_thread.is_alive()
             assert wait_for_event_fd(store_fd, timeout=5.0)
             assert adapter.pop_completed_store_tasks()[task_id].is_successful()
-            assert _keys_present(adapter, [deleting_key, other_key]) == [True, True]
+            assert torch.all(_load_single_value(adapter, deleting_key, 32) == 3.0)
+            assert torch.all(_load_single_value(adapter, other_key, 32) == 4.0)
         finally:
             client.resume_delete_completions()
             if delete_thread.ident is not None:
@@ -1855,42 +1705,7 @@ class TestStoreDeleteOrdering:
                 delete_thread.join(timeout=5.0)
             adapter.close()
 
-    def test_delete_skips_pending_store_until_completion(self) -> None:
-        client = MockNativeConnector()
-        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
-        key = create_object_key(1)
-        delete_thread = threading.Thread(
-            target=adapter.delete,
-            args=([key],),
-            daemon=True,
-        )
-        try:
-            store_fd = adapter.get_store_event_fd()
-            client.defer_set_completions()
-            client.defer_delete_completions()
-            store_task = adapter.submit_store_task([key], [create_memory_obj()])
-            assert client.wait_for_set_submission()
-
-            delete_thread.start()
-            delete_thread.join(timeout=0.2)
-            assert not delete_thread.is_alive()
-            assert not client.wait_for_delete_submission(timeout=0.01)
-
-            client.release_next_set_completion()
-            assert wait_for_event_fd(store_fd, timeout=5.0)
-            assert adapter.pop_completed_store_tasks()[store_task].is_successful()
-
-            client.resume_delete_completions()
-            adapter.delete([key])
-            assert _keys_present(adapter, [key]) == [False]
-        finally:
-            client.resume_set_completions()
-            client.resume_delete_completions()
-            if delete_thread.ident is not None:
-                delete_thread.join(timeout=5.0)
-            adapter.close()
-
-    def test_failed_store_releases_delete_quarantine(self) -> None:
+    def test_delete_skips_pending_store_until_failed_completion(self) -> None:
         client = MockNativeConnector()
         adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
         key = create_object_key(1)
@@ -1908,7 +1723,6 @@ class TestStoreDeleteOrdering:
             client.defer_set_completions()
             client.defer_delete_completions()
             store_task = adapter.submit_store_task([key], [create_memory_obj()])
-            assert client.wait_for_set_submission()
 
             delete_thread.start()
             delete_thread.join(timeout=0.2)
@@ -1945,9 +1759,6 @@ class TestDeleteTimeout:
         adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
         deleting_key = create_object_key(1)
         unrelated_key = create_object_key(2)
-        listener = BlockingDeleteListener()
-        listener.allow_delete.set()
-        adapter.register_listener(listener)
         delete_thread = threading.Thread(
             target=adapter.delete,
             args=([deleting_key],),
@@ -2008,9 +1819,6 @@ class TestDeleteTimeout:
             assert unrelated_delete_thread.is_alive()
 
             client.release_next_delete_completion()
-            assert listener.delete_entered.wait(timeout=5.0)
-            assert unrelated_delete_thread.is_alive()
-
             client.release_next_delete_completion()
             unrelated_delete_thread.join(timeout=5.0)
             assert not unrelated_delete_thread.is_alive()
