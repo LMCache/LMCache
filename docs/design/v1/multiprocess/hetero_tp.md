@@ -95,9 +95,9 @@ LookupModule --spec(B keys)--> HeteroKVView --same-TP spec--> StorageManager
   manager's own handle and answers `query`/`wait` for it from the merged
   result, once.
 - Before `merge`, the view cuts the cross-TP hit at the first chunk with a
-  source object the retrieve cannot read: one in an L1 whose tags do not
-  select GPU DMA (GDS, or owned by a peer), the rule the assembled engine
-  applies. It releases the locks past the cut at once, so a lookup never
+  source object the retrieve cannot read: one in an L1 without local host
+  bytes (GDS, a peer's objects, or a borrow from shared CXL memory), by the
+  assembled engine's own `has_local_host_bytes`. It releases the locks past the cut at once, so a lookup never
   answers a hit the retrieve would refuse.
 
 The engine's polls move the stages on: `query_prefetch_status` takes a

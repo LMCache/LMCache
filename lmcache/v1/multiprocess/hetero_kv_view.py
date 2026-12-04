@@ -31,8 +31,7 @@ from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
-    ENGINE_BY_MEMORY_TAGS,
-    TransferEngine,
+    has_local_host_bytes,
 )
 from lmcache.v1.multiprocess.tp_reshard import HeteroTPPlan, HeteroTPPlanner
 
@@ -323,8 +322,9 @@ class HeteroKVView:
         self, spec: PrefetchTaskSpec, l1_owners: dict[ObjectKey, int], found: int
     ) -> int:
         """Count the leading found chunks whose source objects the retrieve
-        reads: every locked object in an L1 whose tags select GPU DMA, the
-        rule the assembled engine applies.
+        reads: every locked object in an L1 with local host bytes
+        (:func:`has_local_host_bytes`), the rule the assembled engine
+        applies.
 
         Args:
             spec: The cross-TP prefetch's spec.
@@ -338,9 +338,8 @@ class HeteroKVView:
         for chunk in range(found):
             for row in spec.key_groups:
                 owner = l1_owners.get(row.keys[chunk])
-                if owner is not None and (
-                    ENGINE_BY_MEMORY_TAGS.get(self._sm.get_l1_memory_tags(owner))
-                    is not TransferEngine.GPU_DMA
+                if owner is not None and not has_local_host_bytes(
+                    self._sm.get_l1_memory_tags(owner)
                 ):
                     return chunk
         return found

@@ -867,8 +867,9 @@ def test_no_usable_source_keeps_normal_miss(
     "segment,residency,hit",
     [
         (MemorySegment.DRAM, MemoryResidency.LOCAL, HIT_ALL),
-        # A borrow from shared CXL memory has a host pointer.
-        (MemorySegment.CXL, MemoryResidency.SHADOW, HIT_ALL),
+        (MemorySegment.CXL, MemoryResidency.LOCAL, HIT_ALL),
+        # A borrow from shared CXL memory has no local bytes.
+        (MemorySegment.CXL, MemoryResidency.SHADOW, 0),
         (MemorySegment.GDS, MemoryResidency.LOCAL, 0),
         (MemorySegment.DRAM, MemoryResidency.SHADOW, 0),
     ],
