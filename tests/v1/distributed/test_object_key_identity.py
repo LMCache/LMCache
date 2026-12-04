@@ -3,7 +3,7 @@
 
 # Standard
 from collections.abc import Callable
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, dataclass, replace
 from types import ModuleType
 import pickle  # noqa: TID251
 import subprocess
@@ -14,6 +14,7 @@ import msgspec
 import pytest
 
 # First Party
+from lmcache.v1.common.frozen_dict import FrozenDict
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
 from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
@@ -86,14 +87,30 @@ class _IdentityWithChunkHashDefault(ObjectKeyIdentity):
 
 
 def test_pickled_identity_subclass_restores_instance_chunk_hash() -> None:
-    identity = _IdentityWithChunkHashDefault(
-        b"chunk", 7, "model", tags={"tenant": "a"}
-    )
+    identity = _IdentityWithChunkHashDefault(b"chunk", 7, "model", tags={"tenant": "a"})
     recovered = pickle.loads(pickle.dumps(identity))
     assert type(recovered) is _IdentityWithChunkHashDefault
     assert recovered.chunk_hash == b"chunk"
     assert recovered == identity
     assert {identity: "cached"}[recovered] == "cached"
+
+
+@dataclass(frozen=True)
+class _ScopedIdentity(ObjectKeyIdentity):
+    scope: str = ""
+
+
+def test_pickled_identity_subclass_keeps_type_and_state() -> None:
+    identity = _ScopedIdentity(
+        b"chunk", 7, "model", tags={"tenant": "a"}, scope="scope"
+    )
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _ScopedIdentity
+    assert recovered == identity
+    assert {identity: "cached"}[recovered] == "cached"
+    assert isinstance(recovered.tags, FrozenDict)
+    with pytest.raises(TypeError, match="immutable"):
+        recovered.tags["tenant"] = "b"
 
 
 def test_existing_field_validation_is_preserved() -> None:

@@ -3,7 +3,7 @@
 
 # Standard
 from collections.abc import Mapping
-from typing import Any, NoReturn, TypeVar, cast
+from typing import Any, NoReturn, SupportsIndex, TypeVar, cast
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -18,6 +18,12 @@ class FrozenDict(dict[K, V]):
 
     def __hash__(self) -> int:  # type: ignore[override]
         return hash(frozenset(self.items()))
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> str | tuple[object, ...]:
+        if type(self) is FrozenDict:
+            # Reconstruct from the contents without assigning individual items.
+            return FrozenDict, (dict(self),)
+        return super().__reduce_ex__(protocol)
 
     def _immutable(self, *args: object, **kwargs: object) -> NoReturn:
         raise TypeError("FrozenDict is immutable")

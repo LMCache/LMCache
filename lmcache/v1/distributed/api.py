@@ -287,49 +287,12 @@ class ObjectKeyIdentity:
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
-    def __hash__(self) -> int:
-        # Use the same Python field semantics as equality, including subclasses.
-        return hash(
-            (
-                self.chunk_hash,
-                self.kv_rank,
-                self.model_name,
-                self.object_group_id,
-                self.cache_salt,
-                self.tags,
-            )
-        )
-
     def __reduce_ex__(self, protocol: SupportsIndex) -> str | tuple[object, ...]:
-        if type(self) is ObjectKeyIdentity:
-            # The constructor freezes tags on older releases as well.
-            return ObjectKeyIdentity, (
-                self.chunk_hash,
-                self.kv_rank,
-                self.model_name,
-                self.object_group_id,
-                self.cache_salt,
-                dict(self.tags),
-            )
-
-        reduction = super().__reduce_ex__(protocol)
-        if type(self).__setstate__ is not ObjectKeyIdentity.__setstate__:
-            return reduction
-        if not isinstance(reduction, tuple) or len(reduction) < 3:
-            return reduction
-
-        # Keep the default reconstruction and make the frozen tags pickleable.
-        state = reduction[2]
-        if isinstance(state, dict) and "tags" in state:
-            state = {**state, "tags": dict(self.tags)}
-        elif isinstance(state, tuple) and len(state) == 2:
-            state = tuple(
-                {**attrs, "tags": dict(self.tags)}
-                if isinstance(attrs, dict) and "tags" in attrs
-                else attrs
-                for attrs in state
-            )
-        return (*reduction[:2], state, *reduction[3:])
+        if type(self) in (ObjectKeyIdentity, _NativeObjectKeyIdentity):
+            # Keep unpickling through the constructor, including on older releases.
+            *fields, tags = _matching_fields(self)
+            return ObjectKeyIdentity, (*fields, dict(tags))
+        return super().__reduce_ex__(protocol)
 
     def __setstate__(
         self,
@@ -385,8 +348,7 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
             and type(object_group_id) is int
             and type(cache_salt) is str
             and all(
-                type(name) is str and type(value) is str
-                for name, value in tags.items()
+                type(name) is str and type(value) is str for name, value in tags.items()
             )
         ):
             return super().__new__(cls)
@@ -397,17 +359,6 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
             object_group_id=object_group_id,
             cache_salt=cache_salt,
             tags=tags,
-        )
-
-    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
-        # Rebuild the immutable tags through the normal constructor.
-        return ObjectKeyIdentity, (
-            self.chunk_hash,
-            self.kv_rank,
-            self.model_name,
-            self.object_group_id,
-            self.cache_salt,
-            dict(self.tags),
         )
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -474,25 +425,24 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
         if type(other) is _NativeObjectKeyIdentity:
             return self._native_key == other.native_key
         if type(other) is ObjectKeyIdentity:
-            return (
-                self.chunk_hash,
-                self.kv_rank,
-                self.model_name,
-                self.object_group_id,
-                self.cache_salt,
-                self.tags,
-            ) == (
-                other.chunk_hash,
-                other.kv_rank,
-                other.model_name,
-                other.object_group_id,
-                other.cache_salt,
-                other.tags,
-            )
+            return _matching_fields(self) == _matching_fields(other)
         return NotImplemented
 
     # Native identities can compare equal to Python identities.
     __hash__ = ObjectKeyIdentity.__hash__
+
+
+def _matching_fields(
+    identity: ObjectKeyIdentity,
+) -> tuple[bytes, int, str, int, str, Mapping[str, str]]:
+    return (
+        identity.chunk_hash,
+        identity.kv_rank,
+        identity.model_name,
+        identity.object_group_id,
+        identity.cache_salt,
+        identity.tags,
+    )
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for immutable dictionary helpers."""
 
+# Standard
+import pickle  # noqa: TID251
+
 # Third Party
 import pytest
 
@@ -24,3 +27,13 @@ def test_freeze_dict_can_sort_keys() -> None:
     frozen = freeze_dict({"b": 2, "a": 1}, sort_keys=True)
 
     assert list(frozen) == ["a", "b"]
+
+
+@pytest.mark.parametrize("protocol", [0, pickle.HIGHEST_PROTOCOL])
+def test_pickle_roundtrip_preserves_contents_and_immutability(protocol: int) -> None:
+    frozen = freeze_dict({"b": 2, "a": 1})
+    recovered = pickle.loads(pickle.dumps(frozen, protocol=protocol))
+    assert list(recovered.items()) == list(frozen.items())
+    assert hash(recovered) == hash(frozen)
+    with pytest.raises(TypeError, match="immutable"):
+        recovered["a"] = 3
