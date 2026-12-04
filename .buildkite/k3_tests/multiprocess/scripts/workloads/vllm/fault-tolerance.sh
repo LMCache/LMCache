@@ -131,6 +131,11 @@ if sys.argv[2] == '1':
         raise SystemExit('Expected one output token count per completed request')
     if any(not isinstance(length, int) or length <= 0 for length in output_lengths):
         raise SystemExit('Every completed request must generate tokens')
+    generated_texts = data.get('generated_texts')
+    if not isinstance(generated_texts, list) or len(generated_texts) != completed:
+        raise SystemExit('Expected one generated text entry per completed request')
+    if any(not isinstance(text, str) or not text.strip() for text in generated_texts):
+        raise SystemExit('Every completed request must return non-blank text')
 print(completed)
 PYRESULT
 ) || return 1
