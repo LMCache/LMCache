@@ -92,12 +92,15 @@ def test_native_identity_rejects_replacing_or_removing_the_backing_key() -> None
     native = pytest.importorskip("lmcache.lmcache_rust_core")
     key = ObjectKey(b"chunk", "model", 7)
     entries = {key: "value"}
+    backing_key = "_native_key"
     with pytest.raises(FrozenInstanceError):
-        setattr(key.identity, "_native_key", native.ObjectKey(b"other", "model", 7))
+        setattr(key.identity, backing_key, native.ObjectKey(b"other", "model", 7))
     with pytest.raises(FrozenInstanceError):
-        delattr(key.identity, "_native_key")
+        delattr(key.identity, backing_key)
     with pytest.raises(FrozenInstanceError):
-        key.identity.__init__(chunk_hash=b"other", model_name="model", kv_rank=7)
+        type(key.identity).__init__(
+            key.identity, chunk_hash=b"other", model_name="model", kv_rank=7
+        )
     assert entries[ObjectKey(b"chunk", "model", 7)] == "value"
 
 
@@ -111,11 +114,9 @@ def test_native_single_and_batch_keys_round_trip_python_surrogates() -> None:
     assert batch[0] == single
     assert {single: "value"}[batch[0]] == "value"
     assert batch[1] != single
-    assert (batch[0].model_name, batch[0].cache_salt, dict(batch[0].tags)) == (
-        model,
-        salt,
-        tags,
-    )
+    assert batch[0].model_name == model
+    assert batch[0].cache_salt == salt
+    assert batch[0].identity.tags == tags
 
 
 @pytest.mark.parametrize(
