@@ -791,6 +791,10 @@ class _FakePeerClient:
         self.unlocks.update(keys)
         return _answered(None)
 
+    def probe(self) -> MessagingFuture[None]:
+        """Acknowledge the adapter's empty health probe."""
+        return _answered(None)
+
     def close(self) -> None:
         pass
 
