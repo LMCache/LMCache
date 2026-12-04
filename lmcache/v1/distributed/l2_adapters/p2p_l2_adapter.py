@@ -845,8 +845,8 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
 
         Returns:
             The load task id; its result is ready at once. A key with no
-            reservation, an expired one or a size mismatch is a miss and its
-            placeholder stays unbound.
+            reservation, an expired one, a size mismatch or bytes the
+            subclass cannot bind is a miss and its placeholder stays unbound.
         """
         bitmap = Bitmap(len(keys))
         for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
@@ -861,7 +861,10 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
                 functools.partial(self._lease_is_valid, record),
                 functools.partial(self._end_lease, record),
             )
-            self._bind_borrowed_object(cast(BorrowedMemoryObj, obj), address, lease)
+            if not self._bind_borrowed_object(
+                cast(BorrowedMemoryObj, obj), address, lease
+            ):
+                continue
             self._pop_reservation(key)
             self._bound_pending_unlock[key] = self._bound_pending_unlock.get(key, 0) + 1
             with self._borrow_lock:
@@ -918,13 +921,17 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
     @abstractmethod
     def _bind_borrowed_object(
         self, obj: BorrowedMemoryObj, address: TransferChannelAddress, lease: Lease
-    ) -> None:
+    ) -> bool:
         """Bind a placeholder to the bytes of one lookup hit.
 
         Args:
             obj: The shadow L1's unbound placeholder for the key.
             address: The owner's address of the object.
-            lease: The reservation, to pass to ``obj.bind``.
+            lease: The reservation, to pass to the object's bind.
+
+        Returns:
+            False if the bytes cannot be bound any more: the placeholder is
+            left unbound and the reservation is kept for the unlock.
         """
 
     def _drain_borrows_for_close(self) -> None:
