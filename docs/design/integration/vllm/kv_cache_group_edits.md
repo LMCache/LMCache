@@ -108,26 +108,18 @@ indifferent to which layout it is handed.
 The registered tensor is also a `permute` view of the backend's physical
 layout (`get_kv_cache_stride_order`, `vllm/v1/worker/gpu/attn_utils.py`), so it
 is generally *not* contiguous in logical dim order — under NHD the 0.26.0
-rank-4 stride order `(0, 2, 1, 3)` is a transpose, and under HND the 0.25.x
-rank-5 stride order is `(0, 1, 3, 2, 4)`. Pages only tile by byte range in
-memory order, so `_SubpagedAttentionViewEdit` re-views both ranks in
-descending-stride order and requires the outermost memory dim to be the kernel
-page count. That path is mainline vLLM only; the vLLM-Ascend `(K, V)` plane
-edits below do not use it.
+rank-4 stride order `(0, 2, 1, 3)` is a transpose. Pages only tile by byte
+range in memory order, so the **rank-4** branch of `_SubpagedAttentionViewEdit`
+re-views in descending-stride order. That path is mainline vLLM only; the
+vLLM-Ascend `(K, V)` plane edits below do not use it.
 
-**The synthetic view follows the `kv_layout` hint.** The vLLM detector reads
-the rank-5 view through the hint: NHD / BLNHC selects `NL_X_NB_TWO_BS_NH_HS`
-(block size on axis 2), HND / BLHNC selects `NL_X_NB_TWO_NH_BS_HS` (block size
-on axis 3). Every rank-5 page view (`_MambaPageViewEdit`,
-`_SubpagedAttentionViewEdit`, the interleaved plane edit) is built by
-`_synthetic_attention_page_view`, which returns
-`(num_blocks, 2, block_size, 1, head_size)` for NHD / BLNHC and
-`(num_blocks, 2, 1, block_size, head_size)` for HND / BLHNC. With one
-synthetic head both orders address the same bytes in the same order;
-`stride(0)` is one logical page in both. FlashInfer on Blackwell defaults to
-HND (vLLM logs "Using LBHNC KV cache layout"); before this, the NHD-only view
-made the detector read `block_size` as the head count (576 heads for
-Qwen3.5-0.8B) and every store failed in the transfer kernel.
+**The edited view follows the `kv_layout` hint.** Under an HND or BLHNC hint
+the detector selects `NL_X_NB_TWO_NH_BS_HS`, so `_synthetic_attention_page_view`
+returns `(num_blocks, 2, 1, block_size, head_size)` there and the NHD shape
+otherwise. With one synthetic head both orders cover the same bytes. This
+matters on Blackwell, where FlashInfer defaults to HND. **Rank 5 still keeps
+the stricter logical-order contiguity guard**, so a permuted rank-5 tensor
+(vLLM <= 0.25.x under HND) fails loudly at startup.
 
 vLLM-Ascend registers the same scheduler-versus-kernel mismatch as a `(K, V)`
 pair of rank-4 planes at the kernel block size. Both releases use the same
@@ -154,7 +146,7 @@ padding absent from the K/V views. v0.30's
 `_SubpagedAttentionInterleavedPlaneViewEdit` re-views the contiguous K+V span
 from K, in the original dtype, as
 `(num_logical_blocks, 2, scheduler_block_size, 1, head_size)`
-(format 2, `NL_X_NB_TWO_BS_NH_HS`, under NHD). That is the same opaque rank-5 page as
+(format 2, `NL_X_NB_TWO_BS_NH_HS`). That is the same opaque rank-5 page as
 `_SubpagedAttentionViewEdit`. Axis 1 is the first and second half of each
 logical page, not semantic K and V; physical heads are folded into
 `head_size`. The fused rank-4/5 rule is registered before the plane rules; among
@@ -227,11 +219,11 @@ logical-block view can have a pure-K plane). The synthetic head shape
 
 vLLM-Ascend adds two sub-paged attention edits on top of that contract. A
 v0.30 interleaved `(K, V)` pair is re-paged as the same original-dtype rank-5
-opaque page as the fused edit (format 2 under NHD). Its axis 1
+opaque page as the fused edit (format 2, `NL_X_NB_TWO_BS_NH_HS`). Its axis 1
 mixes true K and V at kernel-page granularity: each synthetic plane is one
 half of the logical page, not a pure K or V plane. The v0.29 contiguous
 reshape keeps K, V, dtype, and heads, and only changes the block axis
-(format 16). The interleaved view follows the `kv_layout` hint like
+(format 16). The synthetic output follows the `kv_layout` hint, like
 `_SubpagedAttentionViewEdit`.
 
 Byte transport round-trips correctly because store and retrieve share the same

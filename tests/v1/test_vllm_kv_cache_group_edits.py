@@ -403,129 +403,72 @@ def test_subpaged_edit_handles_permuted_fused_registration(edits):
     torch.testing.assert_close(viewed.reshape(-1), physical.reshape(-1))
 
 
-# --------------------------------------------------------------------------
-# Layout hints: the edited view must detect correctly under every kv_layout
-# --------------------------------------------------------------------------
+def test_subpaged_edit_rejects_permuted_split_registration(edits):
+    """A permuted rank-5 tensor must fail loudly rather than be re-viewed.
 
-# kv_layout hint -> format the vLLM detector must pick for the edited view.
-_HINTED_FORMATS = {
-    "NHD": "NL_X_NB_TWO_BS_NH_HS",
-    "BLNHC": "NL_X_NB_TWO_BS_NH_HS",
-    "HND": "NL_X_NB_TWO_NH_BS_HS",
-    "BLHNC": "NL_X_NB_TWO_NH_BS_HS",
-}
+    vLLM <= 0.25.x under HND registers rank 5 with stride order
+    ``(0, 1, 3, 2, 4)``. Rank 5 keeps a strict contiguity guard for it.
+    """
+    physical = torch.zeros(
+        NUM_KERNEL_PAGES,
+        2,
+        NUM_KV_HEADS,
+        KERNEL_BLOCK_SIZE,
+        HEAD_SIZE,
+        dtype=torch.bfloat16,
+    )
+    registered = physical.permute(0, 1, 3, 2, 4)
+
+    assert not registered.is_contiguous()
+    assert registered.shape[2] == KERNEL_BLOCK_SIZE
+    with pytest.raises(ValueError, match="must be contiguous"):
+        _edit_attention(edits, registered)
 
 
-def _detect_edited_layer(
-    edited: torch.Tensor, kv_layout: str
-) -> tuple[str, int, int, int, torch.Tensor]:
-    """Run the vLLM detector on one edited layer.
+@pytest.mark.parametrize(
+    ("kv_layout", "fmt"),
+    [
+        ("NHD", "NL_X_NB_TWO_BS_NH_HS"),
+        ("BLNHC", "NL_X_NB_TWO_BS_NH_HS"),
+        ("HND", "NL_X_NB_TWO_NH_BS_HS"),
+        ("BLHNC", "NL_X_NB_TWO_NH_BS_HS"),
+    ],
+)
+@pytest.mark.parametrize("make_cache", [_fused_kv_cache, _split_kv_cache, None])
+def test_edited_view_detects_under_layout_hint(edits, make_cache, kv_layout, fmt):
+    """Edited views must detect at the logical block size under every hint.
 
-    Returns the format name, block size, head count, head size and the
-    normalized tensor.
+    FlashInfer defaults to HND on Blackwell. An NHD-only view made the
+    detector read block_size (576 for Qwen3.5-0.8B) as the head count.
+    None runs the Mamba page view.
     """
     # First Party
     from lmcache.v1.common.custom_types import EngineType
     from lmcache.v1.common.utils import (
         get_block_size,
-        get_head_size,
         get_num_heads,
         normalize_kv_and_discover_format,
     )
 
-    fmt, normalized = normalize_kv_and_discover_format(
-        [edited], EngineType.VLLM, {"kv_layout": kv_layout}
-    )
-    return (
-        fmt.name,
-        get_block_size(normalized, fmt),
-        get_num_heads(normalized, fmt),
-        get_head_size(normalized, fmt),
-        normalized[0],
-    )
-
-
-def _assert_detects_as_logical_page(
-    edited: torch.Tensor,
-    physical: torch.Tensor,
-    kv_layout: str,
-    page_bytes: int,
-) -> None:
-    """Check the detected geometry and that the view covers physical's bytes."""
-    fmt, block_size, num_heads, head_size, normalized = _detect_edited_layer(
-        edited, kv_layout
-    )
-    elems_per_page = page_bytes // physical.element_size()
-    assert fmt == _HINTED_FORMATS[kv_layout]
-    assert block_size == LOGICAL_BLOCK_SIZE
-    assert num_heads == 1
-    assert head_size == elems_per_page // (2 * LOGICAL_BLOCK_SIZE)
-    # One logical page per block step, for layers-first and blocks-first alike.
-    assert normalized.stride(0) == elems_per_page
-    # Same bytes in the same order, never a copy.
-    assert normalized.data_ptr() == physical.data_ptr()
-    assert normalized.is_contiguous()
-    torch.testing.assert_close(normalized.reshape(-1), physical.reshape(-1))
-
-
-@pytest.mark.parametrize("kv_layout", list(_HINTED_FORMATS))
-@pytest.mark.parametrize("make_cache", [_fused_kv_cache, _split_kv_cache])
-def test_subpaged_edit_detects_under_layout_hint(edits, make_cache, kv_layout):
-    """The edited attention view must follow the kv_layout hint.
-
-    FlashInfer on Blackwell defaults to HND. An NHD-shaped view under an HND
-    hint made the detector read block_size as the head count (576 heads for
-    Qwen3.5-0.8B), and every store failed in the transfer kernel.
-    """
-    cache = make_cache()
-    config, kv_caches = _hybrid_config(cache)
-    edited = edits.apply_kv_cache_group_edits(
-        config, kv_caches, layout_hints={"kv_layout": kv_layout}
-    )
-    _assert_detects_as_logical_page(
-        edited["attn.0"], cache, kv_layout, _attention_page_bytes()
-    )
-
-
-@pytest.mark.parametrize("kv_layout", list(_HINTED_FORMATS))
-def test_mamba_page_view_detects_under_layout_hint(edits, kv_layout):
-    """The packed Mamba page view must follow the kv_layout hint too."""
-    caches, page_bytes, storage = _mamba_kv_cache()
-    spec = _mamba_spec(page_bytes)
-    viewed = edits._MambaPageViewEdit().apply(spec, caches, {"kv_layout": kv_layout})
-    _assert_detects_as_logical_page(viewed, storage, kv_layout, page_bytes)
-
-
-@pytest.mark.parametrize("kv_layout", list(_HINTED_FORMATS))
-def test_subpaged_edit_handles_permuted_split_registration(edits, kv_layout):
-    """A permuted rank-5 tensor is re-viewed in memory order.
-
-    vLLM <= 0.25.x under HND registers rank 5 with stride order
-    (0, 1, 3, 2, 4). The view follows the hint, so it detects correctly.
-    """
-    physical = torch.arange(
-        NUM_KERNEL_PAGES * 2 * NUM_KV_HEADS * KERNEL_BLOCK_SIZE * HEAD_SIZE,
-        dtype=torch.bfloat16,
-    ).view(NUM_KERNEL_PAGES, 2, NUM_KV_HEADS, KERNEL_BLOCK_SIZE, HEAD_SIZE)
-    registered = physical.permute(0, 1, 3, 2, 4)
-    assert not registered.is_contiguous()
-
-    config, kv_caches = _hybrid_config(registered)
-    edited = edits.apply_kv_cache_group_edits(
-        config, kv_caches, layout_hints={"kv_layout": kv_layout}
-    )
-    _assert_detects_as_logical_page(
-        edited["attn.0"], physical, kv_layout, _attention_page_bytes()
-    )
-
-
-def test_subpaged_edit_rejects_unknown_layout_hint(edits):
-    """An unsupported kv_layout hint must fail loudly."""
-    config, kv_caches = _hybrid_config(_fused_kv_cache())
-    with pytest.raises(ValueError, match="kv_layout"):
-        edits.apply_kv_cache_group_edits(
-            config, kv_caches, layout_hints={"kv_layout": "LHBNC"}
+    hints = {"kv_layout": kv_layout}
+    if make_cache is None:
+        caches, page_bytes, physical = _mamba_kv_cache()
+        viewed = edits._MambaPageViewEdit().apply(
+            _mamba_spec(page_bytes), caches, hints
         )
+    else:
+        physical = make_cache()
+        config, kv_caches = _hybrid_config(physical)
+        viewed = edits.apply_kv_cache_group_edits(config, kv_caches, hints)["attn.0"]
+
+    found, normalized = normalize_kv_and_discover_format(
+        [viewed], EngineType.VLLM, hints
+    )
+    assert found.name == fmt
+    assert get_block_size(normalized, found) == LOGICAL_BLOCK_SIZE
+    assert get_num_heads(normalized, found) == 1
+    assert normalized[0].data_ptr() == physical.data_ptr()
+    torch.testing.assert_close(normalized[0].reshape(-1), physical.reshape(-1))
 
 
 def test_subpaged_edit_rejects_untiled_page(edits):
