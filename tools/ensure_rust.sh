@@ -5,7 +5,7 @@ if [ ! -f rust/core/Cargo.toml ]; then
     return 0
 fi
 
-lmcache_rust_minimum=$(sed -n 's/^rust-version = "\([0-9.]*\)".*/\1/p' rust/core/Cargo.toml)
+lmcache_rust_minimum=$(sed -n 's/^[[:blank:]]*rust-version[[:blank:]]*=[[:blank:]]*"\([0-9.]*\)".*/\1/p' rust/core/Cargo.toml)
 if [ -z "$lmcache_rust_minimum" ]; then
     echo "Cannot determine the minimum Rust version from rust/core/Cargo.toml" >&2
     return 1
@@ -33,7 +33,8 @@ if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && ! lmcache_rust_supported; t
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
 if ! lmcache_rust_supported; then
-    if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]; then
+    if ! command -v rustup >/dev/null 2>&1 &&
+        [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]; then
         (
             installer=$(curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs) &&
                 printf '%s\n' "$installer" | sh -s -- -y --quiet --profile minimal --no-modify-path --default-toolchain none
