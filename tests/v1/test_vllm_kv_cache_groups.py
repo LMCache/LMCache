@@ -11,7 +11,6 @@ import torch
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
     get_tokens_per_block,
-    is_non_align_mamba_group,
     is_scratch_spec,
     is_windowed_group,
     vllm_mamba_cache_mode,
@@ -960,37 +959,3 @@ def test_windowed_group_matches_vllm_offloading_sliding_window_groups(
     """Prefix-cacheable sliding-window, chunked-local and Mamba groups are
     windowed, in both vLLM group forms; full attention and scratch are not."""
     assert is_windowed_group(group) is expected
-
-
-@pytest.mark.parametrize(
-    "group,expected",
-    [
-        (MockKVCacheGroup(["l"], FullAttentionSpec(16)), False),
-        (MockKVCacheGroup(["l"], MambaSpec(16)), False),
-        (MockKVCacheGroup(["l"], MambaSpec(16, mamba_cache_mode="all")), True),
-        (
-            KVCacheGroup(
-                {"l": MambaSpec(16)},
-                MambaManager,
-                16,
-                params=SimpleNamespace(enable_prefix_caching=True),
-            ),
-            False,
-        ),
-        (
-            KVCacheGroup(
-                {"l": MambaSpec(16)},
-                MambaManager,
-                16,
-                params=SimpleNamespace(mamba_cache_mode="all"),
-            ),
-            True,
-        ),
-    ],
-)
-def test_non_align_mamba_group_matches_only_mamba_outside_align_mode(
-    group: object, expected: bool
-) -> None:
-    """Attention and align-mode Mamba groups are not matched, in both vLLM
-    group forms; a Mamba group in another mode is."""
-    assert is_non_align_mamba_group(group) is expected

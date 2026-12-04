@@ -567,6 +567,7 @@ def _construct_scheduler(
     if mamba_cache_mode is not None:
         cache_config.mamba_cache_mode = mamba_cache_mode
         kv_cache_config = SimpleNamespace(
+            has_mamba_layers=True,
             kv_cache_groups=[
                 SimpleNamespace(
                     layer_names=["attn"],
@@ -578,7 +579,7 @@ def _construct_scheduler(
                         block_size=CHUNK, mamba_cache_mode=mamba_cache_mode
                     ),
                 ),
-            ]
+            ],
         )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model="test-model", use_mla=False),
