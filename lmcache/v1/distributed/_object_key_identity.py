@@ -61,6 +61,7 @@ class ObjectKeyIdentity:
             raise ValueError("cache_salt exceeds max length 128")
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+        self.__dict__["_identity_initialized"] = True
 
     def __reduce_ex__(self, protocol: SupportsIndex) -> str | tuple[object, ...]:
         if type(self) in (ObjectKeyIdentity, _NativeObjectKeyIdentity):
@@ -77,9 +78,10 @@ class ObjectKeyIdentity:
             raise FrozenInstanceError(
                 "cannot restore state on a native object key identity"
             )
-        # A subclass can assign a default chunk_hash in __new__ before
-        # pickle restores its saved state.
-        if type(self) is ObjectKeyIdentity and "chunk_hash" in self.__dict__:
+        # Subclass defaults assigned by __new__ can be replaced during unpickling.
+        if self.__dict__.get("_identity_initialized") or (
+            type(self) is ObjectKeyIdentity and "chunk_hash" in self.__dict__
+        ):
             raise FrozenInstanceError(
                 "cannot restore state on an initialized object key identity"
             )
@@ -93,6 +95,7 @@ class ObjectKeyIdentity:
             object.__setattr__(self, name, value)
         if hasattr(self, "tags"):
             object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+        self.__dict__["_identity_initialized"] = True
 
 
 # Keep the public name used by existing pickles and older LMCache releases.
