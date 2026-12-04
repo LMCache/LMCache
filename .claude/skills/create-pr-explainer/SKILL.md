@@ -20,12 +20,16 @@ outputs, state transitions, ownership, extension points, and failure paths.
 
 ## 2. Decide from the full PR diff
 
-- **Skip** documentation-only PRs and changes whose impact a reviewer can
-  understand in a few minutes. Remove any obsolete guide link.
+- **Skip** documentation-only PRs. For other PRs, skip localized edits such as
+  an internal rename or a test fixture correction when none of the generation
+  criteria below apply. Remove any obsolete guide link.
 - **Reuse** a guide if it still applies after all changes since the head it
   explains. Compare the old and current PR diffs against their respective bases.
-- **Generate** a guide when the PR needs more context and no existing guide can
-  be verified as accurate. Follow sections 3–7.
+- **Generate** a guide if the PR changes a public API or CLI contract, changes
+  control or data flow in core paths such as cache lookup or KV transfer, or
+  exceeds 100 additions plus deletions in non-test code. Also generate when
+  understanding the impact requires tracing multiple components. Follow
+  sections 3–7 if there is no accurate guide to reuse.
 
 In **AI-generated PR explainer**, record the current head SHA and the specific
 reason for skipping or reusing the guide. For reuse, also keep the attachment
@@ -58,8 +62,8 @@ For a non-trivial change, normally include at least three substantive visuals:
 3. a responsibility/extension-boundary, test-coverage, or risk view.
 
 Tie every visual to real code and review decisions. Screenshots, stock art, and
-decorative graphics do not count. A small or documentation-only change may use
-fewer diagrams only when the artifact explains why that is sufficient.
+decorative graphics do not count. For a small change that needs a guide, use
+the diagrams that clarify it.
 
 Start with a concrete input from the pinned diff, a test or a recorded trace.
 Work out the expected result and the failure a reviewer should be able to
