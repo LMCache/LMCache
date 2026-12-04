@@ -124,11 +124,15 @@ their keys through it:
   to an earlier lookup of the request that a re-lookup replaced (vLLM's
   prefix cache shrank) or to the tail of the current hit. A re-lookup
   therefore does not drop the replaced lookup's plan: the session keeps the
-  lock set (hit, locked groups, L1 owners, read plan) of each replaced
-  lookup that hit and that no retrieve or free has released (the newest
-  first), and a range ending at that hit is released with it, once. Any
-  other range is released as part of the current lookup. A free forgets the
-  kept lock sets: it names every range they left.
+  lock set (start, hit, locked groups, L1 owners, read plan) of each
+  replaced lookup that hit. The connector names a replaced lookup's range
+  `(its start, its hit end)`: it re-looks up from token 0 a lookup that
+  started past vLLM's prefix-cache hit. So a range is released with the
+  lookup that started and ended there (the current one if it matches, else
+  the newest replaced one, once), and any other range, a tail of the current
+  hit, as part of the current lookup. Matching on both ends keeps a range
+  from taking another lookup's plan when several end at the same chunk. A
+  free forgets the kept lock sets: it names every range they left.
 - **A request that ends** with its lookup never consumed abandons it through
   the view (`abandon_prefetch_task`), which hands the locks the lookup holds
   back with their read plan: the merged result's, or the own prefetch's when

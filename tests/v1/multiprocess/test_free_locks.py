@@ -156,8 +156,8 @@ def _make_free_locks_ctx(
     session.prefetch_locked_gids = tuple(locked_gids)
     session.get_read_plan.return_value = {}
     # No replaced lookups: every range resolves as the current lookup.
-    session.lookup_locks_for.side_effect = lambda _hit: LookupLocks(
-        hit_chunks, tuple(locked_gids), {}, {}
+    session.lookup_locks_for.side_effect = lambda _start, _hit: LookupLocks(
+        lookup_start, hit_chunks, tuple(locked_gids), {}, {}
     )
     session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
     return ctx

@@ -261,7 +261,6 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         storage_manager=storage_manager,
         get_read_owners=lambda request_id: None,
         get_read_plan=lambda request_id: {},
-        note_lookup_released=lambda request_id: None,
         event_bus=SimpleNamespace(
             publish=lambda event: None,
             publish_on_stream=lambda stream, event: None,

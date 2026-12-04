@@ -666,10 +666,12 @@ class LookupModule(DiscoverableModule):
             key: Cache key whose read locks should be released.
             tp_size: Legacy wire field; ignored (kept for payload arity).
             extra_ranges: Lock ranges left over from this request's earlier,
-                abandoned lookups, as ``(start, end)`` token pairs. Each end
-                must be that lookup's hit boundary, so the range resolves to
-                exactly the keys it locked (sliding-window groups translate
-                from the hit).
+                abandoned lookups, and tails of the current hit, as
+                ``(start, end)`` token pairs. An abandoned lookup's range is
+                ``(its start, its hit boundary)``, so it resolves to exactly
+                the keys that lookup locked (sliding-window groups translate
+                from the hit); a range that matches the current lookup, or no
+                abandoned one, is released as the current lookup's.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes the server cannot use
@@ -735,7 +737,6 @@ class LookupModule(DiscoverableModule):
                     session.get_read_plan(),
                 )
             )
-            session.note_lookup_released()
         # Each extra range is released as the lookup that locked it: an
         # earlier lookup a re-lookup replaced, or a tail of the current hit.
         # A range ends at that lookup's hit boundary.
@@ -743,7 +744,7 @@ class LookupModule(DiscoverableModule):
         for range_start, range_end in extra_ranges:
             if range_start >= range_end:
                 continue
-            locks = session.lookup_locks_for(range_end // chunk_size)
+            locks = session.lookup_locks_for(range_start, range_end // chunk_size)
             range_keys = read_plan_source_keys(
                 resolve_prefetched_obj_keys(
                     self._ctx,

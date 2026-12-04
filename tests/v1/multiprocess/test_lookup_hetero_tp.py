@@ -533,13 +533,14 @@ def test_free_of_an_abandoned_lookup_releases_its_source_locks(
 def test_free_of_an_abandoned_cross_tp_range_keeps_other_locks_on_b_objects(
     mp_ctx: MPCacheServerContext, make_module: ModuleFactory
 ) -> None:
-    """The abandoned lookup read A objects; B objects stored since are locked
-    by the re-lookup and by another request. Freeing both of this request's
-    ranges releases the A locks and this request's B locks only."""
+    """The abandoned lookup (from chunk 1, chunk 0 in vLLM's prefix cache)
+    read A objects; B objects stored since are locked by the re-lookup from
+    chunk 0 and by another request. Freeing both of this request's ranges
+    releases the A locks and this request's B locks only."""
     module = make_module(2, 2, 1)
     src_keys = _store(mp_ctx, 2, 1)
     key = _lookup_key(2)
-    module.lookup(key, 2)
+    module.lookup(replace(key, start=CHUNK), 2)
     assert _poll(module, "req") == HIT_ALL
     dst_keys = _store(mp_ctx, 2, 2)
     module.lookup(_lookup_key(2, request_id="other"), 2)
@@ -548,7 +549,7 @@ def test_free_of_an_abandoned_cross_tp_range_keeps_other_locks_on_b_objects(
     assert _poll(module, "req") == HIT_ALL
     assert mp_ctx.get_read_plan("req") == {}
 
-    module.free_lookup_locks(key, 2, extra_ranges=((0, HIT_ALL),))
+    module.free_lookup_locks(key, 2, extra_ranges=((CHUNK, HIT_ALL),))
 
     sm = mp_ctx.storage_manager
     assert _num_locked(sm, src_keys) == 0
@@ -571,6 +572,57 @@ def test_free_of_the_lookup_tail_releases_its_source_locks(
     )
 
     assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+
+
+def test_free_of_the_tail_after_a_released_lookup_uses_the_current_lookup(
+    mp_ctx: MPCacheServerContext, make_module: ModuleFactory
+) -> None:
+    """A lookup already released (here by a free; a retrieve does the same)
+    does not answer for a range of the re-lookup that replaced it: a re-lookup
+    with the same hit frees its own tail with its own lock set, not the
+    released lookup's read plan."""
+    module = make_module(2, 2, 1)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 1)
+    key = _lookup_key(2)
+    module.lookup(key, 2)
+    assert _poll(module, "req") == HIT_ALL
+    module.free_lookup_locks(key, 2)
+    dst_keys = _store(mp_ctx, 2, 2)
+    module.lookup(key, 2)
+    assert _poll(module, "req") == HIT_ALL
+    assert mp_ctx.get_read_plan("req") == {}
+
+    module.free_lookup_locks(
+        replace(key, end=CHUNK), 2, extra_ranges=((CHUNK, HIT_ALL),)
+    )
+
+    assert _num_locked(sm, dst_keys) == 0
+    assert _num_resident(sm, src_keys) == len(src_keys)
+
+
+def test_free_of_a_replaced_lookup_after_a_free_that_released_none_of_it(
+    mp_ctx: MPCacheServerContext, make_module: ModuleFactory
+) -> None:
+    """A lookup from chunk 1 (chunk 0 in vLLM's prefix cache) whose free
+    released nothing of it is still replaced with its locks: the free of its
+    range releases its source locks, not the re-lookup's."""
+    module = make_module(2, 2, 1)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 1)
+    key = _lookup_key(2)
+    from_chunk_1 = replace(key, start=CHUNK)
+    module.lookup(from_chunk_1, 2)
+    assert _poll(module, "req") == HIT_ALL
+    module.free_lookup_locks(replace(key, end=CHUNK), 2)
+    dst_keys = _store(mp_ctx, 2, 2)
+    module.lookup(key, 2)
+    assert _poll(module, "req") == HIT_ALL
+
+    module.free_lookup_locks(key, 2, extra_ranges=((CHUNK, HIT_ALL),))
+
+    assert _num_locked(sm, src_keys) == 0
+    assert _num_locked(sm, dst_keys) == 0
 
 
 @pytest.mark.parametrize("stage", ["own", "cross_tp"])

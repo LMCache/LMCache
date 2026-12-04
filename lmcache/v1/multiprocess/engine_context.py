@@ -597,17 +597,6 @@ class MPCacheServerContext:
         session = self._session_manager.get(request_id)
         return session.get_read_plan() if session is not None else {}
 
-    def note_lookup_released(self, request_id: str) -> None:
-        """Note that a retrieve released a request's lookup locks; see
-        :meth:`Session.note_lookup_released`.
-
-        Args:
-            request_id: Request whose lookup the retrieve read.
-        """
-        session = self._session_manager.get(request_id)
-        if session is not None:
-            session.note_lookup_released()
-
     def get_read_owners(self, request_id: str) -> dict[ObjectKey, int] | None:
         """Get the exact prefetch owners for a request, or None for legacy single L1.
 

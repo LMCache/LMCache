@@ -1437,7 +1437,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # Chunks the lookup served from objects in another form are read,
             # and their locks released, on those objects.
             read_plan = self._ctx.get_read_plan(key.request_id)
-            self._ctx.note_lookup_released(key.request_id)
             retained_keys = (
                 read_plan_source_keys(
                     [
