@@ -110,7 +110,7 @@ PY
 wait_for_registrations() {
     python3 - "$LMCACHE_HTTP_PORT" "$RECOVER_TIMEOUT" \
         "${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}" "$OUT_DIR/registrations.json" "$1" \
-        "${RR_EXCLUDE_REGISTRATIONS:-}" <<'PY'
+        "${RR_EXCLUDE_REGISTRATIONS:-}" "${RR_EXPECTED_WORKERS:-}" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -118,7 +118,13 @@ import time
 import urllib.error
 import urllib.request
 
-port, timeout, mode, snapshot, action, excluded_snapshot = sys.argv[1:]
+port, timeout, mode, snapshot, action, excluded_snapshot, worker_count = sys.argv[1:]
+if action == "snapshot" and worker_count:
+    if not worker_count.isascii() or not worker_count.isdecimal() or int(worker_count) < 1:
+        raise SystemExit("RR_EXPECTED_WORKERS must be a positive integer")
+    expected_count = int(worker_count)
+else:
+    expected_count = None
 key = "non_cuda_context_meta" if mode == "engine_driven" else "cache_context_meta"
 if action == "recover":
     expected = set(json.loads(Path(snapshot).read_text()))
@@ -136,6 +142,9 @@ while time.monotonic() < deadline:
             status = json.load(response)
         ids = set(status.get(key, {})) - excluded
         Path(snapshot + "." + action).write_text(json.dumps(status, indent=2))
+        if action == "snapshot" and expected_count is not None and len(ids) != expected_count:
+            time.sleep(1)
+            continue
         if ids and (action == "snapshot" or expected <= ids):
             if action == "snapshot":
                 Path(snapshot).write_text(json.dumps(sorted(ids)))
@@ -144,6 +153,8 @@ while time.monotonic() < deadline:
     except (urllib.error.URLError, TimeoutError):
         pass
     time.sleep(1)
+if expected_count is not None:
+    raise SystemExit(f"Timed out waiting to snapshot {expected_count} Worker registrations")
 raise SystemExit(f"Timed out waiting for {action} of registrations {sorted(expected)}")
 PY
 }

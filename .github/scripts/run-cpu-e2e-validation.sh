@@ -976,7 +976,8 @@ if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
   # Offline vLLM registers its local model path instead of the served model ID.
   export RR_TOKENS_PER_GB=$((1024 * 1024 * 1024 / 36864))
   export RR_EXCLUDE_REGISTRATIONS="$ARTIFACT_DIR/registrations-before-vllm-restart.json"
-  RR_PREPARE_ONLY=1 bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
+  RR_PREPARE_ONLY=1 RR_EXPECTED_WORKERS=1 \
+    bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
   FT_REUSE_SERVICES=1 NUM_PROMPTS=16 RANDOM_INPUT_LEN=512 RANDOM_OUTPUT_LEN=32 \
     FT_REQUEST_RATE=2 FT_KILL_DELAY=1 \
     bash "$MP_SCRIPTS/workloads/vllm/fault-tolerance.sh"
