@@ -1294,11 +1294,54 @@ def test_create_recorded_event_skips_unregistered_recovery_context(fake_adapter)
     recovery_context.create_recorded_event.assert_not_called()
 
 
+@pytest.mark.parametrize("direction", ["store", "retrieve"])
+def test_batch_submitted_after_recovery_shares_one_new_event(
+    fake_adapter, monkeypatch, direction
+):
+    """The connector creates one event per batch before it submits. If the
+    server recovers in between, the submits must not hand the context the
+    ``None`` taken while degraded: LMCache-driven contexts reject it, and so
+    does the async engine-driven store. The first submit records an event on
+    the recovered context and the rest of the batch reuses it, as a healthy
+    batch shares the connector's event. Events are kept by request ID and one
+    request can store twice in a batch (its grid tail and its exact tail), so
+    a second event would release the first while its transfer is pending."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    adapter.start_heartbeat()
+    heartbeat = FakeHeartbeatThread.instances[0]
+    heartbeat.health_event.clear()
+
+    event = adapter.create_recorded_event()
+    heartbeat.simulate_successful_ping()
+
+    assert event is None
+    recovered_ctx = contexts[-1]
+    assert recovered_ctx is not contexts[0]
+    assert adapter.transfer_ctx is recovered_ctx
+    first, second = MagicMock(name="first_event"), MagicMock(name="second_event")
+    recovered_ctx.create_recorded_event.side_effect = [first, second]
+    request_ids = ["a", "b"]
+    ops = [_op([[0]]), _op([[1]])]
+    if direction == "store":
+        adapter.batched_submit_store_requests(request_ids, ops, event)
+        submit = recovered_ctx.submit_store
+        pending_events = adapter.store_events
+    else:
+        adapter.batched_submit_retrieve_requests(request_ids, ops, event)
+        submit = recovered_ctx.submit_retrieve
+        pending_events = adapter.retrieve_events
+    submitted_events = [call.args[4] for call in submit.call_args_list]
+    assert submitted_events == [first, first]
+    assert [pending_events[req_id] for req_id in request_ids] == [first, first]
+
+
 def test_none_event_is_not_retained(fake_adapter, monkeypatch):
     """Synchronous engine-driven requests do not retain a placeholder event."""
     adapter, _send_mock, _future = fake_adapter
     monkeypatch.setattr(adapter, "_ensure_heartbeat_started", lambda: None)
     transfer_ctx = MagicMock()
+    # The synchronous engine-driven context orders transfers without an event.
+    transfer_ctx.create_recorded_event.return_value = None
     transfer_ctx.submit_store.return_value = MagicMock()
     transfer_ctx.submit_retrieve.return_value = MagicMock()
     adapter.transfer_ctx = transfer_ctx
