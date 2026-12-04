@@ -96,6 +96,8 @@ def test_native_identity_rejects_replacing_or_removing_the_backing_key() -> None
         setattr(key.identity, "_native_key", native.ObjectKey(b"other", "model", 7))
     with pytest.raises(FrozenInstanceError):
         delattr(key.identity, "_native_key")
+    with pytest.raises(FrozenInstanceError):
+        key.identity.__init__(chunk_hash=b"other", model_name="model", kv_rank=7)
     assert entries[ObjectKey(b"chunk", "model", 7)] == "value"
 
 

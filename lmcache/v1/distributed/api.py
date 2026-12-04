@@ -315,6 +315,8 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
         cache_salt: str = "",
         tags: Mapping[str, str] | None = None,
     ) -> None:
+        if hasattr(self, "_native_key"):
+            raise FrozenInstanceError("cannot reinitialize object key identity")
         if tags is not None:
             validate_identity_tags(tags)
         object.__setattr__(
