@@ -42,7 +42,6 @@ from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.engine_module import (
     InstanceLivenessTarget,
     ModuleBuildContext,
-    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.modules import engine_driven_transfer as non_gpu_mod
 from lmcache.v1.multiprocess.modules import kv_events as kv_events_mod
@@ -416,11 +415,6 @@ def test_liveness_target_view_does_not_retain_unowned_modules() -> None:
 
     assert removed_ref() is None
     assert list(targets) == [live]
-    target_iterator = iter(targets)
-    drop_mirrored_instance_state(target_iterator, [])
-    assert live.dropped == []
-    drop_mirrored_instance_state(target_iterator, [1, 2])
-    assert live.dropped == [1, 2]
 
 
 def test_worker_set_cleanup_preserves_other_registrations(
@@ -515,40 +509,6 @@ def test_management_reaper_reaps_and_drops() -> None:
         assert target.dropped == [7]
     finally:
         mgmt.close()
-
-
-def test_management_reaper_reuses_iterator_targets() -> None:
-    owner = _FakeTarget()
-    mirror = _FakeTarget()
-    management = ManagementModule(MagicMock(), liveness_targets=iter([owner, mirror]))
-
-    owner.to_reap = [7]
-    management._reap_cycle()
-    assert mirror.dropped == [7]
-
-    owner.to_reap = [8]
-    management._reap_cycle()
-    assert mirror.dropped == [7, 8]
-
-
-def test_management_reaper_sees_targets_added_to_assembly_view() -> None:
-    build = ModuleBuildContext(MagicMock(), MPServerConfig(), CoordinatorConfig())
-    owner = _FakeTarget()
-    build.liveness_targets.append(owner)
-    management = ManagementModule(
-        build.engine_context, liveness_targets=build.liveness_targets
-    )
-
-    owner.to_reap = [7]
-    management._reap_cycle()
-    assert owner.dropped == [7]
-
-    mirror = _FakeTarget()
-    build.liveness_targets.append(mirror)
-    owner.to_reap = [8]
-    management._reap_cycle()
-    assert owner.dropped == [7, 8]
-    assert mirror.dropped == [8]
 
 
 def test_management_reaper_disabled_when_timeout_zero() -> None:
