@@ -885,14 +885,8 @@ class BorrowedMemoryObj(MemoryObj):
             RuntimeError: If the object is already bound.
             ValueError: If ``address`` is negative or ``source`` is empty.
         """
-        if self._lease is not None:
-            raise RuntimeError("BorrowedMemoryObj is already bound")
-        if address < 0 or not source:
-            raise ValueError("borrowed bytes need the owner's address and source")
+        self._bind_lease(lease, address, source)
         self._read_many = read_many
-        self.meta.address = address
-        self._source = source
-        self._lease = lease
 
     @property
     def lease(self) -> Lease:
@@ -942,6 +936,17 @@ class BorrowedMemoryObj(MemoryObj):
         self.invalidate()
         if self._lease is not None:
             self._lease[1]()
+
+    def _bind_lease(self, lease: Lease, address: int, source: str) -> None:
+        """Put the unbound placeholder under its lease and record where the
+        owner keeps the bytes; bind's checks and errors."""
+        if self._lease is not None:
+            raise RuntimeError("BorrowedMemoryObj is already bound")
+        if address < 0 or not source:
+            raise ValueError("borrowed bytes need the owner's address and source")
+        self.meta.address = address
+        self._source = source
+        self._lease = lease
 
     def same_bytes(self, other: "BorrowedMemoryObj") -> bool:
         """Return whether ``other`` is a view of the same bytes as this one."""
@@ -1052,16 +1057,16 @@ class BorrowedMemoryObj(MemoryObj):
     # -- MemoryObj: no local bytes -------------------------------------------
 
     @property
-    def tensor(self) -> None:
+    def tensor(self) -> torch.Tensor | None:
         """Return None: the bytes are not in local memory."""
         return None
 
     @property
-    def raw_tensor(self) -> None:
+    def raw_tensor(self) -> torch.Tensor | None:
         """Return None: the bytes are not in local memory."""
         return None
 
-    def get_tensor(self, index: int) -> None:
+    def get_tensor(self, index: int) -> torch.Tensor | None:
         """Return None: the bytes are not in local memory."""
         return None
 
@@ -1082,6 +1087,104 @@ class BorrowedMemoryObj(MemoryObj):
             RuntimeError: Always.
         """
         raise RuntimeError("BorrowedMemoryObj has no local bytes; use read_many")
+
+
+class MappedBorrowedMemoryObj(BorrowedMemoryObj):
+    """A borrowed object whose owner's bytes are mapped into this process.
+
+    The shadow L1 of a segment both hosts map (shared CXL memory) creates it
+    as a placeholder. A borrower's load binds it with bind_view to a lease
+    and a view of the bytes; from then on the tensor accessors return the
+    view, so it is read like any host-memory object. release drops the view.
+    """
+
+    def __init__(self, metadata: MemoryObjMetadata) -> None:
+        super().__init__(metadata)
+        self._view: torch.Tensor | None = None
+
+    def bind_view(
+        self, lease: Lease, *, view: torch.Tensor, address: int, source: str
+    ) -> None:
+        """Bind the placeholder to its lease and a view of the bytes; once
+        per object.
+
+        Args:
+            lease: The owner's reservation.
+            view: The owner's bytes as mapped here: uint8, the object's size.
+            address: The owner's address of the bytes.
+            source: The owner; with address it identifies the bytes.
+
+        Raises:
+            RuntimeError: If the object is already bound.
+            ValueError: If address is negative, source is empty, or view is
+                not the object's size in bytes.
+        """
+        if view.dtype != torch.uint8 or view.numel() != self.meta.phy_size:
+            raise ValueError(
+                f"view of {view.numel()} {view.dtype} elements does not match "
+                f"the object's {self.meta.phy_size} bytes"
+            )
+        self._bind_lease(lease, address, source)
+        self._view = view
+
+    def release(self) -> None:
+        """Invalidate the object, drop its view and end its lease; repeated
+        calls are no-ops."""
+        self._view = None
+        super().release()
+
+    @property
+    def tensor(self) -> torch.Tensor | None:
+        """Return the first group's tensor over the view; None without one."""
+        return self.get_tensor(0)
+
+    @property
+    def raw_tensor(self) -> torch.Tensor | None:
+        """Return the uint8 view; None before binding and after release."""
+        return self._view
+
+    def get_tensor(self, index: int) -> torch.Tensor | None:
+        """Return group index's tensor over the view.
+
+        Args:
+            index: Object-group index within the object.
+
+        Returns:
+            The tensor; None without a view or for an index out of range.
+        """
+        view = self._view
+        shapes, dtypes = self.get_shapes(), self.get_dtypes()
+        if view is None or not 0 <= index < len(shapes):
+            return None
+        start = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(shapes[:index], dtypes[:index], strict=True)
+        )
+        size = shapes[index].numel() * dtypes[index].itemsize
+        return view[start : start + size].view(dtypes[index]).view(shapes[index])
+
+    @property
+    def byte_array(self) -> memoryview:
+        """Return the view's bytes.
+
+        Raises:
+            RuntimeError: Without a view.
+        """
+        return memoryview(self._require_view().numpy())
+
+    @property
+    def data_ptr(self) -> int:
+        """Return the view's address.
+
+        Raises:
+            RuntimeError: Without a view.
+        """
+        return self._require_view().data_ptr()
+
+    def _require_view(self) -> torch.Tensor:
+        if self._view is None:
+            raise RuntimeError("MappedBorrowedMemoryObj has no local bytes")
+        return self._view
 
 
 class AddressManager:
@@ -1418,6 +1521,7 @@ _CORE_EXPORTS = [
     "FreeBlock",
     "GDSMemoryObject",
     "Lease",
+    "MappedBorrowedMemoryObj",
     "MemoryAllocatorInterface",
     "MemoryFormat",
     "MemoryObj",
