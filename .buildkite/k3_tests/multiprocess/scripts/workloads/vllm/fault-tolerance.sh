@@ -176,10 +176,10 @@ if ! run_bench "Warmup (with LMCache)" "ft_warmup.json"; then
     exit 1
 fi
 
-# Extract duration to calibrate kill timing
-WARMUP_DURATION=$(python3 -c "import json; print(json.load(open('$FT_DIR/ft_warmup.json'))['duration'])")
-KILL_DELAY="${FT_KILL_DELAY:-$(python3 -c "print(max(3, int($WARMUP_DURATION * 0.4)))")}"
-echo "Warmup took ${WARMUP_DURATION}s. Fault injection will wait ${KILL_DELAY}s after inference is first observed."
+# Warmup fills the cache, so the next benchmark can finish much faster.
+# Time the fault from observed inference with a short default delay.
+KILL_DELAY="${FT_KILL_DELAY:-1}"
+echo "Fault injection will wait ${KILL_DELAY}s after inference is first observed."
 
 curl -fsS --max-time 10 "http://localhost:${LMCACHE_HTTP_PORT:-8080}/status" \
     > "$FT_DIR/registrations.json" || exit 1
