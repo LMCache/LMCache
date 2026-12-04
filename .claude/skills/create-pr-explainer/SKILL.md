@@ -1,15 +1,12 @@
 ---
 name: create-pr-explainer
-description: Decide whether an AI-assisted LMCache pull request needs a bilingual HTML explainer, then generate, validate, publish, or retain it as appropriate. Use when opening a PR or updating it for a new head.
+description: Decide whether to skip, reuse, or generate a bilingual HTML explainer when opening or updating an AI-assisted LMCache PR.
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, Agent
 ---
 
 # Create PR Explainer
 
-Use the full PR diff to decide whether a reviewer-facing HTML artifact would
-help a maintainer understand and review the change without prior project context.
-Record the exact head and base SHAs in each published guide so a later update
-can reconstruct the diff it explains.
+Record the base and head SHAs in each guide so its PR diff can be reconstructed.
 
 ## 1. Gather exact evidence
 
@@ -21,35 +18,18 @@ review state, unresolved threads, and validation status.
 Do not infer call chains from filenames alone. Trace real symbols, inputs,
 outputs, state transitions, ownership, extension points, and failure paths.
 
-## 2. Decide whether to generate, keep, or skip
+## 2. Decide from the full PR diff
 
-- **Skip for an easy-to-review PR.** If the PR contains only documentation
-  changes, or the description and full diff let a maintainer understand the
-  change and its impact in a few minutes, skip the HTML. For example, a local
-  rename or a typo fix may qualify. Diff size alone is insufficient because a
-  one-line change can affect behavior, compatibility, or risk.
-- **Keep an existing guide when its content still applies.** Compare the
-  latest PR diff with the diff the linked guide explained. Start from the
-  guide's pinned head, not the immediately preceding commit, so the check
-  includes all intervening changes. Account for base changes and rebases by
-  comparing each head against its corresponding PR base. Check whether the
-  guide's walkthrough, diagrams, test rationale, validation claims, and risk
-  assessment still apply. Small edits such as correcting a typo outside the
-  walkthrough may qualify.
-- **Generate or refresh when the PR needs more context.** Generate an initial
-  guide for a substantial change, including a PR that grew after an earlier
-  skip. Refresh an existing guide if cumulative changes affect what it
-  explains or if you cannot verify that it still applies. If the full PR has
-  become easy to review, skip generation and remove any obsolete link.
+- **Skip** documentation-only PRs and changes whose impact a reviewer can
+  understand in a few minutes. Remove any obsolete guide link.
+- **Reuse** a guide if it still applies after all changes since the head it
+  explains. Compare the old and current PR diffs against their respective bases.
+- **Generate** a guide when the PR needs more context and no existing guide can
+  be verified as accurate. Follow sections 3–7.
 
-Record the decision in the PR description under **AI-generated PR explainer**.
-If you skip, name the latest SHA and explain what makes the PR easy to review.
-If you keep the guide, retain the link and its original explained SHA, name the
-latest SHA, and describe what changed and why it did not require a new guide.
-For example, “The guide explains `<explained SHA>`. No new guide for
-`<latest SHA>` because the intervening commits corrected prose and left the
-walkthrough, behavior, and tests accurate.” Follow sections 3–7 when generating
-or refreshing the HTML. For an update to an existing PR, also follow section 8.
+In **AI-generated PR explainer**, record the current head SHA and the specific
+reason for skipping or reusing the guide. For reuse, also keep the attachment
+link and its original explained SHA.
 
 ## 3. Build a detailed technical narrative
 
@@ -167,18 +147,13 @@ Pages, another repository, a branch, a gist, or any other hosting resource.
 
 ## 8. Update an existing PR
 
-For every later AI-assisted code update:
-
-1. move the PR back to Draft before presenting the new code to reviewers;
-2. apply the decision in section 2 for the new head;
-3. update the PR title, description, and validation evidence for the new head,
-   and record the explainer decision in the PR description;
-4. leave the human line-by-line review checkbox incomplete; only the submitting
-   human may mark that revision Ready for review.
+Move the PR back to Draft before presenting AI-assisted code changes. Apply
+section 2 and refresh the title, description, and validation evidence for the
+new head. Leave the line-by-line review checkbox for the submitting human, who
+marks the revision Ready for review after reviewing it.
 
 ## 9. Report
 
-Report the current head and explainer decision. For a generated or retained
-guide, include the explained SHA and published attachment URL. Include the
-local artifact path for newly generated HTML. Report validation performed,
-known gaps, and confirmation that the PR remains Draft.
+Report the current head, explainer decision, validation, gaps, and Draft status.
+For a linked guide, include the explained SHA and attachment URL. For new HTML,
+include its local path.
