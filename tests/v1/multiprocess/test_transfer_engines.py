@@ -61,11 +61,21 @@ _TAGS_BY_L1 = {
 }
 
 
+class _OnStreamContext(DMAContext):
+    """A context with the on-stream defaults and nothing to release."""
+
+    def maybe_execute_bulky_transfer(self, transfer) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+
 @pytest.fixture(autouse=True)
 def _nic_context_without_staging(monkeypatch) -> None:
     """The real NIC context registers staging with a transfer channel; these
     tests only route steps to it."""
-    monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, DMAContext)
+    monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, _OnStreamContext)
 
 
 def _cache_context() -> MagicMock:
@@ -411,7 +421,7 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
     assert calls == [("gpu_dma", (0, 2))]
 
 
-class _RecordingContext(DMAContext):
+class _RecordingContext(_OnStreamContext):
     """Logs its flush and abort under a name; its flush may raise."""
 
     def __init__(self, name: str, log: list, error: Exception | None = None) -> None:

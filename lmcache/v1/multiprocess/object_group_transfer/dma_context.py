@@ -93,7 +93,7 @@ class DMAContext(ABC):
         """
         on_done(True)
 
-    def abort(self) -> None:
+    def abort(self) -> None:  # noqa: B027 -- on-stream contexts keep nothing
         """Drop the steps kept since the last flush; nothing to do on-stream.
 
         Called in place of flush when the retrieve failed.
