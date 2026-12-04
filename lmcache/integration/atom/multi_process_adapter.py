@@ -131,6 +131,7 @@ class AtomMPTransferSpec:
     end: int = 0
     chunk_hashes: bytes | None = None
     cache_salt: str = ""
+    state_units: tuple[int, ...] = ()
 
 
 class AtomMPSchedulerAdapter:
