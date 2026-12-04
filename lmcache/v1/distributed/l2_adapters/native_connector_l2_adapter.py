@@ -73,6 +73,8 @@ def _object_key_to_string(key: ObjectKey) -> str:
 def _obj_to_memoryview(
     obj: MemoryObj,
     pad_to_physical: bool = False,
+    *,
+    clear_padding: bool = False,
 ) -> memoryview:  # type: ignore[type-arg]
     """Extract a byte-oriented memoryview from a MemoryObj.
 
@@ -86,7 +88,7 @@ def _obj_to_memoryview(
     ``get_physical_size()`` bytes starting at ``data_ptr``. The view is a
     zero-copy pointer overlay (no payload is allocated or copied). The
     padding tail belongs to the object's own allocation and stays within the
-    L1 arena, but its contents are undefined and are transferred as-is. This
+    L1 arena. Stores clear it to avoid exposing bytes from a prior use. This
     mode exists for O_DIRECT / DMA native connectors that require buffer
     lengths aligned to the L1 alignment (e.g. 4096 bytes).
 
@@ -94,6 +96,7 @@ def _obj_to_memoryview(
         obj: The memory object to expose.
         pad_to_physical: Whether to include allocator alignment padding when
             present.
+        clear_padding: Zero the padding before submitting a store.
 
     Returns:
         A byte-oriented memoryview over the object's bytes.
@@ -104,6 +107,9 @@ def _obj_to_memoryview(
         and obj.get_physical_size() > obj.get_size()
     ):
         num_bytes = obj.get_physical_size()
+        if clear_padding:
+            logical_size = obj.get_size()
+            ctypes.memset(obj.data_ptr + logical_size, 0, num_bytes - logical_size)
         arr_type = _cached_ubyte_array_type(num_bytes)
         ubyte_ptr = ctypes.cast(obj.data_ptr, ctypes.POINTER(ctypes.c_ubyte))
         byte_array = arr_type.from_address(ctypes.addressof(ubyte_ptr.contents))
@@ -247,7 +253,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
-            _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
+            _obj_to_memoryview(obj, self._pad_buffers_to_alignment, clear_padding=True)
+            for obj in objects
         ]
         # Charge the byte count actually submitted to the backend: the
         # physical (alignment-padded) size when padding is enabled and

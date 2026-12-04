@@ -39,6 +39,7 @@ _LMCACHE_ONLY_KEYS = {
     "type",
     "num_workers",
     "eviction",
+    "serde",
     "per_op_workers",
 }
 
@@ -47,16 +48,11 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
     """Config for an L2 adapter backed by the native
     C++ Mooncake Store connector.
 
-    ``setup_config`` is a string-to-string dict forwarded
-    **as-is** to mooncake's
-    ``RealClient::setup_internal(ConfigDict)``.
-    LMCache does NOT interpret, validate, or fill in
-    defaults for any mooncake keys — that is mooncake's
-    responsibility.
+    The native connector uses replica counts for writes and forwards the
+    remaining SDK settings to ``RealClient::setup_internal(ConfigDict)``.
 
     Fields:
-        setup_config: Mooncake SDK configuration forwarded
-            as-is to ``RealClient::setup_internal()``.
+        setup_config: SDK setup settings and optional write replica counts.
         num_workers: Shared worker thread count (default 4,
             must be > 0).  Used for any op whose lane key
             is not present in ``per_op_workers``.
@@ -78,14 +74,27 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             per_op_workers
         )
         self.setup_config: dict[str, str] = dict(setup_config)
+        self.has_nof_replicas = int(self.setup_config.get("nof_replica_num", "0")) > 0
+        protocol = self.setup_config.get("protocol", "tcp")
+        if self.has_nof_replicas and protocol not in ("tcp", "rdma"):
+            raise ValueError("Mooncake NoF replicas require protocol=tcp or rdma")
+        self.requires_l1_registration = protocol == "rdma" or self.has_nof_replicas
+        self._ssd_only = (
+            self.has_nof_replicas and int(setup_config.get("replica_num", "1")) == 0
+        )
+
+    def validate_l1_hugepages(self, use_hugepages: bool) -> None:
+        """Raise ValueError if SSD-only placement lacks a hugepage-enabled L1."""
+        if self._ssd_only and not use_hugepages:
+            raise ValueError("Mooncake SSD-only placement requires --l1-use-hugepages")
 
     @classmethod
     def from_dict(cls, d: dict[str, object]) -> "MooncakeStoreL2AdapterConfig":
         """Construct a config from a raw configuration dict.
 
         LMCache-only keys (``type``, ``num_workers``, ``eviction``,
-        ``per_op_workers``) are consumed locally.  All other keys are
-        forwarded to mooncake as string values.
+        ``per_op_workers``, ``serde``) are consumed locally.  All other keys are
+        passed to the native connector as string values.
 
         Args:
             d: Raw configuration dict (typically from JSON/CLI).
@@ -94,14 +103,14 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             A validated ``MooncakeStoreL2AdapterConfig``.
 
         Raises:
-            ValueError: If ``num_workers`` or ``per_op_workers`` values
-                are invalid.
+            ValueError: If worker settings are invalid or NoF replicas are
+                requested with an unsupported transport.
         """
         num_workers = cast(int, d.get("num_workers", 4))  # validated in __init__
 
         per_op_workers = L2AdapterConfigBase._parse_per_op_workers_from_dict(d)
         # Everything except LMCache-only keys is
-        # forwarded to mooncake as str values.
+        # passed to the native connector as str values.
         setup: dict[str, str] = {}
         for k, v in d.items():
             if k in _LMCACHE_ONLY_KEYS:
@@ -119,12 +128,11 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
     def help(cls) -> str:
         return (
             "Mooncake Store L2 adapter config.\n"
-            "All keys except LMCache-only keys are "
-            "forwarded as-is to mooncake's "
-            "setup_internal(ConfigDict).\n"
-            "When protocol=rdma, LMCache must provide "
-            "a valid L1 memory descriptor for "
-            "preregistration.\n"
+            "replica_num and nof_replica_num set memory and NVMe-oF replica counts "
+            "per write (defaults: 1 and 0). Other SDK keys are forwarded to "
+            "setup_internal(ConfigDict). SSD-only placement requires "
+            "--l1-use-hugepages. RDMA or any NoF replicas require an L1 "
+            "memory descriptor for preregistration.\n"
             "Refer to mooncake documentation for "
             "available setup keys.\n"
             "- num_workers (int): C++ worker threads "
@@ -145,16 +153,15 @@ def _create_mooncake_store_l2_adapter(
     """Create a NativeConnectorL2Adapter backed by the
     C++ Mooncake Store connector.
 
-    When ``config.setup_config["protocol"] == "rdma"``,
-    a valid ``l1_memory_desc`` must be provided so the
-    native Mooncake client can preregister the L1 memory
-    region for RDMA access.
+    RDMA transport and NVMe-oF replicas both require a contiguous L1
+    region that the native Mooncake client can preregister.
 
     Raises:
         RuntimeError: If the native C++ Mooncake extension
             is unavailable.
-        ValueError: If RDMA protocol is requested but
-            ``l1_memory_desc`` is missing or invalid.
+        ValueError: If L1 registration is required but
+            ``l1_memory_desc`` is missing or invalid, or SSD-only placement
+            is requested without a hugepage-enabled L1.
     """
     try:
         # First Party
@@ -178,19 +185,20 @@ def _create_mooncake_store_l2_adapter(
     if not isinstance(config, MooncakeStoreL2AdapterConfig):
         raise ValueError(f"Expected MooncakeStoreL2AdapterConfig, got {type(config)}")
     l1_registration = L1RegistrationConfig()
-    if config.setup_config.get("protocol") == "rdma":
+    if config.requires_l1_registration:
         if l1_memory_desc is None:
             raise ValueError(
-                "RDMA protocol is enabled, but no L1 memory descriptor "
+                "Mooncake requires L1 registration, but no L1 memory descriptor "
                 "was provided; cannot create Mooncake Store L2 adapter."
             )
         elif l1_memory_desc.ptr == 0 or l1_memory_desc.size <= 0:
             raise ValueError(
-                "RDMA protocol is enabled, but the L1 memory descriptor "
+                "Mooncake requires L1 registration, but the L1 memory descriptor "
                 "is invalid (ptr=%d, size=%d); cannot create Mooncake Store L2 adapter."
                 % (l1_memory_desc.ptr, l1_memory_desc.size)
             )
         else:
+            config.validate_l1_hugepages(l1_memory_desc.use_hugepages)
             l1_registration.enabled = True
             l1_registration.base = l1_memory_desc.ptr
             l1_registration.size = l1_memory_desc.size
@@ -208,9 +216,12 @@ def _create_mooncake_store_l2_adapter(
         config.per_op_workers,
         l1_registration.enabled and l1_registration.size > 0,
     )
-    return NativeConnectorL2Adapter(
-        native_client, MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
-    )
+    tags = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+    if config.has_nof_replicas:
+        return NativeConnectorL2Adapter(
+            native_client, tags, pad_buffers_to_alignment=True
+        )
+    return NativeConnectorL2Adapter(native_client, tags)
 
 
 # Self-register config type and adapter factory

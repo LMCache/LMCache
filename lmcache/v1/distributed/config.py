@@ -209,9 +209,8 @@ def requires_single_l1_memory_region(
     type_name = get_type_name_for_config(adapter_config)
     if type_name in _SINGLE_REGION_L2_ADAPTERS:
         return type_name
-    if (
-        type_name == "mooncake_store"
-        and getattr(adapter_config, "setup_config", {}).get("protocol") == "rdma"
+    if type_name == "mooncake_store" and getattr(
+        adapter_config, "requires_l1_registration", False
     ):
         return type_name
     return None
@@ -836,6 +835,11 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
             the device range of a Device-DAX L1, or more than one shared
             Device-DAX L1 or an unsupported one is configured.
     """
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.mooncake_store_l2_adapter import (
+        MooncakeStoreL2AdapterConfig,
+    )
+
     by_tag = {c.tag: c for c in config.l1_manager_configs}
     shared = [
         c
@@ -867,6 +871,12 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     }
     for adapter_config in config.l2_adapter_config.adapters:
         device_config = unwrap_l2_adapter_config(adapter_config)
+        if isinstance(device_config, MooncakeStoreL2AdapterConfig):
+            # Reject this before allocating the pools. With multiple L1s the
+            # adapter factory also validates the specific region it receives.
+            device_config.validate_l1_hugepages(
+                any(c.memory_config.use_hugepages for c in by_tag.values())
+            )
         if get_type_name_for_config(device_config) != "dax":
             continue
         for device in cast(Any, device_config).devices:

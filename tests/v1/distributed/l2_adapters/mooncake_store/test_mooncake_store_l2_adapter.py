@@ -9,13 +9,16 @@ extension is not available.
 
 # Standard
 from typing import Any, cast
+from uuid import uuid4
 import os
 import select
 import sys
+import tempfile
 import types
 
 # Third Party
 import pytest
+import requests
 import torch
 
 # First Party
@@ -137,6 +140,23 @@ def wait_for_event_fd(event_fd: int, timeout: float = 10.0) -> bool:
 
 class TestMooncakeStoreL2AdapterConfig:
     """Unit tests for MooncakeStoreL2AdapterConfig."""
+
+    def test_ssd_only_rejects_default_l1_at_config_time(self):
+        # First Party
+        from lmcache.v1.distributed.config import parse_args
+
+        adapter = '{"type": "mooncake_store", "replica_num": 0, "nof_replica_num": 1}'
+        with pytest.raises(ValueError, match="requires --l1-use-hugepages"):
+            parse_args(
+                [
+                    "--l1-size-gb",
+                    "1",
+                    "--eviction-policy",
+                    "LRU",
+                    "--l2-adapter",
+                    adapter,
+                ]
+            )
 
     def test_from_dict_minimal(self):
         """Minimal dict with only mooncake keys should work."""
@@ -378,8 +398,8 @@ def _install_fake_mooncake_extension(
 class TestMooncakeStoreL1RegistrationFactory:
     """Tests for Mooncake TCP/RDMA L1 registration factory behavior.
 
-    RDMA creation must receive a valid L1 memory descriptor; TCP creation
-    must not enable preregistration even if a descriptor is provided.
+    RDMA and NoF both require a registered L1 region. Memory-only TCP
+    uses the client without preregistering L1.
     Uses a fake native extension so these tests do not require Mooncake.
     """
 
@@ -436,8 +456,17 @@ class TestMooncakeStoreL1RegistrationFactory:
         assert registration.base == 0
         assert registration.size == 0
 
-    def test_factory_passes_enabled_l1_registration_for_rdma(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"protocol": "rdma"},
+            {"protocol": "tcp", "replica_num": 0, "nof_replica_num": 1},
+            {"replica_num": 0, "nof_replica_num": 1},
+        ],
+        ids=["rdma", "tcp-nof", "default-protocol-nof"],
+    )
+    def test_factory_enables_required_l1_registration(
+        self, monkeypatch: pytest.MonkeyPatch, settings: dict[str, object]
     ):
         # First Party
         from lmcache.v1.distributed.l2_adapters import native_connector_l2_adapter
@@ -461,7 +490,7 @@ class TestMooncakeStoreL1RegistrationFactory:
         monkeypatch.setattr(
             native_connector_l2_adapter,
             "NativeConnectorL2Adapter",
-            lambda client, memory_tags: ("wrapped", client),
+            lambda client, memory_tags, **kwargs: (client, kwargs),
         )
 
         config = MooncakeStoreL2AdapterConfig.from_dict(
@@ -470,10 +499,12 @@ class TestMooncakeStoreL1RegistrationFactory:
                 "local_hostname": "127.0.0.1",
                 "metadata_server": "P2PHANDSHAKE",
                 "num_workers": 2,
-                "protocol": "rdma",
+                **settings,
             }
         )
-        l1_desc = L1MemoryDesc(ptr=123456, size=65536, align_bytes=4096)
+        l1_desc = L1MemoryDesc(
+            ptr=123456, size=65536, align_bytes=4096, use_hugepages=True
+        )
 
         adapter = mooncake_store_module._create_mooncake_store_l2_adapter(
             config,
@@ -481,13 +512,24 @@ class TestMooncakeStoreL1RegistrationFactory:
         )
         wrapped_adapter: Any = adapter
 
-        assert wrapped_adapter[0] == "wrapped"
+        assert wrapped_adapter[1].get("pad_buffers_to_alignment", False) is (
+            "nof_replica_num" in settings
+        )
         assert captured["config"] == config.setup_config
         assert captured["num_workers"] == 2
         registration = captured["l1_registration"]
         assert registration.enabled is True
         assert registration.base == l1_desc.ptr
         assert registration.size == l1_desc.size
+
+    def test_ssd_only_requires_hugepage_l1(self, monkeypatch: pytest.MonkeyPatch):
+        _install_fake_mooncake_extension(monkeypatch, object)
+        config = MooncakeStoreL2AdapterConfig.from_dict(
+            {"protocol": "rdma", "replica_num": 0, "nof_replica_num": 1}
+        )
+        desc = L1MemoryDesc(ptr=4096, size=4096, align_bytes=4096)
+        with pytest.raises(ValueError, match="requires --l1-use-hugepages"):
+            create_l2_adapter_from_registry(config, l1_memory_desc=desc)
 
     def test_factory_passes_per_op_worker_counts(self, monkeypatch: pytest.MonkeyPatch):
         # First Party
@@ -537,8 +579,11 @@ class TestMooncakeStoreL1RegistrationFactory:
         assert captured["num_workers"] == 16
         assert captured["per_op_workers"] == {"lookup": 4, "retrieve": 16, "store": 4}
 
-    def test_factory_requires_l1_memory_descriptor_for_rdma(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "settings", [{"protocol": "rdma"}, {"protocol": "tcp", "nof_replica_num": 1}]
+    )
+    def test_factory_requires_l1_memory_descriptor(
+        self, monkeypatch: pytest.MonkeyPatch, settings: dict[str, object]
     ):
         class FakeClient:
             pass
@@ -548,7 +593,7 @@ class TestMooncakeStoreL1RegistrationFactory:
             {
                 "type": "mooncake_store",
                 "local_hostname": "127.0.0.1",
-                "protocol": "rdma",
+                **settings,
             }
         )
 
@@ -579,6 +624,46 @@ class TestMooncakeStoreL1RegistrationFactory:
 
 
 # =============================================================================
+# Native Connector Unit Tests (require C++ Mooncake extension)
+# =============================================================================
+
+
+@requires_mooncake
+class TestMooncakeStoreNativeConnector:
+    """Validate native connector arguments before connecting to Mooncake Store."""
+
+    @pytest.mark.parametrize(
+        ("counts", "error"),
+        [
+            ({"replica_num": "-1"}, "replica_num"),
+            ({"nof_replica_num": "1.5"}, "nof_replica_num"),
+            ({"replica_num": "18446744073709551616"}, "replica_num"),
+            ({"replica_num": 0, "nof_replica_num": 0}, "at least one replica"),
+            ({"replica_num": 0}, "at least one replica"),
+        ],
+    )
+    def test_invalid_replica_counts(
+        self, counts: dict[str, object], error: str
+    ) -> None:
+        """Reject invalid placement before opening a store connection."""
+        # First Party
+        from lmcache.lmcache_mooncake import LMCacheMooncakeClient
+
+        with pytest.raises(ValueError, match=error):
+            LMCacheMooncakeClient({k: str(v) for k, v in counts.items()}, 1)
+
+    def test_nof_requires_registration_before_connecting(self) -> None:
+        # First Party
+        from lmcache.lmcache_mooncake import LMCacheMooncakeClient
+
+        with pytest.raises(ValueError) as error:
+            LMCacheMooncakeClient({"nof_replica_num": "1"}, 1)
+        if "requires a NoF-enabled build" in str(error.value):
+            pytest.skip("extension built without NoF")
+        assert "valid L1 registration" in str(error.value)
+
+
+# =============================================================================
 # Integration Tests (require C++ Mooncake extension + running service)
 # =============================================================================
 
@@ -601,6 +686,98 @@ requires_mooncake_rdma = pytest.mark.skipif(
     not MOONCAKE_RUN_RDMA_TESTS,
     reason="RDMA-specific Mooncake test requires MOONCAKE_RUN_RDMA_TESTS=1",
 )
+
+
+@requires_mooncake_service
+@pytest.mark.skipif(
+    not os.environ.get("MOONCAKE_TEST_HUGETLBFS"),
+    reason="requires a NoF SSD pool and a writable 2 MiB hugetlbfs mount",
+)
+@pytest.mark.parametrize(
+    ("protocol", "encrypted"),
+    [("rdma", False), ("rdma", True), ("tcp", False)],
+    ids=["rdma-plain", "rdma-aesgcm", "tcp-plain"],
+)
+def test_nof_only_store_and_load(protocol: str, encrypted: bool) -> None:
+    """Store to an SSD-only pool and load into a different registered L1 page."""
+    # First Party
+    from lmcache.v1.distributed.key_codec import encode_storage_key
+    from lmcache.v1.distributed.l2_adapters import create_l2_adapter
+    from lmcache.v1.distributed.serde.aesgcm import AesGcmDeserializer, AesGcmSerializer
+    from lmcache.v1.distributed.serde.key_provider import HkdfKeyProvider
+
+    size = 2 * 1024 * 1024
+    config = MooncakeStoreL2AdapterConfig.from_dict(
+        {
+            "type": "mooncake_store",
+            "local_hostname": MOONCAKE_LOCAL_HOSTNAME,
+            "metadata_server": MOONCAKE_METADATA_SERVER,
+            "master_server_addr": MOONCAKE_MASTER_SERVER_ADDRESS,
+            "protocol": protocol,
+            **({"rdma_devices": MOONCAKE_DEVICE_NAME} if protocol == "rdma" else {}),
+            "global_segment_size": 0,
+            "local_buffer_size": 0,
+            "replica_num": 0,
+            "nof_replica_num": 1,
+        }
+    )
+    with tempfile.NamedTemporaryFile(dir=os.environ["MOONCAKE_TEST_HUGETLBFS"]) as f:
+        f.truncate(size)
+        buffer = torch.from_file(f.name, shared=True, size=size, dtype=torch.uint8)
+        desc = L1MemoryDesc(
+            ptr=buffer.data_ptr(), size=size, align_bytes=4096, use_hugepages=True
+        )
+        adapter = create_l2_adapter(config, l1_memory_desc=desc)
+        key = create_object_key(0, model_name=f"nof-{uuid4().hex}")
+        try:
+            # The encrypted frame crosses the 4 KiB alignment boundary.
+            slot_size = 8192 if encrypted else 4096
+            src = create_buffer_memory_obj(buffer, 0, slot_size, fill_value=3.25)
+            dst = create_buffer_memory_obj(buffer, slot_size, slot_size, fill_value=0.0)
+            if encrypted:
+                plaintext = create_memory_obj(size=1024, fill_value=3.25)
+                provider = HkdfKeyProvider(os.urandom(32), 32, b"test-mooncake")
+                buffer[: 2 * slot_size].fill_(0xA5)
+                frame_size = AesGcmSerializer(provider).serialize(plaintext, src, key)
+                assert frame_size == 4096 + 29
+                src.set_used_size(frame_size)
+                dst.set_used_size(frame_size)
+            store = adapter.submit_store_task([key], [src])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[store].is_successful()
+            load = adapter.submit_load_task([key], [dst])
+            assert wait_for_event_fd(adapter.get_load_event_fd())
+            result = adapter.query_load_result(load)
+            assert result is not None and result.test(0)
+            if encrypted:
+                restored = create_memory_obj(size=1024, fill_value=0.0)
+                AesGcmDeserializer(provider).deserialize(dst, restored, key)
+                assert torch.equal(plaintext.raw_data, restored.raw_data)
+                assert not buffer[slot_size + frame_size : 2 * slot_size].any()
+            else:
+                assert torch.equal(src.tensor, dst.tensor)
+
+            # Other clients can contribute memory even when global_segment_size is zero.
+            master_host = MOONCAKE_MASTER_SERVER_ADDRESS.rsplit(":", 1)[0]
+            admin_url = os.environ.get(
+                "MOONCAKE_MASTER_HTTP_URL", f"http://{master_host}:9003"
+            )
+            storage_key = encode_storage_key(key)
+            response = requests.get(
+                f"{admin_url.rstrip('/')}/batch_query_keys",
+                params={"keys": storage_key},
+                timeout=5,
+            )
+            response.raise_for_status()
+            replicas = response.json()["data"][storage_key]
+            assert replicas["ok"], replicas
+            assert replicas["values"] == [], replicas
+            assert len(replicas["nof_values"] or []) == 1, replicas
+        finally:
+            try:
+                adapter.delete([key])
+            finally:
+                adapter.close()
 
 
 @requires_mooncake_service

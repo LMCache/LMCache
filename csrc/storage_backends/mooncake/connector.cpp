@@ -2,6 +2,7 @@
 
 // Standard
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -18,6 +19,23 @@ namespace lmcache {
 namespace connector {
 
 namespace {
+
+// Remove per-write settings before forwarding the remaining SDK setup keys.
+size_t take_replica_count(mooncake::ConfigDict& config, const char* key,
+                          size_t default_count) {
+  auto entry = config.extract(key);
+  if (entry.empty()) return default_count;
+
+  const auto& value = entry.mapped();
+  const char* end = value.data() + value.size();
+  size_t count;
+  const auto result = std::from_chars(value.data(), end, count);
+  if (result.ec != std::errc{} || result.ptr != end) {
+    throw std::invalid_argument(std::string(key) +
+                                " must be a non-negative decimal integer");
+  }
+  return count;
+}
 
 template <typename T>
 void ensure_batch_result_size(const std::vector<T>& results, size_t expected,
@@ -37,14 +55,33 @@ MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
     : ConnectorBase(num_workers, std::move(worker_pool_config)),
       config_(std::move(config)),
       l1_registration_(l1_registration) {
+  mooncake::ConfigDict mc_config(config_.begin(), config_.end());
+  write_config_.replica_num =
+      take_replica_count(mc_config, "replica_num", write_config_.replica_num);
+#ifdef USE_NOF
+  const auto nof = take_replica_count(mc_config, "nof_replica_num",
+                                      write_config_.nof_replica_num);
+  write_config_.nof_replica_num = nof;
+#else
+  const auto nof = take_replica_count(mc_config, "nof_replica_num", 0);
+  if (nof > 0) {
+    throw std::invalid_argument(
+        "nof_replica_num > 0 requires a NoF-enabled build");
+  }
+#endif
+  if (write_config_.replica_num == 0 && nof == 0) {
+    throw std::invalid_argument("Mooncake writes require at least one replica");
+  }
+  if (nof > 0 && !l1_registration.is_valid()) {
+    throw std::invalid_argument("NoF replicas require a valid L1 registration");
+  }
+
   // Create a RealClient via the static factory.
   client_ = mooncake::RealClient::create();
   if (!client_) {
     throw std::runtime_error("Failed to create mooncake RealClient");
   }
 
-  // Forward the config dict to setup_internal().
-  mooncake::ConfigDict mc_config(config_.begin(), config_.end());
   auto result = client_->setup_internal(mc_config);
   if (!result.has_value()) {
     throw std::runtime_error("Mooncake setup_internal failed");
@@ -87,7 +124,8 @@ void MooncakeConnector::do_single_set(WorkerMooncakeConn& conn,
                                       size_t len, size_t chunk_size) {
   (void)chunk_size;
   ensure_registered(buf, len);
-  int rc = conn.client->put_from(key, const_cast<void*>(buf), len);
+  int rc =
+      conn.client->put_from(key, const_cast<void*>(buf), len, write_config_);
   if (rc != 0) {
     throw std::runtime_error("Mooncake put_from failed for key: " + key);
   }
@@ -169,8 +207,8 @@ void MooncakeConnector::do_batch_set(WorkerMooncakeConn& conn,
     ensure_registered(req.buf_ptrs[i], req.buf_lens[i]);
   }
 
-  auto results =
-      conn.client->batch_put_from(req.keys, req.buf_ptrs, req.buf_lens);
+  auto results = conn.client->batch_put_from(req.keys, req.buf_ptrs,
+                                             req.buf_lens, write_config_);
   ensure_batch_result_size(results, req.keys.size(), "batch_put_from");
 
   for (size_t i = 0; i < results.size(); ++i) {
