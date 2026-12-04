@@ -286,6 +286,21 @@ source whose host tensor is gone (an invalidated object) is refused too, and
 every chunk's spans are checked before any copy is queued. The lookup view
 counts a cross-TP hit by the same `has_local_host_bytes`.
 
+Measured on one H200 node (pinned host memory, 32 chunks of 256 tokens,
+every copy bit-exact), against a plain 1-D copy of the same bytes and a
+copy of the whole source objects (which a device-side gather would then cut):
+
+| Span width (TP pair) | 2-D copy | Whole sources | Bytes the whole-source copy moves |
+|---|---|---|---|
+| 1 KiB, 512 B (1->2, 2->4, 1->4, 4->2, 2->1) | 54-55 GB/s, the 1-D rate | 55 GB/s | 2-4x the 2-D copy (splitting); the same (gathering) |
+| 256 B (1->8) | 44 GB/s (Qwen3-4B), 37 GB/s (Llama-3.1-70B) | 55 GB/s | 8x the 2-D copy |
+
+At 512 B and wider the 2-D copy runs at full rate and moves the fewest
+bytes. At 256 B it is 20-33% slower per byte but moves 1/8 of the bytes, so
+it still takes about a fifth of the whole-source copy's time. Copying whole
+sources and gathering on the GPU therefore never wins on these shapes, and
+is not implemented.
+
 Assembled chunks always take the kernel path: the dispatcher offers only
 plain host-memory runs to the direct path. On the direct path each
 (kv, layer, block) entry would become one 2-D entry per source, multiplying
