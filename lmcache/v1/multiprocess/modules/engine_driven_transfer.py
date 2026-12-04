@@ -90,10 +90,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
     Args:
         ctx: The shared engine context.
+        liveness_targets: The shared build list, which also collects modules
+            created after this one.
     """
 
     module_name = "engine_driven_transfer"
-    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -101,15 +102,22 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "lmcache_driven":
             return None
-        module = cls(build_ctx.engine_context)
-        module._liveness_targets = build_ctx.liveness_targets
+        module = cls(
+            build_ctx.engine_context, liveness_targets=build_ctx.liveness_targets
+        )
         build_ctx.registration_targets["register_kv_cache_engine_driven_context"] = (
             module
         )
         return module
 
-    def __init__(self, ctx: MPCacheServerContext) -> None:
+    def __init__(
+        self,
+        ctx: MPCacheServerContext,
+        *,
+        liveness_targets: Sequence[InstanceLivenessTarget] = (),
+    ) -> None:
         self._ctx = ctx
+        self._liveness_targets = liveness_targets
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
         # Guards _engine_driven_contexts and _strategies together (the reaper

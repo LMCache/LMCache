@@ -25,6 +25,8 @@ import weakref
 import pytest
 
 # First Party
+from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
+from lmcache.v1.multiprocess.engine_module import ModuleBuildContext
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
@@ -121,12 +123,20 @@ def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:
 def test_unregister_worker_set_reclaims_only_matching_contexts(monkeypatch) -> None:
     dev = _FakeTorchDev()
     monkeypatch.setattr(gpu_mod, "torch_dev", dev)
-    module = _module(monkeypatch)
+    monkeypatch.setattr(gpu_mod, "DeviceHostFuncDispatcher", MagicMock())
+    monkeypatch.setattr(gpu_mod, "fd_channel_path", lambda port: "")
+    build_ctx = ModuleBuildContext(
+        MagicMock(name="ctx"),
+        MPServerConfig(supported_transfer_mode="lmcache_driven"),
+        CoordinatorConfig(),
+    )
+    module = LMCacheDrivenTransferModule.create(build_ctx)
+    assert isinstance(module, LMCacheDrivenTransferModule)
+    mirror = MagicMock()
+    build_ctx.liveness_targets.append(mirror)
     first = _register(module, monkeypatch, 1, worker_set_id="p1")
     second = _register(module, monkeypatch, 2, worker_set_id="p1")
     other = _register(module, monkeypatch, 3, worker_set_id="")
-    mirror = MagicMock()
-    module._liveness_targets = (mirror,)
 
     with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
         _register(module, monkeypatch, 1, worker_set_id="p2")
