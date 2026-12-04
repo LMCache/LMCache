@@ -1070,17 +1070,17 @@ def _make_object_keys(
     tags: Mapping[str, str],
     extra_attributes: dict[str, object],
 ) -> list[ObjectKey]:
-    if (
-        _native_core is not None
-        and chunk_hashes
-        and len(chunk_hashes[0]) > 0
-        and all(len(h) == len(chunk_hashes[0]) for h in chunk_hashes)
-    ):
+    hash_width = (
+        bytes.__len__(chunk_hashes[0])
+        if _native_core is not None and chunk_hashes
+        else 0
+    )
+    if hash_width > 0 and all(bytes.__len__(h) == hash_width for h in chunk_hashes):
         packed = b"".join(chunk_hashes)
         batches = [
             _native_core.ObjectKeyBatch(
                 packed,
-                len(chunk_hashes[0]),
+                hash_width,
                 model_name,
                 rank,
                 object_group_id,

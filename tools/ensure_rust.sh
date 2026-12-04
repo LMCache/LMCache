@@ -8,7 +8,7 @@ if [ -z "$lmcache_rust_minimum" ]; then
 fi
 
 lmcache_rust_supported() {
-    for lmcache_rust_tool in cargo rustc; do
+    for lmcache_rust_tool in cargo "${RUSTC-rustc}"; do
         lmcache_rust_version=$("$lmcache_rust_tool" --version 2>/dev/null) || return 1
         printf '%s\n' "$lmcache_rust_version" | awk -v minimum="$lmcache_rust_minimum" '
             NR == 1 {
@@ -39,7 +39,11 @@ if ! lmcache_rust_supported; then
     export RUSTUP_TOOLCHAIN=stable
     if ! lmcache_rust_supported; then
         rustup toolchain install stable --profile minimal || return 1
-        lmcache_rust_supported || return 1
+        if ! lmcache_rust_supported; then
+            printf 'Cargo and the selected Rust compiler (%s) must both report version %s or newer\n' \
+                "${RUSTC-rustc}" "$lmcache_rust_minimum" >&2
+            return 1
+        fi
     fi
 fi
 unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version
