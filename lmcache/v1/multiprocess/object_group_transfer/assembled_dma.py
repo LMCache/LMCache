@@ -49,8 +49,8 @@ class AssembledDmaEngine:
 
         Raises:
             ValueError: If the direction is not H2D, a region's size differs
-                from its chunk's, or a source has a different kernel-group
-                count.
+                from its chunk's, or a chunk's spans fail
+                :func:`_check_spans`. Nothing is queued then.
         """
         if direction != lmcache_native.TransferDirection.H2D:
             raise ValueError("Assembled chunks are only staged host to device")
@@ -60,8 +60,73 @@ class AssembledDmaEngine:
                     f"Size mismatch: chunk {chunk.get_size()} B, "
                     f"staging region {buffer.nbytes} B"
                 )
+            _check_spans(chunk)
+        for chunk, buffer in zip(chunks, buffers, strict=True):
             for obj, spans in chunk.parts:
                 _copy_spans(obj, spans, chunk.layout, buffer.data_ptr())
+
+
+def _check_spans(chunk: AssembledChunk) -> None:
+    """Check that the spans of ``chunk`` stay inside their rows and write
+    every destination byte exactly once.
+
+    Raises:
+        ValueError: If a source differs from the chunk in kernel-group
+            count, dtype or rows, a span leaves its source or destination
+            row, or a kernel group's spans do not tile its destination row.
+    """
+    layout = chunk.layout
+    groups = len(layout.shapes)
+    covered: list[list[tuple[int, int]]] = [[] for _ in layout.shapes]
+    for obj, spans in chunk.parts:
+        src_shapes = obj.get_shapes()
+        src_dtypes = obj.get_dtypes()
+        if len(src_shapes) != groups or len(spans) != groups:
+            raise ValueError(
+                f"Source has {len(src_shapes)} kernel groups and {len(spans)} "
+                f"spans, destination {groups}"
+            )
+        for group, (span, src_shape, src_dtype, shape, dtype) in enumerate(
+            zip(
+                spans,
+                src_shapes,
+                src_dtypes,
+                layout.shapes,
+                layout.dtypes,
+                strict=True,
+            )
+        ):
+            if src_dtype != dtype or src_shape[:-1] != shape[:-1]:
+                raise ValueError(
+                    f"Group {group}: source {src_dtype} {tuple(src_shape)} does "
+                    f"not match destination {dtype} {tuple(shape)} by rows"
+                )
+            src_row = src_shape[-1] * src_dtype.itemsize
+            dst_row = shape[-1] * dtype.itemsize
+            if (
+                span.width <= 0
+                or span.src_offset < 0
+                or span.dst_offset < 0
+                or span.src_offset + span.width > src_row
+                or span.dst_offset + span.width > dst_row
+            ):
+                raise ValueError(
+                    f"Group {group}: {span} leaves a {src_row} B source row "
+                    f"or a {dst_row} B destination row"
+                )
+            covered[group].append((span.dst_offset, span.width))
+    for group, (spans_at, shape, dtype) in enumerate(
+        zip(covered, layout.shapes, layout.dtypes, strict=True)
+    ):
+        end = 0
+        for dst_offset, width in sorted(spans_at):
+            if dst_offset != end:
+                break
+            end += width
+        if end != shape[-1] * dtype.itemsize:
+            raise ValueError(
+                f"Group {group}: spans do not cover each destination row exactly once"
+            )
 
 
 def _copy_spans(
@@ -79,16 +144,10 @@ def _copy_spans(
         layout: Layout of the chunk being built at ``dst_base``.
         dst_base: Device address of the chunk's staging region.
 
-    Raises:
-        ValueError: If ``obj`` and ``layout`` differ in kernel-group count.
+    The spans were checked by :func:`_check_spans`.
     """
     src_shapes = obj.get_shapes()
     src_dtypes = obj.get_dtypes()
-    if len(src_shapes) != len(layout.shapes) or len(spans) != len(layout.shapes):
-        raise ValueError(
-            f"Source has {len(src_shapes)} kernel groups and {len(spans)} spans, "
-            f"destination {len(layout.shapes)}"
-        )
     lazy = isinstance(obj.parent(), LazyMemoryAllocator)
     # Kernel groups lie back to back in both the object and the region.
     src_group_offset = 0
