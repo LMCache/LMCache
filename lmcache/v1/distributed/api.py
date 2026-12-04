@@ -285,6 +285,47 @@ class ObjectKeyIdentity:
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
+    def __reduce_ex__(self, protocol: int) -> str | tuple[object, ...]:
+        reduction = super().__reduce_ex__(protocol)
+        if type(self).__setstate__ is not ObjectKeyIdentity.__setstate__:
+            return reduction
+        if not isinstance(reduction, tuple) or len(reduction) < 3:
+            return reduction
+
+        # Keep the default reconstruction and make the frozen tags pickleable.
+        state = reduction[2]
+        if isinstance(state, dict) and "tags" in state:
+            state = {**state, "tags": dict(self.tags)}
+        elif isinstance(state, tuple) and len(state) == 2:
+            state = tuple(
+                {**attrs, "tags": dict(self.tags)}
+                if isinstance(attrs, dict) and "tags" in attrs
+                else attrs
+                for attrs in state
+            )
+        return (*reduction[:2], state, *reduction[3:])
+
+    def __setstate__(
+        self,
+        state: dict[str, object] | tuple[dict[str, object] | None, dict[str, object]],
+    ) -> None:
+        if isinstance(state, tuple):
+            attrs, slots = state
+        else:
+            attrs, slots = state, {}
+        if attrs is not None:
+            self.__dict__.update(attrs)
+        for name, value in slots.items():
+            object.__setattr__(self, name, value)
+        if hasattr(self, "tags"):
+            object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+
+
+class _NativeObjectKeyIdentity(ObjectKeyIdentity):
+    __slots__ = ("_native_key",)
+
+    _native_key: "_native_core.ObjectKey"
+
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         # Rebuild the immutable tags through the normal constructor.
         return ObjectKeyIdentity, (
@@ -295,10 +336,6 @@ class ObjectKeyIdentity:
             self.cache_salt,
             dict(self.tags),
         )
-
-
-class _NativeObjectKeyIdentity(ObjectKeyIdentity):
-    _native_key: "_native_core.ObjectKey"
 
     def __setattr__(self, name: str, value: object) -> None:
         raise FrozenInstanceError(f"cannot assign to field {name!r}")
