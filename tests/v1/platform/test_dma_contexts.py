@@ -11,6 +11,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.platform.base.dma_resources import SlotStaging
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
@@ -113,3 +114,43 @@ def test_a_dma_that_fails_to_close_does_not_keep_the_others_open(context):
     with pytest.raises(RuntimeError):
         context.close()
     assert (first.closed, last.closed) == (1, 1)
+
+
+def _two_object_groups(slots: int, alignment: int) -> SlotStaging:
+    """Object group 0 holds kernel groups 0 and 1, object group 1 holds 2."""
+    views = [
+        (torch.Size([3, 5]), torch.float16),
+        (torch.Size([7]), torch.uint8),
+        (torch.Size([11]), torch.float32),
+    ]
+    return SlotStaging(views, [[0, 1], [2]], torch.device("cpu"), slots, alignment)
+
+
+def test_dma_staging_aligns_every_object_group_in_memory():
+    """Each object group starts on the alignment, as an address; a driver
+    that registers the whole buffer finds both of its ends aligned too."""
+    alignment = 4096
+    staging = _two_object_groups(3, alignment)
+    for slot in range(3):
+        for group, size in ((0, 3 * 5 * 2 + 7), (1, 11 * 4)):
+            region = staging.get_temp_object_group_buffer(slot, group)
+            assert region.data_ptr() % alignment == 0
+            assert region.numel() == size
+    assert staging.buffer.data_ptr() % alignment == 0
+    assert staging.buffer.numel() == 3 * 2 * alignment
+    # Kernel groups of one object group stay back to back.
+    first = staging.get_temp_object_group_buffer(0, 0).data_ptr()
+    assert staging.get_temp_kernel_group_buffer(0, 0).data_ptr() == first
+    assert staging.get_temp_kernel_group_buffer(0, 1).data_ptr() == first + 30
+
+
+def test_dma_staging_without_alignment_is_packed():
+    staging = _two_object_groups(2, 1)
+    start = staging.buffer.data_ptr()
+    offsets = [
+        staging.get_temp_object_group_buffer(slot, group).data_ptr() - start
+        for slot in range(2)
+        for group in range(2)
+    ]
+    assert offsets == [0, 37, 81, 118]
+    assert staging.buffer.numel() == 162

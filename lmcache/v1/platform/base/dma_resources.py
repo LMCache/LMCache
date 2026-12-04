@@ -32,8 +32,9 @@ class SlotStaging:
             object_groups: The kernel groups of each object group, in order.
             device: Device the slots live on.
             slots: Number of slots.
-            alignment: Each slot starts on a multiple of this many bytes
-                from the start of the allocation.
+            alignment: Each object group of each slot starts on an address
+                that is a multiple of this many bytes, and the buffer ends
+                on one.
         """
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
@@ -43,8 +44,8 @@ class SlotStaging:
 
         offset = 0
         for slot in range(slots):
-            offset = -(-offset // alignment) * alignment
             for object_group_idx, kernel_group_indices in enumerate(object_groups):
+                offset = -(-offset // alignment) * alignment
                 start = offset
                 for kernel_group_idx in kernel_group_indices:
                     shape, dtype = self._kernel_group_views[kernel_group_idx]
@@ -58,7 +59,11 @@ class SlotStaging:
                     start,
                     offset - start,
                 )
-        self._buffer = torch.empty(offset, dtype=torch.uint8, device=device)
+        size = -(-offset // alignment) * alignment
+        # Over-allocated, so an aligned view of size bytes fits.
+        storage = torch.empty(size + alignment - 1, dtype=torch.uint8, device=device)
+        first = -storage.data_ptr() % alignment
+        self._buffer = storage[first : first + size]
 
     @property
     def buffer(self) -> torch.Tensor:
