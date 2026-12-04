@@ -220,7 +220,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             # Native store and delete callbacks dispatch while draining under this lock.
             self._notification_lock = threading.RLock()
             self._prepare_request = lambda keys, objects=None: (keys, objects, None)
-            self._drain_args = (self._on_native_keys_stored, self._on_native_keys_deleted)
+            self._drain_args = (
+                self._on_native_keys_stored,
+                self._on_native_keys_deleted,
+            )
             self._native_unlock = native_client.submit_unlock
             self._native_status = native_client.report_status
         # Pending store sizes: native future_id -> (keys, per_key_sizes).

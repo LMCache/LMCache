@@ -6,6 +6,10 @@ from hashlib import blake2b
 from pathlib import Path
 from typing import cast
 import json
+import multiprocessing
+import os
+import resource
+import signal
 import struct
 import time
 
@@ -14,9 +18,12 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.eviction import L2EvictionPolicy
+from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.distributed.l2_adapters.factory import (
     create_l2_adapter_from_registry,
 )
+from lmcache.v1.memory_management import MemoryObj
 from tests.v1.distributed.l2_adapters.raw_block.test_raw_block_l2_adapter import (
     _make_config,
     _run_load,
@@ -35,6 +42,79 @@ from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
 )
 
 pytestmark = requires_raw_block_ext
+
+
+def _fail_overwrite_and_exit(path: Path, limit: int) -> None:
+    adapter = create_l2_adapter_from_registry(_make_config(str(path)))
+    adapter.delete([make_object_key(1)])
+    assert adapter.get_usage().total_bytes_used == 0
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+    assert not _run_store(adapter, [make_object_key(2)], [make_memory_obj(b"B" * 4096)])
+    os._exit(0)  # Simulate process loss before the adapter writes a checkpoint.
+
+
+def test_recovery_rejects_slot_after_partial_overwrite(tmp_path: Path) -> None:
+    meta, slot, header = 1024 * 1024, 64 * 1024, 4096
+    path = make_raw_block_file(tmp_path, meta + slot)
+    config = _make_config(str(path))
+    old_key = make_object_key(1)
+    adapter = create_l2_adapter_from_registry(config)
+    try:
+        assert _run_store(adapter, [old_key], [make_memory_obj(b"A" * 4096)])
+    finally:
+        adapter.close()
+
+    child = multiprocessing.get_context("spawn").Process(
+        target=_fail_overwrite_and_exit, args=(path, meta + header + 2048)
+    )
+    child.start()
+    try:
+        child.join(15)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+
+    with path.open("rb") as device:
+        device.seek(meta + header)
+        assert device.read(4096) == b"B" * 2048 + b"A" * 2048
+
+    adapter = create_l2_adapter_from_registry(config)
+    try:
+        _, hits = _run_lookup(adapter, [old_key, make_object_key(2)])
+        assert hits is not None and hits.get_indices_list() == []
+        assert adapter.get_usage().total_bytes_used == 0
+    finally:
+        adapter.close()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_posix_store_preserves_lru_prefix_order(tmp_path: Path, partial: bool) -> None:
+    config = _make_config(str(make_raw_block_file(tmp_path)))
+    adapter = create_l2_adapter_from_registry(config)
+    policy = LRUEvictionPolicy()
+    adapter.register_listener(L2EvictionPolicy(policy))
+    keys = [make_object_key(i) for i in range(3)]
+    objects: list[MemoryObj] = [make_memory_obj(b"payload") for _ in keys]
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    old_handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    try:
+        # In the partial case two prefixes commit and the last slot fails.
+        if partial:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024 + 2 * 65536, hard))
+        assert _run_store(adapter, keys, objects) != partial
+        committed = keys[:2] if partial else keys
+        assert adapter.get_usage().total_bytes_used == len(committed) * 65536
+        evicted = [key for act in policy.get_eviction_actions(1.0) for key in act.keys]
+        assert evicted == committed[::-1]
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, old_handler)
+        adapter.close()
 
 
 @pytest.mark.parametrize(
