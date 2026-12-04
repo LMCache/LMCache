@@ -18,6 +18,7 @@ message RegisterKvCacheRequest {
   repeated EngineGroupInfo engine_group_infos = 7;
   optional KVEventProfile event_profile = 8;
   optional int64 chunk_size = 9;
+  optional string worker_set_id = 10;
 }
 
 message RegisterKvCacheResponse {
@@ -25,6 +26,12 @@ message RegisterKvCacheResponse {
 }
 
 message UnregisterKvCacheRequest {
+  optional int64 instance_id = 1;
+  optional string worker_set_id = 2;
+}
+
+// Q-cache cleanup keeps its existing per-instance contract.
+message UnregisterQCacheRequest {
   int64 instance_id = 1;
 }
 
