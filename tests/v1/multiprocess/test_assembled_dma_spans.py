@@ -98,6 +98,8 @@ def test_a_span_inside_a_wider_source_row() -> None:
         ((_source(4), RowSpan(0, 0, 8)),),
         # An overlap: bytes 4..8 written twice, 12..16 never.
         ((_source(4), RowSpan(0, 0, 8)), (_source(4), RowSpan(0, 4, 8))),
+        # A span inside another: bytes 4..8 written twice, none left out.
+        ((_source(8), RowSpan(0, 0, 16)), (_source(4), RowSpan(0, 4, 4))),
         # Source rows of another dtype.
         ((_source(8, torch.float16), RowSpan(0, 0, 16)),),
         # A source with another number of token rows.
@@ -112,6 +114,7 @@ def test_a_span_inside_a_wider_source_row() -> None:
         "negative",
         "gap",
         "overlap",
+        "nested",
         "dtype",
         "rows",
         "gds",

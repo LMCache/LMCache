@@ -161,15 +161,16 @@ def _check_spans(chunk: AssembledChunk) -> None:
     for group, (spans_at, shape, dtype) in enumerate(
         zip(covered, layout.shapes, layout.dtypes, strict=True)
     ):
+        not_tiled = (
+            f"Group {group}: spans do not cover each destination row exactly once"
+        )
         end = 0
         for dst_offset, width in sorted(spans_at):
             if dst_offset != end:
-                break
+                raise ValueError(not_tiled)
             end += width
         if end != shape[-1] * dtype.itemsize:
-            raise ValueError(
-                f"Group {group}: spans do not cover each destination row exactly once"
-            )
+            raise ValueError(not_tiled)
 
 
 def _copy_spans(
