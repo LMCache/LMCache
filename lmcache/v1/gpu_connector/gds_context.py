@@ -13,11 +13,13 @@ Construction fails if the requested GDS backend is unavailable.
 
 # Standard
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Sequence
 import bisect
 import enum
+import errno
 import functools
 import threading
+import weakref
 
 # Third Party
 import torch
@@ -86,6 +88,19 @@ def get_l1_gds_context(owner: int | None) -> "GDSContext":
         if owner not in _owner_contexts:
             raise ValueError(f"Unknown GDS L1 owner: {owner}")
         return _owner_contexts[owner]
+
+
+def _submission_errno(submissions: Sequence[Submission] | None) -> int:
+    """Return 0 when every segment completed, else a negative errno."""
+    if not submissions:
+        return -errno.EIO
+    for submission in submissions:
+        done = submission.bytes_done
+        if done < 0:
+            return done
+        if done != submission.size.value:
+            return -errno.EIO
+    return 0
 
 
 def close_l1_gds_context(owner: int) -> None:
@@ -185,6 +200,11 @@ class GDSContext:
         # ``_submissions_lock`` (see ``_record_submission``).
         self._submissions_lock = threading.Lock()
         self._submissions: dict[int, _StreamSubmissions] = {}
+        # Writes kept until finish_write reads bytes_done. The object is the key
+        # so a freed reservation drops its submissions with it.
+        self._write_submissions: weakref.WeakKeyDictionary[
+            GDSMemoryObject, list[Submission]
+        ] = weakref.WeakKeyDictionary()
         # Registry of GDS-registered GPU regions and the streams they run on
         self._registry_lock = threading.Lock()
         self._buffers: list[torch.Tensor] = []
@@ -323,7 +343,7 @@ class GDSContext:
         memory_obj: GDSMemoryObject,
         gpu_buffer: torch.Tensor,
         direction: SlabDirection,
-    ) -> None:
+    ) -> list[Submission]:
         """DMA a chunk between ``gpu_buffer`` and its slab region.
 
         ``READ`` pulls slab -> ``gpu_buffer``; ``WRITE`` pushes the reverse.
@@ -336,6 +356,9 @@ class GDSContext:
             gpu_buffer: A slice of a registered staging buffer; its first
                 ``get_size()`` bytes are transferred.
             direction: :attr:`SlabDirection.READ` or ``.WRITE``.
+
+        Returns:
+            The in-flight submissions, one per registered-region segment.
         """
         stream = platform_stream.current_stream(gpu_buffer.device)
         raw_stream = platform_stream.stream_handle(gpu_buffer.device, stream)
@@ -344,6 +367,7 @@ class GDSContext:
         )
         nbytes = memory_obj.get_size()
         buf = gpu_buffer.view(torch.uint8)
+        submissions: list[Submission] = []
         pos = 0
         while pos < nbytes:
             base_ptr, dev_offset, region_nbytes = self._resolve_buffer(buf[pos:])
@@ -355,6 +379,7 @@ class GDSContext:
                 base_ptr,
                 raw_stream,
             )
+            submissions.append(submission)
             self._record_submission(
                 submission,
                 gpu_buffer.device,
@@ -362,6 +387,59 @@ class GDSContext:
                 raw_stream,
             )
             pos += seg_len
+        # Tests pass stand-ins that cannot be weak keys; only real slab objects
+        # are finished through consume_write_error.
+        if direction is SlabDirection.WRITE and isinstance(memory_obj, GDSMemoryObject):
+            with self._submissions_lock:
+                self._write_submissions[memory_obj] = submissions
+        return submissions
+
+    def consume_write_error(self, memory_obj: GDSMemoryObject) -> int:
+        """Return the deferred write error for ``memory_obj``, then forget it.
+
+        A missing submission is a failure: finish_write must not admit a key
+        whose DMA was never recorded. Zero means every segment transferred
+        its full size.
+
+        Args:
+            memory_obj: The slab object passed to :meth:`transfer_async`.
+
+        Returns:
+            ``0`` when every segment completed, otherwise a negative errno.
+        """
+        with self._submissions_lock:
+            submissions = self._write_submissions.pop(memory_obj, None)
+        return _submission_errno(submissions)
+
+    def complete_reads(self, device: object, submissions: Sequence[Submission]) -> None:
+        """Wait for these reads and raise if any segment failed.
+
+        The scatter kernel is queued after this returns, so a failed read never
+        copies the staging buffer. The wait is the stream the reads were issued
+        on, which is the caller's current stream.
+
+        Args:
+            device: Device that owns the stream.
+            submissions: Reads returned by :meth:`transfer_async`.
+
+        Raises:
+            OSError: A segment's ``bytes_done`` is negative or short.
+        """
+        # shortcut: sync per H2D batch so a failed read raises before the
+        # scatter kernel is queued. Stalls the retrieve stream on every batch;
+        # move to a single wait at the end of retrieve if TTFT regresses and
+        # discarding already-scattered blocks via retrieve_succeeded=False is OK.
+        stream = platform_stream.current_stream(device)
+        platform_stream.synchronize_stream(device, stream)
+        for submission in submissions:
+            done = submission.bytes_done
+            if done < 0:
+                raise OSError(-done, "GDS async read failed")
+            if done != submission.size.value:
+                raise OSError(
+                    errno.EIO,
+                    f"GDS short read ({done} != {submission.size.value})",
+                )
 
     def close(self) -> None:
         """Sync the stream, deregister GDS state, and close the slab handle."""
@@ -370,6 +448,7 @@ class GDSContext:
             platform_stream.synchronize_device(device)
         with self._submissions_lock:
             self._submissions.clear()
+            self._write_submissions.clear()
         # Deregister any regions/streams still live (per-instance teardown via
         # ``deregister_gpu_buffer`` normally clears these first; this is the
         # shutdown sweep for anything left).

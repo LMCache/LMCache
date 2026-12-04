@@ -6,6 +6,7 @@ the kernel are faked, so these run without CUDA."""
 # Standard
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+import errno
 
 # Third Party
 import pytest
@@ -78,6 +79,21 @@ def _run(cc, objs, direction, skip_first_n_tokens=0, chunk_range=None) -> None:
         engine=TransferEngine.NVME_DMA,
         chunk_range=chunk_range,
     )
+
+
+def test_failed_h2d_stage_does_not_launch_the_kernel(harness, monkeypatch):
+    """A read error from stage propagates before that batch's scatter kernel."""
+    cc, log = harness
+
+    def failing_stage(engine, memory_objs, buffers, direction):
+        log.append(("stage", [obj.name for obj in memory_objs], list(buffers)))
+        raise OSError(errno.EIO, "GDS async read failed")
+
+    monkeypatch.setattr(staged, "stage", failing_stage)
+    with pytest.raises(OSError) as exc:
+        _run(cc, _objects(2), H2D)
+    assert exc.value.errno == errno.EIO
+    assert log == [("stage", ["c0", "c1"], [0, 1])]
 
 
 def test_retrieve_stages_each_batch_before_its_kernel(harness):

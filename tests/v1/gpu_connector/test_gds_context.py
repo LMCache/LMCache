@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import errno
 import os
 import tempfile
 
@@ -23,13 +24,18 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.distributed.api import MemoryLayoutDesc
-from lmcache.v1.distributed.config import GdsL1Config
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.config import (
+    GdsL1Config,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+)
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l1_manager.gds import GdsL1Manager
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector._gds_backends import create_backend
-from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend
+from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, GDSHandle, Submission
 from lmcache.v1.gpu_connector.gds_context import (
     GDSContext,
     SlabDirection,
@@ -37,6 +43,8 @@ from lmcache.v1.gpu_connector.gds_context import (
     initialize_gds_context,
 )
 from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+import lmcache.lmcache_native as lmcache_native
 
 
 def _fake_stream(handle: int):
@@ -568,3 +576,200 @@ def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backen
         gds_context.get_l1_gds_context(owner)
     gds_context.initialize_l1_gds_context(owner + 1, config)
     gds_context.close_l1_gds_context(owner + 1)
+
+
+class _ScriptedBackend(GDSBackend):
+    """Backend whose submissions complete when the stream synchronizes."""
+
+    name = "scripted"
+
+    def __init__(self, results: list[int]) -> None:
+        super().__init__()
+        self._results = iter(results)
+        self._pending: list[tuple[Submission, int]] = []
+
+    def complete_pending(self) -> None:
+        """Apply deferred results, modeling stream-ordered completion."""
+        for submission, value in self._pending:
+            submission.result.value = value
+        self._pending.clear()
+
+    def open_slab(self, location: str, size: int, direct_io: bool) -> GDSHandle:
+        return _ScriptedHandle(self, location)
+
+    def register_buffer(self, buf: torch.Tensor) -> None:
+        return None
+
+    def deregister_buffer(self, buf: torch.Tensor) -> None:
+        return None
+
+    def register_stream(self, raw_stream: int) -> None:
+        return None
+
+    def deregister_stream(self, raw_stream: int) -> None:
+        return None
+
+
+class _ScriptedHandle(GDSHandle):
+    def __init__(self, backend: _ScriptedBackend, path: str) -> None:
+        super().__init__(path)
+        self._backend = backend
+
+    def _submit(self, size: int, file_offset: int, buf_offset: int) -> Submission:
+        submission = Submission(size, file_offset, buf_offset)
+        self._backend._pending.append((submission, next(self._backend._results)))
+        return submission
+
+    def read_async(
+        self,
+        buf_base: int,
+        size: int,
+        file_offset: int,
+        buf_offset: int,
+        raw_stream: int,
+    ) -> Submission:
+        return self._submit(size, file_offset, buf_offset)
+
+    def write_async(
+        self,
+        buf_base: int,
+        size: int,
+        file_offset: int,
+        buf_offset: int,
+        raw_stream: int,
+    ) -> Submission:
+        return self._submit(size, file_offset, buf_offset)
+
+    def close(self) -> None:
+        return None
+
+
+def _scripted_manager(
+    monkeypatch: pytest.MonkeyPatch, results: list[int]
+) -> tuple[GdsL1Manager, torch.Tensor, _ScriptedBackend]:
+    """A GDS L1 whose next DMAs complete on stream sync, and its buffer."""
+    backend = _ScriptedBackend(results)
+    monkeypatch.setattr(gds_context, "create_backend", lambda name: backend)
+    stream = SimpleNamespace(raw_handle=1, synchronize=backend.complete_pending)
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "current_stream",
+        lambda device: stream,
+    )
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "stream_handle",
+        lambda device, s: s.raw_handle,
+    )
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "synchronize_stream",
+        lambda device, s: s.synchronize(),
+    )
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "synchronize_device",
+        lambda device: backend.complete_pending(),
+    )
+    manager = GdsL1Manager(
+        L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(size_in_bytes=8192, use_lazy=False),
+            gds_l1_config=GdsL1Config(file_location="/slab", size_in_bytes=65536),
+        )
+    )
+    buffer = torch.empty(8192, dtype=torch.uint8)
+    gds_context.get_l1_gds_context(manager.l1_manager_id).register_gpu_buffer(buffer)
+    return manager, buffer, backend
+
+
+def test_failed_gds_write_is_not_a_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A write that completes with -EIO is dropped; its sibling still commits."""
+    manager, buffer, backend = _scripted_manager(monkeypatch, [4096, -errno.EIO])
+    try:
+        layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
+        keys = [ObjectKey(b"ok", "model", 0), ObjectKey(b"bad", "model", 0)]
+        reserved = manager.reserve_write(keys, [False, False], layout)
+        objects = []
+        for key in keys:
+            error, obj = reserved[key]
+            assert error == L1Error.SUCCESS
+            assert isinstance(obj, GDSMemoryObject)
+            objects.append(obj)
+        NvmeDmaEngine().stage(
+            objects,
+            [buffer[:4096], buffer[4096:]],
+            lmcache_native.TransferDirection.D2H,
+        )
+        backend.complete_pending()
+        finished = manager.finish_write(keys)
+        assert finished[keys[0]] == L1Error.SUCCESS
+        assert finished[keys[1]] == L1Error.KEY_NOT_WRITABLE
+        assert objects[1].is_valid() is False
+        assert manager.report_status()["staging_object_count"] == 0
+        found = manager.reserve_read(keys)
+        assert found[keys[0]][0] == L1Error.SUCCESS
+        assert found[keys[1]][0] == L1Error.KEY_NOT_EXIST
+    finally:
+        manager.close()
+
+
+def test_failed_gds_read_does_not_scatter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read waits for stream completion and raises on -EIO before scatter."""
+    manager, buffer, _backend = _scripted_manager(monkeypatch, [4096, -errno.EIO])
+    try:
+        layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
+        key = ObjectKey(b"read", "model", 0)
+        error, obj = manager.reserve_write([key], [False], layout)[key]
+        assert error == L1Error.SUCCESS
+        assert isinstance(obj, GDSMemoryObject)
+        staging = buffer[:4096]
+        staging.fill_(0xAA)
+        destination = torch.full((4096,), 0x11, dtype=torch.uint8)
+        # First read only sees bytes_done == 4096 after synchronize_stream runs.
+        NvmeDmaEngine().stage([obj], [staging], lmcache_native.TransferDirection.H2D)
+        scattered = False
+        with pytest.raises(OSError) as exc:
+            NvmeDmaEngine().stage(
+                [obj], [staging], lmcache_native.TransferDirection.H2D
+            )
+            scattered = True
+            destination.copy_(staging)
+        assert scattered is False
+        assert exc.value.errno == errno.EIO
+        assert int(destination[0]) == 0x11
+        assert int(staging[0]) == 0xAA
+    finally:
+        manager.close()
+
+
+def test_expired_gds_write_returns_wrong_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired write lock returns KEY_IN_WRONG_STATE without deleting the slot."""
+    manager, buffer, backend = _scripted_manager(monkeypatch, [-errno.EIO, 4096])
+    try:
+        layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
+        key = ObjectKey(b"expired", "model", 0)
+        error, obj = manager.reserve_write([key], [False], layout)[key]
+        assert error == L1Error.SUCCESS
+        assert isinstance(obj, GDSMemoryObject)
+        NvmeDmaEngine().stage(
+            [obj], [buffer[:4096]], lmcache_native.TransferDirection.D2H
+        )
+        backend.complete_pending()
+        staged = manager._get_staging(key, "")
+        assert staged is not None
+        staged.write_lock.unlock()
+
+        assert manager.finish_write([key]) == {key: L1Error.KEY_IN_WRONG_STATE}
+        assert obj.is_valid() is True
+
+        # A new writer can still take over the expired slot and commit cleanly.
+        error2, obj2 = manager.reserve_write([key], [False], layout)[key]
+        assert error2 == L1Error.SUCCESS
+        assert obj2 is obj
+        NvmeDmaEngine().stage(
+            [obj2], [buffer[:4096]], lmcache_native.TransferDirection.D2H
+        )
+        backend.complete_pending()
+        assert manager.finish_write([key]) == {key: L1Error.SUCCESS}
+    finally:
+        manager.close()
