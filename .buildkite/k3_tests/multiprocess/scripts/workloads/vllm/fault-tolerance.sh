@@ -13,6 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
 
 source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
+source "${SCRIPT_DIR}/../verification/l1-round-trip-verification.sh"
 
 # Configuration (inherited from run-mp-test.sh)
 export VLLM_PORT="${VLLM_PORT:-8000}"
@@ -196,6 +197,10 @@ fi
 
 echo "LMCache server PID: $LMCACHE_PID"
 
+PROBE_PROMPT="$FT_DIR/ft_midflight_prompt.txt"
+ENGINE_PORT="$VLLM_PORT" l1_round_trip_build_prompt "$PROBE_PROMPT" \
+    "Continue this explanation." 4 "${CHUNK_SIZE:-}" "$BUILD_ID fault tolerance" || exit 1
+
 # Start bench in background
 run_bench "Mid-flight kill" "ft_midflight.json" 1 &
 BENCH_PID=$!
@@ -203,7 +208,7 @@ BENCH_PID=$!
 # Start the delay when benchmark inference is first observed, then track one stream.
 python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" "$MODEL" \
     "${SCRIPT_DIR}/../../stop-processes.py" "$PID_FILE" \
-    "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" <<'PYWAIT' || exit 1
+    "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" "$PROBE_PROMPT" <<'PYWAIT' || exit 1
 import json
 import os
 from pathlib import Path
@@ -213,7 +218,7 @@ import time
 import urllib.error
 import urllib.request
 
-port, bench_pid, lmcache_pid, delay, model, stop_script, pid_file, request_port, http_port = sys.argv[1:]
+port, bench_pid, lmcache_pid, delay, model, stop_script, pid_file, request_port, http_port, prompt_file = sys.argv[1:]
 url = f"http://localhost:{port}/metrics"
 
 
@@ -250,7 +255,7 @@ probe = urllib.request.Request(
     f"http://localhost:{port}/v1/completions",
     data=json.dumps({
         "model": model,
-        "prompt": "Write a story about a lighthouse keeper.",
+        "prompt": Path(prompt_file).read_text(encoding="utf-8"),
         "max_tokens": 256,
         "ignore_eos": True,
         "stream": True,
