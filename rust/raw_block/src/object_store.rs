@@ -10,6 +10,7 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +19,19 @@ use std::time::{Duration, Instant};
 const SLOT_MAGIC: &[u8; 8] = b"LMCBLK01";
 const SLOT_HEADER_LEN: usize = 24;
 const POSIX_RECOVERY_READERS: usize = 8;
+
+fn read_headers_with_retry(
+    count: usize,
+    mut read: impl FnMut(Range<usize>) -> Vec<bool>,
+) -> Vec<bool> {
+    let mut results = read(0..count);
+    for (index, ok) in results.iter_mut().enumerate() {
+        if !*ok {
+            *ok = read(index..index + 1)[0];
+        }
+    }
+    results
+}
 
 fn nvme_transfer_limit(path: &str, align: usize) -> PyResult<usize> {
     let namespace = Path::new(path)
@@ -738,16 +752,24 @@ impl Backend {
                     })
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            let results = self.read_batch(
-                py,
-                batch.iter().map(|(_, entry)| entry.offset).collect(),
-                headers
-                    .iter()
-                    .map(|header| header.clone().into_any())
-                    .collect(),
-                vec![header_bytes; batch.len()],
-            );
-            for (i, ((key, entry), (ok, _))) in batch.iter().zip(results).enumerate() {
+            let results = read_headers_with_retry(batch.len(), |range| {
+                self.read_batch(
+                    py,
+                    batch[range.clone()]
+                        .iter()
+                        .map(|(_, entry)| entry.offset)
+                        .collect(),
+                    headers[range.clone()]
+                        .iter()
+                        .map(|header| header.clone().into_any())
+                        .collect(),
+                    vec![header_bytes; range.len()],
+                )
+                .into_iter()
+                .map(|(ok, _)| ok)
+                .collect()
+            });
+            for (i, ((key, entry), ok)) in batch.iter().zip(results).enumerate() {
                 // These arrays are private and transport I/O has completed.
                 valid[i] = ok
                     && unsafe { headers[i].as_bytes() }[..SLOT_HEADER_LEN]
@@ -1064,14 +1086,17 @@ impl Backend {
 
     fn store(&self, keys: &[String], objs: Vec<Py<PyAny>>, placements: &[Option<i32>]) -> Outcome {
         let mut results = vec![false; keys.len()];
-        let mut charged = 0;
-        Python::with_gil(|py| {
+        let charged = Python::with_gil(|py| {
             let cfg = &self.config;
             let group_size = if self.device.use_iouring { 64 } else { 1 };
+            let invalid_header = PyBytes::new(py, &vec![0; cfg.block_align]).into_any();
+            let mut written = Vec::new();
+            let mut reserved = HashSet::new();
+            let mut duplicates = Vec::new();
             for start in (0..keys.len()).step_by(group_size) {
+                let mut invalidations = Vec::new();
                 let mut writes = Vec::new();
                 let mut items = Vec::new();
-                let mut duplicates = Vec::new();
                 for i in start..(start + group_size).min(keys.len()) {
                     let key = &keys[i];
                     let obj = objs[i].bind(py);
@@ -1091,7 +1116,7 @@ impl Backend {
                         continue;
                     }
                     if state.pending.contains_key(key) {
-                        if items.iter().any(|(other, _, _)| keys[*other] == *key) {
+                        if reserved.contains(key.as_str()) {
                             duplicates.push(i);
                         }
                         continue;
@@ -1102,7 +1127,14 @@ impl Backend {
                         continue;
                     };
                     state.pending.insert(key.clone(), false);
+                    reserved.insert(key.as_str());
                     entry.offset = cfg.meta_total_bytes + slot * cfg.slot_bytes as u64;
+                    invalidations.push(Io {
+                        offset: entry.offset,
+                        buffer: invalid_header.clone(),
+                        len: cfg.block_align,
+                        placement,
+                    });
                     writes.push(Io {
                         offset: entry.offset + cfg.header_bytes as u64,
                         buffer,
@@ -1111,8 +1143,14 @@ impl Backend {
                     });
                     items.push((i, slot, entry));
                 }
-                // Publish the slot header only after its payload completes.
-                let payloads = self.transfers(py, writes, true);
+                // An older checkpoint can still name this slot. Clear its magic
+                // before touching the payload, even when the index was reset.
+                let invalidated = self.transfers(py, invalidations, true);
+                let payloads = if invalidated.iter().all(|result| result.0) {
+                    self.transfers(py, writes, true)
+                } else {
+                    vec![(false, None); items.len()]
+                };
                 let payloads_ok =
                     !self.device.use_iouring || payloads.iter().all(|result| result.0);
                 let mut headers = Vec::new();
@@ -1140,32 +1178,43 @@ impl Backend {
                     .collect();
                 let group_ok = !self.device.use_iouring || published.len() == items.len();
                 let mut state = self.state.lock().unwrap();
-                let mut committed = Vec::new();
                 for (item, (i, slot, entry)) in items.into_iter().enumerate() {
                     let key = &keys[i];
-                    if state.pending.remove(key) == Some(false)
-                        && group_ok
-                        && published.contains(&item)
-                    {
-                        state.entries.insert(key.clone(), entry);
-                        results[i] = true;
-                        committed.push(key.clone());
+                    if group_ok && published.contains(&item) {
+                        written.push((i, slot, entry));
                     } else {
+                        state.pending.remove(key);
+                        reserved.remove(key.as_str());
                         state.recycle(slot);
                     }
                 }
-                for i in duplicates {
-                    results[i] = state.entries.contains_key(&keys[i]);
-                }
                 state.activity = Instant::now();
-                if !committed.is_empty() {
-                    charged += committed.len() as u64 * cfg.slot_bytes as u64;
-                    state.mark_dirty();
-                    state
-                        .records
-                        .push_back(Record::Change(true, committed, None));
+            }
+            // Publish the task as one batch. Keep entries reserved until this
+            // point so deletes, lookups and notifications see the same order.
+            let mut state = self.state.lock().unwrap();
+            let mut committed = Vec::new();
+            for (i, slot, entry) in written {
+                let key = &keys[i];
+                if state.pending.remove(key) == Some(false) {
+                    state.entries.insert(key.clone(), entry);
+                    results[i] = true;
+                    committed.push(key.clone());
+                } else {
+                    state.recycle(slot);
                 }
             }
+            for i in duplicates {
+                results[i] = state.entries.contains_key(&keys[i]);
+            }
+            let charged = committed.len() as u64 * cfg.slot_bytes as u64;
+            if !committed.is_empty() {
+                state.mark_dirty();
+                state
+                    .records
+                    .push_back(Record::Change(true, committed, None));
+            }
+            charged
         });
         Outcome::Store(results.into_iter().all(|ok| ok), charged)
     }
@@ -1848,6 +1897,22 @@ impl Drop for RawBlockConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_retries_only_failed_header_reads_individually() {
+        let mut reads = Vec::new();
+        let recovered = read_headers_with_retry(3, |range| {
+            reads.push(range.clone());
+            match (range.start, range.end) {
+                (0, 3) => vec![false, true, false],
+                (0, 1) => vec![true],
+                (2, 3) => vec![false],
+                _ => panic!("unexpected recovery read {range:?}"),
+            }
+        });
+        assert_eq!(reads, [0..3, 0..1, 2..3]);
+        assert_eq!(recovered, [true, true, false]);
+    }
 
     fn parse_setup(mut keys: serde_json::Value) -> PyResult<Config> {
         keys["device_path"] = serde_json::json!("/dev/null");

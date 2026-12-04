@@ -154,6 +154,16 @@ The Rust connector keeps the existing metadata checkpoint model.
   index
 - slot header verification uses io_uring batches or POSIX reads
 
+Each store clears the slot's header magic before writing the payload and
+publishes the new header only after the payload completes. With header
+verification enabled, an older checkpoint cannot recover a slot whose
+overwrite stopped partway through the payload. io_uring recovery retries
+failed header reads individually before dropping the affected entries.
+
+The connector publishes a store task's successful entries in request order as
+one notification. This preserves prefix-aware eviction order even when the task
+uses multiple I/O batches or only some of its writes succeed.
+
 The on-device format is intentionally unchanged by the MP adapter work.
 
 Recovered keys are exposed to the shared L2 eviction policy on adapter startup,
