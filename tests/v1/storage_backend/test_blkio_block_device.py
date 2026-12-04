@@ -45,7 +45,6 @@ from lmcache.v1.storage_backend.plugins.rust_raw_block_backend import (
     RustRawBlockBackend,
 )
 
-
 # ---------------------------------------------------------------------------
 # Availability checks
 # ---------------------------------------------------------------------------
@@ -54,6 +53,7 @@ from lmcache.v1.storage_backend.plugins.rust_raw_block_backend import (
 def _has_rust_ext() -> bool:
     """Check if the base Rust raw-block extension is importable."""
     try:
+        # Third Party
         import lmcache_rust_raw_block_io  # noqa: F401
 
         return True
@@ -70,14 +70,13 @@ def _has_blkio_feature() -> bool:
     not installed.
     """
     try:
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice  # noqa: F401
 
         with tempfile.NamedTemporaryFile(suffix=".blkio_probe") as f:
             f.truncate(4096)
             f.flush()
-            dev = RawBlockDevice(
-                f.name, writable=False, io_engine="libblkio"
-            )
+            dev = RawBlockDevice(f.name, writable=False, io_engine="libblkio")
             dev.close()
         return True
     except (ImportError, ValueError, RuntimeError, OSError):
@@ -225,26 +224,36 @@ class TestBlkioBlockDeviceSmoke:
 
     def test_open_size_close(self, temp_device_file: str) -> None:
         """Device can be opened, reports correct size, and closes cleanly."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         assert dev.size_bytes() == _DEVICE_SIZE_BYTES
         dev.close()
 
     def test_write_read_roundtrip(self, temp_device_file: str) -> None:
         """Write data, read it back, verify contents match."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             data = bytearray(b"\xab" * _BLOCK_SIZE)
-            dev.pwrite_from_buffer(0, data, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE)
+            dev.pwrite_from_buffer(
+                0, data, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE
+            )
 
             out = bytearray(_BLOCK_SIZE)
             dev.pread_into(0, out, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE)
@@ -254,11 +263,15 @@ class TestBlkioBlockDeviceSmoke:
 
     def test_write_read_with_padding(self, temp_device_file: str) -> None:
         """Write with payload < total_len (zero-padded), read back payload portion."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             payload = b"hello world"
@@ -266,7 +279,9 @@ class TestBlkioBlockDeviceSmoke:
             total_len = _BLOCK_SIZE
             data = bytearray(payload + b"\x00" * (total_len - payload_len))
 
-            dev.pwrite_from_buffer(0, data, payload_len=payload_len, total_len=total_len)
+            dev.pwrite_from_buffer(
+                0, data, payload_len=payload_len, total_len=total_len
+            )
 
             out = bytearray(total_len)
             dev.pread_into(0, out, payload_len=payload_len, total_len=total_len)
@@ -276,17 +291,23 @@ class TestBlkioBlockDeviceSmoke:
 
     def test_distinct_offsets(self, temp_device_file: str) -> None:
         """Writes at different offsets don't interfere."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             pattern_a = bytearray(b"\xaa" * _BLOCK_SIZE)
             pattern_b = bytearray(b"\xbb" * _BLOCK_SIZE)
 
-            dev.pwrite_from_buffer(0, pattern_a, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE)
+            dev.pwrite_from_buffer(
+                0, pattern_a, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE
+            )
             dev.pwrite_from_buffer(
                 _BLOCK_SIZE, pattern_b, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE
             )
@@ -305,22 +326,30 @@ class TestBlkioBlockDeviceSmoke:
 
     def test_close_is_idempotent(self, temp_device_file: str) -> None:
         """Calling close() twice should not raise."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         dev.close()
         dev.close()  # Should not raise
 
     def test_operations_after_close_raise(self, temp_device_file: str) -> None:
         """I/O after close() should raise RuntimeError."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         dev.close()
 
@@ -335,6 +364,7 @@ class TestBlkioBlockDeviceSmoke:
 
     def test_empty_path_raises(self) -> None:
         """Empty path should raise ValueError."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         with pytest.raises((ValueError, RuntimeError)):
@@ -342,21 +372,29 @@ class TestBlkioBlockDeviceSmoke:
 
     def test_invalid_alignment_raises(self, temp_device_file: str) -> None:
         """Non-power-of-two alignment should raise ValueError."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         with pytest.raises((ValueError, RuntimeError)):
             RawBlockDevice(
-                temp_device_file, writable=True, use_odirect=False,
-                alignment=3000, io_engine="libblkio",
+                temp_device_file,
+                writable=True,
+                use_odirect=False,
+                alignment=3000,
+                io_engine="libblkio",
             )
 
     def test_large_roundtrip(self, temp_device_file: str) -> None:
         """Write and read back a larger buffer (multiple blocks)."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             size = 16 * _BLOCK_SIZE  # 64 KB
@@ -366,6 +404,56 @@ class TestBlkioBlockDeviceSmoke:
             out = bytearray(size)
             dev.pread_into(0, out, payload_len=size, total_len=size)
             assert out == data
+        finally:
+            dev.close()
+
+    def test_concurrent_threads_roundtrip(self, temp_device_file: str) -> None:
+        """Concurrent reads/writes from many threads on one device stay correct.
+
+        ``pwrite_from_buffer`` / ``pread_into`` release the GIL, so threads
+        really do overlap inside the libblkio engine.  Each thread owns a
+        distinct slot and repeatedly writes then reads back its own pattern.
+        """
+        # Third Party
+        from lmcache_rust_raw_block_io import RawBlockDevice
+
+        num_threads = 8
+        iterations = 50
+        slot = 4 * _BLOCK_SIZE
+        dev = RawBlockDevice(
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
+        )
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(num_threads)
+
+        def worker(idx: int) -> None:
+            try:
+                offset = idx * slot
+                barrier.wait()
+                for it in range(iterations):
+                    data = bytearray([(idx * 31 + it) & 0xFF]) * slot
+                    dev.pwrite_from_buffer(
+                        offset, data, payload_len=slot, total_len=slot
+                    )
+                    out = bytearray(slot)
+                    dev.pread_into(offset, out, payload_len=slot, total_len=slot)
+                    assert out == data, f"thread {idx} iteration {it} mismatch"
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=worker, args=(i,)) for i in range(num_threads)
+        ]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not errors, errors[0]
         finally:
             dev.close()
 
@@ -511,9 +599,7 @@ class TestBlkioRawBlockBackendIntegration:
                 futs[0].result(timeout=10)
                 obj.ref_count_down()
 
-            blocking_results = backend.batched_get_blocking(
-                [key1, key_miss, key3]
-            )
+            blocking_results = backend.batched_get_blocking([key1, key_miss, key3])
             assert len(blocking_results) == 3
             assert blocking_results[0] is not None
             assert bytes(blocking_results[0].byte_array) == expected1
@@ -660,15 +746,21 @@ class TestBlkioBlockDeviceODirect:
 
     def test_odirect_write_read_roundtrip(self, odirect_device: str) -> None:
         """O_DIRECT write/read roundtrip on a block device."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            odirect_device, writable=True, use_odirect=True,
-            alignment=4096, io_engine="libblkio",
+            odirect_device,
+            writable=True,
+            use_odirect=True,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             data = bytearray(b"\xcd" * _BLOCK_SIZE)
-            dev.pwrite_from_buffer(0, data, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE)
+            dev.pwrite_from_buffer(
+                0, data, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE
+            )
 
             out = bytearray(_BLOCK_SIZE)
             dev.pread_into(0, out, payload_len=_BLOCK_SIZE, total_len=_BLOCK_SIZE)
@@ -678,11 +770,15 @@ class TestBlkioBlockDeviceODirect:
 
     def test_odirect_large_roundtrip(self, odirect_device: str) -> None:
         """O_DIRECT with a multi-block buffer."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            odirect_device, writable=True, use_odirect=True,
-            alignment=4096, io_engine="libblkio",
+            odirect_device,
+            writable=True,
+            use_odirect=True,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             size = 64 * _BLOCK_SIZE  # 256 KB
@@ -697,11 +793,15 @@ class TestBlkioBlockDeviceODirect:
 
     def test_odirect_with_padding(self, odirect_device: str) -> None:
         """O_DIRECT write with payload + zero-padding, read back payload."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            odirect_device, writable=True, use_odirect=True,
-            alignment=4096, io_engine="libblkio",
+            odirect_device,
+            writable=True,
+            use_odirect=True,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             payload = os.urandom(2000)
@@ -709,7 +809,9 @@ class TestBlkioBlockDeviceODirect:
             total_len = _BLOCK_SIZE  # aligned
             data = bytearray(payload + b"\x00" * (total_len - payload_len))
 
-            dev.pwrite_from_buffer(0, data, payload_len=payload_len, total_len=total_len)
+            dev.pwrite_from_buffer(
+                0, data, payload_len=payload_len, total_len=total_len
+            )
 
             out = bytearray(total_len)
             dev.pread_into(0, out, payload_len=payload_len, total_len=total_len)
@@ -719,11 +821,15 @@ class TestBlkioBlockDeviceODirect:
 
     def test_odirect_multiple_offsets(self, odirect_device: str) -> None:
         """O_DIRECT writes at aligned offsets are independent."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            odirect_device, writable=True, use_odirect=True,
-            alignment=4096, io_engine="libblkio",
+            odirect_device,
+            writable=True,
+            use_odirect=True,
+            alignment=4096,
+            io_engine="libblkio",
         )
         try:
             n = 8
@@ -817,14 +923,16 @@ def _record_throughput(benchmark, nbytes: int, label: str) -> None:
     min_s = benchmark.stats["min"]
     max_s = benchmark.stats["max"]
     gb = nbytes / (1024 * 1024 * 1024)
-    _throughput_results.append({
-        "label": label,
-        "size_mb": nbytes / (1024 * 1024),
-        "mean_us": mean_s * 1e6,
-        "min_gbps": gb / max_s if max_s > 0 else 0.0,
-        "mean_gbps": gb / mean_s if mean_s > 0 else 0.0,
-        "max_gbps": gb / min_s if min_s > 0 else 0.0,
-    })
+    _throughput_results.append(
+        {
+            "label": label,
+            "size_mb": nbytes / (1024 * 1024),
+            "mean_us": mean_s * 1e6,
+            "min_gbps": gb / max_s if max_s > 0 else 0.0,
+            "mean_gbps": gb / mean_s if mean_s > 0 else 0.0,
+            "max_gbps": gb / min_s if min_s > 0 else 0.0,
+        }
+    )
 
 
 @requires_blkio
@@ -837,19 +945,21 @@ class TestBlkioBenchmarkFile:
         self, benchmark, temp_device_file: str, size_mb: int
     ) -> None:
         """Measure blkio write throughput to a temp file."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         nbytes = size_mb * 1024 * 1024
         data = bytearray(os.urandom(nbytes))
 
         def do_write():
-            dev.pwrite_from_buffer(
-                0, data, payload_len=nbytes, total_len=nbytes
-            )
+            dev.pwrite_from_buffer(0, data, payload_len=nbytes, total_len=nbytes)
 
         benchmark.extra_info["size_mb"] = size_mb
         benchmark(do_write)
@@ -862,17 +972,19 @@ class TestBlkioBenchmarkFile:
         self, benchmark, temp_device_file: str, size_mb: int
     ) -> None:
         """Measure blkio read throughput from a temp file."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            temp_device_file, writable=True, use_odirect=False,
-            alignment=4096, io_engine="libblkio",
+            temp_device_file,
+            writable=True,
+            use_odirect=False,
+            alignment=4096,
+            io_engine="libblkio",
         )
         nbytes = size_mb * 1024 * 1024
         data = bytearray(os.urandom(nbytes))
-        dev.pwrite_from_buffer(
-            0, data, payload_len=nbytes, total_len=nbytes
-        )
+        dev.pwrite_from_buffer(0, data, payload_len=nbytes, total_len=nbytes)
         out = bytearray(nbytes)
 
         def do_read():
@@ -894,19 +1006,21 @@ class TestBlkioBenchmarkODirect:
         self, benchmark, odirect_device: str, size_mb: int
     ) -> None:
         """Measure blkio O_DIRECT write throughput."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            odirect_device, writable=True, use_odirect=True,
-            alignment=4096, io_engine="libblkio",
+            odirect_device,
+            writable=True,
+            use_odirect=True,
+            alignment=4096,
+            io_engine="libblkio",
         )
         nbytes = size_mb * 1024 * 1024
         data = bytearray(os.urandom(nbytes))
 
         def do_write():
-            dev.pwrite_from_buffer(
-                0, data, payload_len=nbytes, total_len=nbytes
-            )
+            dev.pwrite_from_buffer(0, data, payload_len=nbytes, total_len=nbytes)
 
         benchmark.extra_info["size_mb"] = size_mb
         benchmark(do_write)
@@ -919,17 +1033,19 @@ class TestBlkioBenchmarkODirect:
         self, benchmark, odirect_device: str, size_mb: int
     ) -> None:
         """Measure blkio O_DIRECT read throughput."""
+        # Third Party
         from lmcache_rust_raw_block_io import RawBlockDevice
 
         dev = RawBlockDevice(
-            odirect_device, writable=True, use_odirect=True,
-            alignment=4096, io_engine="libblkio",
+            odirect_device,
+            writable=True,
+            use_odirect=True,
+            alignment=4096,
+            io_engine="libblkio",
         )
         nbytes = size_mb * 1024 * 1024
         data = bytearray(os.urandom(nbytes))
-        dev.pwrite_from_buffer(
-            0, data, payload_len=nbytes, total_len=nbytes
-        )
+        dev.pwrite_from_buffer(0, data, payload_len=nbytes, total_len=nbytes)
         out = bytearray(nbytes)
 
         def do_read():

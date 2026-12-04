@@ -20,6 +20,14 @@ mod blkio_device;
 #[cfg(feature = "blkio")]
 mod blkio_ffi;
 
+/// Stand-in when the `blkio` feature is disabled, so `RawBlockDevice` keeps a
+/// uniform layout.  The uninhabited type means the field is always `None`.
+#[cfg(not(feature = "blkio"))]
+mod blkio_device {
+    pub(crate) enum BlkioSession {}
+}
+use blkio_device::BlkioSession;
+
 use pyo3::exceptions::{
     PyDeprecationWarning, PyMemoryError, PyOSError, PyRuntimeError, PyValueError,
 };
@@ -315,7 +323,6 @@ fn pwrite_from_ptr(
 // Low-level read loop that retries until all bytes are read.
 // We treat EOF as an error because the caller expects a full read.
 fn pread_into(fd: RawFd, offset: u64, mut dst: *mut u8, mut size: usize) -> Result<(), PyErr> {
-
     let mut off = offset;
     while size > 0 {
         // SAFETY: pread writes into dst for size bytes.
@@ -339,21 +346,20 @@ fn pread_into(fd: RawFd, offset: u64, mut dst: *mut u8, mut size: usize) -> Resu
 
 // Unified block-write helper that dispatches to either pwrite or blkio.
 //
-// `bstate` is `(blkio_handle, blkio_queue, is_blkio)` obtained from
-// `RawBlockDevice::blkio_state()`.  When `is_blkio` is false, the standard
+// `bstate` is the device's libblkio session (from `RawBlockDevice::blkio_state()`),
+// or `None` for the posix/io_uring engines, in which case the standard
 // `pwrite_from_ptr` syscall path is used.
 #[allow(unused_variables)]
 fn do_block_write(
     fd: RawFd,
-    bstate: (usize, usize, bool),
+    bstate: Option<&BlkioSession>,
     offset: u64,
     ptr: *const u8,
     len: usize,
 ) -> Result<(), PyErr> {
-    let (_handle, _queue, is_blkio) = bstate;
     #[cfg(feature = "blkio")]
-    if is_blkio {
-        return blkio_device::do_aligned_io(_handle, _queue, false, offset, ptr as *mut u8, len);
+    if let Some(session) = bstate {
+        return session.do_aligned_io(false, offset, ptr as *mut u8, len);
     }
     pwrite_from_ptr(fd, offset, ptr, len)
 }
@@ -362,15 +368,14 @@ fn do_block_write(
 #[allow(unused_variables)]
 fn do_block_read(
     fd: RawFd,
-    bstate: (usize, usize, bool),
+    bstate: Option<&BlkioSession>,
     offset: u64,
     dst: *mut u8,
     len: usize,
 ) -> Result<(), PyErr> {
-    let (_handle, _queue, is_blkio) = bstate;
     #[cfg(feature = "blkio")]
-    if is_blkio {
-        return blkio_device::do_aligned_io(_handle, _queue, true, offset, dst, len);
+    if let Some(session) = bstate {
+        return session.do_aligned_io(true, offset, dst, len);
     }
     pread_into(fd, offset, dst, len)
 }
@@ -1135,29 +1140,19 @@ struct RawBlockDevice {
     batched_completions: Arc<Mutex<HashMap<u64, Vec<Arc<IoCompletion>>>>>,
     // Counter for generating unique batch IDs
     next_batch_id: Arc<AtomicU64>,
-    // libblkio handle and queue (only used when io_engine = libblkio).
-    // Stored as usize to satisfy Send/Sync (raw pointers do not impl Send).
-    #[cfg(feature = "blkio")]
-    blkio_handle: usize,
-    #[cfg(feature = "blkio")]
-    blkio_queue: usize,
+    // libblkio session (only set when io_engine = libblkio).  Internally
+    // mutex-guarded, so concurrent GIL-released I/O calls are serialized.
+    blkio: Option<BlkioSession>,
 }
 
 impl RawBlockDevice {
-    /// Returns `(blkio_handle, blkio_queue, is_blkio)`.
+    /// Returns the libblkio session, or `None` for the posix/io_uring engines.
     ///
-    /// All three values are `Copy` and can be moved into closures passed to
-    /// `py.allow_threads()`.  When the `blkio` feature is disabled the
-    /// handle/queue are always 0 and `is_blkio` is always `false`.
-    fn blkio_state(&self) -> (usize, usize, bool) {
-        #[cfg(feature = "blkio")]
-        {
-            (self.blkio_handle, self.blkio_queue, self.blkio_handle != 0)
-        }
-        #[cfg(not(feature = "blkio"))]
-        {
-            (0, 0, false)
-        }
+    /// The returned reference is `Copy` and can be moved into closures passed
+    /// to `py.allow_threads()`.  It is always `None` when the `blkio` feature
+    /// is disabled.
+    fn blkio_state(&self) -> Option<&BlkioSession> {
+        self.blkio.as_ref()
     }
 }
 
@@ -1231,8 +1226,7 @@ impl RawBlockDevice {
         #[cfg(feature = "blkio")]
         if engine == IoEngineKind::Libblkio {
             let driver = blkio_driver.as_deref().unwrap_or("io_uring");
-            let (bh, bq, size) =
-                blkio_device::blkio_open_device(&path, writable, use_odirect, driver)?;
+            let (session, size) = BlkioSession::open(&path, writable, use_odirect, driver)?;
             return Ok(Self {
                 fd: -1, // no fd — blkio manages its own
                 size,
@@ -1257,8 +1251,7 @@ impl RawBlockDevice {
                 batched_buffer_objs: Arc::new(Mutex::new(HashMap::new())),
                 batched_completions: Arc::new(Mutex::new(HashMap::new())),
                 next_batch_id: Arc::new(AtomicU64::new(1)),
-                blkio_handle: bh,
-                blkio_queue: bq,
+                blkio: Some(session),
             });
         }
 
@@ -2105,10 +2098,7 @@ impl RawBlockDevice {
             next_batch_id: next_batch_id_opt.unwrap_or_else(|| Arc::new(AtomicU64::new(1))),
             batch_in_flight: batch_in_flight_opt
                 .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
-            #[cfg(feature = "blkio")]
-            blkio_handle: 0,
-            #[cfg(feature = "blkio")]
-            blkio_queue: 0,
+            blkio: None,
         })
     }
 
@@ -3458,11 +3448,8 @@ impl RawBlockDevice {
         }
 
         // Clean up blkio resources if this device was opened via libblkio.
-        #[cfg(feature = "blkio")]
-        if self.blkio_handle != 0 {
-            blkio_device::blkio_close_device(self.blkio_handle);
-            self.blkio_handle = 0;
-            self.blkio_queue = 0;
+        // Dropping the session destroys the libblkio instance.
+        if self.blkio.take().is_some() {
             self.closed.store(true, Ordering::Relaxed);
             return Ok(());
         }

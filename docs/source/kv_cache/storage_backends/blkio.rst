@@ -22,7 +22,7 @@ Key characteristics:
 
 - **io_uring via libblkio**: Each I/O operation goes through libblkio's io_uring driver -- no manual ``io_uring`` setup required.
 - **Map/IO/Unmap per operation**: Each read or write maps the DRAM buffer, submits I/O, waits for completion, then unmaps. This matches the NIXL ``registerBlkioBuf`` pattern.
-- **O_DIRECT support**: Bypasses the page cache for predictable latency and no double-buffering overhead (enabled by default).
+- **O_DIRECT support**: Bypasses the page cache for predictable latency and no double-buffering overhead. Opt-in via ``rust_raw_block.use_odirect: true`` (default ``false``); recommended for real block devices.
 - **Bounce-buffer alignment**: Hybrid aligned-prefix + bounce-tail paths handle unaligned buffers transparently for O_DIRECT.
 
 .. code-block:: text
@@ -255,7 +255,7 @@ Current Limitations
 -------------------
 
 1. **io_uring only** -- libblkio supports multiple drivers, but only ``io_uring`` is currently the default ``blkio_driver``. Other drivers can be selected via the ``blkio_driver`` parameter.
-2. **Single queue** -- the libblkio engine uses a single libblkio queue. For higher parallelism, use ``io_engine="io_uring"`` which provides batch submission via the Rust worker thread.
+2. **Single queue, serialized I/O** -- the libblkio engine uses a single libblkio queue, and libblkio queues are not thread-safe, so concurrent reads/writes on one ``RawBlockDevice`` are serialized by an internal lock. For higher parallelism, use ``io_engine="io_uring"`` which provides batch submission via the Rust worker thread.
 3. **Single device** -- each backend instance opens one block device. For multi-device setups, create multiple backends.
 4. **No async batch methods** -- when using ``io_engine="libblkio"``, the async io_uring batch methods (``batched_write``, ``batched_read``, ``wait_iouring``, ``register_fixed_buffers``) are not available.
 
