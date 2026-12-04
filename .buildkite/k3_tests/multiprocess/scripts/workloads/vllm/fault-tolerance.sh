@@ -88,6 +88,11 @@ fi
 run_bench() {
     local description="$1"
     local result_file="$2"
+    local check_each_output="${3:-0}"
+    local -a detail_args=()
+    if [[ "$check_each_output" == "1" ]]; then
+        detail_args=(--save-detailed)
+    fi
 
     echo ""
     echo "--- $description ---"
@@ -106,19 +111,29 @@ run_bench() {
         --endpoint /v1/completions \
         --result-dir "$FT_DIR" \
         --result-filename "$result_file" \
-        --save-result; then
+        --save-result "${detail_args[@]}"; then
         return 1
     fi
 
     local completed
-    completed=$(python3 -c "
+    completed=$(python3 - "$FT_DIR/$result_file" "$check_each_output" <<'PYRESULT'
 import json
-with open('$FT_DIR/$result_file') as f:
+import sys
+
+with open(sys.argv[1]) as f:
     data = json.load(f)
+completed = data.get('completed', 0)
 if data.get('total_output_tokens', 0) <= 0:
     raise SystemExit('No generated tokens in benchmark result')
-print(data.get('completed', 0))
-") || return 1
+if sys.argv[2] == '1':
+    output_lengths = data.get('output_lens')
+    if not isinstance(output_lengths, list) or len(output_lengths) != completed:
+        raise SystemExit('Expected one output token count per completed request')
+    if any(not isinstance(length, int) or length <= 0 for length in output_lengths):
+        raise SystemExit('Every completed request must generate tokens')
+print(completed)
+PYRESULT
+) || return 1
 
     echo "$description: $completed / $NUM_PROMPTS completed"
 
@@ -151,7 +166,7 @@ fi
 # Extract duration to calibrate kill timing
 WARMUP_DURATION=$(python3 -c "import json; print(json.load(open('$FT_DIR/ft_warmup.json'))['duration'])")
 KILL_DELAY="${FT_KILL_DELAY:-$(python3 -c "print(max(3, int($WARMUP_DURATION * 0.4)))")}"
-echo "Warmup took ${WARMUP_DURATION}s. Will kill LMCache after ${KILL_DELAY}s in next run."
+echo "Warmup took ${WARMUP_DURATION}s. Fault injection will wait ${KILL_DELAY}s after inference is first observed."
 
 curl -fsS --max-time 10 "http://localhost:${LMCACHE_HTTP_PORT:-8080}/status" \
     > "$FT_DIR/registrations.json" || exit 1
@@ -169,46 +184,52 @@ if [ -z "$LMCACHE_PID" ] || ! kill -0 "$LMCACHE_PID" 2>/dev/null; then
 fi
 
 echo "LMCache server PID: $LMCACHE_PID"
-echo "Will kill after ${KILL_DELAY}s into bench."
 
 # Start bench in background
-run_bench "Mid-flight kill" "ft_midflight.json" &
+run_bench "Mid-flight kill" "ft_midflight.json" 1 &
 BENCH_PID=$!
 
-# CLI/tokenizer startup can outlast KILL_DELAY; inject only after serving starts.
-python3 - "$VLLM_PORT" <<'PYWAIT'
+# Start the delay when inference is first observed, then check for active requests again.
+python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" <<'PYWAIT' || exit 1
+import os
+import signal
 import sys
 import time
 import urllib.error
 import urllib.request
 
-url = f"http://localhost:{sys.argv[1]}/metrics"
+port, bench_pid, lmcache_pid, delay = sys.argv[1:]
+url = f"http://localhost:{port}/metrics"
 deadline = time.monotonic() + 120
+delay_elapsed = False
 while time.monotonic() < deadline:
+    try:
+        os.kill(int(bench_pid), 0)
+    except ProcessLookupError:
+        raise SystemExit("Benchmark finished before fault injection")
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             lines = response.read().decode().splitlines()
         running = sum(float(line.rsplit(" ", 1)[1]) for line in lines
                       if line.startswith("vllm:num_requests_running{"))
-        if running > 0:
-            print("Observed active vLLM requests before fault injection", flush=True)
-            break
     except (urllib.error.URLError, TimeoutError):
-        pass
+        running = 0
+    if running > 0:
+        if delay_elapsed:
+            os.kill(int(lmcache_pid), signal.SIGTERM)
+            print("Signaled LMCache while vLLM reported active requests", flush=True)
+            break
+        time.sleep(float(delay))
+        delay_elapsed = True
+        deadline = time.monotonic() + 120
+        continue
     time.sleep(0.05)
 else:
-    raise SystemExit("No active inference observed before fault injection")
+    raise SystemExit("No active inference observed for fault injection")
 PYWAIT
-if [[ $? -ne 0 ]]; then exit 1; fi
-sleep "$KILL_DELAY"
-if ! kill -0 "$BENCH_PID" 2>/dev/null; then
-    echo "FAIL: benchmark finished before fault injection"
-    exit 1
-fi
-echo "Killing LMCache server (PID: $LMCACHE_PID)..."
 python3 "${SCRIPT_DIR}/../../stop-processes.py" "$LMCACHE_PID" \
     --ports "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" || exit 1
-echo "LMCache server killed at +${KILL_DELAY}s."
+echo "LMCache server stopped."
 
 # Wait for bench to finish
 echo "Waiting for bench to complete..."
@@ -225,7 +246,7 @@ echo "============================================"
 echo "=== Fault Tolerance Step 3: Without LMCache ==="
 echo "============================================"
 
-if ! run_bench "Without LMCache" "ft_without_lmcache.json"; then
+if ! run_bench "Without LMCache" "ft_without_lmcache.json" 1; then
     echo "FAIL: Bench failed without LMCache server."
     echo "--- vLLM log (last 50 lines) ---"
     tail -50 "/tmp/build_${BUILD_ID}_vllm.log" 2>/dev/null || true
@@ -246,6 +267,6 @@ without_completed=$(python3 -c "import json; print(json.load(open('$FT_DIR/ft_wi
 without_duration=$(python3 -c "import json; print(f\"{json.load(open('$FT_DIR/ft_without_lmcache.json'))['duration']:.1f}\")")
 
 echo "  Warmup (with LMCache):  $warmup_completed/$NUM_PROMPTS in ${warmup_duration}s"
-echo "  Mid-flight kill:        $midflight_completed/$NUM_PROMPTS in ${midflight_duration}s (killed at +${KILL_DELAY}s)"
+echo "  Mid-flight kill:        $midflight_completed/$NUM_PROMPTS in ${midflight_duration}s"
 echo "  Without LMCache:        $without_completed/$NUM_PROMPTS in ${without_duration}s"
 echo ""
