@@ -268,7 +268,9 @@ chunks_before_shutdown = 0
 chunks_after_shutdown = 0
 finished = False
 try:
-    with urllib.request.urlopen(probe, timeout=120) as response:
+    # The probe shares the engine with the benchmark's long prefills.
+    # On XPU, those requests can delay its first SSE text past 120 seconds.
+    with urllib.request.urlopen(probe, timeout=300) as response:
         for line in response:
             if not line.startswith(b"data:"):
                 continue
