@@ -529,6 +529,7 @@ def test_bench_server_rpcs_carry_the_key(
             [
                 "bench", "server",
                 "--rpc-url", f"grpc://127.0.0.1:{server.bound_port}",
+                "--mode", "cpu",
                 "--transfer-mode", "lmcache_driven",
                 *flags,
             ]
