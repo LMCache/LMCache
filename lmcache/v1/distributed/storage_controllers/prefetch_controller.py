@@ -18,6 +18,7 @@ releasing a request at any point is a walk over its maps.
 # Standard
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -662,12 +663,14 @@ class PrefetchController(StorageControllerInterface):
         self._next_request_id: PrefetchRequestId = 0
         self._submission_efd = create_event_notifier()
 
-        # Thread-safe prefetch results (background -> external).  The condition
-        # variable lets a WAIT_PREFETCH_STATUS handler block until a result is
-        # published instead of busy-polling QUERY_PREFETCH_STATUS.
+        # Thread-safe prefetch results (background -> external).
         self._prefetch_results_lock = threading.Lock()
-        self._prefetch_results_cv = threading.Condition(self._prefetch_results_lock)
         self._completed_results: dict[PrefetchRequestId, PrefetchResult] = {}
+        # Futures from watch_prefetch_result waiting for a result; the thread
+        # that removes one from here is the one that completes it.
+        self._result_waiters: dict[PrefetchRequestId, list[Future[bool]]] = defaultdict(
+            list
+        )
         # Requests whose result is not yet published and is still wanted by a
         # caller (not abandoned).  Guarded by the results lock.
         self._requests_awaiting_result: set[PrefetchRequestId] = set()
@@ -795,28 +798,40 @@ class PrefetchController(StorageControllerInterface):
         with self._prefetch_results_lock:
             return self._completed_results.pop(request_id, None)
 
-    def wait_prefetch_result(
-        self, request_id: PrefetchRequestId, timeout: float
-    ) -> bool:
-        """
-        Block until a prefetch request's result is published, or until timeout.
+    def watch_prefetch_result(self, request_id: PrefetchRequestId) -> Future[bool]:
+        """Return a future that completes when the request's result is
+        published, without blocking the caller.
 
-        Thread-safe. Lets a handler wait for prefetch completion instead of
-        busy-polling query_prefetch_result. Does not consume the result; the
-        caller still retrieves it via query_prefetch_result.
+        Thread-safe. It does not consume the result; the caller still
+        retrieves it via query_prefetch_result. Cancelling the future removes
+        the waiter.
 
         Args:
             request_id: The request ID from submit_prefetch_request.
-            timeout: Maximum number of seconds to wait for the result.
 
         Returns:
-            True if the result became available within the timeout, False if
-            the wait timed out.
+            A future that becomes True once the result is available, or
+            False if the controller stops first.
         """
-        with self._prefetch_results_cv:
-            return self._prefetch_results_cv.wait_for(
-                lambda: request_id in self._completed_results, timeout=timeout
-            )
+        future: Future[bool] = Future()
+        with self._prefetch_results_lock:
+            if request_id in self._completed_results:
+                future.set_result(True)
+                return future
+            self._result_waiters[request_id].append(future)
+
+        def _unwatch(done: Future[bool]) -> None:
+            if not done.cancelled():
+                return
+            with self._prefetch_results_lock:
+                waiters = self._result_waiters.get(request_id)
+                if waiters is not None and done in waiters:
+                    waiters.remove(done)
+                    if not waiters:
+                        del self._result_waiters[request_id]
+
+        future.add_done_callback(_unwatch)
+        return future
 
     def abandon_prefetch_request(
         self, request_id: PrefetchRequestId
@@ -964,6 +979,14 @@ class PrefetchController(StorageControllerInterface):
         for manager in self._l1_managers.values():
             manager.unregister_listener(self._admission_listener)
         self._cleanup_in_flight_requests()
+        with self._prefetch_results_lock:
+            waiters = [
+                future for group in self._result_waiters.values() for future in group
+            ]
+            self._result_waiters.clear()
+        for future in waiters:
+            if future.set_running_or_notify_cancel():
+                future.set_result(False)
         self._submission_efd.close()
         self._adapter_ctrl_efd.close()
 
@@ -1877,7 +1900,7 @@ class PrefetchController(StorageControllerInterface):
 
         If the request was abandoned, nothing is stored and, under ``LOCK``,
         the read locks its hit retained are released here, since no caller
-        will release them.
+        will release them. Its waiters still wake and find no result.
 
         Args:
             request: The request whose result is ready.
@@ -1888,8 +1911,11 @@ class PrefetchController(StorageControllerInterface):
             if not abandoned:
                 self._requests_awaiting_result.remove(request.request_id)
                 self._completed_results[request.request_id] = result
-                # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
-                self._prefetch_results_cv.notify_all()
+            waiters = self._result_waiters.pop(request.request_id, [])
+        # Outside the lock: a done-callback may query the result.
+        for future in waiters:
+            if future.set_running_or_notify_cancel():
+                future.set_result(True)
         # Under NO_LOCK the hit keeps no lock, and its map still names the
         # keys _finish_request already released.
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:

@@ -2,7 +2,7 @@
 
 Design notes for the prefetch entry points of
 `lmcache/v1/distributed/storage_manager.py`: `submit_prefetch_task`,
-`query_prefetch_status`, `wait_prefetch_status` and `abandon_prefetch_task`.
+`query_prefetch_status`, `watch_prefetch_status` and `abandon_prefetch_task`.
 The storage manager owns the request handle and the logging; planning, locking
 and loading live in the prefetch controller (see
 [`storage_controllers/prefetch_controller.md`](storage_controllers/prefetch_controller.md)).
@@ -58,8 +58,9 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   Callers fold `hit_cells` with `bitmap_ops.fold_unfold_grouped(rows,
   windows)`, passing each row's own `sliding_window_size`, to get the chunk
   hit count.
-- `wait_prefetch_status(handle, timeout) -> bool` blocks until the result is
-  published or the timeout elapses; it does not consume the result.
+- `watch_prefetch_status(handle) -> Future[bool]` returns a future that
+  completes when the result is published, without blocking; it does not
+  consume the result.
 - `abandon_prefetch_task(handle) -> dict[ObjectKey, int]` gives up a task
   whose status nobody will query. For a finished task it drops the result and
   returns the read locks the caller must release (for example with
