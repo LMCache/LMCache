@@ -77,7 +77,9 @@ def test_large_python_identity_fields_roundtrip() -> None:
 
 def test_pickled_identity_with_tags_preserves_matching_fields() -> None:
     identity = ObjectKeyIdentity(b"chunk", 7, "model", tags={"tenant": "a"})
-    recovered = pickle.loads(pickle.dumps(identity))
+    payload = pickle.dumps(identity, protocol=0)
+    assert b"clmcache.v1.distributed.api\nObjectKeyIdentity\n" in payload
+    recovered = pickle.loads(payload)
     assert recovered == identity
     assert {identity: "cached"}[recovered] == "cached"
 
