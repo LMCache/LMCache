@@ -7,6 +7,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Iterable, Iterator, Mapping
 from graphlib import CycleError, TopologicalSorter
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -152,8 +153,13 @@ def drop_mirrored_instance_state(
     targets: Iterable[InstanceLivenessTarget], instance_ids: Iterable[int]
 ) -> None:
     """Notify state mirrors after a registration owner removes instances."""
+    ids = iter(instance_ids)
+    first_id = next(ids, None)
+    if first_id is None:
+        return
+
     live_targets = tuple(targets)
-    for instance_id in instance_ids:
+    for instance_id in chain((first_id,), ids):
         for target in live_targets:
             target.drop_instance_state(instance_id)
 
