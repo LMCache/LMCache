@@ -1614,6 +1614,27 @@ def test_group_dtype_tag_keeps_tensor_order() -> None:
     assert forward != reverse
 
 
+def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> None:
+    """SGLang's 36-layer/72-tensor signature must fit the 256-char identity."""
+    # First Party
+    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+        _groups_kv_dtype_tag,
+    )
+
+    all_bf16 = [_group(*([torch.bfloat16] * 72))]
+    last_f16 = [_group(*([torch.bfloat16] * 71), torch.float16)]
+
+    signature = _groups_kv_dtype_tag(all_bf16)
+    changed = _groups_kv_dtype_tag(last_f16)
+
+    assert len(signature) <= 256
+    assert signature.startswith("sha256:")
+    assert len(changed) <= 256
+    assert changed.startswith("sha256:")
+    assert signature != changed
+    assert signature == _groups_kv_dtype_tag(all_bf16)
+
+
 class TestSGLangModelRevision(unittest.TestCase):
     """Exercise revision isolation through public cache operations."""
 

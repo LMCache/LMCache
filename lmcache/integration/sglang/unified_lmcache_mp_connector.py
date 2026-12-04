@@ -14,6 +14,7 @@ from __future__ import annotations
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -68,6 +69,14 @@ class _ImmediateFuture:
         del value
 
 
+#: The identity field has a 256-character limit in every reader. A long
+#: per-tensor list (for example SGLang's 36-layer Qwen3, 72 tensors) is folded
+#: into a digest instead of being truncated, so the last layer still changes
+#: the identity.
+_MAX_DTYPE_TAG_LEN = 256
+_DTYPE_TAG_DIGEST_PREFIX = "sha256:"
+
+
 def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
     """Return a per-group dtype signature for the identity tag.
 
@@ -77,13 +86,22 @@ def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
     ``;`` and tensors by ``,``, so two engines that agree on the first group
     but differ later cannot share keys, and neither can two that register the
     same dtypes at different positions.
+
+    A signature longer than :data:`_MAX_DTYPE_TAG_LEN` is represented by a
+    SHA-256 digest of its exact, length-preserving JSON form. The digest is
+    fixed at 71 characters and keeps the same distinctions; truncating the
+    list would let a different last layer collide.
     """
-    parts: list[str] = []
-    for group in groups:
-        parts.append(
-            ",".join(kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors)
-        )
-    return ";".join(parts)
+    group_codes: list[list[str]] = [
+        [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
+        for group in groups
+    ]
+    readable = ";".join(",".join(codes) for codes in group_codes)
+    if len(readable) <= _MAX_DTYPE_TAG_LEN:
+        return readable
+    payload = json.dumps(group_codes, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{_DTYPE_TAG_DIGEST_PREFIX}{digest}"
 
 
 class UnifiedLMCacheMPConnector:
