@@ -634,7 +634,8 @@ def add_mp_server_args(
         "without PP, DCP or sliding-window layers. The source engines must "
         "also be plain TP on one server (no PP, no DCP): their keys do not "
         "say how the world size splits, so another source deployment would "
-        "be read as TP and return wrong KV. "
+        "be read as TP and return wrong KV. A source engine registered on "
+        "this server is checked; one on another server is not. "
         "Example: --hetero-tp-source-world-size 1",
     )
     mp_group.add_argument(

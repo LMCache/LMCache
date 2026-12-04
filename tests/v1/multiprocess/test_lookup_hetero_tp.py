@@ -142,15 +142,23 @@ def _keys(ctx: MPCacheServerContext, world_size: int) -> list[ObjectKey]:
     return ipc_key_to_object_keys(key, hashes, [0], DEFAULT_SHARD_REPLICATION_DESC)[0]
 
 
-def _register(ctx: MPCacheServerContext, num_heads: int, world_size: int) -> None:
-    """Register the model at a world size, reporting its KV head count."""
+def _register(
+    ctx: MPCacheServerContext,
+    num_heads: int,
+    world_size: int,
+    reported_heads: int | None = None,
+) -> None:
+    """Register the model at a world size, reporting ``reported_heads`` as
+    its KV head count (default ``num_heads``; ``0`` reports none)."""
+    if reported_heads is None:
+        reported_heads = num_heads
     ctx.layout_desc_registry.register(
         MODEL,
         world_size,
         _layout(num_heads, world_size),
         chunk_size=CHUNK,
         hash_algorithm=ctx.hash_algorithm_name,
-        total_num_kv_heads=num_heads,
+        total_num_kv_heads=reported_heads or None,
     )
 
 
@@ -851,6 +859,27 @@ def test_no_usable_source_keeps_normal_miss(
     assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
     assert mp_ctx.get_read_plan("req") == {}
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("reported_heads,hit", [(4, HIT_ALL), (0, 0), (8, 0)])
+def test_a_source_registered_here_must_report_the_same_heads(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    reported_heads: int,
+    hit: int,
+) -> None:
+    """When the source TP size is registered on this server too, its objects
+    are read only if it reported the same KV head count: an engine that
+    reports none is not plain TP, and its objects hold another split."""
+    module = make_module(4, 2, 1)
+    _register(mp_ctx, 4, 1, reported_heads)
+    src_keys = _store(mp_ctx, 4, 1)
+
+    module.lookup(_lookup_key(2), 2)
+
+    assert _poll(module, "req") == hit
+    if not hit:
+        assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
 
 
 @pytest.mark.parametrize(

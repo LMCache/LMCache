@@ -354,6 +354,8 @@ class HeteroTPPlanner:
         self._source_world_size = source_world_size
         # KV head counts the source world size was already warned about.
         self._warned_heads: set[int] = set()
+        # Models whose source registration was already warned about.
+        self._warned_sources: set[str] = set()
 
     def plan(self, spec: PrefetchTaskSpec) -> HeteroTPPlan | None:
         """Build the cross-TP plan of a prefetch, or ``None`` if it has none.
@@ -363,8 +365,11 @@ class HeteroTPPlanner:
         configured, the engine reported the model-wide KV head count (it does
         so only for attention-only models whose world size equals their TP
         size), both world sizes divide that head count, and no row has a
-        sliding window. A source world size that does not divide the head
-        count is warned about once per head count.
+        sliding window. If an engine of the source world size registered on
+        this server too, it must have reported the same head count: one that
+        reported none is not plain TP, so its objects hold another split. A
+        source world size that does not divide the head count, or a source
+        registration that does not match, is warned about once.
 
         Args:
             spec: The prefetch's spec, with at least one chunk.
@@ -397,6 +402,20 @@ class HeteroTPPlanner:
                 logger.warning(
                     "Skipping hetero TP source world size %d: %d KV heads",
                     source,
+                    num_heads,
+                )
+            return None
+        model = first.model_name
+        if self._registry.find_group_layout_descs(model, source) is not None and (
+            self._registry.find_total_num_kv_heads(model, source) != num_heads
+        ):
+            if model not in self._warned_sources:
+                self._warned_sources.add(model)
+                logger.warning(
+                    "Skipping hetero TP source world size %d of %s: its engine "
+                    "did not report %d KV heads, so it is not plain TP",
+                    source,
+                    model,
                     num_heads,
                 )
             return None

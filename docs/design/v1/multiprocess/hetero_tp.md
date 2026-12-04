@@ -400,8 +400,11 @@ operator sets it. A lookup whose own TP equals it skips the cross-TP stage.
   byte size as a TP=2 source's half the heads with all layers. D cannot
   tell them apart, and no size check would catch it: the retrieve would
   write wrong KV. The destination side checks its own deployment (the
-  engine drops the head-count hint); the source side is the operator's
-  responsibility, stated in the flag's help.
+  engine drops the head-count hint). When the source engine registers on
+  the same server, the planner checks it the same way: a registration at
+  the source world size must report the same head count, or no plan is
+  made. A source registered only elsewhere (P2P) cannot be checked and is
+  the operator's responsibility, stated in the flag's help.
 - Engine KV formats are not a constraint: each engine's GPU connector maps
   its own layout (vLLM and SGLang differ) to the LMCache object format above,
   and the segments are taken on that format. Both sides need the same model,
