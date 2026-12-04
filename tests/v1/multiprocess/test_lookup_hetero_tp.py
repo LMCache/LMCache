@@ -296,6 +296,37 @@ def _gate_cross_tp_stage(
     return entered, release
 
 
+def _gate_own_stage(
+    monkeypatch: pytest.MonkeyPatch, sm: StorageManager
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the background wait for the lookup's own prefetch until
+    ``release`` is set.
+
+    Returns:
+        ``(entered, release)``: set when the wait reaches the gate, and set
+        by the test to let it continue.
+    """
+    entered, release = threading.Event(), threading.Event()
+    wait = sm.wait_prefetch_status
+
+    def gated(handle: PrefetchHandle, timeout: float) -> bool:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(TIMEOUT)
+        return wait(handle, timeout)
+
+    monkeypatch.setattr(sm, "wait_prefetch_status", gated)
+    return entered, release
+
+
+def _wait_unlocked(sm: StorageManager, keys: list[ObjectKey]) -> None:
+    """Poll until none of ``keys`` is locked."""
+    deadline = time.monotonic() + TIMEOUT
+    while _num_locked(sm, keys):
+        assert time.monotonic() < deadline, "locks never released"
+        time.sleep(0.005)
+
+
 def _wait_for_cross_tp_stage(module: LookupModule, entered: threading.Event) -> None:
     """Poll until the lookup reaches its cross-TP stage."""
     deadline = time.monotonic() + TIMEOUT
@@ -539,6 +570,66 @@ def test_free_of_the_lookup_tail_releases_its_source_locks(
     )
 
     assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+
+
+@pytest.mark.parametrize("stage", ["own", "cross_tp"])
+def test_ended_request_releases_every_lock_of_its_unconsumed_cross_tp_lookup(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """A request that ends while its lookup is still in its own or its
+    cross-TP stage, never queried, leaves no lock behind: neither on the B
+    objects its own prefetch hit nor on the A objects of the cross-TP hit.
+    The lookup thread finishes, so the module closes."""
+    module = make_module(2, 1, 2)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 2)
+    dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
+    gate = _gate_own_stage if stage == "own" else _gate_cross_tp_stage
+    entered, release = gate(monkeypatch, sm)
+
+    module.lookup(_lookup_key(1), 1)
+    assert entered.wait(TIMEOUT)
+    module.end_session("req")
+    release.set()
+
+    _wait_unlocked(sm, src_keys + dst_keys)
+    closer = threading.Thread(target=module.close, daemon=True)
+    closer.start()
+    closer.join(TIMEOUT)
+    assert not closer.is_alive(), "a lookup thread never finished"
+
+
+def test_ended_request_releases_a_finished_unconsumed_cross_tp_lookup(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cross-TP lookup that merged its hit but was never queried releases
+    its locks when the request ends."""
+    module = make_module(2, 1, 2)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 2)
+    dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
+    merged = threading.Event()
+    merge = HeteroTPPlan.merge
+
+    def spy(
+        plan: HeteroTPPlan, first: PrefetchResult, found: int, cross: PrefetchResult
+    ) -> PrefetchResult:
+        result = merge(plan, first, found, cross)
+        merged.set()
+        return result
+
+    monkeypatch.setattr(HeteroTPPlan, "merge", spy)
+    module.lookup(_lookup_key(1), 1)
+    assert merged.wait(TIMEOUT)
+    time.sleep(0.05)
+    module.end_session("req")
+
+    _wait_unlocked(sm, src_keys + dst_keys)
 
 
 def _same_tp_spec(windows: list[int], **kwargs: object) -> PrefetchTaskSpec:

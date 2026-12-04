@@ -14,16 +14,18 @@ instead, and how to read the hit in the asking form) is a plan;
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from typing import cast
+from typing import Callable, cast
 import threading
 
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
+    ObjectKey,
     PrefetchHandle,
     PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
+    ReadPlan,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -158,6 +160,43 @@ class HeteroKVView:
         if future is None:
             return self._sm.wait_prefetch_status(handle, timeout)
         return bool(wait_futures([future], timeout).done)
+
+    def abandon_prefetch_task(
+        self,
+        handle: PrefetchHandle,
+        release: Callable[[dict[ObjectKey, int], ReadPlan], None],
+    ) -> None:
+        """Give up a prefetch submitted through this view whose status nobody
+        will query.
+
+        Like :meth:`StorageManager.abandon_prefetch_task`, but the locks are
+        handed to ``release`` instead of returned: a qualifying prefetch may
+        still be finishing in the background, and its locks are known only
+        then.
+
+        Args:
+            handle: The prefetch.
+            release: Called once with the read locks the caller must
+                release (key to the id of the L1 manager holding it) and the
+                read plan of the keys they serve; not called when there are
+                none. It runs now, or on a lookup thread once the prefetch
+                finishes.
+        """
+        with self._running_lock:
+            future = self._running.pop(handle.prefetch_request_id, None)
+        if future is None:
+            l1_owners = self._sm.abandon_prefetch_task(handle)
+            if l1_owners:
+                release(l1_owners, {})
+            return
+
+        def release_result(done: Future[PrefetchResult]) -> None:
+            result = done.result()
+            l1_owners = self._sm.unexpired_read_locks(handle, result.l1_owners)
+            if l1_owners:
+                release(l1_owners, result.read_plan)
+
+        future.add_done_callback(release_result)
 
     def close(self) -> None:
         """Stop the lookup threads after every submitted lookup finishes.
