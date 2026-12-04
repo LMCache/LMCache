@@ -21,6 +21,7 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    _LivenessTargets,
     drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
@@ -82,7 +83,11 @@ class ManagementModule(DiscoverableModule):
     ) -> None:
         self._ctx = ctx
         self._clear_lock = threading.Lock()
-        self._liveness_targets = tuple(liveness_targets)
+        self._liveness_targets = (
+            liveness_targets
+            if isinstance(liveness_targets, _LivenessTargets)
+            else tuple(liveness_targets)
+        )
         self._registration_targets = dict(registration_targets or {})
         self._reap_timeout = worker_reap_timeout_seconds
         self._reap_grace = worker_registration_grace_seconds

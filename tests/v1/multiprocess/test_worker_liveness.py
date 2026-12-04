@@ -517,6 +517,40 @@ def test_management_reaper_reaps_and_drops() -> None:
         mgmt.close()
 
 
+def test_management_reaper_reuses_iterator_targets() -> None:
+    owner = _FakeTarget()
+    mirror = _FakeTarget()
+    management = ManagementModule(MagicMock(), liveness_targets=iter([owner, mirror]))
+
+    owner.to_reap = [7]
+    management._reap_cycle()
+    assert mirror.dropped == [7]
+
+    owner.to_reap = [8]
+    management._reap_cycle()
+    assert mirror.dropped == [7, 8]
+
+
+def test_management_reaper_sees_targets_added_to_assembly_view() -> None:
+    build = ModuleBuildContext(MagicMock(), MPServerConfig(), CoordinatorConfig())
+    owner = _FakeTarget()
+    build.liveness_targets.append(owner)
+    management = ManagementModule(
+        build.engine_context, liveness_targets=build.liveness_targets
+    )
+
+    owner.to_reap = [7]
+    management._reap_cycle()
+    assert owner.dropped == [7]
+
+    mirror = _FakeTarget()
+    build.liveness_targets.append(mirror)
+    owner.to_reap = [8]
+    management._reap_cycle()
+    assert owner.dropped == [7, 8]
+    assert mirror.dropped == [8]
+
+
 def test_management_reaper_disabled_when_timeout_zero() -> None:
     """timeout == 0 starts no reaper thread."""
     mgmt = ManagementModule(
