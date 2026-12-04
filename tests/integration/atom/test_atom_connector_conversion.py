@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only tests for the ATOM -> LMCache conversion layer.
 
-The descriptor shapes follow the external-connector design (v3): ATOM hands
+The descriptor shapes follow the external-connector API (v1): ATOM hands
 over named tensors plus kernel groups, chunk hashes plus block ids, and asks
 for a chunk hasher. These conversions are pure functions, so the whole boundary
 between the projects can be exercised without an AMD GPU.
@@ -418,6 +418,31 @@ class TestTransferSpec:
         spec = transfer_spec_from_atom(self._request())
 
         assert spec.token_ids == []
+
+    def test_token_ids_are_forwarded_when_request_has_no_hashes(self):
+        tokens = list(range(16))
+        spec = transfer_spec_from_atom(self._request(hashes=None, token_ids=tokens))
+
+        assert spec.token_ids == tokens
+        assert spec.chunk_hashes is None
+
+    def test_both_token_forms_are_rejected(self):
+        with pytest.raises(ValueError, match="exactly one of hashes or token_ids"):
+            transfer_spec_from_atom(
+                self._request(hashes=bytes([1]) * 32, token_ids=[1, 2, 3, 4])
+            )
+
+    def test_neither_token_form_is_rejected(self):
+        with pytest.raises(ValueError, match="exactly one of hashes or token_ids"):
+            transfer_spec_from_atom(self._request(hashes=None))
+
+    def test_short_token_ids_are_rejected(self):
+        with pytest.raises(ValueError, match="token ids for a range ending at 16"):
+            transfer_spec_from_atom(self._request(hashes=None, token_ids=[1, 2]))
+
+    def test_the_dataclass_rejects_both_token_forms(self):
+        with pytest.raises(ValueError, match="exactly one of hashes or token_ids"):
+            AtomTransferRequest(block_ids=[0], hashes=bytes([1]) * 32, token_ids=[1])
 
 
 class TestChunkHasher:

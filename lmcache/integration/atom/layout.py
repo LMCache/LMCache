@@ -4,7 +4,7 @@
 ATOM describes its KV store as named tensors plus the kernel groups that read
 them; LMCache registers the same information as :class:`EngineGroupInfo`
 values. The descriptor shapes here mirror ``atom/kv_transfer/offload/mp/api.py``
-in the external-connector design (v3), so ATOM can hand its own objects over
+in the external-connector API (v1), so ATOM can hand its own objects over
 unchanged and LMCache owns the conversion to its registration payload.
 
 The input is duck-typed: any object carrying ``tensor_names``,
