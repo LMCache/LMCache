@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
@@ -385,6 +386,10 @@ class L2AdapterInterface(ABC):
         """Register a listener to receive L2 adapter events."""
         self._listeners.append(listener)
 
+    def _notify_listeners(self, notify: Callable[[L2AdapterListener], None]) -> None:
+        for listener in self._listeners:
+            notify(listener)
+
     def set_backend_identity(self, name: str, shared: bool = False) -> None:
         """Set the identity used to tag this adapter's cache events.
 
@@ -444,8 +449,7 @@ class L2AdapterInterface(ABC):
 
     def _publish_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         """Publish store notifications after byte accounting has been updated."""
-        for listener in self._listeners:
-            listener.on_l2_keys_stored(keys, sizes)
+        self._notify_listeners(lambda listener: listener.on_l2_keys_stored(keys, sizes))
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_KEYS_STORED,
@@ -461,8 +465,7 @@ class L2AdapterInterface(ABC):
     def _notify_keys_accessed(self, keys: list[ObjectKey]) -> None:
         # ``_notify_keys_accessed`` carries no byte impact — only LRU
         # bookkeeping cares about it, so no accounting is needed here.
-        for listener in self._listeners:
-            listener.on_l2_keys_accessed(keys)
+        self._notify_listeners(lambda listener: listener.on_l2_keys_accessed(keys))
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_KEYS_ACCESSED,
@@ -524,8 +527,7 @@ class L2AdapterInterface(ABC):
                     self._bytes_by_cache_salt.pop(salt, None)
                 else:
                     self._bytes_by_cache_salt[salt] = new_total
-        for listener in self._listeners:
-            listener.on_l2_keys_deleted(keys)
+        self._notify_listeners(lambda listener: listener.on_l2_keys_deleted(keys))
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_KEYS_DELETED,
