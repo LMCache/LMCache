@@ -174,11 +174,24 @@ verify_cache_service() {
 }
 
 measure_bench_writes() {
-    local label="$1" seed="$2" before after
+    local label="$1" seed="$2" before after current deadline
+    local drain_seconds="${STORE_DRAIN_SECONDS:-5}"
     engine_clear_local_cache "$ENGINE_PORT" || return 1
+    # Give earlier requests, including the recovery probe, time to finish storing.
     before=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total) || return 1
+    deadline=$((SECONDS + RECOVER_TIMEOUT))
+    while :; do
+        sleep "$drain_seconds" || return 1
+        current=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total) || return 1
+        if ((current == before)); then break; fi
+        if ((SECONDS >= deadline)); then
+            echo "FAIL: L1 write counter did not settle before $label"
+            return 1
+        fi
+        before=$current
+    done
     run_bench_round "$label" "$seed" || return 1
-    sleep "${STORE_DRAIN_SECONDS:-5}"
+    sleep "$drain_seconds"
     after=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total) || return 1
     printf '%s\n' "$((after - before))" > "$OUT_DIR/${label}_writes.txt"
 }
