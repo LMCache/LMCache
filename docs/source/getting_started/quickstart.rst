@@ -74,7 +74,14 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
                  ``vllm.distributed.kv_transfer.kv_connector.v1.LMCacheMPConnector``;
                  there is no way to redirect it to the LMCache-shipped implementation.
 
-               - **vLLM >= 0.20.0** -- ``"kv_connector":"LMCacheMPConnector"`` still
+               - **vLLM 0.20.x and 0.21.x** -- vLLM can load an external
+                 connector module, but the LMCache-shipped implementation does
+                 not import on these releases (it needs
+                 ``vllm.v1.kv_cache_interface.KVCacheSpecKind``, added in vLLM
+                 0.22.0). Keep ``"kv_connector":"LMCacheMPConnector"`` without
+                 ``kv_connector_module_path`` so vLLM's built-in connector is used.
+
+               - **vLLM >= 0.22.0** -- ``"kv_connector":"LMCacheMPConnector"`` still
                  defaults to vLLM's built-in connector, but you can opt in to the
                  LMCache-shipped implementation
                  (:mod:`lmcache.integration.vllm.lmcache_mp_connector`) by adding
@@ -88,7 +95,7 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
 
                  The LMCache-shipped connector tracks the latest LMCache server
                  protocol and ships fixes/features ahead of the version vendored
-                 into vLLM, so prefer it whenever you are on vLLM 0.20.0 or newer.
+                 into vLLM, so prefer it whenever you are on vLLM 0.22.0 or newer.
 
             To set a client minimum in ``kv_connector_extra_config``, see the
             vLLM example in :doc:`/mp/chunk_size_negotiation`.
