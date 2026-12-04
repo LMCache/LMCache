@@ -25,7 +25,8 @@ export LMCACHE_PORT="${LMCACHE_PORT:-6555}"
 # Bench parameters
 NUM_PROMPTS="${NUM_PROMPTS:-50}"
 RANDOM_INPUT_LEN="${RANDOM_INPUT_LEN:-10000}"
-RANDOM_OUTPUT_LEN="${RANDOM_OUTPUT_LEN:-1}"
+# A single random token can decode to whitespace even on a successful request.
+RANDOM_OUTPUT_LEN="${RANDOM_OUTPUT_LEN:-8}"
 RANDOM_SEED="${RANDOM_SEED:-42}"
 
 export CPU_BUFFER_SIZE="${CPU_BUFFER_SIZE:-80}"
@@ -256,14 +257,15 @@ probe = urllib.request.Request(
     data=json.dumps({
         "model": model,
         "prompt": Path(prompt_file).read_text(encoding="utf-8"),
-        "max_tokens": 256,
+        "max_tokens": 512,
         "ignore_eos": True,
         "stream": True,
     }).encode(),
     headers={"Content-Type": "application/json"},
 )
 stop = None
-generated_after_shutdown = False
+chunks_before_shutdown = 0
+chunks_after_shutdown = 0
 finished = False
 try:
     with urllib.request.urlopen(probe, timeout=120) as response:
@@ -272,23 +274,35 @@ try:
                 continue
             payload = line[len(b"data:"):].strip()
             if payload == b"[DONE]":
-                if generated_after_shutdown and finished:
+                if chunks_after_shutdown and finished:
                     break
-                raise SystemExit("Tracked request did not generate before and after LMCache shutdown")
+                raise SystemExit(
+                    "Tracked request did not complete with text after LMCache shutdown "
+                    f"(text chunks before confirmation: {chunks_before_shutdown}, "
+                    f"after: {chunks_after_shutdown}, "
+                    f"stop exit: {stop.poll() if stop is not None else 'not started'}, "
+                    f"normal finish: {finished})"
+                )
             event = json.loads(payload)
             if "error" in event:
                 raise SystemExit(f"Tracked request failed: {event['error']}")
             for choice in event.get("choices", []):
                 if choice.get("finish_reason") is not None:
                     finished = choice["finish_reason"] in ("stop", "length")
-                elif choice.get("text"):
-                    if stop is None:
-                        stop = subprocess.Popen([
-                            sys.executable, stop_script, lmcache_pid,
-                            "--ports", request_port, http_port,
-                        ])
-                    elif stop.poll() == 0:
-                        generated_after_shutdown = True
+                if not choice.get("text"):
+                    continue
+                if stop is not None and stop.poll() == 0:
+                    chunks_after_shutdown += 1
+                    continue
+                chunks_before_shutdown += 1
+                if stop is None:
+                    # This is a fault injection. Bound graceful shutdown so a
+                    # fast decoder still has time to emit text after process
+                    # exit and port release have both been verified.
+                    stop = subprocess.Popen([
+                        sys.executable, stop_script, lmcache_pid,
+                        "--timeout", "1", "--ports", request_port, http_port,
+                    ])
         else:
             raise SystemExit("Tracked request stream ended without a completion marker")
 finally:
@@ -299,7 +313,12 @@ finally:
         _, _, remaining = path.read_text().partition("\n")
         path.write_text("\n" + remaining)
 
-print("Tracked vLLM request generated before and after LMCache shutdown and completed", flush=True)
+print(
+    "Tracked vLLM request generated before and after LMCache shutdown and completed "
+    f"(text chunks before confirmation: {chunks_before_shutdown}, "
+    f"after: {chunks_after_shutdown})",
+    flush=True,
+)
 PYWAIT
 
 # Wait for bench to finish
