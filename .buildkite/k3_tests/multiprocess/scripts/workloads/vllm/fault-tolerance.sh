@@ -4,9 +4,9 @@
 #
 # Flow:
 #   1. Run a warmup bench (measures baseline timing)
-#   2. Run bench again, killing LMCache server mid-flight
+#   2. Start a background bench and track a streaming request through shutdown
 #   3. Run bench fully without LMCache server
-#   4. Verify all prompts completed in every phase
+#   4. Verify every benchmark prompt and the tracked request completed
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -198,11 +198,12 @@ PROBE_PROMPT="$FT_DIR/ft_midflight_prompt.txt"
 ENGINE_PORT="$VLLM_PORT" l1_round_trip_build_prompt "$PROBE_PROMPT" \
     "Continue this explanation." 4 "${CHUNK_SIZE:-}" "$BUILD_ID fault tolerance" || exit 1
 
-# Start bench in background
-run_bench "Mid-flight kill" "ft_midflight.json" 1 &
+# Start the background load for the fault phase.
+run_bench "Fault phase background load" "ft_midflight.json" 1 &
 BENCH_PID=$!
 
-# Start the delay when benchmark inference is first observed, then track one stream.
+# Use background inference to time the start of the tracked request.
+# The tracked stream provides the mid-flight shutdown assertion.
 python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" "$MODEL" \
     "${SCRIPT_DIR}/../../stop-processes.py" "$PID_FILE" \
     "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" "$PROBE_PROMPT" <<'PYWAIT' || exit 1
@@ -293,7 +294,7 @@ try:
                     chunks_after_shutdown += 1
                     continue
                 chunks_before_shutdown += 1
-                if stop is None:
+                if stop is None and choice.get("finish_reason") is None:
                     stop = subprocess.Popen([
                         sys.executable, stop_script, lmcache_pid,
                         "--ports", request_port, http_port,
@@ -316,10 +317,10 @@ print(
 )
 PYWAIT
 
-# Wait for bench to finish
-echo "Waiting for bench to complete..."
+# Validate the background benchmark separately from the tracked request.
+echo "Waiting for the fault phase background benchmark to complete..."
 if ! wait "$BENCH_PID"; then
-    echo "FAIL: Bench did not complete after mid-flight LMCache kill."
+    echo "FAIL: Fault phase background benchmark failed."
     echo "--- vLLM log (last 50 lines) ---"
     tail -50 "/tmp/build_${BUILD_ID}_vllm.log" 2>/dev/null || true
     exit 1
@@ -352,6 +353,7 @@ without_completed=$(python3 -c "import json; print(json.load(open('$FT_DIR/ft_wi
 without_duration=$(python3 -c "import json; print(f\"{json.load(open('$FT_DIR/ft_without_lmcache.json'))['duration']:.1f}\")")
 
 echo "  Warmup (with LMCache):  $warmup_completed/$NUM_PROMPTS in ${warmup_duration}s"
-echo "  Mid-flight kill:        $midflight_completed/$NUM_PROMPTS in ${midflight_duration}s"
+echo "  Mid-flight request:    completed with text observed before and after shutdown"
+echo "  Fault phase benchmark: $midflight_completed/$NUM_PROMPTS in ${midflight_duration}s"
 echo "  Without LMCache:        $without_completed/$NUM_PROMPTS in ${without_duration}s"
 echo ""
