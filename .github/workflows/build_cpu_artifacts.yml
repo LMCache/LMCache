@@ -121,9 +121,11 @@ jobs:
                 python -c "import lmcache.lmcache_fs"
                 python -c "
                 from lmcache.lmcache_rust_core import ObjectKey as RustKey
-                from lmcache.v1.distributed.api import ObjectKey
+                from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
                 key = ObjectKey(b'chunk', 'model', 0)
-                assert hash(key) == hash(RustKey(b'chunk', 'model', 0))
+                assert key.identity.native_key == RustKey(b'chunk', 'model', 0)
+                decoded = ObjectKey(identity=ObjectKeyIdentity(b'chunk', 0, 'model'))
+                assert {key: True}[decoded]
                 "
                 # On CPU, lmcache.device_ops is the resolved torch baseline.
                 python -c "

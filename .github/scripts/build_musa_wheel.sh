@@ -90,7 +90,6 @@ fi
     "packaging>=24.2" \
     "setuptools>=77.0.3,<81.0.0" \
     setuptools_scm \
-    "setuptools-rust>=1.11,<2" \
     grpcio==1.78.0 \
     grpcio-tools==1.78.0 \
     wheel \
@@ -105,7 +104,6 @@ rm -rf build dist dist_musa
 # CUDA-compatible compiler.  The profile currently builds common C++ modules;
 # MUSA-specific kernels remain an explicit future extension of that profile.
 export BUILD_WITH_MUSA=1
-. tools/ensure_rust.sh
 "${MUSA_PYTHON}" setup.py bdist_wheel --dist-dir=dist_musa
 
 raw_wheels=(dist_musa/*.whl)

@@ -7,7 +7,7 @@ distributed storage manager public functions
 # Standard
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal, SupportsIndex, get_args
 import enum
 
 # First Party
@@ -298,7 +298,7 @@ class ObjectKeyIdentity:
             )
         )
 
-    def __reduce_ex__(self, protocol: int) -> str | tuple[object, ...]:
+    def __reduce_ex__(self, protocol: SupportsIndex) -> str | tuple[object, ...]:
         reduction = super().__reduce_ex__(protocol)
         if type(self).__setstate__ is not ObjectKeyIdentity.__setstate__:
             return reduction
@@ -323,9 +323,13 @@ class ObjectKeyIdentity:
         state: dict[str, object] | tuple[dict[str, object] | None, dict[str, object]],
     ) -> None:
         if isinstance(self, _NativeObjectKeyIdentity):
-            raise FrozenInstanceError("cannot restore state on a native object key identity")
+            raise FrozenInstanceError(
+                "cannot restore state on a native object key identity"
+            )
         if hasattr(self, "chunk_hash"):
-            raise FrozenInstanceError("cannot restore state on an initialized object key identity")
+            raise FrozenInstanceError(
+                "cannot restore state on an initialized object key identity"
+            )
         if isinstance(state, tuple):
             attrs, slots = state
         else:

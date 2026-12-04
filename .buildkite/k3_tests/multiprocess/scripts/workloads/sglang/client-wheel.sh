@@ -90,7 +90,6 @@ else
     REVISION="$(git rev-parse HEAD)"
     WHEEL_VERSION="0.0.0+ci.g${REVISION:0:12}"
     echo "--- :package: Building lmcache-client and lmcache ${WHEEL_VERSION}"
-    . tools/ensure_rust.sh
     uv pip install build -r requirements/build.txt
     # Each build step checks its own status. Wrapping the whole block in a
     # || handler would suppress errexit inside it, letting a failed client

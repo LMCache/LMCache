@@ -1,6 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Source this from the repository root before building LMCache.
+if [ ! -f rust/core/Cargo.toml ]; then
+    return 0
+fi
+
 lmcache_rust_minimum=$(sed -n 's/^rust-version = "\([0-9.]*\)".*/\1/p' rust/core/Cargo.toml)
 if [ -z "$lmcache_rust_minimum" ]; then
     echo "Cannot determine the minimum Rust version from rust/core/Cargo.toml" >&2

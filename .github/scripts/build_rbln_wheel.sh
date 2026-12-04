@@ -3,8 +3,8 @@
 # Build the LMCache wheel for Rebellions RBLN NPUs.
 #
 # RBLN has no in-repo native kernels (KV moves with torch ops on torch.rbln),
-# so the wheel carries the common C++ extensions and the Rust key extension. The C++ extensions
-# link libtorch, so they are compiled against the exact torch that torch-rbln pins: the
+# so the wheel carries only the common C++ extensions. Those link libtorch,
+# so they are compiled against the exact torch that torch-rbln pins: the
 # script installs torch-rbln and lets pip resolve that torch from the PyTorch
 # CPU index. The script runs in a manylinux_2_34 image, the same glibc floor
 # as torch-rbln's own wheels, so the wheel installs wherever torch-rbln does.
@@ -56,7 +56,6 @@ rm -rf build dist dist_rbln
 # BUILD_WITH_RBLN selects the RBLN profile explicitly instead of relying on
 # torch_rbln detection. --skip-dependency-check: pyproject.toml pins the
 # CUDA build's torch, while this build deliberately uses torch-rbln's torch.
-. tools/ensure_rust.sh
 BUILD_WITH_RBLN=1 "${RBLN_PYTHON}" -m build --wheel --no-isolation \
     --skip-dependency-check --outdir dist_rbln
 

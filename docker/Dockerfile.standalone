@@ -133,7 +133,6 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
     . /opt/venv/bin/activate && \
     export LMCACHE_CUDA_MAJOR=$(echo ${CUDA_VERSION} | cut -d. -f1) && \
     python3 -c 'import torch; print("TORCH=", torch.__version__)' && \
-    . tools/ensure_rust.sh && \
     python3 setup.py bdist_wheel --dist-dir=dist_lmcache && \
     bash docker/build_raw_block_wheel.sh dist_lmcache
 

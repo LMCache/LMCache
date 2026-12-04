@@ -16,7 +16,6 @@ OUT=/workspace/LMCache/rocm10-stress-results
 mkdir -p "$OUT"
 
 uv pip install --system --no-cache -r requirements/build.txt
-. tools/ensure_rust.sh
 uv pip install --system --no-cache --no-build-isolation -e . || { echo "LMCache build failed"; exit 2; }
 python3 lmcache/v1/transport/grpc/_proto_gen/_generate.py
 
