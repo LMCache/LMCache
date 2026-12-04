@@ -42,7 +42,10 @@ use NVMe passthrough via the io_uring command interface for direct device access
   character devices.
 - `wait_iouring` returns a success bitmap and a sparse
   `(operation_index, error_message)` list after the worker releases the
-  request's global and per-batch in-flight accounting.
+  request's global and per-batch in-flight accounting. Use
+  `wait_iouring_exceptions(batch_id)` to get the same bitmap and the original
+  exception objects. Both methods consume the batch. A payload UECC is an
+  instance of `lmcache_rust_raw_block_io.NvmeUnrecoveredReadError`.
 
 ## MP Mode Integration
 
@@ -66,9 +69,12 @@ StoreController / PrefetchController
 
 This split lets LMCache reuse the same on-device metadata and recovery model in
 both non-MP and MP mode without duplicating the raw-block implementation. During
-restart recovery, the shared `RawBlockCore` validates POSIX per-slot headers with
-an internal pool of 8 reader threads. Regular `io_uring` batches header reads up
-to `iouring_queue_depth`, while `io_uring_cmd` keeps serial validation.
+restart recovery, the shared `RawBlockCore` dispatches slot-header reads on the
+engine's `max_batch_size`. Blocking engines (`max_batch_size == 1`, such as
+posix) validate per-slot headers with an internal pool of 8 reader threads,
+while batching engines (`max_batch_size > 1`, such as io_uring including
+`io_uring_cmd`) read the same headers through the shared batched path in
+`max_batch_size`-sized chunks.
 
 ## Zero-Copy Data Path
 
@@ -95,8 +101,8 @@ To compare `local_disk` vs `rust_raw_block` on a real NVMe device:
 - Unmount it.
 - Run `rust_raw_block` directly on the raw block device.
 
-Use the benchmark commands in:
-- `benchmarks/storage_backend_io/README.md`
+Use the multiprocess benchmark tooling under `lmcache bench` to compare the
+backends on the target host.
 
 No fixed numbers are included here because results are host/device/workload dependent.
 
@@ -188,35 +194,37 @@ synchronous methods (`pwrite_from_buffer`, `pread_into`, `size_bytes`,
 An optional `blkio_driver` parameter selects the libblkio driver (default:
 `"io_uring"`).
 
-### Selecting the engine from `RustRawBlockBackend`
+### Selecting the engine from the MP `raw_block` adapter
 
-Set `rust_raw_block.io_engine` in the plugin's `extra_config`:
+Set `io_engine` (and optionally `blkio_driver`) in the adapter JSON:
 
-```yaml
-extra_config:
-  rust_raw_block.device_path: "/dev/nvme0n1"
-  rust_raw_block.io_engine: "libblkio"
-  rust_raw_block.use_odirect: true
-  # rust_raw_block.blkio_driver: "io_uring"   # optional, defaults to "io_uring"
+```bash
+--l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "io_engine": "libblkio", "blkio_driver": "io_uring", "use_odirect": true}'
 ```
+
+On the Python side this maps to `LibblkioBlockIOConfig` / `LibblkioBlockIO`
+in `lmcache/v1/distributed/l2_adapters/raw_block/io_engine.py`. User docs:
+`docs/source/mp/l2_storage/raw_block_libblkio.rst`.
 
 ### Testing
 
 ```bash
-# All libblkio engine tests (smoke + integration; no device needed)
-pytest -xvs tests/v1/storage_backend/test_blkio_block_device.py
+# Config plumbing, device smoke, and RawBlockCore tests (temp file)
+pytest -xvs tests/v1/distributed/l2_adapters/raw_block/test_libblkio.py
 
-# With O_DIRECT on a real block device or loopback
-LMCACHE_BLKIO_TEST_DEVICE=/dev/loop0 \
-    pytest -xvs tests/v1/storage_backend/test_blkio_block_device.py
+# Also run O_DIRECT tests on a real block device or loopback
+sudo LMCACHE_BLKIO_TEST_DEVICE=/dev/loop0 \
+    python -m pytest -xvs tests/v1/distributed/l2_adapters/raw_block/test_libblkio.py
 ```
 
-| Test class | Count | Coverage |
-|-----------|-------|---------|
-| `TestBlkioBlockDeviceSmoke` | 9 | Open/close, read/write roundtrip, padding, error handling |
-| `TestBlkioRawBlockBackendIntegration` | 4 | Put/get, batched get, eviction, checkpoint recovery |
-| `TestBlkioBlockDeviceODirect` | 4 | O_DIRECT roundtrip, large buffer, padding, multi-offset |
-| `TestBlkioRawBlockBackendODirect` | 1 | Full backend put/get with O_DIRECT |
+| Test group | Coverage |
+|-----------|---------|
+| Module-level `test_*` | `blkio_driver` plumbing (fake device; runs without the `blkio` feature) |
+| `TestBlkioBlockDeviceSmoke` | Open/close, roundtrip, padding, errors, concurrent threads |
+| `TestBlkioRawBlockCore` | `RawBlockCore` put/load, missing key, checkpoint recovery |
+| `TestBlkioBlockDeviceODirect` | O_DIRECT roundtrip, large buffer, padding, multi-offset |
+| `TestBlkioRawBlockCoreODirect` | `RawBlockCore` put/load with O_DIRECT |
+| `TestBlkioBenchmark*` | Read/write throughput (pytest-benchmark) |
 
 ## io_uring Dependencies
 
@@ -261,6 +269,13 @@ io-uring = "0.7"
   requests whose offset or `total_len` is not a multiple of the configured
   alignment; misaligned write buffers are copied through an aligned bounce
   buffer.
+- `write_uring` and `batched_write` take a logical payload length alongside the
+  physical transfer length (`write_uring`'s `total_len` defaults to
+  `payload_len`; `batched_write`'s `payload_lens` defaults to `total_lens`).
+  They read only within the source buffer bounds, never modify it, and always
+  write the padding region as zeroes. A bounce buffer is used when the source is
+  shorter than the transfer length or its padding tail is not already zero,
+  so a caller buffer whose tail is zero keeps the fixed-buffer zero-copy path.
 
 ## Build
 
@@ -330,7 +345,7 @@ To use the MP adapter from `lmcache server`, pass a `raw_block` L2 adapter
 config:
 
 ```bash
-lmcache server \
+lmcache server --transport grpc --host 127.0.0.1 --port 5555 \
   --l1-size-gb 10 \
   --eviction-policy LRU \
   --l1-align-bytes 4096 \
@@ -348,6 +363,9 @@ lmcache server \
     "num_load_workers": 4
   }'
 ```
+
+Connect the MP client to `grpc://127.0.0.1:5555`. The scheme-less endpoint
+`127.0.0.1:5555` also selects gRPC on the current default transport.
 
 Notes:
 

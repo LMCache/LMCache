@@ -6,11 +6,15 @@ Tests verify the end-to-end prefetch flow through the public interface:
 submit a grouped request, lock and look up L1 and L2, plan, reserve L1
 buffers, load from L2, admit the loads, and publish one bitmap per key group.
 
-Uses a real L1Manager and MockL2Adapter (with debug methods) to exercise
+Uses a real DramL1Manager and MockL2Adapter (with debug methods) to exercise
 the full integration without mocking internals.
 """
 
 # Standard
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from threading import Event
+from unittest.mock import MagicMock, patch
 import time
 
 # Third Party
@@ -19,19 +23,31 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     FetchingPolicy,
     GroupedObjectKeys,
     MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
     ObjectKey,
     PrefetchLockMode,
+    PrefetchPriority,
     PrefetchResult,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    ShadowL1ManagerConfig,
+)
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.l1_manager import L1Manager
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.l1_manager import DramL1Manager, ShadowL1Manager
+from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
 )
@@ -39,20 +55,36 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
 )
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
+    P2PL2Adapter,
+    P2PL2AdapterConfig,
+)
+from lmcache.v1.distributed.l2_adapters.raw_block import RawBlockCore, encode_object_key
+from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+    RawBlockL2Adapter,
+    RawBlockL2AdapterConfig,
+)
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    BufferOnlyPrefetchPolicy,
     DefaultPrefetchPolicy,
     PrefetchPolicy,
-    RetainPrefetchPolicy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import (
     Bitmap2D,
     L1ManagerDescriptor,
     L2AdapterDescriptor,
 )
-from lmcache.v1.memory_management import MemoryObjMetadata, TensorMemoryObj
+from lmcache.v1.memory_management import (
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
+from tests.v1.distributed.borrowing_mock import (
+    BorrowingMockL2Adapter,
+    BorrowingMockL2AdapterConfig,
+)
 from tests.v1.distributed.utils import should_use_lazy_alloc
 
 if not torch_dev.is_available():
@@ -88,7 +120,10 @@ def make_layout() -> MemoryLayoutDesc:
 
 
 def make_group(
-    keys: list[ObjectKey], gid: int = 0, window: int = FULL
+    keys: list[ObjectKey],
+    gid: int = 0,
+    window: int = FULL,
+    num_kv_readers: int = 1,
 ) -> GroupedObjectKeys:
     """Wrap chunk-ordered keys as one key group."""
     return GroupedObjectKeys(
@@ -96,27 +131,36 @@ def make_group(
         object_group_id=gid,
         layout_desc=make_layout(),
         sliding_window_size=window,
+        num_kv_readers=num_kv_readers,
     )
 
 
 def make_spec(
     rows: list[GroupedObjectKeys],
-    num_kv_readers: int = 1,
     fetching_policy: FetchingPolicy = "prefix",
     lock_mode: PrefetchLockMode = PrefetchLockMode.LOCK,
+    allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
+    allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
+    priority: PrefetchPriority = PrefetchPriority.NORMAL,
+    held_bytes: int = 0,
 ) -> PrefetchTaskSpec:
     """Build a request over the given rows."""
     return PrefetchTaskSpec(
         key_groups=rows,
-        num_kv_readers=num_kv_readers,
         fetching_policy=fetching_policy,
         lock_mode=lock_mode,
+        allowed_l1_memory_tags=allowed_l1_memory_tags,
+        allowed_l2_memory_tags=allowed_l2_memory_tags,
+        priority=priority,
+        held_bytes=held_bytes,
     )
 
 
-def single_row_spec(keys: list[ObjectKey], **kwargs) -> PrefetchTaskSpec:
+def single_row_spec(
+    keys: list[ObjectKey], num_kv_readers: int = 1, **kwargs
+) -> PrefetchTaskSpec:
     """Build a single full-attention row request over ``keys``."""
-    return make_spec([make_group(keys)], **kwargs)
+    return make_spec([make_group(keys, num_kv_readers=num_kv_readers)], **kwargs)
 
 
 def make_l1_config(
@@ -152,10 +196,10 @@ def make_descriptor(index: int) -> L2AdapterDescriptor:
 
 
 def make_controller(
-    l1_manager: L1Manager,
+    l1_manager: DramL1Manager,
     adapters: list,
     policy: PrefetchPolicy | None = None,
-    max_in_flight: int = 8,
+    inflight_watermark: float = 0.5,
 ) -> PrefetchController:
     """Build a controller over one L1 manager and the given adapters."""
     return PrefetchController(
@@ -163,8 +207,8 @@ def make_controller(
         l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=make_l1_config())],
         l2_adapters=adapters,
         adapter_descriptors=[make_descriptor(i) for i in range(len(adapters))],
-        policy=policy or DefaultPrefetchPolicy(),
-        max_in_flight=max_in_flight,
+        policy=policy or BufferOnlyPrefetchPolicy(),
+        inflight_watermark=inflight_watermark,
     )
 
 
@@ -248,7 +292,7 @@ def store_keys_in_l2(
 
 
 def write_keys_to_l1(
-    l1_manager: L1Manager, keys: list[ObjectKey], layout: MemoryLayoutDesc
+    l1_manager: DramL1Manager, keys: list[ObjectKey], layout: MemoryLayoutDesc
 ) -> None:
     """Make ``keys`` resident and unlocked in L1 as permanent objects."""
     written = l1_manager.reserve_write(
@@ -259,14 +303,14 @@ def write_keys_to_l1(
     l1_manager.finish_write(keys)
 
 
-def assert_read_locked(l1_manager: L1Manager, keys: list[ObjectKey]) -> None:
+def assert_read_locked(l1_manager: DramL1Manager, keys: list[ObjectKey]) -> None:
     """Assert every key is resident and holds a read lock."""
     read_results = l1_manager.unsafe_read(keys)
     for key in keys:
         assert read_results[key][0] == L1Error.SUCCESS, f"{key} not read-locked"
 
 
-def assert_absent(l1_manager: L1Manager, keys: list[ObjectKey]) -> None:
+def assert_absent(l1_manager: DramL1Manager, keys: list[ObjectKey]) -> None:
     """Assert no key is resident in L1."""
     read_results = l1_manager.reserve_read(keys)
     for key in keys:
@@ -286,8 +330,8 @@ def assert_l2_unlocked(adapter: MockL2Adapter) -> None:
 
 @pytest.fixture
 def l1_manager():
-    """Create an L1Manager with a reasonable memory config."""
-    mgr = L1Manager(make_l1_config())
+    """Create an DramL1Manager with a reasonable memory config."""
+    mgr = DramL1Manager(make_l1_config())
     yield mgr
     mgr.close()
 
@@ -311,6 +355,46 @@ class TestLifecycle:
         ctrl = make_controller(l1_manager, [])
         ctrl.start()
         ctrl.stop()
+
+    @pytest.mark.parametrize("failure", ["second_manager", "thread_start"])
+    def test_listener_registration_rolls_back(self, l1_manager, failure):
+        second = MagicMock(spec=L1ManagerInterface)
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager, second],
+            l1_manager_descriptors=[
+                L1ManagerDescriptor(index=i, config=make_l1_config()) for i in range(2)
+            ],
+            l2_adapters=[],
+            adapter_descriptors=[],
+            policy=BufferOnlyPrefetchPolicy(),
+        )
+        target, method = (
+            (second, "register_listener")
+            if failure == "second_manager"
+            else (ctrl._thread, "start")
+        )
+
+        def fail(*args):
+            assert len(l1_manager._registered_listeners) == 1
+            raise RuntimeError("startup failed")
+
+        with patch.object(target, method, side_effect=fail):
+            with pytest.raises(RuntimeError, match="startup failed"):
+                ctrl.start()
+        assert not l1_manager._registered_listeners
+        if failure == "thread_start":
+            second.unregister_listener.assert_called_once_with(
+                second.register_listener.call_args.args[0]
+            )
+
+        ctrl.start()
+        try:
+            assert l1_manager._registered_listeners == [
+                second.register_listener.call_args.args[0]
+            ]
+        finally:
+            ctrl.stop()
+        assert not l1_manager._registered_listeners
 
     def test_report_status_keys(self, l1_manager):
         """Status reports health, queue depths, and adapter counts."""
@@ -396,6 +480,55 @@ class TestSingleAdapterPrefetch:
         ctrl.stop()
         adapter.close()
 
+    @pytest.mark.parametrize(
+        ("fetching_policy", "expected_rows"),
+        [
+            ("full", [[0, 1, 2, 3, 4, 5, 6], [2, 5]]),
+            ("whole_chunk", [[2, 5], [2, 5]]),
+        ],
+    )
+    def test_chunks_another_row_misses(
+        self, l1_manager, fetching_policy: FetchingPolicy, expected_rows
+    ):
+        """Row 0 holds every chunk, row 1 only chunks 2 and 5, across L1 and
+        L2. Under "full" rows are independent, so every found cell is a hit;
+        under "whole_chunk" only the chunks both rows hold are, and the rest
+        of row 0 is left unlocked. Both report every found cell."""
+        adapter = make_adapter()
+        layout = make_layout()
+        row0 = [make_object_key(i, gid=0) for i in range(7)]
+        row1 = [make_object_key(i, gid=1) for i in range(7)]
+        write_keys_to_l1(l1_manager, row0[:4] + [row1[2]], layout)
+        store_keys_in_l2(adapter, row0[4:] + [row1[5]], layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            make_spec(
+                [make_group(row0, gid=0), make_group(row1, gid=1)],
+                fetching_policy=fetching_policy,
+            )
+        )
+        result = wait_for_result(ctrl, req_id)
+        ctrl.stop()
+        adapter.close()
+
+        assert [row_bits(result, 0), row_bits(result, 1)] == expected_rows
+        assert result is not None and result.found_cells is not None
+        assert [row.get_indices_list() for row in result.found_cells] == [
+            [0, 1, 2, 3, 4, 5, 6],
+            [2, 5],
+        ]
+        held = [row0[c] for c in expected_rows[0]] + [row1[2], row1[5]]
+        assert_read_locked(l1_manager, held)
+        # A dropped cell holds no lock: one that was resident stays evictable,
+        # one that came from L2 does not stay in L1.
+        for key in row0[:4]:
+            if key not in held:
+                assert l1_manager.is_key_evictable(key)
+        assert_absent(l1_manager, [key for key in row0[4:] if key not in held])
+        l1_manager.finish_read(held)
+
     def test_key0_missing(self, l1_manager):
         """L2 has {1,2,3} but not 0 -> nothing is loaded."""
         adapter = make_adapter()
@@ -464,6 +597,103 @@ class TestSingleAdapterPrefetch:
 # =============================================================================
 # Multiple adapters
 # =============================================================================
+
+
+class TestRawBlockWorkerFailure:
+    @pytest.mark.parametrize("failure_phase", ["lookup", "load"])
+    def test_worker_failure_preserves_other_hits_and_releases_resources(
+        self, l1_manager: DramL1Manager, failure_phase: str
+    ) -> None:
+        """A failed raw-block worker must not abort hits from healthy tiers."""
+        layout = make_layout()
+        keys = [make_object_key(index) for index in range(3)]
+        stored_key = encode_object_key(keys[2]).encoded
+        locked_keys: set[str] = set()
+        worker_failed = Event()
+        if failure_phase == "lookup":
+            worker_failed.set()
+
+        def reject_failed_worker() -> None:
+            if worker_failed.is_set():
+                raise RuntimeError("io_uring worker submission failed: test error")
+
+        def lookup_keys(
+            encoded_keys: Sequence[str], *, lock: bool = False
+        ) -> list[bool]:
+            results = [encoded_key == stored_key for encoded_key in encoded_keys]
+            if lock:
+                locked_keys.update(
+                    encoded_key
+                    for encoded_key, found in zip(encoded_keys, results, strict=True)
+                    if found
+                )
+            worker_failed.set()
+            return results
+
+        raw_config = RawBlockL2AdapterConfig(
+            device_path="/unused/raw-block",
+            slot_bytes=1024 * 1024,
+            use_odirect=False,
+            io_engine="io_uring",
+            num_store_workers=1,
+            num_lookup_workers=1,
+            num_load_workers=1,
+        )
+        with patch(
+            "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+            autospec=RawBlockCore,
+        ) as core_cls:
+            core = core_cls.return_value
+            core.report_status.return_value = {"usable_capacity_bytes": 1024 * 1024}
+            core.snapshot_indexed_keys.return_value = []
+            core.raise_if_failed.side_effect = reject_failed_worker
+            core.exists_many.side_effect = lookup_keys
+            core.unlock_many.side_effect = locked_keys.difference_update
+            raw_adapter = RawBlockL2Adapter(raw_config)
+            healthy_adapter = make_adapter()
+            ctrl = PrefetchController(
+                l1_managers=[l1_manager],
+                l1_manager_descriptors=[
+                    L1ManagerDescriptor(index=0, config=make_l1_config())
+                ],
+                l2_adapters=[raw_adapter, healthy_adapter],
+                adapter_descriptors=[
+                    L2AdapterDescriptor(index=0, config=raw_config),
+                    make_descriptor(1),
+                ],
+                policy=BufferOnlyPrefetchPolicy(),
+            )
+            try:
+                write_keys_to_l1(l1_manager, keys[:1], layout)
+                store_keys_in_l2(healthy_adapter, keys[1:2], layout)
+                ctrl.start()
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                assert ctrl.wait_prefetch_result(req_id, timeout=5)
+                result = ctrl.query_prefetch_result(req_id)
+
+                assert row_bits(result) == [0, 1]
+                assert hit_counts(result) == (1, 1)
+                assert_read_locked(l1_manager, keys[:2])
+                assert_absent(l1_manager, keys[2:])
+                assert l1_manager.get_staging_memory_usage() == 0
+                assert not locked_keys
+                assert_l2_unlocked(healthy_adapter)
+                assert ctrl.query_prefetch_result(req_id) is None
+                assert wait_for_condition(
+                    lambda: ctrl.report_status()["in_flight_request_count"] == 0
+                )
+                core.put_many.assert_not_called()
+                core.load_many_into.assert_not_called()
+                if failure_phase == "lookup":
+                    core.exists_many.assert_not_called()
+                else:
+                    core.exists_many.assert_called_once()
+                    core.unlock_many.assert_called_once()
+                l1_manager.finish_read(keys[:2])
+            finally:
+                ctrl.stop()
+                raw_adapter.close()
+                healthy_adapter.close()
 
 
 class TestMultiAdapterPrefetch:
@@ -551,8 +781,8 @@ class TestNoHitsAndFastPath:
         assert_read_locked(l1_manager, keys[:2])
         l1_manager.finish_read(keys[:2])
 
-    def test_skip_l2_ignores_l2_and_answers_synchronously(self, l1_manager):
-        """skip_l2 serves the L1 prefix without touching L2."""
+    def test_no_allowed_l2_ignores_l2_and_answers_synchronously(self, l1_manager):
+        """An empty allowed L2 set serves the L1 prefix without touching L2."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(4)]
@@ -561,7 +791,9 @@ class TestNoHitsAndFastPath:
         ctrl = make_controller(l1_manager, [adapter])
         ctrl.start()
 
-        req_id = ctrl.submit_prefetch_request(single_row_spec(keys), skip_l2=True)
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, allowed_l2_memory_tags=frozenset())
+        )
         result = ctrl.query_prefetch_result(req_id)
 
         assert row_bits(result) == [0, 1]
@@ -571,14 +803,16 @@ class TestNoHitsAndFastPath:
         ctrl.stop()
         adapter.close()
 
-    def test_skip_l2_releases_out_of_prefix_l1_hits(self, l1_manager):
+    def test_no_allowed_l2_releases_out_of_prefix_l1_hits(self, l1_manager):
         """L1 holds {0,2}: only {0} is a prefix hit; {2} is released."""
         layout = make_layout()
         keys = [make_object_key(i) for i in range(3)]
         write_keys_to_l1(l1_manager, [keys[0], keys[2]], layout)
         ctrl = make_controller(l1_manager, [])
 
-        req_id = ctrl.submit_prefetch_request(single_row_spec(keys), skip_l2=True)
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, allowed_l2_memory_tags=frozenset())
+        )
         result = ctrl.query_prefetch_result(req_id)
 
         assert row_bits(result) == [0]
@@ -672,6 +906,61 @@ class TestWaitPrefetchResult:
         ctrl.stop()
 
 
+class TestAbandonPrefetchRequest:
+    def test_finished_request_hands_its_locks_to_the_caller(self, l1_manager):
+        """Abandoning a finished request names the read locks it retained and
+        drops its result; the locks stay held for the caller to release, and
+        abandoning it again changes nothing."""
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        assert ctrl.wait_prefetch_result(req_id, timeout=10.0) is True
+        l1_owners = ctrl.abandon_prefetch_request(req_id)
+
+        assert l1_owners == dict.fromkeys(keys, l1_manager.l1_manager_id)
+        assert ctrl.query_prefetch_result(req_id) is None
+        assert ctrl.abandon_prefetch_request(req_id) == {}
+        assert_read_locked(l1_manager, keys)
+        l1_manager.finish_read(keys)
+        ctrl.stop()
+        adapter.close()
+
+    def test_request_in_progress_releases_its_locks_when_it_finishes(self, l1_manager):
+        """Abandoning a request still loading hands over no lock; when the
+        loads land it keeps no read lock and publishes no result."""
+        adapter = make_adapter(bandwidth_gb=0.001)
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        in_flight = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 1
+        )
+        abandoned = ctrl.abandon_prefetch_request(req_id)
+        finished = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 0,
+            timeout=15.0,
+        )
+
+        assert in_flight and finished
+        assert abandoned == {}
+        assert ctrl.query_prefetch_result(req_id) is None
+        assert ctrl.report_status()["completed_results_count"] == 0
+        # The loaded copies were temporary: with no reader left they are gone.
+        assert_absent(l1_manager, keys)
+        assert_l2_unlocked(adapter)
+        ctrl.stop()
+        adapter.close()
+
+
 # =============================================================================
 # L2 lock release
 # =============================================================================
@@ -723,25 +1012,107 @@ class TestL2LockRelease:
 
 
 class TestAdmission:
-    def test_queuing_beyond_max_in_flight(self, l1_manager):
-        """More requests than max_in_flight all complete eventually."""
-        adapter = make_adapter()
+    def test_admits_more_than_eight_below_watermark(self, l1_manager):
+        """Requests whose loads stay far below the watermark are all in
+        flight at once, past the old fixed limit of eight."""
+        adapter = make_adapter(bandwidth_gb=0.001)
         layout = make_layout()
-        all_keys = [make_object_key(i) for i in range(8)]
+        all_keys = [make_object_key(i) for i in range(12)]
         store_keys_in_l2(adapter, all_keys, layout)
-        ctrl = make_controller(l1_manager, [adapter], max_in_flight=2)
+        ctrl = make_controller(l1_manager, [adapter])
         ctrl.start()
 
-        req_ids = [
-            ctrl.submit_prefetch_request(single_row_spec(all_keys[i * 2 : i * 2 + 2]))
-            for i in range(4)
-        ]
-        results = [wait_for_result(ctrl, r, timeout=10.0) for r in req_ids]
-
-        assert [row_bits(r) for r in results] == [[0, 1]] * 4
-        l1_manager.finish_read(all_keys)
+        req_ids = [ctrl.submit_prefetch_request(single_row_spec([k])) for k in all_keys]
+        all_in_flight = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == len(all_keys)
+        )
+        results = [wait_for_result(ctrl, r, timeout=15.0) for r in req_ids]
         ctrl.stop()
         adapter.close()
+
+        assert all_in_flight
+        assert [row_bits(r) for r in results] == [[0]] * len(all_keys)
+        assert l1_manager.get_staging_memory_usage() == 0
+        l1_manager.finish_read(all_keys)
+
+    def test_watermark_holds_back_requests(self):
+        """Once prefetch holds the watermark, later requests wait in the
+        pending queue; the first is admitted even though it alone exceeds the
+        budget, and each later one starts as soon as the one before is
+        consumed."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 16 + 65536, use_lazy=False)
+        )
+        adapter = make_adapter(bandwidth_gb=0.001)
+        all_keys = [make_object_key(i) for i in range(8)]
+        store_keys_in_l2(adapter, all_keys, layout)
+        # The budget is ~1.6 objects; every request loads two.
+        ctrl = make_controller(l1_manager, [adapter], inflight_watermark=0.1)
+        ctrl.start()
+        try:
+            req_ids = [
+                ctrl.submit_prefetch_request(
+                    single_row_spec(all_keys[i * 2 : i * 2 + 2])
+                )
+                for i in range(4)
+            ]
+            assert wait_for_condition(
+                lambda: (
+                    ctrl.report_status()["pending_queue_size"] == 3
+                    and ctrl.report_status()["in_flight_request_count"] == 1
+                )
+            ), ctrl.report_status()
+            for i, req_id in enumerate(req_ids):
+                result = wait_for_result(ctrl, req_id, timeout=15.0)
+                assert row_bits(result) == [0, 1]
+                # Consuming the result releases the budget for the next one.
+                l1_manager.finish_read(all_keys[i * 2 : i * 2 + 2])
+            assert l1_manager.get_staging_memory_usage() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_request_waits_for_l1_free_space(self):
+        """Below the watermark, a request still waits while L1 lacks free
+        space for all of its loads, and starts once space is freed."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 8 + 65536, use_lazy=False)
+        )
+        fillers = [make_object_key(100 + i) for i in range(6)]
+        write_keys_to_l1(l1_manager, fillers, layout)
+        adapter = make_adapter(bandwidth_gb=0.0002)
+        first, second = [make_object_key(0)], [make_object_key(1), make_object_key(2)]
+        store_keys_in_l2(adapter, first + second, layout)
+        # A watermark of 1.0 leaves free space as the only binding limit.
+        ctrl = make_controller(l1_manager, [adapter], inflight_watermark=1.0)
+        ctrl.start()
+        try:
+            req_first = ctrl.submit_prefetch_request(single_row_spec(first))
+            req_second = ctrl.submit_prefetch_request(single_row_spec(second))
+            # One object of free space is left beside the first request.
+            assert wait_for_condition(
+                lambda: (
+                    ctrl.report_status()["pending_queue_size"] == 1
+                    and ctrl.report_status()["in_flight_request_count"] == 1
+                )
+            ), ctrl.report_status()
+
+            l1_manager.delete(fillers)
+            result_first = wait_for_result(ctrl, req_first, timeout=15.0)
+            result_second = wait_for_result(ctrl, req_second, timeout=15.0)
+
+            assert row_bits(result_first) == [0]
+            assert row_bits(result_second) == [0, 1]
+            l1_manager.finish_read(first + second)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
 
     def test_two_sequential_requests(self, l1_manager):
         """Back-to-back requests complete independently."""
@@ -889,13 +1260,13 @@ class TestLockModeAndRetention:
         for key in keys:
             assert l1_manager.is_key_evictable(key)
 
-    def test_default_policy_deletes_keys_after_finish_read(self, l1_manager):
-        """The default policy loads temporary objects."""
+    def test_skip_l1_policy_deletes_keys_after_finish_read(self, l1_manager):
+        """The skip_l1 policy loads temporary objects."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(3)]
         store_keys_in_l2(adapter, keys, layout)
-        ctrl = make_controller(l1_manager, [adapter])
+        ctrl = make_controller(l1_manager, [adapter], policy=BufferOnlyPrefetchPolicy())
         ctrl.start()
 
         req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
@@ -906,13 +1277,13 @@ class TestLockModeAndRetention:
         ctrl.stop()
         adapter.close()
 
-    def test_retain_policy_keeps_keys_after_finish_read(self, l1_manager):
-        """The retain policy loads permanent objects."""
+    def test_default_policy_keeps_keys_after_finish_read(self, l1_manager):
+        """The default policy loads permanent objects."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(3)]
         store_keys_in_l2(adapter, keys, layout)
-        ctrl = make_controller(l1_manager, [adapter], policy=RetainPrefetchPolicy())
+        ctrl = make_controller(l1_manager, [adapter], policy=DefaultPrefetchPolicy())
         ctrl.start()
 
         req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
@@ -979,7 +1350,8 @@ class TestL1AndL2:
         l1_manager.finish_read(keys)
 
     def test_out_of_prefix_l1_hits_are_released(self, l1_manager):
-        """L1 hits past a gap are unlocked at planning and stay evictable."""
+        """L1 hits past a gap are unlocked at planning and stay evictable, but
+        are still reported found."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(5)]
@@ -994,6 +1366,8 @@ class TestL1AndL2:
         adapter.close()
 
         assert row_bits(result) == [0]
+        assert result is not None and result.found_cells is not None
+        assert [row.get_indices_list() for row in result.found_cells] == [[0, 3, 4]]
         for key in keys[3:]:
             assert l1_manager.is_key_evictable(key)
         l1_manager.finish_read(keys[:1])
@@ -1059,8 +1433,12 @@ class TestSlidingWindowRows:
         assert l1_manager.get_staging_memory_usage() == 0
         l1_manager.finish_read(full_keys + sw_keys[4:])
 
-    def test_full_fetching_refuses_windowed_rows(self, l1_manager):
-        """ "full" with a sliding-window row plans nothing and leaks nothing."""
+    @pytest.mark.parametrize("fetching_policy", ["full", "whole_chunk"])
+    def test_full_fetching_refuses_windowed_rows(
+        self, l1_manager, fetching_policy: FetchingPolicy
+    ):
+        """ "full" and "whole_chunk" with a sliding-window row plan nothing
+        and leak nothing."""
         adapter = make_adapter()
         layout = make_layout()
         full_keys = [make_object_key(i, gid=0) for i in range(3)]
@@ -1072,7 +1450,7 @@ class TestSlidingWindowRows:
         req_id = ctrl.submit_prefetch_request(
             make_spec(
                 [make_group(full_keys, gid=0), make_group(sw_keys, gid=1, window=1)],
-                fetching_policy="full",
+                fetching_policy=fetching_policy,
             )
         )
         result = wait_for_result(ctrl, req_id)
@@ -1086,12 +1464,89 @@ class TestSlidingWindowRows:
 
 
 # =============================================================================
+# L1 serves the whole request
+# =============================================================================
+
+
+class LookupCountingAdapter(MockL2Adapter):
+    """MockL2Adapter that counts the lookup tasks submitted to it."""
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.lookup_count = 0
+
+    def submit_lookup_and_lock_task(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> L2TaskId:
+        self.lookup_count += 1
+        return super().submit_lookup_and_lock_task(keys, group_layout_descs)
+
+
+class TestL1ServesWholeRequest:
+    @pytest.mark.parametrize(
+        "fetching_policy, window, row1_in_l1, lookups, hits",
+        [
+            ("prefix", FULL, [0, 1, 2, 3], 0, (8, 0)),
+            ("prefix", FULL, [0, 1, 2], 1, (7, 1)),
+            ("prefix", 1, [3], 0, (5, 0)),
+            ("full", FULL, [0, 1, 2, 3], 0, (8, 0)),
+            ("full", FULL, [0, 2, 3], 1, (7, 1)),
+            ("whole_chunk", FULL, [0, 1, 2, 3], 0, (8, 0)),
+            ("whole_chunk", FULL, [0, 2, 3], 1, (7, 1)),
+        ],
+        ids=[
+            "l1_serves_all",
+            "missing_last_chunk",
+            "window_in_l1",
+            "full_l1_serves_all",
+            "full_missing_a_chunk",
+            "whole_chunk_l1_serves_all",
+            "whole_chunk_missing_a_chunk",
+        ],
+    )
+    def test_l2_looked_up_only_when_l1_misses_a_chunk(
+        self,
+        l1_manager,
+        fetching_policy: FetchingPolicy,
+        window: int,
+        row1_in_l1: list[int],
+        lookups: int,
+        hits: tuple[int, int],
+    ):
+        """L2 holds every cell, L1 all of row 0 and part of row 1: L2 is
+        looked up only when L1 does not serve every chunk."""
+        adapter = LookupCountingAdapter()
+        layout = make_layout()
+        row0 = [make_object_key(i, gid=0) for i in range(4)]
+        row1 = [make_object_key(i, gid=1) for i in range(4)]
+        store_keys_in_l2(adapter, row0 + row1, layout)
+        write_keys_to_l1(l1_manager, row0 + [row1[i] for i in row1_in_l1], layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            make_spec(
+                [make_group(row0, gid=0), make_group(row1, gid=1, window=window)],
+                fetching_policy=fetching_policy,
+            )
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert adapter.lookup_count == lookups
+        assert row_bits(result, 0) == [0, 1, 2, 3]
+        assert hit_counts(result) == hits
+        assert_l2_unlocked(adapter)
+        ctrl.stop()
+        adapter.close()
+
+
+# =============================================================================
 # Reservation failures
 # =============================================================================
 
 
 class AdmissionRacingL1Manager:
-    """L1Manager wrapper emulating a concurrent writer that admits a key
+    """DramL1Manager wrapper emulating a concurrent writer that admits a key
     right after the controller's L1 lock pass.
 
     ``staged_key`` must already be staged (``reserve_write`` without
@@ -1100,7 +1555,7 @@ class AdmissionRacingL1Manager:
     the controller's subsequent ``reserve_write`` finds the key resident.
     """
 
-    def __init__(self, inner: L1Manager, staged_key: ObjectKey) -> None:
+    def __init__(self, inner: DramL1Manager, staged_key: ObjectKey) -> None:
         self._inner = inner
         self._staged_key = staged_key
         self.admitted = False
@@ -1120,15 +1575,27 @@ class AdmissionRacingL1Manager:
         return wrapped
 
 
+_NOT_RACED_L1_CALLS = frozenset(
+    {
+        "register_listener",
+        "unregister_listener",
+        "get_memory_tags",
+        "get_memory_usage",
+        "get_staging_memory_usage",
+        "get_prefetch_locked_bytes",
+    }
+)
+
+
 class EvictionRacingL1Manager:
-    """L1Manager wrapper emulating a concurrent evictor, deterministically.
+    """DramL1Manager wrapper emulating a concurrent evictor, deterministically.
 
     After every delegated call returns, it attempts to evict ``target_key``
     via the public ``delete`` API, which succeeds only while the key holds no
     read or write lock. The evictor stops after its first success.
     """
 
-    def __init__(self, inner: L1Manager, target_key: ObjectKey) -> None:
+    def __init__(self, inner: DramL1Manager, target_key: ObjectKey) -> None:
         self._inner = inner
         self._target_key = target_key
         self._evicted = False
@@ -1144,7 +1611,11 @@ class EvictionRacingL1Manager:
 
     def __getattr__(self, name: str):
         attr = getattr(self._inner, name)
-        if not callable(attr):
+        # Listeners and memory tags are controller lifecycle operations,
+        # and the usage reads are admission bookkeeping made before the
+        # request locks anything: neither is a request-path call for the
+        # evictor to race with.
+        if not callable(attr) or name in _NOT_RACED_L1_CALLS:
             return attr
 
         def wrapped(*args, **kwargs):
@@ -1158,15 +1629,21 @@ class EvictionRacingL1Manager:
 class TestReservationFailures:
     @pytest.mark.parametrize(
         ("fetching_policy", "expected_rows"),
-        [("full", [[0, 1, 2], []]), ("prefix", [[], []])],
+        [
+            ("full", [[0, 1, 2], []]),
+            ("whole_chunk", [[], []]),
+            ("prefix", [[], []]),
+        ],
     )
     def test_out_of_memory_row_is_dropped(self, fetching_policy, expected_rows):
-        """An L1 with room for one row's buffers but not two loads what fits
-        and leaks nothing. Under "prefix" the row that could not be reserved
-        empties the servable prefix, so nothing is retained."""
+        """An L1 with room for one row's buffers but not two leaks nothing.
+        Under "prefix" the unreserved row empties the servable prefix; under
+        "full" rows are independent, so the reserved row is still a hit; under
+        "whole_chunk" a chunk counts only when every row loads, so the
+        whole-column trim releases the reserved row too."""
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
-        l1_manager = L1Manager(
+        l1_manager = DramL1Manager(
             make_l1_config(size_in_bytes=object_bytes * 4 + 65536, use_lazy=False)
         )
         adapter = make_adapter()
@@ -1185,6 +1662,12 @@ class TestReservationFailures:
             result = wait_for_result(ctrl, req_id, timeout=10.0)
 
             assert [row_bits(result, 0), row_bits(result, 1)] == expected_rows
+            # Every cell is reported found: it did not fit, it was not evicted.
+            assert result is not None and result.found_cells is not None
+            assert [row.get_indices_list() for row in result.found_cells] == [
+                [0, 1, 2],
+                [0, 1, 2],
+            ]
             held = [
                 rows[r].keys[c] for r, cols in enumerate(expected_rows) for c in cols
             ]
@@ -1200,9 +1683,92 @@ class TestReservationFailures:
             adapter.close()
             l1_manager.close()
 
-    def test_contended_key_is_dropped_under_prefix(self, l1_manager):
-        """A key admitted by another writer after the lock pass fails to
-        reserve; under "prefix" the hit stops before it."""
+    def test_out_of_memory_trims_to_whole_columns(self):
+        """Under ``"whole_chunk"`` the shortfall keeps only columns
+        complete in every row. Batched reservation is all-or-nothing per
+        row, so a row that cannot fully reserve empties the whole-column
+        set; the released chunks stay loadable (found, no locks held)."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 4 + 65536, use_lazy=False)
+        )
+        adapter = make_adapter()
+        rows = [
+            make_group([make_object_key(i, gid=0) for i in range(3)], gid=0),
+            make_group([make_object_key(i, gid=1) for i in range(3)], gid=1),
+        ]
+        all_keys = rows[0].keys + rows[1].keys
+        store_keys_in_l2(adapter, all_keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(
+                make_spec(rows, fetching_policy="whole_chunk")
+            )
+            result = wait_for_result(ctrl, req_id, timeout=10.0)
+
+            assert [row_bits(result, 0), row_bits(result, 1)] == [[], []]
+            # Capacity-dropped columns are still reported found -- absent
+            # would mean evicted.
+            assert result is not None and result.found_cells is not None
+            assert [row.get_indices_list() for row in result.found_cells] == [
+                [0, 1, 2],
+                [0, 1, 2],
+            ]
+            assert_absent(l1_manager, all_keys)
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_out_of_memory_reports_released_l1_cells_as_found(self):
+        """Row 0 is in L1 and row 1 only in L2, and row 1 cannot reserve.
+        Under ``"whole_chunk"`` no chunk is whole, so row 0's L1 locks are
+        released before the request finishes; its cells are still reported
+        found, because the chunks exist and only did not fit."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 4 + 65536, use_lazy=False)
+        )
+        adapter = make_adapter()
+        rows = [
+            make_group([make_object_key(i, gid=0) for i in range(3)], gid=0),
+            make_group([make_object_key(i, gid=1) for i in range(3)], gid=1),
+        ]
+        write_keys_to_l1(l1_manager, rows[0].keys, layout)
+        store_keys_in_l2(adapter, rows[1].keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(
+                make_spec(rows, fetching_policy="whole_chunk")
+            )
+            result = wait_for_result(ctrl, req_id, timeout=10.0)
+
+            assert [row_bits(result, 0), row_bits(result, 1)] == [[], []]
+            assert result is not None and result.found_cells is not None
+            assert [row.get_indices_list() for row in result.found_cells] == [
+                [0, 1, 2],
+                [0, 1, 2],
+            ]
+            for key in rows[0].keys:
+                assert l1_manager.is_key_evictable(key)
+            assert_absent(l1_manager, rows[1].keys)
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_contended_key_is_served_under_prefix(self, l1_manager):
+        """A key another writer admits after the lock pass is still staged
+        (``allow_resident``); admission read-locks the resident copy, so
+        "prefix" keeps the whole hit instead of stopping before the key."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(3)]
@@ -1218,18 +1784,17 @@ class TestReservationFailures:
         req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
         result = wait_for_result(ctrl, req_id)
         ctrl.stop()
-        adapter.close()
 
         assert racing_l1.admitted, "the racing writer never interleaved"
-        assert row_bits(result) == [0]
-        assert_read_locked(l1_manager, keys[:1])
-        assert_absent(l1_manager, keys[2:])
+        assert row_bits(result) == [0, 1, 2]
+        assert_read_locked(l1_manager, keys)
         assert l1_manager.get_staging_memory_usage() == 0
-        l1_manager.finish_read(keys[:1])
-        l1_manager.delete([keys[1]])
+        assert_l2_unlocked(adapter)
+        adapter.close()
+        l1_manager.finish_read(keys)
 
-    def test_contended_key_is_dropped_under_full(self, l1_manager):
-        """Under "full" only the contended key is dropped."""
+    def test_contended_key_is_served_under_full(self, l1_manager):
+        """Under "full" the contended key is served as well."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(3)]
@@ -1247,14 +1812,14 @@ class TestReservationFailures:
         )
         result = wait_for_result(ctrl, req_id)
         ctrl.stop()
-        adapter.close()
 
         assert racing_l1.admitted
-        assert row_bits(result) == [1, 2]
-        assert_read_locked(l1_manager, keys[1:])
+        assert row_bits(result) == [0, 1, 2]
+        assert_read_locked(l1_manager, keys)
         assert l1_manager.get_staging_memory_usage() == 0
-        l1_manager.finish_read(keys[1:])
-        l1_manager.delete([keys[0]])
+        assert_l2_unlocked(adapter)
+        adapter.close()
+        l1_manager.finish_read(keys)
 
     def test_l1_hit_survives_racing_evictor(self, l1_manager):
         """A resident key is locked at lookup, so an evictor cannot remove
@@ -1350,6 +1915,46 @@ class TestRuntimeAdapters:
         ctrl.stop()
         adapter.close()
 
+    def test_requests_during_drain_release_their_admission_slot(self, l1_manager):
+        """An L1-only request admitted during drain must leave the in-flight
+        table, freeing its slot without a later load signal re-finishing it."""
+        adapter = make_adapter(bandwidth_gb=0.001)
+        layout = make_layout()
+        slow_keys = [make_object_key(i) for i in range(20)]
+        store_keys_in_l2(adapter, slow_keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        slow = ctrl.submit_prefetch_request(single_row_spec(slow_keys))
+        assert wait_for_condition(
+            lambda: adapter.debug_get_locked_key_count() == len(slow_keys)
+        )
+        # The slow load keeps the adapter attached but draining: new
+        # requests see no active adapter and complete on L1 alone.
+        done = ctrl.request_remove_adapter(0)
+        assert not done.wait(timeout=0.2)
+
+        for i in range(3):
+            req_id = ctrl.submit_prefetch_request(
+                single_row_spec([make_object_key(100 + i)])
+            )
+            assert row_bits(wait_for_result(ctrl, req_id, timeout=5.0)) == []
+            # Publication slightly precedes retirement; allow the controller
+            # to finish that step before checking the admission slot.
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["in_flight_request_count"] == 1
+            ), ctrl.report_status()
+            assert ctrl.report_status()["pending_queue_size"] == 0
+        assert not done.is_set()
+
+        assert row_bits(wait_for_result(ctrl, slow, timeout=30.0)) == list(range(20))
+        assert done.wait(timeout=5.0)
+        # Retired requests cannot be re-finished and republish consumed results.
+        assert ctrl.report_status()["completed_results_count"] == 0
+        l1_manager.finish_read(slow_keys)
+        ctrl.stop()
+        adapter.close()
+
     def test_double_remove_is_safe(self, l1_manager):
         """Removing an already-removed adapter signals immediately."""
         adapter = make_adapter()
@@ -1360,6 +1965,188 @@ class TestRuntimeAdapters:
         assert ctrl.request_remove_adapter(0).wait(timeout=5.0)
         ctrl.stop()
         adapter.close()
+
+
+# =============================================================================
+# Memory tag filtering
+# =============================================================================
+
+DRAM_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+CXL_TAGS = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+LOCAL_STORAGE_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
+REMOTE_STORAGE_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+
+
+class RetaggedL1Manager:
+    """DramL1Manager wrapper that reports different memory tags."""
+
+    def __init__(self, inner: DramL1Manager, tags: MemoryTags) -> None:
+        self._inner = inner
+        self._tags = tags
+
+    def get_memory_tags(self) -> MemoryTags:
+        return self._tags
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class RemoteMockL2Adapter(MockL2Adapter):
+    """Mock adapter that reports remote storage tags."""
+
+    def get_memory_tags(self) -> MemoryTags:
+        return REMOTE_STORAGE_TAGS
+
+
+def make_dram_cxl_controller(
+    dram_l1: DramL1Manager, cxl_inner: DramL1Manager, adapters: list
+) -> PrefetchController:
+    """Build a controller over a DRAM L1 (index 0) and a CXL-tagged L1
+    (index 1); mock adapters bind to the DRAM L1."""
+    return PrefetchController(
+        l1_managers=[dram_l1, RetaggedL1Manager(cxl_inner, CXL_TAGS)],  # type: ignore[list-item]
+        l1_manager_descriptors=[
+            L1ManagerDescriptor(index=0, config=make_l1_config()),
+            L1ManagerDescriptor(index=1, config=make_l1_config()),
+        ],
+        l2_adapters=adapters,
+        adapter_descriptors=[make_descriptor(i) for i in range(len(adapters))],
+        policy=BufferOnlyPrefetchPolicy(),
+    )
+
+
+class TestMemoryTagFiltering:
+    def test_disallowed_l1_hits_are_misses_and_stay_unlocked(self, l1_manager):
+        """Only allowed L1 managers contribute hits; the others keep no lock."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        cxl_inner = DramL1Manager(make_l1_config())
+        write_keys_to_l1(l1_manager, keys[:1], layout)
+        write_keys_to_l1(cxl_inner, keys[1:], layout)
+        ctrl = make_dram_cxl_controller(l1_manager, cxl_inner, [])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys,
+                fetching_policy="full",
+                allowed_l1_memory_tags=frozenset({DRAM_TAGS}),
+            )
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == [0]
+        assert hit_counts(result) == (1, 0)
+        assert cxl_inner.is_key_evictable(keys[1])
+        l1_manager.finish_read(keys[:1])
+        ctrl.stop()
+        cxl_inner.close()
+
+    def test_only_allowed_l2_adapters_are_loaded_from(self, l1_manager):
+        """A key held only by a disallowed adapter is a miss."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        local = make_adapter()
+        remote = RemoteMockL2Adapter(
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        )
+        store_keys_in_l2(local, keys[:1], layout)
+        store_keys_in_l2(remote, keys[1:], layout)
+        ctrl = make_controller(l1_manager, [local, remote])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys,
+                fetching_policy="full",
+                allowed_l2_memory_tags=frozenset({LOCAL_STORAGE_TAGS}),
+            )
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == [0]
+        assert hit_counts(result) == (0, 1)
+        assert_absent(l1_manager, keys[1:])
+        assert_l2_unlocked(remote)
+        l1_manager.finish_read(keys[:1])
+        ctrl.stop()
+        local.close()
+        remote.close()
+
+    def test_filter_matching_no_adapter_serves_from_l1(self, l1_manager):
+        """A non-empty L2 filter that matches no adapter serves L1 only."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        adapter = make_adapter()
+        write_keys_to_l1(l1_manager, keys[:1], layout)
+        store_keys_in_l2(adapter, keys[1:], layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys, allowed_l2_memory_tags=frozenset({REMOTE_STORAGE_TAGS})
+            )
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == [0]
+        assert hit_counts(result) == (1, 0)
+        assert_absent(l1_manager, keys[1:])
+        l1_manager.finish_read(keys[:1])
+        ctrl.stop()
+        adapter.close()
+
+    def test_allowed_l2_loads_into_disallowed_affinity_l1(self, l1_manager):
+        """L2 loads land in the adapter's affinity L1 even when that L1's
+        tags are not allowed."""
+        layout = make_layout()
+        keys = [make_object_key(0)]
+        cxl_inner = DramL1Manager(make_l1_config())
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_dram_cxl_controller(l1_manager, cxl_inner, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, allowed_l1_memory_tags=frozenset({CXL_TAGS}))
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == [0]
+        assert hit_counts(result) == (0, 1)
+        assert result is not None
+        assert result.l1_owners == {keys[0]: l1_manager.l1_manager_id}
+        assert_read_locked(l1_manager, keys)
+        assert_absent(cxl_inner, keys)
+        l1_manager.finish_read(keys)
+        ctrl.stop()
+        adapter.close()
+        cxl_inner.close()
+
+    def test_key_resident_in_disallowed_affinity_l1_is_a_miss(self, l1_manager):
+        """A key already resident in a disallowed affinity L1 cannot be
+        loaded there again, so it is reported as a miss."""
+        layout = make_layout()
+        keys = [make_object_key(0)]
+        cxl_inner = DramL1Manager(make_l1_config())
+        adapter = make_adapter()
+        write_keys_to_l1(l1_manager, keys, layout)
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_dram_cxl_controller(l1_manager, cxl_inner, [adapter])
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, allowed_l1_memory_tags=frozenset({CXL_TAGS}))
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == []
+        assert l1_manager.is_key_evictable(keys[0])
+        assert_l2_unlocked(adapter)
+        ctrl.stop()
+        adapter.close()
+        cxl_inner.close()
 
 
 # =============================================================================
@@ -1388,3 +2175,555 @@ class TestShutdown:
         assert l1_manager.get_staging_memory_usage() == 0
         assert ctrl.report_status()["in_flight_request_count"] == 0
         adapter.close()
+
+
+# =============================================================================
+# Borrowing: an adapter bound to a shadow L1 borrows views instead of copying
+# =============================================================================
+
+
+def make_borrower(
+    l1_manager: DramL1Manager, adapter_id: int = 0
+) -> tuple[ShadowL1Manager, BorrowingMockL2Adapter]:
+    """A borrowing adapter and the configured DRAM shadow L1 it will bind
+    views into; the shadow inherits the local L1's lock TTLs."""
+    shadow = ShadowL1Manager(
+        ShadowL1ManagerConfig(
+            tag=f"shadow{adapter_id}",
+            read_ttl_seconds=l1_manager.config.read_ttl_seconds,
+            write_ttl_seconds=l1_manager.config.write_ttl_seconds,
+        )
+    )
+    return shadow, BorrowingMockL2Adapter(BorrowingMockL2AdapterConfig())
+
+
+def make_borrowing_controller(
+    l1_manager: DramL1Manager,
+    adapter: BorrowingMockL2Adapter | None,
+    shadow: ShadowL1Manager | None,
+) -> PrefetchController:
+    """A controller over one local L1, the shadow if given, and the borrower
+    (adapter 0) if given."""
+    l1_managers: list[L1ManagerInterface] = [
+        m for m in (l1_manager, shadow) if m is not None
+    ]
+    adapters: list[L2AdapterInterface] = [] if adapter is None else [adapter]
+    return PrefetchController(
+        l1_managers=l1_managers,
+        l1_manager_descriptors=[
+            L1ManagerDescriptor(index=m.l1_manager_id, config=m.config)
+            for m in l1_managers
+        ],
+        l2_adapters=adapters,
+        adapter_descriptors=[
+            L2AdapterDescriptor(index=0, config=BorrowingMockL2AdapterConfig())
+            for _ in adapters
+        ],
+        policy=DefaultPrefetchPolicy(),
+    )
+
+
+class TestBorrowing:
+    def test_registration_refuses_a_borrower_without_a_shadow(self, l1_manager):
+        """A borrower is refused at construction and at runtime when no shadow
+        L1 of its segment is configured, instead of binding to the L1 that
+        owns memory."""
+        borrower = BorrowingMockL2Adapter(BorrowingMockL2AdapterConfig())
+        borrower_desc = L2AdapterDescriptor(
+            index=0, config=BorrowingMockL2AdapterConfig()
+        )
+        try:
+            with pytest.raises(ValueError, match="No L1 has"):
+                make_borrowing_controller(l1_manager, borrower, None)
+            ctrl = make_controller(l1_manager, [])
+            ctrl.start()
+            try:
+                with pytest.raises(ValueError, match="No L1 has"):
+                    ctrl.add_adapter(0, borrower, borrower_desc)
+            finally:
+                ctrl.stop()
+        finally:
+            borrower.close()
+
+    def test_runtime_borrower_leaves_once_its_requests_finish(self, l1_manager):
+        """A borrower added at runtime borrows into the configured shadow. Its
+        removal from the controller completes once no request references it;
+        the views readers still hold outlive that, and the storage manager
+        waits for them before closing the borrower."""
+        shadow, adapter = make_borrower(l1_manager, adapter_id=1)
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_borrowing_controller(l1_manager, None, shadow)
+        ctrl.start()
+        try:
+            ctrl.add_adapter(
+                1,
+                adapter,
+                L2AdapterDescriptor(index=1, config=BorrowingMockL2AdapterConfig()),
+            )
+            result = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+            )
+            assert row_bits(result) == [0, 1]
+            assert result is not None
+            assert result.l1_owners == dict.fromkeys(keys, shadow.l1_manager_id)
+
+            assert ctrl.request_remove_adapter(1).wait(timeout=5.0)
+            assert adapter.get_local_borrow_count() == 2
+            # The shadow stays but is never a hit source: nothing serves them.
+            result = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+            )
+            assert row_bits(result) == []
+            shadow.finish_read(keys)
+            assert adapter.get_local_borrow_count() == 0
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    def test_failed_load_of_a_borrower_returns_the_reservation(self, l1_manager):
+        """A key the borrower reserved but could not bind (its load reports a
+        miss) is unlocked at the owner and is not a hit."""
+        shadow, adapter = make_borrower(l1_manager)
+        keys = [make_object_key(i) for i in range(2)]
+        store_keys_in_l2(adapter, keys, make_layout())
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow)
+        ctrl.start()
+        try:
+            adapter.refuse_loads_of.add(keys[1])
+            result = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+            )
+            assert row_bits(result) == [0]
+            assert adapter.get_local_borrow_count() == 1
+            shadow.finish_read(keys[:1])
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    def test_lent_views_are_admitted_into_the_shadow_l1(self, l1_manager):
+        """Borrowed keys hit without allocating in any L1, and their lease
+        holds the L2 lock until the last reader finishes."""
+        shadow, adapter = make_borrower(l1_manager)
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow)
+        ctrl.start()
+        try:
+            result = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+            )
+            assert row_bits(result) == [0, 1, 2]
+            assert result is not None
+            assert result.l1_owners == dict.fromkeys(keys, shadow.l1_manager_id)
+            assert l1_manager.get_memory_usage()[0] == 0
+            assert_absent(l1_manager, keys)
+            reads = shadow.unsafe_read(keys)
+            assert all(reads[key][0] == L1Error.SUCCESS for key in keys)
+            assert adapter.debug_get_locked_key_count() == len(keys)
+            shadow.finish_read(keys)
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    def test_concurrent_borrows_of_one_key_both_hit(self, l1_manager):
+        """Two LOCK prefetches whose lookups of one hot key are outstanding
+        together both hit: the second request is admitted while the first is
+        still looking up (a shadow L1 has no capacity to gate on), and the
+        first borrower's unlock must not return the second one's reservation.
+        The resident view adopts the second lease and serves both readers
+        under one peer lock."""
+        shadow, adapter = make_borrower(l1_manager)
+        key = make_object_key(0)
+        store_keys_in_l2(adapter, [key], make_layout())
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow)
+        ctrl.start()
+        try:
+            adapter.hold_lookups = True
+            first = ctrl.submit_prefetch_request(single_row_spec([key]))
+            second = ctrl.submit_prefetch_request(single_row_spec([key]))
+            deadline = time.monotonic() + 5.0
+            while adapter.lookup_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert adapter.lookup_count == 2
+            adapter.release_lookups()
+            results = [wait_for_result(ctrl, first), wait_for_result(ctrl, second)]
+            assert [row_bits(r) for r in results] == [[0], [0]]
+            assert adapter.debug_get_locked_key_count() == 1
+            assert shadow.finish_read([key], read_locks=2)[key] == L1Error.SUCCESS
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    def test_warm_prefetch_skips_borrower_and_shadow_l1(self, l1_manager):
+        """A NO_LOCK prefetch neither looks up a borrower (a borrowed view cannot
+        outlive its read locks, so it would be a false hit) nor reads a shadow
+        L1; a LOCK prefetch borrows afresh even for a key already resident,
+        instead of hitting the shadow."""
+        shadow, adapter = make_borrower(l1_manager)
+        key = make_object_key(0)
+        store_keys_in_l2(adapter, [key], make_layout())
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow)
+        ctrl.start()
+        try:
+            warm = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec([key], lock_mode=PrefetchLockMode.NO_LOCK)
+                ),
+            )
+            assert row_bits(warm) == []
+            assert adapter.lookup_count == 0
+            assert_l2_unlocked(adapter)
+
+            for expected_lookups in (1, 2):
+                hit = wait_for_result(
+                    ctrl, ctrl.submit_prefetch_request(single_row_spec([key]))
+                )
+                assert row_bits(hit) == [0]
+                assert adapter.lookup_count == expected_lookups
+            assert adapter.debug_get_locked_key_count() == 1
+            shadow.finish_read([key], read_locks=2)
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+
+# =============================================================================
+# P2P: one failing peer among several
+# =============================================================================
+
+
+class _PeerFuture:
+    """A peer RPC reply: resolved with a value or error, or never (``pending``)."""
+
+    def __init__(
+        self, value: object = None, exc: Exception | None = None, pending: bool = False
+    ) -> None:
+        self._value, self._exc, self._pending = value, exc, pending
+
+    def result(self, timeout: float | None = None) -> object:
+        if self._exc is not None:
+            raise self._exc
+        return self._value
+
+    def add_done_callback(self, fn) -> None:
+        if not self._pending:
+            fn(self)
+
+
+def _peer_client(behavior: str, num_keys: int) -> MagicMock:
+    """A peer request client that ``holds`` the keys, or fails in one way."""
+    client = MagicMock()
+    failure = RuntimeError("peer failed")
+    if behavior == "never_acks":
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(pending=True)
+    elif behavior == "ack_fails":
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(exc=failure)
+    else:
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=7)
+    if behavior == "query_fails":
+        client.p2p_query_lookup_results.return_value = _PeerFuture(exc=failure)
+    else:
+        client.p2p_query_lookup_results.return_value = _PeerFuture(
+            value=[TransferChannelAddress(offset=i, size=1) for i in range(num_keys)]
+        )
+    client.p2p_unlock_objects.return_value = _PeerFuture()
+    return client
+
+
+@contextmanager
+def _p2p_peers(
+    behaviors: list[str], num_keys: int
+) -> Iterator[tuple[list[P2PL2Adapter], list[MagicMock]]]:
+    """P2P adapters over fake peers, with the peers' request clients; the
+    real periodic notifier pulses their fds, as in a server. Reads complete
+    at once and succeed."""
+    clients = [_peer_client(b, num_keys) for b in behaviors]
+    tc_client = MagicMock()
+    tc_client.submit_read.return_value = 1
+    tc_client.query_status.return_value = MagicMock(
+        is_finished=MagicMock(return_value=True), succeeded_mask=[True] * num_keys
+    )
+    tc_ctx = MagicMock()
+    tc_ctx.get_transfer_channel_client.return_value = tc_client
+    tc_ctx.get_transfer_channel_address.side_effect = lambda pairs: [
+        TransferChannelAddress(offset=o, size=n) for o, n in pairs
+    ]
+    adapters = []
+    with (
+        patch.object(p2p_mod, "P2PClient", side_effect=clients),
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=tc_ctx),
+    ):
+        for i in range(len(behaviors)):
+            adapters.append(
+                P2PL2Adapter(
+                    P2PL2AdapterConfig(
+                        peer_mq_server_url=f"grpc://peer{i}:5555",
+                        peer_transfer_channel_server_url=f"peer{i}:7600",
+                        lookup_timeout_s=30.0,
+                    )
+                )
+            )
+    try:
+        yield adapters, clients
+    finally:
+        for adapter in adapters:
+            adapter.close()
+
+
+class TestP2PPeerFailures:
+    @pytest.mark.parametrize("behavior", ["never_acks", "ack_fails", "query_fails"])
+    def test_a_failing_peer_does_not_lose_a_healthy_peers_hits(
+        self, l1_manager, behavior
+    ):
+        """One peer fails while another holds every key: the request is served
+        from the healthy peer, and a peer that never answers costs the RPC
+        timeout rather than the 30 s lookup deadline."""
+        keys = [make_object_key(i) for i in range(4)]
+        with (
+            patch.object(p2p_mod, "LOOKUP_RPC_TIMEOUT_S", 0.2),
+            _p2p_peers([behavior, "holds"], len(keys)) as (adapters, _),
+        ):
+            ctrl = make_controller(l1_manager, adapters, DefaultPrefetchPolicy())
+            ctrl.start()
+            try:
+                start = time.monotonic()
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id, timeout=5.0)
+                elapsed = time.monotonic() - start
+            finally:
+                ctrl.stop()
+        assert row_bits(result) == [0, 1, 2, 3]
+        assert elapsed < 2.0
+
+    def test_every_lock_taken_by_replica_peers_is_released(self, l1_manager):
+        """Several peers hold the same keys and several requests ask for them
+        at once: every request is served, and each peer gets back exactly
+        the read locks its lookups took, whether it was read from or not."""
+        keys = [make_object_key(i) for i in range(4)]
+        num_requests = 3
+        with _p2p_peers(["holds", "holds", "holds"], len(keys)) as (adapters, clients):
+            ctrl = make_controller(l1_manager, adapters, DefaultPrefetchPolicy())
+            ctrl.start()
+            try:
+                req_ids = [
+                    ctrl.submit_prefetch_request(single_row_spec(keys))
+                    for _ in range(num_requests)
+                ]
+                results = [wait_for_result(ctrl, r, timeout=5.0) for r in req_ids]
+            finally:
+                ctrl.stop()
+        assert all(row_bits(r) == [0, 1, 2, 3] for r in results)
+        for client in clients:
+            # Each answered query read-locked every key on that peer.
+            locked = client.p2p_query_lookup_results.call_count * len(keys)
+            unlocked = sum(
+                len(call.args[0]) for call in client.p2p_unlock_objects.call_args_list
+            )
+            assert locked == num_requests * len(keys)
+            assert unlocked == locked
+
+
+# =============================================================================
+# Prefetch-locked bytes in the watermark, prefetch priority
+# =============================================================================
+
+OBJECT_BYTES = 100 * 2 * 512 * 2
+
+
+def make_budget_l1(num_objects: int = 16) -> DramL1Manager:
+    """A non-lazy L1 that holds exactly ``num_objects`` test objects."""
+    return DramL1Manager(
+        make_l1_config(size_in_bytes=OBJECT_BYTES * num_objects + 65536, use_lazy=False)
+    )
+
+
+def watermark_for(l1_manager: DramL1Manager, num_objects: float) -> float:
+    """The in-flight watermark whose budget is ``num_objects`` test objects."""
+    _used, total = l1_manager.get_memory_usage()
+    return OBJECT_BYTES * num_objects / total
+
+
+class TestPrefetchLockedBudget:
+    @pytest.mark.parametrize(
+        "priority, queue",
+        [
+            (PrefetchPriority.NORMAL, "pending_queue_size"),
+            (PrefetchPriority.HIGH, "high_priority_queue_size"),
+        ],
+    )
+    def test_unconsumed_loads_hold_back_new_requests(
+        self, monkeypatch, priority, queue
+    ):
+        """Loaded-but-unconsumed objects count against the watermark:
+        once they fill it, a new request waits with nothing in flight, and it
+        starts as soon as the earlier reader releases its objects."""
+        # The release itself must wake the queue, independently of the
+        # periodic retry used for silent read-TTL expiry.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(6)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            first = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:2]))
+            )
+            second = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[2:4]))
+            )
+            assert row_bits(first) == [0, 1] and row_bits(second) == [0, 1]
+            assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
+
+            third_id = ctrl.submit_prefetch_request(
+                single_row_spec(keys[4:6], priority=priority)
+            )
+            assert wait_for_condition(lambda: ctrl.report_status()[queue] == 1), (
+                ctrl.report_status()
+            )
+            assert ctrl.report_status()["in_flight_request_count"] == 0
+            assert ctrl.query_prefetch_result(third_id) is None
+
+            l1_manager.finish_read(keys[0:2])
+            third = wait_for_result(ctrl, third_id)
+            assert row_bits(third) == [0, 1]
+            l1_manager.finish_read(keys[2:6])
+            assert l1_manager.get_prefetch_locked_bytes() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_l1_hits_are_charged_until_released(self, l1_manager):
+        """L1 hits stay pinned for the request like loads from L2, so they
+        count until the reader releases them."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        write_keys_to_l1(l1_manager, keys, layout)
+        adapter = make_adapter()
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            result = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+            )
+            assert hit_counts(result) == (3, 0)
+            assert l1_manager.get_prefetch_locked_bytes() == 3 * OBJECT_BYTES
+            l1_manager.finish_read(keys)
+            assert l1_manager.get_prefetch_locked_bytes() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_held_bytes_do_not_hold_back_the_next_leg(self, monkeypatch):
+        """The second leg of a lookup starts although the objects its first
+        leg holds, plus its own, exceed the watermark."""
+        # No periodic retry: the request must start on its own submission.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(6)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            first = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys[0:4]))
+            )
+            assert row_bits(first) == [0, 1, 2, 3]
+            held_bytes = l1_manager.get_prefetch_locked_bytes()
+            assert held_bytes == 4 * OBJECT_BYTES
+
+            # 4 objects held + 2 requested > the 5.5 budget.
+            second = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec(
+                        keys[4:6],
+                        priority=PrefetchPriority.HIGH,
+                        held_bytes=held_bytes,
+                    )
+                ),
+            )
+            assert row_bits(second) == [0, 1]
+            l1_manager.finish_read(keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_high_priority_starts_ahead_of_waiting_normal_request(self):
+        """A HIGH-priority request that fits starts while an earlier NORMAL
+        request is still waiting for budget."""
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        held, new_keys, cont_keys = (
+            [make_object_key(i) for i in range(3)],
+            [make_object_key(i) for i in range(10, 13)],
+            [make_object_key(20)],
+        )
+        store_keys_in_l2(adapter, held + new_keys + cont_keys, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            assert row_bits(
+                wait_for_result(
+                    ctrl, ctrl.submit_prefetch_request(single_row_spec(held))
+                )
+            ) == [0, 1, 2]
+            new_id = ctrl.submit_prefetch_request(single_row_spec(new_keys))
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["pending_queue_size"] == 1
+            )
+            cont_id = ctrl.submit_prefetch_request(
+                single_row_spec(cont_keys, priority=PrefetchPriority.HIGH)
+            )
+            assert row_bits(wait_for_result(ctrl, cont_id)) == [0]
+            assert ctrl.report_status()["pending_queue_size"] == 1
+            assert ctrl.query_prefetch_result(new_id) is None
+
+            l1_manager.finish_read(held + cont_keys)
+            assert row_bits(wait_for_result(ctrl, new_id)) == [0, 1, 2]
+            l1_manager.finish_read(new_keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()

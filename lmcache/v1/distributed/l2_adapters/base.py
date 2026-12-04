@@ -16,12 +16,17 @@ import threading
 if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
-    from lmcache.v1.distributed.api import KeyListPage, MemoryLayoutDesc, ObjectKey
+    from lmcache.v1.distributed.api import (
+        KeyListPage,
+        MemoryLayoutDesc,
+        MemoryTags,
+        ObjectKey,
+    )
     from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
     from lmcache.v1.memory_management import MemoryObj
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
@@ -220,6 +225,10 @@ class L2AdapterInterface(ABC):
 
         Returns:
             L2TaskId: the task id of the submitted store task.
+
+        Notes:
+            Upstream modules may enrich ``ObjectKey.extra_attributes`` before
+            dispatch; L2 adapters should not mutate it.
         """
         pass
 
@@ -353,6 +362,22 @@ class L2AdapterInterface(ABC):
         pass
 
     #####################
+    # Memory Tags Interface
+    #####################
+
+    @abstractmethod
+    def get_memory_tags(self) -> MemoryTags:
+        """
+        Return the memory tags of the medium this adapter stores bytes in.
+
+        Returns:
+            MemoryTags: the adapter's segment and residency. ``REMOTE`` when
+            the bytes live off this host or in a domain shared with other
+            hosts.
+        """
+        pass
+
+    #####################
     # Listener Interface
     #####################
 
@@ -380,6 +405,14 @@ class L2AdapterInterface(ABC):
         self._backend_name = name
         self._shared = shared
 
+    def submit_touch(self, keys: list[ObjectKey]) -> None:
+        """Mark ``keys`` accessed for eviction without moving any bytes.
+
+        Args:
+            keys: The object keys to mark as accessed.
+        """
+        self._notify_keys_accessed(keys)
+
     def _notify_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         """Update byte accounting and notify listeners that ``keys`` were
         stored. ``sizes[i]`` is the byte size of ``keys[i]``.
@@ -387,6 +420,11 @@ class L2AdapterInterface(ABC):
         Accounting is held under ``_usage_lock``; listener callbacks fire
         outside the lock so a slow listener cannot stall further notifies.
         """
+        self._record_stored_bytes(keys, sizes)
+        self._publish_keys_stored(keys, sizes)
+
+    def _record_stored_bytes(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        """Charge bytes to total usage and to each cache salt."""
         # Aggregate per-salt deltas before touching
         # ``_bytes_by_cache_salt`` — one dict read/write per unique
         # salt instead of one per key. This matters when the registry is
@@ -403,6 +441,9 @@ class L2AdapterInterface(ABC):
                 self._bytes_by_cache_salt[salt] = (
                     self._bytes_by_cache_salt.get(salt, 0) + d
                 )
+
+    def _publish_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        """Publish store notifications after byte accounting has been updated."""
         for listener in self._listeners:
             listener.on_l2_keys_stored(keys, sizes)
         self._event_bus.publish(

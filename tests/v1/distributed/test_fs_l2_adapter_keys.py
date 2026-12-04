@@ -12,15 +12,15 @@ appended as a trailing field when non-empty. Unsalted keys use the
 import pytest
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
-    _filename_to_object_key,
-    _object_key_to_filename,
+from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    try_decode_fs_filename,
 )
 
 
 class TestFilenameRoundtrip:
-    """``_object_key_to_filename`` and ``_filename_to_object_key`` are
+    """``encode_fs_filename`` and ``try_decode_fs_filename`` are
     exact inverses for both the 4-field (unsalted) and 5-field (salted)
     shapes."""
 
@@ -41,17 +41,17 @@ class TestFilenameRoundtrip:
             object_group_id=object_group_id,
             cache_salt=cache_salt,
         )
-        fn = _object_key_to_filename(key)
+        fn = encode_fs_filename(key)
         assert fn.endswith(".data")
         # Salted filenames gain a trailing "@<salt>" before ".data".
         if cache_salt:
             assert fn.endswith("@" + cache_salt + ".data")
-        parsed = _filename_to_object_key(fn)
+        parsed = try_decode_fs_filename(fn)
         assert parsed == key
 
     def test_object_group_id_distinguishes_filenames(self):
         """Keys differing only in object_group_id must not collide."""
-        fn0 = _object_key_to_filename(
+        fn0 = encode_fs_filename(
             ObjectKey(
                 chunk_hash=b"\xde\xad\xbe\xef",
                 model_name="llama",
@@ -59,7 +59,7 @@ class TestFilenameRoundtrip:
                 object_group_id=0,
             )
         )
-        fn1 = _object_key_to_filename(
+        fn1 = encode_fs_filename(
             ObjectKey(
                 chunk_hash=b"\xde\xad\xbe\xef",
                 model_name="llama",
@@ -72,7 +72,7 @@ class TestFilenameRoundtrip:
     def test_unsalted_format(self):
         """Unsalted keys use the 4-field shape."""
         fn = "llama@0x0000002a@0@deadbeef.data"
-        parsed = _filename_to_object_key(fn)
+        parsed = try_decode_fs_filename(fn)
         assert parsed == ObjectKey(
             chunk_hash=b"\xde\xad\xbe\xef",
             model_name="llama",
@@ -84,7 +84,7 @@ class TestFilenameRoundtrip:
     def test_salted_format(self):
         """Salted keys append ``@<cache_salt>`` before the extension."""
         fn = "llama@0x0000002a@2@deadbeef@alice.data"
-        parsed = _filename_to_object_key(fn)
+        parsed = try_decode_fs_filename(fn)
         assert parsed == ObjectKey(
             chunk_hash=b"\xde\xad\xbe\xef",
             model_name="llama",
@@ -94,17 +94,17 @@ class TestFilenameRoundtrip:
         )
 
     def test_non_data_file_returns_none(self):
-        assert _filename_to_object_key("not-a-data-file.txt") is None
+        assert try_decode_fs_filename("not-a-data-file.txt") is None
 
     def test_too_few_fields_returns_none(self):
-        assert _filename_to_object_key("just-one-field.data") is None
+        assert try_decode_fs_filename("just-one-field.data") is None
 
     def test_old_three_field_format_returns_none(self):
         """The pre-object_group_id 3-field shape is no longer accepted."""
-        assert _filename_to_object_key("llama@0x0000002a@deadbeef.data") is None
+        assert try_decode_fs_filename("llama@0x0000002a@deadbeef.data") is None
 
     def test_too_many_fields_returns_none(self):
-        assert _filename_to_object_key("a@b@c@d@e@f.data") is None
+        assert try_decode_fs_filename("a@b@c@d@e@f.data") is None
 
     def test_salt_with_forbidden_char_returns_none(self):
         # A filename that parses into 5 fields but whose trailing "salt"
@@ -112,7 +112,7 @@ class TestFilenameRoundtrip:
         # is impossible in filenames, so use the length cap instead).
         too_long_salt = "x" * 129
         fn = f"llama@0x0000002a@0@deadbeef@{too_long_salt}.data"
-        assert _filename_to_object_key(fn) is None
+        assert try_decode_fs_filename(fn) is None
 
 
 class TestIpcKeyToObjectKeys:
@@ -122,8 +122,8 @@ class TestIpcKeyToObjectKeys:
 
     def test_forwards_cache_salt_single_worker(self):
         # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
         from lmcache.v1.distributed.api import ipc_key_to_object_keys
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -132,15 +132,17 @@ class TestIpcKeyToObjectKeys:
             token_ids=[1, 2, 3],
             cache_salt="alice",
         )
-        out = ipc_key_to_object_keys(k, [b"h1", b"h2"], [0])[0]
+        out = ipc_key_to_object_keys(
+            k, [b"h1", b"h2"], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
         assert len(out) == 2
         assert all(o.cache_salt == "alice" for o in out)
 
     def test_forwards_cache_salt_scheduler_path(self):
         """worker_id=None explodes one chunk into one ObjectKey per worker."""
         # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
         from lmcache.v1.distributed.api import ipc_key_to_object_keys
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -149,14 +151,14 @@ class TestIpcKeyToObjectKeys:
             token_ids=[1, 2, 3],
             cache_salt="alice",
         )
-        out = ipc_key_to_object_keys(k, [b"h1"], [0])[0]
+        out = ipc_key_to_object_keys(k, [b"h1"], [0], DEFAULT_SHARD_REPLICATION_DESC)[0]
         assert len(out) == 4
         assert all(o.cache_salt == "alice" for o in out)
 
     def test_empty_salt_passes_through(self):
         # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
         from lmcache.v1.distributed.api import ipc_key_to_object_keys
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -164,13 +166,13 @@ class TestIpcKeyToObjectKeys:
             worker_id=0,
             token_ids=[1],
         )
-        out = ipc_key_to_object_keys(k, [b"h1"], [0])[0]
+        out = ipc_key_to_object_keys(k, [b"h1"], [0], DEFAULT_SHARD_REPLICATION_DESC)[0]
         assert all(o.cache_salt == "" for o in out)
 
     def test_object_group_id_zero(self):
         # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
         from lmcache.v1.distributed.api import ipc_key_to_object_keys
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -178,15 +180,17 @@ class TestIpcKeyToObjectKeys:
             worker_id=0,
             token_ids=[1, 2],
         )
-        out = ipc_key_to_object_keys(k, [b"h1", b"h2"], [0])[0]
+        out = ipc_key_to_object_keys(
+            k, [b"h1", b"h2"], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
         assert all(o.object_group_id == 0 for o in out)
 
     def test_object_group_id_propagates_to_all_keys(self):
         """A non-zero object_group_id reaches every produced ObjectKey,
         including the worker-expansion (scheduler) path."""
         # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
         from lmcache.v1.distributed.api import ipc_key_to_object_keys
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -194,15 +198,15 @@ class TestIpcKeyToObjectKeys:
             worker_id=None,
             token_ids=[1, 2, 3],
         )
-        out = ipc_key_to_object_keys(k, [b"h1"], [3])[0]
+        out = ipc_key_to_object_keys(k, [b"h1"], [3], DEFAULT_SHARD_REPLICATION_DESC)[0]
         assert len(out) == 4
         assert all(o.object_group_id == 3 for o in out)
 
     def test_multiple_object_groups(self):
         """Each requested object group gets its own positional key list."""
         # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
         from lmcache.v1.distributed.api import ipc_key_to_object_keys
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -211,7 +215,9 @@ class TestIpcKeyToObjectKeys:
             token_ids=[1, 2, 3],
             cache_salt="alice",
         )
-        out = ipc_key_to_object_keys(k, [b"h1", b"h2"], [0, 3])
+        out = ipc_key_to_object_keys(
+            k, [b"h1", b"h2"], [0, 3], DEFAULT_SHARD_REPLICATION_DESC
+        )
         assert len(out) == 2
         # 2 chunks * 2 workers = 4 keys per group.
         assert all(len(group_keys) == 4 for group_keys in out)
@@ -242,7 +248,7 @@ class TestIPCCacheServerKeyCacheSalt:
 
     def test_reject_at_in_salt(self):
         # First Party
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
 
         with pytest.raises(ValueError, match="cache_salt"):
             IPCCacheServerKey.from_token_ids(
@@ -255,7 +261,7 @@ class TestIPCCacheServerKeyCacheSalt:
 
     def test_reject_slash_in_salt(self):
         # First Party
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
 
         with pytest.raises(ValueError, match="cache_salt"):
             IPCCacheServerKey.from_token_ids(
@@ -268,7 +274,7 @@ class TestIPCCacheServerKeyCacheSalt:
 
     def test_no_worker_id_version_preserves_salt(self):
         # First Party
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -288,13 +294,14 @@ class TestIPCCacheServerKeyCacheSalt:
         import msgspec
 
         # First Party
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
+        from lmcache.v1.common.token_codec import pack_token_ids
 
         old_payload = {
             "model_name": "m",
             "world_size": 1,
             "worker_id": 0,
-            "token_ids": (1, 2),
+            "token_bytes": pack_token_ids([1, 2]),
             "start": 0,
             "end": 2,
             "request_id": "r1",
@@ -303,12 +310,36 @@ class TestIPCCacheServerKeyCacheSalt:
         decoded = msgspec.msgpack.decode(wire, type=IPCCacheServerKey)
         assert decoded.cache_salt == ""
 
+    def test_wire_compat_token_ids_payload_is_rejected(self):
+        """A name-and-type change no default can bridge: msgspec requires
+        the field, so the payload is refused rather than decoding with no
+        tokens at all."""
+        # Third Party
+        import msgspec
+
+        # First Party
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
+
+        wire = msgspec.msgpack.encode(
+            {
+                "model_name": "m",
+                "world_size": 1,
+                "worker_id": 0,
+                "token_ids": (1, 2),
+                "start": 0,
+                "end": 2,
+                "request_id": "r1",
+            }
+        )
+        with pytest.raises(msgspec.ValidationError, match="token_bytes"):
+            msgspec.msgpack.decode(wire, type=IPCCacheServerKey)
+
     def test_wire_compat_new_payload_roundtrip(self):
         # Third Party
         import msgspec
 
         # First Party
-        from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
 
         k = IPCCacheServerKey.from_token_ids(
             model_name="m",
@@ -321,3 +352,30 @@ class TestIPCCacheServerKeyCacheSalt:
         decoded = msgspec.msgpack.decode(wire, type=IPCCacheServerKey)
         assert decoded == k
         assert decoded.cache_salt == "alice"
+
+
+def _long_key() -> ObjectKey:
+    """A key whose legacy name exceeds NAME_MAX: 47-char path, real hash, salt."""
+    return ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+
+
+def test_a_name_that_cannot_fit_falls_back_to_a_digest():
+    """A 47-character path with a real hash, salt and tags has no byte left."""
+    key = _long_key()
+    name = encode_fs_filename(key)
+
+    assert len(name.encode()) <= 255
+    assert name.startswith("l-") and name.endswith(".data")
+    assert len(name) == len("l-") + 64 + len(".data")
+    assert encode_fs_filename(key) == name
+
+
+def test_a_digest_name_is_not_decodable():
+    """The fallback trades reversibility for storable keys; the key is the name."""
+    assert try_decode_fs_filename(encode_fs_filename(_long_key())) is None

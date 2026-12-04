@@ -16,7 +16,6 @@ These tests cover the device-backend contract documented in
 
 # Standard
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import patch
 
 # Third Party
@@ -134,13 +133,13 @@ def test_detect_device_selects_rbln_when_forced(
 
 
 def test_handle_transfer_is_unavailable() -> None:
-    """RBLN opts out of the base class' permissive default.
+    """RBLN cannot serve the LMCache-driven path.
 
     ``torch.rbln`` exposes no ``Event`` type, so ``mp_transfer_mode=
     lmcache_driven`` must fail at its documented validation point.
     """
-    assert DeviceSpec().is_handle_transfer_available() is True
-    assert RblnDeviceSpec().is_handle_transfer_available() is False
+    assert DeviceSpec().is_lmcache_driven_available() is False
+    assert RblnDeviceSpec().is_lmcache_driven_available() is False
 
 
 def test_no_ipc_wrapper_and_no_event_backend() -> None:
@@ -155,9 +154,3 @@ def test_create_cache_context_is_not_implemented() -> None:
     spec = RblnDeviceSpec()
     with pytest.raises(NotImplementedError):
         spec.create_cache_context()
-
-
-def test_pin_memory_falls_back_to_the_default_backend() -> None:
-    """No RBLN pin-memory backend is registered, so the default applies."""
-    spec: Any = RblnDeviceSpec()
-    assert spec.pin_memory_backend is None

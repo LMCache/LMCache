@@ -11,7 +11,7 @@ Scope: **engine-driven** multiprocess (MP) transfer only.  ``torch.rbln``
 exposes device discovery and ``synchronize()`` but no ``Stream`` / ``Event``
 types, so the LMCache-driven path (which needs cross-process event IPC and
 an IPC handle wrapper) cannot be supported.  The spec therefore reports
-:meth:`RblnDeviceSpec.is_handle_transfer_available` as ``False`` and leaves
+:meth:`RblnDeviceSpec.is_lmcache_driven_available` as ``False`` and leaves
 ``ipc_wrapper_cls`` / ``event_ipc_backend`` at their ``None`` defaults, so
 requesting ``mp_transfer_mode=lmcache_driven`` fails fast with a clear
 error rather than crashing deeper in the transfer path.
@@ -31,6 +31,7 @@ from lmcache.v1.platform.base.device_spec import DeviceSpec
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.platform.base.device_ops import DeviceOps
+    from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
 
 # ---------------------------------------------------------------------------
 # Device detection registry entry
@@ -55,6 +56,24 @@ class RblnDeviceSpec(DeviceSpec):
 
         return RblnDeviceOps
 
+    @property
+    def is_pin_supported(self) -> bool:
+        """Decline LMCache allocator-side pinning on RBLN.
+
+        RBLN uses engine-driven MP. The worker performs the copies and
+        registers its own SHM mapping through pin_memory. The server keeps
+        an eager SHM L1 pool and leaves Device-DAX arenas unregistered.
+        """
+        return False
+
+    @property
+    def pin_memory_backend(self) -> type[PinMemoryBackend]:
+        """Return the torch-rbln host registration backend."""
+        # First Party
+        from lmcache.v1.platform.devices.rbln.pin_memory import RblnPinMemoryBackend
+
+        return RblnPinMemoryBackend
+
     def is_available(self) -> bool:
         """Check RBLN availability without importing ``lmcache.__init__``.
 
@@ -78,11 +97,10 @@ class RblnDeviceSpec(DeviceSpec):
         except Exception:
             return False
 
-    def is_handle_transfer_available(self) -> bool:
+    def is_lmcache_driven_available(self) -> bool:
         """Report that RBLN cannot ship KV tensors as IPC handles.
 
-        The base class defaults to ``True``; RBLN overrides it to ``False``
-        because ``torch.rbln`` exposes no ``Event`` type, so the ordered
+        ``torch.rbln`` exposes no ``Event`` type, so the ordered
         cross-process publication the LMCache-driven path depends on cannot
         be expressed.  Returning ``False`` keeps
         ``mp_transfer_mode=lmcache_driven`` failing at its documented
