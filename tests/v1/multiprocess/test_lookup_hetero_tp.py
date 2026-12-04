@@ -36,6 +36,8 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     AttnWindowDesc,
     MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
     MemoryTags,
     ObjectKey,
     PrefetchHandle,
@@ -859,6 +861,43 @@ def test_no_usable_source_keeps_normal_miss(
     assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
     assert mp_ctx.get_read_plan("req") == {}
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize(
+    "segment,residency,hit",
+    [
+        (MemorySegment.DRAM, MemoryResidency.LOCAL, HIT_ALL),
+        # A borrow from shared CXL memory has a host pointer.
+        (MemorySegment.CXL, MemoryResidency.SHADOW, HIT_ALL),
+        (MemorySegment.GDS, MemoryResidency.LOCAL, 0),
+        (MemorySegment.DRAM, MemoryResidency.SHADOW, 0),
+    ],
+)
+def test_source_objects_count_only_in_an_l1_the_retrieve_can_read(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    segment: MemorySegment,
+    residency: MemoryResidency,
+    hit: int,
+) -> None:
+    """Source objects count toward the hit only in an L1 whose tags the
+    retrieve reads as host memory; locks on any other are released at once
+    instead of answering a hit the retrieve would refuse."""
+    module = make_module(4, 2, 1)
+    src_keys = _store(mp_ctx, 4, 1)
+    monkeypatch.setattr(
+        mp_ctx.storage_manager,
+        "get_l1_memory_tags",
+        lambda _id: MemoryTags(segment, residency),
+    )
+
+    module.lookup(_lookup_key(2), 2)
+
+    assert _poll(module, "req") == hit
+    if not hit:
+        assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+        assert mp_ctx.get_read_plan("req") == {}
 
 
 @pytest.mark.parametrize("reported_heads,hit", [(4, HIT_ALL), (0, 0), (8, 0)])

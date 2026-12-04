@@ -92,6 +92,11 @@ LookupModule --spec(B keys)--> HeteroKVView --same-TP spec--> StorageManager
   missed chunks, `cross_tp_spec`, then `merge`. The view returns the storage
   manager's own handle and answers `query`/`wait` for it from the merged
   result, once.
+- Before `merge`, the view cuts the cross-TP hit at the first chunk with a
+  source object the retrieve cannot read: one in an L1 whose tags do not
+  select GPU DMA (GDS, or owned by a peer), the rule the assembled engine
+  applies. It releases the locks past the cut at once, so a lookup never
+  answers a hit the retrieve would refuse.
 
 The engine's polls move the stages on: `query_prefetch_status` takes a
 finished stage's result and submits the next stage (both without blocking),

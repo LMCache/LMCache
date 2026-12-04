@@ -13,7 +13,7 @@ instead, and how to read the hit in the asking form) is a plan;
 
 # Standard
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import threading
 import time
 
@@ -30,6 +30,10 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    ENGINE_BY_MEMORY_TAGS,
+    TransferEngine,
+)
 from lmcache.v1.multiprocess.tp_reshard import HeteroTPPlan, HeteroTPPlanner
 
 logger = init_logger(__name__)
@@ -282,6 +286,22 @@ class HeteroKVView:
         found, _ = fold_unfold_grouped(
             cross.hit_cells, lookup.cross_handle.sliding_windows
         )
+        readable = self._readable_prefix(lookup.cross_spec, cross.l1_owners, found)
+        if readable < found:
+            # The retrieve would refuse these chunks: release their locks now
+            # rather than answer a hit it cannot serve.
+            unread = {
+                key: cross.l1_owners[key]
+                for row in lookup.cross_spec.key_groups
+                for key in row.keys[readable:]
+                if key in cross.l1_owners
+            }
+            self._release_cross_tp(lookup.cross_spec, unread)
+            cross = replace(
+                cross,
+                l1_owners={k: v for k, v in cross.l1_owners.items() if k not in unread},
+            )
+            found = readable
         lookup.result = lookup.first
         if found == 0:
             return
@@ -295,6 +315,32 @@ class HeteroKVView:
             # The source locks are this view's to release until a result
             # holds them.
             self._release_cross_tp(lookup.cross_spec, cross.l1_owners)
+
+    def _readable_prefix(
+        self, spec: PrefetchTaskSpec, l1_owners: dict[ObjectKey, int], found: int
+    ) -> int:
+        """Count the leading found chunks whose source objects the retrieve
+        reads: every locked object in an L1 whose tags select GPU DMA, the
+        rule the assembled engine applies.
+
+        Args:
+            spec: The cross-TP prefetch's spec.
+            l1_owners: Its locks, as key to the id of the L1 manager holding
+                it.
+            found: Leading chunks it hit.
+
+        Returns:
+            How many of the first ``found`` chunks can be read.
+        """
+        for chunk in range(found):
+            for row in spec.key_groups:
+                owner = l1_owners.get(row.keys[chunk])
+                if owner is not None and (
+                    ENGINE_BY_MEMORY_TAGS.get(self._sm.get_l1_memory_tags(owner))
+                    is not TransferEngine.GPU_DMA
+                ):
+                    return chunk
+        return found
 
     def _release_cross_tp(
         self, spec: PrefetchTaskSpec, l1_owners: dict[ObjectKey, int]
