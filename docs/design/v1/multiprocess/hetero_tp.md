@@ -452,9 +452,9 @@ asks all of them.
 
 The e2e test is native PD on one node: two servers, a coordinator, NIXL P2P,
 `chunk_size=256`, and a 2064-token prompt. The CPU version passed the cases
-below. The GPU version passed TP1 to TP2 and TP2 to TP1 on Qwen3-0.6B,
-including the partial-hit case; the other pairs were run only on the CPU
-version:
+below. The GPU version passed every ordered pair in {1, 2, 4} on Qwen3-0.6B
+and TP1 to TP2 and TP2 to TP1 on Qwen2.5-1.5B, including the partial-hit
+cases; TP8 was run only on the CPU version:
 
 - Qwen3-0.6B (8 KV heads): every ordered pair in {1, 2, 4, 8}.
 - Qwen2.5-1.5B (2 KV heads): TP1 to TP2 and TP2 to TP1.
