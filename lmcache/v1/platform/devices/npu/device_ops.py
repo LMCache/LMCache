@@ -18,6 +18,7 @@ native allocator, without changing the caller's selected device.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 from typing import ClassVar
 import ctypes
 import math
@@ -26,9 +27,16 @@ import math
 import torch
 
 # First Party
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.device_ops import DeviceOps
+from lmcache.v1.platform.device_ops_helper import (
+    transfer_with_address_kernel,
+)
 import lmcache.lmcache_native as lmcache_native
+
+#: Chunks per kernel launch, matching the CUDA kernel's limit.
+MAX_CHUNKS_PER_LAUNCH = 4
 
 
 def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
@@ -69,6 +77,10 @@ def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
 class NpuDeviceOps(DeviceOps):
     device_type: ClassVar[str] = "npu"
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._block_transfer_kernel: Callable[..., None] | None = None
+
     def ensure_native(self) -> None:
         """Load and bind the in-tree ``lmcache.npu_ops`` extension.
 
@@ -85,7 +97,6 @@ class NpuDeviceOps(DeviceOps):
         """
         if self._native_bound:
             return
-        self._native_bound = True  # set early to prevent repeated attempts
         try:
             # Third Party
             import lmcache_ascend  # noqa: F401
@@ -104,7 +115,41 @@ class NpuDeviceOps(DeviceOps):
                 "NPU MP ops require the in-tree lmcache.npu_ops extension; "
                 "rebuild LMCache with BUILD_WITH_ASCEND=1 (CANN + torch_npu)."
             ) from exc
-        self.bind_native(native)
+        self._block_transfer_kernel = native.multi_layer_block_kv_transfer
+        self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
+        self._native_bound = True
+
+    def multi_layer_block_kv_transfer(
+        self,
+        paged_buffer_ptrs_tensor: torch.Tensor | list,
+        lmcache_objects_ptrs: list[int] | list[torch.Tensor],
+        block_ids: torch.Tensor | list[int],
+        device: torch.device | str,
+        direction: lmcache_native.TransferDirection,
+        shape_desc: PageBufferShapeDesc,
+        lmcache_chunk_size: int,
+        engine_kv_format: lmcache_native.EngineKVFormat,
+        skip_prefix_n_blocks: int,
+    ) -> None:
+        args = (
+            paged_buffer_ptrs_tensor,
+            lmcache_objects_ptrs,
+            block_ids,
+            device,
+            direction,
+            shape_desc,
+            lmcache_chunk_size,
+            engine_kv_format,
+            skip_prefix_n_blocks,
+        )
+        if self._block_transfer_kernel is None:
+            super().multi_layer_block_kv_transfer(*args)
+            return
+        transfer_with_address_kernel(
+            self._block_transfer_kernel,
+            *args,
+            max_chunks_per_launch=MAX_CHUNKS_PER_LAUNCH,
+        )
 
         def alloc_pinned_ptr(size: int, flags: int) -> int:
             """Initialize NPU runtime on demand, then allocate ACL Host bytes.

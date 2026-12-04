@@ -4,6 +4,7 @@ stubbed (see ``fake_adapter``); no GPU or live server needed. End-to-end
 recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 
 # Standard
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Callable, ClassVar, cast
@@ -34,6 +35,7 @@ from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
+    RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
@@ -356,8 +358,9 @@ def _patch_transfer_context_factory(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         contexts.append(ctx)
         return ctx
@@ -448,6 +451,87 @@ def fake_adapter(monkeypatch):
     adapter = _make_worker_adapter()
     req_client.reset_mock()
     return adapter, req_client, future
+
+
+@pytest.fixture
+def snapshot_scheduler(
+    fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]]:
+    """Construct a scheduler with independent mock clients for two servers."""
+    clients = {url: MagicMock(spec=RequestClient) for url in ("server-a", "server-b")}
+    for client in clients.values():
+        client.report_request_snapshot.return_value.query.return_value = False
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory,
+        "create",
+        lambda url, **kwargs: clients[url],
+    )
+    adapter = LMCacheMPSchedulerAdapter(
+        server_urls=list(clients),
+        context=MagicMock(),
+        model_name="test-model",
+        vllm_block_size=16,
+        parallel_strategy=ParallelStrategy(
+            vllm_world_size=2,
+            vllm_worker_id=0,
+            tp_size=2,
+            pp_size=1,
+            n_servers=2,
+        ),
+    )
+    try:
+        yield adapter, clients
+    finally:
+        adapter.shutdown()
+
+
+def test_request_snapshots_do_not_wait_for_previous_reports(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+) -> None:
+    """Send every step, including empty snapshots, without waiting for replies."""
+    adapter, clients = snapshot_scheduler
+    requests = (RequestSnapshotEntry("waiting", (1, 2, 3), -1, 1.0, "WAITING"),)
+    adapter.report_request_snapshot(requests, "priority")
+    first = clients["server-a"].report_request_snapshot.call_args.args[0]
+    assert first.requests == requests
+    assert first.model_name == "test-model"
+    assert first.scheduling_policy == "priority"
+    assert first.scheduler_id
+    assert first.sequence > 0
+    clients["server-b"].report_request_snapshot.assert_called_once_with(first)
+
+    adapter.report_request_snapshot((), "priority")
+    for client in clients.values():
+        assert client.report_request_snapshot.call_count == 2
+        future = client.report_request_snapshot.return_value
+        future.result.assert_not_called()
+        future.wait.assert_not_called()
+
+    latest = clients["server-a"].report_request_snapshot.call_args.args[0]
+    assert latest.requests == ()
+    assert latest.scheduler_id == first.scheduler_id
+    assert latest.sequence > first.sequence
+    clients["server-b"].report_request_snapshot.assert_called_with(latest)
+
+
+def test_request_snapshots_skip_unhealthy_servers(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+) -> None:
+    """Snapshot reporting respects the adapter's existing health decision."""
+    adapter, clients = snapshot_scheduler
+    adapter.maybe_submit_lookup_request("lookup", list(range(256)))
+    FakeHeartbeatThread.instances[0].health_event.clear()
+    assert not adapter.is_healthy
+    assert adapter.report_request_snapshot((), "fcfs") is False
+    for client in clients.values():
+        client.report_request_snapshot.assert_not_called()
+
+    FakeHeartbeatThread.instances[0].health_event.set()
+    assert adapter.is_healthy
+    assert adapter.report_request_snapshot((), "fcfs") is True
+    for client in clients.values():
+        client.report_request_snapshot.assert_called_once()
 
 
 def test_scheduler_reset_cache_clears_every_server_without_force(
@@ -826,8 +910,9 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)
@@ -844,11 +929,21 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
     contexts[1].close.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "extra_config,expected_set_id",
+    [
+        ({}, "env-set"),
+        ({"lmcache.mp.worker_set_id": "config-set"}, "config-set"),
+        ({"lmcache.mp.worker_set_id": ""}, None),
+    ],
+)
 def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
-    fake_adapter, monkeypatch
+    fake_adapter, monkeypatch, extra_config, expected_set_id
 ):
     """CPU-only capability fallback registers without requiring an event."""
-    adapter, req_client, _ = fake_adapter
+    _, req_client, _ = fake_adapter
+    monkeypatch.setenv("LMCACHE_WORKER_SET_ID", "env-set")
+    adapter = _make_worker_adapter(extra_config=extra_config)
     monkeypatch.setattr(
         "lmcache.v1.client.worker_transfer._supports_async_primitives",
         lambda: False,
@@ -864,8 +959,14 @@ def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
 
     assert adapter.kv_caches is cpu_kv
     req_client.register_kv_cache_engine_driven_context.assert_called_once()
-    assert len(req_client.register_kv_cache_engine_driven_context.call_args.args) == 1
+    (payload,) = req_client.register_kv_cache_engine_driven_context.call_args.args
+    assert payload.worker_set_id == expected_set_id
     assert adapter.create_recorded_event() is None
+
+
+def test_worker_set_id_requires_a_string(fake_adapter):
+    with pytest.raises(ValueError, match="lmcache.mp.worker_set_id must be a string"):
+        _make_worker_adapter(extra_config={"lmcache.mp.worker_set_id": 42})
 
 
 def test_register_kv_caches_tuple_caches_use_engine_driven_context(
@@ -1118,8 +1219,9 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         req_client: RequestClient,
         mode: str | None,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del instance_id, req_client, fd_channel_path
+        del instance_id, req_client, fd_channel_path, worker_set_id
         calls.append(("create_transfer_context", is_isolated_ipc(), mode))
         return transfer_ctx
 
@@ -1918,8 +2020,9 @@ def test_recover_after_shutdown_discards_registered_ctx(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
         contexts.append(ctx)
@@ -2166,8 +2269,9 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)

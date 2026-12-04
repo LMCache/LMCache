@@ -38,12 +38,8 @@ import pytest
 
 # First Party
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
-from lmcache.integration.vllm.vllm_multi_process_adapter import (
-    LMCacheMPWorkerAdapter,
-)
-from lmcache.v1.client.worker_transfer import (
-    LMCacheDrivenTransferContext,
-)
+from lmcache.integration.vllm.vllm_multi_process_adapter import LMCacheMPWorkerAdapter
+from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -234,6 +230,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
     adapter.instance_id = 42
     adapter.req_client = object()
     adapter._mp_transfer_mode = "lmcache_driven"
+    adapter._worker_set_id = "worker-set-1"
     adapter._server_url = "tcp://localhost:16555"
     kv_caches = {"layer.0": object()}
 
@@ -244,6 +241,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
         req_client=adapter.req_client,
         mode="lmcache_driven",
         fd_channel_path="/dev/shm/lmcache_fd_16555.sock",
+        worker_set_id="worker-set-1",
     )
 
 
@@ -319,17 +317,6 @@ def test_connector_worker_role_routes_through_the_adapter_hook():
 )
 def test_hook_signature_is_stable(hook, expected):
     assert _shape(hook) == expected
-
-
-def test_temp_buffer_hook_signature_is_stable():
-    pytest.importorskip("cupy", reason="the CUDA cache context requires cupy")
-    # First Party
-    from lmcache.v1.platform.devices.cuda.cache_context import GPUCacheContext
-
-    assert _shape(GPUCacheContext._make_temp_buffer) == (
-        "self, kv_layer_groups_manager, lmcache_tokens_per_chunk, device, "
-        "max_batch_size, full_sw_kv"
-    )
 
 
 def _no_unfull(chunk_size: int) -> bool:

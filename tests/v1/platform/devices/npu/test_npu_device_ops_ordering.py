@@ -17,12 +17,17 @@ from lmcache.v1.platform.devices.npu import device_ops as npu_device_ops_module
 from lmcache.v1.platform.devices.npu.device_ops import NpuDeviceOps
 
 
+def _unexpected_block_kernel(*_args: object) -> None:
+    raise AssertionError("block kernel must not run in this test")
+
+
 def _install_fake_npu_ops(monkeypatch: pytest.MonkeyPatch, **symbols: object) -> None:
     """Bind ``NpuDeviceOps`` against a fake ``lmcache.npu_ops``.
 
     The ``lmcache_ascend`` plugin is marked absent: importing the real one
     applies its patches, which these binding tests are not about.
     """
+    symbols.setdefault("multi_layer_block_kv_transfer", _unexpected_block_kernel)
     fake_npu_ops = ModuleType("lmcache.npu_ops")
     for name, value in symbols.items():
         setattr(fake_npu_ops, name, value)

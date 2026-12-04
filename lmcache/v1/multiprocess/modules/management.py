@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 import threading
 
 # First Party
-from lmcache.v1.common.custom_types import BlockAllocationRecord
+from lmcache.v1.common.custom_types import BlockAllocationRecord, RequestSnapshot
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
     PeriodicThread,
@@ -21,6 +21,7 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
@@ -180,10 +181,19 @@ class ManagementModule(DiscoverableModule):
             reaped.extend(
                 target.reap_stale_instances(self._reap_timeout, self._reap_grace)
             )
-        for instance_id in reaped:
-            for target in self._liveness_targets:
-                target.drop_instance_state(instance_id)
+        drop_mirrored_instance_state(self._liveness_targets, reaped)
         return ThreadRunSummary(success=True, message=f"reaped={len(reaped)}")
+
+    @request_handler(HandlerType.BLOCKING)
+    def list_worker_sets(self) -> list[str]:
+        """List worker-set IDs without refreshing worker liveness."""
+        return sorted(
+            {
+                worker_set_id
+                for target in self._registration_targets.values()
+                for worker_set_id in target.list_worker_sets()
+            }
+        )
 
     @request_handler()
     def get_chunk_size(self) -> int:
@@ -244,3 +254,21 @@ class ManagementModule(DiscoverableModule):
                 },
             )
         )
+
+    @request_handler()
+    def report_request_snapshot(self, snapshot: RequestSnapshot) -> None:
+        """Publish request observations to interested event-bus subscribers.
+
+        Args:
+            snapshot: Immutable scheduler observations, including empty updates.
+
+        Returns:
+            None. Completion does not acknowledge subscriber delivery.
+        """
+        if self._ctx.event_bus.has_subscribers(EventType.MP_REQUEST_SNAPSHOT):
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_REQUEST_SNAPSHOT,
+                    metadata={"snapshot": snapshot},
+                )
+            )

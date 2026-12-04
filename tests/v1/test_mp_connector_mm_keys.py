@@ -247,6 +247,7 @@ def test_tracker_extracts_request_configs():
                     "lmcache.skip_save": True,
                     "lmcache.max_offload_tokens": 4,
                     "lmcache.priority": "high",
+                    "lmcache.hint.engine_computed_tokens": 0,
                     "temperature": 0.8,
                 }
             },
@@ -259,6 +260,38 @@ def test_tracker_extracts_request_configs():
         "lmcache.priority": "high",
     }
     assert tracker.max_offload_tokens == 4
+
+
+@pytest.mark.parametrize("value", ["4", [4], 4.5, True, False, -1, None])
+def test_tracker_ignores_invalid_offload_limits(value: object) -> None:
+    tracker = LMCacheMPRequestTracker(
+        _FakeRequest(
+            [1, 2, 3, 4],
+            sampling_params_extra_args={
+                "kv_transfer_params": {
+                    "lmcache.max_offload_tokens": value,
+                    "lmcache.skip_save": True,
+                }
+            },
+        )
+    )
+
+    assert tracker.max_offload_tokens is None
+    assert tracker.request_configs == {"lmcache.skip_save": True}
+
+
+def test_tracker_accepts_zero_offload_limit() -> None:
+    tracker = LMCacheMPRequestTracker(
+        _FakeRequest(
+            [1, 2, 3, 4],
+            sampling_params_extra_args={
+                "kv_transfer_params": {"lmcache.max_offload_tokens": 0}
+            },
+        )
+    )
+
+    assert tracker.max_offload_tokens == 0
+    assert tracker.request_configs == {"lmcache.max_offload_tokens": 0}
 
 
 def test_tracker_ignores_max_offload_tokens_outside_request_configs():
@@ -291,6 +324,7 @@ def test_eager_prefetch_forwards_request_configs():
     connector = SimpleNamespace(
         role=KVConnectorRole.SCHEDULER,
         _eager_prefetch=True,
+        _request_snapshot_enabled=False,
         _reserve_last_token_for_lookup=False,
         _save_unfull_chunk=False,
         scheduler_adapter=scheduler_adapter,
