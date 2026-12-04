@@ -79,8 +79,8 @@ class ObjectKeyIdentity:
                 "cannot restore state on a native object key identity"
             )
         # Subclass defaults assigned by __new__ can be replaced during unpickling.
-        if self.__dict__.get("_identity_initialized") or (
-            type(self) is ObjectKeyIdentity and "chunk_hash" in self.__dict__
+        if type(self) is ObjectKeyIdentity and (
+            self.__dict__.get("_identity_initialized") or "chunk_hash" in self.__dict__
         ):
             raise FrozenInstanceError(
                 "cannot restore state on an initialized object key identity"

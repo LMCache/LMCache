@@ -102,7 +102,7 @@ class _IdentityWithNewChunkHashDefault(ObjectKeyIdentity):
         cls, *args: object, **kwargs: object
     ) -> "_IdentityWithNewChunkHashDefault":
         identity = super().__new__(cls)
-        object.__setattr__(identity, "chunk_hash", b"default")
+        ObjectKeyIdentity.__init__(identity, b"default", 0, "default")
         return identity
 
 
