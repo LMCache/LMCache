@@ -81,6 +81,21 @@ def test_pickled_identity_with_tags_preserves_matching_fields() -> None:
     assert {identity: "cached"}[recovered] == "cached"
 
 
+class _IdentityWithChunkHashDefault(ObjectKeyIdentity):
+    chunk_hash = b"default"
+
+
+def test_pickled_identity_subclass_restores_instance_chunk_hash() -> None:
+    identity = _IdentityWithChunkHashDefault(
+        b"chunk", 7, "model", tags={"tenant": "a"}
+    )
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _IdentityWithChunkHashDefault
+    assert recovered.chunk_hash == b"chunk"
+    assert recovered == identity
+    assert {identity: "cached"}[recovered] == "cached"
+
+
 def test_existing_field_validation_is_preserved() -> None:
     with pytest.raises(ValueError, match="object_group_id"):
         ObjectKey(b"chunk", "model", 0, object_group_id=-1)

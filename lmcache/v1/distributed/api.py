@@ -8,6 +8,7 @@ distributed storage manager public functions
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, dataclass, field, replace
 from functools import partial
+from types import MemberDescriptorType
 from typing import TYPE_CHECKING, Literal, SupportsIndex, get_args
 import enum
 
@@ -338,7 +339,11 @@ class ObjectKeyIdentity:
             raise FrozenInstanceError(
                 "cannot restore state on a native object key identity"
             )
-        if hasattr(self, "chunk_hash"):
+        chunk_hash_attr = getattr(type(self), "chunk_hash", None)
+        if "chunk_hash" in self.__dict__ or (
+            isinstance(chunk_hash_attr, MemberDescriptorType)
+            and hasattr(self, "chunk_hash")
+        ):
             raise FrozenInstanceError(
                 "cannot restore state on an initialized object key identity"
             )
