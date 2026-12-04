@@ -47,6 +47,9 @@ from lmcache.v1.memory_management import (
 
 logger = init_logger(__name__)
 
+DEFAULT_READ_WINDOW_S = 5.0
+"""Seconds a lease must have left for a copy from a view to start."""
+
 
 def _create_cxl_peer_adapter(
     config: L2AdapterConfigBase,
@@ -84,7 +87,7 @@ class CxlPeerL2AdapterConfig(PeerL2AdapterConfigBase):
         peer_arena: CxlArenaDescriptor,
         lookup_timeout_s: float = 30.0,
         read_ttl_s: float = 300.0,
-        read_window_s: float = 5.0,
+        read_window_s: float = DEFAULT_READ_WINDOW_S,
     ) -> None:
         for name, value in (
             ("lookup_timeout_s", lookup_timeout_s),
@@ -135,7 +138,7 @@ class CxlPeerL2AdapterConfig(PeerL2AdapterConfigBase):
             CxlArenaDescriptor.from_json(json.dumps(d.get("peer_arena"))),
             float(d.get("lookup_timeout_s", 30.0)),
             float(d.get("read_ttl_s", 300.0)),
-            float(d.get("read_window_s", 5.0)),
+            float(d.get("read_window_s", DEFAULT_READ_WINDOW_S)),
         )
 
     @classmethod

@@ -18,7 +18,6 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
-    l1_exposes_single_memory_region,
     parse_args_to_config,
 )
 from lmcache.v1.mp_coordinator.cache_events import (
@@ -57,6 +56,10 @@ from lmcache.v1.multiprocess.http_auth import (
     HTTPAuthenticationMiddleware,
 )
 from lmcache.v1.multiprocess.http_reconfigure import ReconfigureInstanceMiddleware
+from lmcache.v1.multiprocess.modules.p2p_controller import (
+    check_p2p_storage_config,
+    p2p_registration_metadata,
+)
 from lmcache.v1.multiprocess.mp_runtime_plugin_launcher import (
     MPRuntimePluginLauncher,
 )
@@ -222,6 +225,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
                 chunk_size=engine.context.default_chunk_size,
+                metadata=(
+                    p2p_registration_metadata(
+                        mp_config.p2p_config, engine.storage_manager
+                    )
+                    if mp_config.p2p_config.enabled
+                    else None
+                ),
             )
         )
     # Optionally emit cache events: to the coordinator, to an events-level
@@ -301,7 +311,7 @@ def run_http_server(
 
     Raises:
         ValueError: If P2P is enabled without a coordinator URL, or with an L1
-            tier that is not a single registerable memory region; if P2P
+            tier its load mode cannot lend; if P2P
             writes are enabled without P2P; or if
             coordinator event reporting or ``--trace-level events`` is enabled
             with observability disabled (the cache-event stream rides the
@@ -312,14 +322,9 @@ def run_http_server(
             raise ValueError(
                 "P2P requires a coordinator for peer discovery: set "
                 "--coordinator-url (or LMCACHE_COORDINATOR_URL) when "
-                "--p2p-advertise-url is set."
+                "--p2p-advertise-url or --p2p-load-mode cxl is set."
             )
-        if not l1_exposes_single_memory_region(storage_manager_config):
-            raise ValueError(
-                "P2P requires a single L1 memory region the transfer channel "
-                "can register; it is incompatible with GDS L1 (--gds-l1-path) "
-                "and Device-DAX L1 (--l1-devdax-path)."
-            )
+        check_p2p_storage_config(mp_config.p2p_config, storage_manager_config)
     if mp_config.p2p_config.enable_write:
         if not mp_config.p2p_config.enabled:
             raise ValueError(

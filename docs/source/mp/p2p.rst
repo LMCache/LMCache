@@ -59,12 +59,15 @@ Requirements
 * **A single, contiguous L1 region.** The transfer channel registers the whole
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+  server refuses to start in those configurations. The exception is
+  ``--p2p-load-mode cxl``, which lends a Device-DAX L1 that is a slab of a
+  shared CXL pool (see :ref:`p2p-cxl-borrowing`).
 
 Configuration
 -------------
 
-P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
+P2P is enabled per server by the ``--p2p-advertise-url`` flag, or by
+``--p2p-load-mode cxl`` (see :ref:`p2p-cxl-borrowing`). The relevant
 ``lmcache server`` flags are:
 
 .. list-table::
@@ -95,7 +98,8 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-load-mode MODE``
      - ``l1`` (default) copies a peer's KV into the local L1 at lookup;
        ``gdr`` reads it straight into GPU memory at retrieve. See
-       :ref:`p2p-gpu-direct-borrowing`.
+       :ref:`p2p-gpu-direct-borrowing`. ``cxl`` (experimental) reads it in
+       place from a shared CXL pool. See :ref:`p2p-cxl-borrowing`.
    * - ``--enable-p2p-write``
      - Also store objects into peers' memory once the local L1 fills up, and
        drop the local copy. Off by default. See :doc:`p2p_deployment`.
@@ -153,6 +157,55 @@ or to save the copy through host memory. Requirements and limits:
   its KV cache and registers it with the transfer channel: at least 512 MiB,
   more when two batches of chunks need more. If that fails, the engine's
   registration is refused.
+
+.. _p2p-cxl-borrowing:
+
+CXL borrowing (experimental)
+----------------------------
+
+When several hosts attach the same CXL memory pool, a peer's KV is already
+addressable on every host. With ``--p2p-load-mode cxl`` each server's L1 is
+its own slab of the pool, and a server borrows a peer's chunk in place: the
+owner keeps its read lock, the borrower maps the owner's slab and copies the
+chunk from that mapping into GPU memory at retrieve. Nothing crosses the
+network and nothing is stored in the borrower's L1.
+
+.. code-block:: text
+
+   cxl:  lookup:   owner locks the KV and answers its offset in its slab
+         retrieve: owner's slab (mapped here) --host-to-GPU copy--> GPU
+
+Give every server the same pool device and pool id, and its own range of it:
+
+.. code-block:: bash
+
+   # host A: slab at offset 0          # host B: slab at the next 64 GiB + 2 MiB
+   lmcache server ... \                 lmcache server ... \
+     --l1-devdax-path /dev/dax0.0 \       --l1-devdax-path /dev/dax0.0 \
+     --l1-size-gb 64 \                    --l1-size-gb 64 \
+     --l1-devdax-offset-gb 0 \            --l1-devdax-offset-gb 64.001953125 \
+     --l1-align-bytes 2097152 \           --l1-align-bytes 2097152 \
+     --no-l1-use-lazy --shm-name "" \     --no-l1-use-lazy --shm-name "" \
+     --cxl-pool-id pool0 \                --cxl-pool-id pool0 \
+     --p2p-load-mode cxl \                --p2p-load-mode cxl \
+     --coordinator-url http://coord:9300   --coordinator-url http://coord:9300
+
+Requirements and limits:
+
+* The L1 is a single Device-DAX L1 with ``--cxl-pool-id``. Each slab starts
+  with one ``--l1-align-bytes`` identity header, so leave size plus alignment
+  between two servers' offsets, and use the device alignment (2 MiB on most
+  Device-DAX devices) as ``--l1-align-bytes``.
+* ``--p2p-advertise-url`` is not needed: peers find each other through the
+  coordinator, which lists each server's slab. Only servers with the same
+  pool id connect.
+* ``--enable-p2p-write`` is refused: a borrowing server does not store into
+  peers.
+* ``--l1-read-ttl-seconds`` must be above 5 s, the time a queued copy is
+  given to finish before the owner's lock may lapse. Every server must use
+  the same value.
+* When an owner restarts or stops, its slab's identity header changes and
+  borrowers stop reading from it at once.
 
 Transfer engine backends
 ------------------------

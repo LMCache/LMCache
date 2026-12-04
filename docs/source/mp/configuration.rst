@@ -444,7 +444,10 @@ is set, which additionally requires a coordinator URL via
        borrows it (the owner keeps its read lock) and reads it into GPU
        memory at retrieve, without using local L1 capacity. ``gdr`` requires
        ``--p2p-transfer-engine nixl`` and excludes ``--enable-p2p-write``.
-       See :ref:`p2p-gpu-direct-borrowing`.
+       See :ref:`p2p-gpu-direct-borrowing`. ``cxl`` (experimental) borrows it
+       in place from a CXL pool every server maps; it turns P2P on without
+       ``--p2p-advertise-url`` and needs a Device-DAX L1 with
+       ``--cxl-pool-id``. See :ref:`p2p-cxl-borrowing`.
    * - ``--enable-p2p-write``
      - off
      - Store objects into peers' L1 once the local DRAM L1 is fuller than

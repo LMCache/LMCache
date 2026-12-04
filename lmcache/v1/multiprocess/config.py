@@ -14,6 +14,7 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
+from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
     parse_server_module_specs,
@@ -240,17 +241,27 @@ class _P2PLoadMode:
     adapter_type: str
     """Registered L2 adapter type that connects each peer."""
 
-    borrows: bool
-    """Peers' objects stay on the peer and are indexed by a shadow L1; such a
-    mode never stores into a peer."""
+    shadow_segment: MemorySegment | None
+    """The segment of the shadow L1 that indexes peers' objects, which stay
+    on the peer; such a mode never stores into a peer. None for a copying
+    mode."""
 
     transfer_engine: str | None = None
     """The only transfer engine the mode works with; None for any."""
 
+    needs_transfer_endpoint: bool = True
+    """Whether peers reach this server's L1 through a transfer channel, so
+    P2P is on only with --p2p-advertise-url. False when peers map the L1."""
+
 
 _P2P_LOAD_MODES = {
-    "l1": _P2PLoadMode("p2p", borrows=False),
-    "gdr": _P2PLoadMode("p2p_gdr", borrows=True, transfer_engine="nixl"),
+    "l1": _P2PLoadMode("p2p", shadow_segment=None),
+    "gdr": _P2PLoadMode(
+        "p2p_gdr", shadow_segment=MemorySegment.DRAM, transfer_engine="nixl"
+    ),
+    "cxl": _P2PLoadMode(
+        "cxl_peer", shadow_segment=MemorySegment.CXL, needs_transfer_endpoint=False
+    ),
 }
 
 
@@ -258,8 +269,9 @@ _P2P_LOAD_MODES = {
 class P2PConfig:
     """Configuration for peer-to-peer KV transfer.
 
-    P2P is enabled when :attr:`advertise_url` is non-empty. It additionally
-    requires a coordinator URL for peer discovery (validated at startup).
+    P2P is enabled when advertise_url is non-empty, or with load_mode cxl.
+    It additionally requires a coordinator URL for peer discovery (validated
+    at startup).
     """
 
     advertise_url: str = ""
@@ -284,7 +296,8 @@ class P2PConfig:
 
     load_mode: str = "l1"
     """l1 copies a peer's objects into the DRAM L1 at lookup; gdr borrows
-    them and reads each into GPU memory at retrieve (needs nixl)."""
+    them and reads each into GPU memory at retrieve (needs nixl); cxl borrows
+    them in place from a CXL pool every server maps."""
 
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
@@ -310,7 +323,7 @@ class P2PConfig:
                 f"--p2p-load-mode {self.load_mode} needs --p2p-transfer-engine "
                 f"{mode.transfer_engine}"
             )
-        if mode.borrows and self.enable_write:
+        if mode.shadow_segment is not None and self.enable_write:
             raise ValueError(
                 f"--p2p-load-mode {self.load_mode} excludes --enable-p2p-write"
             )
@@ -331,12 +344,22 @@ class P2PConfig:
     def borrows(self) -> bool:
         """Whether the load mode leaves peers' objects on the peer, indexed
         by a shadow L1."""
-        return _P2P_LOAD_MODES[self.load_mode].borrows
+        return self.shadow_segment is not None
+
+    @property
+    def shadow_segment(self) -> MemorySegment | None:
+        """The segment of the shadow L1 the load mode borrows into; None for
+        a copying mode."""
+        return _P2P_LOAD_MODES[self.load_mode].shadow_segment
 
     @property
     def enabled(self) -> bool:
-        """Whether P2P is enabled (an advertise URL is configured)."""
-        return bool(self.advertise_url)
+        """Whether P2P is enabled: an advertise URL is configured, or the
+        load mode needs no transfer endpoint (cxl)."""
+        return (
+            bool(self.advertise_url)
+            or not _P2P_LOAD_MODES[self.load_mode].needs_transfer_endpoint
+        )
 
     @property
     def effective_listen_url(self) -> str:
@@ -875,7 +898,10 @@ def add_p2p_args(
         help=(
             "l1 (default): copy a peer's objects into the DRAM L1 at lookup. "
             "gdr: borrow them and read each into GPU memory at retrieve; "
-            "requires --p2p-transfer-engine nixl, excludes --enable-p2p-write."
+            "requires --p2p-transfer-engine nixl, excludes --enable-p2p-write. "
+            "cxl (experimental): borrow them in place from a CXL pool every "
+            "server maps; needs a Device-DAX L1 with --cxl-pool-id and no "
+            "--p2p-advertise-url, excludes --enable-p2p-write."
         ),
     )
     return parser

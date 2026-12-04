@@ -29,13 +29,13 @@ from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
-from lmcache.v1.multiprocess.modules import p2p_controller
+from lmcache.v1.multiprocess.modules import p2p_controller, p2p_peering
 from lmcache.v1.multiprocess.modules.p2p_controller import (
     _MAX_MISSES,
     P2PController,
     _P2PState,
-    _PeerInstance,
 )
+from lmcache.v1.multiprocess.modules.p2p_peering import PeerInstance
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
 _READ_TTL = 300
@@ -514,8 +514,8 @@ def _peer(
     url: str = "tc-host:9",
     ip: str = "10.0.0.2",
     mq_port: int = 5555,
-) -> _PeerInstance:
-    return _PeerInstance(
+) -> PeerInstance:
+    return PeerInstance(
         instance_id=instance_id,
         ip=ip,
         p2p_advertised_url=url,
@@ -675,8 +675,8 @@ def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
     l1_manager.config.read_ttl_seconds = 10.0
     config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
     with (
-        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
-        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
+        patch.object(p2p_peering, "initialize_transfer_channel_context") as init,
+        patch.object(p2p_peering, "delete_transfer_channel_context") as delete,
         pytest.raises(ValueError, match="l1-read-ttl-seconds"),
     ):
         P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
@@ -693,7 +693,7 @@ def test_close_keeps_the_transfer_channel_under_an_unremoved_adapter():
     ctx.storage_manager.delete_l2_adapter.side_effect = RuntimeError("reading")
     controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
 
-    with patch.object(p2p_controller, "delete_transfer_channel_context") as delete:
+    with patch.object(p2p_peering, "delete_transfer_channel_context") as delete:
         controller.close()
     delete.assert_not_called()
 

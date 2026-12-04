@@ -18,8 +18,9 @@ used.
  owner:    read lock held until the borrower's last reader finished
 ```
 
-**Status: nothing in the server creates this adapter yet.** The option that
-turns it on, peer discovery and the shadow L1 the server adds for it follow.
+`--p2p-load-mode cxl` turns it on: the server adds a CXL shadow L1, registers
+its slab's descriptor with the coordinator, and the P2P controller adds one
+adapter per server of the same pool ([`CxlPoolPeering`](#discovery)).
 
 ## How a chunk is borrowed
 
@@ -87,9 +88,31 @@ The peer must be another slab of the same pool: a different `pool_id` or
 overlapping ranges are rejected. The slab identity is described in
 [`../memory_manager/device-dax-l1.md`](../memory_manager/device-dax-l1.md).
 
+## Discovery
+
+The P2P controller is the same for every load mode; what differs is the
+mode's `P2PPeering` (`lmcache/v1/multiprocess/modules/p2p_peering.py`). For
+`cxl` it is `CxlPoolPeering` (`modules/cxl_peering.py`):
+
+| Peering step | cxl |
+|---|---|
+| served L1 | `(CXL, LOCAL)`: the slab |
+| registration metadata | `lmcache.cxl.arena`: the slab's descriptor as JSON |
+| which peers | a registered descriptor of the same `pool_id` |
+| adapter | `CxlPeerL2AdapterConfig` with the local and the peer's descriptor |
+| lookup hit | `TransferChannelAddress(offset in the payload, size)` |
+| transfer channel | none; `--p2p-advertise-url` is not needed |
+
+```text
+owner:    register {lmcache.cxl.arena: <descriptor>} ──► coordinator
+borrower: GET /instances ──► same pool? ──► add cxl_peer adapter (maps the slab)
+```
+
 ## Tests
 
 `tests/v1/distributed/l2_adapters/cxl_peer/` runs an owner and a borrower on
-two slabs of one file-backed pool. Not covered there: GPU registration of the
+two slabs of one file-backed pool; `tests/v1/multiprocess/test_cxl_p2p.py`
+does the same with two real P2P controllers, from discovery to a borrowed
+read. Not covered there: GPU registration of the
 peer mapping and the copy into GPU memory, which need a real Device-DAX
 device and a GPU.
