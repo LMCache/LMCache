@@ -83,9 +83,11 @@ LookupModule --spec(B keys)--> HeteroKVView --same-TP spec--> StorageManager
   `prefix` prefetch, and asks the TP plan for the rest
   ([Planner and stages](#planner-and-stages)). Anything else, including
   every other module's prefetches, passes through unchanged.
-- A plan has two steps. `cross_tp_spec(k)` rewrites the spec's rows for
-  chunks from `k` on into the source form, keeping the spec's policy and
-  tier filters; `merge` appends the source hit to the first result and
+- A plan has two steps. `cross_tp_spec(start, held)` rewrites the spec's
+  rows for chunks from `start` on into the source form, keeping the spec's
+  policy and tier filters; `held` (the first stage's hit cells) sets its
+  `held_bytes`, and it is queued ahead of new lookups (`HIGH` priority).
+  `merge` appends the source hit to the first result and
   attaches the read plan for the chunks it added
   ([Read plan](#read-plan)). Neither step moves bytes.
 - A prefetch with a plan runs in two stages: the spec's own prefetch; if it
@@ -284,28 +286,30 @@ Without the hint the cross-TP stage is off.
 The read plan is what the lookup hands the retrieve for chunks it did not
 hit in the asking form. One entry per destination key:
 
-```
-read_plan: dict[ObjectKey, list[RowSegment]]      # destination (B) key -> sources
+```python
+ReadPlan = dict[ObjectKey, tuple[RowSegment, ...]]  # destination (B) key -> sources
 
-RowSegment(src_key, src_offset, dst_offset, width)  # bytes, per token row,
-                                                    # per kernel group
+RowSegment(src_key, spans)          # spans: one RowSpan per kernel group
+RowSpan(src_offset, dst_offset, width)  # bytes, in every token row of the group
 ```
 
 A kernel-group object is `[kv_size, L, T, row]` with one row per token and
-layer; a segment copies `width` bytes from `src_offset` in every source row
-to `dst_offset` in every destination row. Row widths follow from the two
-layouts, so the segment needs no pitch. Keys without an entry are read as
-themselves, which is the same as one full-width segment of the key itself;
-the retrieve has one copy routine for both.
+layer; a span copies `width` bytes from `src_offset` in every source row to
+`dst_offset` in every destination row. Row widths follow from the two
+layouts, so a span needs no pitch, but each kernel group has its own row
+width, hence one span per group. Keys without an entry are read as
+themselves, by the ordinary path; the retrieve turns a key with an entry
+into an `AssembledChunk` for the `ASSEMBLED_DMA` engine.
 
 The TP planner fills the plan from `plan_head_reshard`: for H=8, A=1, B=2,
-bf16, head size 128 (256 B per head), rank 1's key of chunk c gets
+bf16, head size 128 (256 B per head), one kernel group, rank 1's key of
+chunk c gets
 
 ```
-B(c, rank 1) -> [RowSegment(A(c, rank 0), src_offset=1024, dst_offset=0, width=1024)]
+B(c, rank 1) -> (RowSegment(A(c, rank 0), (RowSpan(src_offset=1024, dst_offset=0, width=1024),)),)
 ```
 
-and for A=2, B=1 rank 0's key gets two segments, one per source rank, at
+and for A=2, B=1 rank 0's key gets two segments, one per source rank, with
 `dst_offset` 0 and 1024.
 
 The plan lives as long as the lookup result: the merged `PrefetchResult`
