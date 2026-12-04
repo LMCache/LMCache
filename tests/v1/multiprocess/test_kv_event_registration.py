@@ -171,6 +171,45 @@ def test_profile_lifetime_and_identical_reregistration(
     assert module.context_entries_snapshot()[3].event_profile is None
 
 
+@pytest.mark.parametrize("replicas,shards", [(1, 1), (2, 2)])
+def test_reregistration_rejects_changed_shard_geometry(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    replicas: int,
+    shards: int,
+) -> None:
+    module, created = registration
+    payload = list(_payload(profile=None))
+    payload[6] = [msgspec.structs.replace(GROUP, tp_replicas=2)]
+    module.register_kv_cache(*payload)
+    entry = module.context_entries_snapshot()[1]
+    before = entry.last_seen
+    layout = module.context.layout_desc_registry.find("model", 2)
+
+    payload[6] = [
+        msgspec.structs.replace(GROUP, tp_replicas=replicas, dcp_shards=shards)
+    ]
+    with pytest.raises(InvalidRequestError, match="different shard geometry"):
+        module.register_kv_cache(*payload)
+
+    assert module.context_entries_snapshot()[1] is entry
+    assert entry.last_seen == before
+    assert module.context.layout_desc_registry.find("model", 2) is layout
+    assert len(created) == 1
+    created[0].close.assert_not_called()
+
+
+def test_reregistration_accepts_equivalent_default_shard_geometry(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+) -> None:
+    module, created = registration
+    payload = list(_payload(profile=None))
+    payload[6] = []
+    module.register_kv_cache(*payload)
+    payload[6] = [GROUP]
+    module.register_kv_cache(*payload)
+    assert len(created) == 1
+
+
 @pytest.mark.parametrize("world,block", [(0, 16), (2, 3)])
 def test_profile_rejects_incompatible_chunk_geometry(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],

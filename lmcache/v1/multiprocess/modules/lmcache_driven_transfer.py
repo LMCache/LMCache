@@ -2,6 +2,7 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Sequence
 import threading
@@ -28,7 +29,10 @@ from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_
 from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.engine_context import (
+    MPCacheServerContext,
+    validate_shard_geometry,
+)
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
     EngineModule,
@@ -41,6 +45,7 @@ from lmcache.v1.multiprocess.native_completion import (
     submit_callback_to_stream,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
@@ -208,6 +213,7 @@ class ContextEntry:
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
+        shard_geometry: Non-default shard geometry in kernel group order.
     """
 
     cache_context: BaseCacheContext
@@ -219,6 +225,7 @@ class ContextEntry:
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
+    shard_geometry: tuple[tuple[int, int], ...] = ()
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -598,6 +605,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "KV event profile requires one full-attention engine group "
                     "with the declared block size"
                 )
+        for group in engine_group_infos:
+            validate_shard_geometry(world_size, group.tp_replicas, group.dcp_shards)
+        shard_geometry = tuple(
+            (group.tp_replicas, group.dcp_shards) for group in engine_group_infos
+        )
+        if all(group == (1, 1) for group in shard_geometry):
+            shard_geometry = ()
         now = time.monotonic()
         # NOOP-register: an already-registered instance (e.g. a recovering
         # worker re-registering on its first ping) refreshes its last-seen
@@ -641,6 +655,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         f"world_size={existing.world_size}, "
                         f"chunk_size={existing.chunk_size}"
                     )
+                if existing.shard_geometry != shard_geometry:
+                    raise InvalidRequestError(
+                        f"Instance {instance_id} is already registered with "
+                        "different shard geometry"
+                    )
                 existing.last_seen = now
                 logger.info(
                     "Instance %d already registered; refreshing liveness",
@@ -657,6 +676,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             engine_group_infos=engine_group_infos,
             chunk_size=chunk_size,
         )
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
+            build_dma_contexts(
+                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+            )
+            rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
         event_backend = get_event_ipc_backend(cache_context.device)
@@ -702,6 +727,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_backend=event_backend,
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
+                shard_geometry=shard_geometry,
             )
 
         logger.info(
@@ -1146,6 +1172,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         a subclass can use it to look up per-instance data that its worker
         sent before registering. Overrides using the base context transfer
         implementation must pass ``object_group_transfer`` at construction.
+        The caller builds the DMA contexts of whatever this returns.
 
         Args:
             kv_caches: Wrapped engine KV cache tensors.
