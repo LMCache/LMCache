@@ -15,6 +15,7 @@ import enum
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.request_tags import CHUNK_SIZE_TAG as CHUNK_SIZE_TAG
 from lmcache.v1.common.request_tags import (
@@ -23,7 +24,6 @@ from lmcache.v1.common.request_tags import (
 from lmcache.v1.common.request_tags import (
     validate_identity_tags as validate_identity_tags,
 )
-from lmcache.v1.utils.frozen_dict import freeze_dict
 
 if TYPE_CHECKING:
     # First Party

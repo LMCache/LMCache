@@ -157,8 +157,12 @@ it. Report both the failing run (step 5) and the passing run (step 6) in chat.
 ### Testing Practices
 
 - All new features and bug fixes should include corresponding tests.
-- Before adding tests, inspect the existing suite and do not duplicate behavior
-  that is already covered.
+- Before writing a test, read the relevant design docs and call sites to
+  understand the behavior being exercised. Inspect nearby tests for existing
+  coverage, fixtures, and conventions.
+- Add new coverage only for a concrete gap. For a regression, write the smallest
+  test that would have caught it. Extend an existing test where possible, and
+  place any new test file under `tests/` at the path mirroring the production code.
 - Every new test must protect a distinct public contract, regression, or
   meaningful failure mode. Focus coverage on the core workflow and relevant
   boundary cases; do not add cases solely to increase test count or coverage.

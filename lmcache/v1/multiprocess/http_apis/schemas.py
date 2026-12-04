@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 # First Party
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.distributed.api import EncodedObjectKey, Tier, validate_identity_tags
 from lmcache.v1.multiprocess.cache_control.key_resolver import MAX_KEYS_PER_REQUEST
-from lmcache.v1.utils.frozen_dict import freeze_dict
 
 
 @dataclass(frozen=True)
