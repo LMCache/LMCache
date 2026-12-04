@@ -148,6 +148,9 @@ class _LivenessTargets:
             if (target := ref()) is not None:
                 yield target
 
+    def __bool__(self) -> bool:
+        return next(iter(self), None) is not None
+
 
 def drop_mirrored_instance_state(
     targets: Iterable[InstanceLivenessTarget], instance_ids: Iterable[int]
