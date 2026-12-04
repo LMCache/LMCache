@@ -21,10 +21,14 @@ from unittest.mock import MagicMock
 import time
 import weakref
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
+from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.v1.multiprocess.modules.lmcache_driven_transfer as gpu_mod
 
 
@@ -57,6 +61,7 @@ def _register(
     instance_id: int,
     model: str = "m",
     age_s: float = 0.0,
+    worker_set_id: str | None = None,
 ) -> MagicMock:
     """Register an instance via the public API; return its cache context.
 
@@ -89,6 +94,8 @@ def _register(
             engine_type=MagicMock(name="engine_type"),
             layout_hints=MagicMock(name="layout_hints"),
             engine_group_infos=[],
+            event_profile=None,
+            worker_set_id=worker_set_id,
         )
     finally:
         if age_s:
@@ -109,6 +116,37 @@ def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:
     ctx.close.assert_called_once()
     assert dev.calls == ["empty_cache", "ipc_collect"]
     assert module.context_entries_snapshot() == {}
+
+
+def test_unregister_worker_set_reclaims_only_matching_contexts(monkeypatch) -> None:
+    dev = _FakeTorchDev()
+    monkeypatch.setattr(gpu_mod, "torch_dev", dev)
+    module = _module(monkeypatch)
+    first = _register(module, monkeypatch, 1, worker_set_id="p1")
+    second = _register(module, monkeypatch, 2, worker_set_id="p1")
+    other = _register(module, monkeypatch, 3, worker_set_id="")
+    mirror = MagicMock()
+    module._liveness_targets = (mirror,)
+
+    with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
+        _register(module, monkeypatch, 1, worker_set_id="p2")
+    for instance_id, set_id in ((3, "p1"), (None, ""), (None, None)):
+        with pytest.raises(InvalidRequestError, match="Specify exactly one"):
+            module.unregister_kv_cache(instance_id=instance_id, worker_set_id=set_id)
+    assert module.list_worker_sets() == ["p1"]
+    assert module.context_entries_snapshot()[3].worker_set_id is None
+
+    module.unregister_kv_cache(worker_set_id="p1")
+
+    first.close.assert_called_once()
+    second.close.assert_called_once()
+    other.close.assert_not_called()
+    assert dev.calls == ["empty_cache", "ipc_collect"]
+    assert set(module.context_entries_snapshot()) == {3}
+    assert [call.args for call in mirror.drop_instance_state.call_args_list] == [
+        (1,),
+        (2,),
+    ]
 
 
 def test_unregister_unknown_instance_does_not_reclaim(monkeypatch) -> None:

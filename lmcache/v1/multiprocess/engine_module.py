@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeGuard, TypeVar, cast
 import abc
@@ -64,7 +64,7 @@ class InstanceLivenessTarget(Protocol):
     touches a module's private state directly.
     """
 
-    def touch_instance(self, instance_id: int) -> None:
+    def touch_instance(self, instance_id: int) -> bool | None:
         """Refresh the worker's last-seen time and mark it ping-proven.
 
         A no-op if the instance is not tracked (already reaped or never
@@ -72,8 +72,12 @@ class InstanceLivenessTarget(Protocol):
 
         Args:
             instance_id: The worker's opaque instance ID.
+
+        Returns:
+            Registration owners return whether the registration exists.
+            Mirrors may return None.
         """
-        return
+        return None
 
     def reap_stale_instances(
         self, reap_timeout_s: float, registration_grace_s: float
@@ -95,6 +99,10 @@ class InstanceLivenessTarget(Protocol):
         """
         return []
 
+    def list_worker_sets(self) -> list[str]:
+        """Return live non-empty lifecycle IDs without refreshing liveness."""
+        return []
+
     def tracked_instance_count(self) -> int:
         """Return the number of currently tracked instances (0 if none)."""
         return 0
@@ -112,6 +120,15 @@ class InstanceLivenessTarget(Protocol):
         return
 
 
+def drop_mirrored_instance_state(
+    targets: Sequence[InstanceLivenessTarget], instance_ids: Iterable[int]
+) -> None:
+    """Notify state mirrors after a registration owner removes instances."""
+    for instance_id in instance_ids:
+        for target in targets:
+            target.drop_instance_state(instance_id)
+
+
 class ModuleBuildContext:
     """Shared configuration and constructed dependencies for module factories."""
 
@@ -127,6 +144,8 @@ class ModuleBuildContext:
         self.mp_config = mp_config
         self.coordinator_config = coordinator_config
         self.liveness_targets: list[InstanceLivenessTarget] = []
+        # Registration RPC names contributed by their owning transfer modules.
+        self.registration_targets: dict[str, InstanceLivenessTarget] = {}
         self.experimental: list[str] = []
         self._module_configs = {
             module_type: dict(config)
@@ -207,12 +226,24 @@ class DiscoverableModule(abc.ABC):
     module_name: ClassVar[str] = ""
     module_dependencies: ClassVar[tuple[type[DiscoverableModule], ...]] = ()
     deferred: ClassVar[bool] = False
+    rpc_service: ClassVar[str] = "worker"
 
     @classmethod
     @abc.abstractmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
         """Construct this module, or return ``None`` if it does not apply."""
         raise NotImplementedError
+
+
+def modules_for_service(
+    modules: list[EngineModule], service: str
+) -> list[EngineModule]:
+    """Select modules by their declared RPC service; unmarked adapters use worker."""
+    return [
+        module
+        for module in modules
+        if getattr(module, "rpc_service", "worker") == service
+    ]
 
 
 def _is_liveness_target(module: EngineModule) -> TypeGuard[InstanceLivenessTarget]:
@@ -286,7 +317,7 @@ def _module_sort_key(
 def discover_modules() -> list[type[DiscoverableModule]]:
     """Discover concrete modules under the built-in modules package."""
     # First Party
-    from lmcache.v1.utils.subclass_discovery import discover_subclasses
+    from lmcache.v1.common.subclass_discovery import discover_subclasses
 
     return list(
         discover_subclasses(
