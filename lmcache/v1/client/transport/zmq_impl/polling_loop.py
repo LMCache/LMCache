@@ -38,6 +38,9 @@ class PolledClient(Protocol):
     def cancel_streams(self) -> None:
         """Wake stream readers when the client is unregistered."""
 
+    def fail_pending(self) -> None:
+        """Fail every pending request; runs on the loop thread."""
+
     def handle_disconnect(self) -> None:
         """React to the server disconnecting, without blocking the loop."""
 
@@ -160,6 +163,7 @@ class ClientPollingLoop:
                     logger.debug("Registered client socket %s", op.client.socket)
                 elif op.kind is _OpKind.UNREGISTER:
                     op.client.cancel_streams()
+                    op.client.fail_pending()
                     op.client.process_outbound_task()
                     self._poller.unregister(op.client.socket)
                     self._socket_to_client.pop(op.client.socket, None)

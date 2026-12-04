@@ -1389,3 +1389,30 @@ def test_stream_error_reaches_the_reader(unread: bool) -> None:
     put_stream_error(responses, error)
 
     assert responses.get_nowait() is error
+
+
+# ==============================================================================
+# Client close / teardown Tests
+# ==============================================================================
+
+
+def test_close_fails_pending_requests():
+    """
+    Test that closing a client fails its in-flight requests instead of
+    leaving their callers blocked forever.
+
+    The client talks to a port with no server, so the request stays pending;
+    close() must fail the future with a ConnectionError.
+    """
+    context = zmq.Context.instance()
+    client = MessageQueueClient("tcp://127.0.0.1:16500", context)
+
+    future = client.submit_request("noop", [])
+    assert isinstance(future, MessagingFuture)
+    assert not future.query()
+
+    client.close()
+
+    assert future.query(), "pending request was not failed on close"
+    with pytest.raises(ConnectionError):
+        future.result()
