@@ -470,7 +470,8 @@ on_error() {
     sudo -n journalctl -k -b --since "@${CPU_VALIDATION_STARTED_AT}" --no-pager \
       --grep='Out of memory|oom-kill|Killed process|segfault|invalid opcode|general protection' || true
   fi
-  cleanup_processes
+  cleanup_processes || echo "❌ Process cleanup failed (exit code: $?)" >&2
+  set +e
   upload_artifacts
   cleanup_workspace || echo "❌ Workspace cleanup failed"
   set -e
