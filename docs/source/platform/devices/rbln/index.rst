@@ -19,9 +19,20 @@ Install the RBLN driver and the matching runtime stack (``torch-rbln`` and
 `RBLN SDK documentation <https://docs.rbln.ai>`_, then install ``vllm-rbln``.
 Do not let the LMCache installation replace the vendor's PyTorch.
 
-Build LMCache's common C++ extensions against that PyTorch installation. RBLN
-adds no native extension; the build selects the RBLN profile when
-``torch_rbln`` is installed, and ``BUILD_WITH_RBLN=1`` forces it:
+Each LMCache release publishes an RBLN wheel, built against the ``torch`` that
+``torch-rbln`` pins, to a ``v<version>-rbln`` GitHub Release. Install it into
+that environment (see the *Rebellions RBLN* tab of :ref:`installation_guide`):
+
+.. code-block:: bash
+
+   VERSION=X.Y.Z  # target LMCache release
+   pip install lmcache==${VERSION}+rbln \
+       --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/v${VERSION}-rbln
+
+To build from source instead, build LMCache's common C++ extensions against
+that PyTorch installation. RBLN adds no native extension; the build selects
+the RBLN profile when ``torch_rbln`` is installed, and ``BUILD_WITH_RBLN=1``
+forces it:
 
 .. code-block:: bash
 
@@ -37,8 +48,9 @@ As on GPUs, start an LMCache server and point vLLM-RBLN at it with
 
 .. code-block:: bash
 
-   lmcache server --port 6555 --l1-size-gb 32 --eviction-policy LRU \
-       --chunk-size N --supported-transfer-mode engine_driven
+   lmcache server --port 6555 --l1-size-gb 8 --eviction-policy LRU \
+       --chunk-size N --supported-transfer-mode engine_driven \
+       --shm-name lmcache-rbln
 
    vllm serve <model> \
        --model-impl vllm \
@@ -48,10 +60,19 @@ As on GPUs, start an LMCache server and point vLLM-RBLN at it with
            "kv_role": "kv_both",
            "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
            "kv_connector_extra_config": {
-               "lmcache.mp.host": "tcp://127.0.0.1",
+               "lmcache.mp.host": "grpc://127.0.0.1",
                "lmcache.mp.port": 6555
            }
        }'
+
+With ``--shm-name``, the worker registers its mapping of the server's pool
+with its NPU. Today only MLA models use the registration: their chunks copy
+directly between the NPU and the pool. HND models still copy through a host
+staging buffer, so their transfers stay the same with ``--shm-name``.
+Registration needs torch-rbln 0.12.1a0 or later; on an older release the
+worker logs a warning to upgrade and keeps using the pool unregistered. The
+pool must fit the device's host registration budget (16 GiB for a pool on
+ordinary 4 KiB pages).
 
 Three settings are specific to RBLN:
 
