@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit tests for lmcache.v1.utils.bloom_filter.
+Unit tests for lmcache.v1.common.bloom_filter.
 
 Covers add / contains semantics, batch insertion, clear, and the
 statistics helpers across both string and integer item types.
@@ -10,7 +10,7 @@ statistics helpers across both string and integer item types.
 import pytest
 
 # First Party
-from lmcache.v1.utils.bloom_filter import BloomFilter
+from lmcache.v1.common.bloom_filter import BloomFilter
 
 
 class TestSizing:

@@ -372,6 +372,7 @@ class NpuCacheContext(BaseCacheContext):
 
     def close(self) -> None:
         """Synchronize transfers and release receiver-side IPC owners."""
+        self.close_dma_contexts()
         wrappers = self._ipc_wrappers
         if not wrappers:
             return
@@ -496,3 +497,7 @@ class NpuCacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)
