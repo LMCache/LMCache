@@ -300,6 +300,17 @@ class ObjectKeyIdentity:
         )
 
     def __reduce_ex__(self, protocol: SupportsIndex) -> str | tuple[object, ...]:
+        if type(self) is ObjectKeyIdentity:
+            # The constructor freezes tags on older releases as well.
+            return ObjectKeyIdentity, (
+                self.chunk_hash,
+                self.kv_rank,
+                self.model_name,
+                self.object_group_id,
+                self.cache_salt,
+                dict(self.tags),
+            )
+
         reduction = super().__reduce_ex__(protocol)
         if type(self).__setstate__ is not ObjectKeyIdentity.__setstate__:
             return reduction
@@ -347,6 +358,41 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
     __slots__ = ("_native_key",)
 
     _native_key: "_native_core.ObjectKey"
+
+    def __new__(
+        cls,
+        chunk_hash: bytes,
+        kv_rank: int,
+        model_name: str,
+        object_group_id: int = 0,
+        cache_salt: str = "",
+        tags: Mapping[str, str] | None = None,
+    ):
+        # dataclasses.replace calls this constructor directly. Rust cannot
+        # preserve the equality or hashing of Python field subclasses.
+        if tags is None:
+            tags = {}
+        if (
+            _native_core is not None
+            and type(chunk_hash) is bytes
+            and type(kv_rank) is int
+            and type(model_name) is str
+            and type(object_group_id) is int
+            and type(cache_salt) is str
+            and all(
+                type(name) is str and type(value) is str
+                for name, value in tags.items()
+            )
+        ):
+            return super().__new__(cls)
+        return ObjectKeyIdentity(
+            chunk_hash=chunk_hash,
+            kv_rank=kv_rank,
+            model_name=model_name,
+            object_group_id=object_group_id,
+            cache_salt=cache_salt,
+            tags=tags,
+        )
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         # Rebuild the immutable tags through the normal constructor.
@@ -444,38 +490,6 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
     __hash__ = ObjectKeyIdentity.__hash__
 
 
-def _make_object_key_identity(
-    chunk_hash: bytes,
-    model_name: str,
-    kv_rank: int,
-    object_group_id: int,
-    cache_salt: str,
-    tags: Mapping[str, str],
-) -> ObjectKeyIdentity:
-    # Rust stores field values and cannot preserve subclass equality or hashing.
-    identity_type = (
-        _NativeObjectKeyIdentity
-        if _native_core is not None
-        and type(chunk_hash) is bytes
-        and type(kv_rank) is int
-        and type(model_name) is str
-        and type(object_group_id) is int
-        and type(cache_salt) is str
-        and all(
-            type(name) is str and type(value) is str for name, value in tags.items()
-        )
-        else ObjectKeyIdentity
-    )
-    return identity_type(
-        chunk_hash=chunk_hash,
-        model_name=model_name,
-        kv_rank=kv_rank,
-        object_group_id=object_group_id,
-        cache_salt=cache_salt,
-        tags=tags,
-    )
-
-
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
 """``extra_attributes`` flag on a key whose object is read from L1 only, so
 the store controller never sends it to an L2 adapter."""
@@ -547,7 +561,7 @@ class ObjectKey:
         if identity is None:
             if chunk_hash is None or model_name is None or kv_rank is None:
                 raise TypeError("chunk_hash, model_name and kv_rank are required")
-            identity = _make_object_key_identity(
+            identity = _NativeObjectKeyIdentity(
                 chunk_hash=chunk_hash,
                 model_name=model_name,
                 kv_rank=kv_rank,
@@ -564,7 +578,7 @@ class ObjectKey:
             or tags is not None
         ):
             build_identity = (
-                _make_object_key_identity
+                _NativeObjectKeyIdentity
                 if type(identity) is _NativeObjectKeyIdentity
                 else partial(replace, identity)
             )
