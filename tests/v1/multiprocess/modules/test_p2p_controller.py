@@ -4,6 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 # Third Party
@@ -853,3 +854,70 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 
     ctx.storage_manager.add_l2_adapter.assert_not_called()
     assert controller.report_status()["p2p_peers"] == []
+
+
+def test_a_refused_removal_keeps_the_adapter_and_is_retried() -> None:
+    """A peer adapter that refuses to close stays tracked: the changed peer
+    gets no second adapter until the old one is gone, and the removal is
+    retried at the next poll."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+    ctx.storage_manager.delete_l2_adapter.side_effect = [RuntimeError("leased"), None]
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="a:1")})
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="b:2")})
+    assert ctx.storage_manager.add_l2_adapter.call_count == 1
+    assert controller.report_status()["p2p_peers"] == ["peerA"]
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="b:2")})
+    deleted = [c.args[0] for c in ctx.storage_manager.delete_l2_adapter.call_args_list]
+    assert deleted == [7, 7]
+    assert ctx.storage_manager.add_l2_adapter.call_count == 2
+
+
+def test_changed_registration_metadata_replaces_the_adapter() -> None:
+    """A peer that registers new discovery metadata (a restarted CXL owner's
+    new session) gets a new adapter."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+
+    for session in ("1", "2"):
+        peer = _peer("peerA")
+        peer.metadata = {"session": session}
+        controller._apply_state(_P2PState.REGISTERED, {"peerA": peer})
+
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(7)
+    assert ctx.storage_manager.add_l2_adapter.call_count == 2
+
+
+def test_cxl_hit_outside_the_slab_is_a_miss_and_its_lock_is_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Peers map only the slab; a locked object outside it answers as a miss
+    and is unlocked at once instead of waiting for the read TTL."""
+    monkeypatch.setattr(
+        p2p_controller, "create_periodic_thread", lambda **_: MagicMock()
+    )
+    ctx = MagicMock()
+    l1 = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    l1.get_l1_memory_desc.return_value = SimpleNamespace(ptr=1000, size=100)
+    controller = P2PController(
+        ctx,
+        P2PConfig(load_mode="cxl", cxl_pool_id="pool"),
+        CoordinatorConfig(url="http://coordinator"),
+        instance_id="self",
+    )
+    keys = [_make_key(0), _make_key(1)]
+    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(2, 2)])
+    inside = MagicMock(data_ptr=1010)
+    inside.get_size.return_value = 10
+    outside = MagicMock(data_ptr=5000)
+    outside.get_size.return_value = 10
+    ctx.storage_manager.unsafe_read.return_value = (keys, [inside, outside])
+
+    addresses = controller.p2p_query_lookup_results(task_id)
+
+    assert addresses == [TransferChannelAddress(offset=10, size=10), _INVALID]
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with([keys[1]])
+    controller.close()

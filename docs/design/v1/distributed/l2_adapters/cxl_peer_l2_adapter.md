@@ -18,8 +18,9 @@ used.
  owner:    read lock held until the borrower's last reader finished
 ```
 
-**Status: nothing in the server creates this adapter yet.** The option that
-turns it on, peer discovery and the shadow L1 the server adds for it follow.
+`--p2p-load-mode cxl` turns it on: the server adds a CXL shadow L1, registers
+its slab with the coordinator, and the P2P controller adds one
+adapter per server of the same pool ([Discovery](#discovery)).
 
 ## How a chunk is borrowed
 
@@ -92,9 +93,35 @@ CxlPeerL2AdapterConfig(
 The peer must be another slab of the same pool: a different `pool_id` or
 overlapping ranges are rejected.
 
+## Discovery
+
+The P2P controller is the same for every load mode: it polls the coordinator,
+keeps one adapter per peer and answers peers' lookups. The load-mode table in
+`P2PConfig` gives the L1 peers read and whether a transfer channel is used;
+the CXL pieces come from this adapter's module: `check_cxl_peer_storage_config`,
+`DevDaxSlab.of_l1` (the registered slab) and `CxlPeerL2AdapterConfig.for_peer`
+(which peers, and their adapter):
+
+| Step | cxl |
+|---|---|
+| served L1 | `(CXL, LOCAL)`: the slab |
+| registration metadata | `lmcache.devdax.slab`: the server's `DevDaxSlab` as JSON (pool from `--p2p-cxl-pool-id`, range and alignment from the Device-DAX L1, a session id per process); `lmcache.l1.read_ttl_seconds`: its L1 read TTL |
+| which peers | a registered slab of the same `pool_id` with the same read TTL; any other refusal is logged once at ERROR |
+| adapter | `CxlPeerL2AdapterConfig` with the local and the peer's slab |
+| lookup hit | `TransferChannelAddress(offset in the slab, size)`, from the L1's `get_l1_memory_desc()`; an object outside the slab is a miss and its read lock is released at once |
+| owner restart | a new session id changes the registration, so the adapter is replaced; a removal refused under live leases keeps the old adapter and is retried at the next poll |
+| transfer channel | none; `--p2p-advertise-url` is not needed |
+
+```text
+owner:    register {lmcache.devdax.slab: <DevDaxSlab>} ──► coordinator
+borrower: GET /instances ──► same pool? ──► add cxl_peer adapter (maps the slab)
+```
+
 ## Tests
 
 `tests/v1/distributed/l2_adapters/cxl_peer/` runs an owner and a borrower on
-two slabs of one file-backed pool. Not covered there: GPU registration of the
+two slabs of one file-backed pool; `tests/v1/multiprocess/modules/test_cxl_p2p.py`
+does the same with two real P2P controllers, from discovery to a borrowed
+read. Not covered there: GPU registration of the
 peer mapping and the copy into GPU memory, which need a real Device-DAX
 device and a GPU.

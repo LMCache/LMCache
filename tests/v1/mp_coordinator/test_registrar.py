@@ -74,6 +74,33 @@ def test_register_forwards_p2p_mq_and_chunk_size_fields():
     assert captured["chunk_size"] == 640
 
 
+def test_register_forwards_discovery_metadata():
+    """Metadata a server registers reaches the coordinator unchanged."""
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Standard
+        import json
+
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, json={"instance_id": "i1", "re_registered": False})
+
+    async def run():
+        async with _client(handler) as client:
+            await register(
+                client,
+                _BASE,
+                http_port=8080,
+                advertise_ip="10.0.0.1",
+                instance_id="i1",
+                mq_port=5555,
+                metadata={"lmcache.devdax.slab": "{}"},
+            )
+
+    asyncio.run(run())
+    assert captured["metadata"] == {"lmcache.devdax.slab": "{}"}
+
+
 def test_register_omits_mq_port_when_p2p_disabled():
     captured: dict = {}
 

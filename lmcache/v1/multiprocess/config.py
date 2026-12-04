@@ -14,6 +14,7 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
+from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
     parse_server_module_specs,
@@ -233,12 +234,40 @@ class RuntimePluginConfig:
     """
 
 
+@dataclass(frozen=True)
+class _P2PLoadMode:
+    """What a --p2p-load-mode value selects."""
+
+    l1_segment: MemorySegment
+    """The segment of the one local L1 peers read here."""
+
+    shadow_segment: MemorySegment | None
+    """The segment of the shadow L1 that indexes peers' objects, which stay
+    on the peer; such a mode never stores into a peer. None for a copying
+    mode."""
+
+    needs_transfer_endpoint: bool = True
+    """Whether peers reach this server's L1 through a transfer channel, so
+    P2P is on only with --p2p-advertise-url. False when peers map the L1."""
+
+
+_P2P_LOAD_MODES = {
+    "l1": _P2PLoadMode(l1_segment=MemorySegment.DRAM, shadow_segment=None),
+    "cxl": _P2PLoadMode(
+        l1_segment=MemorySegment.CXL,
+        shadow_segment=MemorySegment.CXL,
+        needs_transfer_endpoint=False,
+    ),
+}
+
+
 @dataclass
 class P2PConfig:
     """Configuration for peer-to-peer KV transfer.
 
-    P2P is enabled when :attr:`advertise_url` is non-empty. It additionally
-    requires a coordinator URL for peer discovery (validated at startup).
+    P2P is enabled when :attr:`advertise_url` is non-empty, or with load_mode
+    cxl. It additionally requires a coordinator URL for peer discovery
+    (validated at startup).
     """
 
     advertise_url: str = ""
@@ -261,6 +290,14 @@ class P2PConfig:
     transfer_engine: str = "nixl"
     """Transfer-channel implementation to use."""
 
+    load_mode: str = "l1"
+    """l1 copies a peer's objects into the DRAM L1 at lookup; cxl borrows
+    them in place from a CXL pool every server maps."""
+
+    cxl_pool_id: str = ""
+    """Name of the shared CXL pool (load mode cxl); servers of the same pool
+    borrow from each other."""
+
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
 
@@ -275,9 +312,16 @@ class P2PConfig:
         """Validate the write settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If the store timeout is not positive, the usage
+                threshold is outside (0, 1], a borrowing load mode is
+                combined with writes, or load mode cxl has no pool id.
         """
+        if self.load_mode == "cxl" and not self.cxl_pool_id:
+            raise ValueError("--p2p-load-mode cxl needs --p2p-cxl-pool-id")
+        if self.shadow_segment is not None and self.enable_write:
+            raise ValueError(
+                f"--p2p-load-mode {self.load_mode} excludes --enable-p2p-write"
+            )
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -287,9 +331,27 @@ class P2PConfig:
             )
 
     @property
+    def l1_segment(self) -> MemorySegment:
+        """The segment of the one local L1 peers read in the load mode."""
+        return _P2P_LOAD_MODES[self.load_mode].l1_segment
+
+    @property
+    def needs_transfer_endpoint(self) -> bool:
+        """Whether peers reach the L1 through a transfer channel; False when
+        they map it."""
+        return _P2P_LOAD_MODES[self.load_mode].needs_transfer_endpoint
+
+    @property
+    def shadow_segment(self) -> MemorySegment | None:
+        """The segment of the shadow L1 the load mode borrows into; None for
+        a copying mode."""
+        return _P2P_LOAD_MODES[self.load_mode].shadow_segment
+
+    @property
     def enabled(self) -> bool:
-        """Whether P2P is enabled (an advertise URL is configured)."""
-        return bool(self.advertise_url)
+        """Whether P2P is enabled: an advertise URL is configured, or the
+        load mode needs no transfer endpoint (cxl)."""
+        return bool(self.advertise_url) or not self.needs_transfer_endpoint
 
     @property
     def effective_listen_url(self) -> str:
@@ -819,6 +881,25 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-load-mode",
+        type=str,
+        choices=list(_P2P_LOAD_MODES),
+        default="l1",
+        help=(
+            "l1 (default): copy a peer's objects into the DRAM L1 at lookup. "
+            "cxl: borrow them in place from a CXL pool every server maps; "
+            "needs a Device-DAX L1 and --p2p-cxl-pool-id, no "
+            "--p2p-advertise-url, excludes --enable-p2p-write."
+        ),
+    )
+    group.add_argument(
+        "--p2p-cxl-pool-id",
+        type=str,
+        default="",
+        help="Name of the shared CXL pool for --p2p-load-mode cxl; servers "
+        "with the same name borrow from each other.",
+    )
     return parser
 
 
@@ -843,6 +924,8 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        load_mode=getattr(args, "p2p_load_mode", "l1"),
+        cxl_pool_id=getattr(args, "p2p_cxl_pool_id", ""),
     )
 
 
