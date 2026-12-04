@@ -148,9 +148,10 @@ Neither consumer knows the TP sizes or the head mapping.
 
 `free_lookup_locks` on a cross-TP lookup that is still running behaves as for
 any running prefetch: it returns at once, and the result keeps its locks for
-a later poll or until the read-lock TTL. An exception in the cross-TP stage
-is logged and the same-TP stage answers, so every prefetch with a plan
-finishes and every lock it took is released.
+a later poll or until the read-lock TTL. An exception in the cross-TP stage,
+including one while folding its result (which the storage manager hands
+out once), is logged and the same-TP stage answers, so every prefetch with
+a plan finishes and every lock it took is released.
 
 ### Extensions
 

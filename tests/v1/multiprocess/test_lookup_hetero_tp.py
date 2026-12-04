@@ -900,6 +900,28 @@ def test_source_objects_count_only_in_an_l1_the_retrieve_can_read(
         assert mp_ctx.get_read_plan("req") == {}
 
 
+def test_a_failure_after_the_cross_tp_result_answers_the_same_tp_hit(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The storage manager hands the cross-TP result out once: a failure
+    while folding it still answers with the same-TP hit and releases the
+    source locks, instead of leaving the lookup unanswered until the TTL."""
+    module = make_module(4, 2, 1)
+    src_keys = _store(mp_ctx, 4, 1)
+
+    def no_l1(_id: int) -> MemoryTags:
+        raise LookupError("no such L1")
+
+    monkeypatch.setattr(mp_ctx.storage_manager, "get_l1_memory_tags", no_l1)
+
+    module.lookup(_lookup_key(2), 2)
+
+    assert _poll(module, "req") == 0
+    assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+
+
 @pytest.mark.parametrize("reported_heads,hit", [(4, HIT_ALL), (0, 0), (8, 0)])
 def test_a_source_registered_here_must_report_the_same_heads(
     mp_ctx: MPCacheServerContext,

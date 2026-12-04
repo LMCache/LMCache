@@ -283,38 +283,41 @@ class HeteroKVView:
         cross = self._sm.query_prefetch_status(lookup.cross_handle)
         if cross is None:
             return
-        found, _ = fold_unfold_grouped(
-            cross.hit_cells, lookup.cross_handle.sliding_windows
-        )
-        readable = self._readable_prefix(lookup.cross_spec, cross.l1_owners, found)
-        if readable < found:
-            # The retrieve would refuse these chunks: release their locks now
-            # rather than answer a hit it cannot serve.
-            unread = {
+        spec = lookup.cross_spec
+        # The storage manager hands this result out once: whatever fails
+        # below, the lookup answers and no source lock is left behind.
+        try:
+            found, _ = fold_unfold_grouped(
+                cross.hit_cells, lookup.cross_handle.sliding_windows
+            )
+            found = self._readable_prefix(spec, cross.l1_owners, found)
+            # Locks past the hit, including chunks the retrieve would refuse,
+            # are held by no result: released below.
+            unheld = {
                 key: cross.l1_owners[key]
-                for row in lookup.cross_spec.key_groups
-                for key in row.keys[readable:]
+                for row in spec.key_groups
+                for key in row.keys[found:]
                 if key in cross.l1_owners
             }
-            self._release_cross_tp(lookup.cross_spec, unread)
-            cross = replace(
-                cross,
-                l1_owners={k: v for k, v in cross.l1_owners.items() if k not in unread},
-            )
-            found = readable
-        lookup.result = lookup.first
-        if found == 0:
-            return
-        try:
-            lookup.result = lookup.plan.merge(lookup.first, found, cross)
+            result = lookup.first
+            if found:
+                held = {k: v for k, v in cross.l1_owners.items() if k not in unheld}
+                result = lookup.plan.merge(
+                    lookup.first, found, replace(cross, l1_owners=held)
+                )
         except Exception:
             logger.exception(
-                "Cross-TP merge failed for request %s; answering with the same-TP hit",
+                "Cross-TP stage failed for request %s; answering with the same-TP hit",
                 handle.external_request_id,
             )
+            lookup.result = lookup.first
             # The source locks are this view's to release until a result
             # holds them.
-            self._release_cross_tp(lookup.cross_spec, cross.l1_owners)
+            self._release_cross_tp(spec, cross.l1_owners)
+            return
+        lookup.result = result
+        if unheld:
+            self._release_cross_tp(spec, unheld)
 
     def _readable_prefix(
         self, spec: PrefetchTaskSpec, l1_owners: dict[ObjectKey, int], found: int
