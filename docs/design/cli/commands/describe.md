@@ -158,6 +158,13 @@ Model:                  meta-llama/Llama-3.1-8B-Instruct
 Max context (tokens):   131072
 Status:                 OK
 Running requests:       3
+-------- Cache hits (since engine start) ---------
+Prefix cache queries (tokens):                1088
+Prefix cache hits (tokens):                    512
+Prefix cache hit rate (%):                   47.10
+External cache queries (tokens):               576
+External cache hits (tokens):                  544
+External cache hit rate (%):                 94.40
 ==================================================
 ```
 
@@ -168,7 +175,15 @@ Running requests:       3
     "model": "meta-llama/Llama-3.1-8B-Instruct",
     "max_context": 131072,
     "status": "OK",
-    "running_requests": 3
+    "running_requests": 3,
+    "cache_hits": {
+      "prefix_cache_query_tokens": 1088,
+      "prefix_cache_hit_tokens": 512,
+      "prefix_cache_hit_rate": 47.1,
+      "external_cache_query_tokens": 576,
+      "external_cache_hit_tokens": 544,
+      "external_cache_hit_rate": 94.4
+    }
   }
 }
 ```
@@ -184,6 +199,23 @@ endpoints, so no LMCache-server cooperation is required:
 | Max context (tokens) | `max_context` | `/v1/models` → `data[0].max_model_len` |
 | Status | `status` | `/health` HTTP 200 → `"OK"` / `"UNHEALTHY"` |
 | Running requests | `running_requests` | `/metrics` → sum of `vllm:num_requests_running` series |
+| Prefix cache queries (tokens) | `cache_hits.prefix_cache_query_tokens` | `/metrics` → sum of `vllm:prefix_cache_queries_total` |
+| Prefix cache hits (tokens) | `cache_hits.prefix_cache_hit_tokens` | `/metrics` → sum of `vllm:prefix_cache_hits_total` |
+| Prefix cache hit rate (%) | `cache_hits.prefix_cache_hit_rate` | hits / queries × 100, one decimal |
+| External cache queries (tokens) | `cache_hits.external_cache_query_tokens` | `/metrics` → sum of `vllm:external_prefix_cache_queries_total` |
+| External cache hits (tokens) | `cache_hits.external_cache_hit_tokens` | `/metrics` → sum of `vllm:external_prefix_cache_hits_total` |
+| External cache hit rate (%) | `cache_hits.external_cache_hit_rate` | hits / queries × 100, one decimal |
+
+All `/metrics` rows come from **one** fetch, summed over the `model_name` and
+`engine` series:
+
+- **Prefix cache** is vLLM's own GPU prefix cache.
+- **External cache** is the KV connector (LMCache). vLLM queries it only for the
+  tokens its prefix cache missed, so its queries are usually fewer than the
+  prefix cache's. vLLM registers these counters even without a KV connector
+  (verified on vLLM 0.32), where they stay at 0 and the external hit rate is
+  `N/A`. An engine that does not export them (older vLLM) gets `N/A` rows.
+- **"Since engine start".** Both are cumulative vLLM counters.
 
 `--url` defaults to `http://localhost:8000` (the engine default; `kvcache`
 defaults to `http://localhost:8080`).
@@ -194,13 +226,26 @@ defaults to `http://localhost:8080`).
 |---|---|
 | `/v1/models` unreachable / errors | Print error to stderr, exit 1 (same as `kvcache`) |
 | `/health` not reachable or non-200 | `Status: UNHEALTHY` (does not fail the command) |
-| `/metrics` unreachable or metric absent | `Running requests: N/A` (best-effort; metric is informational) |
+| `/metrics` unreachable, silent for 2 s, or a metric absent | Affected rows (`Running requests`, `cache_hits.*`) are `N/A` (best-effort; metrics are informational) |
+| A hit counter is 0 queries (no traffic yet) | That hit rate is `N/A`; token counts show `0` |
 | Empty model list | `Model` / `Max context` render as `N/A` |
 
 The `/health` and `/metrics` lookups are intentionally non-fatal: an engine that
 is up but has metrics disabled, or is momentarily unhealthy, still yields a
 useful report rather than a hard failure. Only the primary `/v1/models` fetch
 exits non-zero on failure.
+
+Because `/metrics` is optional, it is fetched with a 2 s timeout instead of the
+10 s used for `/v1/models` and `/status`. `describe kvcache` uses the same short
+timeout. It is a socket timeout, so it bounds **inactivity** (connecting and
+each read), not the whole fetch:
+
+- A `/metrics` that hangs is cut off after about 2 s, and its rows are `N/A`.
+- A `/metrics` that keeps trickling bytes can take longer, because each read
+  resets the timeout. A hard deadline on the whole fetch would need a worker
+  thread (or a chunked read that can still overshoot by one timeout); a real
+  metrics page is a few KB served in milliseconds, so that machinery is not
+  worth it for this case.
 
 ---
 
@@ -238,12 +283,59 @@ normalizes it (adds `http://` if missing) and appends `/status`.
 | HTTP endpoint | `http_endpoint` | `http_endpoint` **(new — see Server-Side Changes)** |
 | Engine type | `engine_type` | `engine_type` |
 | Chunk size | `chunk_size` | `chunk_size` |
-| L1 capacity (GB) | `l1_capacity_gb` | `storage_manager.l1_manager.memory_total_bytes` / 1024^3 |
-| L1 used (GB) | `l1_used_gb` | `storage_manager.l1_manager.memory_used_bytes` / 1024^3, with `memory_usage_ratio` × 100 for % |
-| Eviction policy | `eviction_policy` | `storage_manager.eviction_controller.eviction_policy` |
-| Cached objects | `cached_objects` | `storage_manager.l1_manager.total_object_count` |
+| L1 capacity (GB) | `l1_capacity_gb` | Sum of `storage_manager.l1_managers.<tag>.memory_total_bytes` / 1024^3 |
+| L1 used (GB) | `l1_used_gb` | Sum of `storage_manager.l1_managers.<tag>.memory_used_bytes` / 1024^3, with used / total × 100 for % |
+| Eviction policy | `eviction_policy` | Distinct `storage_manager.l1_eviction_controllers.<tag>.eviction_policy` values, comma-separated |
+| Cached objects | `cached_objects` | Sum of `storage_manager.l1_managers.<tag>.total_object_count` |
+| Per-L1 sections (only with more than one L1) | `l1_managers` (list) | One entry per tag: `tag`, `backend`, `capacity_gb`, `used_gb`, `cached_objects`, `eviction_policy` |
+
+The per-tag maps are read because `/status` sends them for any number of L1s,
+while the single-L1 keys (`l1_manager`, `l1_eviction_controller`) are omitted
+when several L1s are configured.
 | Active sessions | `active_sessions` | `active_sessions` |
 | Uptime | `uptime` | `uptime_seconds` **(new — see Server-Side Changes)**, formatted as `Xh Ym Zs` |
+
+#### Cache hits from `/metrics`
+
+`/status` has no hit counts, but the server's lookup metrics subscriber
+(`lmcache/v1/mp_observability/subscribers/metrics/lookup.py`) already exports
+them as Prometheus counters on `GET /metrics`, on the same HTTP port. The CLI
+reads that page and adds a `cache_hits` section, so answering "is LMCache
+hitting?" needs no new server field and no second source of truth
+([#6871](https://github.com/LMCache/LMCache/issues/6871)).
+
+```text
+-------- Cache hits (since server start) ---------
+Lookup requested (tokens):                    1024
+Lookup hits (tokens):                          768
+Lookup hit rate (%):                         75.00
+L1 hits (tokens):                              512
+L2 hits (tokens):                              256
+Request hit rate (%):                        77.70
+```
+
+| Display label | Machine key (`cache_hits.*`) | Source counter on `/metrics` |
+|---|---|---|
+| Lookup requested (tokens) | `lookup_requested_tokens` | `lmcache_mp_lookup_requested_tokens_total` |
+| Lookup hits (tokens) | `lookup_hit_tokens` | `lmcache_mp_lookup_hit_tokens_total` |
+| Lookup hit rate (%) | `lookup_hit_rate` | hits / requested × 100, one decimal |
+| L1 hits (tokens) | `l1_hit_tokens` | `lmcache_mp_lookup_hit_l1_tokens_total` |
+| L2 hits (tokens) | `l2_hit_tokens` | `lmcache_mp_lookup_hit_l2_tokens_total` |
+| Request hit rate (%) | `request_hit_rate` | `lmcache_mp_lookup_request_hit_tokens_total` / `lmcache_mp_lookup_prompt_tokens_total` × 100 |
+
+- **Aggregation.** Each counter is summed across its `model_name` and
+  `cache_salt` series, so the section describes the whole server.
+- **Two rates.** The lookup rate counts only chunk-aligned tokens, which is what
+  LMCache can serve. The request rate divides by the whole prompt and includes
+  the engine's own prefix-cache hits, so it is the closer match to the prefill
+  work the user actually skipped.
+- **"Since server start".** The counters are cumulative OpenTelemetry
+  instruments and `POST /metrics/reset` is a no-op, so the section label states
+  the window rather than implying a recent rate.
+- **Degradation.** Hit data is informational. If `/metrics` is unreachable or
+  unparsable, or a counter is absent (metrics disabled, older server), the
+  affected rows are `N/A` and `describe` still succeeds. A rate is `N/A` when
+  its denominator is 0, i.e. before the first lookup.
 
 ### 4. HTTP client: stdlib `urllib`
 
@@ -257,6 +349,7 @@ existing `lmcache/tools/mp_status_viewer/__main__.py`.
 | Connection refused / timeout | Print error to stderr, exit 1 |
 | HTTP 503 (engine not initialized) | Print "Server unhealthy: engine not initialized", exit 1 |
 | Missing fields in response | Display as `N/A` (Metrics default for `None` values) |
+| `/metrics` unreachable, silent for 2 s, truncated, unparsable, missing a hit counter, or reporting `NaN`/`Inf` | Affected `cache_hits` rows are `N/A`; exit code unchanged |
 
 ---
 
@@ -344,7 +437,7 @@ module's own fields.
 
 ### 4. Expose engine KV format, shape, and attention backend in `kv_cache_layout`
 
-**Files:** `lmcache/v1/gpu_connector/utils.py`, `lmcache/v1/platform/devices/cuda/cache_context.py`, `lmcache/v1/multiprocess/server.py`
+**Files:** `lmcache/v1/common/utils.py`, `lmcache/v1/platform/devices/cuda/cache_context.py`, `lmcache/v1/multiprocess/server.py`
 
 Helper functions in `utils.py` (derived from `legible_print_engine_kv_format()`):
 - `get_engine_kv_shape_description(engine_kv_format)` — symbolic shape (e.g., `NL x [2, NB, BS, NH, HS]`)

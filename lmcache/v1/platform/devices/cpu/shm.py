@@ -23,23 +23,24 @@ import threading
 import weakref
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.multiprocess.posix_shm import (
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+from lmcache.v1.platform.devices.cpu.ipc_wire import CpuShmIPCData
+from lmcache.v1.platform.posix_shm import (
     shm_create_readwrite,
     shm_map_readwrite,
     shm_munmap,
     shm_unlink,
 )
-from lmcache.v1.platform.base.ipc_wire import CpuShmIPCData, WireIPCData
-from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 
 logger = init_logger(__name__)
 
 # Re-export POSIX-SHM primitives so existing callers keep working.
-# The canonical home is :mod:`lmcache.v1.multiprocess.posix_shm`; new
+# The canonical home is :mod:`lmcache.v1.platform.posix_shm`; new
 # code (e.g. the MP non-GPU SHM transport) should import from there.
 __all__ = [
     "CpuShmTensorWrapper",
@@ -76,6 +77,7 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
     #: constant so external tooling / tests can introspect the binding
     #: without instantiating the wrapper.
     device_type: ClassVar[str] = "cpu"
+    wire_type: ClassVar[type[msgspec.Struct]] = CpuShmIPCData
 
     # POSIX shared-memory name (``/lmcache_...``) -- leading ``/`` is
     # required by ``shm_open(3)`` on both Linux and macOS.
@@ -162,7 +164,7 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
         )
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "CpuShmTensorWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "CpuShmTensorWrapper":
         """Restore a shared-memory descriptor without mapping the segment."""
         if not isinstance(data, CpuShmIPCData):
             raise ValueError("Expected CPU SHM IPC descriptor")
@@ -309,7 +311,7 @@ def migrate_to_shm_and_wrap(tensor: torch.Tensor) -> CpuShmTensorWrapper:
     register-time ``wrap_kv_caches`` loop wraps sequentially.
     """
     # First Party
-    from lmcache.v1.gpu_connector.kv_format.contiguity import (
+    from lmcache.v1.common.kv_format.contiguity import (
         attempt_permute_to_contiguous_view,
     )
 
