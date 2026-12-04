@@ -67,6 +67,17 @@ run_bench_round() {
     return 0
 }
 
+write_lmcache_pid() {
+    python3 - "$PID_FILE" "$1" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+_, _, remaining = path.read_text().partition("\n")
+path.write_text(sys.argv[2] + "\n" + remaining)
+PY
+}
+
 start_lmcache() {
     if [[ -n "${MP_TEST_LMCACHE_LAUNCH_SCRIPT:-}" ]]; then
         bash "$MP_TEST_LMCACHE_LAUNCH_SCRIPT" > "$LMCACHE_LOG" 2>&1 &
@@ -95,16 +106,7 @@ start_lmcache() {
             --port "$LMCACHE_PORT" --http-port "$LMCACHE_HTTP_PORT" \
             "${transfer_args[@]}" > "$LMCACHE_LOG" 2>&1 &
     fi
-    local new_pid=$!
-    python3 - "$PID_FILE" "$new_pid" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-lines = path.read_text().splitlines()
-lines[0] = sys.argv[2]
-path.write_text("\n".join(lines) + "\n")
-PY
+    write_lmcache_pid "$!"
 }
 
 wait_for_registrations() {
@@ -193,13 +195,19 @@ if ((ROUND1_WRITES <= 0)); then
     exit 1
 fi
 
-old_pid=$(sed -n '1p' "$PID_FILE")
-if [[ -z "$old_pid" ]]; then
-    echo "FAIL: no LMCache PID in $PID_FILE"
-    exit 1
+if [[ "${RR_SERVER_STOPPED:-0}" == "1" ]]; then
+    python3 "${COMMON_WORKLOAD_DIR}/../../stop-processes.py" \
+        --ports "$LMCACHE_PORT" "$LMCACHE_HTTP_PORT" || exit 1
+else
+    old_pid=$(sed -n '1p' "$PID_FILE") || exit 1
+    if [[ -z "$old_pid" ]]; then
+        echo "FAIL: no LMCache PID in $PID_FILE"
+        exit 1
+    fi
+    python3 "${COMMON_WORKLOAD_DIR}/../../stop-processes.py" "$old_pid" \
+        --ports "$LMCACHE_PORT" "$LMCACHE_HTTP_PORT" || exit 1
+    write_lmcache_pid "" || exit 1
 fi
-python3 "${COMMON_WORKLOAD_DIR}/../../stop-processes.py" "$old_pid" \
-    --ports "$LMCACHE_PORT" "$LMCACHE_HTTP_PORT" || exit 1
 
 # Allow default 10s heartbeats to time out on every adapter before recovery.
 sleep "${RR_OUTAGE_SECONDS:-30}"

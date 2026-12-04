@@ -58,7 +58,13 @@ if [[ "${FT_REUSE_SERVICES:-0}" != "1" ]]; then
     if [ -f "$PID_FILE" ]; then
         mapfile -t OLD_PIDS < "$PID_FILE"
     fi
-    if ! python3 "${SCRIPT_DIR}/../../stop-processes.py" "${OLD_PIDS[@]:0:2}" \
+    service_pids=()
+    for pid in "${OLD_PIDS[@]:0:2}"; do
+        if [[ -n "$pid" ]]; then
+            service_pids+=("$pid")
+        fi
+    done
+    if ! python3 "${SCRIPT_DIR}/../../stop-processes.py" "${service_pids[@]}" \
         --ports "$LMCACHE_PORT" 8080 "$VLLM_PORT"; then
         echo "FAIL: Previous LMCache + vLLM processes did not release their ports"
         exit 1
@@ -194,17 +200,29 @@ echo "LMCache server PID: $LMCACHE_PID"
 run_bench "Mid-flight kill" "ft_midflight.json" 1 &
 BENCH_PID=$!
 
-# Start the delay when inference is first observed, then check for active requests again.
-python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" <<'PYWAIT' || exit 1
+# Start the delay when inference is first observed and check again after shutdown.
+python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" \
+    "${SCRIPT_DIR}/../../stop-processes.py" "$PID_FILE" \
+    "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" <<'PYWAIT' || exit 1
 import os
-import signal
+from pathlib import Path
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
-port, bench_pid, lmcache_pid, delay = sys.argv[1:]
+port, bench_pid, lmcache_pid, delay, stop_script, pid_file, request_port, http_port = sys.argv[1:]
 url = f"http://localhost:{port}/metrics"
+
+
+def running_requests():
+    with urllib.request.urlopen(url, timeout=5) as response:
+        lines = response.read().decode().splitlines()
+    return sum(float(line.rsplit(" ", 1)[1]) for line in lines
+               if line.startswith("vllm:num_requests_running{"))
+
+
 deadline = time.monotonic() + 120
 delay_elapsed = False
 while time.monotonic() < deadline:
@@ -213,16 +231,11 @@ while time.monotonic() < deadline:
     except ProcessLookupError:
         raise SystemExit("Benchmark finished before fault injection")
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
-            lines = response.read().decode().splitlines()
-        running = sum(float(line.rsplit(" ", 1)[1]) for line in lines
-                      if line.startswith("vllm:num_requests_running{"))
+        running = running_requests()
     except (urllib.error.URLError, TimeoutError):
         running = 0
     if running > 0:
         if delay_elapsed:
-            os.kill(int(lmcache_pid), signal.SIGTERM)
-            print("Signaled LMCache while vLLM reported active requests", flush=True)
             break
         time.sleep(float(delay))
         delay_elapsed = True
@@ -231,10 +244,23 @@ while time.monotonic() < deadline:
     time.sleep(0.05)
 else:
     raise SystemExit("No active inference observed for fault injection")
+
+subprocess.run(
+    [sys.executable, stop_script, lmcache_pid, "--ports", request_port, http_port],
+    check=True,
+)
+path = Path(pid_file)
+_, _, remaining = path.read_text().partition("\n")
+path.write_text("\n" + remaining)
+
+try:
+    running = running_requests()
+except (urllib.error.URLError, TimeoutError) as error:
+    raise SystemExit(f"Could not check active requests after LMCache shutdown: {error}")
+if running <= 0:
+    raise SystemExit("No active benchmark request after LMCache released its ports")
+print("LMCache server stopped while vLLM still reported active requests", flush=True)
 PYWAIT
-python3 "${SCRIPT_DIR}/../../stop-processes.py" "$LMCACHE_PID" \
-    --ports "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" || exit 1
-echo "LMCache server stopped."
 
 # Wait for bench to finish
 echo "Waiting for bench to complete..."
