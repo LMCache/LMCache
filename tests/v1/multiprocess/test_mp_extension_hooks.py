@@ -41,6 +41,7 @@ import torch
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
 from lmcache.integration.vllm.vllm_multi_process_adapter import LMCacheMPWorkerAdapter
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
+from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -154,7 +155,7 @@ def test_register_builds_the_context_through_the_hook():
     module._ctx = MagicMock(default_chunk_size=256)
     module._lock = threading.Lock()
     module._cache_contexts = {}
-    kv_caches, infos = object(), [object()]
+    kv_caches, infos = object(), [EngineGroupInfo(engine_group_id=0)]
     engine_type = next(iter(mod.EngineType))
 
     with pytest.raises(_StopHere):
@@ -180,7 +181,7 @@ def test_default_cache_context_hook_applies_server_settings(monkeypatch):
     module._ctx = SimpleNamespace(
         default_chunk_size=128, separate_object_groups=True, full_sw_kv=True
     )
-    kv_caches, infos = object(), [object()]
+    kv_caches, infos = object(), [EngineGroupInfo(engine_group_id=0)]
     engine_type = next(iter(mod.EngineType))
 
     result = module._create_cache_context(
