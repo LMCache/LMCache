@@ -21,9 +21,9 @@ from lmcache.v1.common.memory_management import (
 from lmcache.v1.common.memory_management import MemoryFormat as MemoryFormat
 from lmcache.v1.common.memory_management import MemoryObj as MemoryObj
 from lmcache.v1.common.memory_management import MemoryObjMetadata as MemoryObjMetadata
+from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.platform import current_device_spec as current_device_spec  # noqa: F401
-from lmcache.v1.system_detection import NUMAMapping
 
 logger = init_logger(__name__)
 
