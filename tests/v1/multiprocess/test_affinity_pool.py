@@ -2,6 +2,7 @@
 """Tests for AffinityThreadPool."""
 
 # Standard
+from concurrent.futures import CancelledError
 import threading
 import time
 
@@ -10,6 +11,7 @@ import pytest
 
 # First Party
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+from lmcache.v1.multiprocess.deferred import Deferred
 
 
 def test_submit_returns_correct_result():
@@ -246,3 +248,93 @@ def test_shutdown_no_wait():
     pool.submit(lambda: time.sleep(0.5), affinity_key=0)
     # Should return immediately without waiting
     pool.shutdown(wait=False)
+
+
+def test_deferred_result_frees_the_worker_and_holds_its_key():
+    """Another key's task runs while the Deferred is pending; the same key's
+    next task waits for it, so tasks of one key never overlap."""
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    first = pool.submit(lambda: deferred, affinity_key=0)
+    same_key = pool.submit(lambda: 2, affinity_key=0)
+    other_key = pool.submit(lambda: 3, affinity_key=1)
+    assert other_key.result(timeout=5) == 3
+    assert not first.done()
+    assert not same_key.done()
+    deferred.set_result(1)
+    assert first.result(timeout=5) == 1
+    assert same_key.result(timeout=5) == 2
+    pool.shutdown()
+
+
+def test_deferred_future_completes_on_its_worker():
+    """Whoever completes the Deferred, the future's callbacks run on the
+    worker, like those of a task that returned a value."""
+    pool = AffinityThreadPool(max_workers=1, thread_name_prefix="held")
+    deferred: Deferred[int] = Deferred()
+    threads: list[str] = []
+    called = threading.Event()
+
+    def record(_future: object) -> None:
+        threads.append(threading.current_thread().name)
+        called.set()
+
+    pool.submit(lambda: deferred, affinity_key=0).add_done_callback(record)
+    # The worker is past the first task once it has run this one.
+    pool.submit(lambda: None, affinity_key=1).result(timeout=5)
+    deferred.set_result(1)
+    assert called.wait(5)
+    assert threads == ["held-0"]
+    pool.shutdown()
+
+
+def test_shutdown_fails_a_pending_deferred_and_the_tasks_behind_it():
+    pool = AffinityThreadPool(max_workers=1)
+    pending: Deferred[int] = Deferred()
+    first = pool.submit(lambda: pending, affinity_key=0)
+    behind = pool.submit(lambda: 2, affinity_key=0)
+    pool.shutdown()
+    for future in (first, behind):
+        with pytest.raises(RuntimeError, match="shut down"):
+            future.result(timeout=5)
+
+
+def test_deferred_exception_reaches_the_future():
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    future = pool.submit(lambda: deferred, affinity_key=0)
+    deferred.set_exception(ValueError("late failure"))
+    with pytest.raises(ValueError, match="late failure"):
+        future.result(timeout=5)
+    pool.shutdown()
+
+
+def test_cancelled_deferred_fails_the_future():
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    future = pool.submit(lambda: deferred, affinity_key=0)
+    deferred.cancel()
+    with pytest.raises(CancelledError):
+        future.result(timeout=5)
+    pool.shutdown()
+
+
+def test_a_waiting_task_that_defers_holds_the_key_again():
+    """The tasks behind it keep their order and wait for its Deferred too."""
+    pool = AffinityThreadPool(max_workers=1)
+    first: Deferred[int] = Deferred()
+    second: Deferred[int] = Deferred()
+    futures = [
+        pool.submit(lambda: first, affinity_key=0),
+        pool.submit(lambda: second, affinity_key=0),
+        pool.submit(lambda: 3, affinity_key=0),
+    ]
+    first.set_result(1)
+    assert futures[0].result(timeout=5) == 1
+    # The worker is past the resumed task once it has run this one.
+    pool.submit(lambda: None, affinity_key=1).result(timeout=5)
+    assert not futures[1].done()
+    assert not futures[2].done()
+    second.set_result(2)
+    assert [future.result(timeout=5) for future in futures] == [1, 2, 3]
+    pool.shutdown()

@@ -22,6 +22,7 @@ from lmcache.v1.mp_observability.otel_init import (
     grpc_metrics_enabled,
     register_metrics_source,
 )
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.request_handler import HandlerType
 from lmcache.v1.multiprocess.transport.grpc_impl.auth import AUTHENTICATION_ERROR
 from lmcache.v1.multiprocess.transport.grpc_impl.native_metrics import (
@@ -315,7 +316,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
 
     def _submit_affinity(
         self,
-        fn: Callable[..., None],
+        fn: Callable[..., Deferred[Any] | None],
         method: _NativeMethod,
         call_id: int,
         payload: bytes,
@@ -361,13 +362,18 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         call_id: int,
         payload: bytes,
         client_key: bytes | str,
-    ) -> None:
+    ) -> Deferred[Any] | None:
         """Decode, run and answer one call on a handler thread.
 
         Status codes follow the sync server: an undecodable request is
         INTERNAL, NotImplementedError is UNIMPLEMENTED, InvalidRequestError
         and a streaming handler's ValueError are INVALID_ARGUMENT, and other
-        exceptions are UNKNOWN. A stream is then sent by ``_forward``.
+        exceptions are UNKNOWN. A stream is then sent by _forward. A
+        Deferred is answered when it completes, with the same codes.
+
+        Returns:
+            The handler's Deferred if it returned one, so the affinity pool
+            holds the client's later calls until it completes; else None.
         """
         registered = method.registered
         front = self._front
@@ -376,11 +382,33 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         except DecodeError:
             logger.exception("Exception deserializing %s request", registered.operation)
             front.fail(call_id, _INTERNAL, "Exception deserializing request!")
-            return
+            return None
         try:
             # Only methods with a handler get a submitter.
             handler = cast(Callable[..., Any], registered.handler)
             result = handler(*registered.request_decoder(request))
+        except Exception as exc:
+            self._fail(method, call_id, exc)
+            return None
+        if isinstance(result, Deferred):
+            result.add_done_callback(
+                lambda done: self._answer(method, call_id, done.result)
+            )
+            return result
+        self._answer(method, call_id, lambda: result)
+        return None
+
+    def _answer(
+        self,
+        method: _NativeMethod,
+        call_id: int,
+        get_result: Callable[[], Any],
+    ) -> None:
+        """Send the handler's result, or the failure get_result raises."""
+        registered = method.registered
+        front = self._front
+        try:
+            result = get_result()
             if method.server_streaming:
                 if not isinstance(result, MessagingStream):
                     raise TypeError(
@@ -392,19 +420,22 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
                 result.close()
                 raise TypeError(f"{registered.operation} returned a stream")
             response = registered.response_encoder(result).SerializeToString()
-        except NotImplementedError as exc:
-            front.fail(call_id, _UNIMPLEMENTED, str(exc))
-            return
-        except ValueError as exc:
-            if isinstance(exc, InvalidRequestError) or method.server_streaming:
-                front.fail(call_id, _INVALID_ARGUMENT, str(exc))
-            else:
-                self._fail_application(registered, call_id, exc)
-            return
         except Exception as exc:
-            self._fail_application(registered, call_id, exc)
+            self._fail(method, call_id, exc)
             return
         front.respond(call_id, response)
+
+    def _fail(self, method: _NativeMethod, call_id: int, exc: Exception) -> None:
+        """Fail a call with the status code for exc (see _run)."""
+        registered = method.registered
+        if isinstance(exc, NotImplementedError):
+            self._front.fail(call_id, _UNIMPLEMENTED, str(exc))
+        elif isinstance(exc, InvalidRequestError) or (
+            isinstance(exc, ValueError) and method.server_streaming
+        ):
+            self._front.fail(call_id, _INVALID_ARGUMENT, str(exc))
+        else:
+            self._fail_application(registered, call_id, exc)
 
     def _fail_application(
         self, registered: GrpcRequestHandler, call_id: int, exc: Exception
