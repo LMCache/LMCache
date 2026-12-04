@@ -225,6 +225,7 @@ defaults to `http://localhost:8080`).
 | Condition | Behavior |
 |---|---|
 | `/v1/models` unreachable / errors | Print error to stderr, exit 1 (same as `kvcache`) |
+| `/v1/models` returns non-object JSON | Report the endpoint URL and expected JSON object on stderr, exit 1 before requesting `/health` or `/metrics` |
 | `/health` not reachable or non-200 | `Status: UNHEALTHY` (does not fail the command) |
 | `/metrics` unreachable, silent for 2 s, or a metric absent | Affected rows (`Running requests`, `cache_hits.*`) are `N/A` (best-effort; metrics are informational) |
 | A hit counter is 0 queries (no traffic yet) | That hit rate is `N/A`; token counts show `0` |
@@ -348,6 +349,7 @@ existing `lmcache/tools/mp_status_viewer/__main__.py`.
 |---|---|
 | Connection refused / timeout | Print error to stderr, exit 1 |
 | HTTP 503 (engine not initialized) | Print "Server unhealthy: engine not initialized", exit 1 |
+| `/status` returns non-object JSON | Report the endpoint URL and expected JSON object on stderr, exit 1 |
 | Missing fields in response | Display as `N/A` (Metrics default for `None` values) |
 | `/metrics` unreachable, silent for 2 s, truncated, unparsable, missing a hit counter, or reporting `NaN`/`Inf` | Affected `cache_hits` rows are `N/A`; exit code unchanged |
 
