@@ -29,7 +29,7 @@ lmcache_rust_supported() {
     done
 }
 
-if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
+if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && ! lmcache_rust_supported; then
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
 if ! lmcache_rust_supported; then
@@ -41,14 +41,19 @@ if ! lmcache_rust_supported; then
     fi
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
     export RUSTUP_TOOLCHAIN=stable
-    if ! lmcache_rust_supported; then
+    if ! lmcache_stable_rustc=$(rustup which --toolchain stable rustc 2>/dev/null) || ! (
+        RUSTC="$lmcache_stable_rustc"
+        lmcache_rust_supported
+    ); then
         rustup toolchain install stable --profile minimal || return 1
-        if ! lmcache_rust_supported; then
-            printf 'Cargo and the selected Rust compiler (%s) must both report version %s or newer\n' \
-                "${RUSTC-rustc}" "$lmcache_rust_minimum" >&2
-            return 1
-        fi
+        lmcache_stable_rustc=$(rustup which --toolchain stable rustc) || return 1
+    fi
+    export RUSTC="$lmcache_stable_rustc"
+    if ! lmcache_rust_supported; then
+        printf 'Cargo and the selected Rust compiler (%s) must both report version %s or newer\n' \
+            "$RUSTC" "$lmcache_rust_minimum" >&2
+        return 1
     fi
 fi
-unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version
+unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version lmcache_stable_rustc
 unset -f lmcache_rust_supported
