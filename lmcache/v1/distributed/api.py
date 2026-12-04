@@ -286,21 +286,7 @@ class ObjectKeyIdentity:
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
     def __hash__(self) -> int:
-        if _native_core is not None:
-            try:
-                native_key = _native_core.ObjectKey(
-                    self.chunk_hash,
-                    self.model_name,
-                    self.kv_rank,
-                    self.object_group_id,
-                    self.cache_salt,
-                    dict(self.tags),
-                )
-            except (OverflowError, TypeError, ValueError):
-                # Python identities can hold values outside the native range.
-                pass
-            else:
-                return hash(native_key)
+        # Use the same Python field semantics as equality, including subclasses.
         return hash(
             (
                 self.chunk_hash,
@@ -455,8 +441,8 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
             )
         return NotImplemented
 
-    def __hash__(self) -> int:
-        return hash(self._native_key)
+    # Native identities can compare equal to Python identities.
+    __hash__ = ObjectKeyIdentity.__hash__
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
