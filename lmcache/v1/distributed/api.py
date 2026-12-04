@@ -406,9 +406,9 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
         return freeze_dict(self._native_key.tags)
 
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, _NativeObjectKeyIdentity):
+        if type(other) is _NativeObjectKeyIdentity:
             return self._native_key == other.native_key
-        if isinstance(other, ObjectKeyIdentity):
+        if type(other) is ObjectKeyIdentity:
             return (
                 self.chunk_hash,
                 self.kv_rank,
@@ -540,17 +540,6 @@ class ObjectKey:
                 else identity.cache_salt,
                 tags=tags if tags is not None else identity.tags,
             )
-        if _native_core is not None and not isinstance(
-            identity, _NativeObjectKeyIdentity
-        ):
-            identity = _NativeObjectKeyIdentity(
-                identity.chunk_hash,
-                identity.kv_rank,
-                identity.model_name,
-                identity.object_group_id,
-                identity.cache_salt,
-                identity.tags,
-            )
         object.__setattr__(self, "identity", identity)
         object.__setattr__(
             self,
@@ -573,21 +562,7 @@ class ObjectKey:
         # A miss is the common first call, so avoid raising KeyError for it.
         value = self.__dict__.get(_OBJECT_KEY_HASH_ATTR)
         if value is None:
-            identity = self.identity
-            if _native_core is not None:
-                if not isinstance(identity, _NativeObjectKeyIdentity):
-                    identity = _NativeObjectKeyIdentity(
-                        identity.chunk_hash,
-                        identity.kv_rank,
-                        identity.model_name,
-                        identity.object_group_id,
-                        identity.cache_salt,
-                        identity.tags,
-                    )
-                    object.__setattr__(self, "identity", identity)
-                value = hash(identity.native_key)
-            else:
-                value = hash(identity)
+            value = hash(self.identity)
             self.__dict__[_OBJECT_KEY_HASH_ATTR] = value
         return value
 

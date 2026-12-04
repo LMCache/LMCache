@@ -270,10 +270,8 @@ impl ObjectKeyBatch {
         self.data.hashes.len()
     }
 
-    fn __getitem__(&self, mut index: isize) -> PyResult<ObjectKey> {
-        if index < 0 {
-            index += self.data.hashes.len() as isize;
-        }
+    fn __getitem__(&self, index: isize) -> PyResult<ObjectKey> {
+        // Python adjusts negative indices before calling the sequence slot.
         if index < 0 || index as usize >= self.data.hashes.len() {
             return Err(PyIndexError::new_err("key index out of range"));
         }
