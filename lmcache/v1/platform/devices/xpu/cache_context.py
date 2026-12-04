@@ -50,10 +50,6 @@ from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 
-# The staging-buffer layout is device-agnostic, so XPU reuses the CUDA
-# class rather than keeping a copy; layout fixes then land in one place.
-from lmcache.v1.platform.devices.cuda.cache_context import _TempGPUBuffer
-
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.common.group_view import EngineGroupInfo
@@ -135,6 +131,195 @@ class _XpuHostCallbackStream:
         """
         self.synchronize()
         callback(arg)
+
+
+class _TempXPUBuffer:
+    """Owns the XPU staging buffer for MP block-transfer batches.
+
+    One flat uint8 allocation laid out as (batch, object group, kernel
+    group), as on CUDA. DRAM and GDS L1 batches both stage through it,
+    and the shared ``gpu_ops`` helpers pick the tier per memory object.
+    Each object-group region is copied to or from its memory object as
+    one contiguous range, so it must keep the memory object's byte
+    format.
+    """
+
+    def __init__(
+        self,
+        kv_layer_groups_manager: KVLayerGroupsManager,
+        lmcache_tokens_per_chunk: int,
+        device: torch.device,
+        max_batch_size: int = 4,
+    ) -> None:
+        self._kv_groups_manager = kv_layer_groups_manager
+        self._lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
+        self._max_batch_size = max_batch_size
+
+        self._temp_buffer = torch.empty(
+            self._get_size_for_single_batch() * max_batch_size,
+            dtype=torch.uint8,
+            device=device,
+        )
+
+        # (batch_idx, kernel_group_idx) -> (byte offset, size in bytes)
+        self._offset_map_kernel_group_only: dict[tuple[int, int], tuple[int, int]] = {}
+
+        # (batch_idx, object_group_idx) -> (byte offset, size in bytes)
+        self._offset_map_object_group_only: dict[tuple[int, int], tuple[int, int]] = {}
+
+        offset = 0
+        for batch_idx in range(max_batch_size):
+            for object_group_idx in range(self._kv_groups_manager.num_object_groups):
+                object_group_start_offset = offset
+                object_group_size = 0
+                object_group = self._kv_groups_manager.object_groups[object_group_idx]
+                for kernel_group_idx in object_group.kernel_group_indices:
+                    size = self._get_size_for_kernel_group(kernel_group_idx)
+                    self._offset_map_kernel_group_only[
+                        (batch_idx, kernel_group_idx)
+                    ] = (offset, size)
+                    offset += size
+                    object_group_size += size
+
+                self._offset_map_object_group_only[(batch_idx, object_group_idx)] = (
+                    object_group_start_offset,
+                    object_group_size,
+                )
+
+        self._shape_cache_kernel_group: dict[int, tuple[torch.Size, torch.dtype]] = {}
+        for kernel_group_idx in range(self._kv_groups_manager.num_kernel_groups):
+            shape = self._get_shape_for_kernel_group(
+                self._lmcache_tokens_per_chunk, kernel_group_idx
+            )
+            group = self._kv_groups_manager.kernel_groups[kernel_group_idx]
+            self._shape_cache_kernel_group[kernel_group_idx] = (
+                shape,
+                group.dtype,
+            )
+
+    @property
+    def max_batch_size(self) -> int:
+        """Return the number of chunks that fit in the staging buffer."""
+        return self._max_batch_size
+
+    @property
+    def buffer(self) -> torch.Tensor:
+        """Return the flat staging tensor, for GDS cuFile registration."""
+        return self._temp_buffer
+
+    def get_temp_kernel_group_buffer(
+        self, batch_idx: int, kernel_group_idx: int
+    ) -> torch.Tensor:
+        """Return a typed staging view for a batch/kernel-group pair.
+
+        Args:
+            batch_idx: Index within the current transfer batch.
+            kernel_group_idx: Index of the kernel group.
+
+        Returns:
+            A view with the kernel group's shape and dtype.
+
+        Raises:
+            ValueError: If either index is out of range.
+        """
+        key = (batch_idx, kernel_group_idx)
+        if key not in self._offset_map_kernel_group_only:
+            raise ValueError(
+                f"Invalid batch_idx {batch_idx} or kernel_group_idx {kernel_group_idx}"
+            )
+
+        offset, size = self._offset_map_kernel_group_only[key]
+        shape, dtype = self._shape_cache_kernel_group[kernel_group_idx]
+        return self._temp_buffer[offset : offset + size].view(dtype).view(shape)
+
+    def get_temp_object_group_buffer(
+        self, batch_idx: int, object_group_idx: int
+    ) -> torch.Tensor:
+        """Return a flat ``uint8`` staging view for a batch/object-group pair.
+
+        Args:
+            batch_idx: Index within the current transfer batch.
+            object_group_idx: Index of the object group.
+
+        Returns:
+            A flat view covering the object's staging region.
+
+        Raises:
+            ValueError: If either index is out of range.
+        """
+        key = (batch_idx, object_group_idx)
+        if key not in self._offset_map_object_group_only:
+            raise ValueError(
+                f"Invalid batch_idx {batch_idx} or object_group_idx {object_group_idx}"
+            )
+
+        offset, size = self._offset_map_object_group_only[key]
+        return self._temp_buffer[offset : offset + size]
+
+    def get_kernel_group_shape_dtype(
+        self,
+        num_tokens: int,
+        kernel_group_idx: int,
+    ) -> tuple[torch.Size, torch.dtype]:
+        """Return ``(shape, dtype)`` for a kernel group and token count."""
+        _, dtype = self._shape_cache_kernel_group[kernel_group_idx]
+        shape = self._get_shape_for_kernel_group(num_tokens, kernel_group_idx)
+        return shape, dtype
+
+    def get_cache_size_per_token(self) -> int:
+        """Return total cache bytes per logical token across all groups."""
+        return self._get_size_for_single_batch() // self._lmcache_tokens_per_chunk
+
+    def _get_shape_for_kernel_group(
+        self,
+        num_tokens: int,
+        kernel_group_idx: int,
+    ) -> torch.Size:
+        """Return the staging shape for a kernel group and token count.
+
+        Raises:
+            ValueError: If ``num_tokens`` is not a whole number of LMCache
+                chunks.
+        """
+        if num_tokens % self._lmcache_tokens_per_chunk != 0:
+            raise ValueError(
+                f"num_tokens ({num_tokens}) must be a multiple of "
+                f"lmcache_tokens_per_chunk ({self._lmcache_tokens_per_chunk})"
+            )
+
+        group = self._kv_groups_manager.kernel_groups[kernel_group_idx]
+        sd = group.shape_desc
+        num_chunks = num_tokens // self._lmcache_tokens_per_chunk
+        num_slots = (
+            self._kv_groups_manager.get_slots_per_chunk_in_sw(kernel_group_idx)
+            * num_chunks
+        )
+        return torch.Size(
+            (sd.kv_size, group.num_layers, num_slots, group.hidden_dim_size)
+        )
+
+    def _get_size_for_kernel_group(self, kernel_group_idx: int) -> int:
+        """Return one kernel group's staging size in bytes, for one chunk."""
+        shape = self._get_shape_for_kernel_group(
+            self._lmcache_tokens_per_chunk, kernel_group_idx
+        )
+        group = self._kv_groups_manager.kernel_groups[kernel_group_idx]
+        return shape.numel() * group.dtype.itemsize
+
+    def _get_size_for_object_group(self, object_group_idx: int) -> int:
+        """Return one object group's staging size in bytes, for one chunk."""
+        object_group = self._kv_groups_manager.object_groups[object_group_idx]
+        return sum(
+            self._get_size_for_kernel_group(kernel_group_idx)
+            for kernel_group_idx in object_group.kernel_group_indices
+        )
+
+    def _get_size_for_single_batch(self) -> int:
+        """Return the staging size in bytes for a single chunk."""
+        return sum(
+            self._get_size_for_object_group(object_group_idx)
+            for object_group_idx in range(self._kv_groups_manager.num_object_groups)
+        )
 
 
 class XPUCacheContext(BaseCacheContext):
@@ -262,7 +447,7 @@ class XPUCacheContext(BaseCacheContext):
             self.group_kv_pointers_.append(list_to_xpu_tensor(ptrs, self.device_))
 
         # Temporary device buffer for transfers: a single flat uint8 buffer.
-        self._temp_buffer = _TempGPUBuffer(
+        self._temp_buffer = _TempXPUBuffer(
             kv_layer_groups_manager=self.kv_layer_groups_manager_,
             lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
             device=self.device_,
