@@ -21,6 +21,7 @@ from lmcache.v1.common.group_view import (
     get_engine_group_indices,
     num_engine_groups,
 )
+from lmcache.v1.common.kv_format.types import LayoutHints
 import lmcache.lmcache_native as lmcache_native
 
 # Test doubles for the vLLM KV cache spec classes. Unit tests must run
@@ -102,6 +103,27 @@ def _same_shape_caches(names: list[str]) -> dict[str, torch.Tensor]:
 def _mla_caches(names: list[str]) -> dict[str, torch.Tensor]:
     """Key-only rank-3 caches (num_blocks, block_size, head_size), MLA layout."""
     return {n: torch.randn(32, 16, 128, dtype=torch.bfloat16) for n in names}
+
+
+@pytest.mark.parametrize(
+    ("hint", "pool_shape", "layer_axis"),
+    [
+        ({"kv_layout": "HND"}, (2, 4, 8, 32, 64), 0),
+        ({"kv_layout": "BLHNC"}, (4, 2, 8, 32, 64), 1),
+    ],
+)
+def test_conversion_rejects_heads_first_kv_pairs(
+    hint: LayoutHints, pool_shape: tuple[int, ...], layer_axis: int
+) -> None:
+    """Reject heads-first K/V pairs before creating registration groups."""
+    keys = torch.zeros(pool_shape).unbind(layer_axis)
+    values = torch.zeros(pool_shape).unbind(layer_axis)
+    kv_caches = {
+        f"layer.{i}": (key, value)
+        for i, (key, value) in enumerate(zip(keys, values, strict=True))
+    }
+    with pytest.raises(ValueError, match=rf"{hint['kv_layout']}.*per-layer \(K, V\)"):
+        create_engine_group_infos_from_vllm(None, kv_caches, layout_hints=hint)
 
 
 def test_conversion_defaults_to_single_group_without_config():
