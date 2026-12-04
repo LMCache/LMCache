@@ -18,8 +18,6 @@ import zmq
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.utils import EngineType
-from lmcache.v1.client.transport.errors import MPRequestError
 from lmcache.v1.client.transport.zmq_impl.mq_client import (
     CONNECT_TIMEOUT_MS,
     RECONNECT_IVL_MAX_MS,
@@ -29,6 +27,7 @@ from lmcache.v1.client.transport.zmq_impl.mq_client import (
 )
 from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
+    EngineType,
     IPCCacheServerKey,
 )
 from lmcache.v1.distributed.api import get_request_tags
@@ -42,6 +41,7 @@ from lmcache.v1.multiprocess.transport.zmq_impl.server import (
     add_handler_helper,
     build_zmq_request_server,
 )
+from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 
 # Test helpers
@@ -421,6 +421,9 @@ def test_mq_register_kv_cache():
             EngineType.VLLM,
             {"vllm_block_size": 16},
             [],
+            None,
+            256,
+            None,
         ],
         expected_response=None,
         num_requests=1,
@@ -444,7 +447,7 @@ def test_mq_unregister_kv_cache():
     # Run test with UNREGISTER_KV_CACHE request
     helper.run_test(
         operation="unregister_kv_cache",
-        payloads=[gpu_id],
+        payloads=[gpu_id, None],
         expected_response=None,
         num_requests=1,
     )
@@ -467,7 +470,7 @@ def test_mq_unregister_kv_cache_multiple_clients():
     # Run test with multiple clients
     helper.run_test(
         operation="unregister_kv_cache",
-        payloads=[gpu_id],
+        payloads=[gpu_id, None],
         expected_response=None,
         num_requests=3,
         num_clients=2,

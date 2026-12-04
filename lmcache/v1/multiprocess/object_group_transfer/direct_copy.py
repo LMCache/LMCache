@@ -10,10 +10,10 @@ from typing import Any, Sequence
 
 # First Party
 from lmcache import device_ops
-from lmcache.logging import init_logger
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.planning import resolve_chunk_range
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -79,12 +79,6 @@ def direct_transfer_supported(
         True when the direct copy path can serve these objects.
     """
     if not block_ids_host:
-        return False
-    if any(isinstance(mo, GDSMemoryObject) for mo in memory_objs):
-        logger.debug(
-            "Object group %d has GDS-backed objects; using the kernel path",
-            object_group_id,
-        )
         return False
 
     object_group = cache_context.kv_layer_groups_manager.object_groups[object_group_id]
