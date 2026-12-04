@@ -65,6 +65,22 @@ def test_structural_roundtrip_preserves_identity(codec: ModuleType) -> None:
     assert hash(recovered) == hash(key)
 
 
+def test_large_python_identity_fields_roundtrip() -> None:
+    key = ObjectKey(b"chunk", "model", kv_rank=-(1 << 63) - 1, object_group_id=1 << 63)
+    assert key.kv_rank == -(1 << 63) - 1
+    assert key.object_group_id == 1 << 63
+    recovered = pickle.loads(pickle.dumps(key))
+    assert recovered == key
+    assert {key: "cached"}[recovered] == "cached"
+
+
+def test_pickled_identity_with_tags_preserves_matching_fields() -> None:
+    identity = ObjectKeyIdentity(b"chunk", 7, "model", tags={"tenant": "a"})
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert recovered == identity
+    assert {identity: "cached"}[recovered] == "cached"
+
+
 def test_existing_field_validation_is_preserved() -> None:
     with pytest.raises(ValueError, match="object_group_id"):
         ObjectKey(b"chunk", "model", 0, object_group_id=-1)

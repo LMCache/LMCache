@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -10,8 +11,8 @@ use std::sync::Arc;
 #[derive(PartialEq, Eq, Hash)]
 struct KeyContext {
     model_name: String,
-    kv_rank: i64,
-    object_group_id: i64,
+    kv_rank: BigInt,
+    object_group_id: BigInt,
     cache_salt: String,
     tags: BTreeMap<String, String>,
 }
@@ -21,12 +22,12 @@ impl KeyContext {
         if self.model_name.contains('@') {
             return Err(PyValueError::new_err("model_name must not contain '@'"));
         }
-        if self.object_group_id < 0 {
+        if self.object_group_id.sign() == Sign::Minus {
             return Err(PyValueError::new_err("object_group_id must be >= 0"));
         }
         if self.cache_salt.contains(['@', '/', '\\', '\0']) {
             return Err(PyValueError::new_err(
-                "cache_salt contains a reserved character",
+                "cache_salt must not contain '@', '/', '\\' or NUL",
             ));
         }
         if self.cache_salt.chars().count() > 128 {
@@ -72,7 +73,7 @@ impl KeyBatchData {
     }
 }
 
-#[pyclass(frozen, module = "lmcache_rust_core")]
+#[pyclass(frozen, module = "lmcache.lmcache_rust_core")]
 #[derive(Clone)]
 pub(super) struct ObjectKey {
     data: Arc<KeyBatchData>,
@@ -97,12 +98,12 @@ impl Hash for ObjectKey {
 #[pymethods]
 impl ObjectKey {
     #[new]
-    #[pyo3(signature = (chunk_hash, model_name, kv_rank, object_group_id=0, cache_salt=String::new(), tags=None))]
+    #[pyo3(signature = (chunk_hash, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=String::new(), tags=None))]
     fn new(
         chunk_hash: Vec<u8>,
         model_name: String,
-        kv_rank: i64,
-        object_group_id: i64,
+        kv_rank: BigInt,
+        object_group_id: BigInt,
         cache_salt: String,
         tags: Option<BTreeMap<String, String>>,
     ) -> PyResult<Self> {
@@ -132,13 +133,13 @@ impl ObjectKey {
     }
 
     #[getter]
-    fn kv_rank(&self) -> i64 {
-        self.data.context.kv_rank
+    fn kv_rank(&self) -> BigInt {
+        self.data.context.kv_rank.clone()
     }
 
     #[getter]
-    fn object_group_id(&self) -> i64 {
-        self.data.context.object_group_id
+    fn object_group_id(&self) -> BigInt {
+        self.data.context.object_group_id.clone()
     }
 
     #[getter]
@@ -160,7 +161,7 @@ impl ObjectKey {
     }
 }
 
-#[pyclass(frozen, sequence, module = "lmcache_rust_core")]
+#[pyclass(frozen, sequence, module = "lmcache.lmcache_rust_core")]
 pub(super) struct ObjectKeyBatch {
     data: Arc<KeyBatchData>,
 }
@@ -168,23 +169,26 @@ pub(super) struct ObjectKeyBatch {
 #[pymethods]
 impl ObjectKeyBatch {
     #[new]
-    #[pyo3(signature = (packed_hashes, hash_size, model_name, kv_rank, object_group_id=0, cache_salt=String::new(), tags=None))]
+    #[pyo3(signature = (packed_hashes, hash_size, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=String::new(), tags=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         packed_hashes: &[u8],
         hash_size: usize,
         model_name: String,
-        kv_rank: i64,
-        object_group_id: i64,
+        kv_rank: BigInt,
+        object_group_id: BigInt,
         cache_salt: String,
         tags: Option<BTreeMap<String, String>>,
     ) -> PyResult<Self> {
-        if hash_size == 0 || packed_hashes.len() % hash_size != 0 {
-            return Err(PyValueError::new_err(
-                "packed_hashes must contain whole, nonzero-width hashes",
-            ));
-        }
+        let count = match packed_hashes.len().checked_div(hash_size) {
+            Some(count) if count * hash_size == packed_hashes.len() => count,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "packed_hashes must contain whole, nonzero-width hashes",
+                ));
+            }
+        };
         let context = KeyContext {
             model_name,
             kv_rank,
@@ -193,7 +197,6 @@ impl ObjectKeyBatch {
             tags: tags.unwrap_or_default(),
         };
         context.validate()?;
-        let count = packed_hashes.len() / hash_size;
         let packed = packed_hashes.to_vec();
         let data = py.allow_threads(move || KeyBatchData::new(context, packed, hash_size, count));
         Ok(Self {

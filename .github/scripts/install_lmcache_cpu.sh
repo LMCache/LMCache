@@ -22,6 +22,7 @@ export NO_GPU_EXT=1
 export SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-0.0.0.dev0}"
 
 ${PIP_BIN} install --upgrade pip
+. tools/ensure_rust.sh
 ${PIP_BIN} install -r requirements/build.txt
 if [[ -n "${LMCACHE_SERVER_VENV:-}" ]]; then
   ${PIP_BIN} install build -r requirements/client.txt

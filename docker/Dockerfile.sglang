@@ -47,6 +47,7 @@ RUN --mount=type=bind,source=.,target=/mnt/lmcache-source,readonly \
         > /tmp/sglang-constraints.txt; \
     cp -a /mnt/lmcache-source /tmp/lmcache-source; \
     cd /tmp/lmcache-source; \
+    . tools/ensure_rust.sh; \
     python3 -m pip install --no-cache-dir -c /tmp/sglang-constraints.txt -r requirements/build.txt; \
     python3 -m pip install --no-cache-dir --no-build-isolation -c /tmp/sglang-constraints.txt .; \
     # `python3 -c` puts the working directory first on sys.path, so checking from

@@ -95,11 +95,24 @@ class _EggInfoWithNixlConnector(_egg_info):
 if __name__ == "__main__":
     policy = BuildPolicy()
     profile = policy.resolve_profile()
-    if os.environ.get("LMCACHE_CLIENT_BUILD") == "1":
+    client_build = os.environ.get("LMCACHE_CLIENT_BUILD") == "1"
+    if client_build:
         ext_modules, cmdclass = policy.collect_client_extensions(profile)
         req_file = None
     else:
         ext_modules, cmdclass, req_file = policy.collect_extensions(profile)
+    rust_options = {}
+    if ext_modules and not client_build:
+        # Third Party
+        from setuptools_rust import RustExtension
+
+        rust_options["rust_extensions"] = [
+            RustExtension(
+                "lmcache.lmcache_rust_core",
+                path="rust/core/Cargo.toml",
+                cargo_manifest_args=["--locked"],
+            )
+        ]
     cmdclass["build_py"] = _BuildPyWithGrpcStubs
     cmdclass["egg_info"] = _EggInfoWithNixlConnector
 
@@ -130,4 +143,5 @@ if __name__ == "__main__":
         include_package_data=True,
         install_requires=install_requires,
         extras_require=extras_require,
+        **rust_options,
     )

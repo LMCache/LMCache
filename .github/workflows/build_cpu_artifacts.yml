@@ -15,6 +15,8 @@ on:
             - 'pyproject.toml'
             - 'MANIFEST.in'
             - 'csrc/**'
+            - 'rust/core/**'
+            - 'tools/ensure_rust.sh'
             - 'requirements/common.txt'
             - 'requirements/build.txt'
             - 'lmcache/__init__.py'
@@ -67,11 +69,12 @@ jobs:
               run: |
                 rm -rf dist/
 
-            - name: Build CPU-only wheel (common C++ extensions, no GPU backend)
+            - name: Build CPU-only wheel (common native extensions, no GPU backend)
               # --skip-dependency-check: the pre-installed CPU torch may not
               # match pyproject.toml's exact build-system pin, but is ABI-
               # compatible for compiling CppExtensions.
               run: |
+                . tools/ensure_rust.sh
                 # Exercise packaging from a checkout where the frontend has been imported.
                 python -m compileall -q lmcache/lmcache_frontend
                 NO_GPU_EXT=1 python -m build --wheel --no-isolation \
@@ -84,10 +87,10 @@ jobs:
                   echo "::error::frontend bytecode included in the wheel"
                   exit 1
                 fi
-                # Required: common C++ extensions.
-                for mod in lmcache_native lmcache_redis lmcache_fs; do
+                # Required: common native extensions.
+                for mod in lmcache_native lmcache_redis lmcache_fs lmcache_rust_core; do
                   if ! unzip -l dist/lmcache-*.whl | grep -qE "lmcache/${mod}\..*\.so"; then
-                    echo "::error::missing common C++ extension: ${mod}"
+                    echo "::error::missing common native extension: ${mod}"
                     exit 1
                   fi
                 done
@@ -116,6 +119,12 @@ jobs:
                 "
                 python -c "import lmcache.lmcache_redis"
                 python -c "import lmcache.lmcache_fs"
+                python -c "
+                from lmcache.lmcache_rust_core import ObjectKey as RustKey
+                from lmcache.v1.distributed.api import ObjectKey
+                key = ObjectKey(b'chunk', 'model', 0)
+                assert hash(key) == hash(RustKey(b'chunk', 'model', 0))
+                "
                 # On CPU, lmcache.device_ops is the resolved torch baseline.
                 python -c "
                 import lmcache

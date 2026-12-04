@@ -2,8 +2,6 @@
 """
 Defines the data structures that will be used by the
 distributed storage manager public functions
-
-Could be implemented by native code in the future
 """
 
 # Standard
@@ -11,11 +9,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
-import os
-
-if os.environ.get("LMCACHE_USE_NATIVE_KEYS") == "1":
-    # Third Party
-    import lmcache_rust_core as _native_core
 
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
@@ -28,8 +21,16 @@ if TYPE_CHECKING:
     from lmcache.lmcache_native import Bitmap
     from lmcache.v1.common.custom_types import IPCCacheServerKey
 
+try:
+    # First Party
+    import lmcache.lmcache_rust_core as _native_core
+except ModuleNotFoundError as exc:
+    if exc.name != "lmcache.lmcache_rust_core":
+        raise
+    # The CLI and source-only distributions have no native extensions.
+    _native_core = None
+
 logger = init_logger(__name__)
-_USE_NATIVE_KEYS = os.environ.get("LMCACHE_USE_NATIVE_KEYS") == "1"
 
 _OBJECT_KEY_HASH_ATTR = "_hash_value"
 """Instance attribute holding an ``ObjectKey``'s hash once computed."""
@@ -237,6 +238,19 @@ def get_request_tags(
     return freeze_dict(tags, sort_keys=True)
 
 
+def require_native_object_keys() -> None:
+    """Require the Rust key extension before starting a cache server.
+
+    Raises:
+        RuntimeError: The active installation has no Rust key extension.
+    """
+    if _native_core is None:
+        raise RuntimeError(
+            "The LMCache cache server requires lmcache.lmcache_rust_core. "
+            "Install the full LMCache package with native extensions."
+        )
+
+
 def _get_object_identity_tags(
     request_configs: Mapping[str, object] | None,
     chunk_size: int | None,
@@ -271,6 +285,17 @@ class ObjectKeyIdentity:
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        # Rebuild the immutable tags through the normal constructor.
+        return ObjectKeyIdentity, (
+            self.chunk_hash,
+            self.kv_rank,
+            self.model_name,
+            self.object_group_id,
+            self.cache_salt,
+            dict(self.tags),
+        )
+
 
 class _NativeObjectKeyIdentity(ObjectKeyIdentity):
     _native_key: "_native_core.ObjectKey"
@@ -284,6 +309,8 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
         cache_salt: str = "",
         tags: Mapping[str, str] | None = None,
     ) -> None:
+        if tags is not None:
+            validate_identity_tags(tags)
         object.__setattr__(
             self,
             "_native_key",
@@ -353,16 +380,6 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
         return NotImplemented
 
     __hash__ = ObjectKeyIdentity.__hash__
-
-    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
-        return ObjectKeyIdentity, (
-            self.chunk_hash,
-            self.kv_rank,
-            self.model_name,
-            self.object_group_id,
-            self.cache_salt,
-            dict(self.tags),
-        )
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
@@ -437,7 +454,9 @@ class ObjectKey:
             if chunk_hash is None or model_name is None or kv_rank is None:
                 raise TypeError("chunk_hash, model_name and kv_rank are required")
             identity_type = (
-                _NativeObjectKeyIdentity if _USE_NATIVE_KEYS else ObjectKeyIdentity
+                _NativeObjectKeyIdentity
+                if _native_core is not None
+                else ObjectKeyIdentity
             )
             identity = identity_type(
                 chunk_hash=chunk_hash,
@@ -474,7 +493,9 @@ class ObjectKey:
                 else identity.cache_salt,
                 tags=tags if tags is not None else identity.tags,
             )
-        if _USE_NATIVE_KEYS and not isinstance(identity, _NativeObjectKeyIdentity):
+        if _native_core is not None and not isinstance(
+            identity, _NativeObjectKeyIdentity
+        ):
             identity = _NativeObjectKeyIdentity(
                 identity.chunk_hash,
                 identity.kv_rank,
@@ -491,10 +512,10 @@ class ObjectKey:
         )
 
     def __hash__(self) -> int:
-        """Hash the identity once using the selected key backend.
+        """Hash the identity once.
 
         Returns:
-            The backend's identity hash; ``extra_attributes`` never contributes.
+            The identity hash; ``extra_attributes`` never contributes.
 
         Note:
             The value is kept as a non-field instance attribute, so it stays
@@ -506,7 +527,7 @@ class ObjectKey:
         value = self.__dict__.get(_OBJECT_KEY_HASH_ATTR)
         if value is None:
             identity = self.identity
-            if _USE_NATIVE_KEYS:
+            if _native_core is not None:
                 if not isinstance(identity, _NativeObjectKeyIdentity):
                     identity = _NativeObjectKeyIdentity(
                         identity.chunk_hash,
@@ -1042,7 +1063,7 @@ def _make_object_keys(
     extra_attributes: dict[str, object],
 ) -> list[ObjectKey]:
     if (
-        _USE_NATIVE_KEYS
+        _native_core is not None
         and chunk_hashes
         and len(chunk_hashes[0]) > 0
         and all(len(h) == len(chunk_hashes[0]) for h in chunk_hashes)
