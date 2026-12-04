@@ -423,6 +423,7 @@ def test_mq_register_kv_cache():
             [],
             None,
             256,
+            None,
         ],
         expected_response=None,
         num_requests=1,
@@ -446,7 +447,7 @@ def test_mq_unregister_kv_cache():
     # Run test with UNREGISTER_KV_CACHE request
     helper.run_test(
         operation="unregister_kv_cache",
-        payloads=[gpu_id],
+        payloads=[gpu_id, None],
         expected_response=None,
         num_requests=1,
     )
@@ -469,7 +470,7 @@ def test_mq_unregister_kv_cache_multiple_clients():
     # Run test with multiple clients
     helper.run_test(
         operation="unregister_kv_cache",
-        payloads=[gpu_id],
+        payloads=[gpu_id, None],
         expected_response=None,
         num_requests=3,
         num_clients=2,

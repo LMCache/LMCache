@@ -78,7 +78,7 @@ message SDKStoreResponse {
 
 service QStoreService {
   rpc RegisterQCache(RegisterQCacheRequest) returns (RegisterQCacheResponse);
-  rpc UnregisterQCache(UnregisterKvCacheRequest)
+  rpc UnregisterQCache(UnregisterQCacheRequest)
       returns (UnregisterKvCacheResponse);
   rpc StoreQ(StoreRequest) returns (StoreResponse);
   rpc ReportQRingState(ReportQRingStateRequest)

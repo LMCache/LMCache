@@ -12,6 +12,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    L1_ONLY_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -429,6 +430,7 @@ class MPCacheServerContext:
         self._requires_global_chunk_size = requires_global_chunk_size
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
+        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
 
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
@@ -449,6 +451,16 @@ class MPCacheServerContext:
         """
         self._session_manager.close()
         self._storage_manager.close()
+
+    @property
+    def stores_unfull_chunks(self) -> bool:
+        """Whether a STORE also writes the key's unfull chunk (its tail).
+
+        False under the ``skip_l1`` store policy: there L1 is only a write
+        buffer that the L2 store empties, and tails never go to L2, so nothing
+        would free them. The full chunks of the same STORE are still written.
+        """
+        return self._stores_unfull_chunks
 
     @property
     def default_chunk_size(self) -> int:
@@ -609,7 +621,8 @@ class MPCacheServerContext:
 
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
-            key is tagged with the registration's effective full chunk size.
+            key is tagged with the registration's effective full chunk size
+            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -623,7 +636,7 @@ class MPCacheServerContext:
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.set_tokens(key.token_bytes)
         unfull_hash = TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))
-        return [
+        unfull_keys = [
             group_keys[0]
             for group_keys in ipc_key_to_object_keys(
                 key,
@@ -635,6 +648,11 @@ class MPCacheServerContext:
                 chunk_size,
             )
         ]
+        # Lookups read tails from L1 only, so an L2 copy is never read
+        # (#6747). Each key owns its extra_attributes copy.
+        for unfull_key in unfull_keys:
+            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+        return unfull_keys
 
     @staticmethod
     def _compute_shm_pool_info(
