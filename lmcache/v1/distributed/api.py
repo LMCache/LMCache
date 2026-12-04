@@ -285,6 +285,33 @@ class ObjectKeyIdentity:
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
+    def __hash__(self) -> int:
+        if _native_core is not None:
+            try:
+                native_key = _native_core.ObjectKey(
+                    self.chunk_hash,
+                    self.model_name,
+                    self.kv_rank,
+                    self.object_group_id,
+                    self.cache_salt,
+                    dict(self.tags),
+                )
+            except (OverflowError, TypeError, ValueError):
+                # Python identities can hold values outside the native range.
+                pass
+            else:
+                return hash(native_key)
+        return hash(
+            (
+                self.chunk_hash,
+                self.kv_rank,
+                self.model_name,
+                self.object_group_id,
+                self.cache_salt,
+                self.tags,
+            )
+        )
+
     def __reduce_ex__(self, protocol: int) -> str | tuple[object, ...]:
         reduction = super().__reduce_ex__(protocol)
         if type(self).__setstate__ is not ObjectKeyIdentity.__setstate__:
@@ -311,6 +338,8 @@ class ObjectKeyIdentity:
     ) -> None:
         if isinstance(self, _NativeObjectKeyIdentity):
             raise FrozenInstanceError("cannot restore state on a native object key identity")
+        if hasattr(self, "chunk_hash"):
+            raise FrozenInstanceError("cannot restore state on an initialized object key identity")
         if isinstance(state, tuple):
             attrs, slots = state
         else:
@@ -426,7 +455,8 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
             )
         return NotImplemented
 
-    __hash__ = ObjectKeyIdentity.__hash__
+    def __hash__(self) -> int:
+        return hash(self._native_key)
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
