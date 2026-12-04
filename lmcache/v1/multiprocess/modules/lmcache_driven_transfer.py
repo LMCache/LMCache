@@ -2,6 +2,7 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Sequence
 import threading
@@ -41,6 +42,7 @@ from lmcache.v1.multiprocess.native_completion import (
     submit_callback_to_stream,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
@@ -657,6 +659,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             engine_group_infos=engine_group_infos,
             chunk_size=chunk_size,
         )
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
+            build_dma_contexts(
+                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+            )
+            rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
         event_backend = get_event_ipc_backend(cache_context.device)
@@ -1146,6 +1154,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         a subclass can use it to look up per-instance data that its worker
         sent before registering. Overrides using the base context transfer
         implementation must pass ``object_group_transfer`` at construction.
+        The caller builds the DMA contexts of whatever this returns.
 
         Args:
             kv_caches: Wrapped engine KV cache tensors.

@@ -61,6 +61,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
 CHUNK_SIZE = 16
@@ -436,7 +437,9 @@ def test_unfull_chunk_round_trip_carries_the_window_lead_block(
             multi_layer_block_kv_transfer=torch_ops.multi_layer_block_kv_transfer
         ),
     )
-    stub = _StubCacheContext(windows=(CHUNK_SIZE, 8))
+    stub = attach_dma_contexts(
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+    )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
     key = _unfull_keys(TokenHasher(chunk_size=CHUNK_SIZE), list(range(9)), 9)[0]
@@ -976,6 +979,8 @@ class _StubCacheContext:
 
     lmcache_tokens_per_chunk = CHUNK_SIZE
     device = torch.device("cpu")
+    stream = object()
+    max_batch_size = 1
 
     def __init__(self, windows: tuple[int, ...]) -> None:
         self.windows = windows
