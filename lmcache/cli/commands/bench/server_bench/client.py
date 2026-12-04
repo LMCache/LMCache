@@ -327,6 +327,11 @@ class ServerBenchClient:
     def lookup(self, request: RequestContext) -> LookupResult:
         """Run LOOKUP and wait for its hit count.
 
+        The server completes an L2 -> L1 prefetch asynchronously, so this
+        polls for that prefetch (up to the poll deadline) before reporting.
+        An expired poll returns a result with ``error="timeout"`` instead
+        of a full miss.
+
         Args:
             request: Request to look up.
 
@@ -360,8 +365,19 @@ class ServerBenchClient:
             )
 
         hit_tokens = _poll_prefetch_status(req_client, lookup_key.request_id)
-        hit_chunks = 0 if hit_tokens is None else hit_tokens // self._chunk_size
         latency_ms = (time.monotonic() - started_at) * 1000
+        if hit_tokens is None:
+            self._log(
+                "  [seq %d/%s] LOOKUP timeout waiting for the prefetch (%.1f ms)"
+                % (request.sequence_id, request.request_kind, latency_ms)
+            )
+            return LookupResult(
+                hit_chunks=0,
+                total_chunks=request.total_chunks,
+                latency_ms=latency_ms,
+                error="timeout",
+            )
+        hit_chunks = hit_tokens // self._chunk_size
         self._log(
             "  [seq %d/%s] LOOKUP: %d/%d chunks hit (%.1f ms)"
             % (

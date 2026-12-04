@@ -1068,6 +1068,11 @@ The full RPC path exercised is::
      → QUERY_PREFETCH_STATUS → RETRIEVE → STORE
      → END_SESSION
 
+``LOOKUP`` polls the server-side prefetch until it lands (up to 30 s) before
+it reports a hit count. A prefetch still running when the poll budget expires
+is reported as ``LOOKUP timeout waiting for the prefetch`` with an error, and
+is not counted as a miss.
+
 Both transfer modes verify local buffers. In ``lmcache_driven`` mode, ``--url``
 also enables server checksum comparisons before STORE and after RETRIEVE,
 reported separately. HTTP failures or mismatches fail this check. An empty

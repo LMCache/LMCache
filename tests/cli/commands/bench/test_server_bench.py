@@ -29,11 +29,11 @@ import zmq
 # First Party
 from lmcache.cli.commands.bench import BenchCommand
 from lmcache.cli.commands.bench.server_bench import client as client_module
+from lmcache.cli.commands.bench.server_bench import helpers as helpers_module
 from lmcache.cli.commands.bench.server_bench.buffers import KVCacheBuffers
 from lmcache.cli.commands.bench.server_bench.helpers import (
     _build_token_ids,
     _make_key,
-    _poll_prefetch_status,
     _query_checksum,
     _send_lookup,
 )
@@ -795,31 +795,30 @@ class TestAllocateKVCache:
 
 
 # ------------------------------------------------------------------ #
-#  _send_lookup / _poll_prefetch_status (protocol regression)          #
+#  _send_lookup / _query_prefetch_status (protocol regression)         #
 # ------------------------------------------------------------------ #
 
 
 class _LookupRouter:
-    """Fake ROUTER implementing the LOOKUP / QUERY_PREFETCH_STATUS
-    subset of the MP server protocol.
+    """Fake ROUTER implementing the LOOKUP / QUERY_PREFETCH_STATUS subset.
 
     * ``LOOKUP`` replies with **no payload** (void response) — the
       real server-side handler returns ``None``. Regression for a
       bug where the client treated the empty frame list as a
       timeout and printed ``LOOKUP timeout``.
     * ``QUERY_PREFETCH_STATUS`` accepts a ``request_id`` (str) and
-      returns ``None`` on the first N polls, then a fixed chunk
+      returns ``None`` on the first N queries, then a fixed chunk
       count — exercising both the in-progress and done branches.
     """
 
     def __init__(
         self,
         endpoint: str,
-        in_progress_polls: int = 1,
+        in_progress_queries: int = 1,
         hit_chunks: int = 3,
     ) -> None:
         self._endpoint = endpoint
-        self._in_progress_left = in_progress_polls
+        self._in_progress_left = in_progress_queries
         self._hit_chunks = hit_chunks
         self.last_query_request_id: str | None = None
         self._ctx = zmq.Context.instance()
@@ -878,26 +877,22 @@ class TestLookupProtocol:
         finally:
             router.stop()
 
-    def test_poll_prefetch_status_uses_request_id(
+    def test_query_prefetch_status_uses_request_id(
         self,
         router_endpoint: str,
     ) -> None:
-        """QUERY_PREFETCH_STATUS payload is keyed by request_id str."""
+        """QUERY_PREFETCH_STATUS is keyed by request_id and resolves."""
         router = _LookupRouter(
             router_endpoint,
-            in_progress_polls=2,
+            in_progress_queries=2,
             hit_chunks=5,
         )
         router.start()
         try:
             client = self._make_client(router.endpoint)
-            hit = _poll_prefetch_status(
-                client,
-                "req-42",
-                max_polls=10,
-                poll_interval=0.0,
-            )
-            assert hit == 5
+            assert client.query_prefetch_status("req-42").result(timeout=5) is None
+            assert client.query_prefetch_status("req-42").result(timeout=5) is None
+            assert client.query_prefetch_status("req-42").result(timeout=5) == 5
             assert router.last_query_request_id == "req-42"
             client.close()
         finally:
@@ -1138,6 +1133,8 @@ class TestClientMultiWorker:
         tp_size: int,
         transfer_mode: str = "lmcache_driven",
         client_index: int = 0,
+        query_none_count: int = 0,
+        query_result: int = 0,
     ) -> tuple[
         list[tuple[str, tuple[Any, ...]]],
         list[tuple[Any, ...]],
@@ -1169,13 +1166,18 @@ class TestClientMultiWorker:
                 pass
 
         class FakeClient:
+            def __init__(self) -> None:
+                self.query_calls = 0
+
             def lookup(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("lookup", payloads))
                 return SimpleNamespace(result=lambda timeout=None: None)
 
             def query_prefetch_status(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("query_prefetch_status", payloads))
-                return SimpleNamespace(result=lambda timeout=None: 0)
+                self.query_calls += 1
+                value = None if self.query_calls <= query_none_count else query_result
+                return SimpleNamespace(result=lambda timeout=None: value)
 
             def end_session(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("end_session", payloads))
@@ -1450,6 +1452,70 @@ class TestClientMultiWorker:
             call[1][0] for call in transfer_calls if call[0] == "register"
         )
         assert instance_ids == [1002, 1003]
+
+    def test_lookup_waits_past_old_poll_budget(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A prefetch slower than the old budget is awaited, not missed.
+
+        Regression for issue #6743: the bench used to poll for 50 x 50 ms
+        and gave up after ~2.5 s, reporting ``0/N chunks hit`` with no
+        error even though the server completed the prefetch moments later.
+        """
+        monkeypatch.setattr(
+            helpers_module, "_PREFETCH_POLL_TIMEOUT_S", 10.0, raising=False
+        )
+        monkeypatch.setattr(
+            helpers_module, "_PREFETCH_POLL_INITIAL_INTERVAL_S", 0.0, raising=False
+        )
+        monkeypatch.setattr(
+            helpers_module, "_PREFETCH_POLL_MAX_INTERVAL_S", 0.0, raising=False
+        )
+        request_calls, _transfer_calls, result = self._run(
+            monkeypatch,
+            is_mla=False,
+            tp_size=1,
+            query_none_count=60,
+            query_result=32,
+        )
+        lookup = result[0]
+        assert lookup.error is None
+        assert lookup.hit_chunks == 2
+        queries = [call for call in request_calls if call[0] == "query_prefetch_status"]
+        assert len(queries) == 61
+
+    def test_lookup_poll_timeout_is_reported_not_counted_as_miss(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A prefetch poll timeout must surface as an error, not 0/N hit.
+
+        Regression for issue #6743: ``None`` from the poll was mapped to
+        ``hit_chunks = 0`` with no error, so the run printed and counted a
+        full miss even though the server completed the prefetch.
+        """
+        monkeypatch.setattr(
+            helpers_module, "_PREFETCH_POLL_TIMEOUT_S", 0.0, raising=False
+        )
+        monkeypatch.setattr(
+            helpers_module, "_PREFETCH_POLL_INITIAL_INTERVAL_S", 0.0, raising=False
+        )
+        monkeypatch.setattr(
+            helpers_module, "_PREFETCH_POLL_MAX_INTERVAL_S", 0.0, raising=False
+        )
+        request_calls, _transfer_calls, result = self._run(
+            monkeypatch,
+            is_mla=False,
+            tp_size=1,
+            query_none_count=10**9,
+        )
+        lookup = result[0]
+        assert lookup.error == "timeout"
+        assert not lookup.succeeded
+        assert not lookup.is_full_miss
+        queries = [call for call in request_calls if call[0] == "query_prefetch_status"]
+        assert len(queries) == 1
 
     @pytest.mark.parametrize("is_mla", [True, False])
     @pytest.mark.parametrize("tp", [1, 2, 4])

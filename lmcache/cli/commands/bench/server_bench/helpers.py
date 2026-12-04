@@ -39,6 +39,19 @@ _INSTANCE_ID_BASE = 1000
 # round-trips.
 _DEFAULT_RPC_TIMEOUT_S = 10.0
 
+# How long LOOKUP polls one L2 -> L1 prefetch before reporting a timeout.
+# The prefetch runs asynchronously on the server, so the bench's former
+# fixed 50 x 50 ms polling budget reported a still-running prefetch as a
+# miss (issue #6743).
+_PREFETCH_POLL_TIMEOUT_S = 30.0
+
+# Poll back-off: quick early samples for the common fast prefetch, then
+# coarse samples so a long wait does not flood the server with RPCs. The
+# 50 ms cap matches the old polling resolution, so a completed prefetch is
+# observed with the same latency bias as before.
+_PREFETCH_POLL_INITIAL_INTERVAL_S = 0.005
+_PREFETCH_POLL_MAX_INTERVAL_S = 0.05
+
 # Unique sentinel returned by :func:`_call` on RPC timeout so callers
 # can disambiguate it from a legitimate ``None`` (void) reply.
 _TIMEOUT = object()
@@ -126,24 +139,34 @@ def _send_lookup(
 def _poll_prefetch_status(
     client: RequestClient,
     request_id: str,
-    max_polls: int = 50,
-    poll_interval: float = 0.05,
 ) -> int | None:
-    """QUERY_PREFETCH_STATUS — poll until done.
+    """QUERY_PREFETCH_STATUS — poll until the prefetch resolves or times out.
 
-    Returns the hit token count, or ``None`` if the polling budget
-    is exhausted. The server keys prefetch jobs by ``request_id``
-    (str), not an integer job handle.
+    Polling keeps the server's CPU handler pool free. ``WAIT_PREFETCH_STATUS``
+    would hold one of those workers for the whole prefetch, and that pool has
+    one worker by default, so it could stall other clients' RPCs.
+
+    Args:
+        client: Connected request client.
+        request_id: Request ID that submitted the LOOKUP.
+
+    Returns:
+        Hit token count when the prefetch completed, or ``None`` when the
+        poll deadline or an RPC wait expired first.
     """
-    for _ in range(max_polls):
+    deadline = time.monotonic() + _PREFETCH_POLL_TIMEOUT_S
+    interval = _PREFETCH_POLL_INITIAL_INTERVAL_S
+    while True:
         result = _wait_for_result(client.query_prefetch_status(request_id))
         if result is _TIMEOUT:
-            # RPC timeout — treat as giving up on this poll cycle.
             return None
         if result is not None:
             return result
-        time.sleep(poll_interval)
-    return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(interval, remaining))
+        interval = min(interval * 2, _PREFETCH_POLL_MAX_INTERVAL_S)
 
 
 def _send_end_session(
