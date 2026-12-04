@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Span checks of the assembled DMA engine, without a GPU."""
+"""Assembled DMA engine on host memory, without a GPU: span checks and the
+copy of non-lazy sources."""
 
 # Standard
 from unittest.mock import MagicMock
@@ -11,22 +12,34 @@ import torch
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    GDSMemoryObject,
+    MemoryObj,
+)
 from lmcache.v1.multiprocess.object_group_transfer import assembled_dma
 import lmcache.lmcache_native as lmcache_native
 
 H2D = lmcache_native.TransferDirection.H2D
 ROWS = (2, 3, 4)  # kv_size, num_layers, num_tokens
+NUM_ROWS = 2 * 3 * 4
 
 
 def _source(
-    row: int, dtype: torch.dtype = torch.bfloat16, rows: tuple[int, ...] = ROWS
+    row: int,
+    dtype: torch.dtype = torch.bfloat16,
+    rows: tuple[int, ...] = ROWS,
+    kind: type[MemoryObj] = MemoryObj,
+    seed: int = 0,
 ) -> MemoryObj:
-    """A host object of one kernel group of ``rows`` rows of ``row`` elements."""
-    obj = MagicMock(spec=MemoryObj)
-    obj.get_shapes.return_value = [torch.Size((*rows, row))]
+    """A host object of one kernel group of ``rows`` rows of ``row`` elements,
+    not from the lazy allocator, holding distinct bytes."""
+    shape = torch.Size((*rows, row))
+    data = (torch.arange(shape.numel() * dtype.itemsize) + seed) % 251
+    obj = MagicMock(spec=kind)
+    obj.get_shapes.return_value = [shape]
     obj.get_dtypes.return_value = [dtype]
-    obj.data_ptr = 0x1000
+    obj.raw_tensor = data.to(torch.uint8)
     obj.parent.return_value = None
     return obj
 
@@ -36,29 +49,36 @@ def _chunk(*parts: tuple[MemoryObj, RowSpan], row: int = 8) -> AssembledChunk:
     return AssembledChunk(tuple((obj, (span,)) for obj, span in parts), layout)
 
 
-def _stage(chunk: AssembledChunk) -> None:
-    buffer = MagicMock(spec=torch.Tensor)
-    buffer.nbytes = chunk.get_size()
-    buffer.data_ptr.return_value = 0
+def _stage(chunk: AssembledChunk) -> torch.Tensor:
+    """Stage ``chunk`` into a zeroed host region; return the region."""
+    buffer = torch.zeros(chunk.get_size(), dtype=torch.uint8)
     assembled_dma.AssembledDmaEngine().stage([chunk], [buffer], H2D)
+    return buffer
 
 
-@pytest.fixture
-def copies(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
-    """Records the strided copies the engine queues."""
-    queued: list[tuple] = []
-    monkeypatch.setattr(
-        assembled_dma.device_ops,
-        "lmcache_memcpy_2d_async",
-        lambda *args: queued.append(args),
-    )
-    return queued
+def _rows(obj: MemoryObj, row_bytes: int) -> torch.Tensor:
+    tensor = obj.raw_tensor
+    assert tensor is not None
+    return tensor.view(NUM_ROWS, row_bytes)
 
 
-def test_two_halves_fill_each_destination_row(copies: list[tuple]) -> None:
-    """Two TP-2 sources of 4 elements build one 8-element row (16 B)."""
-    _stage(_chunk((_source(4), RowSpan(0, 0, 8)), (_source(4), RowSpan(0, 8, 8))))
-    assert len(copies) == 2
+def test_two_halves_fill_each_destination_row() -> None:
+    """Two TP-2 sources of 4 elements (8 B rows) build one 16 B row."""
+    low, high = _source(4, seed=0), _source(4, seed=7)
+
+    out = _stage(_chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8))))
+
+    expected = torch.cat([_rows(low, 8), _rows(high, 8)], dim=1)
+    assert torch.equal(out.view(NUM_ROWS, 16), expected)
+
+
+def test_a_span_inside_a_wider_source_row() -> None:
+    """A span taken from the middle of each source row lands at its offset."""
+    src = _source(16)
+
+    out = _stage(_chunk((src, RowSpan(8, 0, 16))))
+
+    assert torch.equal(out.view(NUM_ROWS, 16), _rows(src, 32)[:, 8:24])
 
 
 @pytest.mark.parametrize(
@@ -76,22 +96,35 @@ def test_two_halves_fill_each_destination_row(copies: list[tuple]) -> None:
         ((_source(4), RowSpan(0, 0, 8)), (_source(4), RowSpan(0, 4, 8))),
         # Source rows of another dtype.
         ((_source(8, torch.float16), RowSpan(0, 0, 16)),),
+        # A source with another number of token rows.
+        ((_source(8, rows=(2, 3, 5)), RowSpan(0, 0, 16)),),
+        # Sources whose bytes are not in host memory.
+        ((_source(8, kind=GDSMemoryObject), RowSpan(0, 0, 16)),),
+        ((_source(8, kind=BorrowedMemoryObj), RowSpan(0, 0, 16)),),
     ],
-    ids=["src-overrun", "dst-overrun", "negative", "gap", "overlap", "dtype"],
+    ids=[
+        "src-overrun",
+        "dst-overrun",
+        "negative",
+        "gap",
+        "overlap",
+        "dtype",
+        "rows",
+        "gds",
+        "borrowed",
+    ],
 )
 def test_a_bad_plan_is_refused_before_any_copy(
-    copies: list[tuple], parts: tuple[tuple[MemoryObj, RowSpan], ...]
+    parts: tuple[tuple[MemoryObj, RowSpan], ...],
 ) -> None:
-    """A plan that would read or write out of bounds, or leave bytes of the
-    chunk unwritten, raises before any copy is queued."""
-    with pytest.raises(ValueError):
-        _stage(_chunk(*parts))
-    assert copies == []
+    """A plan that would read or write out of bounds, read a source that is
+    not in host memory, or leave bytes of the chunk unwritten raises before
+    any byte is copied, even when an earlier chunk of the batch is valid."""
+    good = _chunk((_source(8), RowSpan(0, 0, 16)))
+    bad = _chunk(*parts)
+    buffers = [torch.zeros(c.get_size(), dtype=torch.uint8) for c in (good, bad)]
 
-
-def test_a_source_with_other_rows_is_refused(copies: list[tuple]) -> None:
-    """A source with a different number of token rows is refused."""
-    src = _source(8, rows=(2, 3, 5))
     with pytest.raises(ValueError):
-        _stage(_chunk((src, RowSpan(0, 0, 16))))
-    assert copies == []
+        assembled_dma.AssembledDmaEngine().stage([good, bad], buffers, H2D)
+
+    assert not any(b.any() for b in buffers)

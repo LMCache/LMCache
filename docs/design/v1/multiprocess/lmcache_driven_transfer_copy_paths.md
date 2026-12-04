@@ -265,11 +265,15 @@ ordinary chunk and the block kernel is unchanged:
 source objects --2-D H2D, span columns only--> staging slot --kernel--> paged KV
 ```
 
-PCIe moves only the reader's bytes, once. `device_ops.lmcache_memcpy_2d_async`
-batches the rows of one 64 MB pin chunk into one `cudaMemcpy2DAsync` and
-copies a row that straddles two pin chunks in two parts; `DeviceOps` has a
-portable version that copies row by row, for backends without a strided
-copy.
+PCIe moves only the reader's bytes, once. The copy follows the 1-D H2D copy
+(`gpu_ops.lmcache_memcpy_async_h2d`): a source from the lazy allocator is
+copied by pointer with `device_ops.lmcache_memcpy_2d_async`, which batches
+the rows of one 64 MB pin chunk into one `cudaMemcpy2DAsync` and copies a row
+that straddles two pin chunks in two parts (`DeviceOps` has a portable
+version that copies row by row through `lmcache_memcpy_async`); any other
+host object by a non-blocking strided tensor copy. Sources whose bytes are
+not in host memory (storage-backed or peer-owned objects) are refused, and
+every chunk's spans are checked before any copy is queued.
 
 Assembled chunks always take the kernel path: the dispatcher offers only
 plain host-memory runs to the direct path. On the direct path each

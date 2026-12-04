@@ -6,11 +6,11 @@ A chunk not stored in the reader's form arrives as an
 objects that hold its rows; this
 engine stages it by copying each span of every source row straight into the
 destination rows of the staging region, so the region holds an ordinary
-chunk for the kernel and no host copy is made.
+chunk for the kernel.
 """
 
 # Standard
-from typing import Sequence
+from typing import Sequence, cast
 
 # Third Party
 import torch
@@ -20,14 +20,14 @@ from lmcache import device_ops
 from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    GDSMemoryObject,
+    MemoryObj,
+)
 from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
-
-# Alignment for host buffers that are not registered in pin chunks: larger
-# than any buffer, so no copy is split.
-_UNSPLIT_ALIGNMENT = 1 << 62
 
 
 class AssembledDmaEngine:
@@ -63,7 +63,7 @@ class AssembledDmaEngine:
             _check_spans(chunk)
         for chunk, buffer in zip(chunks, buffers, strict=True):
             for obj, spans in chunk.parts:
-                _copy_spans(obj, spans, chunk.layout, buffer.data_ptr())
+                _copy_spans(obj, spans, chunk.layout, buffer)
 
 
 def _check_spans(chunk: AssembledChunk) -> None:
@@ -71,14 +71,21 @@ def _check_spans(chunk: AssembledChunk) -> None:
     every destination byte exactly once.
 
     Raises:
-        ValueError: If a source differs from the chunk in kernel-group
-            count, dtype or rows, a span leaves its source or destination
-            row, or a kernel group's spans do not tile its destination row.
+        ValueError: If a source's bytes are not in host memory, it differs
+            from the chunk in kernel-group count, dtype or rows, a span
+            leaves its source or destination row, or a kernel group's spans
+            do not tile its destination row.
     """
     layout = chunk.layout
     groups = len(layout.shapes)
     covered: list[list[tuple[int, int]]] = [[] for _ in layout.shapes]
     for obj, spans in chunk.parts:
+        # Storage-backed and peer-owned objects have no local host bytes.
+        if isinstance(obj, (GDSMemoryObject, BorrowedMemoryObj)):
+            raise ValueError(
+                f"Source {type(obj).__name__} is not in host memory; an "
+                "assembled chunk reads host objects only"
+            )
         src_shapes = obj.get_shapes()
         src_dtypes = obj.get_dtypes()
         if len(src_shapes) != groups or len(spans) != groups:
@@ -133,40 +140,69 @@ def _copy_spans(
     obj: MemoryObj,
     spans: tuple[RowSpan, ...],
     layout: MemoryLayoutDesc,
-    dst_base: int,
+    buffer: torch.Tensor,
 ) -> None:
-    """Queue one strided copy per kernel group of ``obj`` into ``dst_base``.
+    """Queue one strided copy per kernel group of ``obj`` into ``buffer``.
+
+    Like :func:`~lmcache.v1.gpu_connector.gpu_ops.lmcache_memcpy_async_h2d`,
+    an object of the lazy allocator is copied by pointer, split at its pin
+    chunks; any other host object by a non-blocking tensor copy, which every
+    device supports.
 
     Args:
         obj: Host-memory source object.
         spans: One span per kernel group: the source columns to copy and
             where they land in the destination rows.
-        layout: Layout of the chunk being built at ``dst_base``.
-        dst_base: Device address of the chunk's staging region.
+        layout: Layout of the chunk being built in ``buffer``.
+        buffer: The chunk's flat staging region.
 
     The spans were checked by :func:`_check_spans`.
     """
-    src_shapes = obj.get_shapes()
-    src_dtypes = obj.get_dtypes()
     lazy = isinstance(obj.parent(), LazyMemoryAllocator)
+    if not lazy:
+        src_bytes = cast(torch.Tensor, obj.raw_tensor).view(torch.uint8).reshape(-1)
+        dst_bytes = buffer.view(torch.uint8).reshape(-1)
     # Kernel groups lie back to back in both the object and the region.
     src_group_offset = 0
     dst_group_offset = 0
     for span, src_shape, src_dtype, shape, dtype in zip(
-        spans, src_shapes, src_dtypes, layout.shapes, layout.dtypes, strict=True
+        spans,
+        obj.get_shapes(),
+        obj.get_dtypes(),
+        layout.shapes,
+        layout.dtypes,
+        strict=True,
     ):
         src_offset = src_group_offset + span.src_offset
-        device_ops.lmcache_memcpy_2d_async(
-            dst_base + dst_group_offset + span.dst_offset,
-            shape[-1] * dtype.itemsize,
-            obj.data_ptr + src_offset,
-            src_shape[-1] * src_dtype.itemsize,
-            span.width,
-            shape[:-1].numel(),
-            lmcache_native.TransferDirection.H2D,
-            obj.meta.address + src_offset if lazy else 0,
-            LazyMemoryAllocator.PIN_CHUNK_SIZE if lazy else _UNSPLIT_ALIGNMENT,
-        )
+        dst_offset = dst_group_offset + span.dst_offset
+        src_pitch = src_shape[-1] * src_dtype.itemsize
+        dst_pitch = shape[-1] * dtype.itemsize
+        rows = shape[:-1].numel()
+        if lazy:
+            device_ops.lmcache_memcpy_2d_async(
+                buffer.data_ptr() + dst_offset,
+                dst_pitch,
+                obj.data_ptr + src_offset,
+                src_pitch,
+                span.width,
+                rows,
+                lmcache_native.TransferDirection.H2D,
+                obj.meta.address + src_offset,
+                LazyMemoryAllocator.PIN_CHUNK_SIZE,
+            )
+        else:
+            dst_bytes.as_strided(
+                (rows, span.width),
+                (dst_pitch, 1),
+                dst_bytes.storage_offset() + dst_offset,
+            ).copy_(
+                src_bytes.as_strided(
+                    (rows, span.width),
+                    (src_pitch, 1),
+                    src_bytes.storage_offset() + src_offset,
+                ),
+                non_blocking=True,
+            )
         src_group_offset += src_shape.numel() * src_dtype.itemsize
         dst_group_offset += shape.numel() * dtype.itemsize
 
