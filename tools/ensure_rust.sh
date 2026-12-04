@@ -29,7 +29,7 @@ lmcache_rust_supported() {
     done
 }
 
-if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
+if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && ! lmcache_rust_supported; then
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
 if ! lmcache_rust_supported; then
