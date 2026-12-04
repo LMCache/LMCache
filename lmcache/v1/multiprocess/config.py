@@ -631,7 +631,10 @@ def add_mp_server_args(
         help="TP size other engines of the same model store with. A lookup "
         "that hits fewer than all chunks at its own TP size looks up the rest "
         "at this TP size and reshards the hit. Attention-only, non-MLA models "
-        "without PP, DCP or sliding-window layers. "
+        "without PP, DCP or sliding-window layers. The source engines must "
+        "also be plain TP on one server (no PP, no DCP): their keys do not "
+        "say how the world size splits, so another source deployment would "
+        "be read as TP and return wrong KV. "
         "Example: --hetero-tp-source-world-size 1",
     )
     mp_group.add_argument(

@@ -388,6 +388,15 @@ operator sets it. A lookup whose own TP equals it skips the cross-TP stage.
   head-count hint, so the cross-TP stage is off there; its retrieve would
   also need to follow the read plan.
 - One source TP per server.
+- The source engines must be plain TP too: one LMCache server, no PP, no
+  DCP. An object key encodes only the world size and rank, not how the
+  world splits into TP and PP. A TP=1/PP=2 source stores world-size-2 keys
+  whose rank `r` holds half the layers with all heads, the same keys and
+  byte size as a TP=2 source's half the heads with all layers. D cannot
+  tell them apart, and no size check would catch it: the retrieve would
+  write wrong KV. The destination side checks its own deployment (the
+  engine drops the head-count hint); the source side is the operator's
+  responsibility, stated in the flag's help.
 - Engine KV formats are not a constraint: each engine's GPU connector maps
   its own layout (vLLM and SGLang differ) to the LMCache object format above,
   and the segments are taken on that format. Both sides need the same model,
