@@ -260,10 +260,10 @@ engine measures free device memory to size its KV cache, so it is counted.
 For element size `E` bytes, HND staging is
 `2 directions * 2 tensors * 2L * NH * BS * HS * E` bytes per prepared
 geometry (448 MiB for Qwen3-1.7B with bf16 and 1024-token blocks), and MLA
-staging `2 directions * L * BS * HS * E`. torch-rbln also keeps device
-memory on chiplet 0 for the two swap programs. Measured for Qwen3-1.7B,
-preparation adds about 0.9 GiB on chiplet 0 and 0.1 GiB on each other
-chiplet. `torch.rbln.empty_cache()`, which vLLM-RBLN calls before it
+staging `2 directions * L * BS * HS * E`, all on chiplet 0. torch-rbln
+also keeps device memory on chiplet 0 for the two swap programs. Measured
+for Qwen3-1.7B, preparation adds about 0.9 GiB on chiplet 0 and 0.1 GiB on
+each other chiplet. `torch.rbln.empty_cache()`, which vLLM-RBLN calls before it
 measures free device memory, then releases the placed slices and leaves
 about 0.7 GiB, all on chiplet 0, without slowing transfers. That is what
 vLLM-RBLN's KV sizing counts: Qwen3-0.6B, whose KV has the same shape, gets
@@ -290,8 +290,15 @@ group:
   `torch.rbln.capture_programs()`. The built program's `runtime.run` is
   kept and is all a transfer runs.
 - **MLA** (`[NB, BS, HS]`, which also covers single-plane indexer and scale
-  caches): one `[L, BS, HS]` staging buffer per direction; nothing to
-  build.
+  caches): one `[L, BS, HS]` staging buffer per direction, bound with
+  `torch.rbln.bind_device_memory`; nothing to build. Binding is what makes
+  the buffer real device memory at preparation, so the engine's KV sizing
+  counts it. Without it, torch-rbln allocates lazily, and a restore's host
+  copy into the staging would only fill its host mirror: that copy would
+  not take the direct path from the registered pool, and the block copies
+  out of the staging would upload the mirror first. Bound, a DeepSeek-V3.2
+  restore through LMCache's MP server is 2.5x faster. Bound memory is laid
+  out flat on the device's main node, so MLA staging sits on chiplet 0.
 - **Any other layout** raises the `ValueError` a transfer of it would.
 
 Why the programs are kept instead of letting torch-rbln build them on first

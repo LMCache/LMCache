@@ -677,6 +677,29 @@ def test_warm_up_prepares_every_layout_it_is_given() -> None:
             assert torch.equal(got, want)
 
 
+def test_prepared_mla_staging_holds_device_memory() -> None:
+    """Preparing an MLA geometry takes its staging's device memory right away.
+
+    vLLM-RBLN sizes its KV cache from the device memory free after warm-up.
+    torch-rbln allocates lazily, so staging that took memory only on its
+    first transfer would be missed there, and serving could then run the
+    device out of memory. Each direction stages one block of every layer.
+    """
+    # Five layers: a geometry no other test prepares.
+    num_layers = 5
+    host_layers, engine_kv_format, _, _, _, _ = _case("mla", num_layers, 81)
+    layers = [_bound_device_tensor(t) for t in host_layers]
+    torch.rbln.synchronize()
+    held_before = torch.rbln.memory_allocated(layers[0].device)
+
+    RblnDeviceOps().prepare_kv_transfer(layers, engine_kv_format)
+    torch.rbln.synchronize()
+
+    held = torch.rbln.memory_allocated(layers[0].device) - held_before
+    one_block_per_layer = num_layers * layers[0][0].numel() * DTYPE.itemsize
+    assert held >= 2 * one_block_per_layer
+
+
 @pytest.mark.parametrize("layout", ["blocks_first", "mla"])
 def test_unprepared_transfer_fails_before_any_copy_on_device(layout: str) -> None:
     """A transfer of a geometry warm-up never saw fails and changes no byte.

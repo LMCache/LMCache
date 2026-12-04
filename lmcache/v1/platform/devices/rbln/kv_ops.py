@@ -275,6 +275,13 @@ class MlaTransfer:
             )
             for store in (True, False)
         }
+        # torch-rbln allocates lazily. Unbound, the staging takes no device
+        # memory until a transfer, so the engine's KV sizing would miss it.
+        # A restore's host copy into it would also only fill its host mirror,
+        # not cross from the registered pool, and the block copies out of it
+        # would upload that mirror first.
+        for buffer in self._staging.values():
+            torch.rbln.bind_device_memory(buffer)
         self._locks = {store: threading.Lock() for store in (True, False)}
 
     def move(
