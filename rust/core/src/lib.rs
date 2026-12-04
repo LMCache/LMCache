@@ -2,12 +2,10 @@
 
 mod object_key;
 
-use object_key::{ObjectKey, ObjectKeyBatch};
+use object_key::ObjectKey;
 use pyo3::prelude::*;
 
 #[pymodule]
 fn lmcache_rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<ObjectKey>()?;
-    module.add_class::<ObjectKeyBatch>()?;
-    Ok(())
+    module.add_class::<ObjectKey>()
 }

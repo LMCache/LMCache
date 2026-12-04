@@ -14,7 +14,7 @@ import msgspec
 import pytest
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity, _make_object_keys
+from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
 from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
 from tests.import_utils import lmcache_subprocess_env
@@ -104,19 +104,20 @@ def test_native_identity_rejects_replacing_or_removing_the_backing_key() -> None
     assert entries[ObjectKey(b"chunk", "model", 7)] == "value"
 
 
-def test_native_single_and_batch_keys_round_trip_python_surrogates() -> None:
+def test_native_key_round_trips_python_surrogates() -> None:
     pytest.importorskip("lmcache.lmcache_rust_core")
     model = "model\ud800"
     salt = "\udfff\U0001f680"
     tags = {"tenant\ud801": "\udc00"}
-    single = ObjectKey(b"chunk", model, 7, cache_salt=salt, tags=tags)
-    batch = _make_object_keys([b"chunk", b"other"], model, [7], 0, salt, tags, {})
-    assert batch[0] == single
-    assert {single: "value"}[batch[0]] == "value"
-    assert batch[1] != single
-    assert batch[0].model_name == model
-    assert batch[0].cache_salt == salt
-    assert batch[0].identity.tags == tags
+    key = ObjectKey(b"chunk", model, 7, cache_salt=salt, tags=tags)
+    python_key = ObjectKey(
+        identity=ObjectKeyIdentity(b"chunk", 7, model, 0, salt, tags)
+    )
+    assert key == python_key
+    assert {key: "value"}[python_key] == "value"
+    assert key.model_name == model
+    assert key.cache_salt == salt
+    assert key.identity.tags == tags
 
 
 @pytest.mark.parametrize(

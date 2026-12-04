@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use num_bigint::{BigInt, Sign};
-use pyo3::exceptions::{PyIndexError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 #[derive(PartialEq, Eq, Hash)]
 struct KeyContext {
@@ -17,7 +16,7 @@ struct KeyContext {
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
-// Keep Python code points losslessly while the batch is built without the GIL.
+// Preserve Python strings containing lone surrogates.
 fn encode_string(value: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
     if let Ok(utf8) = value.to_str() {
         return Ok(utf8.as_bytes().to_vec());
@@ -114,49 +113,16 @@ fn hash_chunk(context_hash: u64, chunk_hash: &[u8]) -> u64 {
     hasher.finish()
 }
 
-struct KeyBatchData {
-    context: Arc<KeyContext>,
-    packed_hashes: Vec<u8>,
-    hash_size: usize,
-    hashes: Vec<u64>,
-}
-
-impl KeyBatchData {
-    fn new(context: KeyContext, packed_hashes: Vec<u8>, hash_size: usize, count: usize) -> Self {
-        let context_hash = context.hash_value();
-        let hashes = (0..count)
-            .map(|index| {
-                hash_chunk(
-                    context_hash,
-                    &packed_hashes[index * hash_size..(index + 1) * hash_size],
-                )
-            })
-            .collect();
-        Self {
-            context: Arc::new(context),
-            packed_hashes,
-            hash_size,
-            hashes,
-        }
-    }
-
-    fn chunk_hash(&self, index: usize) -> &[u8] {
-        &self.packed_hashes[index * self.hash_size..(index + 1) * self.hash_size]
-    }
-}
-
 #[pyclass(frozen, module = "lmcache.lmcache_rust_core")]
-#[derive(Clone)]
 pub(super) struct ObjectKey {
-    context: Arc<KeyContext>,
+    context: KeyContext,
     chunk_hash: Box<[u8]>,
     hash_value: u64,
 }
 
 impl PartialEq for ObjectKey {
     fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.context, &other.context) || self.context == other.context)
-            && self.chunk_hash == other.chunk_hash
+        self.context == other.context && self.chunk_hash == other.chunk_hash
     }
 }
 
@@ -183,7 +149,7 @@ impl ObjectKey {
         let context = KeyContext::new(model_name, kv_rank, object_group_id, cache_salt, tags)?;
         let hash_value = hash_chunk(context.hash_value(), &chunk_hash);
         Ok(Self {
-            context: Arc::new(context),
+            context,
             chunk_hash: chunk_hash.into_boxed_slice(),
             hash_value,
         })
@@ -229,62 +195,5 @@ impl ObjectKey {
 
     fn __eq__(&self, other: &Self) -> bool {
         self == other
-    }
-}
-
-#[pyclass(frozen, sequence, module = "lmcache.lmcache_rust_core")]
-pub(super) struct ObjectKeyBatch {
-    data: KeyBatchData,
-}
-
-#[pymethods]
-impl ObjectKeyBatch {
-    #[new]
-    #[pyo3(signature = (packed_hashes, hash_size, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        packed_hashes: &[u8],
-        hash_size: usize,
-        model_name: &Bound<'_, PyString>,
-        kv_rank: BigInt,
-        object_group_id: BigInt,
-        cache_salt: Option<&Bound<'_, PyString>>,
-        tags: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Self> {
-        let count = match packed_hashes.len().checked_div(hash_size) {
-            Some(count) if count * hash_size == packed_hashes.len() => count,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "packed_hashes must contain whole, nonzero-width hashes",
-                ));
-            }
-        };
-        let context = KeyContext::new(model_name, kv_rank, object_group_id, cache_salt, tags)?;
-        let packed = packed_hashes.to_vec();
-        let data = py.allow_threads(move || KeyBatchData::new(context, packed, hash_size, count));
-        Ok(Self { data })
-    }
-
-    fn __len__(&self) -> usize {
-        self.data.hashes.len()
-    }
-
-    fn __getitem__(&self, index: isize) -> PyResult<ObjectKey> {
-        // Python adjusts negative indices before calling the sequence slot.
-        if index < 0 || index as usize >= self.data.hashes.len() {
-            return Err(PyIndexError::new_err("key index out of range"));
-        }
-        let index = index as usize;
-        Ok(ObjectKey {
-            context: Arc::clone(&self.data.context),
-            chunk_hash: self.data.chunk_hash(index).into(),
-            hash_value: self.data.hashes[index],
-        })
-    }
-
-    #[getter]
-    fn packed_hashes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.data.packed_hashes)
     }
 }

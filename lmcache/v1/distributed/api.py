@@ -391,12 +391,6 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
             ),
         )
 
-    @classmethod
-    def from_native(cls, key: "_native_core.ObjectKey") -> "_NativeObjectKeyIdentity":
-        identity = object.__new__(cls)
-        object.__setattr__(identity, "_native_key", key)
-        return identity
-
     @property
     def native_key(self) -> "_native_core.ObjectKey":
         return self._native_key
@@ -450,21 +444,6 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
     __hash__ = ObjectKeyIdentity.__hash__
 
 
-def _has_plain_key_context(
-    model_name: str,
-    object_group_id: int,
-    cache_salt: str,
-    tags: Mapping[str, str],
-) -> bool:
-    # Rust stores field values and cannot preserve subclass equality or hashing.
-    return (
-        type(model_name) is str
-        and type(object_group_id) is int
-        and type(cache_salt) is str
-        and all(type(name) is str and type(value) is str for name, value in tags.items())
-    )
-
-
 def _make_object_key_identity(
     chunk_hash: bytes,
     model_name: str,
@@ -473,12 +452,18 @@ def _make_object_key_identity(
     cache_salt: str,
     tags: Mapping[str, str],
 ) -> ObjectKeyIdentity:
+    # Rust stores field values and cannot preserve subclass equality or hashing.
     identity_type = (
         _NativeObjectKeyIdentity
         if _native_core is not None
         and type(chunk_hash) is bytes
         and type(kv_rank) is int
-        and _has_plain_key_context(model_name, object_group_id, cache_salt, tags)
+        and type(model_name) is str
+        and type(object_group_id) is int
+        and type(cache_salt) is str
+        and all(
+            type(name) is str and type(value) is str for name, value in tags.items()
+        )
         else ObjectKeyIdentity
     )
     return identity_type(
@@ -1136,62 +1121,6 @@ class PrefetchResult:
         return self._l2_hit_count
 
 
-def _make_object_keys(
-    chunk_hashes: list[bytes],
-    model_name: str,
-    kv_ranks: list[int],
-    object_group_id: int,
-    cache_salt: str,
-    tags: Mapping[str, str],
-    extra_attributes: dict[str, object],
-) -> list[ObjectKey]:
-    hash_width = (
-        len(chunk_hashes[0]) if chunk_hashes and type(chunk_hashes[0]) is bytes else 0
-    )
-    if (
-        _native_core is not None
-        and hash_width > 0
-        and _has_plain_key_context(model_name, object_group_id, cache_salt, tags)
-        and all(type(rank) is int for rank in kv_ranks)
-        and all(type(chunk_hash) is bytes and len(chunk_hash) == hash_width
-                for chunk_hash in chunk_hashes)
-    ):
-        packed = b"".join(chunk_hashes)
-        batches = [
-            _native_core.ObjectKeyBatch(
-                packed,
-                hash_width,
-                model_name,
-                rank,
-                object_group_id,
-                cache_salt,
-                dict(tags),
-            )
-            for rank in kv_ranks
-        ]
-        return [
-            ObjectKey(
-                identity=_NativeObjectKeyIdentity.from_native(batch[index]),
-                extra_attributes=extra_attributes,
-            )
-            for index in range(len(chunk_hashes))
-            for batch in batches
-        ]
-    return [
-        ObjectKey(
-            chunk_hash=chunk_hash,
-            model_name=model_name,
-            kv_rank=rank,
-            object_group_id=object_group_id,
-            cache_salt=cache_salt,
-            tags=tags,
-            extra_attributes=extra_attributes,
-        )
-        for chunk_hash in chunk_hashes
-        for rank in kv_ranks
-    ]
-
-
 def ipc_key_to_object_keys(
     ipc_key: "IPCCacheServerKey",
     chunk_hashes: list[bytes],
@@ -1240,19 +1169,23 @@ def ipc_key_to_object_keys(
     tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
     return [
-        _make_object_keys(
-            chunk_hashes,
-            ipc_key.model_name,
-            _lookup_kv_ranks(
+        [
+            ObjectKey(
+                chunk_hash=chunk_hash,
+                model_name=ipc_key.model_name,
+                kv_rank=kv_rank,
+                object_group_id=object_group_id,
+                cache_salt=cache_salt,
+                extra_attributes=extra_attributes,
+                tags=tags,
+            )
+            for chunk_hash in chunk_hashes
+            for kv_rank in _lookup_kv_ranks(
                 ipc_key,
                 shard_replication_desc.tp_replicas(object_group_id),
                 shard_replication_desc.dcp_shards(object_group_id),
-            ),
-            object_group_id,
-            cache_salt,
-            tags,
-            extra_attributes,
-        )
+            )
+        ]
         for object_group_id in object_group_ids
     ]
 
@@ -1329,15 +1262,18 @@ def ipc_key_to_grouped_object_keys(
         ):
             rows.append(
                 GroupedObjectKeys(
-                    keys=_make_object_keys(
-                        chunk_hashes,
-                        ipc_key.model_name,
-                        [kv_rank],
-                        object_group_id,
-                        ipc_key.cache_salt,
-                        tags,
-                        extra_attributes,
-                    ),
+                    keys=[
+                        ObjectKey(
+                            chunk_hash=chunk_hash,
+                            model_name=ipc_key.model_name,
+                            kv_rank=kv_rank,
+                            object_group_id=object_group_id,
+                            cache_salt=ipc_key.cache_salt,
+                            extra_attributes=extra_attributes,
+                            tags=tags,
+                        )
+                        for chunk_hash in chunk_hashes
+                    ],
                     object_group_id=object_group_id,
                     layout_desc=layout_desc,
                     sliding_window_size=window,
