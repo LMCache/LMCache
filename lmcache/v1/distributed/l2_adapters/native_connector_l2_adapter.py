@@ -22,6 +22,7 @@ from __future__ import annotations
 
 # Standard
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 from typing import Any
@@ -208,12 +209,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._prepare_request = self._prepare_legacy_request
         self._native_unlock = self._native_status = None
         self._notification_lock: AbstractContextManager[object] = nullcontext()
+        self._replay_notifications: dict[
+            object, list[Callable[[L2AdapterListener], None]]
+        ] = {}
         self._drain_args: tuple[Any, ...] = ()
         if callable(getattr(type(native_client), "inventory", None)):
             self._max_capacity_bytes, keys, sizes = native_client.inventory()
             self._key_sizes.update(zip(keys, sizes, strict=True))
             self._record_stored_bytes(keys, sizes)
-            self._notification_lock = threading.Lock()
+            # Native store and delete callbacks dispatch while draining under this lock.
+            self._notification_lock = threading.RLock()
             self._prepare_request = lambda keys, objects=None: (keys, objects, None)
             self._drain_args = (self._on_native_keys_stored, self._on_native_keys_deleted)
             self._native_unlock = native_client.submit_unlock
@@ -419,15 +424,50 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def register_listener(self, listener: L2AdapterListener) -> None:
         if not self._drain_args:
             return super().register_listener(listener)
+
+        registration = object()
+        pending: list[Callable[[L2AdapterListener], None]] = []
         with self._notification_lock:
-            super().register_listener(listener)
-            if self._key_sizes:
-                keys = list(self._key_sizes)
-                sizes = list(self._key_sizes.values())
+            keys = list(self._key_sizes)
+            sizes = list(self._key_sizes.values())
+            self._replay_notifications[registration] = pending
+
+        try:
+            if keys:
                 try:
                     listener.on_l2_keys_stored(keys, sizes)
                 except Exception:
                     logger.exception("Connector inventory replay failed")
+
+            while True:
+                with self._notification_lock:
+                    if not pending:
+                        del self._replay_notifications[registration]
+                        super().register_listener(listener)
+                        return
+                    batch = pending.copy()
+                    pending.clear()
+
+                for notify in batch:
+                    try:
+                        notify(listener)
+                    except Exception:
+                        logger.exception("Connector notification during replay failed")
+        finally:
+            with self._notification_lock:
+                self._replay_notifications.pop(registration, None)
+
+    def _notify_listeners(self, notify: Callable[[L2AdapterListener], None]) -> None:
+        if not self._drain_args:
+            return super()._notify_listeners(notify)
+
+        with self._notification_lock:
+            listeners = tuple(self._listeners)
+            for pending in self._replay_notifications.values():
+                pending.append(notify)
+
+        for listener in listeners:
+            notify(listener)
 
     def report_status(self) -> dict[str, Any]:
         """Return a status dict for this native-connector L2 adapter.
