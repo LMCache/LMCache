@@ -108,7 +108,6 @@ def nic(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     for event in events:
         event.complete = True
     context.close()
-    engine.close()
     pool.shutdown()
 
 

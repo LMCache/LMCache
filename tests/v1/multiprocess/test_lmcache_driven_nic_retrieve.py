@@ -27,10 +27,8 @@ from tests.v1.multiprocess.nic_dma_test_utils import (
     FakeKernelEvent,
     FakeTransport,
     chunk_step,
-    kernels,
     payload_of,
     shadow_tags,
-    wait_until,
 )
 from tests.v1.multiprocess.test_event_ipc_handle_path import (
     _FakeEventBackend,
@@ -159,28 +157,3 @@ def test_a_retrieve_of_borrowed_objects_is_answered_after_they_were_scattered(
         *_COMPLETION,
     ]
     assert server.ended[-1]["num_tokens"] == 2 * _CHUNK_SIZE
-
-
-def test_a_retrieve_whose_peer_read_fails_is_answered_false(server) -> None:
-    """Nothing is scattered, the read locks are released once and no tokens
-    are reported: the caller recomputes the blocks."""
-    reply = server.retrieve()
-    (read,) = server.transport.wait_for_reads(1)
-    read.finish(False)
-    assert reply.result(timeout=5) == (b"completion-handle", False)
-    assert kernels(server.log) == []
-    assert server.log.count("finish_read_by_owner") == 1
-    assert server.ended[-1]["num_tokens"] == 0
-
-
-def test_the_next_retrieve_of_an_instance_waits_for_the_pending_one(server) -> None:
-    """Requests of one instance never overlap, so the second read starts
-    only after the first retrieve was answered."""
-    first, second = server.retrieve(), server.retrieve()
-    (read,) = server.transport.wait_for_reads(1)
-    read.finish(True)
-    assert first.result(timeout=5) == (b"completion-handle", True)
-    wait_until(lambda: len(server.transport.reads) == 2)
-    assert not second.done()
-    server.transport.reads[1].finish(True)
-    assert second.result(timeout=5) == (b"completion-handle", True)

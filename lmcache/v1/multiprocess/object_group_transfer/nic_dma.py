@@ -52,8 +52,8 @@ _POLL_MAX_S = 200e-6
 
 
 class NicDmaEngine:
-    """Watches the reads and kernel events of every NIC DMA context, on one
-    thread started on first use."""
+    """Watches every NIC DMA context's reads and kernel events, on one
+    daemon thread started on first use."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
@@ -96,25 +96,13 @@ class NicDmaEngine:
                 self._thread.start()
             self._cond.notify()
 
-    def close(self) -> None:
-        """Stop the watcher thread; what it watched is dropped."""
-        with self._cond:
-            thread, self._thread = self._thread, None
-            self._jobs.clear()
-            self._cond.notify()
-        if thread is not None:
-            thread.join()
-
     def _poll(self) -> None:
-        me = threading.current_thread()
         delay = _POLL_MIN_S
         while True:
             with self._cond:
-                while not self._jobs and self._thread is me:
+                while not self._jobs:
                     self._cond.wait()
                     delay = _POLL_MIN_S
-                if self._thread is not me:
-                    return
                 jobs = list(self._jobs)
             ready = [job for job in jobs if job[0]()]
             if not ready:
@@ -129,27 +117,26 @@ class NicDmaEngine:
 
 
 class _SlotView:
-    """The slots one step got, as its StagingBuffer: the step's first
-    staged chunk is in the first slot."""
+    """One step's slots, as its StagingBuffer: its chunks get consecutive
+    slots in the order it stages them. A chunk the kernels skip only fills
+    their pointer list, so it shares the first slot."""
 
-    def __init__(self, staging: SlotStaging, base: int, skipped: int) -> None:
+    def __init__(self, staging: SlotStaging, base: int) -> None:
         self._staging = staging
         self._base = base
-        self._skipped = skipped
+        self._slots: dict[int, int] = {}
 
     def get_temp_object_group_buffer(
         self, batch_idx: int, object_group_idx: int
     ) -> torch.Tensor:
-        return self._staging.get_temp_object_group_buffer(
-            self._slot(batch_idx), object_group_idx
-        )
+        slot = self._slots.setdefault(batch_idx, self._base + len(self._slots))
+        return self._staging.get_temp_object_group_buffer(slot, object_group_idx)
 
     def get_temp_kernel_group_buffer(
         self, batch_idx: int, kernel_group_idx: int
     ) -> torch.Tensor:
-        return self._staging.get_temp_kernel_group_buffer(
-            self._slot(batch_idx), kernel_group_idx
-        )
+        slot = self._slots.get(batch_idx, self._base)
+        return self._staging.get_temp_kernel_group_buffer(slot, kernel_group_idx)
 
     def get_temp_staging_buffer(self, num_bytes: int) -> torch.Tensor | None:
         flat = self._staging.buffer
@@ -158,26 +145,6 @@ class _SlotView:
             return None
         return flat[start : start + num_bytes]
 
-    def _slot(self, batch_idx: int) -> int:
-        # The kernels skip the chunks before the first staged one; their
-        # pointers only fill the list.
-        return self._base + max(0, batch_idx - self._skipped)
-
-
-class _Probe(_SlotView):
-    """A view at slot 0 that notes the first chunk a step stages."""
-
-    def __init__(self, staging: SlotStaging) -> None:
-        super().__init__(staging, 0, 0)
-        self.first_chunk: int | None = None
-
-    def get_temp_object_group_buffer(
-        self, batch_idx: int, object_group_idx: int
-    ) -> torch.Tensor:
-        if self.first_chunk is None or batch_idx < self.first_chunk:
-            self.first_chunk = batch_idx
-        return super().get_temp_object_group_buffer(batch_idx, object_group_idx)
-
 
 def _slot_start(staging: SlotStaging, slot: int) -> int:
     return staging.get_temp_object_group_buffer(slot, 0).data_ptr()
@@ -185,16 +152,10 @@ def _slot_start(staging: SlotStaging, slot: int) -> int:
 
 @dataclass
 class _KeptStep:
-    """A step waiting for its flush.
-
-    Attributes:
-        step: The step, with its own copy of the block ids.
-        skipped: Leading chunks of the batch that are not staged.
-        slots: Consecutive slots the staged objects cover.
-    """
+    """A step waiting for its flush, with its own copy of the block ids and
+    the number of consecutive slots its objects cover."""
 
     step: StepTransfer
-    skipped: int
     slots: int
 
 
@@ -321,18 +282,15 @@ class NicDmaContext(DMAContext):
         if self._closed:
             raise RuntimeError("The NIC DMA context is closed")
         slots = cast(SlotStaging, self._slots)
-        probe = _Probe(slots)
-        regions = step.staging_regions(probe)
+        regions = step.staging_regions(_SlotView(slots, 0))
         for memory_obj, region in zip(step.memory_objs, regions, strict=True):
             if memory_obj.get_size() != region.nbytes:
                 raise ValueError(
                     f"Object of {memory_obj.get_size()} bytes, staging region "
                     f"of {region.nbytes}"
                 )
-        skipped = probe.first_chunk or 0
         end = max(region.data_ptr() + region.nbytes for region in regions)
-        first = _slot_start(slots, 0) + skipped * self._slot_stride
-        covered = -(-(end - first) // self._slot_stride)
+        covered = -(-(end - _slot_start(slots, 0)) // self._slot_stride)
         if covered > self._half_slots:
             raise ValueError(
                 f"A step of {covered} staging slots, {self._half_slots} per wave"
@@ -340,7 +298,7 @@ class NicDmaContext(DMAContext):
         if self._ids_copy is None or self._ids_copy[0] is not step.block_ids:
             self._ids_copy = (step.block_ids, [ids.clone() for ids in step.block_ids])
         self._kept.append(
-            _KeptStep(replace(step, block_ids=self._ids_copy[1]), skipped, covered)
+            _KeptStep(replace(step, block_ids=self._ids_copy[1]), covered)
         )
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
@@ -465,7 +423,7 @@ class NicDmaContext(DMAContext):
         per_source: dict[str, list[tuple[BorrowedMemoryObj, int]]] = {}
         slot = half * self._half_slots
         for kept in retrieve.waiting.popleft():
-            view = _SlotView(slots, slot, kept.skipped)
+            view = _SlotView(slots, slot)
             slot += kept.slots
             wave.steps.append((kept.step, view))
             regions = kept.step.staging_regions(view)

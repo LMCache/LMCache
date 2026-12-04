@@ -267,13 +267,11 @@ flowchart TD
 
 ### NIC DMA
 
-An object of a `(DRAM, SHADOW)` L1 is owned by a peer and has no local
-bytes. `NicDmaContext` reads it over the transfer channel into staging
-slots of its own, then the step's kernels scatter it:
-
-```
-peer DRAM --transfer channel--> NIC staging slot --kernel--> paged KV
-```
+An object of a `(DRAM, SHADOW)` L1 is owned by a peer
+(`--p2p-load-mode gdr`, see
+[GDR peer adapter](../distributed/l2_adapters/gdr_peer_l2_adapter.md)).
+`NicDmaContext` reads it over the transfer channel into staging slots of
+its own, and the step's kernels scatter it from there.
 
 ```mermaid
 sequenceDiagram
@@ -292,27 +290,15 @@ sequenceDiagram
     W->>W: queue its kernels, on_done(True)
 ```
 
-- **Slots.** `max(2 * max_batch_size, 512 MiB / chunk bytes)`, in two
-  halves, allocated and registered with the transfer channel when the engine
-  registers its KV cache; a registration that fails refuses the engine. Only
-  a server with a DRAM shadow L1 builds this context. A wave fills at most one half, so the next wave's reads overlap the
-  previous wave's kernels. A half is reused when the event recorded after
-  its kernels is complete.
-- **Threads.** One watcher thread per process polls the reads, the leases
-  and the events; it never touches a stream. The kernels are queued on the
-  affinity worker, from a callback the watcher posts
-  (`current_worker_poster`). No stream waits on a value the host writes.
-- **Failure.** A failed read, or a lease that ends while its read is
-  unfinished, reports False; later waves are not read. A half whose read
-  has not stopped is not reused until it has. If no half can become free,
-  the flush reports False at once.
-- **Close.** Waits for the reads in flight and the queued kernels, then
-  deregisters and frees the slots. If a read outlived its lease and has not
-  stopped, the slots stay registered.
-- **Turned on by** `--p2p-load-mode gdr`, which makes the P2P controller
-  borrow peers' objects into a DRAM shadow L1 (see
-  [GDR peer adapter](../distributed/l2_adapters/gdr_peer_l2_adapter.md)).
-- **Not done.** Store.
+- **Slots.** Two halves of `max(2 * max_batch_size, 512 MiB / chunk bytes)`
+  slots, registered when the engine registers its KV cache. A wave fills one
+  half; a half is reused once the event after its kernels completes.
+- **Threads.** A watcher thread polls reads, leases and events; the kernels
+  are queued on the affinity worker. No stream waits on a host-written value.
+- **Failure.** A failed read, or a lease that ends mid-read, reports False.
+  A half is reused only after its read stopped.
+- **Close** waits for reads and kernels, then deregisters. Store is not
+  supported.
 
 ## Problem
 
