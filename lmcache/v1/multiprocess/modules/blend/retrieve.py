@@ -52,14 +52,6 @@ from lmcache.v1.platform.base.cache_context import BaseCacheContext
 logger = init_logger(__name__)
 
 
-def _unpack_block_table(table) -> "tuple[np.ndarray, int, int]":
-    """``(block_ids, tokens_per_block[, slots_per_block])`` -> a 3-tuple;
-    legacy 2-tuples (uncompressed groups) take slots == tokens."""
-    block_ids_np, tokens_per_block = table[0], int(table[1])
-    slots_per_block = int(table[2]) if len(table) > 2 else tokens_per_block
-    return block_ids_np, tokens_per_block, slots_per_block
-
-
 #: No-op reasons already reported (bounded set); each is logged only once.
 _NOOP_REASONS_SEEN: set[str] = set()
 
@@ -467,7 +459,7 @@ class RetrieveMixin:
         for gi, (table, spec) in enumerate(
             zip(cpu_block_tables, group_specs, strict=True)
         ):
-            block_ids_np, tokens_per_block, slots_per_block = _unpack_block_table(table)
+            block_ids_np, tokens_per_block, slots_per_block = table
             ratio = tokens_per_block // slots_per_block
             if any(s % ratio or e % ratio for s, e in run_bounds):
                 # A match off the compression grid cannot be placed slot-wise
@@ -1030,9 +1022,7 @@ class RetrieveMixin:
                     # has fewer blocks than the full group, so [0] isn't safe.
                     num_slots = min(
                         int(ids.shape[0]) * tokens_per_block
-                        for ids, tokens_per_block, _ in map(
-                            _unpack_block_table, cpu_block_tables
-                        )
+                        for ids, tokens_per_block, _ in cpu_block_tables
                     )
                     for r, chunk_objs in zip(
                         cb_match_result, grouped_objs, strict=True

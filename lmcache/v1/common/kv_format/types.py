@@ -53,20 +53,9 @@ class LayoutHints(TypedDict, total=False):
     head_dim: int
 
 
-# uint8 rows vLLM pages as [BS x values][BS x scales] (NL_X_NB_BSV_BSS): fp8 / MXFP4
-# indexer K and the DeepSeek-V4 SM90 main KV. The per-token scale is one transfer word.
-BLOCKED_SCALE_ROWS: frozenset[int] = frozenset({132, 68, 584})
-
-
-def is_blocked_scale_row(row_bytes: int) -> bool:
-    """Whether ``row_bytes``-wide uint8 rows are a blocked-scale record."""
-    return int(row_bytes) in BLOCKED_SCALE_ROWS
-
-
 def blocked_scale_geometry(row_bytes: int) -> tuple[int, int]:
-    """``(value_bytes, scale_bytes)`` of one blocked-scale record. The scale is one
-    transfer word (8 B if the row divides by 8, else 4): never assume 4 bytes."""
-    if not is_blocked_scale_row(row_bytes):
-        raise ValueError(f"{row_bytes}-byte rows are not a blocked-scale record")
+    """``(value_bytes, scale_bytes)`` of one blocked-scale record
+    (``NL_X_NB_BSV_BSS``). The scale is one transfer word (8 B if the row divides
+    by 8, else 4): never assume 4 bytes."""
     scale_bytes = 8 if row_bytes % 8 == 0 else 4
     return row_bytes - scale_bytes, scale_bytes

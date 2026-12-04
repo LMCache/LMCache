@@ -18,7 +18,6 @@ from lmcache.v1.common.kv_format.types import (
     KV_LAYOUT_NAMES,
     DiscoverableKVCache,
     LayoutHints,
-    is_blocked_scale_row,
 )
 from lmcache.v1.common.logging import init_logger
 import lmcache.lmcache_native as lmcache_native
@@ -39,10 +38,15 @@ def resolve_vllm_kv_layout(layout_hints: LayoutHints) -> str:
     return kv_layout
 
 
+# uint8 rows vLLM pages as [BS x values][BS x scales] (NL_X_NB_BSV_BSS): the fp8 /
+# MXFP4 DSA indexer K (132 / 68 B) and the DeepSeek-V4 SM90 main KV (584 B). vLLM
+# does not declare this layout, so its detector recognizes the row widths.
+_VLLM_BLOCKED_SCALE_ROWS = frozenset({132, 68, 584})
+
+
 def _is_blocked_scale_plane(t: torch.Tensor) -> bool:
-    """Whether a per-layer uint8 plane is a blocked-scale page (DSA indexer K,
-    DeepSeek-V4 packed main KV; see ``BLOCKED_SCALE_ROWS``)."""
-    return t.dtype == torch.uint8 and is_blocked_scale_row(int(t.shape[-1]))
+    """Whether a per-layer uint8 plane is a vLLM blocked-scale page."""
+    return t.dtype == torch.uint8 and int(t.shape[-1]) in _VLLM_BLOCKED_SCALE_ROWS
 
 
 class VLLM_Detector(EngineDetector):

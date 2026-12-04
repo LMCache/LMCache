@@ -90,6 +90,14 @@ def test_view_window_past_the_row_is_a_side_plane():
         _cb_group_rope_geometry(_group(), 1, 132, 64, 0, rot=(224, 64), row_elems=66)
 
 
+def test_float_window_past_the_row_declines_the_plan():
+    """On a float row the same misfit is a misdeclared window, not a side plane:
+    a plain error, so the planner declines instead of scattering un-rotated KV."""
+    with pytest.raises(RuntimeError) as excinfo:
+        _cb_group_rope_geometry(_group(), 1, 66, 64, 0, rot=(224, 64))
+    assert not isinstance(excinfo.value, RopeWindowDoesNotFit)
+
+
 def test_compressed_group_is_rotatable():
     """Compressed groups are no longer refused (the kernel steps positions)."""
     group = SimpleNamespace(

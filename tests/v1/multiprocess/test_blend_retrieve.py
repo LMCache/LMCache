@@ -162,8 +162,8 @@ def test_native_plan_specs_stamped_and_cached():
     # Chunks 0/1 shifted (old != cur), chunk 2 prefix (old == cur).
     runs = [[pair(0, 4, 100), pair(4, 8, 104), pair(8, 12, 8)]]
     cpu_block_tables = [
-        (np.array([10, 11, 12], dtype=np.int64), 4),
-        (np.array([20, 21, 22], dtype=np.int64), 4),
+        (np.array([10, 11, 12], dtype=np.int64), 4, 4),
+        (np.array([20, 21, 22], dtype=np.int64), 4, 4),
     ]
 
     plan = eng._build_cb_retrieve_plan_flat(
@@ -230,8 +230,8 @@ def test_flat_plan_tables_encode_every_work_item():
     # Chunks 0/1 shifted, chunk 2 prefix (old == cur).
     runs = [[pair(0, 4, 100), pair(4, 8, 104), pair(8, 12, 8)]]
     cpu_block_tables = [
-        (np.array([10, 11, 12], dtype=np.int64), 4),
-        (np.array([20, 21, 22], dtype=np.int64), 4),
+        (np.array([10, 11, 12], dtype=np.int64), 4, 4),
+        (np.array([20, 21, 22], dtype=np.int64), 4, 4),
     ]
 
     plan = eng._build_cb_retrieve_plan_flat(
@@ -284,8 +284,8 @@ def test_flat_plan_emits_no_rope_rows_for_a_nope_model():
     # Every chunk shifted (old != cur) — the worst case for rope rows.
     runs = [[pair(0, 4, 100), pair(4, 8, 104), pair(8, 12, 108)]]
     cpu_block_tables = [
-        (np.array([10, 11, 12], dtype=np.int64), 4),
-        (np.array([20, 21, 22], dtype=np.int64), 4),
+        (np.array([10, 11, 12], dtype=np.int64), 4, 4),
+        (np.array([20, 21, 22], dtype=np.int64), 4, 4),
     ]
 
     with_rope = eng._build_cb_retrieve_plan_flat(
@@ -331,8 +331,8 @@ def test_flat_tables_alternate_disjoint_slot_halves():
         ]
     ]
     cpu_block_tables = [
-        (np.arange(12, dtype=np.int64), 4),
-        (np.arange(12, dtype=np.int64) + 100, 4),
+        (np.arange(12, dtype=np.int64), 4, 4),
+        (np.arange(12, dtype=np.int64) + 100, 4, 4),
     ]
     plan = eng._build_cb_retrieve_plan_flat(
         gpu_context, rope_state, cpu_block_tables, runs, max_batch=4
@@ -374,8 +374,8 @@ def test_flat_plan_stages_a_repeated_chunk_from_host_once():
         [pair(12, 100, a), pair(16, 104, b), pair(20, 200, c)],
     ]
     cpu_block_tables = [
-        (np.arange(8, dtype=np.int64), 4),
-        (np.arange(8, dtype=np.int64) + 100, 4),
+        (np.arange(8, dtype=np.int64), 4, 4),
+        (np.arange(8, dtype=np.int64) + 100, 4, 4),
     ]
     plan = eng._build_cb_retrieve_plan_flat(
         gpu_context, rope_state, cpu_block_tables, runs, max_batch=8
@@ -406,8 +406,8 @@ def test_native_plan_falls_back_for_non_lazy_objects():
     obj.parent.return_value = object()  # not a LazyMemoryAllocator
     runs = [[(SimpleNamespace(cur_st=0, cur_ed=4, old_st=100), (obj,))]]
     cpu_block_tables = [
-        (np.array([10], dtype=np.int64), 4),
-        (np.array([20], dtype=np.int64), 4),
+        (np.array([10], dtype=np.int64), 4, 4),
+        (np.array([20], dtype=np.int64), 4, 4),
     ]
     assert (
         eng._build_cb_retrieve_plan_flat(

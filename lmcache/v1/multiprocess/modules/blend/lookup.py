@@ -140,10 +140,7 @@ class LookupMixin:
             if entry.model_name != key.model_name or entry.world_size != key.world_size:
                 continue
             for kg in entry.cache_context.kv_layer_groups_manager.kernel_groups:
-                spb = int(getattr(kg, "slots_per_block", 0) or 0)
-                tpb = int(getattr(kg, "tokens_per_block", 0) or 0)
-                if spb > 0 and tpb > spb and tpb % spb == 0:
-                    align = max(align, tpb // spb)
+                align = max(align, kg.tokens_per_block // kg.slots_per_block)
         return align
 
     @staticmethod

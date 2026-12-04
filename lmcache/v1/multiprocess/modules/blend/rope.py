@@ -172,7 +172,7 @@ def _cb_group_rope_geometry(
         layout.
 
     Raises:
-        RopeWindowDoesNotFit: If a declared window ends past the row.
+        RopeWindowDoesNotFit: If a declared window ends past a viewed uint8 row.
         RuntimeError: On an unsupported kv_size, a head_size/hidden_dim
             mismatch, or a float-row window that does not end the row.
     """
@@ -186,7 +186,10 @@ def _cb_group_rope_geometry(
             )
         row = hidden_dim if row_elems is None else row_elems
         if rot_offset + rot_width > row:
-            raise RopeWindowDoesNotFit(
+            # Only a viewed uint8 row can be a side plane (indexer K next to the
+            # packed main KV). On a float row this is a misdeclared window.
+            error = RuntimeError if row_elems is None else RopeWindowDoesNotFit
+            raise error(
                 f"CB: group {group_idx} rope window {rot} ends past the row "
                 f"({row} elements)."
             )
