@@ -309,6 +309,8 @@ class ObjectKeyIdentity:
         self,
         state: dict[str, object] | tuple[dict[str, object] | None, dict[str, object]],
     ) -> None:
+        if isinstance(self, _NativeObjectKeyIdentity):
+            raise FrozenInstanceError("cannot restore state on a native object key identity")
         if isinstance(state, tuple):
             attrs, slots = state
         else:
