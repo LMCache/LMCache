@@ -36,12 +36,14 @@ from lmcache.v1.memory_allocators.lazy_memory_allocator import (  # noqa: E402
 )
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
 )
+from tests.v1.multiprocess.dma_test_utils import no_l1  # noqa: E402
 import lmcache.lmcache_native as lmcache_native  # noqa: E402
 
 pytestmark = [
@@ -109,6 +111,8 @@ def _make_context() -> tuple[GPUCacheContext, list[torch.Tensor]]:
         lmcache_tokens_per_chunk=_CHUNK,
         engine_type=EngineType.VLLM,
     )
+    # The sources come from a bare lazy allocator: no L1 owns them.
+    build_dma_contexts(ctx, no_l1)
     return ctx, tensors
 
 
