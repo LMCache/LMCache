@@ -169,7 +169,9 @@ class MPServerConfig:
     effect only for engines that report their KV head count:
     attention-only, non-MLA vLLM models without PP, DCP or multiple servers,
     under LMCache-driven transfer, and only for models without sliding-window
-    layers. Both TP sizes must divide the model's KV head count."""
+    layers. Both TP sizes must divide the model's KV head count. The
+    source engines must be plain TP on one server; only a source engine
+    registered on this server is checked."""
 
     kv_load_policy: str = "DEFAULT"
     """Per-request choice between serving a lookup and letting the engine

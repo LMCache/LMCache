@@ -415,10 +415,11 @@ operator sets it. A lookup whose own TP equals it skips the cross-TP stage.
   the source world size must report the same head count, or no plan is
   made. A source registered only elsewhere (P2P) cannot be checked and is
   the operator's responsibility, stated in the flag's help.
-- Engine KV formats are not a constraint: each engine's GPU connector maps
-  its own layout (vLLM and SGLang differ) to the LMCache object format above,
-  and the segments are taken on that format. Both sides need the same model,
-  dtype, head size and `chunk_size`, or the keys or shapes differ.
+- Both sides must produce the same LMCache object layout: same model, dtype,
+  head size, KV format (K and V split or packed in one row) and
+  `chunk_size`. The segments are taken on that object layout, so the engine's
+  own paged layout does not matter, but a source whose objects pack K and V
+  differently has rows the plan would slice at the wrong offsets.
 - The engine must send the KV head count. vLLM does; the SGLang MP connector
   sends only `kv_list_layout`, so the cross-TP stage is off for SGLang.
 
@@ -507,7 +508,14 @@ Unit level:
    P2P controller which peers exist. The candidate is a P2P RPC that returns
    the world sizes the peer has registered for a model. A peer can hold
    several, so the answer is a list.
-2. Repeated prefixes on D (see
+2. Verifying a remote source (known limitation of this change). A source
+   that registers only on another server is not checked: a PP, DCP or
+   differently formatted source there gives wrong KV with no error. The
+   flag is opt-in and its help states this. The follow-up is the same P2P
+   RPC as in question 1, extended to return each registered world size's
+   deployment (TP, PP, DCP, head count, dtype, KV format), so the planner
+   refuses a source that is not plain TP with the same object layout.
+3. Repeated prefixes on D (see
    [Lifetime of the source objects](#lifetime-of-the-source-objects)):
    a repeated prefix hits A objects in L1 and reshards again in every
    retrieve. Whether D should also store B objects after a cross-TP
