@@ -17,6 +17,12 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
     # exact match, e.g. for 0.5.7:
     pip install lmcache==0.5.7 lmcache-rust-raw-block-io==0.5.7
 
+Put RawBlock settings in ``setup_config``. Existing flat ``--l2-adapter``
+configurations still work. A setting in ``setup_config`` takes precedence over
+the same flat setting. Rust applies backend defaults and validates these settings
+when the adapter opens. Common settings such as ``eviction``, ``num_workers``,
+and ``per_op_workers`` go at the top level.
+
 **Required fields:**
 
 - ``device_path``: Raw device path or pre-sized file path.
@@ -39,9 +45,10 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
 - ``meta_magic`` / ``meta_version``: Metadata checkpoint identity/version knobs.
 - ``meta_checkpoint_interval_sec`` / ``meta_idle_quiet_ms`` /
   ``meta_enable_periodic`` / ``meta_verify_on_load``: Checkpoint and recovery
-  controls carried over from the legacy raw-block backend. A periodic
-  checkpoint waits for ``meta_idle_quiet_ms`` without I/O, but not for more
-  than one extra interval, so steady traffic cannot hold it off.
+  controls carried over from the legacy raw-block backend. The worker checks
+  for changes once per checkpoint interval. At each check it writes dirty
+  metadata after the quiet period or once the metadata has been dirty for
+  a full interval, so steady traffic cannot hold it off.
 - ``load_checkpoint_on_init``: Load an existing on-device metadata checkpoint
   during startup (default ``true``). Set to ``false`` to start with an empty
   in-memory index instead.
@@ -91,13 +98,13 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   per-TP device-path mappings in MP mode.
 - ``raw_block`` remains ``"type": "raw_block"`` for all supported engines.
 - ``raw_block`` owns on-device slot allocation, checkpointing, and recovery
-  through ``RawBlockCore``. Slot reclamation is driven by the shared/global
+  through the Rust ``RawBlockConnector``. Slot reclamation is driven by the shared/global
   L2 eviction controller or explicit ``delete()`` calls.
-- header recovery dispatches by the engine's ``max_batch_size``. Engines with
-  ``max_batch_size == 1`` (such as posix) validate per-slot headers with an
-  internal pool of 8 reader threads, while engines with ``max_batch_size > 1``
-  (such as io_uring including ``io_uring_cmd``) read the same headers through
-  the shared batched path in ``max_batch_size``-sized chunks.
+- Recovery uses the newest readable checkpoint with a valid CRC. If both
+  copies are missing, invalid or unreadable, the adapter starts with an
+  empty index and logs any read errors.
+- Header verification during recovery uses up to 8 POSIX readers or batches
+  of up to 64 headers with io_uring, including ``io_uring_cmd``.
 - ``slot_bytes``, ``header_bytes``, and ``meta_total_bytes`` must be multiples
   of ``block_align``.
 - If ``use_odirect`` or ``use_uring_cmd`` is enabled, the server's
@@ -141,9 +148,10 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   does not affect FDP placement. For example, ``batch:app-a`` and
   ``batch:app-b`` share the ``batch`` bucket: local rank 0 from both
   applications shares one placement identifier, local rank 1 shares another,
-  and so on. Each bucket can use at most the detected visible GPU count worth
-  of placement identifiers. Extra ranks, or buckets that cannot obtain an
-  identifier, store with no FDP directive.
+  and so on. Each bucket can use at most one placement identifier per device
+  visible to LMCache's active runtime. Extra ranks, or buckets that cannot
+  obtain an identifier, store with no FDP directive. If runtime detection
+  fails or reports no devices, rank placement uses no FDP directives.
 - Sharing placement identifiers within a bucket can be intentional because the
   available FDP placement-identifier pool is finite. Operators can assign the
   same prefix to applications with similar cache lifetimes, or use a distinct
@@ -199,7 +207,7 @@ attempted once during adapter initialization.
 
 If registration fails, the adapter logs a warning and continues with ordinary
 io_uring. The adapter can therefore remain healthy even when fixed buffers
-are inactive. Check ``RawBlockL2Adapter.report_status()["core"]`` for:
+are inactive. These fields are reported under ``core`` in the adapter status.
 
 - ``fixed_buffers_registered``: ``true`` only after successful kernel
   registration.
@@ -243,7 +251,7 @@ A bare ``127.0.0.1:5555`` also selects the default gRPC request transport.
 .. code-block:: bash
 
     # Basic raw_block with posix I/O
-    --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "block_align": 4096, "header_bytes": 4096, "meta_total_bytes": 268435456, "use_odirect": true, "num_store_workers": 2, "num_lookup_workers": 1, "num_load_workers": 4}'
+    --l2-adapter '{"type": "raw_block", "setup_config": {"device_path": "/dev/nvme0n1", "slot_bytes": 1048576}, "per_op_workers": {"store": 2, "lookup": 1, "retrieve": 4}}'
 
     # With io_uring
     --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "io_engine": "io_uring", "iouring_queue_depth": 256, "use_odirect": true}'
