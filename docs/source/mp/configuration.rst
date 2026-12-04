@@ -438,6 +438,16 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
+   * - ``--p2p-load-mode``
+     - ``l1``
+     - ``l1`` copies a peer's KV into the local DRAM L1 at lookup. ``gdr``
+       borrows it (the owner keeps its read lock) and reads it into GPU
+       memory at retrieve, without using local L1 capacity. ``gdr`` requires
+       ``--p2p-transfer-engine nixl`` and excludes ``--enable-p2p-write``.
+       See :ref:`p2p-gpu-direct-borrowing`. ``cxl`` (experimental) borrows it
+       in place from a CXL pool every server maps; it turns P2P on without
+       ``--p2p-advertise-url`` and needs a Device-DAX L1 with
+       ``--cxl-pool-id``. See :ref:`p2p-cxl-borrowing`.
    * - ``--enable-p2p-write``
      - off
      - Store objects into peers' L1 once the local DRAM L1 is fuller than
@@ -518,6 +528,14 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        The range must fit within the device, and offset and size must be
        multiples of the device alignment.
        ``--l1-manager`` key: ``offset_gb``.
+   * - ``--cxl-pool-id``
+     - ``""``
+     - Experimental. Name of the shared CXL pool ``--l1-devdax-path`` belongs
+       to. The slab at ``--l1-devdax-offset-gb`` then starts with one
+       ``--l1-align-bytes`` identity header before the ``--l1-size-gb``
+       payload, so two servers' offsets must be at least size plus alignment
+       apart. Needs ``--l1-align-bytes`` to be a multiple of the device
+       alignment (2097152 for a 2 MiB device).
    * - ``--l1-mlock``
      - ``False``
      - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot

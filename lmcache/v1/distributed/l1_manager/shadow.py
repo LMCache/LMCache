@@ -29,7 +29,11 @@ from lmcache.v1.distributed.l1_manager.base import (
     l1_mgr_synchronized,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
-from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    MappedBorrowedMemoryObj,
+    MemoryObj,
+)
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 
 # The L1 medium a borrowed segment is reported as; other segments cannot be
@@ -38,6 +42,13 @@ _BACKEND_BY_SEGMENT: dict[MemorySegment, L1BackendType] = {
     MemorySegment.DRAM: L1BackendType.DRAM,
     MemorySegment.CXL: L1BackendType.DEVDAX,
     MemorySegment.GDS: L1BackendType.GDS,
+}
+
+
+# The placeholder a segment's borrowers bind: a segment this host maps too
+# is read through a local view, any other over the transport.
+_PLACEHOLDER_BY_SEGMENT: dict[MemorySegment, type[BorrowedMemoryObj]] = {
+    MemorySegment.CXL: MappedBorrowedMemoryObj,
 }
 
 
@@ -81,7 +92,12 @@ class ShadowL1Manager(BaseL1Manager):
         self._memory_tags = MemoryTags(
             segment=config.segment, residency=MemoryResidency.SHADOW
         )
-        super().__init__(config, ShadowL1MemoryManager())
+        super().__init__(
+            config,
+            ShadowL1MemoryManager(
+                _PLACEHOLDER_BY_SEGMENT.get(config.segment, BorrowedMemoryObj)
+            ),
+        )
         # The overrides below extend a base primitive under one critical
         # section, so the base's lock must let the same thread re-enter it.
         self._lock = threading.RLock()  # type: ignore[assignment]

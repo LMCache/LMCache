@@ -5,6 +5,7 @@
 from collections.abc import Iterator, Sequence
 from typing import cast
 from unittest.mock import MagicMock
+import argparse
 import time
 
 # Third Party
@@ -24,6 +25,9 @@ from lmcache.v1.distributed.config import (
     L1ManagerConfig,
     L1MemoryManagerConfig,
     ShadowL1ManagerConfig,
+    add_storage_manager_args,
+    parse_args_to_config,
+    with_shadow_l1,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import (
@@ -31,7 +35,11 @@ from lmcache.v1.distributed.l1_manager import (
     ShadowL1Manager,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
-from lmcache.v1.memory_management import BorrowedMemoryObj, TensorMemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    MappedBorrowedMemoryObj,
+    TensorMemoryObj,
+)
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 import lmcache.v1.memory_management as memory_management
@@ -170,6 +178,46 @@ def test_placeholder_is_invalid_until_bound_once() -> None:
     assert lease.releases == 1 and not obj.is_valid()
 
 
+def test_a_shadow_stages_the_placeholder_type_of_its_segment() -> None:
+    """A CXL shadow stages placeholders that can hold a mapped view; a DRAM
+    shadow's are read over the transport."""
+    cxl = ShadowL1Manager(ShadowL1ManagerConfig(tag="cxl", segment=MemorySegment.CXL))
+    dram = _shadow()
+    try:
+        assert isinstance(_stage(cxl), MappedBorrowedMemoryObj)
+        assert not isinstance(_stage(dram), MappedBorrowedMemoryObj)
+    finally:
+        cxl.close()
+        dram.close()
+
+
+def test_mapped_placeholder_exposes_the_owners_bytes_until_released() -> None:
+    """Bound to a view of the owner's bytes, a mapped placeholder reads like
+    a host-memory object; its release drops the view and ends the lease."""
+    _, (obj,) = ShadowL1MemoryManager(MappedBorrowedMemoryObj).allocate(LAYOUT, 1)
+    assert isinstance(obj, MappedBorrowedMemoryObj)
+    assert not obj.is_valid() and obj.raw_tensor is None and obj.tensor is None
+    owned = _bytes()
+    with pytest.raises(ValueError, match="does not match"):
+        obj.bind_view(Lease().pair, view=owned[:-1], address=0, source="peer")
+    with pytest.raises(ValueError, match="address and source"):
+        obj.bind_view(Lease().pair, view=owned, address=0, source="")
+    lease = Lease()
+    obj.bind_view(lease.pair, view=owned, address=0, source="peer")
+    assert obj.is_valid() and obj.is_bound and not obj.is_remote
+    assert obj.raw_tensor is owned and obj.data_ptr == owned.data_ptr()
+    assert obj.tensor is not None and obj.tensor.shape == LAYOUT.shapes[0]
+    assert obj.get_tensor(1) is None
+    assert bytes(obj.byte_array) == bytes([7]) * PAGE
+    with pytest.raises(RuntimeError, match="already bound"):
+        obj.bind_view(Lease().pair, view=owned, address=0, source="peer")
+    obj.release()
+    assert lease.releases == 1 and not obj.is_valid()
+    assert obj.raw_tensor is None and obj.tensor is None
+    with pytest.raises(RuntimeError, match="no local bytes"):
+        _ = obj.data_ptr
+
+
 def _placeholders(count: int) -> list[BorrowedMemoryObj]:
     """Fresh placeholders straight from the shadow's memory manager."""
     _, objs = ShadowL1MemoryManager().allocate(LAYOUT, count)
@@ -227,6 +275,24 @@ def test_shadow_mirrors_its_local_medium_as_shadow(shadow: ShadowL1Manager) -> N
     assert shadow.get_capacity_bytes() == 0
     assert shadow.get_memory_usage() == (0, 0)
     assert shadow.get_l1_memory_desc() is None
+
+
+def test_a_borrowing_server_gets_one_shadow_l1_with_the_read_ttl() -> None:
+    """The server adds the shadow a borrowing load mode needs, after the L1
+    that owns memory and with its lock TTLs; a config that has one is kept."""
+    parser = add_storage_manager_args(argparse.ArgumentParser())
+    config = parse_args_to_config(
+        parser.parse_args(
+            ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
+            + ["--l1-read-ttl-seconds", "123"]
+        )
+    )
+    borrowing = with_shadow_l1(config, MemorySegment.DRAM)
+    owner, shadow = borrowing.l1_manager_configs
+    assert owner is config.l1_manager_configs[0]
+    assert isinstance(shadow, ShadowL1ManagerConfig)
+    assert (shadow.segment, shadow.read_ttl_seconds) == (MemorySegment.DRAM, 123)
+    assert with_shadow_l1(borrowing, MemorySegment.DRAM) is borrowing
 
 
 def test_a_segment_no_l1_backs_is_refused() -> None:

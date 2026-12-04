@@ -14,10 +14,12 @@ from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import DevDaxL1MemoryManager
 from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+    CxlArenaDescriptor,
     DevDaxArenaState,
     DevDaxArenaStatus,
     DevDaxRemoveMode,
 )
+from lmcache.v1.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 
@@ -64,6 +66,24 @@ class DevDaxL1Manager(BaseL1Manager):
     def get_memory_tags(self) -> MemoryTags:
         """Return ``(CXL, LOCAL)``."""
         return MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
+
+    @property
+    def cxl_arena(self) -> CxlArenaDescriptor | None:
+        """Return the owned shared-pool slab, or None without a CXL pool id."""
+        return self._devdax_memory_manager.cxl_arena
+
+    def get_cxl_offset(self, obj: MemoryObj) -> int | None:
+        """Return where a read-reserved object starts in the owned slab.
+
+        Args:
+            obj: Object held under an owner read reservation.
+
+        Returns:
+            The byte offset from the start of the slab's payload, which a
+            peer passes to CxlPeerMapping.view; None without a CXL pool id or
+            for an object outside the slab (a runtime-added arena).
+        """
+        return self._devdax_memory_manager.get_cxl_offset(obj)
 
     def get_capacity_bytes(self) -> int:
         """Return the bytes of every ACTIVE arena.

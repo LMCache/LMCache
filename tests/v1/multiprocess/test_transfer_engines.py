@@ -14,6 +14,7 @@ import torch
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
+    MappedBorrowedMemoryObj,
     MemoryObj,
     MemoryObjMetadata,
 )
@@ -25,16 +26,23 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    RetrieveDMAContexts,
     retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    DMA_CONTEXT_TYPES,
     TransferEngine,
+    build_dma_contexts,
+    get_dma_context,
     run_step,
     select_engine,
     split_into_runs,
     stage,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
+    GpuDmaContext,
+    GpuDmaEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
@@ -54,9 +62,28 @@ _TAGS_BY_L1 = {
 }
 
 
+class _OnStreamContext(DMAContext):
+    """A context with the on-stream defaults and nothing to release."""
+
+    def maybe_execute_bulky_transfer(self, transfer) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _nic_context_without_staging(monkeypatch) -> None:
+    """The real NIC context registers staging with a transfer channel; these
+    tests only route steps to it."""
+    monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, _OnStreamContext)
+
+
 def _cache_context() -> MagicMock:
     """A cache context whose storage manager has L1 managers 1 to 6."""
-    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__)
+    return attach_dma_contexts(
+        MagicMock(), _TAGS_BY_L1.__getitem__, list(_TAGS_BY_L1.values())
+    )
 
 
 def _owned_by(l1_manager_id: int | None) -> MemoryObj:
@@ -138,6 +165,29 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
     )
     assert plans == [(0, 1)]
     assert released == [] and obj.is_valid()
+
+
+def test_gpu_dma_stages_a_cxl_borrow_from_its_mapped_view():
+    """A borrow bound to a view of the owner's bytes is copied from the view
+    like any host-memory object."""
+    obj = MappedBorrowedMemoryObj(
+        MemoryObjMetadata(torch.Size([64]), torch.uint8, 0, 64, 1)
+    )
+    obj.bind_view(
+        (lambda: True, lambda: None),
+        view=torch.arange(64, dtype=torch.uint8),
+        address=0,
+        source="peer",
+    )
+    obj.set_l1_manager(5)
+    region = torch.zeros(64, dtype=torch.uint8)
+    stage(
+        select_engine(_cache_context(), obj),
+        [obj],
+        [region],
+        lmcache_native.TransferDirection.H2D,
+    )
+    assert torch.equal(region, torch.arange(64, dtype=torch.uint8))
 
 
 def test_staging_an_object_a_peer_owns_is_not_implemented():
@@ -264,15 +314,6 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(
     assert calls == [] and done == []
     on_done(result)
     assert done == [result]
-
-
-def test_a_step_of_objects_a_peer_owns_is_not_implemented(cache_context):
-    """Inside a retrieve and outside one."""
-    step = _step([_peer()], [torch.arange(2)], [])
-    with pytest.raises(NotImplementedError):
-        run_step(NIC, cache_context, step)
-    with retrieve_dma_contexts(), pytest.raises(NotImplementedError):
-        run_step(NIC, cache_context, step)
 
 
 def test_an_off_stream_step_outside_a_retrieve_is_an_error(nic_engine, cache_context):
@@ -402,3 +443,76 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         transfer_key="test",
     )
     assert calls == [("gpu_dma", (0, 2))]
+
+
+class _RecordingContext(_OnStreamContext):
+    """Logs its flush and abort under a name; its flush may raise."""
+
+    def __init__(self, name: str, log: list, error: Exception | None = None) -> None:
+        super().__init__(MagicMock(), MagicMock())
+        self._name, self._log, self._error = name, log, error
+
+    def flush(self, on_done) -> None:
+        self._log.append(("flush", self._name))
+        if self._error is not None:
+            raise self._error
+        on_done(True)
+
+    def abort(self) -> None:
+        self._log.append(("abort", self._name))
+
+
+def test_a_failed_retrieve_aborts_its_contexts_in_place_of_the_flush():
+    """A context outlives the retrieve, so steps it kept must not reach the
+    next one."""
+    log: list = []
+    done: list[bool] = []
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _RecordingContext("gpu", log))
+    contexts.get(NIC, lambda: _RecordingContext("nic", log))
+    contexts.flush(False, done.append)
+    assert log == [("abort", "gpu"), ("abort", "nic")]
+    assert done == [False]
+
+
+def test_a_flush_that_raises_aborts_the_contexts_not_flushed_yet():
+    log: list = []
+    done: list[bool] = []
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _RecordingContext("gpu", log, RuntimeError("boom")))
+    contexts.get(NIC, lambda: _RecordingContext("nic", log))
+    with pytest.raises(RuntimeError, match="boom"):
+        contexts.flush(True, done.append)
+    assert log == [("flush", "gpu"), ("abort", "nic")]
+    assert done == []
+
+
+@pytest.mark.parametrize(
+    "l1_ids, built",
+    [
+        ((), {GPU}),
+        ((1,), {GPU}),
+        ((1, 2), {GPU, NVME}),
+        ((1, 3), {GPU, NIC}),
+    ],
+)
+def test_only_the_engines_of_the_servers_l1s_get_a_context(l1_ids, built):
+    """GPU DMA always (objects no L1 owns use it); NVMe DMA only with a GDS
+    L1; NIC DMA only with a DRAM shadow L1, so a server that never borrows
+    allocates no NIC staging."""
+    cache_context = MagicMock()
+    attached: dict = {}
+    cache_context.attach_dma_contexts = attached.update
+    cache_context.dma_context = attached.__getitem__
+    build_dma_contexts(
+        cache_context,
+        _TAGS_BY_L1.__getitem__,
+        [_TAGS_BY_L1[l1_id] for l1_id in l1_ids],
+    )
+    assert isinstance(get_dma_context(cache_context, GPU), GpuDmaContext)
+    for engine in (GPU, NVME, NIC):
+        if engine in built:
+            get_dma_context(cache_context, engine)
+        else:
+            with pytest.raises(LookupError):
+                get_dma_context(cache_context, engine)

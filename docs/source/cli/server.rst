@@ -130,6 +130,15 @@ Commonly used flags include:
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation for P2P reads (default ``nixl``).
+   * - ``--p2p-load-mode MODE``
+     - How a peer's KV is loaded (default ``l1``). ``l1`` copies it into the
+       local DRAM L1 at lookup. ``gdr`` borrows it and reads it straight into
+       GPU memory at retrieve; requires ``--p2p-transfer-engine nixl``,
+       excludes ``--enable-p2p-write``. See :ref:`p2p-gpu-direct-borrowing`.
+       ``cxl`` (experimental) borrows it in place from a CXL pool every
+       server maps; needs a Device-DAX L1 with ``--cxl-pool-id`` and no
+       ``--p2p-advertise-url``, excludes ``--enable-p2p-write``. See
+       :ref:`p2p-cxl-borrowing`.
    * - ``--server-module JSON``
      - Import out-of-tree ``DiscoverableModule`` classes. Repeatable.
        See :doc:`/developer_guide/extending_lmcache/server_modules`.

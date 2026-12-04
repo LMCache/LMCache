@@ -141,7 +141,13 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   storage manager knows no borrower; the prefetch controller excludes `SHADOW`
   affinity from `NO_LOCK`.
 - **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
-  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)).
+  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md))
+  and the CXL peer adapter (`cxl_peer`,
+  [../l2_adapters/cxl_peer_l2_adapter.md](../l2_adapters/cxl_peer_l2_adapter.md)).
+- **Placeholder type**: a shadow of a segment this host maps too (`CXL`)
+  stages `MappedBorrowedMemoryObj`, which a borrower binds to a view of the
+  owner's bytes; any other shadow stages `BorrowedMemoryObj`, read over the
+  transport.
 
 ## Addressing one L1
 

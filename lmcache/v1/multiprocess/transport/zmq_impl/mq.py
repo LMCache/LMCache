@@ -16,7 +16,10 @@ import zmq
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
-from lmcache.v1.multiprocess.request_handler import HandlerType
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    get_handler_response_type,
+)
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.platform import create_event_notifier
 from lmcache.v1.transport.errors import InvalidRequestError
@@ -530,7 +533,7 @@ class MessageQueueServer(RequestServer):
                 )
                 return False
 
-        return_ann = hints.get("return", sig.return_annotation)
+        return_ann = get_handler_response_type(handler)
         expected_return_cls = rpc_spec.handler_response_type
         if not same_type(return_ann, expected_return_cls):
             logger.error(
