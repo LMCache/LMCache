@@ -202,22 +202,20 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Pending delete events for synchronous delete() calls
         self._pending_delete_events: dict[L2TaskId, threading.Event] = {}
 
-        # Per-key size tracking. ``_key_sizes`` lets us look up byte sizes
-        # at delete time (the native completion only carries booleans, not
-        # sizes) so we can pass them to ``_notify_keys_deleted``. Aggregate
-        # and per-user totals live in the base class — see ``get_usage``.
+        # Legacy connectors use these sizes for delete accounting. Connectors
+        # with ordered callbacks use them for listener replay.
         self._key_sizes: dict[ObjectKey, int] = {}
         self._prepare_request = self._prepare_legacy_request
-        self._native_unlock = self._native_status = self._snapshot = None
+        self._native_unlock = self._native_status = None
         self._notification_lock: AbstractContextManager[object] = nullcontext()
         self._drain_args: tuple[Any, ...] = ()
         if callable(getattr(type(native_client), "inventory", None)):
-            self._snapshot = native_client.inventory
-            self._max_capacity_bytes, keys, sizes = self._snapshot()
+            self._max_capacity_bytes, keys, sizes = native_client.inventory()
+            self._key_sizes.update(zip(keys, sizes, strict=True))
             self._record_stored_bytes(keys, sizes)
             self._notification_lock = threading.Lock()
             self._prepare_request = lambda keys, objects=None: (keys, objects, None)
-            self._drain_args = (self._notify_keys_stored, self._notify_keys_deleted)
+            self._drain_args = (self._on_native_keys_stored, self._on_native_keys_deleted)
             self._native_unlock = native_client.submit_unlock
             self._native_status = native_client.report_status
         # Pending store sizes: native future_id -> (keys, per_key_sizes).
@@ -419,12 +417,13 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
 
     def register_listener(self, listener: L2AdapterListener) -> None:
-        if self._snapshot is None:
+        if not self._drain_args:
             return super().register_listener(listener)
         with self._notification_lock:
-            _, keys, sizes = self._snapshot()
             super().register_listener(listener)
-            if keys:
+            if self._key_sizes:
+                keys = list(self._key_sizes)
+                sizes = list(self._key_sizes.values())
                 try:
                     listener.on_l2_keys_stored(keys, sizes)
                 except Exception:
@@ -483,6 +482,18 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
     # Internal helpers
     # ---------------------------------------------------------------
+
+    # Native callbacks run under _notification_lock, which also guards replay.
+    def _on_native_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        self._key_sizes.update(zip(keys, sizes, strict=True))
+        self._notify_keys_stored(keys, sizes)
+
+    def _on_native_keys_deleted(
+        self, keys: list[ObjectKey], sizes: list[int], capacity_bytes: int | None = None
+    ) -> None:
+        for key in keys:
+            self._key_sizes.pop(key, None)
+        self._notify_keys_deleted(keys, sizes, capacity_bytes)
 
     def _prepare_legacy_request(
         self, keys: list[ObjectKey], objects: list[MemoryObj] | None = None
