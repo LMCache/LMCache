@@ -23,7 +23,9 @@ fn encode_string(value: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
         return Ok(utf8.as_bytes().to_vec());
     }
     value
-        .call_method1("encode", ("utf-8", "surrogatepass"))?
+        .py()
+        .get_type::<PyString>()
+        .call_method1("encode", (value, "utf-8", "surrogatepass"))?
         .extract()
 }
 
@@ -97,10 +99,23 @@ impl KeyContext {
         }
         Ok(())
     }
+
+    fn hash_value(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+fn hash_chunk(context_hash: u64, chunk_hash: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    context_hash.hash(&mut hasher);
+    chunk_hash.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct KeyBatchData {
-    context: KeyContext,
+    context: Arc<KeyContext>,
     packed_hashes: Vec<u8>,
     hash_size: usize,
     hashes: Vec<u64>,
@@ -108,19 +123,17 @@ struct KeyBatchData {
 
 impl KeyBatchData {
     fn new(context: KeyContext, packed_hashes: Vec<u8>, hash_size: usize, count: usize) -> Self {
-        let mut hasher = DefaultHasher::new();
-        context.hash(&mut hasher);
-        let context_hash = hasher.finish();
+        let context_hash = context.hash_value();
         let hashes = (0..count)
             .map(|index| {
-                let mut hasher = DefaultHasher::new();
-                context_hash.hash(&mut hasher);
-                packed_hashes[index * hash_size..(index + 1) * hash_size].hash(&mut hasher);
-                hasher.finish()
+                hash_chunk(
+                    context_hash,
+                    &packed_hashes[index * hash_size..(index + 1) * hash_size],
+                )
             })
             .collect();
         Self {
-            context,
+            context: Arc::new(context),
             packed_hashes,
             hash_size,
             hashes,
@@ -135,14 +148,15 @@ impl KeyBatchData {
 #[pyclass(frozen, module = "lmcache.lmcache_rust_core")]
 #[derive(Clone)]
 pub(super) struct ObjectKey {
-    data: Arc<KeyBatchData>,
-    index: usize,
+    context: Arc<KeyContext>,
+    chunk_hash: Box<[u8]>,
+    hash_value: u64,
 }
 
 impl PartialEq for ObjectKey {
     fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.data, &other.data) || self.data.context == other.data.context)
-            && self.data.chunk_hash(self.index) == other.data.chunk_hash(other.index)
+        (Arc::ptr_eq(&self.context, &other.context) || self.context == other.context)
+            && self.chunk_hash == other.chunk_hash
     }
 }
 
@@ -150,7 +164,7 @@ impl Eq for ObjectKey {}
 
 impl Hash for ObjectKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.data.hashes[self.index]);
+        state.write_u64(self.hash_value);
     }
 }
 
@@ -167,49 +181,50 @@ impl ObjectKey {
         tags: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let context = KeyContext::new(model_name, kv_rank, object_group_id, cache_salt, tags)?;
-        let hash_size = chunk_hash.len();
+        let hash_value = hash_chunk(context.hash_value(), &chunk_hash);
         Ok(Self {
-            data: Arc::new(KeyBatchData::new(context, chunk_hash, hash_size, 1)),
-            index: 0,
+            context: Arc::new(context),
+            chunk_hash: chunk_hash.into_boxed_slice(),
+            hash_value,
         })
     }
 
     #[getter]
     fn chunk_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.data.chunk_hash(self.index))
+        PyBytes::new(py, &self.chunk_hash)
     }
 
     #[getter]
     fn model_name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        decode_string(py, &self.data.context.model_name)
+        decode_string(py, &self.context.model_name)
     }
 
     #[getter]
     fn kv_rank(&self) -> BigInt {
-        self.data.context.kv_rank.clone()
+        self.context.kv_rank.clone()
     }
 
     #[getter]
     fn object_group_id(&self) -> BigInt {
-        self.data.context.object_group_id.clone()
+        self.context.object_group_id.clone()
     }
 
     #[getter]
     fn cache_salt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        decode_string(py, &self.data.context.cache_salt)
+        decode_string(py, &self.context.cache_salt)
     }
 
     #[getter]
     fn tags<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let tags = PyDict::new(py);
-        for (key, value) in &self.data.context.tags {
+        for (key, value) in &self.context.tags {
             tags.set_item(decode_string(py, key)?, decode_string(py, value)?)?;
         }
         Ok(tags)
     }
 
     fn __hash__(&self) -> u64 {
-        self.data.hashes[self.index]
+        self.hash_value
     }
 
     fn __eq__(&self, other: &Self) -> bool {
@@ -219,7 +234,7 @@ impl ObjectKey {
 
 #[pyclass(frozen, sequence, module = "lmcache.lmcache_rust_core")]
 pub(super) struct ObjectKeyBatch {
-    data: Arc<KeyBatchData>,
+    data: KeyBatchData,
 }
 
 #[pymethods]
@@ -248,9 +263,7 @@ impl ObjectKeyBatch {
         let context = KeyContext::new(model_name, kv_rank, object_group_id, cache_salt, tags)?;
         let packed = packed_hashes.to_vec();
         let data = py.allow_threads(move || KeyBatchData::new(context, packed, hash_size, count));
-        Ok(Self {
-            data: Arc::new(data),
-        })
+        Ok(Self { data })
     }
 
     fn __len__(&self) -> usize {
@@ -264,9 +277,11 @@ impl ObjectKeyBatch {
         if index < 0 || index as usize >= self.data.hashes.len() {
             return Err(PyIndexError::new_err("key index out of range"));
         }
+        let index = index as usize;
         Ok(ObjectKey {
-            data: Arc::clone(&self.data),
-            index: index as usize,
+            context: Arc::clone(&self.data.context),
+            chunk_hash: self.data.chunk_hash(index).into(),
+            hash_value: self.data.hashes[index],
         })
     }
 
