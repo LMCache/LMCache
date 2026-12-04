@@ -3,6 +3,7 @@
 result: its read locks are released when the session is destroyed."""
 
 # Standard
+from pathlib import Path
 from typing import Callable
 from unittest.mock import MagicMock
 
@@ -19,6 +20,8 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchResult,
 )
+from lmcache.v1.distributed.retained_read_locks import RetainedReadLocks
+from lmcache.v1.multiprocess import retained_views
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
 
@@ -33,6 +36,8 @@ OWNERS = {
 
 def _module_with_unconsumed_lookup(
     session_ttl: float = 600.0,
+    *,
+    cache_salt: str = "",
 ) -> tuple[LookupModule, MagicMock]:
     """Send one LOOKUP through a lookup module and leave its result unqueried.
 
@@ -59,6 +64,7 @@ def _module_with_unconsumed_lookup(
         total_requested_keys=NUM_CHUNKS,
         submit_time=0.0,
     )
+    ctx.storage_manager.retained_reads = RetainedReadLocks()
     module = LookupModule(ctx)
     num_tokens = NUM_CHUNKS * CHUNK_SIZE
     key = IPCCacheServerKey.from_token_ids(
@@ -69,6 +75,7 @@ def _module_with_unconsumed_lookup(
         start=0,
         end=num_tokens,
         request_id=REQUEST_ID,
+        cache_salt=cache_salt,
     )
     module.lookup(key, 1)
     return module, ctx
@@ -136,3 +143,35 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
     ctx.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_ended_retained_lookup_releases_only_its_session_leases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    salt = "retained-test"
+    monkeypatch.setenv("LMCACHE_ZC_DIR", str(tmp_path))
+    monkeypatch.setenv("LMCACHE_ZC_SALT", salt)
+    store = MagicMock()
+    leases = [MagicMock() for _ in range(NUM_CHUNKS)]
+    other_lease = MagicMock()
+    store.acquire.side_effect = [*leases, other_lease]
+    monkeypatch.setattr(retained_views, "get_store", lambda ctx: store)
+    module, ctx = _module_with_unconsumed_lookup(cache_salt=salt)
+    locks = ctx.storage_manager.retained_reads
+    other_session = object()
+    shared_key = store.acquire.call_args_list[0].args[0]
+    assert locks.reserve_prefix(store, id(other_session), [shared_key]) == 1
+
+    for lease in leases:
+        lease.__enter__.assert_called_once()
+        lease.__exit__.assert_not_called()
+    module.end_session(REQUEST_ID)
+
+    for lease in leases:
+        lease.__exit__.assert_called_once()
+    other_lease.__exit__.assert_not_called()
+    ctx.storage_manager.submit_prefetch_task.assert_not_called()
+    ctx.storage_manager.abandon_prefetch_task.assert_not_called()
+    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    assert module.report_status()["active_prefetch_jobs"] == 0
+    locks.cancel(id(other_session))
