@@ -552,6 +552,89 @@ def test_lazy_cached_request_store_routes_to_manager_not_metadata() -> None:
     assert (store.op.start, store.op.end) == (0, 3 * TOKENS_PER_BLOCK)
 
 
+@pytest.mark.parametrize(
+    ("lazy_offload", "stored_after_prompt", "stored_after_decode"),
+    [
+        (
+            True,
+            [(0, 3 * TOKENS_PER_BLOCK)],
+            [(0, 3 * TOKENS_PER_BLOCK), (3 * TOKENS_PER_BLOCK, 4 * TOKENS_PER_BLOCK)],
+        ),
+        (False, [(0, 4 * TOKENS_PER_BLOCK)], [(0, 4 * TOKENS_PER_BLOCK)]),
+    ],
+)
+def test_prompt_end_chunk_waits_for_the_hash_lookahead_only_when_lazy(
+    monkeypatch: pytest.MonkeyPatch,
+    lazy_offload: bool,
+    stored_after_prompt: list[tuple[int, int]],
+    stored_after_decode: list[tuple[int, int]],
+) -> None:
+    """With ``num_hash_lookahead_tokens=1`` vLLM hashes a block only once the
+    next token exists, and lazy offload skips unhashed blocks: the last chunk
+    of a chunk-aligned prompt is offered one step later. Eager stores do not
+    read the hash and store it at once.
+    """
+    harness = _constructed_harness(monkeypatch, lazy_offload)
+    tokens = list(range(4 * TOKENS_PER_BLOCK))
+    _arrive(harness, "LA", tokens, num_computed_tokens=0)
+    metadata = LMCacheMPConnectorMetadata()
+
+    harness.connector._process_new_requests(
+        SimpleNamespace(  # type: ignore[arg-type]
+            scheduled_new_reqs=[SimpleNamespace(req_id="LA", num_computed_tokens=0)],
+            num_scheduled_tokens={"LA": len(tokens)},
+        ),
+        metadata,
+    )
+    assert _stored_ranges(harness, metadata) == stored_after_prompt
+
+    # The first decode step adds the token after the prompt.
+    tokens.append(len(tokens))
+    harness.connector._process_cached_requests(
+        SimpleNamespace(  # type: ignore[arg-type]
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["LA"],
+                new_block_ids=[None],
+                resumed_req_ids=set(),
+                num_computed_tokens=[len(tokens) - 1],
+            ),
+            num_scheduled_tokens={"LA": 1},
+        ),
+        metadata,
+    )
+    assert _stored_ranges(harness, metadata) == stored_after_decode
+
+
+@pytest.mark.parametrize(
+    ("lazy_offload", "stored_end"),
+    [(True, 3 * TOKENS_PER_BLOCK), (False, 4 * TOKENS_PER_BLOCK)],
+)
+def test_cached_request_prompt_end_waits_for_the_hash_lookahead_only_when_lazy(
+    monkeypatch: pytest.MonkeyPatch, lazy_offload: bool, stored_end: int
+) -> None:
+    """The cached-request path applies the same hold-back when it finishes a
+    prompt."""
+    harness = _constructed_harness(monkeypatch, lazy_offload)
+    tokens = list(range(4 * TOKENS_PER_BLOCK))
+    _arrive(harness, "LA", tokens, num_computed_tokens=2 * TOKENS_PER_BLOCK)
+    metadata = LMCacheMPConnectorMetadata()
+
+    harness.connector._process_cached_requests(
+        SimpleNamespace(  # type: ignore[arg-type]
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["LA"],
+                new_block_ids=[[]],
+                resumed_req_ids={"LA"},
+                num_computed_tokens=[2 * TOKENS_PER_BLOCK],
+            ),
+            num_scheduled_tokens={"LA": 2 * TOKENS_PER_BLOCK},
+        ),
+        metadata,
+    )
+
+    assert _stored_ranges(harness, metadata) == [(0, stored_end)]
+
+
 def test_consumer_role_offers_no_new_request_store_to_the_manager() -> None:
     """A kv_consumer never writes, so the lazy manager must stay empty."""
     harness = _make_connector()
@@ -700,3 +783,60 @@ def test_shutdown_delegates_final_log_before_adapter_shutdown() -> None:
         "manager.log_final_stats",
         "adapter.shutdown",
     ]
+
+
+def _constructed_harness(
+    monkeypatch: pytest.MonkeyPatch, lazy_offload: bool
+) -> _Harness:
+    """Build a scheduler connector through ``__init__`` on a vLLM that hashes
+    a block one token late, then record its lazy store candidates."""
+    manager = _RecordingManager()
+    adapter = _FakeSchedulerAdapter(manager.call_log)
+    monkeypatch.setattr(
+        mp_connector_module, "LMCacheMPSchedulerAdapter", lambda **kwargs: adapter
+    )
+    vllm_config = _make_vllm_config(
+        lazy_offload=lazy_offload, enable_prefix_caching=True
+    )
+    vllm_config.num_hash_lookahead_tokens = 1
+    connector = LMCacheMPConnector(
+        vllm_config,  # type: ignore[arg-type]
+        KVConnectorRole.SCHEDULER,
+    )
+    connector._lazy_offload_manager = manager  # type: ignore[assignment]
+    return _Harness(connector, manager, adapter)
+
+
+def _arrive(
+    harness: _Harness, request_id: str, tokens: list[int], num_computed_tokens: int
+) -> None:
+    """Look a waiting request up and give it blocks for every token."""
+    request = SimpleNamespace(
+        request_id=request_id,
+        status=RequestStatus.WAITING,
+        cache_salt=None,
+        lora_request=None,
+        all_token_ids=tokens,
+        prompt_token_ids=list(tokens),
+        num_prompt_tokens=len(tokens),
+    )
+    harness.connector.get_num_new_matched_tokens(
+        request,  # type: ignore[arg-type]
+        num_computed_tokens=num_computed_tokens,
+    )
+    tracker = harness.connector.request_trackers[request_id]
+    tracker.allocated_block_ids = {
+        0: list(range(1, len(tokens) // TOKENS_PER_BLOCK + 2))
+    }
+
+
+def _stored_ranges(
+    harness: _Harness, metadata: LMCacheMPConnectorMetadata
+) -> list[tuple[int, int]]:
+    """Token ranges offered to the lazy manager, or stored at once if eager."""
+    stores = (
+        harness.manager.candidates
+        if harness.connector.lazy_offload
+        else metadata.requests
+    )
+    return [(store.op.start, store.op.end) for store in stores]

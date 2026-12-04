@@ -63,7 +63,7 @@ expected by `RuntimePluginLauncher`:
 
 ### `safe_asdict` / `make_json_safe`
 
-Public helpers in `lmcache.v1.utils.json_utils` that convert
+Public helpers in `lmcache.v1.common.json_utils` that convert
 dataclass instances to dicts while handling non-serializable
 fields (e.g. `pathlib.Path`) by falling back to `str()`.
 `safe_asdict` operates on dataclass instances; `make_json_safe`

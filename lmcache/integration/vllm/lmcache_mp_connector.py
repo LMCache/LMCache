@@ -609,6 +609,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
     - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
     - lmcache.mp.chunk_size: optional client-side minimum chunk size.
+    - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
@@ -632,6 +633,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
     # appends. The scheduler role sets it from the vLLM config.
     _mamba_relocation_window: int = 0
+    # vLLM's num_hash_lookahead_tokens under lazy offload; 0 otherwise, since
+    # eager stores read no vLLM block hashes.
+    _num_hash_lookahead_tokens: int = 0
 
     def __init__(
         self,
@@ -856,6 +860,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self.lazy_offload = vllm_config.kv_transfer_config.get_from_extra_config(
             "lmcache.mp.lazy_offload", False
         )
+        # With speculative decoding, vLLM hashes a block only after the next few
+        # tokens exist, and lazy offload skips blocks without a hash. So wait for
+        # those tokens before saving (older vLLM has no such field: use 0).
+        if self.lazy_offload:
+            self._num_hash_lookahead_tokens = getattr(
+                vllm_config, "num_hash_lookahead_tokens", 0
+            )
         if self.lazy_offload and self._save_unfull_chunk:
             raise ValueError(
                 "lmcache.mp.save_unfull_chunk does not support lmcache.mp.lazy_offload"
@@ -1865,9 +1876,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             and return_params is not None
             and "cached_token_stats" in params
         ):
-            request_tracker = self._get_request_tracker(request.request_id)
-            num_vllm = request_tracker.num_vllm_hit_tokens
-            num_lmcache = request_tracker.num_lmcache_hit_tokens
+            # None if the request was aborted before its first lookup.
+            request_tracker = self.request_trackers.get(request.request_id)
+            if request_tracker is None:
+                if request.status != RequestStatus.FINISHED_ABORTED:
+                    logger.warning(
+                        "No request tracker for finished request %s "
+                        "(status=%s); reporting zero cached_token_stats",
+                        request.request_id,
+                        request.status,
+                    )
+                num_vllm = num_lmcache = 0
+            else:
+                num_vllm = request_tracker.num_vllm_hit_tokens
+                num_lmcache = request_tracker.num_lmcache_hit_tokens
             return_params["cached_token_stats"] = {
                 "num_vllm_cached_tokens": num_vllm,
                 "num_lmcache_cached_tokens": num_lmcache,
@@ -2105,6 +2127,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
+                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
             )
             if r_meta is not None:
                 # In lazy_offload mode, add to pending queue instead of immediate store
@@ -2163,6 +2186,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
+                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
             )
 
             if r_meta is not None:

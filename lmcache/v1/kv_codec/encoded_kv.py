@@ -215,7 +215,7 @@ def _dtype_to_int(dtype: Optional[torch.dtype]) -> int:
     """Local re-export of the protocol DTYPE_TO_INT to avoid a
     circular import at module-load time."""
     # First Party
-    from lmcache.v1.protocol import DTYPE_TO_INT
+    from lmcache.v1.common.protocol import DTYPE_TO_INT
 
     if dtype not in DTYPE_TO_INT:
         raise UnsupportedConfigError(
@@ -226,7 +226,7 @@ def _dtype_to_int(dtype: Optional[torch.dtype]) -> int:
 
 def _int_to_dtype(idx: int) -> Optional[torch.dtype]:
     # First Party
-    from lmcache.v1.protocol import INT_TO_DTYPE
+    from lmcache.v1.common.protocol import INT_TO_DTYPE
 
     if idx not in INT_TO_DTYPE:
         raise CorruptEncodedKVError(f"unknown dtype index {idx} in encoded header")
