@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DSA indexer k-cache: ``NL x [NB, BS, 132]`` uint8, blocked scales.
+"""Blocked-scale pages: ``NL x [NB, BS, row]`` uint8, values then scales.
 
 Logically identical to the per-layer MLA layout (one plane, ``num_heads ==
 1``), which is what vLLM's ``get_kv_cache_shape`` reports and how the tensor
-registers. The PHYSICAL page layout differs (vllm
-``indexer_k_quant_and_cache``): per block, all tokens' 128-byte fp8 values
-first, then all tokens' 4-byte fp32 scales —
-``[BS x 128 vals][BS x 4B scales]``. Only the transfer kernels care (they
-address values and scales separately); every geometry accessor here matches
-the MLA spec.
+registers. The PHYSICAL page layout differs: per block, all tokens' values
+first, then all tokens' scales — ``[BS x values][BS x scale]``. Records in
+use: the DSA indexer k-cache (132-byte row: 128 fp8 values + a 4-byte fp32
+scale; 68-byte for MXFP4) and the DeepSeek-V4 packed main KV (584-byte row:
+576 value bytes + 8 scale bytes). The split comes from
+``blocked_scale_geometry``. Only the transfer kernels care (they address
+values and scales separately); every geometry accessor here matches the MLA
+spec.
 """
 
 # First Party

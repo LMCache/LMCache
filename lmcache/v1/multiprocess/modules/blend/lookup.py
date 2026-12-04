@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from lmcache.v1.multiprocess.modules.blend.matcher import (
         BlendTokenRangeMatcher,
     )
+    from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+        LMCacheDrivenTransferModule,
+    )
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -113,6 +116,7 @@ class LookupMixin:
         _coordinator: "BlendCoordinatorClient | None"
         _segmented_prefix: bool
         _token_range_matcher: "BlendTokenRangeMatcher"
+        _transfer_module: "LMCacheDrivenTransferModule"
         _pending_fp_hashes: set[bytes]
         _pending_fp_lock: threading.Lock
         _stale_strike: dict[bytes, int]
@@ -122,11 +126,22 @@ class LookupMixin:
 
     def _match_fingerprints(self, key: IPCCacheServerKey) -> list[CBMatchResult]:
         """Drain pending registrations, then return raw fingerprint matches
-        (any order, possibly overlapping)."""
+        (any order, possibly overlapping) on the model's shift grid."""
         self._drain_fingerprints_sync()
         return self._token_range_matcher.match_sub_sequence(
-            unpack_token_ids(key.token_bytes)
+            unpack_token_ids(key.token_bytes), shift_align=self._cb_shift_align(key)
         )
+
+    def _cb_shift_align(self, key: IPCCacheServerKey) -> int:
+        """Shift grid for ``key``'s model: the largest tokens-per-slot ratio over its
+        registered kernel groups (a pooled state cannot straddle a shift); 1 if none."""
+        align = 1
+        for entry in self._transfer_module.context_entries_snapshot().values():
+            if entry.model_name != key.model_name or entry.world_size != key.world_size:
+                continue
+            for kg in entry.cache_context.kv_layer_groups_manager.kernel_groups:
+                align = max(align, kg.tokens_per_block // kg.slots_per_block)
+        return align
 
     @staticmethod
     def _non_overlapping_after_prefix(
@@ -637,6 +652,13 @@ class LookupMixin:
                 candidates = self._poll_coordinator_match(job, rid)
                 if candidates is None:
                     return None  # coordinator still in flight (bounded by deadline)
+                # Coordinator matches did not pass through the local matcher,
+                # which already enforces the shift grid on ``job.matches``.
+                align = self._cb_shift_align(key)
+                if align > 1:
+                    candidates = [
+                        c for c in candidates if (c.cur_st - c.old_st) % align == 0
+                    ]
             else:
                 candidates = job.matches
             # Under SEGMENTED_PREFIX, a same-position match the prefix leg
