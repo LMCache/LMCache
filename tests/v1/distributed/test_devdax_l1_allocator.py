@@ -9,12 +9,15 @@ manager wiring while keeping CI portable.
 # Standard
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 import argparse
 import gc
+import json
 import logging
+import mmap
 import os
 import stat
 import threading
@@ -63,7 +66,12 @@ from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.multiprocess.config import add_mp_server_args
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.server_common.memory.allocators import (
+    devdax_memory_allocator as devdax_allocator_module,
+)
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    CxlArenaDescriptor,
+    CxlPeerMapping,
     DevDaxArenaState,
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
@@ -296,6 +304,220 @@ def test_devdax_allocator_rejects_invalid_offsets(tmp_path):
         DevDaxMemoryAllocator(size=4096, device_path=path, offset=1)
     with pytest.raises(RuntimeError, match="exceeds"):
         DevDaxMemoryAllocator(size=8192, device_path=path, offset=12 * 1024)
+
+
+@pytest.mark.parametrize("pool_offset_pages", [0, 2])
+def test_shared_devdax_allocator_preserves_bytes_outside_slab(
+    tmp_path: Path, pool_offset_pages: int
+) -> None:
+    """A shared arena writes only its header and offset-relative payload, and
+    clears the header identity when it closes."""
+    page = mmap.ALLOCATIONGRANULARITY
+    pool_offset = pool_offset_pages * page
+    path = _make_mmap_file(tmp_path, size=page * 6)
+    allocator = DevDaxMemoryAllocator(
+        size=page,
+        device_path=path,
+        align_bytes=page,
+        pool_id="pool",
+        offset=pool_offset,
+    )
+    arena = allocator.cxl_arena
+    assert arena is not None
+    try:
+        obj = allocator.allocate(torch.Size([page]), torch.uint8)
+        assert obj is not None
+        obj.raw_tensor.fill_(0x5A)
+        allocator.free(obj)
+        del obj
+    finally:
+        allocator.close()
+    data = Path(path).read_bytes()
+    assert data[:pool_offset] == bytes(pool_offset)
+    assert data[pool_offset : pool_offset + page] == bytes(page)
+    assert data[pool_offset + page : pool_offset + 2 * page] == bytes([0x5A]) * page
+    assert data[pool_offset + 2 * page :] == bytes(len(data) - pool_offset - 2 * page)
+
+
+@pytest.mark.parametrize("mapping_kind", ["local", "owner", "peer"])
+def test_devdax_mapping_rejects_range_beyond_capacity(
+    tmp_path: Path, mapping_kind: str
+) -> None:
+    """Local allocation and shared owner/peer mappings enforce device bounds."""
+    page = mmap.ALLOCATIONGRANULARITY
+    path = _make_mmap_file(tmp_path, size=page * 4)
+    with pytest.raises(RuntimeError, match="exceeds.*capacity"):
+        if mapping_kind == "peer":
+            CxlPeerMapping(
+                path, CxlArenaDescriptor("pool", 2 * page, 2 * page, page, "s")
+            )
+        elif mapping_kind == "owner":
+            DevDaxMemoryAllocator(
+                size=2 * page,
+                device_path=path,
+                align_bytes=page,
+                pool_id="pool",
+                offset=2 * page,
+            )
+        else:
+            DevDaxMemoryAllocator(size=5 * page, device_path=path, align_bytes=page)
+
+
+def _shared_slab_manager(path: str, page: int, offset: int = 0) -> DevDaxL1Manager:
+    """A Device-DAX L1 owning a two-page slab of pool "pool" at offset."""
+    return DevDaxL1Manager(
+        L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=2 * page,
+                use_lazy=False,
+                align_bytes=page,
+                shm_name="",
+                devdax_path=path,
+                devdax_offset_in_bytes=offset,
+                cxl_pool_id="pool",
+            ),
+            write_ttl_seconds=600,
+            read_ttl_seconds=300,
+        )
+    )
+
+
+def test_peer_mapping_reads_an_owned_object_at_its_cxl_offset(
+    tmp_path: Path,
+) -> None:
+    """The offset an owner gives for an object locates the same bytes in a
+    peer's mapping of the slab; ranges outside the payload are refused."""
+    page = mmap.ALLOCATIONGRANULARITY
+    path = _make_mmap_file(tmp_path, size=page * 8)
+    owner = _shared_slab_manager(path, page, offset=2 * page)
+    arena = owner.cxl_arena
+    assert arena is not None
+    mapping = CxlPeerMapping(path, arena)
+    try:
+        key = _key()
+        _, obj = owner.reserve_write([key], [False], _layout(page))[key]
+        assert obj is not None and obj.raw_tensor is not None
+        obj.raw_tensor.fill_(0x5A)
+        offset = owner.get_cxl_offset(obj)
+        assert offset is not None
+        view = mapping.view(offset, obj.get_size())
+        assert view.data_ptr() != obj.data_ptr
+        assert bytes(view) == bytes([0x5A]) * page
+        del view, obj
+        with pytest.raises(ValueError, match="range"):
+            mapping.view(arena.size, page)
+        with pytest.raises(ValueError, match="range"):
+            mapping.view(1, page)
+    finally:
+        mapping.close()
+        owner.close()
+
+
+def test_peer_mapping_trusts_only_the_advertised_incarnation(tmp_path: Path) -> None:
+    """A mapping needs the header of the advertised session, and stops being
+    current as soon as the owner closes the slab."""
+    page = mmap.ALLOCATIONGRANULARITY
+    path = _make_mmap_file(tmp_path, size=page * 8)
+    owner = _shared_slab_manager(path, page)
+    arena = owner.cxl_arena
+    assert arena is not None
+    try:
+        with pytest.raises(ValueError, match="header"):
+            CxlPeerMapping(path, replace(arena, session_id="stale"))
+        mapping = CxlPeerMapping(path, arena)
+    except BaseException:
+        owner.close()
+        raise
+    try:
+        assert mapping.is_current()
+        owner.close()
+        assert not mapping.is_current()
+        with pytest.raises(ValueError, match="incarnation"):
+            mapping.view(0, page)
+    finally:
+        mapping.close()
+
+
+def test_slab_header_must_match_device_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A header shorter than the device alignment fails with the fix to apply."""
+    page = mmap.ALLOCATIONGRANULARITY
+    path = _make_mmap_file(tmp_path, size=page * 8)
+    monkeypatch.setattr(
+        devdax_allocator_module,
+        "get_dax_device_geometry",
+        lambda _: lmcache_utils.DaxDeviceGeometry(capacity=page * 8, align=2 << 20),
+    )
+    with pytest.raises(RuntimeError, match="--l1-align-bytes 2097152"):
+        DevDaxMemoryAllocator(
+            size=page, device_path=path, align_bytes=page, pool_id="pool"
+        )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"pool_id": ""},
+        {"session_id": ""},
+        {"alignment": 2048},
+        {"alignment": 12288},
+        {"offset": 4096},
+        {"size": 0},
+        {"size": 12288},
+    ],
+)
+def test_cxl_arena_descriptor_rejects_invalid_slabs(changed: dict[str, Any]) -> None:
+    """A descriptor names a pool, a session and an aligned slab."""
+    fields: dict[str, Any] = {
+        "pool_id": "pool",
+        "offset": 0,
+        "size": 16384,
+        "alignment": 8192,
+        "session_id": "s",
+    }
+    arena = CxlArenaDescriptor(**fields)
+    assert CxlArenaDescriptor.from_json(arena.to_json()) == arena
+    with pytest.raises(ValueError):
+        CxlArenaDescriptor(**{**fields, **changed})
+    with pytest.raises(ValueError):
+        CxlArenaDescriptor.from_json(json.dumps({**fields, **changed}))
+
+
+def test_cxl_pool_id_needs_an_aligned_devdax_slab(tmp_path: Path) -> None:
+    """A pool id only makes sense on a Device-DAX L1 whose offset keeps the
+    header on the L1 alignment."""
+    path = _make_mmap_file(tmp_path)
+    with pytest.raises(ValueError, match="requires l1-devdax-path"):
+        L1MemoryManagerConfig(
+            size_in_bytes=4096, use_lazy=False, shm_name="", cxl_pool_id="pool"
+        )
+    with pytest.raises(ValueError, match="multiple of"):
+        L1MemoryManagerConfig(
+            size_in_bytes=2 << 20,
+            use_lazy=False,
+            align_bytes=2 << 20,
+            shm_name="",
+            devdax_path=path,
+            devdax_offset_in_bytes=mmap.ALLOCATIONGRANULARITY,
+            cxl_pool_id="pool",
+        )
+    config = _parse_mp_storage_args(
+        [
+            "--l1-size-gb",
+            "1",
+            "--eviction-policy",
+            "noop",
+            "--l1-devdax-path",
+            path,
+            "--no-l1-use-lazy",
+            "--shm-name",
+            "",
+            "--cxl-pool-id",
+            "pool",
+        ]
+    )
+    assert config.l1_manager_config.memory_config.cxl_pool_id == "pool"
 
 
 def test_devdax_allocator_registers_cuda_host_mapping(tmp_path, monkeypatch):
