@@ -17,7 +17,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     split_into_runs,
 )
-from lmcache.v1.multiprocess.object_group_transfer.staged import run_staged_loop
+from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 

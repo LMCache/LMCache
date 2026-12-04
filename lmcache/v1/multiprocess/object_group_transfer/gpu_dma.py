@@ -20,7 +20,7 @@ from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     run_direct_transfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
-from lmcache.v1.multiprocess.object_group_transfer.staged import (
+from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
 )
@@ -100,3 +100,6 @@ class GpuDmaContext(DMAContext):
             )
             return True
         return False
+
+    def close(self) -> None:
+        """Nothing to release: it uses the cache context's stream and slots."""

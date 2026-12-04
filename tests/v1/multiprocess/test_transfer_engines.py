@@ -198,6 +198,12 @@ class _OffStreamEngine:
             def flush(self, on_done) -> None:
                 submitted.append((cache_context, self._steps, on_done))
 
+            def maybe_execute_bulky_transfer(self, transfer) -> bool:
+                return False
+
+            def close(self) -> None:
+                pass
+
         return _Context()
 
 

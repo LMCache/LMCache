@@ -33,6 +33,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
     NicDmaEngine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
+    NvmeDmaContext,
     NvmeDmaEngine,
 )
 from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
@@ -155,7 +156,7 @@ def stage(
 
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
-    TransferEngine.NVME_DMA: DMAContext,
+    TransferEngine.NVME_DMA: NvmeDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
 """Each engine's context class."""

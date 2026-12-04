@@ -39,24 +39,31 @@ context: built once for it and closed with it.
 
 ```python
 # lmcache/v1/multiprocess/object_group_transfer/dma_context.py
-class DMAContext:                   # the on-stream default
+class DMAContext(ABC):
     def __init__(self, engine, cache_context): ...
 
+    @abstractmethod
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
-        """Move the whole run by a path of its own. Default: False."""
+        """Move the whole run by a path of its own; False: did nothing."""
 
     def run_step(self, step: StepTransfer) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
     def flush(self, on_done) -> None: ...   # reports when all is queued
+
+    @abstractmethod
     def close(self) -> None: ...            # release what it holds
 ```
 
 | | GPU DMA | NVMe DMA | NIC DMA |
 |---|---|---|---|
-| context class | `GpuDmaContext` | `DMAContext` | `NicDmaContext` |
-| `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | default (False) | default |
-| `run_step` | default | default | rejects the step: not implemented |
+| context class | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
+| `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | False | False |
+| `run_step`, `flush` | default (on-stream) | default (on-stream) | `run_step` rejects the step: not implemented |
+| `close` | nothing to release | nothing to release | nothing to release |
+
+Every engine states its bulky-transfer path and what it releases; only
+`run_step` and `flush` have a default.
 
 Every context stages in the cache context's slots and queues on its one
 stream, so allocation, GDS registration and order are exactly as before.

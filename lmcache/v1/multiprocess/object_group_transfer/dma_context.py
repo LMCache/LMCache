@@ -8,6 +8,7 @@ Each engine's DMAContext decides which.
 """
 
 # Standard
+from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -30,15 +31,16 @@ if TYPE_CHECKING:
     )
 
 
-class DMAContext:
+class DMAContext(ABC):
     """One engine's side of a cache context, having the same lifecycle as
     the owning cache context.
 
     It stages in the cache context's slots. An engine that needs streams or
     slots of its own creates them in __init__ and releases them in close.
 
-    Default: on-stream, a step's kernels are queued when run_step returns.
-    An off-stream engine overrides run_step and flush.
+    Every engine says how it moves a bulky transfer and what it releases.
+    run_step and flush default to on-stream: a step's kernels are queued
+    when run_step returns. An off-stream engine overrides both.
     """
 
     def __init__(
@@ -55,6 +57,7 @@ class DMAContext:
         self._cache_context = cache_context
         self._staging: StagingBuffer = cache_context
 
+    @abstractmethod
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
         """Move a whole run by a path of this engine's own.
 
@@ -64,7 +67,6 @@ class DMAContext:
         Returns:
             False if nothing was done: the run is then staged per batch.
         """
-        return False
 
     def run_step(self, step: StepTransfer) -> None:
         """Run one step: stage then kernels on retrieve, the reverse on store.
@@ -91,8 +93,9 @@ class DMAContext:
         """
         on_done(True)
 
+    @abstractmethod
     def close(self) -> None:
-        """Release what the engine registered."""
+        """Release what the engine holds; called once, by the cache context."""
 
     def _stage(self, step: StepTransfer) -> None:
         """Move the step's objects to or from their staging regions."""

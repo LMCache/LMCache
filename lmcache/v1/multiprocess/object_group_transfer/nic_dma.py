@@ -14,7 +14,10 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    BulkyTransfer,
+    StepTransfer,
+)
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -47,6 +50,10 @@ class NicDmaEngine:
 class NicDmaContext(DMAContext):
     """Context for objects a peer owns. Not implemented yet."""
 
+    def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
+        """Take no run as a whole: each step is rejected by run_step."""
+        return False
+
     def run_step(self, step: StepTransfer) -> None:
         """Reject the step, retrieve or store: no engine moves these yet.
 
@@ -60,3 +67,6 @@ class NicDmaContext(DMAContext):
             "The NIC DMA engine is not implemented: objects a peer owns cannot "
             "be transferred to or from GPU memory"
         )
+
+    def close(self) -> None:
+        """Nothing to release."""
