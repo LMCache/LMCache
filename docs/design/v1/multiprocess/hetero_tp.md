@@ -328,21 +328,22 @@ copies are device-to-device; nothing above the copy changes.
 
 ### Cost
 
-To be measured before the implementation is final:
+Measured on one H200 node (pinned host memory, CUDA build):
 
-- **Narrow 2-D copies.** The staging copy's rows shrink from whole objects
-  to `width` bytes (Llama-3.1-8B at TP2: 4 heads x 256 B = 1 KiB). Measure
-  the H2D rate of 2-D copies at 0.5-2 KiB width against a 1-D copy of the
-  same bytes.
-- **Fallback if narrow rows are slow.** Stage whole source objects and cut
-  the segments on the GPU with a device-to-device 2-D copy into the slot.
-  This moves B / A times rank b's share across PCIe when splitting (A < B),
-  and the same bytes when gathering.
-- **Direct path.** Whether segment entries on the direct path beat the
-  kernel path for cross-TP chunks, given the per-entry CPU cost.
-
-The CPU version's numbers (above, and the measured 5.8 GB/s per reshard
-thread) are the baseline: the GPU path must beat them end to end.
+- **Narrow 2-D copies.** Host-to-device 2-D copies of rows 512 B or wider
+  run at the 1-D rate (54-55 GB/s). 256 B rows drop to 44 GB/s
+  (Qwen3-4B shapes) and 37 GB/s (Llama-3.1-70B shapes). Every copy was
+  bit-exact. The whole-object fallback with a device-side cut is not needed.
+- **Backends without a strided copy.** The portable
+  `lmcache_memcpy_2d_async` copies row by row, so a cross-TP chunk becomes
+  thousands of small copies. `LookupModule` turns cross-TP off with a
+  warning when `device_ops.has_strided_copy()` is false.
+- **End to end** (Qwen3-4B P/D, p50 TTFT, median of 3 runs): TP1 to TP2
+  matches or beats TP2 to TP2 up to 16k tokens x 32 concurrent requests and
+  32k x 8 (16k x 32: 1.94 s vs 2.54 s). At 16k x 64 and above, and at 32k x
+  32 and above, TP1 to TP2 is 12-40% slower (16k x 64: 4.85 s vs 3.54 s).
+  The retrieve itself is faster than at TP2; the gap is in how long the
+  cross-TP prefetch waits. A TP2 to TP2 run on this branch matches upstream.
 
 ### Planner and stages
 
@@ -438,7 +439,9 @@ asks all of them.
 
 The e2e test is native PD on one node: two servers, a coordinator, NIXL P2P,
 `chunk_size=256`, and a 2064-token prompt. The CPU version passed the cases
-below; the GPU version must pass the same ones:
+below. The GPU version passed TP1 to TP2 and TP2 to TP1 on Qwen3-0.6B,
+including the partial-hit case; the other pairs were run only on the CPU
+version:
 
 - Qwen3-0.6B (8 KV heads): every ordered pair in {1, 2, 4, 8}.
 - Qwen2.5-1.5B (2 KV heads): TP1 to TP2 and TP2 to TP1.

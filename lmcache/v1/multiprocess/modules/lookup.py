@@ -8,6 +8,7 @@ import threading
 import time
 
 # First Party
+from lmcache import device_ops
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
@@ -265,6 +266,17 @@ class LookupModule(DiscoverableModule):
     ) -> None:
         self._ctx = ctx
         self._load_policy = load_policy
+        if hetero_tp_source_world_size is not None and not (
+            device_ops.has_strided_copy()
+        ):
+            # Each cross-TP chunk is staged with one strided copy per source;
+            # copied row by row it is slower than recomputing.
+            logger.warning(
+                "--hetero-tp-source-world-size is ignored: %s has no strided "
+                "host-to-device copy",
+                type(device_ops).__name__,
+            )
+            hetero_tp_source_world_size = None
         # Every prefetch goes through the view, so a lookup can complete its
         # hit from another TP size without knowing it.
         self._prefetch = HeteroKVView(

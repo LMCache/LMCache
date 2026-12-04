@@ -67,6 +67,7 @@ from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.hetero_kv_view import HeteroKVView
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.tp_reshard import HeteroTPPlan
+import lmcache
 import lmcache.v1.memory_management as memory_management
 import lmcache.v1.multiprocess.modules.lookup as lookup_module
 
@@ -396,6 +397,13 @@ def mp_ctx(
 ModuleFactory = Callable[[int, int, int | None], LookupModule]
 
 
+@pytest.fixture(autouse=True)
+def strided_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report a native strided copy, as on CUDA, so cross-TP lookups are on
+    on any test host."""
+    monkeypatch.setattr(lmcache.device_ops, "has_strided_copy", lambda: True)
+
+
 @pytest.fixture
 def make_module(mp_ctx: MPCacheServerContext) -> Iterator[ModuleFactory]:
     """Register the model at the lookup's TP and build a LookupModule."""
@@ -490,6 +498,22 @@ def test_free_of_one_rank_releases_only_its_reads(
     assert _num_locked(mp_ctx.storage_manager, src_keys) == len(src_keys)
     module.free_lookup_locks(_lookup_key(2, worker_id=1), 2)
     assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+
+
+def test_cross_tp_is_off_on_a_backend_without_a_strided_copy(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a native strided copy every assembled chunk would be copied row
+    by row, slower than recomputing, so the source TP size is ignored."""
+    monkeypatch.setattr(lmcache.device_ops, "has_strided_copy", lambda: False)
+    module = make_module(2, 2, 1)
+    _store(mp_ctx, 2, 1)
+
+    module.lookup(_lookup_key(2), 2)
+
+    assert _poll(module, "req") == 0
 
 
 def test_next_lookup_clears_the_read_plan(
