@@ -520,8 +520,8 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        ``--l1-manager`` key: ``offset_gb``.
    * - ``--l1-mlock``
      - ``False``
-     - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate
-       it. See *Locked L1 on ROCm* below. ``--l1-manager`` key: ``mlock``.
+     - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
+       migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
 
 .. _mp-devdax-l1:
 
@@ -595,14 +595,24 @@ SHM transfer channel is disabled; GDS L1 and ``--l1-mlock`` cannot be
 combined with it. For a persistent Device-DAX tier use the L2 adapter in
 :doc:`l2_storage/dax`.
 
-Locked L1 on ROCm
------------------
+Locked L1 on ROCm and XPU
+-------------------------
 
 On ROCm, ``hipHostRegister`` does not page-lock memory: when the kernel
 migrates a registered L1 page (memory compaction), the driver evicts all GPU
 queues of the server until the mapping is restored, which stalls transfers for
-seconds. ``--l1-mlock`` keeps the L1 as ordinary anonymous memory (O_DIRECT,
-RDMA registration and memory-cgroup accounting are unchanged) and locks it.
+seconds.
+
+On XPU with the Linux ``xe`` driver, registered host memory is a userptr whose
+pages also stay movable. In the engine-driven SHM transfer mode every vLLM
+worker registers the whole SHM L1 pool. When compaction migrates one of its
+pages, ``xe`` has to re-map the whole registration; for a large L1 more pages
+move before that finishes, the driver gives up (``VM worker error: -16`` in
+``dmesg``) and the worker fails with ``UR_RESULT_ERROR_DEVICE_LOST``. Locking
+the pool in the server also protects these worker registrations, because the
+pages themselves are locked. ``--l1-mlock`` keeps the existing L1 backing
+(anonymous memory, or POSIX shared memory in SHM mode) and only locks it;
+O_DIRECT, RDMA registration and memory-cgroup accounting are unchanged.
 Requirements, checked at startup:
 
 - the node sets ``sysctl -w vm.compact_unevictable_allowed=0``; otherwise
@@ -612,8 +622,9 @@ Requirements, checked at startup:
 
 Not covered: explicit page migration (``move_pages``, ``migrate_pages``,
 NUMA balancing), khugepaged when transparent huge pages are ``always``
-(use ``madvise`` or ``never``), and host memory registered by other
-processes such as vLLM. Device-DAX L1 is rejected.
+(use ``madvise`` or ``never``), and other host memory that processes such
+as vLLM register themselves (their registrations of the locked L1 pool are
+covered). Device-DAX L1 is rejected.
 
 GDS L1 Tier
 -----------
