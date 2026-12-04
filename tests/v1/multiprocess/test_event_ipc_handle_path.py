@@ -27,6 +27,7 @@ from lmcache.v1.distributed.storage_manager import (
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.session import Session
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
+from lmcache.v1.transport.rpc import get_rpc_spec
 
 
 class _FakeEventBackend:
@@ -183,7 +184,9 @@ def test_worker_exports_events_through_platform_backend(
     client.store.return_value = MessagingFuture()
     client.retrieve.return_value = MessagingFuture()
 
-    context = worker_transfer.LMCacheDrivenTransferContext(1, client)
+    context = worker_transfer.LMCacheDrivenTransferContext(
+        1, client, worker_set_id="p1"
+    )
     kv_caches = {"layer_0": torch.empty(1)}
     context.register(
         kv_caches,
@@ -193,7 +196,11 @@ def test_worker_exports_events_through_platform_backend(
         1.0,
         lmcache_chunk_tokens=256,
     )
-    assert client.register_kv_cache.call_args.args[-1] == 256
+    call = client.register_kv_cache.call_args
+    signature = get_rpc_spec("register_kv_cache").signature
+    arguments = signature.bind(*call.args, **call.kwargs).arguments
+    assert arguments["chunk_size"] == 256
+    assert arguments["worker_set_id"] == "p1"
     unregister_future = context.unregister()
     stream = MagicMock(name="current_stream")
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: stream)
@@ -319,7 +326,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         return len(held) - 1
 
     server_context = SimpleNamespace(
-        chunk_size=1,
+        default_chunk_size=1,
         null_block_id=0,
         storage_manager=storage_manager,
         session_manager=SimpleNamespace(get=lambda request_id: session),

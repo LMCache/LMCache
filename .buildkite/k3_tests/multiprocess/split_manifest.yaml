@@ -21,6 +21,13 @@ workloads:
     coverage_objective: CPU-only multiprocess E2E across shm, inline, and server_copy transfer modes.
     acceptance_check: All 3 modes pass on gRPC in smoke-pipeline.yml.
 
+  - workload: client_wheel
+    gpu_requirement: 1-GPU
+    tier: pr-smoke
+    trigger: pr (lmcache/** or shared CI deps)
+    coverage_objective: Engine on the lmcache-client wheel against a full-lmcache server. vLLM checks a store and an L1 retrieve in both transfer modes (engine_driven soft); SGLang, installed from its nightly wheel, requires the second equivalent request to reuse KV in lmcache_driven.
+    acceptance_check: vllm and sglang / client_wheel / grpc pass in smoke-pipeline.yml.
+
   - workload: cache_stats
     gpu_requirement: 1-GPU
     tier: pr-smoke
@@ -132,6 +139,13 @@ workloads:
     trigger: schedule | PR with force-ci | MP_FULL_ON_PR=true | shared CI deps | heavy-only paths (sglang, long_doc_qa)
     coverage_objective: Fault tolerance under simulated worker failures on vLLM.
     acceptance_check: vllm / fault_tolerance / grpc passes in pipeline.yml.
+
+  - workload: multi_chunk_size
+    gpu_requirement: 2-GPU
+    tier: heavy
+    trigger: schedule | PR with force-ci | MP_FULL_ON_PR=true | shared CI deps | heavy-only paths (sglang, long_doc_qa)
+    coverage_objective: Verify two concurrent vLLM or SGLang services register different model-scoped chunk sizes on one MP server and independently store and retrieve KV.
+    acceptance_check: vllm & sglang multi_chunk_size pass on gRPC in pipeline.yml.
 
   - workload: gds_smoke
     gpu_requirement: 1-GPU

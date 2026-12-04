@@ -1044,12 +1044,13 @@ class DaxL2Adapter(L2AdapterInterface):
                 keys = source.core.snapshot_keys()
                 if mode == "migrate":
                     self._assert_no_destination_duplicates_locked(source, keys)
-                    moved_keys, moved_bytes = self._migrate_keys_locked(source, keys)
+                    copied_keys, moved_bytes = self._migrate_keys_locked(source, keys)
                     self._delete_source_keys_after_migration_locked(
                         source,
-                        moved_keys,
+                        copied_keys,
                         force,
                     )
+                    moved_keys = [key for _, key in copied_keys]
                     deleted_keys = []
                     source_slots_freed = len(moved_keys)
                 else:
@@ -1564,35 +1565,96 @@ class DaxL2Adapter(L2AdapterInterface):
             "borrowed_slot_count": borrowed_slot_count,
         }
 
+    def _ensure_destination_capacity_locked(
+        self,
+        source: DaxDeviceEntry,
+        required_slots: int,
+    ) -> None:
+        if required_slots <= 0:
+            return
+        destinations = self._writable_devices_by_usage_locked(
+            exclude_device_id=source.device_id
+        )
+        if not destinations:
+            raise L2ReconfigureError(507, "no active destination DAX capacity")
+        free_slots = 0
+        for entry in destinations:
+            status = entry.core.report_status()
+            free_slots += max(
+                0, int(status["max_slots"]) - int(status["live_slot_count"])
+            )
+        if free_slots < required_slots:
+            raise L2ReconfigureError(507, "insufficient destination DAX capacity")
+
+    def _rollback_migrated_keys_locked(
+        self,
+        source: DaxDeviceEntry,
+        copied: list[tuple[DaxDeviceEntry, ObjectKey]],
+    ) -> None:
+        if not copied:
+            return
+        keys_by_target: dict[int, tuple[DaxDeviceEntry, list[ObjectKey]]] = {}
+        for target, key in copied:
+            group = keys_by_target.get(target.device_id)
+            if group is None:
+                keys_by_target[target.device_id] = (target, [key])
+            else:
+                group[1].append(key)
+        for target, target_keys in keys_by_target.values():
+            target.core.delete_many(target_keys, force=True)
+            for key in target_keys:
+                if self._key_to_device.get(key) == target.device_id:
+                    self._key_to_device[key] = source.device_id
+
+    def _copy_reservations_to_targets_locked(
+        self,
+        source: DaxDeviceEntry,
+        reservations: list[DaxReadReservation[ObjectKey]],
+        touched_keys: set[ObjectKey],
+    ) -> tuple[list[tuple[DaxDeviceEntry, ObjectKey]], int]:
+        if not reservations:
+            return [], 0
+
+        self._ensure_destination_capacity_locked(source, len(reservations))
+        copied: list[tuple[DaxDeviceEntry, ObjectKey]] = []
+        moved_bytes = 0
+        try:
+            for reservation in reservations:
+                target = self._copy_reservation_to_target_locked(source, reservation)
+                if target is None:
+                    raise L2ReconfigureError(
+                        507,
+                        "insufficient destination DAX capacity",
+                    )
+                copied.append((target, reservation.key))
+                moved_bytes += reservation.size
+                touched_keys.add(reservation.key)
+        except Exception:
+            self._rollback_migrated_keys_locked(source, copied)
+            raise
+        return copied, moved_bytes
+
     def _migrate_keys_locked(
         self,
         source: DaxDeviceEntry,
         keys: list[ObjectKey],
-    ) -> tuple[list[ObjectKey], int]:
+    ) -> tuple[list[tuple[DaxDeviceEntry, ObjectKey]], int]:
         if not keys:
             return [], 0
 
-        if not self._writable_devices_by_usage_locked(
-            exclude_device_id=source.device_id
-        ):
-            raise L2ReconfigureError(507, "no active destination DAX capacity")
-
+        self._ensure_destination_capacity_locked(source, len(keys))
         reservations = source.core.reserve_reads_for_keys(keys)
-        moved_keys: list[ObjectKey] = []
-        moved_bytes = 0
         touched_keys: set[ObjectKey] = set()
         try:
-            for reservation in reservations:
-                if self._copy_reservation_to_target_locked(source, reservation):
-                    moved_keys.append(reservation.key)
-                    moved_bytes += reservation.size
-                    touched_keys.add(reservation.key)
+            copied, moved_bytes = self._copy_reservations_to_targets_locked(
+                source, reservations, touched_keys
+            )
+            if len(copied) != len(keys):
+                self._rollback_migrated_keys_locked(source, copied)
+                raise L2ReconfigureError(507, "insufficient destination DAX capacity")
+            return copied, moved_bytes
         finally:
             source.core.finalize_reads(reservations, touched_keys)
-
-        if len(moved_keys) != len(keys):
-            raise L2ReconfigureError(507, "insufficient destination DAX capacity")
-        return moved_keys, moved_bytes
 
     def _assert_no_destination_duplicates_locked(
         self,
@@ -1628,7 +1690,7 @@ class DaxL2Adapter(L2AdapterInterface):
         self,
         source: DaxDeviceEntry,
         reservation: DaxReadReservation[ObjectKey],
-    ) -> bool:
+    ) -> Optional[DaxDeviceEntry]:
         for target in self._writable_devices_by_usage_locked(
             exclude_device_id=source.device_id
         ):
@@ -1643,7 +1705,7 @@ class DaxL2Adapter(L2AdapterInterface):
             )
             if result is DaxPutFromPtrResult.INSERTED:
                 self._key_to_device[reservation.key] = target.device_id
-                return True
+                return target
             if result in {
                 DaxPutFromPtrResult.ALREADY_EXISTS,
                 DaxPutFromPtrResult.INFLIGHT,
@@ -1669,24 +1731,30 @@ class DaxL2Adapter(L2AdapterInterface):
                         "result": result.name,
                     },
                 )
-        return False
+        return None
 
     def _delete_source_keys_after_migration_locked(
         self,
         source: DaxDeviceEntry,
-        keys: list[ObjectKey],
+        copied: list[tuple[DaxDeviceEntry, ObjectKey]],
         force: bool,
     ) -> None:
+        if not copied:
+            return
+        keys = [key for _, key in copied]
         deleted = source.core.delete_many(keys, force=force)
-        failed = [key for key, ok in zip(keys, deleted, strict=True) if not ok]
-        if failed:
+        failed_copies = [
+            item for item, ok in zip(copied, deleted, strict=True) if not ok
+        ]
+        if failed_copies:
+            self._rollback_migrated_keys_locked(source, failed_copies)
             raise L2ReconfigureError(
                 409,
                 "source device still has locked migrated keys",
                 payload={
                     "status": "blocked",
                     "reason": "source device still has locked migrated keys",
-                    "locked_key_count": len(failed),
+                    "locked_key_count": len(failed_copies),
                     "borrowed_slot_count": 0,
                 },
             )
@@ -1748,26 +1816,18 @@ class DaxL2Adapter(L2AdapterInterface):
         touched_keys: set[ObjectKey] = set()
         try:
             if mode == "migrate":
-                if high_reservations and not self._writable_devices_by_usage_locked(
-                    exclude_device_id=entry.device_id
-                ):
-                    raise L2ReconfigureError(507, "no active destination DAX capacity")
                 self._assert_no_destination_duplicates_locked(
                     entry,
                     [reservation.key for reservation in high_reservations],
                 )
-                moved_keys: list[ObjectKey] = []
-                for reservation in high_reservations:
-                    if not self._copy_reservation_to_target_locked(entry, reservation):
-                        raise L2ReconfigureError(
-                            507,
-                            "insufficient destination DAX capacity",
-                        )
-                    moved_keys.append(reservation.key)
-                    touched_keys.add(reservation.key)
+                copied_keys, _ = self._copy_reservations_to_targets_locked(
+                    entry,
+                    high_reservations,
+                    touched_keys,
+                )
                 self._delete_source_keys_after_migration_locked(
                     entry,
-                    moved_keys,
+                    copied_keys,
                     force,
                 )
             elif mode == "evict" and force:
