@@ -42,6 +42,8 @@ publish: yes
   These become the page's *See also* row; they are what turns a pile of definitions into a traversable graph.
 - **`tier`** — which group the term belongs to (see below).
 - **`publish`** — `yes` for terms that should get their own public page; `support` for terms that exist so other documents don't have to re-explain them inline, and that are better served as short entries on the index than as standalone pages.
+- **`note`** — optional; a standing instruction to whoever edits the entry.
+  The generator does not render it.
 
 The tiers:
 
@@ -733,6 +735,7 @@ aliases: [TCO, total cost of ownership, cost per GPU hour, cost per GB]
 related: [cache-tiering, qps, decode-throughput]
 tier: 3
 publish: yes
+note: This entry deliberately carries no dollar amounts. Do not add any before there is a non-vendor source.
 -->
 ### Total cost of ownership (TCO)
 
@@ -1065,22 +1068,3 @@ publish: support
 **REST is a common style for building APIs over HTTP** — clients use standard HTTP methods (`GET`, `POST`) on resources that each have their own URL, so programs can exchange data with ordinary HTTP tools instead of a custom protocol.
 
 Both sides still have to agree on which URLs exist and what data format each one uses.
-
----
-## Open items before publication
-
-1. **Technical review.**
-   Every Tier 1–4 definition should be read by someone on the core team.
-   The CacheBlend, parallelism, and quantization entries are the highest-risk for drift against the current release.
-2. **Version-pin the specifics.**
-   The Tier 2 entries now describe the multiprocess server flags (`--l1-size-gb`, `--eviction-policy`, `--l2-adapter`) as of the November 2026 `dev` branch.
-   Recheck them against each release, and prefer wording that does not state a number that will age.
-3. **Cost figures.**
-   The TCO entry deliberately carries no dollar amounts.
-   Do not add any before there is a non-vendor source.
-4. **Decide the Tier 5 treatment.**
-   These are support definitions, not audience-facing pages.
-   Recommend index-only entries rather than standalone URLs.
-5. **Auto-linking.**
-   Once slugs are stable, the first mention of any term in a blog post should link to its page.
-   That internal linking, not the glossary itself, is where most of the value comes from.

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import ModuleType
 import importlib.util
 import json
+import re
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -184,3 +185,39 @@ class TestBuild:
             assert (outdir / name).read_text() == (DOCS_GLOSSARY / name).read_text(), (
                 f"{name} is stale; rerun build_glossary.py"
             )
+
+
+# Flags the glossary cites that belong to vLLM, not LMCache. A newly cited flag
+# that is in neither this set nor the lmcache/ source fails the test, so an
+# author must decide which it is.
+VLLM_FLAGS = {
+    "--dtype",
+    "--kv-cache-dtype",
+    "--max-model-len",
+    "--quantization",
+    "--request-rate",
+    "--tensor-parallel-size",
+}
+FLAG_RE = re.compile(r"`+(--[a-z][a-z0-9-]*)")
+
+
+def _cited_flags(text: str) -> set[str]:
+    """Return the command-line flags quoted as inline code in Markdown or RST."""
+    return set(FLAG_RE.findall(text))
+
+
+class TestCitedFlags:
+    def test_finds_flags_in_markdown_and_rst(self) -> None:
+        text = "set `--l1-size-gb` or ``--l2-adapter s3``; not --bare"
+        assert _cited_flags(text) == {"--l1-size-gb", "--l2-adapter"}
+
+    def test_lmcache_flags_still_exist(self) -> None:
+        """Every LMCache flag the glossary names is still defined in lmcache/."""
+        cited = _cited_flags(SOURCE_MD.read_text())
+        cited |= _cited_flags((DOCS_GLOSSARY / "kubernetes.rst").read_text())
+        files = (REPO_ROOT / "lmcache").rglob("*.py")
+        source = "\n".join(p.read_text() for p in files)
+        missing = sorted(f for f in cited - VLLM_FLAGS if f'"{f}"' not in source)
+        assert not missing, (
+            f"glossary cites flags lmcache/ no longer defines: {missing}"
+        )
