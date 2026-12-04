@@ -6,7 +6,7 @@ distributed storage manager public functions
 
 # Standard
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import FrozenInstanceError, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
 
@@ -299,6 +299,12 @@ class ObjectKeyIdentity:
 
 class _NativeObjectKeyIdentity(ObjectKeyIdentity):
     _native_key: "_native_core.ObjectKey"
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError(f"cannot delete field {name!r}")
 
     def __init__(
         self,

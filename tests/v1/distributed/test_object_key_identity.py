@@ -3,7 +3,7 @@
 
 # Standard
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from types import ModuleType
 import pickle  # noqa: TID251
 import subprocess
@@ -14,7 +14,7 @@ import msgspec
 import pytest
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
+from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity, _make_object_keys
 from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
 from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
 from tests.import_utils import lmcache_subprocess_env
@@ -86,6 +86,34 @@ def test_existing_field_validation_is_preserved() -> None:
         ObjectKey(b"chunk", "model", 0, object_group_id=-1)
     with pytest.raises(ValueError, match="cache_salt"):
         ObjectKey(b"chunk", "model", 0, cache_salt="bad/salt")
+
+
+def test_native_identity_rejects_replacing_or_removing_the_backing_key() -> None:
+    native = pytest.importorskip("lmcache.lmcache_rust_core")
+    key = ObjectKey(b"chunk", "model", 7)
+    entries = {key: "value"}
+    with pytest.raises(FrozenInstanceError):
+        setattr(key.identity, "_native_key", native.ObjectKey(b"other", "model", 7))
+    with pytest.raises(FrozenInstanceError):
+        delattr(key.identity, "_native_key")
+    assert entries[ObjectKey(b"chunk", "model", 7)] == "value"
+
+
+def test_native_single_and_batch_keys_round_trip_python_surrogates() -> None:
+    pytest.importorskip("lmcache.lmcache_rust_core")
+    model = "model\ud800"
+    salt = "\udfff\U0001f680"
+    tags = {"tenant\ud801": "\udc00"}
+    single = ObjectKey(b"chunk", model, 7, cache_salt=salt, tags=tags)
+    batch = _make_object_keys([b"chunk", b"other"], model, [7], 0, salt, tags, {})
+    assert batch[0] == single
+    assert {single: "value"}[batch[0]] == "value"
+    assert batch[1] != single
+    assert (batch[0].model_name, batch[0].cache_salt, dict(batch[0].tags)) == (
+        model,
+        salt,
+        tags,
+    )
 
 
 @pytest.mark.parametrize(

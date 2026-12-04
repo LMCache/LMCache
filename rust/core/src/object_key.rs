@@ -3,37 +3,96 @@
 use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyString};
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(PartialEq, Eq, Hash)]
 struct KeyContext {
-    model_name: String,
+    model_name: Vec<u8>,
     kv_rank: BigInt,
     object_group_id: BigInt,
-    cache_salt: String,
-    tags: BTreeMap<String, String>,
+    cache_salt: Vec<u8>,
+    tags: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+// Keep Python code points losslessly while the batch is built without the GIL.
+fn encode_string(value: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
+    if let Ok(utf8) = value.to_str() {
+        return Ok(utf8.as_bytes().to_vec());
+    }
+    value
+        .call_method1("encode", ("utf-8", "surrogatepass"))?
+        .extract()
+}
+
+fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    if let Ok(utf8) = std::str::from_utf8(value) {
+        return Ok(PyString::new(py, utf8));
+    }
+    PyBytes::new(py, value)
+        .call_method1("decode", ("utf-8", "surrogatepass"))?
+        .extract()
 }
 
 impl KeyContext {
+    fn new(
+        model_name: &Bound<'_, PyString>,
+        kv_rank: BigInt,
+        object_group_id: BigInt,
+        cache_salt: Option<&Bound<'_, PyString>>,
+        tags: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let mut encoded_tags = BTreeMap::new();
+        if let Some(tags) = tags {
+            for (key, value) in tags {
+                encoded_tags.insert(
+                    encode_string(&key.extract()?)?,
+                    encode_string(&value.extract()?)?,
+                );
+            }
+        }
+        let context = Self {
+            model_name: encode_string(model_name)?,
+            kv_rank,
+            object_group_id,
+            cache_salt: cache_salt
+                .map(encode_string)
+                .transpose()?
+                .unwrap_or_default(),
+            tags: encoded_tags,
+        };
+        context.validate()?;
+        Ok(context)
+    }
+
     fn validate(&self) -> PyResult<()> {
-        if self.model_name.contains('@') {
+        if self.model_name.contains(&b'@') {
             return Err(PyValueError::new_err("model_name must not contain '@'"));
         }
         if self.object_group_id.sign() == Sign::Minus {
             return Err(PyValueError::new_err("object_group_id must be >= 0"));
         }
-        if self.cache_salt.contains(['@', '/', '\\', '\0']) {
+        if self
+            .cache_salt
+            .iter()
+            .any(|byte| matches!(*byte, b'@' | b'/' | b'\\' | 0))
+        {
             return Err(PyValueError::new_err(
                 "cache_salt must not contain '@', '/', '\\' or NUL",
             ));
         }
-        if self.cache_salt.chars().count() > 128 {
+        if self
+            .cache_salt
+            .iter()
+            .filter(|byte| **byte & 0xc0 != 0x80)
+            .count()
+            > 128
+        {
             return Err(PyValueError::new_err("cache_salt exceeds max length 128"));
         }
-        if self.tags.keys().any(String::is_empty) {
+        if self.tags.keys().any(Vec::is_empty) {
             return Err(PyValueError::new_err("tag names must not be empty"));
         }
         Ok(())
@@ -98,23 +157,16 @@ impl Hash for ObjectKey {
 #[pymethods]
 impl ObjectKey {
     #[new]
-    #[pyo3(signature = (chunk_hash, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=String::new(), tags=None))]
+    #[pyo3(signature = (chunk_hash, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
     fn new(
         chunk_hash: Vec<u8>,
-        model_name: String,
+        model_name: &Bound<'_, PyString>,
         kv_rank: BigInt,
         object_group_id: BigInt,
-        cache_salt: String,
-        tags: Option<BTreeMap<String, String>>,
+        cache_salt: Option<&Bound<'_, PyString>>,
+        tags: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let context = KeyContext {
-            model_name,
-            kv_rank,
-            object_group_id,
-            cache_salt,
-            tags: tags.unwrap_or_default(),
-        };
-        context.validate()?;
+        let context = KeyContext::new(model_name, kv_rank, object_group_id, cache_salt, tags)?;
         let hash_size = chunk_hash.len();
         Ok(Self {
             data: Arc::new(KeyBatchData::new(context, chunk_hash, hash_size, 1)),
@@ -128,8 +180,8 @@ impl ObjectKey {
     }
 
     #[getter]
-    fn model_name(&self) -> &str {
-        &self.data.context.model_name
+    fn model_name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        decode_string(py, &self.data.context.model_name)
     }
 
     #[getter]
@@ -143,13 +195,17 @@ impl ObjectKey {
     }
 
     #[getter]
-    fn cache_salt(&self) -> &str {
-        &self.data.context.cache_salt
+    fn cache_salt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        decode_string(py, &self.data.context.cache_salt)
     }
 
     #[getter]
-    fn tags(&self) -> BTreeMap<String, String> {
-        self.data.context.tags.clone()
+    fn tags<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let tags = PyDict::new(py);
+        for (key, value) in &self.data.context.tags {
+            tags.set_item(decode_string(py, key)?, decode_string(py, value)?)?;
+        }
+        Ok(tags)
     }
 
     fn __hash__(&self) -> u64 {
@@ -169,17 +225,17 @@ pub(super) struct ObjectKeyBatch {
 #[pymethods]
 impl ObjectKeyBatch {
     #[new]
-    #[pyo3(signature = (packed_hashes, hash_size, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=String::new(), tags=None))]
+    #[pyo3(signature = (packed_hashes, hash_size, model_name, kv_rank, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         packed_hashes: &[u8],
         hash_size: usize,
-        model_name: String,
+        model_name: &Bound<'_, PyString>,
         kv_rank: BigInt,
         object_group_id: BigInt,
-        cache_salt: String,
-        tags: Option<BTreeMap<String, String>>,
+        cache_salt: Option<&Bound<'_, PyString>>,
+        tags: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let count = match packed_hashes.len().checked_div(hash_size) {
             Some(count) if count * hash_size == packed_hashes.len() => count,
@@ -189,14 +245,7 @@ impl ObjectKeyBatch {
                 ));
             }
         };
-        let context = KeyContext {
-            model_name,
-            kv_rank,
-            object_group_id,
-            cache_salt,
-            tags: tags.unwrap_or_default(),
-        };
-        context.validate()?;
+        let context = KeyContext::new(model_name, kv_rank, object_group_id, cache_salt, tags)?;
         let packed = packed_hashes.to_vec();
         let data = py.allow_threads(move || KeyBatchData::new(context, packed, hash_size, count));
         Ok(Self {
