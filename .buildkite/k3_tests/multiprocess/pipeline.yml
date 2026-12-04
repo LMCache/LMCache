@@ -2,7 +2,8 @@
 # Each step gets its own K8s pod with the exact GPU count it needs.
 # Tests are grouped by GPU requirement; the 2-GPU group is listed first so
 # these heavier jobs get scheduled before 1-GPU jobs.
-#   2-GPU: LMCache+vLLM on GPU 0, baseline on GPU 1 (or TP=2 across both).
+#   2-GPU: LMCache+engine on GPU 0 and a baseline or second engine on GPU 1
+#          (or TP=2 across both).
 #   1-GPU: LMCache+vLLM on GPU 0 only (no baseline server).
 
 # Retry policy for known-flaky long-running multiprocess steps.
@@ -251,6 +252,21 @@ steps:
         agents: { queue: "k8s" }
         plugins: [{ kubernetes: { podSpec: *pod-2gpu } }]
         artifact_paths: ["*.log", "ci_results_*/long_doc_qa/**/*"]
+
+      - label: ":compression: {{matrix.inference_engine}} / multi_chunk_size / {{matrix.request_transport}}"
+        command: .buildkite/k3_tests/multiprocess/run.sh multi_chunk_size
+        matrix: *common-matrix
+        env:
+          INFERENCE_ENGINE: "{{matrix.inference_engine}}"
+          LMCACHE_REQUEST_TRANSPORT: "{{matrix.request_transport}}"
+          CHUNK_SIZE: "256"
+          CLIENT_CHUNK_SIZE: "512"
+          SECOND_CLIENT_CHUNK_SIZE: "768"
+        timeout_in_minutes: 30
+        retry: *flaky-retry
+        agents: { queue: "k8s" }
+        plugins: [{ kubernetes: { podSpec: *pod-2gpu } }]
+        artifact_paths: ["*.log", "ci_results_*/multi_chunk_size/**/*"]
 
       - label: ":compression: {{matrix.inference_engine}} / long_doc_qa_l2 / {{matrix.request_transport}}"
         command: .buildkite/k3_tests/multiprocess/run.sh long_doc_qa_l2
@@ -629,9 +645,16 @@ steps:
   - label: ":test_tube: Verify {{matrix.inference_engine}} nightly / {{matrix.request_transport}}"
     if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
     command: |
+      bash -euo pipefail <<'BASH'
+      unset PINNED_VLLM_VERSION PINNED_VLLM_FULL_SHA PINNED_VLLM_ARCHIVE_INDEX_URL
+      export USE_PINNED_VLLM=false
+      source .buildkite/k3_harness/resolve-pinned-vllm.sh
       .buildkite/k3_tests/multiprocess/run.sh vllm_bench
-      python3 -c 'import vllm; print(vllm.__version__)' \
-        > "verified_vllm_{{matrix.request_transport}}.txt"
+      {
+        python3 -c 'import vllm; print(vllm.__version__)'
+        printf 'cuda_variant=%s\n' "$${VLLM_CUDA_VARIANT}"
+      } > "verified_vllm_{{matrix.request_transport}}.txt"
+      BASH
     matrix: *vllm-matrix
     env:
       INFERENCE_ENGINE: "{{matrix.inference_engine}}"
@@ -691,7 +714,8 @@ steps:
     if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
     command: |
       buildkite-agent artifact download "verified_vllm_*.txt" .
-      VLLM_VERSION="$(cat verified_vllm_grpc.txt)" \
+      VLLM_VERSION="$(head -n1 verified_vllm_grpc.txt)" \
+        VLLM_CUDA_VARIANT="$(sed -n 's/^cuda_variant=//p' verified_vllm_grpc.txt)" \
         bash .github/scripts/pin-tested-vllm.sh
     timeout_in_minutes: 10
     agents: { queue: "k8s" }

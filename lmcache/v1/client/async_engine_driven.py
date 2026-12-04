@@ -75,6 +75,8 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
         instance_id: int,
         req_client: RequestClient,
         commit_workers: int = DEFAULT_ENGINE_DRIVEN_COMMIT_WORKERS,
+        *,
+        worker_set_id: str | None = None,
     ) -> None:
         """Initialize the async context and create its async resources.
 
@@ -85,7 +87,7 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
                 (CPU->server) work. >1 so a slow gather for one store does not
                 block the commit of another whose gather is already done.
         """
-        super().__init__(instance_id, req_client)
+        super().__init__(instance_id, req_client, worker_set_id=worker_set_id)
         self._commit_workers = max(1, int(commit_workers))
         self._copy_stream: Any = torch_dev.Stream()
         self._commit_executor: ThreadPoolExecutor = ThreadPoolExecutor(

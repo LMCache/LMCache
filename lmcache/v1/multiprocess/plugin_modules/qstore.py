@@ -12,6 +12,7 @@ when the server is started with
 """
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 import math
@@ -47,6 +48,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
@@ -486,7 +488,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 existing model layout, or the instance is already registered
                 with different metadata.
         """
-        chunk_size = self._ctx.chunk_size if chunk_size is None else chunk_size
+        chunk_size = self._ctx.default_chunk_size if chunk_size is None else chunk_size
         self._ctx.validate_chunk_size(chunk_size)
         now = time.monotonic()
         # NOOP-register: an already-registered instance (e.g. a recovering
@@ -527,6 +529,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             object_group_transfer=transfer_kv_per_object_group,
             buffer_registration=GDSBufferRegistration(),
         )
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
+            build_dma_contexts(
+                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+            )
+            rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
         event_backend = get_event_ipc_backend(cache_context.device)
         event_backend.check_event_support(cache_context.device)
