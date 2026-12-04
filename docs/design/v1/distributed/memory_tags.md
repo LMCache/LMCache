@@ -64,8 +64,9 @@ and can be put in sets.
 object does not. Its bytes stay with the owner, and a reader reads them with
 its `read_many` into a device region it registered, so code that handles L1
 objects generically must not assume a tensor (`raw_tensor` is `None`). A
-`(CXL, SHADOW)` object is a borrow from CXL memory this host maps too, so it
-has a host pointer; no L1 reports those tags yet.
+`(CXL, SHADOW)` object is a borrow from CXL memory this host maps too: a
+`MappedBorrowedMemoryObj` whose tensor accessors return a view of the owner's
+bytes, so it has a host pointer.
 
 There is deliberately no free-form `extra_attrs` field. Neither use case reads
 one, string matching has no defined semantics (exact? subset?), and an open bag
@@ -108,7 +109,8 @@ L1 managers that own payload are `LOCAL`. The segment names the primary pool:
 | `GDS` slab | `(GDS, LOCAL)` |
 | `SHADOW` (for borrowing L2 adapters) | the borrowed segment, `SHADOW` |
 
-The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`.
+The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`. The `cxl_peer` adapter wants
+`((CXL, SHADOW),)`.
 
 ### L2 own tags
 

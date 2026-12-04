@@ -143,8 +143,9 @@ manager owns the id-to-L1 mapping. `register_kv_cache` hands the method to
 (the second is the tags of its L1s), which keeps the lookup with
 the cache context's DMA contexts, so the transfer package needs no storage
 manager and no global. An id the storage manager does not know raises
-`LookupError`. Every L1 that exists today selects the engine it did before. No
-L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
+`LookupError`. The CXL shadow L1 reports `(CXL, SHADOW)`: its objects are
+`MappedBorrowedMemoryObj`, bound to a view of the owner's bytes, which GPU DMA
+reads like host memory.
 
 ## Dispatch
 

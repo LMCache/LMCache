@@ -14,6 +14,7 @@ import torch
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
+    MappedBorrowedMemoryObj,
     MemoryObj,
     MemoryObjMetadata,
 )
@@ -164,6 +165,29 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
     )
     assert plans == [(0, 1)]
     assert released == [] and obj.is_valid()
+
+
+def test_gpu_dma_stages_a_cxl_borrow_from_its_mapped_view():
+    """A borrow bound to a view of the owner's bytes is copied from the view
+    like any host-memory object."""
+    obj = MappedBorrowedMemoryObj(
+        MemoryObjMetadata(torch.Size([64]), torch.uint8, 0, 64, 1)
+    )
+    obj.bind_view(
+        (lambda: True, lambda: None),
+        view=torch.arange(64, dtype=torch.uint8),
+        address=0,
+        source="peer",
+    )
+    obj.set_l1_manager(5)
+    region = torch.zeros(64, dtype=torch.uint8)
+    stage(
+        select_engine(_cache_context(), obj),
+        [obj],
+        [region],
+        lmcache_native.TransferDirection.H2D,
+    )
+    assert torch.equal(region, torch.arange(64, dtype=torch.uint8))
 
 
 def test_staging_an_object_a_peer_owns_is_not_implemented():
