@@ -202,7 +202,7 @@ ALL_COMMANDS: list[BaseCommand] = [
 
 ## Verification
 
-1. **Unit tests** (`tests/cli/test_ping.py`):
+1. **Unit tests** (`tests/cli/commands/test_ping.py`):
    - Test `ping()` helper with a real local `HTTPServer` returning 200 and 503.
    - Test connection refused (unreachable port) returns `"FAIL"`.
    - Test `PingCommand.execute()` end-to-end with mocked `ping()` for both
