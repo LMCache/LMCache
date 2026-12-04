@@ -1541,9 +1541,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         Runs inside a store transaction, on its stream, after the producer
         event was waited on. The objects are temporary when
-        ``key.request_configs`` sets ``lmcache.temporary_unfull_chunk``. An
-        object group whose blocks are all null (no real state), or an object
-        larger than the staging buffer, stores nothing.
+        ``key.request_configs`` sets ``lmcache.temporary_unfull_chunk``.
+        Nothing is stored when the server does not store unfull chunks
+        (:attr:`MPCacheServerContext.stores_unfull_chunks`), when an object
+        group's blocks are all null (no real state), or when an object is
+        larger than the staging buffer.
 
         Args:
             cache_context: The worker's cache context.
@@ -1560,6 +1562,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Raises:
             ValueError: If a kernel group has no block for the unfull chunk.
         """
+        if not self._ctx.stores_unfull_chunks:
+            return {}
         manager = cache_context.kv_layer_groups_manager
         block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
             cache_context, block_ids, key.end % chunk_size
