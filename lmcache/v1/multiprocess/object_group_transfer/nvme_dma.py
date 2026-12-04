@@ -10,6 +10,8 @@ import torch
 # First Party
 from lmcache.v1.gpu_connector.gds_context import SlabDirection, get_l1_gds_context
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -40,3 +42,14 @@ class NvmeDmaEngine:
             get_l1_gds_context(slab_obj.get_l1_manager()).transfer_async(
                 slab_obj, buffer, slab_direction
             )
+
+
+class NvmeDmaContext(DMAContext):
+    """Slab-backed objects: staged per batch on the cache context's stream."""
+
+    def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
+        """Take no run as a whole: every batch goes through run_step."""
+        return False
+
+    def close(self) -> None:
+        """Nothing to release: it uses the cache context's stream and slots."""
