@@ -106,14 +106,20 @@ def _check_spans(chunk: AssembledChunk) -> None:
     every destination byte exactly once.
 
     Raises:
-        ValueError: If a source differs from the chunk in kernel-group
-            count, dtype or rows, a span leaves its source or destination
-            row, or a kernel group's spans do not tile its destination row.
+        ValueError: If a source has no host tensor or differs from the
+            chunk in kernel-group count, dtype or rows, a span leaves its
+            source or destination row, or a kernel group's spans do not tile
+            its destination row.
     """
     layout = chunk.layout
     groups = len(layout.shapes)
     covered: list[list[tuple[int, int]]] = [[] for _ in layout.shapes]
     for obj, spans in chunk.parts:
+        if obj.raw_tensor is None:
+            raise ValueError(
+                f"Source {type(obj).__name__} has no host tensor (invalidated, "
+                "or not local bytes)"
+            )
         src_shapes = obj.get_shapes()
         src_dtypes = obj.get_dtypes()
         if len(src_shapes) != groups or len(spans) != groups:
@@ -267,28 +273,29 @@ class AssembledDmaContext(DMAContext):
         """Nothing to release: it uses the cache context's stream and slots."""
 
     def _stage(self, step: StepTransfer) -> None:
-        """Refuse the step unless every source is host memory, then stage it.
+        """Refuse the step unless every source is local host memory, then
+        stage it.
 
-        A source is host memory when its L1's tags select GPU DMA, as for a
-        plain object (a borrow from shared CXL memory is; a GDS or peer-owned
-        object is not).
+        A source qualifies when its L1's tags say local host memory
+        (:func:`~lmcache.v1.multiprocess.object_group_transfer.engines.has_local_host_bytes`):
+        a borrow from shared CXL memory, a GDS object and a peer's object do
+        not.
 
         Raises:
-            ValueError: If a source is not host memory; nothing is staged.
+            ValueError: If a source is not local host memory; nothing is
+                staged.
         """
         # engines imports this module.
         # First Party
         from lmcache.v1.multiprocess.object_group_transfer.engines import (
-            TransferEngine,
-            select_engine,
+            can_assemble_from,
         )
 
         for chunk in step.memory_objs:
             for obj, _ in cast(AssembledChunk, chunk).parts:
-                engine = select_engine(self._cache_context, obj)
-                if engine is not TransferEngine.GPU_DMA:
+                if not can_assemble_from(self._cache_context, obj):
                     raise ValueError(
-                        f"An assembled chunk reads host memory only; a "
-                        f"source is moved by {engine.value}"
+                        "An assembled chunk reads local host memory only; a "
+                        "source's L1 has none"
                     )
         super()._stage(step)

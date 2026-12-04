@@ -110,6 +110,45 @@ def select_engine(
     return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
 
 
+def has_local_host_bytes(tags: MemoryTags) -> bool:
+    """Whether objects of an L1 with these tags have host bytes on this node:
+    GPU DMA moves them and they are not borrowed. An assembled chunk reads
+    only such sources.
+
+    Args:
+        tags: An L1's memory tags.
+
+    Returns:
+        True for local DRAM or Device-DAX; False for a borrow (no local
+        bytes), GDS, a peer's objects, or tags no engine moves.
+    """
+    return (
+        ENGINE_BY_MEMORY_TAGS.get(tags) is TransferEngine.GPU_DMA
+        and tags.residency is MemoryResidency.LOCAL
+    )
+
+
+def can_assemble_from(cache_context: BaseCacheContext, memory_obj: MemoryObj) -> bool:
+    """Whether an assembled chunk can read ``memory_obj``.
+
+    Args:
+        cache_context: The transfer's cache context.
+        memory_obj: A source object.
+
+    Returns:
+        True if no L1 owns it (host memory) or its L1 has local host bytes
+        (:func:`has_local_host_bytes`).
+
+    Raises:
+        LookupError: The storage manager has no L1 with the owner's id.
+    """
+    l1_manager_id = memory_obj.get_l1_manager()
+    if l1_manager_id is None:
+        return True
+    lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
+    return has_local_host_bytes(lookup.get_l1_memory_tags(l1_manager_id))
+
+
 class DMAEngine(Protocol):
     """What every transfer engine implements.
 

@@ -128,6 +128,21 @@ def test_a_bad_plan_is_refused_before_any_copy(
     assert not any(b.any() for b in buffers)
 
 
+def test_a_source_without_host_bytes_is_refused_before_any_copy() -> None:
+    """A source whose host tensor is gone (an invalidated object) raises
+    before any byte of the batch is copied."""
+    gone = _source(8)
+    cast(MagicMock, gone).raw_tensor = None
+    good = _chunk((_source(8), RowSpan(0, 0, 16)))
+    bad = _chunk((gone, RowSpan(0, 0, 16)))
+    buffers = [torch.zeros(c.get_size(), dtype=torch.uint8) for c in (good, bad)]
+
+    with pytest.raises(ValueError):
+        assembled_dma.AssembledDmaEngine().stage([good, bad], buffers, H2D)
+
+    assert not any(b.any() for b in buffers)
+
+
 def test_adjacent_parts_of_one_source_are_one_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

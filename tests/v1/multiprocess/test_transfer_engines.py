@@ -205,18 +205,20 @@ def _step(
     "l1_manager_id, staged",
     [
         (1, True),  # DRAM
-        (5, True),  # a borrow from shared CXL memory: a host pointer
+        (4, True),  # Device-DAX
         (None, True),  # no L1: host memory
+        (5, False),  # a borrow from shared CXL memory: no local bytes
         (2, False),  # GDS
         (3, False),  # owned by a peer
     ],
 )
-def test_assembled_sources_must_be_host_memory_by_their_l1_tags(
+def test_assembled_sources_must_be_local_host_memory_by_their_l1_tags(
     monkeypatch: pytest.MonkeyPatch, l1_manager_id: int | None, staged: bool
 ) -> None:
-    """An assembled chunk reads only sources whose L1 tags select GPU DMA,
-    whatever their class; any other source is refused before the step stages
-    or launches anything."""
+    """An assembled chunk reads only sources whose L1 tags say local host
+    memory (GPU DMA moves them and they are not borrowed), whatever their
+    class; any other source is refused before the step stages or launches
+    anything."""
     stages: list[tuple] = []
     monkeypatch.setattr(
         assembled_dma.AssembledDmaEngine,

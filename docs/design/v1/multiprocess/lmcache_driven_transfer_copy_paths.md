@@ -145,7 +145,7 @@ object fails at its first such step with `NotImplementedError`, as before
 | `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
 | `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
 | `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
-| An `AssembledChunk` (row spans of other objects), whatever its sources' L1 | Assembled DMA | one 2-D H2D copy per (source, kernel group) into the staging region | `kernel`, per batch |
+| An `AssembledChunk` (row spans of other objects); its sources must be in `(DRAM, LOCAL)` or `(CXL, LOCAL)` L1s, or no L1 | Assembled DMA | one 2-D H2D copy per (source, kernel group) into the staging region | `kernel`, per batch |
 
 `select_engine` reads the owner id on the object (`get_l1_manager`), asks
 the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
@@ -277,11 +277,14 @@ non-blocking strided tensor copy, which every device supports: a pageable
 source, and every source on a backend without a strided copy, where the
 portable `lmcache_memcpy_2d_async` would go row by row. A tensor copy of a
 pinned source would first gather the columns on the CPU into pageable
-memory, which is why it is not the default. A source must be host memory
-by the same rule as a plain object: `AssembledDmaContext` refuses a step
-whose sources' L1 tags select an engine other than GPU DMA (a GDS or
-peer-owned object; a borrow from shared CXL memory is allowed). Every
-chunk's spans are checked before any copy is queued.
+memory, which is why it is not the default. A source must have host bytes
+on this node: `AssembledDmaContext` refuses a step unless every source's L1
+tags select GPU DMA with `LOCAL` residency (`engines.has_local_host_bytes`).
+That refuses GDS and peer-owned objects, and also a borrow from shared CXL
+memory, which GPU DMA moves but which has no local tensor or pointer. A
+source whose host tensor is gone (an invalidated object) is refused too, and
+every chunk's spans are checked before any copy is queued. The lookup view
+counts a cross-TP hit by the same `has_local_host_bytes`.
 
 Assembled chunks always take the kernel path: the dispatcher offers only
 plain host-memory runs to the direct path. On the direct path each
