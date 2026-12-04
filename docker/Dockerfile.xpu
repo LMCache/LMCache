@@ -89,6 +89,7 @@ WORKDIR /workspace/LMCache
 
 RUN --mount=type=cache,target=/root/.cache/uv,id=uv-cache,sharing=locked \
     python3 -c 'import torch; print("TORCH=", torch.__version__)' && \
+    . tools/ensure_rust.sh && \
     BUILD_WITH_SYCL=1 python setup.py bdist_wheel --dist-dir=dist_lmcache && \
     uv pip install ./dist_lmcache/*.whl --verbose && \
     BUILD_WITH_SYCL=1 python setup.py build_ext --inplace
