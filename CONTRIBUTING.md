@@ -128,10 +128,12 @@ that wrote the change does not satisfy this gate.
 #### AI-assisted update loop
 
 Use `/create-pr-explainer` in Claude Code or `$create-pr-explainer` in Codex
-to generate the reviewer guide. Codex discovers the repository skill through
-`.agents/skills/create-pr-explainer`, a symlink to
+to decide whether a reviewer guide is needed. Both tools use
 [the shared workflow](.claude/skills/create-pr-explainer/SKILL.md).
-Both tools use that file for content, validation, and publication requirements.
+Documentation-only changes and straightforward PRs that a maintainer can
+understand in a few minutes can skip the HTML. For a substantial change,
+publish a bilingual guide. Record the decision for the current head in the PR
+description.
 
 For a PR containing AI-generated code, the same gate applies after every AI-assisted update,
 not just when the PR is first opened:
@@ -139,7 +141,10 @@ not just when the PR is first opened:
 1. Move the PR back to draft before asking reviewers to look at the new code.
 2. Re-evaluate and refresh the PR title and description against the new head, including
    claims, validation results, compatibility notes, and known gaps.
-3. Regenerate the HTML reviewer explainer and replace its attachment or link in the PR.
+3. Reassess the full PR and follow the explainer workflow. If keeping a guide
+   from an earlier head, check the cumulative changes since the explained
+   revision. Record both the explained and current SHAs and why a new guide
+   was unnecessary.
 4. Rerun relevant checks, then have the submitting human review every new or changed line.
 5. Mark the PR ready again only after the checklist reflects that latest human review.
 
