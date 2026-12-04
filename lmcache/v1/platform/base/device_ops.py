@@ -45,6 +45,8 @@ class DeviceOps:
     """
 
     device_type: ClassVar[str] = ""  # base is unregistered
+    # Whether the slow row-by-row lmcache_memcpy_2d_async was reported.
+    _warned_row_by_row_2d_copy: ClassVar[bool] = False
 
     # ── Shared types (explicit for static analysis) ────────────────────
     PageBufferShapeDesc = PageBufferShapeDesc
@@ -280,8 +282,8 @@ class DeviceOps:
         ``dest + r * dest_pitch``. Like :meth:`lmcache_memcpy_async`, no copy
         crosses a ``host_buffer_alignment`` boundary of the host side's
         allocator offset. This portable version issues one
-        :meth:`lmcache_memcpy_async` per row; backends with a strided copy
-        replace it.
+        :meth:`lmcache_memcpy_async` per row, and says once that it is slow;
+        backends with a strided copy replace it.
 
         Args:
             dest: Destination pointer.
@@ -296,6 +298,14 @@ class DeviceOps:
             host_buffer_alignment: Registration granularity of the host
                 buffer; a power of two.
         """
+        if not DeviceOps._warned_row_by_row_2d_copy:
+            DeviceOps._warned_row_by_row_2d_copy = True
+            logger.warning(
+                "%s has no strided copy: lmcache_memcpy_2d_async copies %d "
+                "rows one by one, which is slow for many narrow rows",
+                type(self).__name__,
+                height,
+            )
         is_h2d = int(direction) == int(lmcache_native.TransferDirection.H2D)
         host_pitch = src_pitch if is_h2d else dest_pitch
         for row in range(height):

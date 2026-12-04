@@ -34,6 +34,7 @@ from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.base.device_spec import DeviceSpec
 from lmcache.v1.platform.devices.cpu.device_ops import CpuDeviceOps
 from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
+import lmcache.lmcache_native as lmcache_native
 import lmcache.v1.platform as platform_pkg
 
 # Derive op names from the class body: regular instance-method functions,
@@ -472,3 +473,30 @@ def test_shared_device_type_auto_selects_once(
         assert resolve_device_ops("shared") is ops
     assert ops is vendor_a.get_ops()
     assert sorted(probed) == ["vendor-a", "vendor-b"]
+
+
+def test_portable_2d_copy_moves_rows_that_straddle_a_host_boundary() -> None:
+    """The portable strided copy moves ``width`` bytes of every row, also of
+    rows that straddle a ``host_buffer_alignment`` boundary of the host side,
+    and leaves the bytes between rows alone."""
+    rows, src_pitch, dst_pitch, width = 16, 24, 40, 20
+    src = torch.arange(rows * src_pitch, dtype=torch.uint8)
+    dst = torch.zeros(rows * dst_pitch, dtype=torch.uint8)
+
+    DeviceOps().lmcache_memcpy_2d_async(
+        dst.data_ptr() + 8,
+        dst_pitch,
+        src.data_ptr() + 2,
+        src_pitch,
+        width,
+        rows,
+        lmcache_native.TransferDirection.H2D,
+        2,
+        32,
+    )
+
+    out = dst.view(rows, dst_pitch)
+    assert torch.equal(
+        out[:, 8 : 8 + width], src.view(rows, src_pitch)[:, 2 : 2 + width]
+    )
+    assert not out[:, :8].any() and not out[:, 8 + width :].any()

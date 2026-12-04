@@ -62,8 +62,44 @@ class AssembledDmaEngine:
                 )
             _check_spans(chunk)
         for chunk, buffer in zip(chunks, buffers, strict=True):
-            for obj, spans in chunk.parts:
+            for obj, spans in _coalesce(chunk.parts):
                 _copy_spans(obj, spans, chunk.layout, buffer)
+
+
+def _coalesce(
+    parts: tuple[tuple[MemoryObj, tuple[RowSpan, ...]], ...],
+) -> list[tuple[MemoryObj, tuple[RowSpan, ...]]]:
+    """Merge parts of one source whose spans continue each other.
+
+    A plan may name a source once per head it reads; two parts whose spans,
+    in every kernel group, are adjacent in both the source and the
+    destination row are one wider span, so the copy moves wider rows.
+
+    Args:
+        parts: A chunk's ``(source, spans)`` parts, already checked.
+
+    Returns:
+        The parts with each run of adjacent spans of one source merged.
+    """
+    merged: list[tuple[MemoryObj, tuple[RowSpan, ...]]] = []
+    for obj, spans in sorted(parts, key=lambda p: (id(p[0]), p[1][0].src_offset)):
+        if merged and merged[-1][0] is obj:
+            last = merged[-1][1]
+            if all(
+                a.src_offset + a.width == b.src_offset
+                and a.dst_offset + a.width == b.dst_offset
+                for a, b in zip(last, spans, strict=True)
+            ):
+                merged[-1] = (
+                    obj,
+                    tuple(
+                        RowSpan(a.src_offset, a.dst_offset, a.width + b.width)
+                        for a, b in zip(last, spans, strict=True)
+                    ),
+                )
+                continue
+        merged.append((obj, spans))
+    return merged
 
 
 def _check_spans(chunk: AssembledChunk) -> None:

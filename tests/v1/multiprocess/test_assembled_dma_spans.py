@@ -12,6 +12,7 @@ import torch
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
+from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     GDSMemoryObject,
@@ -31,16 +32,19 @@ def _source(
     rows: tuple[int, ...] = ROWS,
     kind: type[MemoryObj] = MemoryObj,
     seed: int = 0,
+    lazy: bool = False,
 ) -> MemoryObj:
     """A host object of one kernel group of ``rows`` rows of ``row`` elements,
-    not from the lazy allocator, holding distinct bytes."""
+    holding distinct bytes; from the lazy allocator if ``lazy``."""
     shape = torch.Size((*rows, row))
     data = (torch.arange(shape.numel() * dtype.itemsize) + seed) % 251
     obj = MagicMock(spec=kind)
     obj.get_shapes.return_value = [shape]
     obj.get_dtypes.return_value = [dtype]
     obj.raw_tensor = data.to(torch.uint8)
-    obj.parent.return_value = None
+    obj.parent.return_value = MagicMock(spec=LazyMemoryAllocator) if lazy else None
+    obj.data_ptr = 0x1000
+    obj.meta = MagicMock(address=0)
     return obj
 
 
@@ -128,3 +132,36 @@ def test_a_bad_plan_is_refused_before_any_copy(
         assembled_dma.AssembledDmaEngine().stage([good, bad], buffers, H2D)
 
     assert not any(b.any() for b in buffers)
+
+
+def test_adjacent_parts_of_one_source_are_one_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parts that read adjacent columns of one source into adjacent columns
+    of the chunk (one per head, say) are copied as one span."""
+    copies: list[tuple] = []
+    monkeypatch.setattr(
+        assembled_dma.device_ops,
+        "lmcache_memcpy_2d_async",
+        lambda *args: copies.append(args),
+    )
+    lazy, other = _source(8, lazy=True), _source(8, lazy=True)
+    chunk = AssembledChunk(
+        (
+            (lazy, (RowSpan(4, 4, 4),)),
+            (other, (RowSpan(0, 8, 8),)),
+            (lazy, (RowSpan(0, 0, 4),)),
+        ),
+        MemoryLayoutDesc([torch.Size((*ROWS, 8))], [torch.bfloat16]),
+    )
+    buffer = MagicMock(spec=torch.Tensor)
+    buffer.nbytes = chunk.get_size()
+    buffer.data_ptr.return_value = 0
+
+    assembled_dma.AssembledDmaEngine().stage([chunk], [buffer], H2D)
+
+    # (dest, dest_pitch, src, src_pitch, width, height, ...)
+    assert sorted((c[0], c[2], c[4]) for c in copies) == [
+        (0, 0x1000, 8),
+        (8, 0x1000, 8),
+    ]

@@ -256,7 +256,8 @@ A chunk that is not stored in the reader's form (one TP rank's heads held by
 objects stored at another TP size) arrives as an `AssembledChunk`
 (`lmcache/v1/common/assembled_chunk.py`): per source object, one `RowSpan`
 `(src_offset, dst_offset, width)` per kernel group. `AssembledDmaEngine`
-(`assembled_dma.py`) stages it with one 2-D copy per (source, kernel group):
+(`assembled_dma.py`) stages it with one 2-D copy per (source, kernel group),
+after merging parts of one source whose spans are adjacent in both rows:
 `width` bytes per row, `kv_size * L * T` rows, source pitch = the source
 row, destination pitch = the staging slot's row. The slot then holds an
 ordinary chunk and the block kernel is unchanged:
@@ -270,7 +271,8 @@ PCIe moves only the reader's bytes, once. The copy follows the 1-D H2D copy
 copied by pointer with `device_ops.lmcache_memcpy_2d_async`, which batches
 the rows of one 64 MB pin chunk into one `cudaMemcpy2DAsync` and copies a row
 that straddles two pin chunks in two parts (`DeviceOps` has a portable
-version that copies row by row through `lmcache_memcpy_async`); any other
+version that copies row by row through `lmcache_memcpy_async` and warns
+once that it is slow); any other
 host object by a non-blocking strided tensor copy. Sources whose bytes are
 not in host memory (storage-backed or peer-owned objects) are refused, and
 every chunk's spans are checked before any copy is queued.
