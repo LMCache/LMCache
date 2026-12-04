@@ -59,6 +59,14 @@ if ! lmcache_rust_supported; then
             "$RUSTC" "$lmcache_rust_minimum" >&2
         return 1
     fi
+elif [ -z "${RUSTC+x}${CARGO_BUILD_RUSTC+x}" ]; then
+    # Use the validated PATH compiler even if Cargo config sets build.rustc.
+    RUSTC=$(command -v rustc) || return 1
+    case "$RUSTC" in
+        /*) ;;
+        *) RUSTC="$PWD/$RUSTC" ;;
+    esac
+    export RUSTC
 fi
 unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version \
     lmcache_stable_rustc lmcache_stable_cargo
