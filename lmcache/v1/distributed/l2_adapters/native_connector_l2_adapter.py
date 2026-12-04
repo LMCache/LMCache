@@ -476,7 +476,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 pending.append(notify)
 
         for listener in listeners:
-            notify(listener)
+            try:
+                notify(listener)
+            except Exception:
+                logger.exception("Live connector notification failed")
 
     def report_status(self) -> dict[str, Any]:
         """Return a status dict for this native-connector L2 adapter.
