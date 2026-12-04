@@ -18,9 +18,16 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.config import EvictionConfig
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2Adapter,
     FSL2AdapterConfig,
+)
+from lmcache.v1.distributed.quota_manager import QuotaManager
+from lmcache.v1.distributed.storage_controllers.eviction_controller import (
+    L2AdapterEvictionState,
+    L2EvictionController,
 )
 from lmcache.v1.memory_management import MemoryObj
 
@@ -135,20 +142,49 @@ class TestDelete:
         # k1 is gone, k2 survives.
         assert _lookup_and_wait(adp, [k1, k2]) == [False, True]
 
-    def test_delete_missing_key_is_noop(self, adapter: AdapterFixture) -> None:
+    def test_delete_of_never_stored_key_reports_it_with_size_zero(
+        self, adapter: AdapterFixture
+    ) -> None:
+        """A key with no file is no longer in storage, so it is reported;
+        it was never counted, so usage is unchanged."""
         adp, listener = adapter
-        adp.delete([_key(b"\xff" * 4)])
-        assert listener.deleted == []
-        assert adp.get_usage().total_bytes_used == 0
-
-    def test_double_delete_is_idempotent(self, adapter: AdapterFixture) -> None:
-        adp, listener = adapter
-        k = _key()
-        _store_and_wait(adp, [k], [b"z" * 10])
-        adp.delete([k])
+        k = _key(b"\xff" * 4)
         adp.delete([k])
         assert listener.deleted == [k]
         assert adp.get_usage().total_bytes_used == 0
+
+    def test_repeated_delete_releases_bytes_once(self, adapter: AdapterFixture) -> None:
+        adp, listener = adapter
+        k, other = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [k, other], [b"z" * 10, b"o" * 15])
+        adp.delete([k])
+        adp.delete([k])
+        assert listener.deleted == [k, k]
+        assert adp.get_usage().total_bytes_used == 15
+
+    def test_drops_key_deleted_by_peer_and_keeps_failed_delete(
+        self, adapter: AdapterFixture, tmp_path: Path
+    ) -> None:
+        """Another adapter on the same directory deleted one key: it is
+        reported and its stored bytes released. The other key's file cannot
+        be removed: it is not reported and its bytes stay counted."""
+        adp, listener = adapter
+        gone, stuck = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [gone, stuck], [b"g" * 100, b"s" * 40])
+        peer = FSL2Adapter(FSL2AdapterConfig(base_path=str(tmp_path)))
+        try:
+            peer.delete([gone])
+        finally:
+            peer.close()
+        stuck_path = tmp_path / encode_fs_filename(stuck)
+        stuck_path.unlink()
+        (stuck_path / "child").mkdir(parents=True)  # unlink fails, not ENOENT
+
+        adp.delete([gone, stuck])
+
+        assert listener.deleted == [gone]
+        assert adp.get_usage().total_bytes_used == 40
+        assert stuck_path.exists()
 
     def test_large_batch_deletes_all_and_notifies(
         self, adapter: AdapterFixture
@@ -231,6 +267,62 @@ class TestStoreLoadNotifications:
             time.sleep(0.01)
         assert bitmap is not None and bitmap.popcount() == 1
         assert listener.accessed == [k]
+
+
+def test_quota_eviction_recovers_after_files_are_removed_externally(
+    adapter: AdapterFixture, tmp_path: Path
+) -> None:
+    """Per-tenant quota eviction on the fs tier, with the production
+    controller loop. After an operator clears the cache directory, the
+    tenant's accounted usage must again match its bytes on disk and stay
+    within quota: keys whose files vanished must not stay counted (#7171)."""
+    adp, _listener = adapter
+    chunk, quota_chunks = 4096, 10
+    quota = QuotaManager()
+    quota.set_quota("alice", quota_chunks * chunk)
+    controller = L2EvictionController(
+        [
+            L2AdapterEvictionState(
+                adapter_id=0,
+                adapter=adp,
+                eviction_config=EvictionConfig(
+                    eviction_policy="IsolatedLRU",
+                    trigger_watermark=0.8,
+                    eviction_ratio=0.5,
+                ),
+            )
+        ],
+        quota_manager=quota,
+    )
+
+    def accounted() -> int:
+        return adp.get_usage().bytes_by_cache_salt.get("alice", 0)
+
+    def on_disk() -> int:
+        return sum(p.stat().st_size for p in tmp_path.glob("*.data"))
+
+    def wait_until_settled(timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if accounted() == on_disk() <= 0.8 * quota_chunks * chunk:
+                return
+            time.sleep(0.1)
+        pytest.fail(f"accounted={accounted()} on_disk={on_disk()} did not settle")
+
+    controller.start()
+    try:
+        keys = [_key(i.to_bytes(4, "big")) for i in range(12)]
+        _store_and_wait(adp, keys, [b"a" * chunk] * len(keys))
+        wait_until_settled()
+
+        for path in tmp_path.glob("*.data"):
+            path.unlink()  # operator frees disk space
+        more = [_key(i.to_bytes(4, "big")) for i in range(100, 112)]
+        _store_and_wait(adp, more, [b"b" * chunk] * len(more))
+
+        wait_until_settled()
+    finally:
+        controller.stop()
 
 
 def _long_key() -> ObjectKey:

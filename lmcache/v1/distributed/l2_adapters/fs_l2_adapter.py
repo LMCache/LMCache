@@ -302,6 +302,11 @@ class FSL2Adapter(L2AdapterInterface):
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
+        # Size of each key this adapter stored, so a delete can release its
+        # bytes even when the file is already gone and cannot be stat'd.
+        # Only touched on the event loop thread (store and delete), so it
+        # needs no lock.
+        self._stored_sizes: dict[ObjectKey, int] = {}
         self._lock = threading.Lock()
 
         # Background asyncio event loop
@@ -432,6 +437,14 @@ class FSL2Adapter(L2AdapterInterface):
 
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete each key's backing file and notify listeners.
+
+        Every key that is no longer on disk is reported through
+        ``on_l2_keys_deleted``, including one whose file was already gone
+        (deleted by another instance sharing ``base_path``, or removed by an
+        operator), so eviction stops selecting it. Usage drops by the size
+        this adapter recorded when it stored the key; a key it never stored
+        is reported with size 0. A key whose file could not be removed is not
+        reported and stays tracked.
 
         Args:
             keys: The object keys to delete.
@@ -750,6 +763,7 @@ class FSL2Adapter(L2AdapterInterface):
             success = False
 
         if stored_keys:
+            self._stored_sizes.update(zip(stored_keys, stored_sizes, strict=True))
             self._notify_keys_stored(stored_keys, stored_sizes)
 
         with self._lock:
@@ -869,34 +883,33 @@ class FSL2Adapter(L2AdapterInterface):
     async def _execute_delete(
         self, keys: list[ObjectKey]
     ) -> tuple[list[ObjectKey], list[int]]:
-        """Unlink each key's file concurrently; return removed keys + sizes."""
+        """Unlink each key's file concurrently.
+
+        Returns the keys no longer on disk, with the sizes recorded when
+        this adapter stored them (0 for a key it did not store). A key whose
+        file was already gone is included; one whose unlink failed is not.
+        """
         sem = asyncio.Semaphore(self._DELETE_CONCURRENCY)
 
-        async def _delete_one(key: ObjectKey) -> tuple[ObjectKey, int] | None:
+        async def _delete_one(key: ObjectKey) -> ObjectKey | None:
             file_path = self._key_to_path(key)
             async with sem:
                 try:
-                    size = (await aiofiles.os.stat(file_path)).st_size
                     await aiofiles.os.unlink(file_path)
                 except FileNotFoundError:
+                    # Already gone (a peer on shared storage or an operator
+                    # removed it). Still report it, or eviction keeps
+                    # selecting a key it can never free.
+                    pass
+                except OSError:
+                    logger.exception("FSL2Adapter failed to delete %s", file_path)
                     return None
-                except Exception:
-                    logger.exception(
-                        "FSL2Adapter failed to delete %s",
-                        file_path,
-                    )
-                    return None
-            return key, size
+            return key
 
         results = await asyncio.gather(*(_delete_one(k) for k in keys))
 
-        deleted_keys: list[ObjectKey] = []
-        deleted_sizes: list[int] = []
-        for res in results:
-            if res is not None:
-                key, size = res
-                deleted_keys.append(key)
-                deleted_sizes.append(size)
+        deleted_keys = [key for key in results if key is not None]
+        deleted_sizes = [self._stored_sizes.pop(key, 0) for key in deleted_keys]
         return deleted_keys, deleted_sizes
 
 
