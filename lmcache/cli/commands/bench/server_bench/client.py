@@ -591,6 +591,7 @@ class ServerBenchClient:
                         list(blocks.block_ids),
                         self._blocks_in_chunk,
                         worker.spec.instance_id,
+                        self._config.http_headers,
                     )
                 actual = queried[blocks.block_ids]
                 # The legacy endpoint hashes every tensor; select this group's results.
@@ -831,6 +832,7 @@ class ServerBenchClient:
         self._req_client = RequestClientFactory.create(
             config.rpc_url,
             context=self._zmq_context,
+            api_key=config.api_key,
         )
 
         self._chunk_size = _get_chunk_size(self._req_client)

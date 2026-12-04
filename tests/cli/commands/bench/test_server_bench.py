@@ -668,6 +668,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is not None
         assert result == {"layer_0": ["a" * 32, "b" * 32]}
@@ -686,6 +687,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is None
 

@@ -23,6 +23,7 @@ from lmcache.cli.commands.bench.engine_bench.config import (
 )
 from lmcache.cli.commands.bench.engine_bench.interactive import run_interactive
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
+    CLI_CARRYOVER_ATTRS,
     InteractiveState,
 )
 from lmcache.cli.commands.bench.engine_bench.progress import ProgressMonitor
@@ -43,6 +44,7 @@ from lmcache.cli.commands.bench.engine_bench.workloads import (
     validate_max_output_length_supported,
 )
 from lmcache.cli.commands.bench.engine_bench.workloads.base import BaseWorkload
+from lmcache.cli.http import add_api_key_file_arg
 from lmcache.v1.common.logging import init_logger
 
 if TYPE_CHECKING:
@@ -98,6 +100,8 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="LMCache MP server URL for auto-detecting tokens per GB.",
     )
+    # Sent to --lmcache-url only; the engine authenticates with OPENAI_API_KEY.
+    add_api_key_file_arg(parser)
     parser.add_argument(
         "--model",
         default=None,
@@ -537,16 +541,7 @@ def _resolve_args(args: argparse.Namespace) -> argparse.Namespace:
         state = InteractiveState.load_json(config_path)
         state.merge_cli_args(args)
         resolved = state.to_namespace()
-        # Carry over output flags from CLI
-        for attr in (
-            "output_dir",
-            "seed",
-            "no_csv",
-            "json",
-            "quiet",
-            "format",
-            "output",
-        ):
+        for attr in CLI_CARRYOVER_ATTRS:
             cli_val = getattr(args, attr, None)
             if cli_val is not None:
                 setattr(resolved, attr, cli_val)
