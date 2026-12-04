@@ -12,7 +12,7 @@ if [ -z "$lmcache_rust_minimum" ]; then
 fi
 
 lmcache_rust_supported() {
-    for lmcache_rust_tool in cargo "${RUSTC-rustc}"; do
+    for lmcache_rust_tool in cargo "${RUSTC-${CARGO_BUILD_RUSTC-rustc}}"; do
         lmcache_rust_version=$("$lmcache_rust_tool" --version 2>/dev/null) || return 1
         printf '%s\n' "$lmcache_rust_version" | awk -v minimum="$lmcache_rust_minimum" '
             NR == 1 {
