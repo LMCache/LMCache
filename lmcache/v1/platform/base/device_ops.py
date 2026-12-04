@@ -264,6 +264,20 @@ class DeviceOps:
     def lmcache_memcpy_async(self, *args, **kwargs):
         return torch_ops.lmcache_memcpy_async(*args, **kwargs)
 
+    def has_strided_copy(self) -> bool:
+        """Whether :meth:`lmcache_memcpy_2d_async` is a strided copy.
+
+        Binds the native module first. The portable version copies row by
+        row; a backend's own version, or one bound from its native module,
+        moves all rows in one call.
+
+        Returns:
+            True if this backend replaces the portable 2-D copy.
+        """
+        self.ensure_native()
+        copy = getattr(self.lmcache_memcpy_2d_async, "__func__", None)
+        return copy is not DeviceOps.lmcache_memcpy_2d_async
+
     def lmcache_memcpy_2d_async(
         self,
         dest: int,

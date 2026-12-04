@@ -500,3 +500,21 @@ def test_portable_2d_copy_moves_rows_that_straddle_a_host_boundary() -> None:
         out[:, 8 : 8 + width], src.view(rows, src_pitch)[:, 2 : 2 + width]
     )
     assert not out[:, :8].any() and not out[:, 8 + width :].any()
+
+
+def test_strided_copy_is_reported_only_when_a_backend_provides_one() -> None:
+    """The portable row-by-row 2-D copy is not a strided copy; a backend's
+    own version, or one bound from its native module, is."""
+
+    class WithOwnCopy(DeviceOps):
+        def lmcache_memcpy_2d_async(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    native = ModuleType("fake_native")
+    native.lmcache_memcpy_2d_async = lambda *args: None  # type: ignore[attr-defined]
+    bound = DeviceOps()
+    bound.bind_native(native)
+
+    assert not DeviceOps().has_strided_copy()
+    assert WithOwnCopy().has_strided_copy()
+    assert bound.has_strided_copy()

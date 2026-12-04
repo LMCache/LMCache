@@ -168,3 +168,61 @@ def test_adjacent_parts_of_one_source_are_one_copy(
         (0, 0x1000, 8),
         (8, 0x1000, 8),
     ]
+
+
+def test_pinned_sources_are_copied_by_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pinned source outside the lazy allocator (a shared L1, say) is
+    copied with one strided copy per span, never split, instead of a tensor
+    copy that gathers the columns on the CPU first."""
+    copies: list[tuple] = []
+    monkeypatch.setattr(
+        assembled_dma.device_ops,
+        "lmcache_memcpy_2d_async",
+        lambda *args: copies.append(args),
+    )
+    monkeypatch.setattr(assembled_dma.device_ops, "has_strided_copy", lambda: True)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    low, high = _source(4), _source(4)
+    chunk = _chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8)))
+    buffer = MagicMock(spec=torch.Tensor)
+    buffer.nbytes = chunk.get_size()
+    buffer.data_ptr.return_value = 0
+
+    assembled_dma.AssembledDmaEngine().stage([chunk], [buffer], H2D)
+
+    # (dest, dest_pitch, src, src_pitch, width, height, direction,
+    #  host_buffer_offset, host_buffer_alignment)
+    assert sorted(c[:6] for c in copies) == [
+        (0, 16, 0x1000, 8, 8, NUM_ROWS),
+        (8, 16, 0x1000, 8, 8, NUM_ROWS),
+    ]
+    for c in copies:
+        offset, alignment = c[7], c[8]
+        assert alignment & (alignment - 1) == 0
+        # No alignment boundary inside the rows: the copy is never split.
+        assert offset // alignment == (offset + c[3] * c[5] - 1) // alignment
+
+
+def test_pinned_sources_take_a_tensor_copy_without_a_strided_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a backend without a strided copy, a pinned source outside the lazy
+    allocator takes the tensor copy, which every device supports, not the
+    portable pointer copy."""
+    copies: list[tuple] = []
+    monkeypatch.setattr(
+        assembled_dma.device_ops,
+        "lmcache_memcpy_2d_async",
+        lambda *args: copies.append(args),
+    )
+    monkeypatch.setattr(assembled_dma.device_ops, "has_strided_copy", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    low, high = _source(4, seed=0), _source(4, seed=7)
+
+    out = _stage(_chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8))))
+
+    assert copies == []
+    expected = torch.cat([_rows(low, 8), _rows(high, 8)], dim=1)
+    assert torch.equal(out.view(NUM_ROWS, 16), expected)

@@ -272,8 +272,11 @@ copied by pointer with `device_ops.lmcache_memcpy_2d_async`, which batches
 the rows of one 64 MB pin chunk into one `cudaMemcpy2DAsync` and copies a row
 that straddles two pin chunks in two parts (`DeviceOps` has a portable
 version that copies row by row through `lmcache_memcpy_async` and warns
-once that it is slow); any other
-host object by a non-blocking strided tensor copy. Sources whose bytes are
+once that it is slow). Any other pinned host object (a shared L1, say) takes
+the same pointer copy in one piece when the backend has a strided copy
+(`device_ops.has_strided_copy()`): a strided tensor copy would first gather
+the columns on the CPU into pageable memory. Every other host object takes a
+non-blocking strided tensor copy, which every device supports. Sources whose bytes are
 not in host memory (storage-backed or peer-owned objects) are refused, and
 every chunk's spans are checked before any copy is queued.
 
