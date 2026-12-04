@@ -75,6 +75,7 @@ def _obj_to_memoryview(
     pad_to_physical: bool = False,
     *,
     clear_padding: bool = False,
+    store_alignment: int = 0,
 ) -> memoryview:  # type: ignore[type-arg]
     """Extract a byte-oriented memoryview from a MemoryObj.
 
@@ -97,23 +98,30 @@ def _obj_to_memoryview(
         pad_to_physical: Whether to include allocator alignment padding when
             present.
         clear_padding: Zero the padding before submitting a store.
+        store_alignment: Round the logical size to this many bytes for NoF
+            writes. Reads expose the full slot for previously stored objects.
 
     Returns:
         A byte-oriented memoryview over the object's bytes.
     """
-    if (
-        pad_to_physical
-        and isinstance(obj, TensorMemoryObj)
-        and obj.get_physical_size() > obj.get_size()
-    ):
+    if store_alignment and not isinstance(obj, TensorMemoryObj):
+        raise ValueError("NoF writes require an aligned L1 tensor allocation")
+    if pad_to_physical and isinstance(obj, TensorMemoryObj):
+        logical_size = obj.get_size()
         num_bytes = obj.get_physical_size()
-        if clear_padding:
-            logical_size = obj.get_size()
-            ctypes.memset(obj.data_ptr + logical_size, 0, num_bytes - logical_size)
-        arr_type = _cached_ubyte_array_type(num_bytes)
-        ubyte_ptr = ctypes.cast(obj.data_ptr, ctypes.POINTER(ctypes.c_ubyte))
-        byte_array = arr_type.from_address(ctypes.addressof(ubyte_ptr.contents))
-        return memoryview(byte_array)
+        if store_alignment:
+            if obj.data_ptr % store_alignment:
+                raise ValueError("NoF source address is not sector-aligned")
+            required = logical_size + (-logical_size % store_alignment)
+            if required > num_bytes:
+                raise ValueError("NoF sector padding exceeds the L1 allocation")
+            num_bytes = required
+        if num_bytes > logical_size:
+            if clear_padding:
+                ctypes.memset(obj.data_ptr + logical_size, 0, num_bytes - logical_size)
+            return memoryview(
+                _cached_ubyte_array_type(num_bytes).from_address(obj.data_ptr)
+            )
     return obj.byte_array  # type: ignore[return-value]
 
 
@@ -146,6 +154,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         type_name: str = "",
         extra_status: dict[str, Any] | None = None,
         pad_buffers_to_alignment: bool = False,
+        store_alignment: int = 0,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -166,6 +175,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 native connectors whose I/O path requires aligned buffer
                 lengths (e.g. O_DIRECT file storage). See
                 ``_obj_to_memoryview``.
+            store_alignment: When padding is enabled, round stores to this
+                byte boundary. Zero uses the full physical slot.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -173,6 +184,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._type_name: str = type_name or type(native_client).__name__
         self._extra_status: dict[str, Any] = dict(extra_status or {})
         self._pad_buffers_to_alignment = pad_buffers_to_alignment
+        self._store_alignment = store_alignment
         self._memory_tags = memory_tags
 
         # 3 distinct cross-platform notifiers for the L2 adapter
@@ -253,7 +265,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
-            _obj_to_memoryview(obj, self._pad_buffers_to_alignment, clear_padding=True)
+            _obj_to_memoryview(
+                obj,
+                self._pad_buffers_to_alignment,
+                clear_padding=True,
+                store_alignment=self._store_alignment,
+            )
             for obj in objects
         ]
         # Charge the byte count actually submitted to the backend: the

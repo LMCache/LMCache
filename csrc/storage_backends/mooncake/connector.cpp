@@ -11,6 +11,14 @@
 
 // Third Party
 #include "config.h"
+#ifdef USE_NOF
+  #include "master_client.h"
+  #if __has_include("nof/spdk_initiator.h")
+    #include "nof/spdk_initiator.h"
+  #else
+    #include "spdk/spdk_wrapper.h"
+  #endif
+#endif
 
 // Local
 #include "connector.h"
@@ -36,6 +44,45 @@ size_t take_replica_count(mooncake::ConfigDict& config, const char* key,
   }
   return count;
 }
+
+#ifdef USE_NOF
+// Placement is chosen inside batch_put_from. A single submitted buffer must
+// therefore satisfy every namespace to which the master can assign a replica.
+size_t discover_nof_alignment(const mooncake::ConfigDict& config) {
+  const auto addr = config.find("master_server_addr");
+  // HA discovery URIs are resolved internally by the store client.
+  if (addr != config.end() && addr->second.find("://") != std::string::npos)
+    return 0;
+  mooncake::MasterClient master(mooncake::generate_uuid(), nullptr);
+  const auto status =
+      addr == config.end() ? master.Connect() : master.Connect(addr->second);
+  if (status != mooncake::ErrorCode::OK) return 0;
+  auto segments = master.GetAllNoFSegments();
+  if (!segments || segments->empty()) return 0;
+  #if __has_include("nof/spdk_initiator.h")
+  mooncake::SpdkInitiator initiator;
+  #else
+  auto& initiator = mooncake::SpdkWrapper::GetInstance();
+  if (!initiator.InitializeEnv()) return 0;
+  #endif
+  size_t alignment = 1;
+  for (const auto& segment : *segments) {
+  #if __has_include("nof/spdk_initiator.h")
+    auto* handle = initiator.OpenSegment(segment.te_endpoint);
+  #else
+    auto* handle = initiator.OpenNofSegment(segment.te_endpoint);
+  #endif
+    const uint32_t bytes = handle ? initiator.GetBlockSize(handle) : 0;
+    // NVMe logical block sizes are powers of two. This also excludes the
+    // SDK's all-ones invalid-block-size sentinel.
+    if (bytes == 0 || (bytes & (bytes - 1)) != 0) {
+      return 0;
+    }
+    alignment = std::max(alignment, static_cast<size_t>(bytes));
+  }
+  return alignment;
+}
+#endif
 
 template <typename T>
 void ensure_batch_result_size(const std::vector<T>& results, size_t expected,
@@ -86,6 +133,12 @@ MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
   if (!result.has_value()) {
     throw std::runtime_error("Mooncake setup_internal failed");
   }
+
+#ifdef USE_NOF
+  if (nof > 0) {
+    nof_alignment_ = discover_nof_alignment(mc_config);
+  }
+#endif
 
   if (l1_registration.is_valid()) {
     preregister_l1_memory(l1_registration.base, l1_registration.size);

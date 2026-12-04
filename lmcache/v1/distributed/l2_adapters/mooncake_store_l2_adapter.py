@@ -218,8 +218,29 @@ def _create_mooncake_store_l2_adapter(
     )
     tags = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
     if config.has_nof_replicas:
+        alignment = getattr(native_client, "nof_alignment", 0)
+        if not alignment:
+            logger.warning(
+                "NoF namespace sector sizes unavailable; using full L1 slots. "
+                "Ensure --l1-align-bytes is a multiple of every SSD sector size."
+            )
+        assert l1_memory_desc is not None
+        if alignment and (
+            l1_memory_desc.ptr % alignment
+            or l1_memory_desc.align_bytes <= 0
+            or l1_memory_desc.align_bytes % alignment
+        ):
+            native_client.close()
+            raise ValueError(
+                f"Mooncake NoF requires an L1 base and --l1-align-bytes "
+                f"aligned to {alignment} bytes"
+            )
         return NativeConnectorL2Adapter(
-            native_client, tags, pad_buffers_to_alignment=True
+            native_client,
+            tags,
+            extra_status={"nof_sector_alignment": alignment},
+            pad_buffers_to_alignment=True,
+            store_alignment=alignment,
         )
     return NativeConnectorL2Adapter(native_client, tags)
 

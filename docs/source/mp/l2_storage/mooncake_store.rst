@@ -136,11 +136,21 @@ selects TCP. In both cases LMCache still registers L1 for the SPDK initiator.
 The NVMe-oF target address and transport are configured separately. An SSD
 exported over NVMe/RDMA continues to use RDMA for SSD reads and writes.
 
-For NoF replicas, set the L1 allocation alignment (``--l1-align-bytes``,
-default 4096) to the same multiple of the SSD sector size on clients sharing
-the pool. Stores and loads use the padded L1 slot. For example, an 8 MiB
-KV chunk encrypted with ``aesgcm`` has an 8,388,637-byte frame and uses
-8,392,704 bytes of I/O at 4 KiB alignment. Decryption uses the frame length.
+When the adapter starts, it queries the logical sector size of each mounted
+NoF namespace. Mooncake chooses the SSD after LMCache submits the buffer, so
+LMCache rounds writes to the largest sector size in the pool. For example,
+an 8 MiB KV chunk encrypted with ``aesgcm`` has an 8,388,637-byte frame.
+It occupies 8,389,120 bytes on a 512-byte-sector pool and 8,392,704 bytes
+on a pool containing a 4 KiB-sector SSD. Padding is zeroed before the write.
+
+Set ``--l1-align-bytes`` (default 4096) to a multiple of every target's
+logical sector size. If the namespace list or sector sizes are unavailable
+(including when the master address is an HA discovery URI), LMCache logs
+a warning and writes the full aligned L1 slot. Recreate the adapter after
+adding a target with a larger sector size. Reads expose the full destination
+slot. For records written by older clients, the destination slot must be
+at least as large as the original padded record. Decryption uses the
+original frame length.
 
 For full Mooncake setup instructions (master service, metadata server,
 etc.), see `Mooncake <https://github.com/kvcache-ai/Mooncake>`_ .

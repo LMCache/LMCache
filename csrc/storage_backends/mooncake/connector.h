@@ -45,6 +45,7 @@ class MooncakeConnector : public ConnectorBase<WorkerMooncakeConn> {
                     L1RegistrationConfig l1_registration = {},
                     WorkerPoolConfig worker_pool_config = {});
   ~MooncakeConnector() override;
+  size_t nof_alignment() const { return nof_alignment_; }
 
  protected:
   WorkerMooncakeConn create_connection() override;
@@ -86,6 +87,7 @@ class MooncakeConnector : public ConnectorBase<WorkerMooncakeConn> {
   mooncake::ReplicateConfig write_config_;
   L1RegistrationConfig l1_registration_;
   size_t preregistered_block_size_{0};
+  size_t nof_alignment_{0};
 };
 
 }  // namespace connector

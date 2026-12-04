@@ -474,6 +474,8 @@ class TestMooncakeStoreL1RegistrationFactory:
         captured: dict[str, Any] = {}
 
         class FakeClient:
+            nof_alignment = 512
+
             def __init__(
                 self,
                 config: dict[str, str],
@@ -503,7 +505,7 @@ class TestMooncakeStoreL1RegistrationFactory:
             }
         )
         l1_desc = L1MemoryDesc(
-            ptr=123456, size=65536, align_bytes=4096, use_hugepages=True
+            ptr=65536, size=65536, align_bytes=4096, use_hugepages=True
         )
 
         adapter = mooncake_store_module._create_mooncake_store_l2_adapter(
@@ -514,6 +516,9 @@ class TestMooncakeStoreL1RegistrationFactory:
 
         assert wrapped_adapter[1].get("pad_buffers_to_alignment", False) is (
             "nof_replica_num" in settings
+        )
+        assert wrapped_adapter[1].get("store_alignment") == (
+            512 if "nof_replica_num" in settings else None
         )
         assert captured["config"] == config.setup_config
         assert captured["num_workers"] == 2
@@ -694,11 +699,18 @@ requires_mooncake_rdma = pytest.mark.skipif(
     reason="requires a NoF SSD pool and a writable 2 MiB hugetlbfs mount",
 )
 @pytest.mark.parametrize(
-    ("protocol", "encrypted"),
-    [("rdma", False), ("rdma", True), ("tcp", False)],
-    ids=["rdma-plain", "rdma-aesgcm", "tcp-plain"],
+    ("protocol", "encrypted", "old_full_slot"),
+    [
+        ("rdma", False, False),
+        ("rdma", True, False),
+        ("rdma", True, True),
+        ("tcp", False, False),
+    ],
+    ids=["rdma-plain", "rdma-aesgcm", "rdma-aesgcm-old-slot", "tcp-plain"],
 )
-def test_nof_only_store_and_load(protocol: str, encrypted: bool) -> None:
+def test_nof_only_store_and_load(
+    protocol: str, encrypted: bool, old_full_slot: bool
+) -> None:
     """Store to an SSD-only pool and load into a different registered L1 page."""
     # First Party
     from lmcache.v1.distributed.key_codec import encode_storage_key
@@ -740,7 +752,11 @@ def test_nof_only_store_and_load(protocol: str, encrypted: bool) -> None:
                 buffer[: 2 * slot_size].fill_(0xA5)
                 frame_size = AesGcmSerializer(provider).serialize(plaintext, src, key)
                 assert frame_size == 4096 + 29
-                src.set_used_size(frame_size)
+                if old_full_slot:
+                    # Model the record produced by the previous connector.
+                    buffer[frame_size:slot_size].zero_()
+                else:
+                    src.set_used_size(frame_size)
                 dst.set_used_size(frame_size)
             store = adapter.submit_store_task([key], [src])
             assert wait_for_event_fd(adapter.get_store_event_fd())
@@ -753,7 +769,6 @@ def test_nof_only_store_and_load(protocol: str, encrypted: bool) -> None:
                 restored = create_memory_obj(size=1024, fill_value=0.0)
                 AesGcmDeserializer(provider).deserialize(dst, restored, key)
                 assert torch.equal(plaintext.raw_data, restored.raw_data)
-                assert not buffer[slot_size + frame_size : 2 * slot_size].any()
             else:
                 assert torch.equal(src.tensor, dst.tensor)
 
@@ -773,6 +788,21 @@ def test_nof_only_store_and_load(protocol: str, encrypted: bool) -> None:
             assert replicas["ok"], replicas
             assert replicas["values"] == [], replicas
             assert len(replicas["nof_values"] or []) == 1, replicas
+            if encrypted:
+                alignment = adapter.report_status()["nof_sector_alignment"]
+                assert alignment > 0
+                stored_size = (
+                    slot_size
+                    if old_full_slot
+                    else (frame_size + alignment - 1) // alignment * alignment
+                )
+                assert replicas["nof_values"][0]["size_"] == stored_size
+                assert not buffer[
+                    slot_size + frame_size : slot_size + stored_size
+                ].any()
+                assert torch.all(
+                    buffer[slot_size + stored_size : 2 * slot_size] == 0xA5
+                )
         finally:
             try:
                 adapter.delete([key])
