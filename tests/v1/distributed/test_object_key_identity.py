@@ -95,6 +95,23 @@ def test_pickled_identity_subclass_restores_instance_chunk_hash() -> None:
     assert {identity: "cached"}[recovered] == "cached"
 
 
+class _IdentityWithNewChunkHashDefault(ObjectKeyIdentity):
+    def __new__(
+        cls, *args: object, **kwargs: object
+    ) -> "_IdentityWithNewChunkHashDefault":
+        identity = super().__new__(cls)
+        object.__setattr__(identity, "chunk_hash", b"default")
+        return identity
+
+
+def test_pickled_identity_subclass_overrides_chunk_hash_set_by_new() -> None:
+    identity = _IdentityWithNewChunkHashDefault(b"chunk", 7, "model")
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _IdentityWithNewChunkHashDefault
+    assert recovered.chunk_hash == b"chunk"
+    assert recovered == identity
+
+
 @dataclass(frozen=True)
 class _ScopedIdentity(ObjectKeyIdentity):
     scope: str = ""
