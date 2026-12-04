@@ -7,6 +7,7 @@ distributed storage manager public functions
 # Standard
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal, SupportsIndex, get_args
 import enum
 
@@ -449,6 +450,47 @@ class _NativeObjectKeyIdentity(ObjectKeyIdentity):
     __hash__ = ObjectKeyIdentity.__hash__
 
 
+def _has_plain_key_context(
+    model_name: str,
+    object_group_id: int,
+    cache_salt: str,
+    tags: Mapping[str, str],
+) -> bool:
+    # Rust stores field values and cannot preserve subclass equality or hashing.
+    return (
+        type(model_name) is str
+        and type(object_group_id) is int
+        and type(cache_salt) is str
+        and all(type(name) is str and type(value) is str for name, value in tags.items())
+    )
+
+
+def _make_object_key_identity(
+    chunk_hash: bytes,
+    model_name: str,
+    kv_rank: int,
+    object_group_id: int,
+    cache_salt: str,
+    tags: Mapping[str, str],
+) -> ObjectKeyIdentity:
+    identity_type = (
+        _NativeObjectKeyIdentity
+        if _native_core is not None
+        and type(chunk_hash) is bytes
+        and type(kv_rank) is int
+        and _has_plain_key_context(model_name, object_group_id, cache_salt, tags)
+        else ObjectKeyIdentity
+    )
+    return identity_type(
+        chunk_hash=chunk_hash,
+        model_name=model_name,
+        kv_rank=kv_rank,
+        object_group_id=object_group_id,
+        cache_salt=cache_salt,
+        tags=tags,
+    )
+
+
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
 """``extra_attributes`` flag on a key whose object is read from L1 only, so
 the store controller never sends it to an L2 adapter."""
@@ -520,12 +562,7 @@ class ObjectKey:
         if identity is None:
             if chunk_hash is None or model_name is None or kv_rank is None:
                 raise TypeError("chunk_hash, model_name and kv_rank are required")
-            identity_type = (
-                _NativeObjectKeyIdentity
-                if _native_core is not None
-                else ObjectKeyIdentity
-            )
-            identity = identity_type(
+            identity = _make_object_key_identity(
                 chunk_hash=chunk_hash,
                 model_name=model_name,
                 kv_rank=kv_rank,
@@ -541,8 +578,12 @@ class ObjectKey:
             or cache_salt is not None
             or tags is not None
         ):
-            identity = replace(
-                identity,
+            build_identity = (
+                _make_object_key_identity
+                if type(identity) is _NativeObjectKeyIdentity
+                else partial(replace, identity)
+            )
+            identity = build_identity(
                 chunk_hash=chunk_hash
                 if chunk_hash is not None
                 else identity.chunk_hash,
@@ -1105,11 +1146,16 @@ def _make_object_keys(
     extra_attributes: dict[str, object],
 ) -> list[ObjectKey]:
     hash_width = (
-        bytes.__len__(chunk_hashes[0])
-        if _native_core is not None and chunk_hashes
-        else 0
+        len(chunk_hashes[0]) if chunk_hashes and type(chunk_hashes[0]) is bytes else 0
     )
-    if hash_width > 0 and all(bytes.__len__(h) == hash_width for h in chunk_hashes):
+    if (
+        _native_core is not None
+        and hash_width > 0
+        and _has_plain_key_context(model_name, object_group_id, cache_salt, tags)
+        and all(type(rank) is int for rank in kv_ranks)
+        and all(type(chunk_hash) is bytes and len(chunk_hash) == hash_width
+                for chunk_hash in chunk_hashes)
+    ):
         packed = b"".join(chunk_hashes)
         batches = [
             _native_core.ObjectKeyBatch(
