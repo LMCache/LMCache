@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the ROCm ``--l1-mlock`` option of the DRAM L1."""
+"""Tests for the ROCm / XPU ``--l1-mlock`` option of the DRAM L1."""
 
 # Standard
 from types import SimpleNamespace
@@ -82,13 +82,25 @@ def test_mlock_rejected_when_compaction_may_move_locked_pages(node):
         _config(mlock=True)
 
 
-def test_mlock_rejected_off_rocm(node, monkeypatch):
+@pytest.mark.parametrize("backend", ["rocm", "xpu"])
+def test_mlock_accepted_on_supported_backends(node, monkeypatch, backend):
+    monkeypatch.setattr(
+        config_module,
+        "current_device_spec",
+        SimpleNamespace(
+            backend_name=backend, is_pin_supported=current_device_spec.is_pin_supported
+        ),
+    )
+    assert _config(mlock=True).mlock is True
+
+
+def test_mlock_rejected_on_other_backends(node, monkeypatch):
     monkeypatch.setattr(
         config_module,
         "current_device_spec",
         SimpleNamespace(backend_name="cuda", is_pin_supported=True),
     )
-    with pytest.raises(ValueError, match="only supported on ROCm"):
+    with pytest.raises(ValueError, match="only supported on ROCm and XPU"):
         _config(mlock=True)
 
 

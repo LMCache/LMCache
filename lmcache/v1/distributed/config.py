@@ -175,6 +175,10 @@ HUGEPAGE_SIZE_BYTES = 2 * 1024 * 1024
 # unless this sysctl is 0.
 _COMPACT_UNEVICTABLE_ALLOWED = "/proc/sys/vm/compact_unevictable_allowed"
 
+# Backends whose host registration keeps pages movable (KFD / xe userptr), so a
+# migrated L1 page stalls the GPU (ROCm) or makes it drop the mapping (XPU).
+_MLOCK_BACKENDS = ("rocm", "xpu")
+
 
 _SINGLE_REGION_L2_ADAPTERS = {
     "nixl_store",
@@ -287,7 +291,7 @@ class L1MemoryManagerConfig:
     starts. Lets several servers share one device with disjoint ranges. """
 
     mlock: bool = False
-    """ mlock the L1 buffer so compaction cannot migrate it (ROCm only). """
+    """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -326,8 +330,8 @@ class L1MemoryManagerConfig:
                 "--no-l1-use-lazy when enabling hugepages."
             )
         if self.mlock:
-            if current_device_spec.backend_name != "rocm":
-                raise ValueError("l1-mlock is only supported on ROCm.")
+            if current_device_spec.backend_name not in _MLOCK_BACKENDS:
+                raise ValueError("l1-mlock is only supported on ROCm and XPU.")
             if self.devdax_path:
                 raise ValueError("l1-mlock cannot be used with l1-devdax-path.")
             with open(_COMPACT_UNEVICTABLE_ALLOWED) as f:
@@ -1005,8 +1009,8 @@ def add_storage_manager_args(
         "--l1-mlock",
         action="store_true",
         help=(
-            "ROCm only: mlock the L1 buffer so memory compaction cannot migrate "
-            "it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
+            "ROCm and XPU only: mlock the L1 buffer so memory compaction cannot "
+            "migrate it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
             "unlimited memlock ulimit (or CAP_IPC_LOCK)."
         ),
     )
