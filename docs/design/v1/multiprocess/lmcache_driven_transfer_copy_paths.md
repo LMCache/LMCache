@@ -88,7 +88,8 @@ class DMAContext:                    # the on-stream default
 with `_ENGINES` it is the only place that pairs an engine with its behaviour.
 A new off-stream engine subclasses `DMAContext`, overrides `run_step` and
 `flush`, and is listed there. Contexts are built once per cache context
-(`build_dma_contexts`); `RetrieveDMAContexts` notes the ones a retrieve used.
+(`build_dma_contexts`), for GPU DMA and for each engine the server's L1s
+select; `RetrieveDMAContexts` notes the ones a retrieve used.
 
 A caller that can wait does not tell the two apart. It runs the transfers of
 one retrieve inside `retrieve_dma_contexts()` and asks to be called back
@@ -292,8 +293,9 @@ sequenceDiagram
 ```
 
 - **Slots.** `max(2 * max_batch_size, 512 MiB / chunk bytes)`, in two
-  halves, allocated and registered with the transfer channel on the first
-  step. A wave fills at most one half, so the next wave's reads overlap the
+  halves, allocated and registered with the transfer channel when the engine
+  registers its KV cache; a registration that fails refuses the engine. Only
+  a server with a DRAM shadow L1 builds this context. A wave fills at most one half, so the next wave's reads overlap the
   previous wave's kernels. A half is reused when the event recorded after
   its kernels is complete.
 - **Threads.** One watcher thread per process polls the reads, the leases

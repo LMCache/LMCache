@@ -72,7 +72,9 @@ of its own. All queue on the cache context's one stream.
 
 `register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
 whatever its `_create_cache_context` hook returned, so an override of the
-hook needs no change. Code that creates a cache context itself calls it
+hook needs no change. It builds GPU DMA and each engine an L1 of the server
+selects, so NIC DMA, which registers staging when it is built, exists only on
+a server with a DRAM shadow L1. Code that creates a cache context itself calls it
 before the first transfer; a second call raises. The cache context holds the
 contexts (`attach_dma_contexts`, `dma_context(kind)`) and its `close` closes
 them first (`close_dma_contexts`). `lmcache/v1/platform` cannot import the
@@ -137,7 +139,8 @@ def select_engine(cache_context, memory_obj) -> TransferEngine:
 
 `get_l1_memory_tags` is `StorageManager.get_l1_memory_tags`: the storage
 manager owns the id-to-L1 mapping. `register_kv_cache` hands the method to
-`build_dma_contexts(cache_context, get_l1_memory_tags)`, which keeps it with
+`build_dma_contexts(cache_context, get_l1_memory_tags, l1_memory_tags)`
+(the second is the tags of its L1s), which keeps the lookup with
 the cache context's DMA contexts, so the transfer package needs no storage
 manager and no global. An id the storage manager does not know raises
 `LookupError`. Every L1 that exists today selects the engine it did before. No

@@ -321,9 +321,12 @@ def test_an_object_longer_than_a_slot_also_takes_the_slots_after_it(nic) -> None
     )
 
 
-def test_the_slots_are_allocated_and_registered_once_on_the_first_step(nic) -> None:
-    """A cache context that never sees a borrowed object pays nothing."""
-    assert nic.cache_context.allocated == [] and nic.transport.regions == {}
+def test_the_slots_are_registered_when_the_context_is_built(nic) -> None:
+    """Built when the engine connects: the first borrowed retrieve does not
+    pay for the allocation, and later retrieves reuse the same region."""
+    (staging,) = nic.cache_context.allocated
+    ((ptr, size),) = nic.transport.regions.values()
+    assert (ptr, size) == (staging.buffer.data_ptr(), 4 * CHUNK_BYTES)
     for _ in range(2):
         objs = [nic.transport.borrowed() for _ in range(2)]
         done = nic.retrieve(chunk_step(objs, nic.log))
@@ -331,9 +334,25 @@ def test_the_slots_are_allocated_and_registered_once_on_the_first_step(nic) -> N
         nic.transport.reads[-1].finish(True)
         wait_until(done.__len__)
         nic.events[-1].complete = True
-    (staging,) = nic.cache_context.allocated
-    ((ptr, size),) = nic.transport.regions.values()
-    assert (ptr, size) == (staging.buffer.data_ptr(), 4 * CHUNK_BYTES)
+    assert len(nic.cache_context.allocated) == 1
+    assert len(nic.transport.regions) == 1
+
+
+def test_a_context_whose_staging_cannot_be_registered_is_not_built(
+    nic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's registration fails loudly instead of serving without
+    staging; nothing stays registered."""
+    refused = FakeTransport([])
+
+    def refuse(ptr: int, size: int, device_id: int | None = None) -> int:
+        raise ValueError("region refused")
+
+    monkeypatch.setattr(refused, "register_memory_region", refuse)
+    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: refused)
+    with pytest.raises(ValueError, match="region refused"):
+        NicDmaContext(NicDmaEngine(), FakeCacheContext())  # type: ignore[arg-type]
+    assert refused.regions == {}
 
 
 def test_close_waits_for_the_reads_in_flight_then_frees_the_slots(nic) -> None:

@@ -250,10 +250,11 @@ class NicDmaContext(DMAContext):
     """Reads a retrieve's borrowed objects into its own staging slots.
 
     The slots are max(2 * max_batch_size, NIC_STAGING_BYTES / chunk bytes),
-    in two halves, allocated and registered with the transfer channel on
-    the first step. A wave of steps fills at most one half, so the next
-    wave's reads overlap the previous wave's kernels. A half is reused once
-    the kernels reading it finished.
+    in two halves, allocated and registered with the transfer channel when
+    the context is built, i.e. when the engine registers its KV cache. A
+    wave of steps fills at most one half, so the next wave's reads overlap
+    the previous wave's kernels. A half is reused once the kernels reading
+    it finished.
 
     Every method but close runs on the cache context's affinity worker.
     """
@@ -263,6 +264,10 @@ class NicDmaContext(DMAContext):
         Args:
             engine: Watches this context's reads and kernel events.
             cache_context: The cache context the steps fill.
+
+        Raises:
+            Exception: What allocating or registering the staging raised;
+                nothing stays registered.
         """
         super().__init__(engine, cache_context)
         self._watcher = engine
@@ -283,6 +288,7 @@ class NicDmaContext(DMAContext):
         self._lock = threading.Lock()
         self._closed = False
         self._halves: list[_Wave | None] = [None, None]
+        self._create_slots()
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
         """Take no run as a whole: run_step keeps each step for flush."""
@@ -314,7 +320,7 @@ class NicDmaContext(DMAContext):
             )
         if self._closed:
             raise RuntimeError("The NIC DMA context is closed")
-        slots = self._slots or self._create_slots()
+        slots = cast(SlotStaging, self._slots)
         probe = _Probe(slots)
         regions = step.staging_regions(probe)
         for memory_obj, region in zip(step.memory_objs, regions, strict=True):
@@ -412,7 +418,7 @@ class NicDmaContext(DMAContext):
         self._transfer_channel = None
         self._slots = None
 
-    def _create_slots(self) -> SlotStaging:
+    def _create_slots(self) -> None:
         """Allocate the slots and register them with the transfer channel."""
         cache_context = self._cache_context
         groups = range(cache_context.kv_layer_groups_manager.num_object_groups)
@@ -438,7 +444,6 @@ class NicDmaContext(DMAContext):
             slots.buffer.numel() >> 20,
             cache_context.device,
         )
-        return slots
 
     def _start_waves(self) -> None:
         """Start the current flush's waves that find a free half."""

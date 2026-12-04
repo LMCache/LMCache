@@ -29,13 +29,19 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    DMA_CONTEXT_TYPES,
     TransferEngine,
+    build_dma_contexts,
+    get_dma_context,
     run_step,
     select_engine,
     split_into_runs,
     stage,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
+    GpuDmaContext,
+    GpuDmaEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
@@ -55,9 +61,18 @@ _TAGS_BY_L1 = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _nic_context_without_staging(monkeypatch) -> None:
+    """The real NIC context registers staging with a transfer channel; these
+    tests only route steps to it."""
+    monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, DMAContext)
+
+
 def _cache_context() -> MagicMock:
     """A cache context whose storage manager has L1 managers 1 to 6."""
-    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__)
+    return attach_dma_contexts(
+        MagicMock(), _TAGS_BY_L1.__getitem__, list(_TAGS_BY_L1.values())
+    )
 
 
 def _owned_by(l1_manager_id: int | None) -> MemoryObj:
@@ -436,3 +451,34 @@ def test_a_flush_that_raises_aborts_the_contexts_not_flushed_yet():
         contexts.flush(True, done.append)
     assert log == [("flush", "gpu"), ("abort", "nic")]
     assert done == []
+
+
+@pytest.mark.parametrize(
+    "l1_ids, built",
+    [
+        ((), {GPU}),
+        ((1,), {GPU}),
+        ((1, 2), {GPU, NVME}),
+        ((1, 3), {GPU, NIC}),
+    ],
+)
+def test_only_the_engines_of_the_servers_l1s_get_a_context(l1_ids, built):
+    """GPU DMA always (objects no L1 owns use it); NVMe DMA only with a GDS
+    L1; NIC DMA only with a DRAM shadow L1, so a server that never borrows
+    allocates no NIC staging."""
+    cache_context = MagicMock()
+    attached: dict = {}
+    cache_context.attach_dma_contexts = attached.update
+    cache_context.dma_context = attached.__getitem__
+    build_dma_contexts(
+        cache_context,
+        _TAGS_BY_L1.__getitem__,
+        [_TAGS_BY_L1[l1_id] for l1_id in l1_ids],
+    )
+    assert isinstance(get_dma_context(cache_context, GPU), GpuDmaContext)
+    for engine in (GPU, NVME, NIC):
+        if engine in built:
+            get_dma_context(cache_context, engine)
+        else:
+            with pytest.raises(LookupError):
+                get_dma_context(cache_context, engine)

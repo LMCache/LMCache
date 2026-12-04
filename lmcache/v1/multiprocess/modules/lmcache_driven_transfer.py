@@ -830,8 +830,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
+            storage_manager = self._ctx.storage_manager
             build_dma_contexts(
-                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+                cache_context,
+                storage_manager.get_l1_memory_tags,
+                [l1.get_memory_tags() for l1 in storage_manager.l1_managers()],
             )
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager

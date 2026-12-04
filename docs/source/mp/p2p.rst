@@ -149,8 +149,10 @@ or to save the copy through host memory. Requirements and limits:
 * Every server must use the same ``--l1-read-ttl-seconds``. Nothing checks
   this: the borrower trusts its own TTL for how long a borrowed chunk stays
   valid, so a peer with a shorter TTL could reuse the bytes too early.
-* On its first borrowed retrieve, the borrower allocates a GPU staging buffer
-  per KV cache: at least 512 MiB, more when two batches of chunks need more.
+* When an engine connects, the borrower allocates a GPU staging buffer for
+  its KV cache and registers it with the transfer channel: at least 512 MiB,
+  more when two batches of chunks need more. If that fails, the engine's
+  registration is refused.
 
 Transfer engine backends
 ------------------------

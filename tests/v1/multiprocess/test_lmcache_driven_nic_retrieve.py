@@ -22,6 +22,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 )
 from tests.v1.multiprocess.nic_dma_test_utils import (
     CHUNK_BYTES,
+    SHADOW_L1,
     FakeCacheContext,
     FakeKernelEvent,
     FakeTransport,
@@ -111,7 +112,7 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         run_step(engine, cache_context, chunk_step(memory_objs, log))
 
     cache_context.transfer_object_group = transfer_object_group
-    build_dma_contexts(cache_context, shadow_tags)
+    build_dma_contexts(cache_context, shadow_tags, [shadow_tags(SHADOW_L1)])
     entry = transfer.ContextEntry(
         cache_context, "model", 1, _CHUNK_SIZE, event_backend=cast(Any, backend)
     )
