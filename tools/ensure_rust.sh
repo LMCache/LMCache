@@ -59,6 +59,9 @@ if ! lmcache_rust_supported; then
             "$RUSTC" "$lmcache_rust_minimum" >&2
         return 1
     fi
+else
+    # Use the compiler that passed validation even when Cargo config sets build.rustc.
+    export RUSTC="${RUSTC-${CARGO_BUILD_RUSTC-rustc}}"
 fi
 unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version \
     lmcache_stable_rustc lmcache_stable_cargo
