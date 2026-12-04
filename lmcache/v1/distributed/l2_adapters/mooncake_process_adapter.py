@@ -9,7 +9,7 @@ import os
 import sys
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     MemoryResidency,
     MemorySegment,

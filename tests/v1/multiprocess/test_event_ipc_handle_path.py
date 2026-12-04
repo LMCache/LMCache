@@ -31,6 +31,7 @@ from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer
 from lmcache.v1.multiprocess.session import Session
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
+from lmcache.v1.transport.rpc import get_rpc_spec
 
 
 class _FakeEventBackend:
@@ -102,6 +103,9 @@ class _FakeStorageManager:
     def finish_write(
         self, keys: list[object], l1_owners: dict[object, int] | None = None
     ) -> None:
+        return None
+
+    def abort_write(self, keys: list[object], l1_owners: dict[object, int]) -> None:
         return None
 
     def finish_read_by_owner(self, batch: list[tuple[int, list[object]]]) -> None:
@@ -184,7 +188,9 @@ def test_worker_exports_events_through_platform_backend(
     client.store.return_value = MessagingFuture()
     client.retrieve.return_value = MessagingFuture()
 
-    context = worker_transfer.LMCacheDrivenTransferContext(1, client)
+    context = worker_transfer.LMCacheDrivenTransferContext(
+        1, client, worker_set_id="p1"
+    )
     kv_caches = {"layer_0": torch.empty(1)}
     context.register(
         kv_caches,
@@ -192,7 +198,13 @@ def test_worker_exports_events_through_platform_backend(
         1,
         1,
         1.0,
+        lmcache_chunk_tokens=256,
     )
+    call = client.register_kv_cache.call_args
+    signature = get_rpc_spec("register_kv_cache").signature
+    arguments = signature.bind(*call.args, **call.kwargs).arguments
+    assert arguments["chunk_size"] == 256
+    assert arguments["worker_set_id"] == "p1"
     unregister_future = context.unregister()
     stream = MagicMock(name="current_stream")
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: stream)
@@ -318,7 +330,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         return len(held) - 1
 
     server_context = SimpleNamespace(
-        chunk_size=1,
+        default_chunk_size=1,
         null_block_id=0,
         storage_manager=storage_manager,
         session_manager=SimpleNamespace(get=lambda request_id: session),
@@ -357,6 +369,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         cache_context=cast(Any, cache_context),
         model_name="model",
         world_size=1,
+        chunk_size=1,
         event_backend=cast(Any, backend),
     )
     monkeypatch.setattr(
@@ -465,7 +478,7 @@ def test_close_delivers_pending_stream_callbacks(
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(MagicMock())
     for instance_id in range(num_contexts):
         module.register_kv_cache(
-            instance_id, [], "close-test", 1, EngineType.VLLM, {}, []
+            instance_id, [], "close-test", 1, EngineType.VLLM, {}, [], None
         )
 
     module.close()
@@ -503,7 +516,7 @@ def test_close_preserves_contexts_when_stream_sync_fails(
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(MagicMock())
     for instance_id in range(2):
         module.register_kv_cache(
-            instance_id, [], "close-sync-error", 1, EngineType.VLLM, {}, []
+            instance_id, [], "close-sync-error", 1, EngineType.VLLM, {}, [], None
         )
 
     with pytest.raises(RuntimeError, match="stream sync failed"):

@@ -16,6 +16,9 @@ a workload owns its requests and assertions.
   `/metrics` snapshot and a per-check summary in `RESULTS_DIR`, and it runs
   on CPU with stub inputs (`tests/tools/test_long_doc_qa_l2_verify.py`).
 - `restart-recovery.sh`: LMCache server restart and worker re-registration.
+- `multi-chunk-size.sh`: two engines connected to one MP server register
+  different model-scoped chunk sizes and independently complete an L1
+  store/retrieve round trip.
 - `http-api.sh`: LMCache HTTP API and CLI coverage with a live engine.
 
 `verification/` contains shared assertions and request helpers that are sourced
@@ -27,6 +30,21 @@ example, each engine has its own `dsv4-flash-tp.sh` and `kimi-linear-tp.sh`
 lifecycle while sourcing shared prompt construction and L1 round-trip checks
 from `verification/`. `mp-autostart-tp2.sh` verifies vLLM-specific connector
 auto-start behavior and therefore remains under `vllm/` rather than `common/`.
+`client-wheel.sh` builds the `lmcache-client` wheel, runs vLLM on it from a
+second venv against a server from the full `lmcache`, and checks a store and
+an L1 retrieve in both transfer modes with the shared round-trip helpers.
+`sglang/client-wheel.sh` is the SGLang counterpart in the smoke pipeline:
+SGLang is installed from its CPython 3.12 nightly wheel
+(setup-sglang-client-wheel-env.sh), the worker gets only the `lmcache-client`
+wheel, and the second of two equivalent requests must reuse KV from a server
+running the full wheel.
+`sleep-mode.sh` is under `vllm/` for the same reason: it drives vLLM's
+`/sleep` and `/wake_up` development endpoints. Its checks live in
+`sleep_mode.py`, which is not a workload: two sleep/wake-up cycles, during
+which the LMCache server must drop and re-create its KV cache registration,
+GPU memory must be released and come back, and the prompt must hit LMCache
+with the output from before sleep. `LMCACHE_MP_TRANSFER_MODE` selects which
+registration of the server's `/status` the checks read.
 
 The two P2P workloads under `vllm/` launch their own coordinator and LMCache
 servers on localhost:
