@@ -266,17 +266,18 @@ ordinary chunk and the block kernel is unchanged:
 source objects --2-D H2D, span columns only--> staging slot --kernel--> paged KV
 ```
 
-PCIe moves only the reader's bytes, once. The copy follows the 1-D H2D copy
-(`gpu_ops.lmcache_memcpy_async_h2d`): a source from the lazy allocator is
-copied by pointer with `device_ops.lmcache_memcpy_2d_async`, which batches
-the rows of one 64 MB pin chunk into one `cudaMemcpy2DAsync` and copies a row
-that straddles two pin chunks in two parts (`DeviceOps` has a portable
-version that copies row by row through `lmcache_memcpy_async` and warns
-once that it is slow). Any other pinned host object (a shared L1, say) takes
-the same pointer copy in one piece when the backend has a strided copy
-(`device_ops.has_strided_copy()`): a strided tensor copy would first gather
-the columns on the CPU into pageable memory. Every other host object takes a
-non-blocking strided tensor copy, which every device supports. Sources whose bytes are
+PCIe moves only the reader's bytes, once. When the backend has a strided
+copy (`device_ops.has_strided_copy()`), a pinned source is copied by pointer
+with `device_ops.lmcache_memcpy_2d_async`, which batches the rows into one
+`cudaMemcpy2DAsync`. Like the 1-D H2D copy (`gpu_ops.lmcache_memcpy_async_h2d`),
+a source from the lazy allocator is split at its 64 MB pin chunks, a row
+that straddles two of them copied in two parts; any other pinned source (a
+shared L1, say) is copied in one piece. Every other case takes a
+non-blocking strided tensor copy, which every device supports: a pageable
+source, and every source on a backend without a strided copy, where the
+portable `lmcache_memcpy_2d_async` would go row by row. A tensor copy of a
+pinned source would first gather the columns on the CPU into pageable
+memory, which is why it is not the default. Sources whose bytes are
 not in host memory (storage-backed or peer-owned objects) are refused, and
 every chunk's spans are checked before any copy is queued.
 

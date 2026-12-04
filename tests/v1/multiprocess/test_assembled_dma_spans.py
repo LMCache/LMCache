@@ -148,6 +148,7 @@ def test_adjacent_parts_of_one_source_are_one_copy(
         "lmcache_memcpy_2d_async",
         lambda *args: copies.append(args),
     )
+    monkeypatch.setattr(assembled_dma.device_ops, "has_strided_copy", lambda: True)
     lazy, other = _source(8, lazy=True), _source(8, lazy=True)
     chunk = AssembledChunk(
         (
@@ -220,6 +221,27 @@ def test_pinned_sources_take_a_tensor_copy_without_a_strided_copy(
     monkeypatch.setattr(assembled_dma.device_ops, "has_strided_copy", lambda: False)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     low, high = _source(4, seed=0), _source(4, seed=7)
+
+    out = _stage(_chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8))))
+
+    assert copies == []
+    expected = torch.cat([_rows(low, 8), _rows(high, 8)], dim=1)
+    assert torch.equal(out.view(NUM_ROWS, 16), expected)
+
+
+def test_lazy_sources_take_a_tensor_copy_without_a_strided_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a backend without a strided copy, even a lazy-allocator source
+    takes the tensor copy instead of the portable row-by-row pointer copy."""
+    copies: list[tuple] = []
+    monkeypatch.setattr(
+        assembled_dma.device_ops,
+        "lmcache_memcpy_2d_async",
+        lambda *args: copies.append(args),
+    )
+    monkeypatch.setattr(assembled_dma.device_ops, "has_strided_copy", lambda: False)
+    low, high = _source(4, seed=0, lazy=True), _source(4, seed=7, lazy=True)
 
     out = _stage(_chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8))))
 

@@ -181,15 +181,15 @@ def _copy_spans(
 ) -> None:
     """Queue one strided copy per kernel group of ``obj`` into ``buffer``.
 
-    An object of the lazy allocator is copied by pointer with
-    :meth:`~lmcache.v1.platform.base.device_ops.DeviceOps.lmcache_memcpy_2d_async`,
-    split at its pin chunks, like
-    :func:`~lmcache.v1.gpu_connector.gpu_ops.lmcache_memcpy_async_h2d`. Any
-    other pinned object takes the same copy in one piece when the backend has
-    a strided copy (:meth:`DeviceOps.has_strided_copy`): a tensor copy of
-    strided columns would first gather them on the CPU into pageable memory.
-    Every other object takes a non-blocking tensor copy, which every device
-    supports.
+    When the backend has a strided copy (:meth:`DeviceOps.has_strided_copy`),
+    a pinned object is copied by pointer with
+    :meth:`~lmcache.v1.platform.base.device_ops.DeviceOps.lmcache_memcpy_2d_async`:
+    an object of the lazy allocator split at its pin chunks, like
+    :func:`~lmcache.v1.gpu_connector.gpu_ops.lmcache_memcpy_async_h2d`, any
+    other in one piece. A tensor copy of strided columns would first gather
+    them on the CPU into pageable memory. Every other case takes a
+    non-blocking tensor copy, which every device supports: without a strided
+    copy the pointer copy would go row by row, one call per row.
 
     Args:
         obj: Host-memory source object.
@@ -201,14 +201,12 @@ def _copy_spans(
     The spans were checked by :func:`_check_spans`.
     """
     raw = cast(torch.Tensor, obj.raw_tensor)
-    if isinstance(obj.parent(), LazyMemoryAllocator):
-        by_pointer = True
+    lazy = isinstance(obj.parent(), LazyMemoryAllocator)
+    by_pointer = device_ops.has_strided_copy() and (lazy or raw.is_pinned())
+    if lazy:
         host_offset = obj.meta.address
         host_alignment = LazyMemoryAllocator.PIN_CHUNK_SIZE
     else:
-        # Without a strided copy the pointer copy goes row by row, and only a
-        # tensor copy is known to work on every device.
-        by_pointer = raw.is_pinned() and device_ops.has_strided_copy()
         # Offsets relative to the object, under an alignment no smaller than
         # the object: no copy is split.
         obj_bytes = sum(
