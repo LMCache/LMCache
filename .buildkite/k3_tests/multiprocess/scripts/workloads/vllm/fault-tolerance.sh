@@ -200,10 +200,11 @@ echo "LMCache server PID: $LMCACHE_PID"
 run_bench "Mid-flight kill" "ft_midflight.json" 1 &
 BENCH_PID=$!
 
-# Start the delay when inference is first observed and check again after shutdown.
-python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" \
+# Start the delay when benchmark inference is first observed, then track one stream.
+python3 - "$VLLM_PORT" "$BENCH_PID" "$LMCACHE_PID" "$KILL_DELAY" "$MODEL" \
     "${SCRIPT_DIR}/../../stop-processes.py" "$PID_FILE" \
     "$LMCACHE_PORT" "${LMCACHE_HTTP_PORT:-8080}" <<'PYWAIT' || exit 1
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -212,7 +213,7 @@ import time
 import urllib.error
 import urllib.request
 
-port, bench_pid, lmcache_pid, delay, stop_script, pid_file, request_port, http_port = sys.argv[1:]
+port, bench_pid, lmcache_pid, delay, model, stop_script, pid_file, request_port, http_port = sys.argv[1:]
 url = f"http://localhost:{port}/metrics"
 
 
@@ -245,21 +246,55 @@ while time.monotonic() < deadline:
 else:
     raise SystemExit("No active inference observed for fault injection")
 
-subprocess.run(
-    [sys.executable, stop_script, lmcache_pid, "--ports", request_port, http_port],
-    check=True,
+probe = urllib.request.Request(
+    f"http://localhost:{port}/v1/completions",
+    data=json.dumps({
+        "model": model,
+        "prompt": "Write a story about a lighthouse keeper.",
+        "max_tokens": 256,
+        "ignore_eos": True,
+        "stream": True,
+    }).encode(),
+    headers={"Content-Type": "application/json"},
 )
-path = Path(pid_file)
-_, _, remaining = path.read_text().partition("\n")
-path.write_text("\n" + remaining)
-
+stop = None
+generated_after_shutdown = False
+finished = False
 try:
-    running = running_requests()
-except (urllib.error.URLError, TimeoutError) as error:
-    raise SystemExit(f"Could not check active requests after LMCache shutdown: {error}")
-if running <= 0:
-    raise SystemExit("No active benchmark request after LMCache released its ports")
-print("LMCache server stopped while vLLM still reported active requests", flush=True)
+    with urllib.request.urlopen(probe, timeout=120) as response:
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[len(b"data:"):].strip()
+            if payload == b"[DONE]":
+                if generated_after_shutdown and finished:
+                    break
+                raise SystemExit("Tracked request did not generate before and after LMCache shutdown")
+            event = json.loads(payload)
+            if "error" in event:
+                raise SystemExit(f"Tracked request failed: {event['error']}")
+            for choice in event.get("choices", []):
+                if choice.get("finish_reason") is not None:
+                    finished = choice["finish_reason"] in ("stop", "length")
+                elif choice.get("text"):
+                    if stop is None:
+                        stop = subprocess.Popen([
+                            sys.executable, stop_script, lmcache_pid,
+                            "--ports", request_port, http_port,
+                        ])
+                    elif stop.poll() == 0:
+                        generated_after_shutdown = True
+        else:
+            raise SystemExit("Tracked request stream ended without a completion marker")
+finally:
+    if stop is not None:
+        if stop.wait() != 0:
+            raise SystemExit("LMCache did not release its ports")
+        path = Path(pid_file)
+        _, _, remaining = path.read_text().partition("\n")
+        path.write_text("\n" + remaining)
+
+print("Tracked vLLM request generated before and after LMCache shutdown and completed", flush=True)
 PYWAIT
 
 # Wait for bench to finish
