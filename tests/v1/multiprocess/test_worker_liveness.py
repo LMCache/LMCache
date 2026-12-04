@@ -22,6 +22,7 @@ import zmq
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
 from lmcache.v1.distributed.api import (
@@ -36,7 +37,10 @@ from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
-from lmcache.v1.multiprocess.engine_module import ModuleBuildContext
+from lmcache.v1.multiprocess.engine_module import (
+    InstanceLivenessTarget,
+    ModuleBuildContext,
+)
 from lmcache.v1.multiprocess.modules import engine_driven_transfer as non_gpu_mod
 from lmcache.v1.multiprocess.modules import kv_events as kv_events_mod
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as gpu_mod
@@ -50,6 +54,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.errors import MPRequestError
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 
@@ -66,9 +71,17 @@ def test_transfer_factories_gate_modules(
         (EngineDrivenTransferModule, ("engine_driven", "auto")),
     ):
         monkeypatch.setattr(module_type, "__init__", MagicMock(return_value=None))
-        assert isinstance(module_type.create(build_ctx), module_type) == (
-            mode in supported
+        module = module_type.create(build_ctx)
+        assert isinstance(module, module_type) == (mode in supported)
+        registration = (
+            "register_kv_cache"
+            if module_type is LMCacheDrivenTransferModule
+            else "register_kv_cache_engine_driven_context"
         )
+        if module is not None:
+            assert build_ctx.registration_targets[registration] is module
+        else:
+            assert registration not in build_ctx.registration_targets
 
 
 def _event_module(
@@ -252,11 +265,11 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     module = _bare_non_gpu_module()
     old = time.monotonic() - 1000.0
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, True
+        MagicMock(), "m", 1, 256, old, True, worker_set_id="p1"
     )
     module._strategies[1] = MagicMock()
     module._engine_driven_contexts[2] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, False
+        MagicMock(), "m", 1, 256, old, False, worker_set_id="p1"
     )
     module._strategies[2] = MagicMock()
 
@@ -265,6 +278,7 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     assert reaped == [1]
     assert 1 not in module._strategies  # strategy popped with the entry
     assert 2 in module._strategies  # never-pinged survives on grace
+    assert module.list_worker_sets() == ["p1"]
 
 
 def test_non_gpu_resolve_for_transfer_refreshes_and_raises() -> None:
@@ -286,7 +300,7 @@ def test_non_gpu_resolve_for_transfer_refreshes_and_raises() -> None:
         module._resolve_for_transfer(999)
 
 
-class _FakeTarget:
+class _FakeTarget(InstanceLivenessTarget):
     """Liveness target double recording touches/drops and scripted reaps."""
 
     def __init__(self) -> None:
@@ -328,6 +342,117 @@ def test_management_ping_touches_targets() -> None:
     assert mgmt.ping(42) is True
     assert mgmt.ping(None) is True
     assert target.touched == [42]
+
+
+@pytest.mark.parametrize("transport", ["zmq", "grpc"])
+@pytest.mark.parametrize("engine_driven", [False, True])
+def test_registration_probe_detects_reaped_context_on_live_server(
+    transport: Literal["zmq", "grpc"], engine_driven: bool
+) -> None:
+    """A successful ordinary PING must not hide a missing KV registration."""
+    gpu = _bare_gpu_module()
+    engine = _bare_non_gpu_module()
+    gpu._cache_contexts[42] = ContextEntry(MagicMock(), "m", 1, chunk_size=256)
+    engine._engine_driven_contexts[42] = non_gpu_mod.EngineDrivenContextEntry(
+        MagicMock(), "m", 1, chunk_size=256
+    )
+    engine._strategies[42] = MagicMock()
+    management = ManagementModule(
+        gpu.context,
+        liveness_targets=[gpu, engine],
+        registration_targets={
+            "register_kv_cache": gpu,
+            "register_kv_cache_engine_driven_context": engine,
+        },
+    )
+    config = MPServerConfig(transport=transport, host="127.0.0.1", port=0)
+    server: Any = create_request_server([management], config)
+    url = (
+        f"grpc://127.0.0.1:{server.bound_port}"
+        if transport == "grpc"
+        else server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
+    )
+    server.start()
+    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    registration = (
+        "register_kv_cache_engine_driven_context"
+        if engine_driven
+        else "register_kv_cache"
+    )
+    try:
+        assert client.ping_registered(42, registration).result(timeout=5) is True
+        assert client.ping_registered(99, registration).result(timeout=5) is False
+        assert client.ping_registered(42, "unknown").result(timeout=5) is False
+        # Model a pause beyond the reap window without a wall-clock sleep.
+        if engine_driven:
+            engine._engine_driven_contexts[42].last_seen = 0
+            assert engine.reap_stale_instances(30, 30) == [42]
+        else:
+            gpu._cache_contexts[42].last_seen = 0
+            assert gpu.reap_stale_instances(30, 30) == [42]
+        assert client.ping(42).result(timeout=5) is True
+        assert client.ping_registered(42, registration).result(timeout=5) is False
+    finally:
+        client.close()
+        server.close()
+        engine.close()
+
+
+def test_worker_set_cleanup_preserves_other_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = MPServerConfig(
+        transport="grpc",
+        host="127.0.0.1",
+        port=0,
+        supported_transfer_mode="engine_driven",
+    )
+    ctx = MagicMock(shm_pool_info={"shm_name": "", "pool_size": 0}, null_block_id=0)
+    build = ModuleBuildContext(ctx, config, CoordinatorConfig())
+    engine = EngineDrivenTransferModule.create(build)
+    assert isinstance(engine, EngineDrivenTransferModule)
+    mirror = _FakeTarget()
+    build.liveness_targets.append(mirror)
+    registration = "register_kv_cache_engine_driven_context"
+    management = ManagementModule(ctx, registration_targets=build.registration_targets)
+    server: Any = create_request_server([engine, management], config)
+    server.start()
+    client = RequestClientFactory.create(
+        f"grpc://127.0.0.1:{server.bound_port}", context=zmq.Context.instance()
+    )
+    workers = []
+    caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
+    try:
+        for instance_id, set_id in ((1, "p1"), (2, "p1"), (3, "p2"), (4, "")):
+            monkeypatch.setenv("LMCACHE_WORKER_SET_ID", set_id)
+            worker = EngineDrivenTransferContext(instance_id, client)
+            workers.append(worker)
+            worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
+
+        assert client.list_worker_sets().result(5) == ["p1", "p2"]
+        unregister = client.unregister_kv_cache_engine_driven_context
+        for invalid_id, set_id in ((3, "p1"), (None, "")):
+            with pytest.raises(
+                MPRequestError, match="INVALID_ARGUMENT.*Specify exactly one"
+            ):
+                unregister(instance_id=invalid_id, worker_set_id=set_id).result(5)
+        assert client.list_worker_sets().result(5) == ["p1", "p2"]
+
+        unregister(worker_set_id="p1").result(5)
+        unregister(worker_set_id="p1").result(5)
+        assert client.list_worker_sets().result(5) == ["p2"]
+        assert set(engine._strategies) == {3, 4}
+        assert mirror.dropped == [1, 2]
+        assert [
+            client.ping_registered(i, registration).result(5) for i in (1, 2, 3, 4)
+        ] == [False, False, True, True]
+    finally:
+        for worker in workers:
+            worker.close()
+        client.close()
+        server.close()
+        management.close()
+        engine.close()
 
 
 def test_management_clear_defaults_to_non_force() -> None:
