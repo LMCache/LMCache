@@ -997,18 +997,25 @@ def test_register_kv_caches_tuple_caches_use_engine_driven_context(
 
 
 @pytest.mark.parametrize(
-    "vllm_world_size,pp_size,dcp_size,keeps_heads",
-    [(2, 1, 1, True), (4, 2, 1, False), (2, 1, 2, False)],
+    "vllm_world_size,pp_size,n_servers,dcp_size,keeps_heads",
+    [
+        (2, 1, 1, 1, True),
+        (4, 2, 1, 1, False),
+        (4, 2, 2, 1, False),
+        (2, 1, 1, 2, False),
+    ],
 )
 def test_register_kv_caches_sends_head_count_only_for_plain_tp(
     fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
     monkeypatch: pytest.MonkeyPatch,
     vllm_world_size: int,
     pp_size: int,
+    n_servers: int,
     dcp_size: int,
     keeps_heads: bool,
 ) -> None:
-    """``total_num_kv_heads`` reaches the server only without PP or DCP."""
+    """``total_num_kv_heads`` reaches the server only for one server, no PP,
+    no DCP."""
     local_ctx = MagicMock(name="local_transfer_ctx")
     monkeypatch.setattr(
         adapter_mod, "create_transfer_context", lambda kv, **_kwargs: local_ctx
@@ -1019,7 +1026,7 @@ def test_register_kv_caches_sends_head_count_only_for_plain_tp(
             vllm_worker_id=0,
             tp_size=2,
             pp_size=pp_size,
-            n_servers=1,
+            n_servers=n_servers,
             dcp_size=dcp_size,
         )
     )

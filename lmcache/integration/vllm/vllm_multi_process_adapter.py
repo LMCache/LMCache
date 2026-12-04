@@ -1643,7 +1643,13 @@ class LMCacheMPWorkerAdapter:
         self.engine_group_infos = list(engine_group_infos)
         hints = layout_hints if layout_hints is not None else vllm_layout_hints()
         strategy = self.parallel_strategy
-        if strategy.kv_world_size != strategy.tp_size or strategy.dcp_size != 1:
+        plain_tp = (
+            strategy.pp_size == 1
+            and strategy.n_servers == 1
+            and strategy.dcp_size == 1
+            and strategy.kv_world_size == strategy.tp_size
+        )
+        if not plain_tp:
             # The server maps its KV ranks to TP ranks when it reshards across
             # TP sizes; PP, DCP and multiple servers break that mapping.
             hints = hints.copy()
