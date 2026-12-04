@@ -369,7 +369,6 @@ class TestLookupOnlyRequestEnds:
         eng._cb_jobs_lock = threading.Lock()
         eng._cb_jobs = {rid: job}
         eng._coordinator = None
-        eng._cb_shift_align.return_value = 1  # uncompressed model: no shift grid
         return eng
 
     def _key(self, rid, n_chunks):

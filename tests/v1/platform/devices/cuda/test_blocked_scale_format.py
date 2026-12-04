@@ -34,46 +34,41 @@ _NB = 8
 _NL = 3
 # (value bytes, scale bytes) per token: the fp8 DSA indexer row (fp32 scale,
 # 4-byte transfer word) and DeepSeek-V4's packed main KV on SM90 (8 B of UE8M0
-# scales, 8-byte transfer word). Module globals are rebound per record.
+# scales, 8-byte transfer word).
 _RECORDS = {132: (128, 4), 584: (576, 8)}
-_HD = 128
-_SC = 4
-_ROW = _HD + _SC
 
 
 @pytest.fixture(params=sorted(_RECORDS), ids=lambda r: f"row{r}")
 def record(request):
-    global _HD, _SC, _ROW
-    _HD, _SC = _RECORDS[request.param]
-    _ROW = _HD + _SC
-    return request.param
+    """One record's ``(value_bytes, scale_bytes)``."""
+    return _RECORDS[request.param]
 
 
-def _blocked_page_write(cache, layer, slot, row_bytes):
+def _blocked_page_write(cache, layer, slot, row_bytes, hd, sc):
     """Write one token's row into the BLOCKED page layout (the ground truth
     from vllm's indexer_k_quant_and_cache / quantize_and_insert_k_cache)."""
     b, off = slot // _BS, slot % _BS
     flat = cache[layer].view(-1)
-    base = b * _BS * _ROW
-    flat[base + off * _HD : base + off * _HD + _HD] = row_bytes[:_HD]
-    sbase = base + _BS * _HD
-    flat[sbase + off * _SC : sbase + off * _SC + _SC] = row_bytes[_HD:]
+    base = b * _BS * (hd + sc)
+    flat[base + off * hd : base + off * hd + hd] = row_bytes[:hd]
+    sbase = base + _BS * hd
+    flat[sbase + off * sc : sbase + off * sc + sc] = row_bytes[hd:]
 
 
-def _blocked_page_read(cache, layer, slot):
+def _blocked_page_read(cache, layer, slot, hd, sc):
     b, off = slot // _BS, slot % _BS
     flat = cache[layer].view(-1)
-    base = b * _BS * _ROW
-    vals = flat[base + off * _HD : base + off * _HD + _HD]
-    sbase = base + _BS * _HD
-    scale = flat[sbase + off * _SC : sbase + off * _SC + _SC]
+    base = b * _BS * (hd + sc)
+    vals = flat[base + off * hd : base + off * hd + hd]
+    sbase = base + _BS * hd
+    scale = flat[sbase + off * sc : sbase + off * sc + sc]
     return torch.cat([vals, scale])
 
 
-def _make_paged():
-    """Per-layer [NB, BS, 132] uint8 tensors + a pointer array."""
+def _make_paged(row):
+    """Per-layer [NB, BS, row] uint8 tensors + a pointer array."""
     caches = [
-        torch.zeros(_NB, _BS, _ROW, dtype=torch.uint8, device=torch_device_type)
+        torch.zeros(_NB, _BS, row, dtype=torch.uint8, device=torch_device_type)
         for _ in range(_NL)
     ]
     ptrs = torch.tensor(
@@ -82,37 +77,39 @@ def _make_paged():
     return caches, ptrs
 
 
-def _write_all(caches, slots, rows):
+def _write_all(caches, slots, rows, hd, sc):
     for layer in range(_NL):
         for i, slot in enumerate(slots.tolist()):
-            _blocked_page_write(caches, layer, slot, rows[layer, i])
+            _blocked_page_write(caches, layer, slot, rows[layer, i], hd, sc)
 
 
-def _read_all(caches, slots):
+def _read_all(caches, slots, hd, sc):
     out = []
     for layer in range(_NL):
         out.append(
-            torch.stack([_blocked_page_read(caches, layer, s) for s in slots.tolist()])
+            torch.stack(
+                [_blocked_page_read(caches, layer, s, hd, sc) for s in slots.tolist()]
+            )
         )
     return torch.stack(out)
 
 
 def test_blocked_roundtrip_value_exact_across_alignments(record):
+    hd, sc = record
+    row = hd + sc
     torch.manual_seed(0)
     n_tok = 96
-    src, src_ptrs = _make_paged()
+    src, src_ptrs = _make_paged(row)
     rows = torch.randint(
-        0, 255, (_NL, n_tok, _ROW), dtype=torch.uint8, device=torch_device_type
+        0, 255, (_NL, n_tok, row), dtype=torch.uint8, device=torch_device_type
     )
     src_slots = torch.arange(
         32, 32 + n_tok, dtype=torch.int64, device=torch_device_type
     )
-    _write_all(src, src_slots, rows)
+    _write_all(src, src_slots, rows, hd, sc)
 
-    # D2H-style gather into a token-major chunk buffer (kv=1, NL, n_tok, 132).
-    chunk = torch.zeros(
-        1, _NL, n_tok, _ROW, dtype=torch.uint8, device=torch_device_type
-    )
+    # D2H-style gather into a token-major chunk buffer (kv=1, NL, n_tok, row).
+    chunk = torch.zeros(1, _NL, n_tok, row, dtype=torch.uint8, device=torch_device_type)
     cuda_ops.multi_layer_kv_transfer(
         chunk,
         src_ptrs,
@@ -128,7 +125,7 @@ def test_blocked_roundtrip_value_exact_across_alignments(record):
     assert torch.equal(chunk[0], rows), "gather must produce token-major rows"
 
     # H2D scatter to a DIFFERENT intra-block alignment (delta 17 mod 64 != 0).
-    dst, dst_ptrs = _make_paged()
+    dst, dst_ptrs = _make_paged(row)
     dst_slots = torch.arange(
         17, 17 + n_tok, dtype=torch.int64, device=torch_device_type
     )
@@ -144,7 +141,7 @@ def test_blocked_roundtrip_value_exact_across_alignments(record):
         head_size=0,
     )
     torch_dev.synchronize()
-    got = _read_all(dst, dst_slots)
+    got = _read_all(dst, dst_slots, hd, sc)
     assert torch.equal(got, rows), (
         "misaligned scatter must land every token's values AND scale at the "
         "blocked-layout positions of the destination slots"

@@ -652,6 +652,13 @@ class LookupMixin:
                 candidates = self._poll_coordinator_match(job, rid)
                 if candidates is None:
                     return None  # coordinator still in flight (bounded by deadline)
+                # Coordinator matches did not pass through the local matcher,
+                # which already enforces the shift grid on ``job.matches``.
+                align = self._cb_shift_align(key)
+                if align > 1:
+                    candidates = [
+                        c for c in candidates if (c.cur_st - c.old_st) % align == 0
+                    ]
             else:
                 candidates = job.matches
             # Under SEGMENTED_PREFIX, a same-position match the prefix leg
@@ -665,13 +672,6 @@ class LookupMixin:
                     c
                     for c in candidates
                     if c.old_st != c.cur_st or (c.cur_st // chunk_size) not in retained
-                ]
-            # Coordinator matches did not pass through the local matcher, so
-            # the shift grid is enforced here for every source.
-            align = self._cb_shift_align(key)
-            if align > 1:
-                candidates = [
-                    c for c in candidates if (c.cur_st - c.old_st) % align == 0
                 ]
             # Resolve overlaps BEFORE the prefetch, so only chunks the
             # request will reuse are loaded.
