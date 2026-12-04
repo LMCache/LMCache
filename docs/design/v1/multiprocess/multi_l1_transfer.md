@@ -110,7 +110,7 @@ class NvmeDmaContext(DMAContext):
     def maybe_execute_bulky_transfer(self, run): ...     # its own path
 ```
 
-- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each slot starts on a multiple of `alignment` bytes. `buffer` is the one allocation, for the engine's driver to register.
+- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each object group in each slot starts on a multiple of `alignment` bytes, so an engine that reads in aligned pages (NIXL) can read every group of a hybrid model's chunk. `buffer` is the one allocation, for the engine's driver to register.
 - `create_dma_stream` returns a new stream on `cuda` (also `rocm`), `gcu`, `musa`, `npu` and `cpu` (a `StubStream`); a backend without the override returns the context's own stream.
 - The engine orders its stream against the cache context's stream and drains it in `close`, which runs before the cache context releases its KV mappings.
 

@@ -11,6 +11,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.platform.base.dma_resources import SlotStaging
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
@@ -69,6 +70,39 @@ def test_dma_staging_slots_start_on_the_alignment(context):
     # A driver that registers the whole buffer needs both ends aligned.
     assert start % alignment == 0
     assert staging.buffer.numel() % alignment == 0
+
+
+def test_every_object_group_starts_on_the_alignment():
+    # A transfer engine addresses its reads in whole aligned pages, one read
+    # per object group, so a group packed right after another would start
+    # inside a page (hybrid models have several object groups).
+    views = [
+        (torch.Size([3, 5]), torch.float16),
+        (torch.Size([7]), torch.float32),
+        (torch.Size([2, 3]), torch.float16),
+    ]
+    alignment = 64
+    staging = SlotStaging(
+        views, [[0], [1, 2]], torch.device("cpu"), slots=2, alignment=alignment
+    )
+    start = staging.buffer.data_ptr()
+    end = start + staging.buffer.numel()
+    regions = []
+    for slot in range(2):
+        for group, size in ((0, 30), (1, 40)):
+            region = staging.get_temp_object_group_buffer(slot, group)
+            assert (region.data_ptr() - start) % alignment == 0
+            assert region.numel() == size
+            # A read rounded up to whole pages stays inside the buffer.
+            assert region.data_ptr() + -(-size // alignment) * alignment <= end
+            regions.append((region.data_ptr(), region.data_ptr() + size))
+    regions.sort()
+    pairs = zip(regions, regions[1:], strict=False)
+    assert all(a_end <= b_start for (_, a_end), (b_start, _) in pairs)
+    # Kernel groups of one object group stay packed inside its region.
+    group = staging.get_temp_object_group_buffer(0, 1).data_ptr()
+    assert staging.get_temp_kernel_group_buffer(0, 1).data_ptr() == group
+    assert staging.get_temp_kernel_group_buffer(0, 2).data_ptr() == group + 28
 
 
 def test_a_dma_stream_is_not_the_contexts_stream(context):

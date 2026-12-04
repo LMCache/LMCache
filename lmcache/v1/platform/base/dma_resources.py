@@ -32,8 +32,10 @@ class SlotStaging:
             object_groups: The kernel groups of each object group, in order.
             device: Device the slots live on.
             slots: Number of slots.
-            alignment: Each slot starts on an address that is a multiple
-                of this many bytes, and the buffer ends on one.
+            alignment: Each object group in each slot starts on an address
+                that is a multiple of this many bytes, and the buffer ends
+                on one, so a transfer engine can read every group in whole
+                aligned pages.
         """
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
@@ -43,8 +45,8 @@ class SlotStaging:
 
         offset = 0
         for slot in range(slots):
-            offset = -(-offset // alignment) * alignment
             for object_group_idx, kernel_group_indices in enumerate(object_groups):
+                offset = -(-offset // alignment) * alignment
                 start = offset
                 for kernel_group_idx in kernel_group_indices:
                     shape, dtype = self._kernel_group_views[kernel_group_idx]
