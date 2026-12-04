@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from graphlib import CycleError, TopologicalSorter
 from typing import (
     TYPE_CHECKING,
@@ -15,7 +15,6 @@ from typing import (
     TypeGuard,
     TypeVar,
     cast,
-    overload,
 )
 import abc
 import weakref
@@ -130,7 +129,7 @@ class InstanceLivenessTarget(Protocol):
         return
 
 
-class _LivenessTargets(Sequence[InstanceLivenessTarget]):
+class _LivenessTargets:
     """Ordered, non-owning view of the modules registered during assembly.
 
     MPCacheServer owns the modules. A transfer module holding this view must
@@ -148,27 +147,14 @@ class _LivenessTargets(Sequence[InstanceLivenessTarget]):
             if (target := ref()) is not None:
                 yield target
 
-    def __len__(self) -> int:
-        return sum(1 for _ in self)
-
-    @overload
-    def __getitem__(self, index: int) -> InstanceLivenessTarget: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> Sequence[InstanceLivenessTarget]: ...
-
-    def __getitem__(
-        self, index: int | slice
-    ) -> InstanceLivenessTarget | Sequence[InstanceLivenessTarget]:
-        return tuple(self)[index]
-
 
 def drop_mirrored_instance_state(
-    targets: Sequence[InstanceLivenessTarget], instance_ids: Iterable[int]
+    targets: Iterable[InstanceLivenessTarget], instance_ids: Iterable[int]
 ) -> None:
     """Notify state mirrors after a registration owner removes instances."""
+    live_targets = tuple(targets)
     for instance_id in instance_ids:
-        for target in targets:
+        for target in live_targets:
             target.drop_instance_state(instance_id)
 
 

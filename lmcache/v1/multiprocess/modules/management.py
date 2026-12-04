@@ -2,7 +2,7 @@
 """Management and utility operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import threading
 
 # First Party
@@ -74,7 +74,7 @@ class ManagementModule(DiscoverableModule):
     def __init__(
         self,
         ctx: MPCacheServerContext,
-        liveness_targets: Sequence[InstanceLivenessTarget] = (),
+        liveness_targets: Iterable[InstanceLivenessTarget] = (),
         worker_reap_timeout_seconds: float = 0.0,
         worker_registration_grace_seconds: float = 0.0,
         experimental: Sequence[str] = (),
