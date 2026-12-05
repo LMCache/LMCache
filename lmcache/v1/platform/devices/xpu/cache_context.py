@@ -479,8 +479,9 @@ class XPUCacheContext(BaseCacheContext):
         self._buffer_registration = registration
 
     def close(self) -> None:
-        """Drain the stream, release any staging registration and release
-        the imported KV mappings (reverse of ``__init__``).
+        """Drain the stream, close the attached DMA contexts, release any
+        staging registration and release the imported KV mappings (reverse
+        of ``__init__``).
 
         The stream is synchronized first so no in-flight kernel still
         touches the mappings when they are released. Tensors built over
@@ -492,6 +493,7 @@ class XPUCacheContext(BaseCacheContext):
         synchronize = getattr(stream, "synchronize", None)
         if callable(synchronize):
             synchronize()
+        self.close_dma_contexts()
 
         registration = self._buffer_registration
         if registration is not None:
