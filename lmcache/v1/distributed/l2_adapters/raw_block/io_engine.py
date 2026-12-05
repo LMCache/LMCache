@@ -278,6 +278,21 @@ class RawBlockIO(ABC):
         """Return the usable raw-device capacity in bytes."""
 
     @abstractmethod
+    def discard(self, offset: int, length: int) -> None:
+        """Tell the device that a byte range no longer holds data.
+
+        A block device gets ``BLKDISCARD``; a regular file gets a punched
+        hole, which reads back as zeros.
+
+        Args:
+            offset: Start of the range in bytes.
+            length: Length of the range in bytes.
+
+        Raises:
+            OSError: If the device type or the device rejects the discard.
+        """
+
+    @abstractmethod
     def fetch_fdp_status(self) -> list[tuple[int, int]]:
         """Return ``(placement_id, ruh_id)`` tuples from the device."""
 
@@ -484,6 +499,10 @@ class _RustRawBlockEngine(RawBlockIO):
     def capacity_bytes(self) -> int:
         """Return the usable raw-device size in bytes."""
         return int(self._raw_device().size_bytes())
+
+    def discard(self, offset: int, length: int) -> None:
+        """Discard a byte range on the Rust raw device; see ``RawBlockIO``."""
+        self._raw_device().discard(offset, length)
 
     def fetch_fdp_status(self) -> list[tuple[int, int]]:
         """Return ``(placement_id, ruh_id)`` tuples from the device."""

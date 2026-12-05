@@ -197,6 +197,34 @@ The on-device format is intentionally unchanged by the MP adapter work.
 Recovered keys are exposed to the shared L2 eviction policy on adapter startup,
 so reclaimed slots come from global L2 eviction or explicit `delete()` calls.
 
+### Startup discard
+
+An SSD treats every written LBA as live until it is overwritten or discarded,
+and its garbage collection keeps copying such data. The allocator takes new
+slots only from `next_slot` upward. When L2 eviction is configured, it frees
+slots before the device fills, so the slots above the eviction watermark are
+never written, and data an earlier run or another user left there stays live
+to the SSD. With `discard_unused_on_init=true`, startup discards the range the
+allocator would hand out as never-used slots:
+
+| Startup state | Discarded range |
+|---|---|
+| Nothing recovered: `load_checkpoint_on_init=false` or no usable checkpoint | `[0, data_base + max_slots * slot_bytes)`, metadata included |
+| Checkpoint loaded | `[data_base + next_slot * slot_bytes, data_base + max_slots * slot_bytes)` |
+
+After a load, recovered entries and free slots are all below `next_slot`
+(a checkpoint records `next_slot` and its entries under one lock), and the
+metadata region keeps its checkpoint copies, so neither is touched. Free slots
+are not discarded; they are reused first. When nothing is recovered, the
+metadata region goes too: a checkpoint rejected for a layout or `device_path`
+mismatch would otherwise survive and point a later run at discarded slots.
+
+The discard runs synchronously inside `RawBlockCore` construction, before the
+checkpoint thread starts and before the adapter accepts requests, so no write
+can land in the range while it is being discarded. `RawBlockIO.discard()`
+issues `BLKDISCARD` for a block device and punches a hole in a regular file. A
+discard the device rejects is logged as a warning and startup continues.
+
 ## Configuration
 
 The MP adapter is configured through `--l2-adapter` JSON:
@@ -216,6 +244,7 @@ The MP adapter is configured through `--l2-adapter` JSON:
   "meta_checkpoint_interval_sec": 60,
   "meta_enable_periodic": true,
   "load_checkpoint_on_init": true,
+  "discard_unused_on_init": false,
   "meta_verify_on_load": true,
   "num_store_workers": 2,
   "num_lookup_workers": 1,
@@ -236,6 +265,8 @@ Important validation rules:
 - `per_tp_device_paths` is rejected in MP mode
 - `load_checkpoint_on_init=false` starts with an empty in-memory index instead
   of loading the latest on-device metadata checkpoint
+- `discard_unused_on_init=true` is rejected with `use_uring_cmd=true`: an NVMe
+  character device has neither `BLKDISCARD` nor hole punching
 - with `use_odirect=true` or `use_uring_cmd=true`, MP L1 alignment must satisfy
   `l1_align_bytes >= block_align`
 - with `use_odirect=true`, raw-block I/O rejects offsets and total I/O lengths

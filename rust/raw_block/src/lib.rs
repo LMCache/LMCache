@@ -222,6 +222,11 @@ const NVME_IOCTL_ID: libc::c_ulong = 0x4e40;
 // Defined in <linux/fs.h>: BLKGETSIZE64 _IOR(0x12,114,size_t)
 const BLKGETSIZE64: libc::c_ulong = 0x8008_1272; // ioctl op to query block size
 
+// Linux ioctl that discards a byte range of a block device.
+// Defined in <linux/fs.h>: BLKDISCARD _IO(0x12,119)
+#[cfg(target_os = "linux")]
+const BLKDISCARD: libc::c_ulong = 0x1277;
+
 // Buffer protocol flags (from CPython C-API).
 const PYBUF_WRITABLE: i32 = 0x0001; // buffer must be writable
 const PYBUF_ND: i32 = 0x0008; // request N-dimensional buffer
@@ -469,6 +474,57 @@ fn fd_size_bytes(fd: RawFd) -> Result<u64, PyErr> {
         return Err(os_err("fstat failed"));
     }
     Ok(st.st_size as u64)
+}
+
+// Discard a byte range: BLKDISCARD on a block device, a punched hole in a
+// regular file. Any other file type, such as an NVMe character device, gets
+// EOPNOTSUPP.
+#[cfg(target_os = "linux")]
+fn discard_range(fd: RawFd, offset: u64, length: u64) -> Result<(), PyErr> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat writes into the provided stat struct.
+    if unsafe { libc::fstat(fd, &mut st as *mut libc::stat) } != 0 {
+        return Err(os_err("fstat failed"));
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFBLK => {
+            let range: [u64; 2] = [offset, length];
+            // SAFETY: BLKDISCARD reads a [start, length] pair and does not keep
+            // the pointer after the call returns.
+            if unsafe { libc::ioctl(fd, BLKDISCARD, range.as_ptr()) } != 0 {
+                return Err(os_err("BLKDISCARD failed"));
+            }
+        }
+        libc::S_IFREG => {
+            // SAFETY: fallocate takes only scalar arguments.
+            let rc = unsafe {
+                libc::fallocate(
+                    fd,
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset as libc::off_t,
+                    length as libc::off_t,
+                )
+            };
+            if rc != 0 {
+                return Err(os_err("fallocate punch hole failed"));
+            }
+        }
+        _ => {
+            return Err(PyOSError::new_err((
+                libc::EOPNOTSUPP,
+                "discard requires a block device or a regular file",
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discard_range(_fd: RawFd, _offset: u64, _length: u64) -> Result<(), PyErr> {
+    Err(PyOSError::new_err((
+        libc::EOPNOTSUPP,
+        "discard is only supported on Linux",
+    )))
 }
 
 // NVMe helper functions for io_uring command support
@@ -2545,6 +2601,22 @@ impl RawBlockDevice {
     // Expose cached size to Python.
     fn size_bytes(&self) -> PyResult<u64> {
         Ok(self.size)
+    }
+
+    /// Tell the device that a byte range no longer holds data, without
+    /// holding the GIL.
+    ///
+    /// A block device gets `BLKDISCARD`; a regular file gets a punched hole,
+    /// which reads back as zeros. Raises `OSError` when the device rejects
+    /// the request, or with `EOPNOTSUPP` for any other file type such as an
+    /// NVMe character device.
+    #[pyo3(signature = (offset, length))]
+    fn discard(&self, py: Python<'_>, offset: u64, length: u64) -> PyResult<()> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("device is closed"));
+        }
+        let fd = self.fd;
+        py.allow_threads(|| discard_range(fd, offset, length))
     }
 
     /// Return the terminal io_uring submission error, or None if none occurred.
