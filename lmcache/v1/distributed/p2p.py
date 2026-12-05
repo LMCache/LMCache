@@ -33,6 +33,7 @@ from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
 from lmcache.v1.transport.rpc import rpc_method
 
 T = TypeVar("T")
+LOOKUP_RPC_TIMEOUT_S = 3.0
 _lookup_request, _ = compile_request_codec_for_types(
     pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
 )
@@ -75,7 +76,7 @@ def _future(call: grpc.Future[Any], decode: Callable[[Any], T]) -> MessagingFutu
 
 
 class P2PClient:
-    """Call only the peer service; no worker methods or ZMQ support.
+    """Call only the peer service; no worker request methods.
 
     Args:
         server_url: Peer endpoint using grpc:// or grpc+unix://.
@@ -105,7 +106,8 @@ class P2PClient:
         """Submit peer keys and group layouts; return the lookup task ID."""
         return _future(
             self._stub.P2PLookupAndLock.future(
-                _lookup_request((keys, group_layout_descs), {}), wait_for_ready=True
+                _lookup_request((keys, group_layout_descs), {}),
+                timeout=LOOKUP_RPC_TIMEOUT_S,
             ),
             lambda reply: int(reply.task_id),
         )
@@ -154,6 +156,22 @@ class P2PClient:
                 _finish_write_request((keys, succeeded), {}), wait_for_ready=True
             ),
             _finish_write_result,
+        )
+
+    def probe(self) -> MessagingFuture[None]:
+        """Check that the peer answers a lookup, using one of no keys.
+
+        Returns:
+            A future that completes when the peer acknowledges the lookup, or
+            fails with the call's error.
+        """
+        return _future(
+            self._stub.P2PLookupAndLock.future(
+                _lookup_request(([], {}), {}),
+                wait_for_ready=True,
+                timeout=LOOKUP_RPC_TIMEOUT_S,
+            ),
+            lambda _reply: None,
         )
 
     def close(self) -> None:

@@ -793,18 +793,10 @@ def test_single_compressed_group_worker_server_roundtrip(
         engine.close()
 
 
-@pytest.mark.parametrize(
-    ("transport", "grpc_mode"),
-    [
-        pytest.param("zmq", "sync", id="zmq"),
-        pytest.param("grpc", "sync", id="grpc-sync"),
-        pytest.param("grpc", "aio", id="grpc-aio"),
-    ],
-)
+@pytest.mark.parametrize("grpc_mode", ["sync", "aio"])
 @pytest.mark.parametrize("grouped", [False, True], ids=["legacy", "grouped"])
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux /dev/shm")
 def test_worker_recovers_cached_kv_when_shm_attachment_fails(
-    transport: Literal["zmq", "grpc"],
     grpc_mode: Literal["sync", "aio"],
     grouped: bool,
     unused_tcp_port: int,
@@ -829,13 +821,11 @@ def test_worker_recovers_cached_kv_when_shm_attachment_fails(
         MPServerConfig(
             host="127.0.0.1",
             port=unused_tcp_port,
-            transport=transport,
             grpc_server_mode=grpc_mode,
         ),
     )
     server.start()
-    scheme = "grpc" if transport == "grpc" else "tcp"
-    server_url = f"{scheme}://127.0.0.1:{unused_tcp_port}"
+    server_url = f"grpc://127.0.0.1:{unused_tcp_port}"
     writer_rpc = RequestClientFactory.create(server_url)
     reader_rpc = RequestClientFactory.create(server_url)
     writer = EngineDrivenTransferContext(1, writer_rpc)
@@ -945,13 +935,18 @@ def test_worker_rejects_unconfirmed_inline_registration() -> None:
             shm_name=f"lmcache_l1_pool_{uuid4().hex[:12]}", pool_size=4096
         )
     )
-    worker = EngineDrivenTransferContext(1, rpc)
+    worker = EngineDrivenTransferContext(1, rpc, worker_set_id="fallback-workers")
     try:
         with pytest.raises(RuntimeError, match="server did not confirm inline"):
             worker.register({"layer_0": torch.zeros(5, 8, 16)}, "fallback", 1, 2, 5)
         with pytest.raises(RuntimeError, match="is not registered"):
             _ = worker.engine_driven_context
         assert rpc.unregister_kv_cache_engine_driven_context.call_count == 2
+        initial, retry = rpc.register_kv_cache_engine_driven_context.call_args_list
+        assert initial.args[0].worker_set_id == "fallback-workers"
+        assert not initial.args[0].inline_only
+        assert retry.args[0].worker_set_id == "fallback-workers"
+        assert retry.args[0].inline_only
     finally:
         worker.close()
 
