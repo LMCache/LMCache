@@ -20,8 +20,11 @@ an existing context's connected clients short of closing it.
 """
 
 # Standard
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 import itertools
+import logging
+import os
 import time
 
 # Third Party
@@ -35,6 +38,9 @@ from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
     NixlTransferChannelContext,
+)
+from lmcache.v1.distributed.transfer_channel.impl.ucx_rdma_check import (  # noqa: E402
+    check_ucx_rdma,
 )
 
 _ALIGN = 256
@@ -427,3 +433,92 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
     ctx_a, buf_a, _, _ = shared_contexts
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)
+
+
+# =========================================================
+# Transport reporting
+# =========================================================
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.fixture
+def nixl_logs() -> Iterator[list[logging.LogRecord]]:
+    """Collect records from the nixl_impl logger, which does not propagate to
+    pytest's caplog."""
+    handler = _CaptureHandler()
+    lg = logging.getLogger(NixlTransferChannelContext.__module__)
+    lg.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        lg.removeHandler(handler)
+
+
+def _transport_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.getMessage().startswith("NIXL transfer channel:")]
+
+
+def _make_context() -> tuple[NixlTransferChannelContext, torch.Tensor]:
+    """A context and its L1 buffer; keep the buffer alive while the context is."""
+    buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    url = _next_url()
+    ctx = NixlTransferChannelContext(
+        L1MemoryDesc(ptr=buf.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
+        listen_url=url,
+        advertise_url=url,
+    )
+    return ctx, buf
+
+
+def test_startup_logs_the_expected_transport_once(nixl_logs):
+    status = check_ucx_rdma(os.environ)
+    fallback = bool(status.rdma_devices) and not status.rdma_usable
+
+    ctx, _buf = _make_context()
+    try:
+        (line,) = _transport_lines(nixl_logs)
+        assert line.levelno == (logging.WARNING if fallback else logging.INFO)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.skipif(
+    not check_ucx_rdma(os.environ).rdma_usable,
+    reason="needs a host where UCX can use RDMA",
+)
+def test_tcp_only_settings_warn_at_startup(monkeypatch, nixl_logs):
+    # UCX reads this when the agent is created.
+    monkeypatch.setenv("UCX_TLS", "tcp,self,cuda_copy")
+
+    ctx, _buf = _make_context()
+    try:
+        (line,) = _transport_lines(nixl_logs)
+        assert line.levelno == logging.WARNING
+        assert "UCX_TLS" in line.getMessage()
+        assert "TCP" in line.getMessage()
+    finally:
+        ctx.close()
+
+
+def test_startup_continues_when_the_check_cannot_read_a_file(monkeypatch, nixl_logs):
+    def unreadable(env):
+        raise PermissionError("cannot read /sys/class/infiniband")
+
+    monkeypatch.setattr(
+        "lmcache.v1.distributed.transfer_channel.impl.nixl_impl.check_ucx_rdma",
+        unreadable,
+    )
+
+    ctx, _buf = _make_context()
+    try:
+        (line,) = _transport_lines(nixl_logs)
+        assert line.levelno == logging.INFO
+        assert "could not check" in line.getMessage()
+    finally:
+        ctx.close()
