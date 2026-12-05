@@ -64,8 +64,10 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   whose status nobody will query. For a finished task it drops the result and
   returns the read locks the caller must release (for example with
   `finish_read_prefetched`), as key to L1 manager id. It returns an empty map
-  for a task still in progress, which releases its own locks when it
-  finishes, and for a task whose result was already queried. Keys of a task
+  for a task still queued, which is dropped without starting unless it is
+  being admitted at that moment, for a task in progress, which releases its
+  own locks when it finishes, and for a task whose result was already
+  queried. Keys of a task
   older than their L1 manager's read-lock TTL are left out: that lock has
   expired or been extended by other readers, and releasing it could take a
   later reader's lock.

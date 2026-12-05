@@ -649,8 +649,10 @@ class StorageManager:
         Returns:
             The read locks the caller must release (e.g. with
             finish_read_prefetched), as key to the id of the L1 manager
-            holding it. Empty while the task is in progress, which then
-            releases them itself, and after its result was queried.
+            holding it. Empty for a task still queued, which is dropped
+            without starting unless it is being admitted at that moment, for
+            a task in progress, which releases them itself when it finishes,
+            and after its result was queried.
 
         Note:
             Keys of a task older than their L1 manager's read-lock TTL are

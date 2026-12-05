@@ -14,7 +14,9 @@ the full integration without mocking internals.
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import select
 import time
 
 # Third Party
@@ -959,6 +961,120 @@ class TestAbandonPrefetchRequest:
         assert_l2_unlocked(adapter)
         ctrl.stop()
         adapter.close()
+
+    def test_abandoned_head_is_dropped_before_admission(self, monkeypatch):
+        """Abandoning the request at the head of the queue, while it waits
+        for admission, hands over no lock and drops it without starting:
+        none of its keys is looked up in L2, and the request queued behind
+        it starts at once."""
+        # Nothing is in flight while the abandoned request waits, so only the
+        # abandon can wake the loop before the periodic retry.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(5)]
+        first, abandoned, last = keys[:1], keys[1:4], keys[4:]
+        store_keys_in_l2(adapter, keys, layout)
+        looked_up: list[ObjectKey] = []
+        submit_lookup = adapter.submit_lookup_and_lock_task
+
+        def record_lookup(keys, group_layout_descs):
+            looked_up.extend(keys)
+            return submit_lookup(keys, group_layout_descs)
+
+        monkeypatch.setattr(adapter, "submit_lookup_and_lock_task", record_lookup)
+        parked = Event()
+
+        class ParkingPoller:
+            """Signals when the loop blocks with both requests queued."""
+
+            def __init__(self) -> None:
+                self._poller = select.poll()
+
+            def __getattr__(self, name):
+                return getattr(self._poller, name)
+
+            def poll(self, timeout=None):
+                queued = ctrl.report_status()["pending_queue_size"]
+                if queued == 2 and not self._poller.poll(0):
+                    parked.set()
+                return self._poller.poll(timeout)
+
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller.select",
+            SimpleNamespace(poll=ParkingPoller, POLLIN=select.POLLIN),
+        )
+        # While the first request's object stays read-locked, the
+        # three-object request does not fit in the budget but the
+        # one-object request does.
+        ctrl = make_controller(
+            l1_manager, [adapter], inflight_watermark=watermark_for(l1_manager, 3.5)
+        )
+        ctrl.start()
+        try:
+            req_first = ctrl.submit_prefetch_request(single_row_spec(first))
+            assert row_bits(wait_for_result(ctrl, req_first)) == [0]
+            req_abandoned = ctrl.submit_prefetch_request(single_row_spec(abandoned))
+            req_last = ctrl.submit_prefetch_request(single_row_spec(last))
+            # Abandon only once the loop has found the head too big and gone
+            # back to waiting, so only the abandon's wake can let it go on.
+            assert parked.wait(timeout=5), ctrl.report_status()
+            assert ctrl.report_status()["in_flight_request_count"] == 0
+
+            assert ctrl.abandon_prefetch_request(req_abandoned) == {}
+            assert row_bits(wait_for_result(ctrl, req_last)) == [0]
+            assert_read_locked(l1_manager, first)
+            l1_manager.finish_read(first + last)
+
+            assert set(looked_up) == set(first + last)
+            assert ctrl.query_prefetch_result(req_abandoned) is None
+            assert ctrl.report_status()["completed_results_count"] == 0
+            assert_absent(l1_manager, abandoned)
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_queued_request_abandoned_after_stop(self):
+        """A session can end after the controller stopped. Abandoning a
+        request still queued then hands over no lock and does not try to
+        wake the stopped loop through its closed event fd."""
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(4)]
+        first, queued = keys[:1], keys[1:]
+        store_keys_in_l2(adapter, keys, layout)
+        # While the first request's object stays read-locked, the
+        # three-object request does not fit in the budget.
+        ctrl = make_controller(
+            l1_manager, [adapter], inflight_watermark=watermark_for(l1_manager, 3.5)
+        )
+        ctrl.start()
+        try:
+            try:
+                req_first = ctrl.submit_prefetch_request(single_row_spec(first))
+                assert row_bits(wait_for_result(ctrl, req_first)) == [0]
+                req_queued = ctrl.submit_prefetch_request(single_row_spec(queued))
+                assert wait_for_condition(
+                    lambda: ctrl.report_status()["pending_queue_size"] == 1
+                ), ctrl.report_status()
+            finally:
+                ctrl.stop()
+
+            assert ctrl.abandon_prefetch_request(req_queued) == {}
+            l1_manager.finish_read(first)
+            assert_absent(l1_manager, queued)
+            assert_l2_unlocked(adapter)
+        finally:
+            adapter.close()
+            l1_manager.close()
 
 
 # =============================================================================
