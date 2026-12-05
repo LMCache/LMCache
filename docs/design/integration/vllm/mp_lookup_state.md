@@ -112,8 +112,8 @@ wait for the same prefix.
 
 ## Threading
 
-Replies are handled on whichever thread completes the future: the shared ZMQ
-client loop, a gRPC callback thread, or inline when the future is already done.
+Replies are handled on whichever thread completes the future: a gRPC callback
+thread, or inline when the future is already done.
 The scheduler thread calls everything else.
 
 - One `threading.Lock` guards the state. Every send happens under it, and

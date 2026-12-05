@@ -87,6 +87,7 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
    maps the read's `succeeded_mask` to a `Bitmap`.
 4. **unlock** — `P2P_UNLOCK_OBJECTS([keys])` releases the peer's read locks and
    drops the stashed addresses. Fire-and-forget: the result future is not awaited.
+   An address stays until every lookup that hit its key has been unlocked.
 
 `group_layout_descs` (one `MemoryLayoutDesc` per object group) is the advisory
 hint added to the L2 lookup interface; the P2P adapter forwards the real

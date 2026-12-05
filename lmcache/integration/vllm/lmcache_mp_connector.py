@@ -56,7 +56,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 import torch
-import zmq
 
 # First Party
 from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
@@ -616,7 +615,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     - lmcache.mp.host: the host of the LMCache server, e.g. "127.0.0.1" or
       "grpc://127.0.0.1" (default "grpc://localhost"). The final URL is
       "{host}:{port}". If no transport scheme is provided, "grpc://" is
-      automatically prepended. "tcp://" selects the deprecated ZMQ transport.
+      automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
     - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
@@ -648,6 +647,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # vLLM's num_hash_lookahead_tokens under lazy offload; 0 otherwise, since
     # eager stores read no vLLM block hashes.
     _num_hash_lookahead_tokens: int = 0
+    # Draft tokens per step; 0 when speculative decoding is off.
+    _num_speculative_tokens: int = 0
     _shared_prefix_wait_s: float = 0.0
 
     def __init__(
@@ -723,15 +724,23 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
         spec_config = getattr(vllm_config, "speculative_config", None)
+        self._num_speculative_tokens = (
+            spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
+        )
         if (
             self._save_unfull_chunk
-            and spec_config is not None
-            and (spec_config.num_speculative_tokens or 0) > 0
+            and self._num_speculative_tokens > 0
+            and kv_cache_config is not None
+            and kv_cache_config.has_mamba_layers
+            and vllm_mamba_cache_mode(vllm_config, kv_cache_config) != "align"
         ):
-            # Draft rows sit past the prompt end in relocated Mamba blocks,
-            # so the state at the prompt end is not isolated.
+            # Draft tokens are written past the prompt end, so attention rows
+            # and align-mode boundary-state snapshots of an unfull chunk stay
+            # intact. Other Mamba modes have no snapshot: a tail would read
+            # the running state block, which draft tokens advance.
             raise ValueError(
-                "lmcache.mp.save_unfull_chunk does not support speculative decoding"
+                "lmcache.mp.save_unfull_chunk supports speculative decoding "
+                "only for attention models and align-mode Mamba hybrids"
             )
         if (
             self._save_unfull_chunk
@@ -877,7 +886,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     f"Got pp_size={pp_size}."
                 )
 
-        zmq_context = zmq.Context.instance()
         parallel_strategy = build_parallel_strategy_from_vllm_config(
             vllm_config, n_servers
         )
@@ -917,7 +925,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             print_banner_once(sys.stderr)
             self.scheduler_adapter = LMCacheMPSchedulerAdapter(
                 server_urls=server_urls,
-                context=zmq_context,
+                context=None,
                 model_name=cache_model_name,
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
@@ -935,11 +943,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # Align-mode Mamba keeps one speculative block per draft token at
             # the tail of a request's block list.
-            spec_config = getattr(vllm_config, "speculative_config", None)
             self._mamba_relocation_window = (
-                spec_config.num_speculative_tokens or 0
-                if mamba_cache_mode == "align" and spec_config is not None
-                else 0
+                self._num_speculative_tokens if mamba_cache_mode == "align" else 0
             )
 
             # GPU block pool reference
@@ -958,7 +963,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             ]
             self.worker_adapter = self.create_lmcache_mp_worker_adapter(
                 server_url=local_server_url,
-                context=zmq_context,
+                context=None,
                 model_name=cache_model_name,
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
@@ -2526,6 +2531,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._unfull_chunk_grid,
             boundary_state_blocks,
             self._boundary_state_groups,
+            num_speculative_tokens=self._num_speculative_tokens,
         ):
             if pool is not None and boundary_state_block_ids:
                 pool.touch(
