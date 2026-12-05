@@ -64,9 +64,7 @@ def test_business_callers_create_clients_through_factory() -> None:
         repo_root
         / "tests/v1/distributed/l2_adapters/p2p/test_p2p_l2_adapter_integration.py",
         repo_root / "tests/v1/multiprocess/test_client.py",
-        repo_root / "tests/v1/multiprocess/test_mq.py",
         repo_root / "tests/v1/multiprocess/test_kv_event_registration.py",
-        repo_root / "tests/v1/multiprocess/test_zmq_auth.py",
         repo_root / "tests/v1/multiprocess/test_p2p_controller.py",
         repo_root / "tests/v1/multiprocess/test_protocols.py",
         repo_root / "tests/v1/multiprocess/transport_test_utils.py",
@@ -85,15 +83,11 @@ def test_business_callers_create_clients_through_factory() -> None:
             for node in ast.walk(tree):
                 if not isinstance(node, ast.ImportFrom) or node.module is None:
                     continue
-                imports_raw_client = node.module in (
-                    "lmcache.v1.client.transport.zmq_impl.mq_client",
-                    "lmcache.v1.multiprocess.transport.zmq_impl.mq",
+                imports_raw_client = node.module == (
+                    "lmcache.v1.client.transport.zmq_impl.mq_client"
                 ) and any(alias.name == "MessageQueueClient" for alias in node.names)
                 if imports_raw_client or node.module.startswith(
-                    (
-                        "lmcache.v1.multiprocess.transport.zmq_impl",
-                        "lmcache.v1.client.transport.zmq_impl",
-                    )
+                    ("lmcache.v1.client.transport.zmq_impl",)
                 ):
                     violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
 
