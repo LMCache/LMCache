@@ -194,8 +194,16 @@ def test_only_the_first_full_attention_group_is_selected() -> None:
     )
     caches = _caches("layer.0", "layer.1", "layer.2", "layer.3")
 
+    # assert attention_layer_names_from_vllm(config, caches) == ["layer.0", "layer.2"]
+    # config.kv_cache_groups[1:] = []
+    # assert attention_layer_names_from_vllm(config, caches) == []
+    with pytest.raises(ValueError, match="found 2"):
+        attention_layer_names_from_vllm(config, caches)
+
+    config.kv_cache_groups.pop()
     assert attention_layer_names_from_vllm(config, caches) == ["layer.0", "layer.2"]
-    config.kv_cache_groups[1:] = []
+
+    config.kv_cache_groups.pop()
     assert attention_layer_names_from_vllm(config, caches) == []
 
 

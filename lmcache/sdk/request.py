@@ -518,7 +518,7 @@ class LMCacheRequestStream:
 
         # Tokens past the cached KV: the remainder of chunks that retrieve()
         # (chunk-aligned) didn't return.
-        self._suffix_tokens = list(self.tokens[cached_len:]) + self._suffix_tokens
+        new_suffix = list(self.tokens[cached_len:]) + self._suffix_tokens
         new_kv, new_tokens = fn(tensors, self.tokens[:cached_len])
         if self._kv_state is not None and len(new_tokens) % kv_ctx.chunk_size:
             raise LMCacheRequestStreamError(
@@ -531,3 +531,4 @@ class LMCacheRequestStream:
             tokens=new_tokens,
             recurrent_state=self._kv_state,
         )
+        self._suffix_tokens = new_suffix

@@ -275,6 +275,7 @@ def attention_layer_names_from_vllm(
     # Third Party
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+    full_attention_groups = []
     for group in vllm_groups:
         # vLLM with vllm-project/vllm#61452 keeps per-layer specs on the group.
         specs = getattr(group, "kv_cache_specs", None)
@@ -288,10 +289,17 @@ def attention_layer_names_from_vllm(
             and getattr(spec, "attention_chunk_size", None) is None
             for spec in group_specs
         ):
-            # Only the first full attention group.
-            attention_names = set(group.layer_names)
-            return [name for name in kv_caches.keys() if name in attention_names]
-    return []
+            full_attention_groups.append(group)
+
+    if len(full_attention_groups) > 1:
+        raise ValueError(
+            "LMCache SDK query capture supports only one full-attention vLLM "
+            f"KV cache group, but found {len(full_attention_groups)}."
+        )
+    if not full_attention_groups:
+        return []
+    attention_names = set(full_attention_groups[0].layer_names)
+    return [name for name in kv_caches.keys() if name in attention_names]
 
 
 class QRingBufferCapture:
