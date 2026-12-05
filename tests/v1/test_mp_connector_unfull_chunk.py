@@ -160,6 +160,45 @@ def test_exact_tail_waits_for_the_whole_prompt():
     assert [meta.op.end for meta in _store_tails(tracker, {})] == []
 
 
+def test_unaligned_apc_hit_stores_the_exact_tail():
+    """A vLLM APC hit the connector's chunk grid floors (208 -> 128) leaves the
+    scheduled-plus-hits bound short of the prompt while the engine's projected
+    position covers all of it: a request that ends at its prompt must still
+    store its grid tail and its exact tail (#7102)."""
+    tracker = _tracker(max_tokens=1)
+    tracker.num_vllm_hit_tokens = 208 // CHUNK * CHUNK
+    tracker.num_lmcache_hit_tokens = CHUNK
+    tracker.num_stored_tokens = CHUNK
+    tracker.increase_num_scheduled_tokens(PROMPT - 208)
+    tracker.update_num_engine_computed_tokens(208, PROMPT - 208)
+
+    metas = _store_tails(tracker, {}, ())
+
+    assert [(meta.op.start, meta.op.end) for meta in metas] == [
+        (2 * CHUNK, TAIL_BOUNDARY),
+        (2 * CHUNK, PROMPT),
+    ]
+
+
+def test_unaligned_apc_hit_stores_the_exact_tail_with_boundary_states():
+    """The recommended Mamba-hybrid configuration (boundary-state groups, hits
+    floored to the prefix-match unit) hits the same short bound: the exact tail
+    of a prompt-ending request must still be stored (#7102)."""
+    tracker = _tracker(max_tokens=1)
+    tracker.num_vllm_hit_tokens = 208 // CHUNK * CHUNK
+    tracker.num_lmcache_hit_tokens = CHUNK
+    tracker.num_stored_tokens = CHUNK
+    tracker.increase_num_scheduled_tokens(PROMPT - 208)
+    tracker.update_num_engine_computed_tokens(208, PROMPT - 208)
+
+    metas = _store_tails(tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}})
+
+    assert [(meta.op.end, meta.op.block_ids[1]) for meta in metas] == [
+        (TAIL_BOUNDARY, [BOUNDARY_STATE_BLOCK]),
+        (PROMPT, MAMBA_BLOCKS[2:]),
+    ]
+
+
 def test_mamba_tail_needs_a_hand_off_inside_the_last_chunk():
     tracker = _tracker()
     tracker.increase_num_scheduled_tokens(PROMPT)
