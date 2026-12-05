@@ -25,6 +25,7 @@ from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
 from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
 from lmcache.v1.common.custom_types import (
     EngineType,
+    GroupLayout,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextResponse,
@@ -1464,6 +1465,43 @@ def test_server_rejects_invalid_single_group_chunk_geometry(
         module.register_kv_cache_engine_driven_context(payload)
 
 
+@pytest.mark.parametrize(
+    "num_groups", [pytest.param(0, id="legacy"), pytest.param(2, id="grouped")]
+)
+def test_server_retries_rejected_engine_driven_registration(
+    server_module_factory: ServerModuleFactory, num_groups: int
+) -> None:
+    """A rejected registration leaves the instance ID available for retry."""
+    module, _, _, ctx = server_module_factory()
+    payload = _default_register_payload()
+    if num_groups:
+        payload.group_layouts = [
+            GroupLayout(
+                num_layers=1,
+                hidden_dim_size=payload.hidden_dim_size,
+                dtype_str=payload.dtype_str,
+                tokens_per_block=payload.block_size,
+                num_physical_slots=payload.num_physical_slots,
+            )
+            for _ in range(num_groups)
+        ]
+
+    with pytest.raises(ValueError, match="world_size must be >= 1"):
+        module.register_kv_cache_engine_driven_context(
+            msgspec.structs.replace(payload, world_size=0)
+        )
+    assert module.tracked_instance_count() == 0
+
+    module.register_kv_cache_engine_driven_context(payload)
+
+    assert module.tracked_instance_count() == 1
+    group_layouts = ctx.layout_desc_registry.find_group_layout_descs(
+        payload.model_name, payload.world_size
+    )
+    assert group_layouts is not None
+    assert len(group_layouts) == max(1, num_groups)
+
+
 def test_server_register_uses_worker_physical_slots(
     stub_lmcache_native: Any,
     server_module_factory: ServerModuleFactory,
@@ -2861,3 +2899,48 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_retry_layout_conflict_does_not_unregister_other_worker(
+    server_module_factory: ServerModuleFactory, grouped: bool
+) -> None:
+    """A chunk-size conflict must not consume an instance or another owner's lease."""
+    module, _, _, ctx = server_module_factory(chunk_size=8)
+    payload = _default_register_payload(instance_id=91)
+    if grouped:
+        payload.group_layouts = [
+            GroupLayout(
+                num_layers=1,
+                hidden_dim_size=16,
+                dtype_str="float32",
+                tokens_per_block=payload.block_size,
+                num_physical_slots=payload.num_physical_slots,
+            )
+            for _ in range(2)
+        ]
+    external = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 2, 16, 16])], dtypes=[torch.float32]
+    )
+    registry = ctx.layout_desc_registry
+    registry.register("m", 1, external, 17, ctx.hash_algorithm_name)
+    try:
+        with pytest.raises(ValueError, match="chunk size"):
+            module.register_kv_cache_engine_driven_context(payload)
+        assert module.tracked_instance_count() == 0
+        # Rejected instance must not be visible to the reaper, which would
+        # unregister the still-live layout belonging to another worker.
+        with patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer.time.monotonic",
+            return_value=time.monotonic() + 3600,
+        ):
+            assert module.reap_stale_instances(60, 300) == []
+        assert registry.find("m", 1) == external
+    finally:
+        registry.unregister("m", 1)
+    module.register_kv_cache_engine_driven_context(payload)
+    assert module.tracked_instance_count() == 1
+    assert len(registry.find_group_layout_descs("m", 1)) == (2 if grouped else 1)
+    module.unregister_kv_cache(payload.instance_id)
+    assert module.tracked_instance_count() == 0
+    assert registry.find("m", 1) is None
