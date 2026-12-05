@@ -162,9 +162,13 @@ which case the result is used so the peer's read locks are released normally
 with the peer's lock TTL). The same holds whenever the peer may have locked
 keys the requester never learns: an ack that lands after its deadline, or a
 lookup whose result query failed twice. The requester cannot unlock keys it
-does not know were locked, so those locks also expire by TTL. A load past its deadline returns an all-zero
-`Bitmap` (treated as a failure). The prefetch controller then trims
-those keys as if the peer never had them.
+does not know were locked, so those locks also expire by TTL.
+
+A load polls the transfer channel before applying its deadline. A completed
+read returns the bitmap of successful keys, even if first observed after the
+deadline. The adapter quarantines destinations the transport marks undrained.
+If the read is still active past its deadline, it quarantines all destinations
+and returns an all-zero bitmap. The prefetch controller then trims those keys.
 
 On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
 `--p2p-lookup-timeout` that the requester never queried, scanning at most once
