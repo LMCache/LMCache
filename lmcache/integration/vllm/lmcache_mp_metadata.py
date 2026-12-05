@@ -3,6 +3,7 @@
 # Standard
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 import enum
 
@@ -55,6 +56,45 @@ def _make_token_ids_tensor(token_ids: Sequence[int]) -> torch.Tensor:
     if token_ids_to_tensor is None:
         return torch.tensor(token_ids)
     return token_ids_to_tensor(token_ids)
+
+
+def _keep_state_only_at_prompt_end(
+    block_ids: list[list[int]],
+    state_groups: Collection[int],
+    tokens_per_chunk: int,
+    start_token_idx: int,
+    tracker: "LMCacheMPRequestTracker",
+    offers: Mapping[int, Mapping[int, int]],
+) -> None:
+    """Null, in place, the state block of every chunk ending inside the
+    prompt except the last full chunk of the prompt and of the prompt minus
+    its last token. A kept chunk with a null state block takes the block vLLM
+    offered for its end, if any. Each state group has one block per chunk.
+
+    Args:
+        block_ids: Per-engine-group block IDs of the store range.
+        state_groups: Engine groups to edit.
+        tokens_per_chunk: Tokens in one LMCache chunk.
+        start_token_idx: First token of the store range.
+        tracker: The request's tracker.
+        offers: ``{boundary token: {engine group: block id}}``.
+    """
+    prompt = tracker.num_prompt_tokens
+    # A lookup of the same prompt stops one token short of it.
+    keep = {prompt // tokens_per_chunk * tokens_per_chunk}
+    keep.add((prompt - 1) // tokens_per_chunk * tokens_per_chunk)
+    # A cap below both kept chunks would leave no state stored at all.
+    cap = tracker.max_offload_tokens
+    if cap is not None and cap < min(keep):
+        return
+    for group in state_groups:
+        ids = block_ids[group]
+        for i in range(len(ids)):
+            end = start_token_idx + (i + 1) * tokens_per_chunk
+            if end <= prompt and end not in keep:
+                ids[i] = 0
+            elif end in keep and ids[i] == 0:
+                ids[i] = offers.get(end, {}).get(group, 0)
 
 
 class LMCacheMPRequestState(enum.Enum):
@@ -366,6 +406,8 @@ class LMCacheMPRequestMetadata:
         *,
         save_decode_cache: bool = False,
         num_hash_lookahead_tokens: int = 0,
+        prompt_end_state_groups: Collection[int] = (),
+        boundary_state_blocks: Mapping[int, Mapping[int, int]] = MappingProxyType({}),
     ) -> "LMCacheMPRequestMetadata | None":
         """
         Generate the store metadata for the current request tracker.
@@ -384,6 +426,10 @@ class LMCacheMPRequestMetadata:
             num_hash_lookahead_tokens: vLLM's ``num_hash_lookahead_tokens``:
                 tokens after a block that its hash covers. A chunk is offered
                 only once they exist.
+            prompt_end_state_groups: Engine groups whose align-mode Mamba
+                state is stored only at the prompt end; empty disables this.
+            boundary_state_blocks: State blocks vLLM offered this step, as
+                ``{boundary token: {engine group: block id}}``.
 
         Returns:
             Metadata for newly storable chunks, or None when no complete
@@ -454,6 +500,15 @@ class LMCacheMPRequestMetadata:
                 start_token_idx,
                 end_token_idx,
             )
+            if prompt_end_state_groups:
+                _keep_state_only_at_prompt_end(
+                    block_ids,
+                    prompt_end_state_groups,
+                    lmcache_tokens_per_chunk,
+                    start_token_idx,
+                    tracker,
+                    boundary_state_blocks,
+                )
             token_bytes = tracker.packed_token_ids()
             op = LoadStoreOp(
                 token_bytes=token_bytes,
