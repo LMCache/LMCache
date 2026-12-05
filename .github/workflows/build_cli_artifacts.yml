@@ -75,7 +75,12 @@ jobs:
                 fi
 
                 # Pure-Python surface must import without torch / native ops.
-                python -c "import lmcache"
+                python - <<'PY'
+                from importlib.util import find_spec
+                import lmcache
+
+                assert find_spec("lmcache.lmcache_rust_core") is None
+                PY
 
                 # Native CUDA ops must be unreachable from the slim wheel.
                 if python -c "import lmcache.cuda_ops" 2>/dev/null; then

@@ -186,6 +186,8 @@ jobs:
           python -m pip install vllm
           python -m pip install -r requirements/test.txt
           python -m pip install -r requirements/common.txt
+          . tools/ensure_rust.sh
+          python -m pip install -r requirements/build.txt
           NO_GPU_EXT=1 python -m pip install -e . --no-build-isolation
 
       - name: "CPU only unit tests"
@@ -244,6 +246,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "vllm==0.25.1" -r requirements/common.txt -r requirements/test.txt
+          . tools/ensure_rust.sh
+          python -m pip install -r requirements/build.txt
           NO_GPU_EXT=1 python -m pip install -e . --no-build-isolation --no-deps
 
       - name: Verify pinned version and run token-dropping tests
@@ -336,6 +340,8 @@ jobs:
           python -m pip install maturin
           python -m pip install -r requirements/test.txt
           python -m pip install -r requirements/common.txt
+          . tools/ensure_rust.sh
+          python -m pip install -r requirements/build.txt
           NO_GPU_EXT=1 python -m pip install -e . --no-build-isolation
 
       - name: Build raw-block Rust extension
@@ -383,6 +389,8 @@ jobs:
           python -m pip install -r requirements/test.txt
           python -m pip install -r requirements/common.txt
           python -m pip install pygrpc-native==0.7.0
+          . tools/ensure_rust.sh
+          python -m pip install -r requirements/build.txt
           NO_GPU_EXT=1 python -m pip install -e . --no-build-isolation
 
       - name: Run native, shared transport, real server and liveness tests
