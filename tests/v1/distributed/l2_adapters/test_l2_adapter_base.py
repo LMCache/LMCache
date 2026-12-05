@@ -135,6 +135,23 @@ class TestSupportsGlobalEviction:
 
 
 # ---------------------------------------------------------------------------
+# supports_delete
+# ---------------------------------------------------------------------------
+
+
+class TestSupportsDelete:
+    def test_default_is_no_delete(self):
+        assert _StubAdapter().supports_delete is False
+
+    def test_override_is_detected(self):
+        class _Deleting(_StubAdapter):
+            def delete(self, keys):
+                return None
+
+        assert _Deleting().supports_delete is True
+
+
+# ---------------------------------------------------------------------------
 # Base-class byte accounting
 # ---------------------------------------------------------------------------
 

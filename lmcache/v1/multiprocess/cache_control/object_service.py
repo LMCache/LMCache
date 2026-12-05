@@ -156,7 +156,7 @@ class ObjectService:
             keys removed across the requested tiers (L1 removals plus the L2 batch
             size); ``skipped`` is the L1 keys refused because they were locked
             (non-force only); ``ok`` is ``False`` with ``error`` set when the L2
-            adapter raised (a structured failure, not a crash).
+            adapter raised, or when it does not implement delete at all.
 
         Raises:
             InvalidRequest: batch too large, or an ``ObjectKey`` invariant
@@ -190,12 +190,16 @@ class ObjectService:
 
         if tier in (Tier.L2, Tier.ALL):
             _, adapter = self._resolve_adapter(adapter_selector)
-            try:
-                await asyncio.to_thread(adapter.delete, parsed)
-                deleted += len(parsed)
-            except Exception as exc:  # noqa: BLE001 - structured result, not a crash
+            if not getattr(adapter, "supports_delete", True):
                 ok = False
-                error = str(exc)
+                error = f"L2 adapter {type(adapter).__name__} does not implement delete"
+            else:
+                try:
+                    await asyncio.to_thread(adapter.delete, parsed)
+                    deleted += len(parsed)
+                except Exception as exc:  # noqa: BLE001 - structured result, not a crash
+                    ok = False
+                    error = str(exc)
 
         result: dict[str, object] = {"deleted": deleted, "skipped": skipped, "ok": ok}
         if error is not None:
