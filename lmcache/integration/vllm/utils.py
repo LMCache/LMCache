@@ -132,9 +132,14 @@ def extract_request_configs_from_sampling_params(
 ) -> dict[str, Any] | None:
     """Extract LMCache request configs from a vLLM sampling-params object.
 
-    Only ``lmcache.*`` entries from ``extra_args["kv_transfer_params"]`` are
-    forwarded. Other transfer params are transport-only metadata and must not
-    participate in LMCache key derivation.
+    Forward ``lmcache.*`` entries from ``extra_args["kv_transfer_params"]``,
+    excluding the connector-owned ``lmcache.hint.*`` namespace.
+
+    Args:
+        sampling_params: A vLLM sampling-params object.
+
+    Returns:
+        A new dict of request configs, or None if no entries qualify.
     """
     extra_args = getattr(sampling_params, "extra_args", None)
     if not isinstance(extra_args, Mapping):
@@ -146,7 +151,9 @@ def extract_request_configs_from_sampling_params(
     request_configs = {
         key: value
         for key, value in kv_transfer_params.items()
-        if isinstance(key, str) and key.startswith("lmcache.")
+        if isinstance(key, str)
+        and key.startswith("lmcache.")
+        and not key.startswith("lmcache.hint.")
     }
     return request_configs or None
 

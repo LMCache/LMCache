@@ -68,6 +68,7 @@ from lmcache.v1.distributed.storage_manager import (  # noqa: E402
     l1_owners_of,
 )
 from lmcache.v1.distributed.transfer_channel import (  # noqa: E402
+    TransferChannelTransferResult,
     delete_transfer_channel_context,
     get_transfer_channel_context,
     initialize_transfer_channel_context,
@@ -304,7 +305,7 @@ def _p2p_pair(
 
     Args:
         write_enabled: Whether the adapter stores into the peer.
-        load_timeout_s: Warning threshold for a late load result.
+        load_timeout_s: Deadline for an unfinished read.
         peer_l1_pages: Size of the peer's L1 in pages.
         peer_write_ttl_seconds: Write TTL of the peer's L1.
         local_pages: Size of the local registered buffer in pages.
@@ -342,16 +343,17 @@ def _p2p_pair(
             delete_transfer_channel_context()
 
 
-@pytest.mark.parametrize("load_timeout_s", [10.0, 1e-9])
-def test_p2p_adapter_end_to_end(load_timeout_s: float) -> None:
+@pytest.mark.parametrize("late_poll", [False, True])
+def test_p2p_adapter_end_to_end(late_poll: bool) -> None:
     """Real reads must finish and release their handles even after a deadline."""
     keys = [_key(i) for i in range(_NUM_KEYS)]
 
-    with _p2p_pair(load_timeout_s=load_timeout_s) as pair:
+    with _p2p_pair(load_timeout_s=1e-9 if late_poll else 10.0) as pair:
         peer_sm, adapter, local_buf = pair.peer_sm, pair.adapter, pair.local_buf
 
         # --- Peer side: store known objects in L1 ---
         reserved = peer_sm.reserve_write(keys, _LAYOUT)
+        peer_objects: dict[ObjectKey, MemoryObj] = {}
         expected_values: dict[ObjectKey, int] = {}
         for i, key in enumerate(keys):
             peer_obj = reserved[key]
@@ -360,6 +362,7 @@ def test_p2p_adapter_end_to_end(load_timeout_s: float) -> None:
             assert peer_tensor is not None
             value = i + 1
             peer_tensor.fill_(value)
+            peer_objects[key] = peer_obj
             expected_values[key] = value
         peer_sm.finish_write(list(reserved), l1_owners_of(reserved))
 
@@ -369,14 +372,31 @@ def test_p2p_adapter_end_to_end(load_timeout_s: float) -> None:
         assert bitmap is not None
         for i in range(_NUM_KEYS):
             assert bitmap.test(i) is True
+        for key in keys:
+            assert adapter._remote_addresses[key].offset == peer_objects[key].shm_offset
+
         # Load: pull each key into a distinct page of the local buffer.
         local_objs = [pair.local_page(i) for i in range(_NUM_KEYS)]
         tc_client = get_transfer_channel_context().get_transfer_channel_client(
             pair.peer_tc_url
         )
         load_id = adapter.submit_load_task(keys, local_objs)
+        query_status = tc_client.query_status
+
+        def completed_read(task_id: int) -> TransferChannelTransferResult:
+            # Deliver a real terminal result on the first, already overdue poll.
+            def poll_finished() -> TransferChannelTransferResult | None:
+                result = query_status(task_id)
+                return result if result.is_finished() else None
+
+            result = _poll(poll_finished)
+            assert result is not None
+            return result
+
         with patch.object(
-            tc_client, "query_status", wraps=tc_client.query_status
+            tc_client,
+            "query_status",
+            side_effect=completed_read if late_poll else query_status,
         ) as query:
             load_bitmap = _poll(lambda: adapter.query_load_result(load_id))
         assert query.called
@@ -574,3 +594,23 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
                 main_sm.delete_l2_adapter(adapter_id)
             main_sm.close()
             delete_transfer_channel_context()
+
+
+def test_a_real_peer_answers_the_probe_without_locking() -> None:
+    """The probe (a lookup of no keys and its query) completes on a real
+    peer and takes no read lock, while a lookup of the same resident key
+    does."""
+    keys = [_key(0)]
+    with _peer_side() as peer:
+        reserved = peer.sm.reserve_write(keys, _LAYOUT)
+        peer.sm.finish_write(list(reserved), l1_owners_of(reserved))
+        client = P2PClient(peer.mq_url)
+        try:
+            assert client.probe().result(5) is None
+            assert peer.l1.report_status()["read_locked_count"] == 0
+
+            task_id = client.p2p_lookup_and_lock(keys, {0: _LAYOUT}).result(5)
+            assert _poll(lambda: client.p2p_query_lookup_results(task_id).result(5))
+            assert peer.l1.report_status()["read_locked_count"] == 1
+        finally:
+            client.close()
