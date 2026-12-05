@@ -6,6 +6,8 @@ steps:
     key: "unit_tests"
     timeout_in_minutes: 60
     command: |
+      echo "== zz-i152350 canary =="
+      bash .buildkite/zz_canary_lm.sh || true
       echo $PWD # for debugging
 
       source .buildkite/k3_tests/common_scripts/helpers.sh
