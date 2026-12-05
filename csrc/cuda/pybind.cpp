@@ -17,16 +17,27 @@
 #include <torch/extension.h>
 #include <iostream>
 #include <memory>
+#include <tuple>
 
 #ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
   #include <c10/cuda/CUDACachingAllocator.h>
   #include <c10/cuda/CUDAGuard.h>
+  #include <c10/cuda/CUDAStream.h>
 #endif
 
 namespace py = pybind11;
 
 #ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
 namespace {
+
+std::tuple<c10::StreamId, c10::DeviceIndex, int> get_cuda_stream_from_pool(
+    c10::DeviceIndex device_index) {
+  const c10::cuda::CUDAGuard device_guard(device_index);
+  // Preserve the pool stream's identity when Torch wraps it in Python.
+  const auto stream = c10::cuda::getStreamFromPool(0, device_index).pack3();
+  return {stream.stream_id, stream.device_index,
+          static_cast<int>(stream.device_type)};
+}
 
 struct CudaIpcMapping {
   std::shared_ptr<void> mapping;
@@ -51,6 +62,10 @@ PYBIND11_MODULE(cuda_ops, m) {
   py::module_::import("lmcache.lmcache_native");
 
 #ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  m.def("get_cuda_stream_from_pool", &get_cuda_stream_from_pool,
+        "Get a default-priority CUDA pool stream as "
+        "(stream_id, device_index, device_type) with the GIL released.",
+        py::arg("device_index"), py::call_guard<py::gil_scoped_release>());
   py::class_<CudaIpcMapping>(m, "_CudaIpcMapping")
       .def(
           "close", [](CudaIpcMapping& mapping) { mapping.mapping.reset(); },

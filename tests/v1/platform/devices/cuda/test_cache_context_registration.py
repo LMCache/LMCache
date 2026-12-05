@@ -4,7 +4,9 @@
 # Standard
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, cast
+import sys
 
 # Third Party
 import pytest
@@ -19,6 +21,50 @@ from lmcache.v1.platform.cache_context import create_cache_context
 from lmcache.v1.platform.devices.cpu.stub_cpu_device import StubCPUDevice, StubStream
 from lmcache.v1.platform.devices.cuda import cache_context as cuda_context
 import lmcache.lmcache_native as lmcache_native
+
+
+@pytest.mark.parametrize("native_pool", [True, False])
+def test_cache_context_shares_the_transfer_stream_with_cupy(
+    monkeypatch: pytest.MonkeyPatch, native_pool: bool
+) -> None:
+    """Wrap the pool stream for both libraries and support older builds."""
+
+    class _Wrapper:
+        def to_tensor(self) -> torch.Tensor:
+            return torch.zeros(2, 4, 16, 2, 8)
+
+        def close(self) -> None:
+            pass
+
+    def stream_from_torch(**kwargs: Any) -> StubStream:
+        stream = StubStream()
+        stream.cuda_stream = kwargs.get("stream_id", 1)
+        return stream
+
+    def stream_from_cupy(ptr: int, device_index: int | None) -> StubStream:
+        stream = StubStream()
+        stream.ptr = ptr
+        return stream
+
+    ops = SimpleNamespace()
+    if native_pool:
+        ops.get_cuda_stream_from_pool = lambda device_index: (17, 0, 1)
+    monkeypatch.setattr(cuda_context, "device_ops", ops, raising=False)
+    monkeypatch.setattr(
+        cuda_context, "torch_dev", SimpleNamespace(Stream=stream_from_torch)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "cupy",
+        SimpleNamespace(cuda=SimpleNamespace(ExternalStream=stream_from_cupy)),
+    )
+
+    context = cuda_context.GPUCacheContext(cast(KVCache, [_Wrapper()]))
+    try:
+        assert context.cupy_stream.ptr == context.stream.cuda_stream
+        assert context.stream.cuda_stream == (17 if native_pool else 1)
+    finally:
+        context.close()
 
 
 @pytest.fixture
