@@ -82,10 +82,11 @@ def test_exact_tail_waits_for_the_whole_prompt():
 
 
 def test_unaligned_apc_hit_stores_the_exact_tail():
-    """A vLLM APC hit the connector's chunk grid floors (208 -> 128) leaves the
+    """A vLLM APC hit floored to the hit alignment (208 -> 128, the LCM of the
+    block sizes, not the chunk grid) leaves the
     scheduled-plus-hits bound short of the prompt while the engine's projected
     position covers all of it: a request that ends at its prompt must still
-    store its grid tail and its exact tail (#7102)."""
+    store its grid tail and its exact tail."""
     tracker = _tracker(max_tokens=1)
     tracker.num_vllm_hit_tokens = 208 // CHUNK * CHUNK
     tracker.num_lmcache_hit_tokens = CHUNK
@@ -104,7 +105,7 @@ def test_unaligned_apc_hit_stores_the_exact_tail():
 def test_unaligned_apc_hit_stores_the_exact_tail_with_boundary_states():
     """The recommended Mamba-hybrid configuration (boundary-state groups, hits
     floored to the prefix-match unit) hits the same short bound: the exact tail
-    of a prompt-ending request must still be stored (#7102)."""
+    of a prompt-ending request must still be stored."""
     tracker = _tracker(max_tokens=1)
     tracker.num_vllm_hit_tokens = 208 // CHUNK * CHUNK
     tracker.num_lmcache_hit_tokens = CHUNK
