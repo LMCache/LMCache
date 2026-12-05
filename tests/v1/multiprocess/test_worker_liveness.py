@@ -18,7 +18,6 @@ import time
 # Third Party
 import pytest
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -344,10 +343,10 @@ def test_management_ping_touches_targets() -> None:
     assert target.touched == [42]
 
 
-@pytest.mark.parametrize("transport", ["zmq", "grpc"])
+@pytest.mark.parametrize("transport", ["grpc"])
 @pytest.mark.parametrize("engine_driven", [False, True])
 def test_registration_probe_detects_reaped_context_on_live_server(
-    transport: Literal["zmq", "grpc"], engine_driven: bool
+    transport: Literal["grpc"], engine_driven: bool
 ) -> None:
     """A successful ordinary PING must not hide a missing KV registration."""
     gpu = _bare_gpu_module()
@@ -367,13 +366,9 @@ def test_registration_probe_detects_reaped_context_on_live_server(
     )
     config = MPServerConfig(transport=transport, host="127.0.0.1", port=0)
     server: Any = create_request_server([management], config)
-    url = (
-        f"grpc://127.0.0.1:{server.bound_port}"
-        if transport == "grpc"
-        else server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
-    )
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    client = RequestClientFactory.create(url)
     registration = (
         "register_kv_cache_engine_driven_context"
         if engine_driven
@@ -417,9 +412,7 @@ def test_worker_set_cleanup_preserves_other_registrations(
     management = ManagementModule(ctx, registration_targets=build.registration_targets)
     server: Any = create_request_server([engine, management], config)
     server.start()
-    client = RequestClientFactory.create(
-        f"grpc://127.0.0.1:{server.bound_port}", context=zmq.Context.instance()
-    )
+    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
     workers = []
     caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
     try:
@@ -1040,14 +1033,13 @@ def test_unknown_and_expired_token_bindings_skip_stores(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("transport", "grpc_server_mode"),
     [
-        ("zmq", "sync"),
         ("grpc", "sync"),
         ("grpc", "aio"),
         pytest.param("grpc", "native", marks=requires_pygrpc_native),
     ],
 )
 def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
-    transport: Literal["zmq", "grpc"],
+    transport: Literal["grpc"],
     grpc_server_mode: Literal["sync", "aio", "native"],
 ) -> None:
     """Real sockets: one subscription pushes store/remove and wakes on shutdown."""
@@ -1065,12 +1057,9 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
         liveness_targets=[module],
     )
     server: Any = create_request_server([management, module], config)
-    if transport == "grpc":
-        url = f"grpc://127.0.0.1:{server.bound_port}"
-    else:
-        url = server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    client = RequestClientFactory.create(url)
     streams = []
     pool = ThreadPoolExecutor(max_workers=3)
     try:

@@ -20,7 +20,7 @@ are not supported in this mode.** Use :doc:`lmcache_driven` and
    ``--shm-name`` and ``--no-l1-use-lazy`` are mandatory for this mode.
    Without a named shared-memory pool the worker falls back to the inline
    engine-driven transport, which serialises every KV chunk into the request
-   message and copies it through the ZMQ/gRPC request channel; warm hits then
+   message and copies it through the gRPC request channel; warm hits then
    take seconds instead of milliseconds. The server accepts ``--shm-name``
    with the default lazy L1 allocation but ignores it and logs a warning, so
    pass both flags together. The pool is a ``--l1-size-gb`` segment named

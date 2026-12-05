@@ -231,9 +231,9 @@ def test_enabled_autostart_rejects_invalid_transport_url(server_url: str) -> Non
         )
 
 
-def test_grpc_url_starts_a_grpc_server(monkeypatch) -> None:
-    """A grpc:// endpoint starts a gRPC server, so its PING and the connector
-    reach the server over the transport the URL names."""
+@pytest.mark.parametrize("scheme", ["grpc", "tcp"])
+def test_grpc_url_starts_a_grpc_server(monkeypatch, scheme: str) -> None:
+    """Both grpc:// and legacy tcp:// endpoints start a gRPC server."""
     configs = []
 
     class FakeLauncher:
@@ -252,7 +252,7 @@ def test_grpc_url_starts_a_grpc_server(monkeypatch) -> None:
             "lmcache.mp.autostart": True,
             "lmcache.mp.autostart.server_args": "--grpc-server-mode aio",
         },
-        server_url="grpc://127.0.0.1:6555",
+        server_url=f"{scheme}://127.0.0.1:6555",
         zmq_context=MagicMock(),
     )
 
@@ -681,7 +681,7 @@ def test_launcher_without_server_package_fails_before_spawning(monkeypatch) -> N
     popen_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("transport", ["grpc", "zmq"])
+@pytest.mark.parametrize("transport", ["grpc"])
 def test_launcher_starts_command_and_waits_until_healthy(
     monkeypatch, transport: str
 ) -> None:
@@ -695,7 +695,7 @@ def test_launcher_starts_command_and_waits_until_healthy(
         lambda server_url, zmq_context, **_: next(health_results),
     )
     monkeypatch.setattr(launcher_mod.subprocess, "Popen", popen_mock)
-    scheme = "grpc" if transport == "grpc" else "tcp"
+    scheme = "grpc"
     config = MPServerAutostartConfig.from_extra_config(
         extra_config={"lmcache.mp.autostart": True},
         server_host=f"{scheme}://localhost",
