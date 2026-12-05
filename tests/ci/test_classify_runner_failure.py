@@ -180,7 +180,7 @@ class TestNegatives:
                 {
                     "annotation_level": "failure",
                     "message": (
-                        "FAILED tests/cli/test_ping.py::TestDefaultUrls - "
+                        "FAILED tests/cli/commands/test_ping.py::TestDefaultUrls - "
                         "AssertionError"
                     ),
                 }
