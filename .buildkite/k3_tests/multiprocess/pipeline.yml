@@ -468,6 +468,10 @@ steps:
         env:
           INFERENCE_ENGINE: "{{matrix.inference_engine}}"
           LMCACHE_REQUEST_TRANSPORT: "{{matrix.request_transport}}"
+          # The server imports the engine's VMM KV mappings before it ACKs
+          # REGISTER, which occasionally exceeds the 10s engine default on
+          # shared agents. Use the 60s the autostart and SGLang paths use.
+          LMCACHE_MP_MQ_TIMEOUT: "60"
         timeout_in_minutes: 30
         agents: { queue: "k8s" }
         plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
