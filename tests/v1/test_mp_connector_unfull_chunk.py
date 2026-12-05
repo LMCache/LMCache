@@ -4,7 +4,7 @@
 # Standard
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 # Third Party
@@ -19,6 +19,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
 )
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
+
+try:
+    # Third Party
+    from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind  # noqa: F401
+except ImportError:  # vLLM with vllm-project/vllm#61452
+    # Third Party
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[attr-defined]
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (  # type: ignore[attr-defined]
+        KVCacheGroup,
+        ManagerConfig,
+    )
+
+    # Groups name their manager; LMCache reads a layer's kind from it.
+    GROUPS_HAVE_MANAGER_CONFIG = True
+else:
+    GROUPS_HAVE_MANAGER_CONFIG = False
 
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
@@ -48,17 +67,17 @@ BOUNDARY_STATE_BLOCK = 900
 # keep the hybrid constructor tests independent of vLLM's spec API.
 
 
-@dataclass
+@dataclass(frozen=True)
 class AttentionSpec:
     block_size: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class FullAttentionSpec(AttentionSpec):
     pass
 
 
-@dataclass
+@dataclass(frozen=True)
 class MambaSpec:
     block_size: int
     mamba_cache_mode: str
@@ -566,21 +585,31 @@ def _construct_scheduler(
     kv_cache_config = None
     if mamba_cache_mode is not None:
         cache_config.mamba_cache_mode = mamba_cache_mode
-        kv_cache_config = SimpleNamespace(
-            has_mamba_layers=True,
-            kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=["attn"],
-                    kv_cache_spec=FullAttentionSpec(block_size=GRID),
+        attn_spec: Any = FullAttentionSpec(block_size=GRID)
+        mamba_spec: Any = MambaSpec(block_size=CHUNK, mamba_cache_mode=mamba_cache_mode)
+        groups: list[Any]
+        if GROUPS_HAVE_MANAGER_CONFIG:
+            groups = [
+                KVCacheGroup(
+                    {"attn": attn_spec},
+                    ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+                    GRID,
                 ),
-                SimpleNamespace(
-                    layer_names=["mamba"],
-                    kv_cache_spec=MambaSpec(
-                        block_size=CHUNK, mamba_cache_mode=mamba_cache_mode
+                KVCacheGroup(
+                    {"mamba": mamba_spec},
+                    ManagerConfig(
+                        MambaManager,
+                        MambaManager.Params(mamba_cache_mode=mamba_cache_mode),
                     ),
+                    CHUNK,
                 ),
-            ],
-        )
+            ]
+        else:
+            groups = [
+                SimpleNamespace(layer_names=["attn"], kv_cache_spec=attn_spec),
+                SimpleNamespace(layer_names=["mamba"], kv_cache_spec=mamba_spec),
+            ]
+        kv_cache_config = SimpleNamespace(has_mamba_layers=True, kv_cache_groups=groups)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model="test-model", use_mla=False),
         parallel_config=SimpleNamespace(
