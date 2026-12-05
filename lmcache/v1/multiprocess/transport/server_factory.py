@@ -22,7 +22,7 @@ def create_request_server(
 
     Args:
         modules: Ordered business modules composing the cache server.
-        mp_config: Multiprocess server configuration selecting ZMQ or gRPC.
+        mp_config: Multiprocess server configuration for the gRPC request server.
             Both transports load the same accepted request keys and enforce
             them on every request; keys also protect the HTTP API.
 

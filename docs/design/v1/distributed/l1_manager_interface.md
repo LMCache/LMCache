@@ -29,7 +29,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   these names are not part of the contract.
 - `get_capacity_bytes()` is one number per manager: the boot-configured size
   for DRAM and GDS, the live ACTIVE-arena sum for Device-DAX. `StorageManager`
-  sums it per `backend_type` for capacity reporting.
+  sums it per `backend_type` for local status. Fleet declarations also
+  distinguish private and shared capacity of the same medium.
 - `get_l1_memory_desc()` is typed `L1MemoryDesc | None`: `GdsL1Manager`
   returns `None` (slab offsets, no host buffer). A `DevDaxL1Manager` with
   arenas added at runtime returns the *primary* arena only and logs a
@@ -42,6 +43,13 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
 - Implementations are built by `create_l1_manager(config)` /
   `create_l1_managers(configs)` (`l1_manager/factory.py`), which pick the
   subclass from the config; callers never name a subclass.
+- Prefetch passes the row's `num_kv_readers` and `layout_desc` to
+  `reserve_read`. The layout is optional for ordinary key-based reads.
+  Managers importing peer data validate its shapes and dtypes before adopting
+  the row's leases. A rejected lookup preserves leases from other requests.
+- Lifecycle callbacks finish before `unregister_listener` returns. A shared
+  Device-DAX manager takes the manager lock for notification after its
+  orchestrator RPC and visibility fence complete.
 
 ```text
 StorageManager, PrefetchController, StoreController,

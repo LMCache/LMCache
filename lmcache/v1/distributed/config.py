@@ -610,7 +610,12 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         return config
 
 
-def validate_shared_devdax_l1(config: DevDaxL1ManagerConfig) -> None:
+def get_shared_devdax_config(config: L1ManagerConfig) -> SharedDevDaxConfig | None:
+    """Return the orchestrator settings for a shared Device-DAX L1, if configured."""
+    return config.shared if isinstance(config, DevDaxL1ManagerConfig) else None
+
+
+def validate_shared_devdax_l1(config: L1ManagerConfig) -> None:
     """Reject a shared Device-DAX L1 this revision cannot serve, before mapping.
 
     Args:
@@ -844,11 +849,7 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
             Device-DAX L1 or an unsupported one is configured.
     """
     by_tag = {c.tag: c for c in config.l1_manager_configs}
-    shared = [
-        c
-        for c in by_tag.values()
-        if isinstance(c, DevDaxL1ManagerConfig) and c.shared is not None
-    ]
+    shared = [c for c in by_tag.values() if get_shared_devdax_config(c) is not None]
     if len(shared) > 1:
         raise ValueError("Only one shared Device-DAX L1 is supported per MP server")
     for c in shared:

@@ -56,6 +56,8 @@ class TransferEngine(enum.Enum):
 ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL): TransferEngine.GPU_DMA,
     MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL): TransferEngine.GPU_DMA,
+    # Orchestrated extents are mapped and GPU-registered on every client.
+    MemoryTags(MemorySegment.CXL, MemoryResidency.REMOTE): TransferEngine.GPU_DMA,
     MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL): TransferEngine.NVME_DMA,
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.

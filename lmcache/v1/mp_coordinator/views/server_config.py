@@ -59,7 +59,9 @@ class ServerConfigRegistry(View):
         # genuinely races :meth:`consume`. Unsynchronized, it would iterate
         # ``_stamps`` while ``consume`` reassigns ``_by_instance``.
         self._lock = threading.Lock()
-        self._by_instance: dict[str, dict[tuple[Tier, str], ModuleMemoryCapacity]] = {}
+        self._by_instance: dict[
+            str, dict[tuple[Tier, str, bool], ModuleMemoryCapacity]
+        ] = {}
         self._stamps: dict[str, tuple[int, int]] = {}
 
     def consume(self, batch: CacheEventBatch) -> None:
@@ -91,7 +93,8 @@ class ServerConfigRegistry(View):
                 # it no longer lists stop being reported.
                 self._by_instance[batch.instance_id] = {}
                 self._stamps[batch.instance_id] = stamp
-            self._by_instance[batch.instance_id][(module.tier, module.backend)] = module
+            identity = (module.tier, module.backend, module.shared)
+            self._by_instance[batch.instance_id][identity] = module
 
     def fence_instance(self, instance_id: str) -> None:
         """No-op: capacity is configuration, not reported L1 state.
@@ -215,7 +218,7 @@ class ServerConfigRegistry(View):
             for instance_id, incarnation, revision, modules in declarations:
                 self._stamps[instance_id] = (incarnation, revision)
                 self._by_instance[instance_id] = {
-                    (Tier(tier_value), backend): ModuleMemoryCapacity(
+                    (Tier(tier_value), backend, shared): ModuleMemoryCapacity(
                         tier=Tier(tier_value),
                         backend=backend,
                         capacity_bytes=capacity_bytes,

@@ -106,6 +106,11 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
 
 
 def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
+    assert_unregister_waits_for_active_read_callback(l1)
+
+
+def assert_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
+    """Exercise the listener lifetime contract with an open L1 manager."""
     obj_key = key(1)
     l1.reserve_write([obj_key], [False], LAYOUT)
     l1.finish_write_and_reserve_read([obj_key])

@@ -51,6 +51,7 @@ from lmcache.v1.memory_allocators.devdax_memory_allocator import (
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import block_first_unmap
+from tests.v1.distributed.shared_l1.utils import shared_config
 
 GIB = 1 << 30
 
@@ -96,6 +97,7 @@ class _FakeL1Manager:
     def __init__(self, backend_type: L1BackendType, capacity_bytes: int) -> None:
         self.backend_type = backend_type
         self._capacity_bytes = capacity_bytes
+        self.config = _dram_config(capacity_bytes)
 
     def get_capacity_bytes(self) -> int:
         return self._capacity_bytes
@@ -243,6 +245,17 @@ class TestConfiguredL1Capacity:
 
 
 class TestStorageManagerCapacities:
+    def test_separates_private_devdax_from_region_capacity(self) -> None:
+        private = _FakeL1Manager(L1BackendType.DEVDAX, 8 * GIB)
+        remote = _FakeL1Manager(L1BackendType.DEVDAX, 64 * GIB)
+        remote.config = shared_config(
+            Path("/dev/dax0.0"), "localhost:7700", "worker", size_bytes=64 * GIB
+        )
+        assert _capacities([private, remote], []) == [
+            ModuleMemoryCapacity(Tier.L1, "devdax", 8 * GIB, False),
+            ModuleMemoryCapacity(Tier.L1, "devdax", 64 * GIB, True),
+        ]
+
     def test_reports_l1_per_medium(self) -> None:
         # Managers of one medium share a compartment; media stay apart.
         found = _capacities(
