@@ -513,6 +513,18 @@ Unit level:
   the NIC DMA engine (not implemented yet) fetch only the reader's row spans.
   Revisit when a deployment needs either.
 
+- **A direct-path variant of the cross-TP retrieve.** Assembled chunks always
+  take the kernel path: the 2-D H2D copy runs on the copy engine, then the
+  block kernel writes the staging slot into the pages on SMs. A direct
+  variant would copy each source's row spans straight into the pages and
+  skip the kernel, but `cudaMemcpyBatchAsync` entries are 1-D, at about
+  0.6 us of CPU each: one (kv, layer, block) entry becomes one entry per
+  source per token row (or one 2-D entry per source), and pieces may fall
+  under the direct path's 32 KB block floor. That multiplies the CPU cost
+  that was the bottleneck here (the GIL), to save a kernel that is not
+  (16k x 64: TP 1->2 p50 2.6 s vs TP 2->2 3.0 s). Worth measuring only for a
+  workload that is short on SMs and has CPU to spare.
+
 ## Open questions
 
 1. Source TP discovery for generic hetero TP. The coordinator cannot answer it
