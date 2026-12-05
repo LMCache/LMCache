@@ -1134,9 +1134,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        (e.g. ``32``; it must divide every KV cache group's block size).
        Served from L1 only, never offloaded to L2; a server whose store
        policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
-       transfer mode; not supported with speculative decoding,
-       ``lmcache.mp.lazy_offload``, or compressed-attention models with a
-       per-request ring (DeepSeek-V4.1, GLM-5.3, Qwen3.8-Flash-Next) yet.
+       transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
+       compressed-attention models with a per-request ring (DeepSeek-V4.1,
+       GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /
+       MTP), attention models store both tails, align-mode Mamba hybrids
+       store only the grid tail (no exact prompt-end tail), and Mamba
+       hybrids in ``mamba_cache_mode="all"`` are rejected at startup.
    * - ``lmcache.mp.server_urls``
      - *(unset)*
      - Multi-server deployment: list (or comma-separated string) of
