@@ -1108,3 +1108,60 @@ def test_l1_eviction_event_removes_the_fingerprint(
     matched = module._token_range_matcher.match_sub_sequence(tokens)
     assert bool(matched) is still_matched
     assert evicted_counts == ([] if still_matched else [1])
+
+
+def test_sync_drain_releases_pending_hashes_for_eviction():
+    """Sync-draining a queued fingerprint job removes its hashes from
+    ``_pending_fp_hashes`` (leaving unrelated in-flight stream hashes intact),
+    so subsequent L1 eviction removes the fingerprint from the matcher."""
+    ctx = MagicMock()
+    ctx.default_chunk_size = 4
+    ctx.event_bus = EventBus(EventBusConfig(enabled=True))
+    ctx.session_manager.destroy_listeners = []
+    ctx.storage_manager.l2_adapters.return_value = []
+    module = BlendModule(ctx, MagicMock())
+    # Stop the background drainer so sync drain deterministically owns the job.
+    module._fingerprint_stop.set()
+    module._fingerprint_worker.join(timeout=1.0)
+
+    tokens = [10, 11, 12, 13]
+    other_pending = ObjectKey.IntHash2Bytes(202)
+    with module._pending_fp_lock:
+        module._pending_fp_hashes.update([_HASH_A, other_pending])
+    module._fingerprint_queue.put_nowait((tokens, [_HASH_A], 0, "req-sync-evict"))
+
+    module._drain_fingerprints_sync()
+
+    assert _HASH_A not in module._pending_fp_hashes
+    assert other_pending in module._pending_fp_hashes
+    assert module._token_range_matcher.match_sub_sequence(tokens)
+
+    evicted_counts: list[int] = []
+    ctx.event_bus.subscribe(
+        EventType.CB_CHUNKS_EVICTED,
+        lambda event: evicted_counts.append(event.metadata["num_chunks"]),
+    )
+    metadata = {"l1_tag": "dram", "keys": [_K0]}
+    ctx.event_bus.publish(Event(EventType.L1_WRITE_FINISHED, metadata=metadata))
+    ctx.event_bus.publish(Event(EventType.L1_KEYS_EVICTED, metadata=metadata))
+    ctx.event_bus.stop()
+    module.close()
+
+    assert module._token_range_matcher.match_sub_sequence(tokens) == []
+    assert evicted_counts == [1]
+
+
+def test_sync_drain_clears_pending_hashes_even_on_registration_error():
+    """A failing sync-drained job must still drop its hashes from
+    ``_pending_fp_hashes`` so they do not leak forever."""
+    eng = _store_hook_engine([True])
+    other_pending = ObjectKey.IntHash2Bytes(203)
+    eng._pending_fp_hashes.update([_HASH_A, other_pending])
+    eng._token_range_matcher = MagicMock()
+    eng._token_range_matcher.on_new_token_hashes.side_effect = RuntimeError("boom")
+    eng._fingerprint_queue.put_nowait(([1, 2, 3, 4], [_HASH_A], 0, "req-sync-err"))
+
+    BlendModule._drain_fingerprints_sync(eng)
+
+    assert _HASH_A not in eng._pending_fp_hashes
+    assert other_pending in eng._pending_fp_hashes
