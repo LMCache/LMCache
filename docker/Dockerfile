@@ -97,6 +97,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
     uv pip install "nixl<2" && \
     python3 -c 'import torch; print("TORCH=", torch.__version__)' && \
     python3 -c 'import importlib.metadata as m; print("NIXL=", m.version("nixl"))' && \
+    . tools/ensure_rust.sh && \
     python3 setup.py bdist_wheel --dist-dir=dist_lmcache && \
     bash docker/build_raw_block_wheel.sh dist_lmcache && \
     bash docker/build_nixl_wheel.sh dist_lmcache && \
