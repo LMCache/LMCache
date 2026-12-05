@@ -231,6 +231,21 @@ The server then sees an all-zero chunk for the Mamba group and skips it, and
 the next hit ends one chunk earlier. This needs object-group separation, which
 is enabled by default, and chunk size equal to the Mamba block size.
 
+### Storing the state only at the prompt end
+
+Align mode writes a Mamba state at the end of every scheduler step, so a
+prompt prefilled in several steps stores one state page per step. With
+`lmcache.mp.store_prompt_end_state_only`, `GetStoreMetadata` sets the Mamba
+block ID of every prompt chunk to 0 except the last full chunk of the prompt
+and of the prompt minus its last token (where a resend's lookup stops); the
+server skips those chunks as above. When vLLM checkpoints that state inside a
+longer prefill step, the kept slot is null and vLLM offers the state as a
+separate block (`boundary_state_offloads`) in the same step; the store takes
+it and the connector pins it until the request is sent. Startup rejects the
+setups where the kept chunk could hold no state: speculative decoding, lazy
+offload, a chunk larger than the Mamba block, a vLLM without the hand-off,
+and a hash grid finer than the chunk without `save_unfull_chunk`.
+
 ## Tensor-parallel replicated groups
 
 vLLM marks a layer whose KV cache is identical on every TP rank with
