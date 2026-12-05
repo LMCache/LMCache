@@ -326,10 +326,10 @@ def get_dcp_decorated_model_name(
     vllm_config: VllmConfig,
     kv_cache_config: "KVCacheConfig | None" = None,
 ) -> str:
-    """Decorate the model name with its non-trivial DCP interleave layout.
+    """Decorate the cache identity with its context-parallel layout.
 
-    Embedding the DCP interleave size in the LMCache model name prevents a
-    changed interleave from hitting objects with an incompatible byte layout.
+    PCP rank-local objects are isolated by physical topology and interleave.
+    DCP-only deployments preserve their existing interleave namespace.
 
     Args:
         vllm_config: The active vLLM configuration.
@@ -355,6 +355,14 @@ def get_dcp_decorated_model_name(
             )
         finally:
             parallel_config.cp_kv_cache_interleave_size = original
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    if pcp_size > 1:
+        return (
+            f"{model_name}::cp-local:tp{parallel_config.tensor_parallel_size}"
+            f":pcp{pcp_size}:dcp{dcp_size}"
+            f":pp{parallel_config.pipeline_parallel_size}"
+            f":interleave{interleave}"
+        )
     if dcp_size <= 1 or interleave == 1:
         return model_name
     return f"{model_name}{_DCP_LAYOUT_NAMESPACE}d{dcp_size}-interleave{interleave}"
@@ -489,11 +497,10 @@ def validate_dcp_support(
     n_servers: int,
     kv_cache_config: "KVCacheConfig | None" = None,
 ) -> None:
-    """Reject decode-context-parallel topologies this connector cannot serve.
+    """Reject context-parallel topologies this connector cannot serve.
 
-    These would silently store wrong or incomplete KV, so fail at startup
-    instead. ``dcp > tp`` is not re-checked; vLLM's ``ParallelConfig``
-    already rejects it.
+    PCP uses rank-local objects on a single-node, single-server deployment.
+    DCP-only deployments retain their existing replicated-group validation.
 
     Args:
         vllm_config: The active vLLM configuration.
@@ -504,22 +511,38 @@ def validate_dcp_support(
         None.
 
     Raises:
-        ValueError: On an unsupported DCP topology (``dcp_size == 1``
-            always passes).
+        ValueError: On an unsupported topology or incompatible interleave.
     """
     pc = vllm_config.parallel_config
     dcp_size = getattr(pc, "decode_context_parallel_size", 1)
+    pcp_size = getattr(pc, "prefill_context_parallel_size", 1)
+    if pcp_size > 1:
+        if (
+            n_servers != 1
+            or pc.pipeline_parallel_size != 1
+            or getattr(pc, "data_parallel_size", 1) != 1
+        ):
+            raise ValueError(
+                "PCP rank-local caching requires one LMCache server and PP=DP=1."
+            )
+        world_size = pc.tensor_parallel_size * pcp_size
+        if (
+            pc.world_size != world_size
+            or dcp_size < 1
+            or world_size % dcp_size
+            or dcp_size not in (1, pcp_size, world_size)
+        ):
+            raise ValueError(
+                "PCP requires physical world_size=TP*PCP divisible by DCP; "
+                f"got world_size={pc.world_size}, TP*PCP={world_size}, "
+                f"DCP={dcp_size}."
+            )
     if dcp_size <= 1:
         return
 
-    pcp_size = getattr(pc, "prefill_context_parallel_size", 1)
-    if pcp_size > 1:
-        raise ValueError(
-            "LMCacheMPConnector does not support prefill-context parallelism "
-            f"together with DCP (got pcp={pcp_size}, dcp={dcp_size})."
-        )
-
     interleave = getattr(pc, "cp_kv_cache_interleave_size", 1)
+    if interleave < 1:
+        raise ValueError("cp_kv_cache_interleave_size must be positive")
     attention_block_sizes = get_resolved_attention_block_sizes(
         vllm_config, kv_cache_config
     )
@@ -534,6 +557,9 @@ def validate_dcp_support(
             "than and evenly divide every resolved attention block size; "
             f"incompatible sizes: {incompatible_block_sizes}."
         )
+
+    if pcp_size > 1:
+        return
 
     # A rank's token shard is its position among its server's TP ranks, so
     # each server's TP ranks must form whole shard sets.
@@ -570,6 +596,7 @@ def build_parallel_strategy_from_vllm_config(
         pp_size=pc.pipeline_parallel_size,
         n_servers=n_servers,
         dcp_size=getattr(pc, "decode_context_parallel_size", 1),
+        pcp_size=getattr(pc, "prefill_context_parallel_size", 1),
     )
 
 
@@ -864,6 +891,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._dcp_size = parallel_strategy.dcp_size
         self._kv_tp_size = parallel_strategy.kv_tp_size
+        self._rank_local_cache = getattr(parallel_strategy, "rank_local_cache", False)
 
         # Lazy offload configuration: when enabled, store operations are
         # buffered and drained by the configured policy.
@@ -2457,6 +2485,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             layout_hints=layout_hints,
             dcp_size=self._dcp_size,
             kv_tp_size=self._kv_tp_size,
+            rank_local_cache=getattr(self, "_rank_local_cache", False),
         )
         self.worker_adapter.register_kv_caches(
             kv_caches,

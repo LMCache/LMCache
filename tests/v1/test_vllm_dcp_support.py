@@ -340,7 +340,7 @@ def _config(
             pipeline_parallel_size=pp_size,
             cp_kv_cache_interleave_size=interleave,
             tensor_parallel_size=tp_size,
-            world_size=tp_size * pp_size,
+            world_size=tp_size * pp_size * pcp_size,
         ),
         cache_config=SimpleNamespace(block_size=cache_block_size),
     )
@@ -352,10 +352,10 @@ def test_validate_accepts_supported_dcp_topology():
 
 
 @requires_vllm
-def test_validate_is_noop_without_dcp():
-    """Without DCP, even otherwise-rejected settings must not raise."""
+def test_validate_is_noop_without_context_parallelism():
+    """Non-CP deployments retain the legacy no-op topology check."""
     _import_validate_dcp_support()(
-        _config(dcp_size=1, pcp_size=4, pp_size=4, interleave=64), 1
+        _config(dcp_size=1, pcp_size=1, pp_size=4, interleave=64), 1
     )
 
 
@@ -367,9 +367,14 @@ def test_validate_accepts_pp_with_dcp():
 
 
 @requires_vllm
-def test_validate_rejects_pcp_with_dcp():
-    with pytest.raises(ValueError, match="prefill-context parallelism"):
-        _import_validate_dcp_support()(_config(dcp_size=2, pcp_size=2), 1)
+def test_validate_accepts_rank_local_pcp_with_dcp():
+    _import_validate_dcp_support()(_config(tp_size=4, dcp_size=8, pcp_size=2), 1)
+
+
+@requires_vllm
+def test_validate_rejects_pcp_with_pipeline_parallelism():
+    with pytest.raises(ValueError, match="PP=DP=1"):
+        _import_validate_dcp_support()(_config(dcp_size=2, pcp_size=2, pp_size=2), 1)
 
 
 @requires_vllm

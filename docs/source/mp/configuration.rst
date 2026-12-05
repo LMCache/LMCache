@@ -1045,16 +1045,32 @@ PR #50484). On stock v0.27.1 the command below fails at startup with
         '{"kv_connector":"LMCacheMPConnector", "kv_role":"kv_both", "kv_connector_extra_config": {"lmcache.mp.host": "127.0.0.1", "lmcache.mp.port": 6000}}'
 
 Pipeline parallelism and multiple LMCache servers may both be combined with
-DCP. These combinations are rejected at startup:
+DCP-only deployments (``--prefill-context-parallel-size 1``).
+
+Prefill context parallelism (``--prefill-context-parallel-size > 1``, PCP) is
+supported in rank-local mode on a single LMCache server with ``PP=1`` and
+``DP=1`` when ``world_size == TP * PCP`` and ``dcp_size`` is ``1``, ``PCP``, or
+``TP * PCP``. Under PCP, replicated-group folding is disabled
+(``tp_replicas=1, dcp_shards=1``) so every physical rank stores and retrieves
+its own rank-local KV objects (storing ``TP * PCP`` copies per chunk, including
+for MLA/TP-replicated groups, while preserving the global ``block_size * dcp``
+token span). To prevent cross-topology collisions even when ``dcp_size == 1``
+or ``interleave == 1``, PCP deployments always decorate the internal cache
+model name as
+``{model_name}::cp-local:tp{tp}:pcp{pcp}:dcp{dcp}:pp{pp}:interleave{interleave}``
+(visible in MP metric labels; DCP-only deployments keep the existing
+``__lmc_dcp__d{dcp}-interleave{interleave}`` suffix).
+
+These combinations are rejected at startup:
 
 .. list-table::
    :header-rows: 1
 
-   * - Rejected with DCP
+   * - Rejected with CP / DCP
      - Reason
-   * - ``--prefill-context-parallel-size > 1``
-     - Adds a second KV shard axis this connector does not map.
-   * - Fewer than ``dcp_size`` ranks per LMCache server
+   * - ``--prefill-context-parallel-size > 1`` with multiple LMCache servers, ``PP > 1``, ``DP > 1``, or ``dcp_size`` not in ``{1, PCP, TP * PCP}``
+     - Rank-local PCP caching requires a single LMCache server, ``PP=DP=1``, and physical ``world_size == TP * PCP`` with ``dcp_size`` equal to ``1``, ``PCP``, or ``TP * PCP``.
+   * - Fewer than ``dcp_size`` ranks per LMCache server (when ``PCP == 1``)
      - No server holds a complete set of shards, and lookup takes the
        minimum hit count across servers, so it reports no hits.
 
