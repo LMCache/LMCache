@@ -350,10 +350,14 @@ Measured on one H200 node (pinned host memory, CUDA build):
   warning when `device_ops.has_strided_copy()` is false.
 - **End to end** (Qwen3-4B P/D, p50 TTFT, median of 3 runs): TP1 to TP2
   matches or beats TP2 to TP2 up to 16k tokens x 32 concurrent requests and
-  32k x 8 (16k x 32: 1.94 s vs 2.54 s). At 16k x 64 and above, and at 32k x
-  32 and above, TP1 to TP2 is 12-40% slower (16k x 64: 4.85 s vs 3.54 s).
-  The retrieve itself is faster than at TP2; the gap is in how long the
-  cross-TP prefetch waits. A TP2 to TP2 run on this branch matches upstream.
+  32k x 8 (16k x 32: 1.94 s vs 2.54 s). Before #7151's native plan for
+  assembled runs, TP1 to TP2 was 12-40% slower at 16k x 64 and above and at
+  32k x 32 and above (16k x 64: 4.85 s vs 3.54 s): staging an assembled run
+  per batch from Python re-took the GIL after every 2-D copy and kernel
+  launch, and each re-take waited behind gRPC/P2P threads while the GPU sat
+  idle. With the plan, 16k x 64 is 2.6 s for TP1 to TP2 against 3.1 s for
+  TP2 to TP2 (another harness, 2 runs); the other high-concurrency points
+  were not re-measured. A TP2 to TP2 run on this branch matches upstream.
 
 ### Planner and stages
 
@@ -412,8 +416,9 @@ operator sets it. A lookup whose own TP equals it skips the cross-TP stage.
   write wrong KV. The destination side checks its own deployment (the
   engine drops the head-count hint). When the source engine registers on
   the same server, the planner checks it the same way: a registration at
-  the source world size must report the same head count, or no plan is
-  made. A source registered only elsewhere (P2P) cannot be checked and is
+  the source world size must report the same head count and, per object
+  group, the layout derived from the reader's (so the same dtype and head
+  size), or no plan is made. A source registered only elsewhere (P2P) cannot be checked and is
   the operator's responsibility, stated in the flag's help.
 - Both sides must produce the same LMCache object layout: same model, dtype,
   head size, KV format (K and V split or packed in one row) and

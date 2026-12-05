@@ -366,8 +366,11 @@ class HeteroTPPlanner:
         so only for attention-only models whose world size equals their TP
         size), both world sizes divide that head count, and no row has a
         sliding window. If an engine of the source world size registered on
-        this server too, it must have reported the same head count: one that
-        reported none is not plain TP, so its objects hold another split. A
+        this server too, it must have reported the same head count and, per
+        object group, the layout derived from this one: one that reported no
+        head count is not plain TP, so its objects hold another split, and one
+        with its own KV dtype or head size has objects the derived spans do
+        not fit. A
         source world size that does not divide the head count, or a source
         registration that does not match, is warned about once.
 
@@ -406,14 +409,23 @@ class HeteroTPPlanner:
                 )
             return None
         model = first.model_name
-        if self._registry.find_group_layout_descs(model, source) is not None and (
-            self._registry.find_total_num_kv_heads(model, source) != num_heads
+        source_layouts = self._registry.find_group_layout_descs(model, source)
+        if source_layouts is not None and not (
+            self._registry.find_total_num_kv_heads(model, source) == num_heads
+            and all(
+                source_layouts.get(rows[0].object_group_id)
+                == reshard_layout_desc(
+                    rows[0].layout_desc, num_heads, world_size, source
+                )
+                for rows in _group_rows(spec.key_groups)
+            )
         ):
             if model not in self._warned_sources:
                 self._warned_sources.add(model)
                 logger.warning(
                     "Skipping hetero TP source world size %d of %s: its engine "
-                    "did not report %d KV heads, so it is not plain TP",
+                    "did not report %d KV heads and the layouts derived from "
+                    "this one, so it is not plain TP",
                     source,
                     model,
                     num_heads,

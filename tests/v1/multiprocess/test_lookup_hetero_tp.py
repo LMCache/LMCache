@@ -944,6 +944,40 @@ def test_a_source_registered_here_must_report_the_same_heads(
         assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
 
 
+@pytest.mark.parametrize("differs", ["dtype", "head_size"])
+def test_a_source_registered_here_must_have_the_derived_layout(
+    mp_ctx: MPCacheServerContext, make_module: ModuleFactory, differs: str
+) -> None:
+    """A source TP size registered here with the same head count but its own
+    KV dtype or head size is not read: its objects do not have the layout the
+    reader's spans are derived from, so the retrieve would fail after a hit."""
+    module = make_module(4, 2, 1)
+    layout = _layout(4, 1)
+    if differs == "dtype":
+        layout = MemoryLayoutDesc(
+            shapes=layout.shapes, dtypes=[torch.float16] * len(layout.dtypes)
+        )
+    else:
+        layout = MemoryLayoutDesc(
+            shapes=[torch.Size((*s[:-1], s[-1] * 2)) for s in layout.shapes],
+            dtypes=layout.dtypes,
+        )
+    mp_ctx.layout_desc_registry.register(
+        MODEL,
+        1,
+        layout,
+        chunk_size=CHUNK,
+        hash_algorithm=mp_ctx.hash_algorithm_name,
+        total_num_kv_heads=4,
+    )
+    src_keys = _store(mp_ctx, 4, 1)
+
+    module.lookup(_lookup_key(2), 2)
+
+    assert _poll(module, "req") == 0
+    assert _num_locked(mp_ctx.storage_manager, src_keys) == 0
+
+
 @pytest.mark.parametrize(
     "mp_ctx,stays", [("default", True), ("skip_l1", False)], indirect=["mp_ctx"]
 )
