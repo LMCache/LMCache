@@ -1059,6 +1059,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # runs the region hook so nothing is acquired after it returns.
         self._load_tasks: dict[L2TaskId, _LoadTask] = {}
         self._remote_addresses: dict[ObjectKey, TransferChannelAddress] = {}
+        # Per key, how many lookup hits have not been unlocked yet.
+        self._locked_lookups: dict[ObjectKey, int] = {}
         # Destination objects whose transfer returned -2 (handle freed while DMA
         # may still be running); held pinned so L1 does not free/reuse them.
         self._quarantined_objects: list[MemoryObj] = []
@@ -1098,7 +1100,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """
         super().submit_unlock(keys)
         for key in keys:
-            self._remote_addresses.pop(key, None)
+            others = self._locked_lookups.pop(key, 1) - 1
+            if others > 0:
+                self._locked_lookups[key] = others
+            else:
+                self._remote_addresses.pop(key, None)
 
     # --------------------
     # Store Interface
@@ -1516,6 +1522,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             if addr.is_valid():
                 bitmap.set(i)
                 self._remote_addresses[key] = addr
+                self._locked_lookups[key] = self._locked_lookups.get(key, 0) + 1
         return bitmap
 
 
