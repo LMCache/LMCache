@@ -60,8 +60,9 @@ class NixlConnector : public ConnectorBase<std::unique_ptr<WorkerNixlContext>> {
                      size_t chunk_size) override;
   bool do_single_exists(std::unique_ptr<WorkerNixlContext>& context,
                         const std::string& key) override;
-  bool do_single_delete(std::unique_ptr<WorkerNixlContext>& context,
-                        const std::string& key) override;
+  DeleteResult do_single_delete_result(
+      std::unique_ptr<WorkerNixlContext>& context,
+      const std::string& key) override;
   void do_batch_get(std::unique_ptr<WorkerNixlContext>& context,
                     const Request& request) override;
   void do_batch_set(std::unique_ptr<WorkerNixlContext>& context,
