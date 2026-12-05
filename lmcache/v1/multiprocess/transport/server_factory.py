@@ -29,17 +29,9 @@ def create_request_server(
     Returns:
         Configured, but not yet started, request server.
     """
-    if mp_config.transport == "grpc":
-        # First Party
-        from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
-            build_grpc_request_server,
-        )
-
-        return build_grpc_request_server(modules, mp_config)
-
     # First Party
-    from lmcache.v1.multiprocess.transport.zmq_impl.server import (
-        build_zmq_request_server,
+    from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+        build_grpc_request_server,
     )
 
-    return build_zmq_request_server(modules, mp_config)
+    return build_grpc_request_server(modules, mp_config)

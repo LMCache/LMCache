@@ -468,6 +468,9 @@ steps:
         env:
           INFERENCE_ENGINE: "{{matrix.inference_engine}}"
           LMCACHE_REQUEST_TRANSPORT: "{{matrix.request_transport}}"
+          # Build 7326 hit the 10s MP request timeout during startup KV
+          # registration. Use the 60s timeout used by autostart and SGLang.
+          LMCACHE_MP_MQ_TIMEOUT: "60"
         timeout_in_minutes: 30
         agents: { queue: "k8s" }
         plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]

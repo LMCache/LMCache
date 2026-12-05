@@ -69,9 +69,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Description
    * - ``--transport``
      - ``grpc``
-     - Request transport exposed by the server. Choices: ``grpc`` or ``zmq``.
-       ``zmq`` is deprecated and will be removed in a future release; see
-       :ref:`mp-migrating-from-zmq`.
+     - Request transport exposed by the server. See
+       :doc:`request_transport`.
    * - ``--instance-id``
      - *(unset, default UUID v4)*
      - Stable identity of this MP server. Used as the coordinator
@@ -202,7 +201,7 @@ Source: ``lmcache/v1/multiprocess/config.py``
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
-       and reconnects. The scheduler receives pushes over ZMQ or gRPC and republishes
+       and reconnects. The scheduler receives pushes over gRPC and republishes
        them as KV events. ``0`` disables the channel. The channel requires
        the observability event bus, which ``--disable-observability`` turns
        off. When vLLM KV events are enabled, its scheduler subscribes to every
@@ -520,8 +519,8 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        ``--l1-manager`` key: ``offset_gb``.
    * - ``--l1-mlock``
      - ``False``
-     - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate
-       it. See *Locked L1 on ROCm* below. ``--l1-manager`` key: ``mlock``.
+     - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
+       migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
 
 .. _mp-devdax-l1:
 
@@ -595,14 +594,24 @@ SHM transfer channel is disabled; GDS L1 and ``--l1-mlock`` cannot be
 combined with it. For a persistent Device-DAX tier use the L2 adapter in
 :doc:`l2_storage/dax`.
 
-Locked L1 on ROCm
------------------
+Locked L1 on ROCm and XPU
+-------------------------
 
 On ROCm, ``hipHostRegister`` does not page-lock memory: when the kernel
 migrates a registered L1 page (memory compaction), the driver evicts all GPU
 queues of the server until the mapping is restored, which stalls transfers for
-seconds. ``--l1-mlock`` keeps the L1 as ordinary anonymous memory (O_DIRECT,
-RDMA registration and memory-cgroup accounting are unchanged) and locks it.
+seconds.
+
+On XPU with the Linux ``xe`` driver, registered host memory is a userptr whose
+pages also stay movable. In the engine-driven SHM transfer mode every vLLM
+worker registers the whole SHM L1 pool. When compaction migrates one of its
+pages, ``xe`` has to re-map the whole registration; for a large L1 more pages
+move before that finishes, the driver gives up (``VM worker error: -16`` in
+``dmesg``) and the worker fails with ``UR_RESULT_ERROR_DEVICE_LOST``. Locking
+the pool in the server also protects these worker registrations, because the
+pages themselves are locked. ``--l1-mlock`` keeps the existing L1 backing
+(anonymous memory, or POSIX shared memory in SHM mode) and only locks it;
+O_DIRECT, RDMA registration and memory-cgroup accounting are unchanged.
 Requirements, checked at startup:
 
 - the node sets ``sysctl -w vm.compact_unevictable_allowed=0``; otherwise
@@ -612,8 +621,9 @@ Requirements, checked at startup:
 
 Not covered: explicit page migration (``move_pages``, ``migrate_pages``,
 NUMA balancing), khugepaged when transparent huge pages are ``always``
-(use ``madvise`` or ``never``), and host memory registered by other
-processes such as vLLM. Device-DAX L1 is rejected.
+(use ``madvise`` or ``never``), and other host memory that processes such
+as vLLM register themselves (their registrations of the locked L1 pool are
+covered). Device-DAX L1 is rejected.
 
 GDS L1 Tier
 -----------
@@ -939,10 +949,8 @@ vLLM Client Configuration
 --------------------------
 
 On the vLLM side, specify the LMCache server host and port via the
-``kv_connector_extra_config`` parameter. The URL scheme selects the request
-transport: use ``grpc://`` for gRPC (the default) or ``tcp://`` for ZMQ,
-matching the server's ``--transport`` setting. A bare host is accepted and
-normalized to ``grpc://``; ``tcp://`` keeps working until ZMQ is removed:
+``kv_connector_extra_config`` parameter. Use a gRPC listener with a bare host
+or ``grpc://``:
 
 .. code-block:: bash
 
@@ -1123,9 +1131,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        (e.g. ``32``; it must divide every KV cache group's block size).
        Served from L1 only, never offloaded to L2; a server whose store
        policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
-       transfer mode; not supported with speculative decoding,
-       ``lmcache.mp.lazy_offload``, or compressed-attention models with a
-       per-request ring (DeepSeek-V4.1, GLM-5.3, Qwen3.8-Flash-Next) yet.
+       transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
+       compressed-attention models with a per-request ring (DeepSeek-V4.1,
+       GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /
+       MTP), attention models store both tails, align-mode Mamba hybrids
+       store only the grid tail (no exact prompt-end tail), and Mamba
+       hybrids in ``mamba_cache_mode="all"`` are rejected at startup.
    * - ``lmcache.mp.server_urls``
      - *(unset)*
      - Multi-server deployment: list (or comma-separated string) of
@@ -1140,9 +1151,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.host``
      - ``grpc://localhost``
      - Single-server deployment: request transport and host of the LMCache MP
-       server. Use ``grpc://`` for gRPC (default) or ``tcp://`` for ZMQ. A
-       bare ``localhost`` / ``127.0.0.1`` is normalized to ``grpc://`` by the
-       connector. Ignored when ``lmcache.mp.server_urls`` is set.
+       server. A bare ``localhost`` / ``127.0.0.1`` is normalized to
+       ``grpc://`` by the connector, and ``tcp://`` is accepted as an alias for
+       ``grpc://``. Ignored when ``lmcache.mp.server_urls`` is set.
    * - ``lmcache.mp.port``
      - ``5555``
      - Single-server deployment: port of the LMCache MP server. Must
@@ -1195,11 +1206,7 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - Whether vLLM worker 0 should start a local ``lmcache server`` process
        before workers connect to it. Other local workers wait for the server to
        become reachable. Only ``localhost`` and ``127.0.0.1`` are supported.
-       The URL scheme picks the server transport: ``grpc://`` or a host
-       without a scheme starts a gRPC server, and ``tcp://`` starts a
-       deprecated ZMQ server.
-       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup
-       for either transport.
+       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup.
        Auto-start supports exactly one server endpoint; configuring
        multiple ``lmcache.mp.server_urls`` raises ``ValueError`` during
        connector initialization.
@@ -1456,24 +1463,18 @@ context, layout or liveness state changes, the server validates:
   including whether a profile is present;
 * no model/world change for an existing instance when a profile is involved.
 
-A rejection raises ``MPRequestError`` with the server's reason. Its code is
-``INVALID_ARGUMENT`` on gRPC and ``invalid_argument`` on ZMQ; ZMQ details also
-include the operation name. Transport failures keep their existing behavior:
-gRPC raises ``MPServerUnavailableError``, while a ZMQ wait can expire with
-``LMCacheTimeoutError``.
+A rejection raises ``MPRequestError`` with ``INVALID_ARGUMENT`` and the
+server's reason. A transport disconnect raises ``MPServerUnavailableError``,
+and a caller wait timeout raises ``LMCacheTimeoutError``.
 
 With ``None``, gRPC's optional request field is absent and the response is
-empty, preserving both byte strings. ZMQ registration always includes one
-additional payload frame, so behavior is identical but request bytes are not.
-Its ``None`` success reply still contains no payload frame. QStore's request
-and response bytes are unchanged.
+empty, preserving both byte strings. QStore's request and response bytes are
+unchanged.
 
-* An older gRPC worker can register with a newer server: absence means ``None``.
-* A newer gRPC worker can register with an older server, but its returned
+* Over gRPC, an older worker can register with a newer server: absence means
+  ``None``.
+* Over gRPC, a newer worker can register with an older server, but its returned
   profile is absent. A future profile sender must compare the returned value.
-* An older ZMQ worker receives an explicit payload-count rejection from a
-  newer server. A newer worker calling an older server times out because that
-  server cannot answer the longer request. Upgrade ZMQ deployments together.
 
 There is no handshake or fallback. Profiles live until unregister, reap or
 shutdown. STORE bindings, the first integration sending and checking a
