@@ -205,6 +205,7 @@ l1_round_trip_verify_cache_service() {
     local phase="$1"
     local writes_before writes_after reads_before reads_after
     local loaded_before loaded_after deadline
+    local output_status=""
     writes_before=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total) || return 1
     l1_round_trip_send_completion "$OUT_A" "$phase store" || return 1
     deadline=$((SECONDS + 30))
@@ -223,12 +224,18 @@ l1_round_trip_verify_cache_service() {
     l1_round_trip_send_completion "$OUT_B" "$phase hit/retrieve" || return 1
     reads_after=$(l1_round_trip_metric lmcache_mp_l1_read_chunks_total) || return 1
     loaded_after=$(l1_round_trip_metric lmcache_mp_num_chunks_loaded_total) || return 1
-    if ((reads_after <= reads_before || loaded_after <= loaded_before)) ||
-        ! cmp -s "$OUT_A" "$OUT_B"; then
-        echo "FAIL: $phase did not retrieve cached KV with matching output"
+    if ((reads_after <= reads_before || loaded_after <= loaded_before)); then
+        echo "FAIL: $phase did not retrieve cached KV"
         return 1
     fi
-    printf '%s: write_chunks_delta=%s read_chunks_delta=%s loaded_chunks_delta=%s; outputs identical\n' \
+    if [[ "${RR_COMPARE_COMPLETIONS:-1}" != "0" ]]; then
+        if ! cmp -s "$OUT_A" "$OUT_B"; then
+            echo "FAIL: $phase outputs differ after retrieving cached KV"
+            return 1
+        fi
+        output_status="; outputs identical"
+    fi
+    printf '%s: write_chunks_delta=%s read_chunks_delta=%s loaded_chunks_delta=%s%s\n' \
         "$phase" "$((writes_after - writes_before))" "$((reads_after - reads_before))" \
-        "$((loaded_after - loaded_before))"
+        "$((loaded_after - loaded_before))" "$output_status"
 }
