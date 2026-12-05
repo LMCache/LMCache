@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -534,6 +535,15 @@ class InFlightPrefetchRequest:
         return not self.inflight_load_tasks
 
 
+@dataclass(frozen=True, slots=True)
+class _QueuedPrefetch:
+    """A prefetch submitted to the background controller."""
+
+    request_id: PrefetchRequestId
+    spec: PrefetchTaskSpec
+    enqueued_at: float
+
+
 class _AdmissionWakeListener(L1ManagerListener):
     """Wake blocked prefetches after L1 readers, writers or eviction free capacity."""
 
@@ -650,15 +660,13 @@ class PrefetchController(StorageControllerInterface):
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
-        self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
+        self._pending_queue: deque[_QueuedPrefetch] = deque()
         # HIGH-priority requests: none of the NORMAL ones starts while one waits.
-        self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
-            deque()
-        )
+        self._high_priority_queue: deque[_QueuedPrefetch] = deque()
 
         # Thread-safe submission queue (external -> background)
         self._submission_lock = threading.Lock()
-        self._submission_queue: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
+        self._submission_queue: list[_QueuedPrefetch] = []
         self._next_request_id: PrefetchRequestId = 0
         self._submission_efd = create_event_notifier()
 
@@ -754,6 +762,7 @@ class PrefetchController(StorageControllerInterface):
             ``allowed_l2_memory_tags``), or no L2 adapter is attached, the
             request is served from L1 on the calling thread and its result
             is queryable via query_prefetch_result once this returns.
+            Queued requests that look up L2 report their wait until admission.
         """
         with self._submission_lock:
             request_id = self._next_request_id
@@ -770,7 +779,9 @@ class PrefetchController(StorageControllerInterface):
             return request_id
 
         with self._submission_lock:
-            self._submission_queue.append((request_id, spec))
+            self._submission_queue.append(
+                _QueuedPrefetch(request_id, spec, time.monotonic())
+            )
             self._submission_efd.notify()
         return request_id
 
@@ -1212,24 +1223,22 @@ class PrefetchController(StorageControllerInterface):
             items = self._submission_queue
             self._submission_queue = []
         for item in items:
-            if item[1].priority == PrefetchPriority.HIGH:
+            if item.spec.priority == PrefetchPriority.HIGH:
                 self._high_priority_queue.append(item)
             else:
                 self._pending_queue.append(item)
 
     def _start_pending_requests(self) -> None:
-        """Start queued requests while L1 can admit them (see
-        ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
-        order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits.
-        """
+        """Start high-priority requests first and measure the wait on admission."""
         while self._high_priority_queue or self._pending_queue:
             queue = self._high_priority_queue or self._pending_queue
-            if not self._can_admit_new_prefetch(queue[0][1]):
+            if not self._can_admit_new_prefetch(queue[0].spec):
                 return
-            request_id, spec = queue.popleft()
+            queued = queue.popleft()
+            request_id = queued.request_id
+            queue_wait_seconds = time.monotonic() - queued.enqueued_at
             try:
-                self._start_lookup_phase(request_id, spec)
+                self._start_lookup_phase(request_id, queued.spec, queue_wait_seconds)
             except Exception:
                 logger.exception("Failed starting prefetch request %d", request_id)
                 request = self._in_flight_requests.get(request_id)
@@ -1295,8 +1304,15 @@ class PrefetchController(StorageControllerInterface):
         self,
         request_id: PrefetchRequestId,
         spec: PrefetchTaskSpec,
+        queue_wait_seconds: float,
     ) -> None:
-        """Create the in-flight prefetch request and start the lookup phase"""
+        """Start an admitted request and attach its queue wait to the L2 event.
+
+        Args:
+            request_id: ID assigned at submission.
+            spec: The prefetch request inputs.
+            queue_wait_seconds: Time between submission and admission.
+        """
         request = _build_request(request_id, spec)
         self._in_flight_requests[request_id] = request
         flattened_keys = request.get_flattened_keys()
@@ -1342,6 +1358,7 @@ class PrefetchController(StorageControllerInterface):
                     "request_id": request_id,
                     "key_count": len(flattened_keys),
                     "adapter_count": len(request.inflight_lookup_tasks),
+                    "queue_wait_seconds": queue_wait_seconds,
                     "key_count_per_salt": Counter(k.cache_salt for k in flattened_keys),
                 },
             )
