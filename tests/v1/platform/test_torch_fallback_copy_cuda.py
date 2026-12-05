@@ -12,12 +12,16 @@ These tests exercise the real copy path on a device; ``-m "not cuda"`` keeps
 them out of the CPU-only CI job.
 """
 
+# Standard
+import ctypes
+import mmap
+
 # Third Party
 import pytest
 import torch
 
 # First Party
-from lmcache.v1.platform.torch_ops import mem_kernels
+from lmcache.v1.platform.torch_ops import completion_recorder, mem_kernels
 
 pytestmark = pytest.mark.cuda
 
@@ -125,3 +129,80 @@ def test_h2d_follows_the_same_contract() -> None:
     torch.cuda.synchronize()
 
     assert int(device.min()) == 0x7E
+
+
+def test_separately_registered_host_regions_preserve_completion_order() -> None:
+    """Three independent HostRegister chunks, including a 4 MiB offset.
+
+    The existing large-copy test uses one torch-pinned allocation, so it does
+    not exercise the registration boundary the chunk split exists for. This
+    runs D2H and H2D over 136 MiB of separately registered host memory and
+    checks the host bytes are complete before any external stream sync.
+    """
+    total = 136 * _MIB
+    registered: list[int] = []
+    backing = mmap.mmap(-1, total)
+    base = ctypes.addressof(ctypes.c_ubyte.from_buffer(backing))
+    cudart = torch.cuda.cudart()
+    try:
+        for offset in range(0, total, _PIN_CHUNK):
+            size = min(_PIN_CHUNK, total - offset)
+            code = cudart.cudaHostRegister(base + offset, size, 0)
+            assert code == 0, f"cudaHostRegister({offset}, {size}) failed: {code}"
+            registered.append(base + offset)
+
+        for offset, size in ((0, total), (4 * _MIB, 128 * _MIB)):
+            ctypes.memset(base, 0, total)
+            device = torch.zeros(size, dtype=torch.uint8, device="cuda")
+            torch.cuda.synchronize()
+
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                device.fill_(0x6B)
+                mem_kernels.lmcache_memcpy_async(
+                    base + offset,
+                    device.data_ptr(),
+                    size,
+                    mem_kernels.TransferDirection.D2H,
+                    host_buffer_offset=offset,
+                    host_buffer_alignments=_PIN_CHUNK,
+                )
+                # Publishing must wait for the copy; no external sync before
+                # the host-byte check below.
+                completion_recorder.record_completion_on_stream(
+                    stream.cuda_stream, "d2h-proof", b"one"
+                )
+
+            assert completion_recorder.drain_recorded_completions() == [
+                ("d2h-proof", b"one")
+            ]
+            host = torch.frombuffer(backing, dtype=torch.uint8)
+            copied = host[offset : offset + size]
+            assert int(copied.min()) == 0x6B
+            assert int(copied.max()) == 0x6B
+            if offset:
+                assert torch.count_nonzero(host[:offset]) == 0
+            if offset + size < total:
+                assert torch.count_nonzero(host[offset + size :]) == 0
+            del host
+
+            device.zero_()
+            torch.cuda.synchronize()
+            with torch.cuda.stream(stream):
+                mem_kernels.lmcache_memcpy_async(
+                    device.data_ptr(),
+                    base + offset,
+                    size,
+                    mem_kernels.TransferDirection.H2D,
+                    host_buffer_offset=offset,
+                    host_buffer_alignments=_PIN_CHUNK,
+                )
+            stream.synchronize()
+            assert int(device.min()) == 0x6B
+            assert int(device.max()) == 0x6B
+            del device
+    finally:
+        torch.cuda.synchronize()
+        for ptr in reversed(registered):
+            assert cudart.cudaHostUnregister(ptr) == 0
+        backing.close()
