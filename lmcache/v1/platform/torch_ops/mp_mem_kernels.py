@@ -1025,6 +1025,29 @@ def _transfer_per_layer_hnd(
                     v_t.index_copy_(0, eff_idx, v_blocks)
 
 
+def _kt_v_views(regions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """K and V views over K-transposed (block, head) regions.
+
+    vLLM's CPU attention (``is_k_transposed``) stores each (block, head) region
+    of ``[NB, NH, BS, 2 * HS]`` as K transposed (``[HS, BS]``) then V
+    (``[BS, HS]``). Reading or writing through these views converts between
+    that packing and token rows.
+
+    Args:
+        regions: Contiguous ``[n, NH, BS, 2 * HS]`` blocks in that packing.
+
+    Returns:
+        ``(k, v)``, each ``[n, NH, BS, HS]`` token rows, as views of
+        ``regions``.
+    """
+    n, nh, bs, cs = regions.shape
+    hs = cs // 2
+    halves = regions.view(n, nh, 2, hs * bs)
+    k = halves[:, :, 0].unflatten(-1, (hs, bs)).transpose(-1, -2)
+    v = halves[:, :, 1].unflatten(-1, (bs, hs))
+    return k, v
+
+
 def _transfer_per_layer_fused(
     layer_tensors: list[torch.Tensor],
     object_tensors: list[torch.Tensor],
@@ -1056,6 +1079,9 @@ def _transfer_per_layer_fused(
         for layer in layer_tensors
     ]
     is_hnd = format_spec.is_hnd
+    # K-transposed regions (vLLM CPU) are converted to and from token rows
+    # rather than copied whole, so chunks hold [K | V] rows like every engine's.
+    is_k_transposed = format_spec.is_k_transposed
     first = layers[0]
     if is_hnd:
         _nb0, nh0, _bs0, hs0 = first.shape
@@ -1092,10 +1118,16 @@ def _transfer_per_layer_fused(
             )
             for layer_idx, layer in enumerate(layers):
                 selected = layer.index_select(0, eff_idx)
+                dst = chunk_gpu[layer_idx].view(n_valid, block_size, nh0, hs0)
+                if is_k_transposed:
+                    k, v = _kt_v_views(selected)
+                    dst[..., : hs0 // 2].copy_(k.permute(0, 2, 1, 3))
+                    dst[..., hs0 // 2 :].copy_(v.permute(0, 2, 1, 3))
+                    continue
                 if is_hnd:
                     # [n, NH, BS, 2*HS] -> tokens-major [n, BS, NH, 2*HS]
                     selected = selected.permute(0, 2, 1, 3)
-                chunk_gpu[layer_idx].view(n_valid, block_size, nh0, hs0).copy_(selected)
+                dst.copy_(selected)
             obj_view[:, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
         else:
             chunk_gpu = obj_view[:, offset_in_object:token_end].to(
@@ -1103,6 +1135,22 @@ def _transfer_per_layer_fused(
             )
             for layer_idx, layer in enumerate(layers):
                 blocks = chunk_gpu[layer_idx].reshape(n_valid, block_size, nh0, hs0)
+                if is_k_transposed:
+                    # Build the packed regions in a new buffer: on CPU
+                    # chunk_gpu is the chunk itself, which must stay rows.
+                    regions = torch.empty(
+                        n_valid,
+                        nh0,
+                        block_size,
+                        hs0,
+                        dtype=layer.dtype,
+                        device=target_device,
+                    )
+                    k, v = _kt_v_views(regions)
+                    k.copy_(blocks[..., : hs0 // 2].permute(0, 2, 1, 3))
+                    v.copy_(blocks[..., hs0 // 2 :].permute(0, 2, 1, 3))
+                    layer.index_copy_(0, eff_idx, regions)
+                    continue
                 if is_hnd:
                     blocks = blocks.permute(0, 2, 1, 3)
                 layer.index_copy_(0, eff_idx, blocks)

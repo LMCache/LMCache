@@ -71,6 +71,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     is_per_request_state_group,
     is_scratch_group,
     is_windowed_group,
+    non_attention_layer_names,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
@@ -2439,7 +2440,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config = getattr(self, "_kv_cache_config", None)
         # Must precede both group-info creation and transfer registration so
         # they see the same edited views.
-        layout_hints = vllm_layout_hints(self._vllm_config)
+        layout_hints = vllm_layout_hints(
+            self._vllm_config,
+            kv_caches,
+            non_attention_layers=non_attention_layer_names(kv_cache_config, kv_caches),
+        )
         kv_caches = apply_kv_cache_group_edits(
             kv_cache_config, kv_caches, layout_hints=layout_hints
         )

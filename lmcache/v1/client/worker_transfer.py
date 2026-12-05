@@ -31,7 +31,10 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
 )
-from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.group_view import (
+    EngineGroupInfo,
+    non_attention_layer_indices,
+)
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
@@ -1018,6 +1021,7 @@ class EngineDrivenTransferContext(TransferContext):
                 [group.layer_indices for group in engine_group_infos],
                 engine_type,
                 layout_hints=layout_hints,
+                non_attention_layers=non_attention_layer_indices(engine_group_infos),
             )
             # The manager rejects a chunk/window that is not a whole multiple
             # of some group's block size, so no divisibility checks here.

@@ -23,6 +23,7 @@ HS: head size
 CS: content size (per-head content width; 2 * head size when K/V are fused)
 TWO: 2
 ONE: 1
+KT_V: per (block, head), K transposed ([HS, BS]) then V ([BS, HS])
 
 _ means a dimension within the same tensor
 _X_ means a dimension across a list
@@ -161,6 +162,18 @@ enum class EngineKVFormat : int {
   strides are those of NL_X_NB_TWO_NH_BS_HS one axis short.
   */
   NL_X_NB_TWO_NH_ONE_BS_HS = 19,
+
+  /*
+  used by:
+  - vLLM CPU attention (ISA vec / vec16), declared by the engine with the
+    head_packing = "kt_v" layout hint
+  physical shape per layer: [num_blocks, num_heads, block_size, content_size],
+  registered like NL_X_NB_NH_BS_CS. But each (block, head) region holds K
+  transposed ([head_size, block_size]) then V ([block_size, head_size]), not
+  block_size rows of [K | V]. Only the CPU torch transfer path converts it;
+  the device transfer kernels do not support it.
+  */
+  NL_X_NB_NH_KT_V = 20,
 };
 
 // __host__ __device__ under CUDA/HIP so the kernels can call these; the guard
@@ -277,6 +290,11 @@ LMC_KV_FORMAT_HD constexpr FormatFacts format_facts(EngineKVFormat f) {
     case EngineKVFormat::NL_X_NB_TWO_NH_ONE_BS_HS:
       facts.is_layer_list = true;
       facts.is_hnd = true;
+      break;
+    case EngineKVFormat::NL_X_NB_NH_KT_V:
+      facts.is_layer_list = true;
+      facts.is_hnd = true;
+      facts.is_fused_packed = true;
       break;
     default:
       unsupported_engine_kv_format();

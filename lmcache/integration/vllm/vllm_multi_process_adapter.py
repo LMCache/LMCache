@@ -52,6 +52,7 @@ from lmcache.v1.common.group_view import (
     EngineGroupInfo,
     expand_engine_block_ids,
     is_kv_writer,
+    non_attention_layer_indices,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
@@ -1619,7 +1620,8 @@ class LMCacheMPWorkerAdapter:
                 layer names and the values are the corresponding tensors.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
             layout_hints: Engine layout hints forwarded to the server; built
-                here from the ambient vLLM config when not provided.
+                here from the ambient vLLM config and ``kv_caches`` when not
+                provided.
 
         Raises:
             ConnectionError: if the server does not respond within
@@ -1642,9 +1644,16 @@ class LMCacheMPWorkerAdapter:
         self.kv_caches = kv_caches
         self.engine_group_infos = list(engine_group_infos)
         # Reused when heartbeat recovery re-registers.
-        self._layout_hints = (
-            layout_hints if layout_hints is not None else vllm_layout_hints()
-        )
+        if layout_hints is None:
+            names = list(kv_caches)
+            layout_hints = vllm_layout_hints(
+                kv_caches=kv_caches,
+                non_attention_layers={
+                    names[idx]
+                    for idx in non_attention_layer_indices(engine_group_infos)
+                },
+            )
+        self._layout_hints = layout_hints
         self._send_register_kv_caches_request(kv_caches)
 
     def start_heartbeat(self) -> None:
