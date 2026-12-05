@@ -3,7 +3,7 @@
 as one native plan (host-memory objects only) or one batch at a time."""
 
 # Standard
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 # Third Party
 import torch
@@ -20,9 +20,9 @@ from lmcache.v1.mp_observability.event_bus import (
     get_event_bus,
     is_observability_enabled,
 )
-from lmcache.v1.multiprocess.object_group_transfer.engines import (
-    TransferEngine,
-    stage,
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    StagingBuffer,
+    StepTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
@@ -246,6 +246,7 @@ def _launch_batch_kernels(
     batch_len: int,
     skip_tokens_in_chunk: int,
     direction: "lmcache_native.TransferDirection",
+    staging: StagingBuffer,
 ) -> None:
     """Launch the block kernel for one staged batch, once per kernel group.
 
@@ -257,6 +258,7 @@ def _launch_batch_kernels(
         batch_len: Chunks in the batch; chunk ``i`` is in staging slot ``i``.
         skip_tokens_in_chunk: Leading tokens of the batch not written.
         direction: H2D (retrieve) or D2H (store).
+        staging: Where the batch is staged.
     """
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
@@ -299,7 +301,7 @@ def _launch_batch_kernels(
             kernel_group_id
         )
         tmp_gpu_buffers_batched = [
-            cache_context.get_temp_kernel_group_buffer(i, kernel_group_id).data_ptr()
+            staging.get_temp_kernel_group_buffer(i, kernel_group_id).data_ptr()
             for i in range(batch_len)
         ]
         device_ops.multi_layer_block_kv_transfer(
@@ -315,6 +317,42 @@ def _launch_batch_kernels(
         )
 
 
+def _batch_step(
+    cache_context: BaseCacheContext,
+    block_ids_gpu: list[torch.Tensor],
+    object_group_id: int,
+    start_object_idx: int,
+    batch_len: int,
+    skip_tokens_in_chunk: int,
+    first: int,
+    memory_objs: Sequence[MemoryObj],
+    direction: "lmcache_native.TransferDirection",
+) -> StepTransfer:
+    """Return the step of one batch: chunks first to batch_len."""
+
+    def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
+        return [
+            staging.get_temp_object_group_buffer(chunk_idx, object_group_id)
+            for chunk_idx in range(first, batch_len)
+        ]
+
+    def launch_kernels(staging: StagingBuffer, block_ids: list[torch.Tensor]) -> None:
+        _launch_batch_kernels(
+            cache_context,
+            block_ids,
+            object_group_id,
+            start_object_idx,
+            batch_len,
+            skip_tokens_in_chunk,
+            direction,
+            staging,
+        )
+
+    return StepTransfer(
+        memory_objs, block_ids_gpu, staging_regions, launch_kernels, direction
+    )
+
+
 def run_staged_loop(
     cache_context: BaseCacheContext,
     block_ids_gpu: list[torch.Tensor],
@@ -324,7 +362,7 @@ def run_staged_loop(
     skip_first_n_tokens: int,
     direction: "lmcache_native.TransferDirection",
     *,
-    engine: TransferEngine,
+    run_step: Callable[[StepTransfer], None],
     chunk_range: tuple[int, int] | None = None,
 ) -> None:
     """Stage and transfer chunks one batch at a time, with any engine.
@@ -338,7 +376,7 @@ def run_staged_loop(
         batch_size: Chunks per batch.
         skip_first_n_tokens: Leading tokens not written.
         direction: H2D (retrieve) or D2H (store).
-        engine: The engine of every object in the range.
+        run_step: Runs one batch's step with the engine of the range.
         chunk_range: ``[start, end)`` chunks to move; None means all.
 
     Raises:
@@ -391,23 +429,17 @@ def run_staged_loop(
         # writes, so they are not staged.
         first = skip_tokens_in_chunk // lmcache_chunk_size if is_h2d else 0
         staged_objs = memory_object_batch[first:]
-        staged_buffers = [
-            cache_context.get_temp_object_group_buffer(chunk_idx, object_group_id)
-            for chunk_idx in range(first, batch_len)
-        ]
 
-        if is_h2d:
-            stage(engine, staged_objs, staged_buffers, direction)
-
-        _launch_batch_kernels(
-            cache_context,
-            block_ids_gpu,
-            object_group_id,
-            start_object_idx,
-            batch_len,
-            skip_tokens_in_chunk,
-            direction,
+        run_step(
+            _batch_step(
+                cache_context,
+                block_ids_gpu,
+                object_group_id,
+                start_object_idx,
+                batch_len,
+                skip_tokens_in_chunk,
+                first,
+                staged_objs,
+                direction,
+            )
         )
-
-        if not is_h2d:
-            stage(engine, staged_objs, staged_buffers, direction)
