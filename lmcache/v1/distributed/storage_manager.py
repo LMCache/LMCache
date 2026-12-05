@@ -868,19 +868,20 @@ class StorageManager:
         """Assemble one capacity entry per memory compartment.
 
         Returns:
-            L1 per backing medium, then one entry per L2 adapter.
+            L1 per backing medium and ownership scope, then one entry per L2 adapter.
         """
-        per_backend: dict[L1BackendType, int] = defaultdict(int)
+        l1_capacities: dict[tuple[L1BackendType, bool], int] = defaultdict(int)
         for manager in self._l1_managers:
-            per_backend[manager.backend_type] += manager.get_capacity_bytes()
+            shared = get_shared_devdax_config(manager.config) is not None
+            l1_capacities[manager.backend_type, shared] += manager.get_capacity_bytes()
         capacities = [
             ModuleMemoryCapacity(
                 tier=Tier.L1,
                 backend=backend.value,
                 capacity_bytes=configured,
-                shared=False,
+                shared=shared,
             )
-            for backend, configured in per_backend.items()
+            for (backend, shared), configured in l1_capacities.items()
         ]
         for _adapter_id, desc, adapter in self._snapshot_adapters():
             try:

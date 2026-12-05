@@ -29,7 +29,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   these names are not part of the contract.
 - `get_capacity_bytes()` is one number per manager: the boot-configured size
   for DRAM and GDS, the live ACTIVE-arena sum for Device-DAX. `StorageManager`
-  sums it per `backend_type` for capacity reporting.
+  sums it per `backend_type` for local status. Fleet declarations also
+  distinguish private and shared capacity of the same medium.
 - `get_l1_memory_desc()` is typed `L1MemoryDesc | None`: `GdsL1Manager`
   returns `None` (slab offsets, no host buffer). A `DevDaxL1Manager` with
   arenas added at runtime returns the *primary* arena only and logs a

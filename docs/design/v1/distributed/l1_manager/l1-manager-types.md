@@ -25,9 +25,9 @@ spilling into a DAX arena inside one manager) is gone: configure a `DRAM` and
 a `DEVDAX` manager and let the write policy place keys. A `dax` L2 adapter
 on the Device-DAX L1's device range is a configuration error
 (`validate_storage_manager_config`), not an overflow hint. `StorageManager`
-sums managers of one medium into one capacity compartment
-(`l1_capacity_bytes_by_backend` in `/status`, `SM_CAPACITY_CHANGED`), so the
-coordinator's `(tier, backend)` key is unchanged.
+sums a server's managers by medium in `/status` (`l1_capacity_bytes_by_backend`).
+Its `SM_CAPACITY_CHANGED` declaration groups them by medium and the existing
+`shared` flag so that private arenas and fleet-owned capacity stay distinct.
 
 ## Why a base class plus subclasses
 

@@ -113,4 +113,8 @@ the ``shared`` section reports ``state`` and ``disabled_reason``. Every
 attached server reports the region's capacity, in ``/status`` and in the
 ``lmcache_mp_l1_*`` gauges, so do not sum it across servers. The orchestrator
 owns placements in this region. Fleet cache events and the per-server CPU KV
-event stream report placements of private L1 copies.
+event stream report placements of private L1 copies. The coordinator's
+``GET /instances/usage`` lists the declared shared capacity once in
+``shared_modules`` and private Device-DAX capacity on each instance. Fleet
+reporting identifies one shared pool per backend type. Consult the memory
+orchestrator for the region's occupied bytes.

@@ -658,6 +658,13 @@ class TestDurableComponent:
             ModuleMemoryCapacity(Tier.L2, "s3", 0, True),
         )
 
+    def test_restore_keeps_both_devdax_capacities(self) -> None:
+        registry = ServerConfigRegistry()
+        modules = [("l1", "devdax", 8 * GIB, False), ("l1", "devdax", 64 * GIB, True)]
+        snapshot = {"declarations": [("mp-1", 5, 3, modules)]}
+        registry.restore(snapshot)
+        assert registry.capture() == snapshot
+
     def test_restore_keeps_the_stamp_so_a_straggler_cannot_win(self) -> None:
         # Without the stamp a restored registry starts from scratch and
         # accepts a report from before the capture, regressing the topology
