@@ -22,14 +22,20 @@ The generic path keeps the existing calls:
 
 ```python
 paged_ptrs = context.get_kernel_group_kv_pointers(group_idx)
-staging_ptrs = [context.get_temp_kernel_group_buffer(i, group_idx).data_ptr()]
-device_ops.multi_layer_block_kv_transfer(paged_ptrs, staging_ptrs, ...)
+staging = [context.get_temp_kernel_group_buffer(i, group_idx)]
+device_ops.multi_layer_block_kv_transfer(paged_ptrs, staging, ...)
 ```
 
 `MUSACacheContext` returns the same packed `int64` pointer tensor shape used by
 the current pointer path. `construct_musa_tensor_from_data_pointer()` rebuilds
 a non-owning Tensor view from a process-local pointer and explicit shape,
 stride, dtype, device, and storage-offset metadata.
+
+Staging chunks arrive as the context's own staging tensors, not as
+addresses: an address does not say which device holds it, and the torch
+kernel then treats device memory as host memory (LMCache/LMCache#7189).
+`MusaDeviceOps` uses them as they are; a `list[int]` of staging addresses is
+still rebuilt into views on the MUSA device.
 
 The supported layouts are:
 

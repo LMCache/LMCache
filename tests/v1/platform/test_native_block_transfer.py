@@ -163,6 +163,43 @@ def test_tensor_operands_lower_to_kernel_launches(
         assert launch.direction == direction
 
 
+@pytest.mark.parametrize("direction", [D2H, H2D])
+def test_staging_chunks_with_an_address_table_reach_the_kernel_as_addresses(
+    direction: lmcache_native.TransferDirection,
+) -> None:
+    """A cache context's address table and staging tensors go to the kernel
+    in one launch: the table and block ids untouched, the chunks lowered."""
+    max_chunks_per_launch = 4
+    num_blocks = max_chunks_per_launch * _BLOCKS_PER_CHUNK
+    kernel = _RecordingKernel()
+    _, fmt, desc = _paged_kv(num_blocks=num_blocks)
+    address_table = torch.tensor([0x7000, 0x8000], dtype=torch.int64)
+    buffer = torch.zeros(max_chunks_per_launch, 2, 2, _CHUNK_TOKENS, 16)
+    chunks = list(buffer.unbind(0))
+    block_ids = torch.arange(num_blocks)
+
+    transfer_with_address_kernel(
+        kernel,
+        address_table,
+        chunks,
+        block_ids,
+        CPU,
+        direction,
+        desc,
+        _CHUNK_TOKENS,
+        fmt,
+        3,
+        max_chunks_per_launch,
+    )
+
+    (launch,) = kernel.launches
+    assert launch.paged is address_table
+    assert launch.chunks == [chunk.data_ptr() for chunk in chunks]
+    assert launch.block_ids is block_ids
+    assert launch.skip == 3
+    assert launch.direction == direction
+
+
 def test_skip_spanning_launches_carries_into_later_launches() -> None:
     """A skip past the first launch's blocks continues into the next launch."""
     kernel = _RecordingKernel()

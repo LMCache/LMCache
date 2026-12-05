@@ -57,6 +57,19 @@ def _paged_pointer_table(
     return torch.from_numpy(as_int64).to(device=device)
 
 
+def _is_address_table(paged_buffer_ptrs_tensor: torch.Tensor | list) -> bool:
+    """Whether the paged operand is already the kernel's address table.
+
+    A cache context precomputes one as a 1-D int64/uint64 tensor of
+    per-layer base addresses; engine KV tensors are floating point.
+    """
+    return (
+        isinstance(paged_buffer_ptrs_tensor, torch.Tensor)
+        and paged_buffer_ptrs_tensor.ndim == 1
+        and paged_buffer_ptrs_tensor.dtype in (torch.int64, torch.uint64)
+    )
+
+
 def _stage_unpinned_host_chunks(
     chunks: list[torch.Tensor], is_d2h: bool
 ) -> tuple[list[torch.Tensor], bool]:
@@ -145,12 +158,13 @@ def transfer_with_address_kernel(
 ) -> None:
     """Serve :meth:`DeviceOps.multi_layer_block_kv_transfer` on an address kernel.
 
-    Operands follow :meth:`DeviceOps.multi_layer_block_kv_transfer`. Tensor
-    operands are lowered to the kernel's address form in launches of at most
-    ``max_chunks_per_launch`` chunks. Chunks that forced staging or pinning
-    synchronize ``device`` before returning; pinned and device-resident
-    chunks keep the asynchronous path. The legacy address form is forwarded
-    to the kernel unchanged.
+    Operands follow :meth:`DeviceOps.multi_layer_block_kv_transfer`. Engine
+    KV tensors and their chunks are lowered to the kernel's address form in
+    launches of at most ``max_chunks_per_launch`` chunks. Chunks that forced
+    staging or pinning synchronize ``device`` before returning; pinned
+    chunks keep the asynchronous path. With a paged address table, the
+    chunks (staging tensors or addresses) reach the kernel in one launch,
+    as addresses.
 
     Args:
         kernel: The compiled ``multi_layer_block_kv_transfer``; the
@@ -158,12 +172,16 @@ def transfer_with_address_kernel(
         max_chunks_per_launch: Chunks one kernel launch can address; each
             backend passes its own limit.
     """
-    if not all(isinstance(chunk, torch.Tensor) for chunk in lmcache_objects_ptrs):
-        # LMCache-driven callers still pass addresses they batched
-        # themselves; forward them untouched until #4465 step 3.10.
+    if _is_address_table(paged_buffer_ptrs_tensor):
+        # LMCache-driven callers pass their cache context's address table
+        # and staging chunks they batched themselves, so only the chunks
+        # are lowered and the launch is forwarded whole.
         kernel(
             paged_buffer_ptrs_tensor,
-            lmcache_objects_ptrs,
+            [
+                chunk.data_ptr() if isinstance(chunk, torch.Tensor) else chunk
+                for chunk in lmcache_objects_ptrs
+            ],
             block_ids,
             device,
             direction,
