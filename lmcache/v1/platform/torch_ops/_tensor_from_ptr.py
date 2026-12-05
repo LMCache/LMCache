@@ -3,6 +3,7 @@
 # Standard
 from typing import Optional
 import ctypes
+import ctypes.util
 
 # Third Party
 # Third party
@@ -17,6 +18,23 @@ __all__ = [
 # Cached copy library for lmcache_memcpy_async (lazy-initialized)
 _copy_lib_NOT_LOADED = object()
 _copy_lib: Optional[ctypes.CDLL] = _copy_lib_NOT_LOADED  # type: ignore
+_CUDA_MEMORY_TYPE_DEVICE = 2
+
+
+class _CudaPointerAttributes(ctypes.Structure):
+    """Leading fields of ``cudaPointerAttributes`` (CUDA >= 11.0).
+
+    The trailing padding keeps the buffer large enough for runtimes whose
+    struct carries additional fields after the four that are read here.
+    """
+
+    _fields_ = [
+        ("memory_type", ctypes.c_int),
+        ("device", ctypes.c_int),
+        ("device_pointer", ctypes.c_void_p),
+        ("host_pointer", ctypes.c_void_p),
+        ("_padding", ctypes.c_uint8 * 64),
+    ]
 
 
 def _get_copy_lib() -> Optional[ctypes.CDLL]:
@@ -26,8 +44,8 @@ def _get_copy_lib() -> Optional[ctypes.CDLL]:
         # Try to load GPU runtime libraries in priority order: CUDA first, then ROCm
         # TODO: ROCm path to be validated on real device
         for name, fallback in [
-            ("cudart", "libcudart.so"),  # NVIDIA CUDA Runtime
-            ("amdhip64", "libamdhip64.so"),  # AMD ROCm HIP Runtime
+            ("cudart", "libcudart.so"),
+            ("amdhip64", "libamdhip64.so"),
         ]:
             try:
                 path = ctypes.util.find_library(name)
@@ -42,6 +60,36 @@ def _get_copy_lib() -> Optional[ctypes.CDLL]:
             # All GPU libraries failed to load, fall back to CPU
             _copy_lib = None
     return _copy_lib
+
+
+def _device_of_ptr(ptr: int) -> torch.device:
+    """Return the device a raw pointer actually lives on.
+
+    Args:
+        ptr: Raw memory pointer as int.
+
+    Returns:
+        The CUDA device ordinal for device storage, or CPU for host storage
+        and when the CUDA runtime or pointer query is unavailable.
+    """
+    lib = _get_copy_lib()
+    query = getattr(lib, "cudaPointerGetAttributes", None) if lib else None
+    if query is None:
+        return torch.device("cpu")
+    query.restype = ctypes.c_int
+    query.argtypes = [ctypes.POINTER(_CudaPointerAttributes), ctypes.c_void_p]
+    attributes = _CudaPointerAttributes()
+    err = query(ctypes.byref(attributes), ctypes.c_void_p(ptr))
+    if err != 0:
+        # Plain host allocations report an error on older runtimes. Clear it
+        # so an unrelated cudaGetLastError() does not pick up this failure.
+        clear_error = getattr(lib, "cudaGetLastError", None)
+        if clear_error is not None:
+            clear_error()
+        return torch.device("cpu")
+    if attributes.memory_type == _CUDA_MEMORY_TYPE_DEVICE:
+        return torch.device("cuda", attributes.device)
+    return torch.device("cpu")
 
 
 def _tensor_from_ptr(
