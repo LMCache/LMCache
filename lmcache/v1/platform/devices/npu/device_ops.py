@@ -11,7 +11,7 @@ would reconstruct pointer-mode staging buffers as CPU tensors and silently
 transfer in the wrong address space.
 
 Host allocation initializes the NPU runtime on demand before calling the
-native allocator, without changing the caller's selected device.
+ACL Host allocator, without changing the caller's selected device.
 """
 
 # Future
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable
+from functools import cached_property
 from typing import ClassVar
 import ctypes
 import math
@@ -33,10 +34,17 @@ from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.device_ops_helper import (
     transfer_with_address_kernel,
 )
+from lmcache.v1.platform.devices.npu.acl_runtime import (
+    HostAllocation,
+    check_acl_status,
+    load_host_allocation,
+)
 import lmcache.lmcache_native as lmcache_native
 
 #: Chunks per kernel launch, matching the CUDA kernel's limit.
 MAX_CHUNKS_PER_LAUNCH = 4
+
+_MAX_HOST_ADDRESS = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
 
 
 def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
@@ -151,28 +159,30 @@ class NpuDeviceOps(DeviceOps):
             max_chunks_per_launch=MAX_CHUNKS_PER_LAUNCH,
         )
 
-        def alloc_pinned_ptr(size: int, flags: int) -> int:
-            """Initialize NPU runtime on demand, then allocate ACL Host bytes.
+    @cached_property
+    def _host_allocation(self) -> HostAllocation:
+        """Keep the selected ACL allocation/free pair together for this backend."""
+        return load_host_allocation()
 
-            L1 allocation can precede transfer-channel initialization. Preserve
-            the caller's device selection and let PyTorch initialize runtime.
+    def alloc_pinned_ptr(self, size: int, flags: int = 0) -> int:
+        """Allocate unmapped ACL Host bytes. Ascend ignores the generic flags."""
+        if size <= 0:
+            raise ValueError("alloc_pinned_ptr requires a positive size")
+        if size > ctypes.c_size_t(-1).value:
+            raise OverflowError("allocation size exceeds size_t")
+        torch.npu.init()  # type: ignore[attr-defined]
+        ptr, code = self._host_allocation.malloc_host(size)
+        check_acl_status(code, f"aclrtMallocHost(size={size})")
+        if not ptr:
+            raise RuntimeError(f"aclrtMallocHost(size={size}) returned a null pointer")
+        return int(ptr)
 
-            Args:
-                size: Nonzero allocation size in bytes.
-                flags: Passed unchanged to the native allocator, which ignores it.
-
-            Returns:
-                Host address owned by the caller. Keep runtime alive until all
-                users and communication registrations finish and it is freed.
-
-            Raises:
-                ValueError: The allocation size is zero.
-                RuntimeError: NPU initialization or native allocation fails.
-            """
-            torch.npu.init()  # type: ignore[attr-defined]
-            return native.alloc_pinned_ptr(size, flags)
-
-        self.alloc_pinned_ptr = alloc_pinned_ptr  # type: ignore[assignment,method-assign]
+    def free_pinned_ptr(self, ptr: int) -> None:
+        """Free an original ACL Host pointer after communication registrations end."""
+        if not 0 <= ptr <= _MAX_HOST_ADDRESS:
+            raise ValueError("Host pointer is outside the native address range")
+        code = self._host_allocation.free_host(ptr)
+        check_acl_status(code, f"aclrtFreeHost(ptr={ptr:#x})")
 
     def record_completion_on_stream(
         self,

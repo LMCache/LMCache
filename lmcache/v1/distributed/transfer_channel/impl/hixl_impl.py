@@ -608,7 +608,7 @@ class HixlTransferChannelContext(TransferChannelContext):
             )
 
             # First Party
-            from lmcache.v1.platform.devices.npu.acl_context import (
+            from lmcache.v1.platform.devices.npu.acl_runtime import (
                 prepare_acl_context,
                 use_acl_context,
             )

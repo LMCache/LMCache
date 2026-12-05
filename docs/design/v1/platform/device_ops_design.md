@@ -23,7 +23,7 @@ what it accelerates and inherits the torch baseline for everything else.
 |---------|-----------|----------|
 | Compiled CUDA ops | `PYBIND11_MODULE(cuda_ops)` — CUDA/HIP native kernels loaded only by `CudaDeviceOps` | `csrc/cuda/pybind.cpp` |
 | Compiled SYCL ops | `PYBIND11_MODULE(xpu_ops)` — 12 ops + 2 enums (+`GPUKVFormat`); **24 ops fall back to torch** | `csrc/sycl/pybind_sycl.cpp` |
-| Compiled Ascend ops | `PYBIND11_MODULE(npu_ops)` — MP block-transfer host layer, stream recorders and pinned allocation, loaded only by `NpuDeviceOps`; takes the plan types `lmcache_native` registers instead of defining copies | `csrc/ascend/pybind.cpp` |
+| Compiled Ascend ops | `PYBIND11_MODULE(npu_ops)` — MP block-transfer host layer, stream recorders and NUMA pinned allocation, loaded only by `NpuDeviceOps`; takes the plan types `lmcache_native` registers instead of defining copies | `csrc/ascend/pybind.cpp` |
 | Torch/CPU reference | `torch_ops.py` — 36 ops (migrated from former `python_ops_fallback.py`) | `lmcache/v1/platform/torch_ops.py` |
 | Shared types | `lmcache_native` owns `TransferDirection`, `EngineKVFormat`, `PageBufferShapeDesc`, `StagingCopy`, `LaunchVar`, `BatchStep`, `KernelGroupSpec`; `ops_types.py` re-exports them and adds `set_shape_desc_dtype` fallback glue | `csrc/lmcache_native/pybind.cpp`, `lmcache/v1/common/ops_types.py` |
 | MUSA ops | Python override: 1 native op, rest inherited | `lmcache/v1/platform/devices/musa/device_ops.py` |
@@ -60,15 +60,12 @@ The one-line base methods are intentional boilerplate: they keep the contract
 visible to type-checkers and IDEs, and `bind_native` shadows them at instance
 level when a native op exists.
 
-NPU Host allocation needs runtime initialization before the native call, even
-when L1 is allocated before a transfer channel is created. `NpuDeviceOps`
-therefore installs its allocation wrapper **after** `bind_native`, without
-changing the caller's selected device. It forwards `size` and `flags` unchanged
-and propagates initialization and native allocation errors. The in-tree
-Ascend extension allocates pure ACL Host memory; the communication backend
-owns its registration. No initialization is performed merely by binding the ops.
+L1 allocation can precede transfer-channel setup. `NpuDeviceOps.alloc_pinned_ptr`
+calls `torch.npu.init()` on demand and allocates ACL Host memory through the
+allocation/free pair selected by `acl_runtime.py`. The communication backend
+owns its registration.
 
-The NPU platform also provides `acl_context.py` for borrowed thread-context
+The NPU platform uses the same module for borrowed thread-context
 scopes. It lazily loads CANN's official `acl` Python package, checks return
 codes and preserves the calling thread's context without owning it. The
 scope and its tests live in LMCache and have no HIXL binding dependency.
@@ -326,13 +323,7 @@ class NpuDeviceOps(DeviceOps):
             import lmcache.npu_ops as native
         except ImportError as exc:
             raise ImportError("NPU MP ops require the in-tree lmcache.npu_ops ...") from exc
-        self.bind_native(native)   # recorders, memcpy, pinned alloc, block transfer
-
-        def alloc_pinned_ptr(size: int, flags: int) -> int:
-            torch.npu.init()
-            return native.alloc_pinned_ptr(size, flags)
-
-        self.alloc_pinned_ptr = alloc_pinned_ptr
+        self.bind_native(native)   # recorders, memcpy, NUMA allocation, block transfer
 ```
 
 > A missing extension is fatal, unlike CUDA and XPU: the torch baseline
@@ -511,7 +502,7 @@ and build as the private `lmcache.cuda_ops` extension. Device-agnostic callers
 use the resolved `lmcache.device_ops` object instead of a compiled module name.
 
 Ascend keeps the same layout with `csrc/ascend/`, but only the MP core lives
-there: the block-transfer host layer, the stream recorders, pinned allocation
+there: the block-transfer host layer, the stream recorders, NUMA pinned allocation
 and the Ascend C block-transfer kernel (its contract is
 `docs/design/v1/platform/devices/npu/block_transfer_contract.md`). The
 HCCL bindings and additional plugin patches stay in LMCache-Ascend. The

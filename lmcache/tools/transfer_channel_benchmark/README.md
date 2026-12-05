@@ -36,8 +36,8 @@ Run via the module or the `lmcache` CLI. Start the server first.
 ### HIXL on Ascend
 
 The HIXL backend uses CANN's official `hixl` and `acl` Python packages.
-Build LMCache with Ascend support (`BUILD_WITH_ASCEND=1`) to provide
-the ACL Host allocator in `lmcache.npu_ops`.
+The NPU backend allocates ACL Host memory through CANN's `acl.rt` or
+`libascendcl` (build LMCache with `BUILD_WITH_ASCEND=1` for MP transfer kernels).
 Use the regular benchmark entry point on both server and client with
 `--transfer-channel-type hixl --shm-name ""`, and omit `--use-lazy`.
 

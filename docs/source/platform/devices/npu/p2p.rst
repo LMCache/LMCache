@@ -19,8 +19,8 @@ Prerequisites
 On every participating node:
 
 * **LMCache with Ascend native ops:** Build LMCache with
-  ``BUILD_WITH_ASCEND=1`` so ``lmcache.npu_ops.alloc_pinned_ptr`` allocates
-  pure ``aclrtMallocHost`` memory.
+  ``BUILD_WITH_ASCEND=1`` for the MP transfer kernels. The NPU backend allocates
+  the non-lazy L1 pool with ACL Host memory when using the L1 settings below.
 * **CANN & HDK:** For native HIXL, install CANN 9.2.0 or later (with the
   official ``hixl`` and ``acl`` Python packages loaded via the CANN
   environment script) and HDK 25.5 or later (required for ``LocalCommRes``

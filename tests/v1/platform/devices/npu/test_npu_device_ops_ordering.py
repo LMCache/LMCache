@@ -175,17 +175,19 @@ def test_host_allocation_initializes_runtime_on_demand(
     def initialize() -> None:
         calls.append(("init",))
 
-    def allocate(size: int, flags: int) -> int:
-        calls.append(("allocate", size, flags))
-        return 0x1000
+    def allocate(size: int) -> tuple[int, int]:
+        calls.append(("allocate", size))
+        return 0x1000, 0
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(init=initialize), raising=False)
-    _install_fake_npu_ops(monkeypatch, alloc_pinned_ptr=allocate)
+    _install_fake_npu_ops(monkeypatch)
+    rt = SimpleNamespace(malloc_host=allocate, free_host=Mock())
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
     ops = NpuDeviceOps()
     ops.ensure_native()
     assert calls == []
     assert ops.alloc_pinned_ptr(512 * 1024 * 1024, 7) == 0x1000
-    assert calls == [("init",), ("allocate", 512 * 1024 * 1024, 7)]
+    assert calls == [("init",), ("allocate", 512 * 1024 * 1024)]
 
 
 def test_runtime_initialization_failure_prevents_allocation(
@@ -196,7 +198,9 @@ def test_runtime_initialization_failure_prevents_allocation(
     initialize = Mock(side_effect=error)
     allocate = Mock(return_value=0x1000)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(init=initialize), raising=False)
-    _install_fake_npu_ops(monkeypatch, alloc_pinned_ptr=allocate)
+    _install_fake_npu_ops(monkeypatch)
+    rt = SimpleNamespace(malloc_host=allocate, free_host=Mock())
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
     ops = NpuDeviceOps()
     ops.ensure_native()
     with pytest.raises(RuntimeError) as caught:
