@@ -147,9 +147,21 @@ after the handler returned, so the handler returns a
 `finish` completes it. With only on-stream steps `finish` runs before the
 handler returns and the `Deferred` is already completed. Only a handler with
 client affinity may return a `Deferred` (registering another raises
-`TypeError`); while it is pending the pool holds the client's later
-handlers (see [request_transport.md](transport/request_transport.md)), so
-none of them can queue kernels or reuse the staging slots ahead of it.
+`TypeError`). The client's later handlers do not wait for it (see
+[request_transport.md](transport/request_transport.md)): the next retrieve
+can start reading while this one's kernels are still pending. So a context
+that reports late must accept a flush for the next retrieve before it
+reports, and must not use the cache context's staging slots after its
+flush returned.
+
+**Which stream a retrieve completes on.** `DMAContext.kernel_stream` is
+where a context queues a retrieve's kernels: the cache context's stream for
+on-stream contexts, a stream of its own for `NicDmaContext`. The next
+retrieve's handler queues a wait for its own producer event on the cache
+context's stream, so late kernels there would wait for the engine's next
+step. `finish` records the completion event on the retrieve's kernel stream
+(`RetrieveDMAContexts.kernel_stream`), then makes the cache context's stream
+wait for that event before the read-lock release and `MP_RETRIEVE_END`.
 
 A retrieve is always answered, and its read locks released once:
 
@@ -261,9 +273,10 @@ flowchart TD
 - **Partial work.** When a later run raises, the earlier runs are already
   queued. The handler marks the retrieve failed, so the blocks are not used.
 - **One thread per context.** The handlers' client affinity makes one thread
-  drive a context's stream and staging slots; the engines rely on it. A
-  retrieve that returned a pending `Deferred` keeps that: the client's later
-  handlers wait for it.
+  drive a context's stream and staging slots; the engines rely on it. The
+  late work of a retrieve that returned a pending `Deferred` also runs on
+  that thread, between handlers, but the client's later handlers do not
+  wait for it.
 
 ### NIC DMA
 
@@ -278,27 +291,43 @@ sequenceDiagram
     participant W as affinity worker
     participant N as watcher thread
     participant P as peer
-    W->>W: run_step: keep the step, copy its block ids
-    W->>P: flush: read_many per peer, wave 1 into half A
-    W->>P: wave 2 into half B
+    W->>W: retrieve 1: keep its steps, copy their block ids
+    W->>W: flush: record start event on the cache stream, queue the steps
+    W->>P: wave 1 (retrieve 1) into free slots, read_many per peer
     Note over W: handler returns a pending Deferred
+    W->>W: retrieve 2: keep, flush, queue
+    W->>P: wave 2 (retrieve 2) into other free slots
+    W->>W: retrieves 3, 4: slots full, steps wait in the queue
     N-->>W: wave 1 landed
-    W->>W: queue wave 1 kernels, record event
-    N-->>W: event complete: half A is free
-    W->>P: wave 3 into half A
-    N-->>W: last wave landed
-    W->>W: queue its kernels, on_done(True)
+    W->>W: NIC stream waits for retrieve 1's start event, queue its kernels, on_done(True)
+    N-->>W: wave 1 kernels finished: its slots are free
+    W->>P: wave 3 (retrieves 3 and 4) in one read_many per peer
 ```
 
-- **Slots.** Two halves of `max(2 * max_batch_size, 512 MiB / chunk bytes)`
-  slots, registered when the engine registers its KV cache. A wave fills one
-  half; a half is reused once the event after its kernels completes.
+- **Slots.** `max(2 * max_batch_size, 512 MiB / chunk bytes)` slots,
+  registered when the engine registers its KV cache. Flushed steps of every
+  retrieve wait in one queue. Whenever slots are free, a wave takes steps
+  from the queue's head, each into the first consecutive free slots it fits,
+  at most half the slots per wave, so two waves of a large retrieve still
+  overlap. Small retrieves start reading at once while slots are free, and
+  share a wave and a `read_many` per peer once the slots are full. A step's
+  slots are reused once the event after its wave's kernels completes.
+- **Streams.** The kernels go on the context's own stream. At its flush a
+  retrieve records an event on the cache context's stream (after its block
+  id copy, its producer-event wait and its on-stream steps); the NIC stream
+  waits for that event before the retrieve's first kernels, or before it
+  reports if none ran (a failed read, an abort). A retrieve reports when its
+  last kernels are queued; the completion event is then recorded on the NIC
+  stream.
 - **Threads.** A watcher thread polls reads, leases and events; the kernels
   are queued on the affinity worker. No stream waits on a host-written value.
-- **Failure.** A failed read, or a lease that ends mid-read, reports False.
-  A half is reused only after its read stopped.
-- **Close** waits for reads and kernels, then deregisters. Store is not
-  supported.
+- **Failure.** Once a wave's reads settled, a failed read, or one whose lease
+  ended mid-read, fails the retrieves it read for; the other retrieves of the
+  wave go on. A failed retrieve's later steps are dropped. Slots are reused
+  only after their read stopped. If the queue's head does not fit and every
+  wave in flight holds such a read, the head's retrieve fails at once.
+- **Close** fails the queued retrieves, waits for reads and kernels in
+  flight, then deregisters. Store is not supported.
 
 ## Problem
 
