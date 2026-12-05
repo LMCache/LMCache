@@ -22,8 +22,8 @@ class StorePolicy(ABC):
     def select_l1_deletions(self, keys, adapter) -> list[ObjectKey]: ...
 ```
 
-- **`l1_managers`** is every L1 manager of the storage manager, in
-  write-placement order. A policy that needs L1 state (memory usage, memory
+- **`l1_managers`** receives every L1 manager in write-placement order. A
+  policy that needs L1 state (memory usage, memory
   tags, configuration) picks the manager it cares about from this list. The
   list is the same for every policy instance; a policy must not assume it only
   contains the L1 of the store controller that owns it.
@@ -51,6 +51,21 @@ Select one with `--l2-store-policy`. A new policy is a module in
 `storage_controllers/` that calls `register_store_policy(name, cls)` at
 import time; the package imports every module in the directory, so no
 existing file changes.
+
+## External store and prefetch selection
+
+An installed package can expose a policy class through the standard MP CLI.
+The store and prefetch factories resolve registered names first. An explicit
+`package.module:Class` selection imports a concrete subclass and calls its
+no-argument constructor. An external store policy receives no L1 manager
+handles. An external prefetch policy provides both load and retention
+callbacks. The existing controllers retain ownership of buffers, transfers
+and locks.
+
+Import and constructor errors fail startup. Rollback closes initialized storage
+resources and stops the EventBus and GC monitor. Usage telemetry records
+external selections without exposing the package and class names. See the
+[server CLI reference](../../../../source/cli/server.rst) for an example.
 
 ## `P2PStorePolicy`
 
