@@ -23,8 +23,10 @@ import torch
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
+    DEFAULT_BLKIO_DRIVER,
     DEFAULT_IOURING_QUEUE_DEPTH,
     IoUringBlockIOConfig,
+    LibblkioBlockIOConfig,
     PlacementId,
     PosixBlockIOConfig,
     RawBlockIO,
@@ -114,6 +116,7 @@ class RawBlockCoreConfig:
     io_engine: str = "posix"
     iouring_queue_depth: int = DEFAULT_IOURING_QUEUE_DEPTH
     use_uring_cmd: bool = False
+    blkio_driver: str = DEFAULT_BLKIO_DRIVER
     meta_checkpoint_placement_id: PlacementId = None
     fdp_slot_affinity_enabled: bool = False
 
@@ -308,7 +311,8 @@ class RawBlockCore:
                 the target engine.
 
         Returns:
-            A ``PosixBlockIOConfig`` for ``io_engine='posix'`` or an
+            A ``PosixBlockIOConfig`` for ``io_engine='posix'``, a
+            ``LibblkioBlockIOConfig`` for ``io_engine='libblkio'``, or an
             ``IoUringBlockIOConfig`` otherwise.
         """
         if self.io_engine == "posix":
@@ -317,6 +321,14 @@ class RawBlockCore:
                 block_align=self.block_align,
                 io_engine=self.io_engine,
                 use_odirect=self.use_odirect,
+            )
+        if self.io_engine == "libblkio":
+            return LibblkioBlockIOConfig(
+                device_path=self.device_path,
+                block_align=self.block_align,
+                io_engine=self.io_engine,
+                use_odirect=self.use_odirect,
+                blkio_driver=config.blkio_driver,
             )
         return IoUringBlockIOConfig(
             device_path=self.device_path,

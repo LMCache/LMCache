@@ -17,6 +17,9 @@ checkpointing, recovery, and MP task orchestration all live in Python.
 - `posix` (default): synchronous Linux `pread` / `pwrite`.
 - `io_uring`: direct Rust io_uring syscall path using the existing worker,
   batch, and `wait_iouring` machinery.
+- `libblkio` (requires `blkio` cargo feature): delegates I/O to
+  [libblkio](https://gitlab.com/libblkio/libblkio), which manages its own
+  `io_uring` instance internally.
 
 `use_iouring=True` remains accepted for backward compatibility. If `io_engine`
 is explicitly set, it wins over the legacy flag.
@@ -106,6 +109,161 @@ No fixed numbers are included here because results are host/device/workload depe
 ## Limitations
 
 - Linux only (`pread` / `pwrite`, O_DIRECT semantics).
+- O_DIRECT requires aligned offset, size, and user buffer address.
+- io_uring backend requires Linux kernel 5.1+.
+
+## libblkio I/O Engine
+
+The crate can optionally link against
+[libblkio](https://gitlab.com/libblkio/libblkio) to provide a
+`libblkio` I/O engine for `RawBlockDevice`.  libblkio manages its own
+`io_uring` instance internally, so the Python-side io_uring worker thread
+is not used.
+
+### When to use which engine
+
+| Engine | Best for |
+|--------|----------|
+| `posix` (default) | Simple synchronous I/O; widest compatibility |
+| `io_uring` | High-throughput NVMe I/O; full io_uring batching and fixed-buffer support via the Rust worker thread |
+| `libblkio` | Environments that already depend on libblkio (e.g. NIXL integration); single-queue synchronous I/O via the libblkio `io_uring` driver |
+
+### Prerequisites
+
+Install `libblkio` development headers:
+
+```bash
+# Ubuntu/Debian
+sudo apt-get install libblkio-dev
+
+# Verify
+pkg-config --exists blkio && echo "libblkio found"
+```
+
+### Building with the `blkio` feature
+
+```bash
+cd rust/raw_block
+pip install maturin
+maturin develop --release --features blkio
+```
+
+Without `--features blkio`, only `posix` and `io_uring` engines are
+available; `io_engine="libblkio"` will raise `ValueError`.
+
+### Cargo feature flag
+
+```toml
+[features]
+default = []
+blkio = []          # links against libblkio via pkg-config
+```
+
+`build.rs` uses `pkg-config` to locate libblkio when the `blkio`
+feature is active.  If pkg-config is not available, it falls back to
+`-lblkio` in the system library path.
+
+### Usage
+
+```python
+from lmcache_rust_raw_block_io import RawBlockDevice
+
+dev = RawBlockDevice(
+    "/dev/nvme0n1",
+    writable=True,
+    use_odirect=True,
+    alignment=4096,
+    io_engine="libblkio",
+)
+print(dev.size_bytes())
+
+data = bytearray(4096)
+dev.pwrite_from_buffer(offset=0, data=data, payload_len=100, total_len=4096)
+
+out = bytearray(4096)
+dev.pread_into(offset=0, out=out, payload_len=100, total_len=4096)
+
+dev.close()
+```
+
+When `io_engine="libblkio"`, `RawBlockDevice` supports the same
+synchronous methods (`pwrite_from_buffer`, `pread_into`, `size_bytes`,
+`close`) but does **not** support the async io_uring batch methods
+(`batched_write`, `batched_read`, `wait_iouring`, `register_fixed_buffers`).
+
+An optional `blkio_driver` parameter selects the libblkio driver (default:
+`"io_uring"`).
+
+### Selecting the engine from the MP `raw_block` adapter
+
+Set `io_engine` (and optionally `blkio_driver`) in the adapter JSON:
+
+```bash
+--l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "io_engine": "libblkio", "blkio_driver": "io_uring", "use_odirect": true}'
+```
+
+On the Python side this maps to `LibblkioBlockIOConfig` / `LibblkioBlockIO`
+in `lmcache/v1/distributed/l2_adapters/raw_block/io_engine.py`. User docs:
+`docs/source/mp/l2_storage/raw_block_libblkio.rst`.
+
+### Testing
+
+```bash
+# Config plumbing, device smoke, and RawBlockCore tests (temp file)
+pytest -xvs tests/v1/distributed/l2_adapters/raw_block/test_libblkio.py
+
+# Also run O_DIRECT tests on a real block device or loopback
+sudo LMCACHE_BLKIO_TEST_DEVICE=/dev/loop0 \
+    python -m pytest -xvs tests/v1/distributed/l2_adapters/raw_block/test_libblkio.py
+```
+
+| Test group | Coverage |
+|-----------|---------|
+| Module-level `test_*` | `blkio_driver` plumbing (fake device; runs without the `blkio` feature) |
+| `TestBlkioBlockDeviceSmoke` | Open/close, roundtrip, padding, errors, concurrent threads |
+| `TestBlkioRawBlockCore` | `RawBlockCore` put/load, missing key, checkpoint recovery |
+| `TestBlkioBlockDeviceODirect` | O_DIRECT roundtrip, large buffer, padding, multi-offset |
+| `TestBlkioRawBlockCoreODirect` | `RawBlockCore` put/load with O_DIRECT |
+| `TestBlkioBenchmark*` | Read/write throughput (pytest-benchmark) |
+
+## io_uring Dependencies
+
+The io_uring backend requires specific kernel configuration and versions:
+
+### Kernel Version
+
+- **Minimum version**: Linux kernel 5.1+
+- **Recommended version**: Linux kernel 5.19+ for full feature support
+
+### Kernel Configuration
+
+The following kernel configuration options must be enabled:
+
+```
+CONFIG_IO_URING=y
+```
+
+To check if io_uring is enabled on your system:
+
+```bash
+# Check kernel config
+grep -i uring /boot/config-$(uname -r)
+
+# Or check the presence of io_uring setup function in kernel's symbol table
+grep io_uring_setup /proc/kallsyms
+```
+
+### Rust io-uring Crate
+
+- **Crate version**: `io-uring = "0.7"`
+- **Source**: [io-uring crate on crates.io](https://crates.io/crates/io-uring)
+
+The crate provides safe Rust bindings to the Linux io_uring API and is included in the project's `Cargo.toml`:
+
+```toml
+[dependencies]
+io-uring = "0.7"
+```
 - `alignment` and `block_align` must be powers of two, such as 4096.
 - O_DIRECT requires aligned offsets and I/O lengths. `batched_write` rejects
   requests whose offset or `total_len` is not a multiple of the configured
