@@ -17,8 +17,9 @@ import torch
 
 # First Party
 from lmcache.v1.common.custom_types import EngineType
-from lmcache.v1.common.kv_format import detect_format, extract_kv_cache_shapes
+from lmcache.v1.common.kv_format import detect_format, extract_kv_cache_shapes, get_spec
 from lmcache.v1.common.kv_format.detectors import vllm as vllm_detector
+from lmcache.v1.common.kv_format.types import LayoutHints
 import lmcache.lmcache_native as lmcache_native
 
 NB, NL, BS, NH, HS = 7, 5, 3, 2, 4
@@ -39,7 +40,7 @@ def test_vllm_cross_layer():
 
 
 def test_vllm_flash_attn_hnd():
-    kv = [_t(2, NB, BS, NH, HS) for _ in range(NL)]
+    kv = [_t(2, NB, NH, BS, HS) for _ in range(NL)]
     fmt_hnd, _ = detect_format(kv, EngineType.VLLM, {"kv_layout": "HND"})
     assert fmt_hnd == F.NL_X_TWO_NB_NH_BS_HS
 
@@ -152,17 +153,22 @@ def test_extract_kv_cache_shapes_mixed_nested():
     assert extract_kv_cache_shapes(kv) == {(NB, BS, NH, HS), (NB, BS, HS)}
 
 
-def test_vllm_mla_tuple_unequal_widths():
+@pytest.mark.parametrize("hint", [{"kv_layout": "NHD"}, {"kv_layout": "HND"}])
+def test_vllm_mla_tuple_unequal_widths(hint: LayoutHints) -> None:
+    """Recognize MLA planes even with a heads-first engine hint."""
     # vLLM-Ascend MLA: per-layer (latent, rope) planes, single latent head,
     # mutually unequal widths -> the flat summed-width MLA tuple format.
     if not hasattr(F, "NL_X_NP_X_NB_BS_ONE_HS"):
         pytest.skip("extension lacks NL_X_NP_X_NB_BS_ONE_HS")
     kv = [(_t(NB, BS, 1, HS * 8), _t(NB, BS, 1, HS)) for _ in range(NL)]
-    fmt, out = detect_format(kv, EngineType.VLLM, {"kv_layout": "NHD"})
+    fmt, out = detect_format(kv, EngineType.VLLM, hint)
     assert fmt == F.NL_X_NP_X_NB_BS_ONE_HS
     # Contiguous-view recovery may normalize tuples to lists; storage must be
     # shared with the input planes.
-    assert [p.data_ptr() for p in out[0]] == [p.data_ptr() for p in kv[0]]
+    assert isinstance(out, list) and isinstance(out[0], list)
+    for plane, original in zip(out[0], kv[0], strict=True):
+        assert isinstance(plane, torch.Tensor)
+        assert plane.data_ptr() == original.data_ptr()
 
 
 def test_vllm_dsa_tuple_three_planes():
@@ -201,3 +207,26 @@ def test_vllm_tuple_equal_widths_stays_kv_pair():
     kv = [(_t(NB, BS, 1, HS), _t(NB, BS, 1, HS)) for _ in range(NL)]
     fmt, _ = detect_format(kv, EngineType.VLLM, {"kv_layout": "NHD"})
     assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
+
+
+@pytest.mark.parametrize("hint", [{"kv_layout": "NHD"}, {}])
+def test_vllm_kv_pair_token_and_head_axes(hint: LayoutHints) -> None:
+    """Read tokens before heads for NHD and default per-layer K/V pairs."""
+    kv = [(_t(NB, BS, NH, HS), _t(NB, BS, NH, HS)) for _ in range(NL)]
+    fmt, out = detect_format(kv, EngineType.VLLM, hint)
+    assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
+    spec = get_spec(out, fmt)
+    assert spec.block_size() == BS
+    assert spec.num_heads() == NH
+
+
+def test_vllm_blnhc_kv_pair_token_and_head_axes() -> None:
+    """Read tokens before heads for K/V pairs from a block-major pool."""
+    keys = _t(NB, NL, BS, NH, HS).unbind(1)
+    values = _t(NB, NL, BS, NH, HS).unbind(1)
+    kv = list(zip(keys, values, strict=True))
+    fmt, out = detect_format(kv, EngineType.VLLM, {"kv_layout": "BLNHC"})
+    assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
+    spec = get_spec(out, fmt)
+    assert spec.block_size() == BS
+    assert spec.num_heads() == NH
