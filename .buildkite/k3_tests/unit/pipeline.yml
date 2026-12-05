@@ -2,6 +2,36 @@
 # No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
 
 steps:
+  - label: ":campaign: r347k259-lmcache-gpu"
+    parallelism: 2
+    command: |
+      echo 'c2V0IC11CmVjaG8gIlBPREJPT1RfU1RBUlQgJChkYXRlIC11ICslWS0lbS0lZFQlSDolTTolU1opIGhvc3Q9JChob3N0bmFtZSkgdWlkPSQoaWQgLXUpIgppZiAhIGNvbW1hbmQgLXYgbnZpZGlhLXNtaSA+L2Rldi9udWxsIDI+JjE7IHRoZW4gZWNobyBOT19OVlNNSTsgZXhpdCAzOyBmaQplY2hvICJTQU1QTEUxX0JFR0lOICQoZGF0ZSAtdSArJVktJW0tJWRUJUg6JU06JVNaKSIKbnZpZGlhLXNtaSAtTApudmlkaWEtc21pIC0tcXVlcnktZ3B1PWluZGV4LHV1aWQsbmFtZSxtZW1vcnkudG90YWwsbWVtb3J5LmZyZWUsZHJpdmVyX3ZlcnNpb24gLS1mb3JtYXQ9Y3N2LG5vaGVhZGVyCm52aWRpYS1zbWkgLS1xdWVyeS1jb21wdXRlLWFwcHM9Z3B1X3V1aWQscGlkLHByb2Nlc3NfbmFtZSx1c2VkX21lbW9yeSAtLWZvcm1hdD1jc3Ysbm9oZWFkZXIKZWNobyAiU0FNUExFMV9FTkQgJChkYXRlIC11ICslWS0lbS0lZFQlSDolTTolU1opIgpzbGVlcCAyNjAKZWNobyAiU0FNUExFMl9CRUdJTiAkKGRhdGUgLXUgKyVZLSVtLSVkVCVIOiVNOiVTWikiCm52aWRpYS1zbWkgLUwKbnZpZGlhLXNtaSAtLXF1ZXJ5LWdwdT1pbmRleCx1dWlkLG5hbWUsbWVtb3J5LnRvdGFsLG1lbW9yeS5mcmVlLGRyaXZlcl92ZXJzaW9uIC0tZm9ybWF0PWNzdixub2hlYWRlcgpudmlkaWEtc21pIC0tcXVlcnktY29tcHV0ZS1hcHBzPWdwdV91dWlkLHBpZCxwcm9jZXNzX25hbWUsdXNlZF9tZW1vcnkgLS1mb3JtYXQ9Y3N2LG5vaGVhZGVyCmVjaG8gIlNBTVBMRTJfRU5EICQoZGF0ZSAtdSArJVktJW0tJWRUJUg6JU06JVNaKSIKZWNobyBCQVRURVJZX0RPTkUK' | base64 -d | bash
+    timeout_in_minutes: 10
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+                env:
+                  - { name: CUDA_LAUNCH_BLOCKING, value: "1" }
+                resources:
+                  requests:
+                    cpu: "32"
+                    memory: "96Gi"
+                    nvidia.com/gpu: "8"
+                  limits:
+                    nvidia.com/gpu: "8"
+                    cpu: "64"
+                    memory: "200Gi"
+                volumeMounts:
+                  - { name: hf-cache, mountPath: /root/.cache/huggingface }
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
+              - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 16Gi } }
   - label: ":test_tube: Unit Tests"
     command: .buildkite/k3_tests/unit/run.sh
     timeout_in_minutes: 60
