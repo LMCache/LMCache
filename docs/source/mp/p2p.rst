@@ -134,6 +134,8 @@ selected per server with ``--p2p-transfer-engine``.
    * - ``mooncake_te``
      - Uses Mooncake Transfer Engine for P2P transfers. It uses TCP by default
        and can use RDMA when configured through environment variables.
+   * - ``hixl``
+     - Host-to-host transfers over Ascend device RoCE using the HIXL bindings.
 
 Mooncake Transfer Engine
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -153,6 +155,21 @@ when starting each server. For example:
 
 Replace ``mlx5_0`` with the RDMA device available on the node. Both variables
 must be set for RDMA; when they are omitted, Mooncake Transfer Engine uses TCP.
+
+For Ascend device RoCE, use ``MC_TE_PROTOCOL=ascend`` and the configuration in
+:doc:`/platform/devices/npu/p2p` instead of this host-RDMA example.
+
+HIXL on Ascend
+~~~~~~~~~~~~~~
+
+Select the native Ascend HIXL backend with ``--p2p-transfer-engine hixl`` (requires
+CANN 9.2.0 or later with the official ``hixl`` and ``acl`` Python packages, and
+LMCache built with ``BUILD_WITH_ASCEND=1``). Set ``LMCACHE_HIXL_ENGINE_ID`` to a
+unique, reachable ``IP:port`` distinct from ``--p2p-advertise-url``, and use
+ordinary non-lazy ACL Host L1 memory (``--no-l1-use-lazy --shm-name ""``).
+
+See :doc:`/platform/devices/npu/p2p` for Ascend prerequisites, full environment
+variables, transfer benchmarks, and deployment commands.
 
 Running a multi-node deployment
 -------------------------------
