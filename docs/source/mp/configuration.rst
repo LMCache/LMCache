@@ -258,7 +258,11 @@ Source: ``lmcache/v1/multiprocess/config.py``
        PP, so a PP or DCP source would be read as TP and give **wrong KV**. A
        source engine registered on this server is checked (it must report the
        same KV head count and the object layout, so the same dtype and head
-       size); one on another server is not. Ignored, with a
+       size); one on another server is not. A source object counts only
+       when it is in this server's host memory (DRAM or Device-DAX L1): with
+       ``--gds-l1-path`` set, or for objects a peer owns or borrowed from
+       shared CXL memory, a lookup finds no cross-TP hit and the engine
+       recomputes. Ignored, with a
        warning, on a backend without a native strided host-to-device copy.
    * - ``--kv-load-policy``
      - ``DEFAULT``

@@ -506,6 +506,13 @@ Unit level:
   prefetches at once pulls A objects over P2P for chunks D already holds
   as B.
 
+- **Sources outside local host memory.** A GDS, peer-owned or CXL-borrow
+  source gives no cross-TP hit today (see the cut before `merge`). Possible
+  directions, not designed: for GDS, read the whole source object into a GPU
+  staging slot and pick the reader's heads there; for a peer's object, let
+  the NIC DMA engine (not implemented yet) fetch only the reader's row spans.
+  Revisit when a deployment needs either.
+
 ## Open questions
 
 1. Source TP discovery for generic hetero TP. The coordinator cannot answer it
