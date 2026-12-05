@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
+import logging
 import socket
 
 # Third Party
@@ -429,6 +430,183 @@ def test_close_client_retires_writes(clients):
     regrant = observer.reserve_write([write("close-busy")])[0]
     assert regrant.status is WriteStatus.WRITE_GRANTED
     assert regrant.handle.offset > busy.handle.offset
+
+
+def test_close_client_reply_loss_replays_recorded_reply(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state = RegionState(
+        REGION_ID,
+        CAPACITY,
+        ALIGN,
+        DEFAULT_LAYOUT_FINGERPRINT,
+        MODE,
+        MAX_BATCH,
+        region_epoch=1,
+        reset_required=False,
+    )
+    requests: list[pb2.Envelope] = []
+
+    class LosingCloseReplyServicer(OrchestratorServicer):
+        def CloseClient(
+            self, request: pb2.Envelope, context: grpc.ServicerContext
+        ) -> pb2.CloseClientReply:
+            """Drop the first CloseClient reply after unregistering succeeds."""
+            reply = super().CloseClient(request, context)
+            if request.client_id == "closer":
+                requests.append(request)
+                if len(requests) == 1:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "injected reply loss")
+            return reply
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        server = grpc.server(executor)
+        add_MemoryOrchestratorServicer_to_server(
+            LosingCloseReplyServicer(state), server
+        )
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        closer = MemoryOrchestratorClient(f"127.0.0.1:{port}", REGION_ID, "closer")
+        observer = MemoryOrchestratorClient(f"127.0.0.1:{port}", REGION_ID, "observer")
+        try:
+            register(closer)
+            register(observer)
+            committed = closer.reserve_write([write("close-retry-valid")])[0]
+            assert committed.token is not None
+            closer.finish_write([committed.token])
+            closer.reserve_read([ReadRequest(key("close-retry-valid"), 1)])
+            closer.reserve_write([write("close-retry-busy")])
+
+            caplog.clear()
+            with caplog.at_level(
+                logging.ERROR, logger="lmcache.v1.memory_orchestrator"
+            ):
+                result = closer.close()
+
+            assert result == CloseResult(aborted_writes=1, released_leases=1)
+            assert len(requests) == 2
+            assert requests[0].request_id == requests[1].request_id
+            assert not caplog.records
+            usage = observer.usage()
+            assert usage.clients == 1
+            assert usage.writing == 0
+            assert usage.read_leases == 0
+        finally:
+            closer.close()
+            observer.close()
+            server.stop(0).wait()
+
+
+def test_close_client_replay_validation_and_cache_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "lmcache.v1.memory_orchestrator.service._CLOSED_REPLY_CACHE_SIZE", 2
+    )
+    state = RegionState(
+        REGION_ID,
+        CAPACITY,
+        ALIGN,
+        DEFAULT_LAYOUT_FINGERPRINT,
+        MODE,
+        MAX_BATCH,
+        region_epoch=1,
+        reset_required=False,
+    )
+    servicer = OrchestratorServicer(state)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        server = grpc.server(executor)
+        add_MemoryOrchestratorServicer_to_server(servicer, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                stub = MemoryOrchestratorStub(channel)
+
+                def register_raw(client_id: str, inc: int) -> None:
+                    stub.RegisterClient(
+                        pb2.RegisterClientRequest(
+                            env=pb2.Envelope(
+                                region_id=REGION_ID,
+                                expected_region_epoch=1,
+                                client_id=client_id,
+                                client_incarnation=inc,
+                                request_id=1,
+                            ),
+                            layout_fingerprint=DEFAULT_LAYOUT_FINGERPRINT,
+                            mapped_bytes=CAPACITY,
+                            visibility_mode=MODE,
+                        ),
+                        timeout=5,
+                    )
+
+                register_raw("c1", 1)
+                close_env = pb2.Envelope(
+                    region_id=REGION_ID,
+                    expected_region_epoch=1,
+                    client_id="c1",
+                    client_incarnation=1,
+                    request_id=2,
+                )
+                first = stub.CloseClient(close_env, timeout=5)
+                assert stub.CloseClient(close_env, timeout=5) == first
+
+                # Same request_id with a different payload must be rejected.
+                altered = pb2.Envelope(
+                    region_id=REGION_ID,
+                    expected_region_epoch=2,
+                    client_id="c1",
+                    client_incarnation=1,
+                    request_id=2,
+                )
+                with pytest.raises(grpc.RpcError) as excinfo:
+                    stub.CloseClient(altered, timeout=5)
+                assert excinfo.value.code() is grpc.StatusCode.ALREADY_EXISTS
+
+                # Different request_id after close still fails with FAILED_PRECONDITION.
+                new_id = pb2.Envelope(
+                    region_id=REGION_ID,
+                    expected_region_epoch=1,
+                    client_id="c1",
+                    client_incarnation=1,
+                    request_id=3,
+                )
+                with pytest.raises(grpc.RpcError) as excinfo:
+                    stub.CloseClient(new_id, timeout=5)
+                assert excinfo.value.code() is grpc.StatusCode.FAILED_PRECONDITION
+
+                # Another RPC reusing CloseClient's request_id must not replay
+                # the recorded CloseClient reply.
+                with pytest.raises(grpc.RpcError) as excinfo:
+                    stub.DeletePublished(close_env, timeout=5)
+                assert excinfo.value.code() is grpc.StatusCode.FAILED_PRECONDITION
+
+                # Re-registering the same (client_id, incarnation) clears the cached
+                # close reply so a new CloseClient actually unregisters the client.
+                register_raw("c1", 1)
+                assert state.registered_clients() == 1
+                assert stub.CloseClient(close_env, timeout=5) == first
+                assert state.registered_clients() == 0
+
+                # Closing two more clients evicts c1 from the bounded cache (size 2).
+                for cid in ("c2", "c3"):
+                    register_raw(cid, 1)
+                    stub.CloseClient(
+                        pb2.Envelope(
+                            region_id=REGION_ID,
+                            expected_region_epoch=1,
+                            client_id=cid,
+                            client_incarnation=1,
+                            request_id=2,
+                        ),
+                        timeout=5,
+                    )
+                with pytest.raises(grpc.RpcError) as excinfo:
+                    stub.CloseClient(close_env, timeout=5)
+                assert excinfo.value.code() is grpc.StatusCode.FAILED_PRECONDITION
+        finally:
+            server.stop(0).wait()
 
 
 def test_new_incarnation_fences_the_previous_client(shared):
