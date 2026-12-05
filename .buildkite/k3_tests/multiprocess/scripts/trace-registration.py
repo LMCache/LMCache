@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CI-only wrapper for the fault_tolerance job's grpc.aio server."""
+
+# Standard
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from itertools import count
+from pathlib import Path
+from time import monotonic
+from typing import Iterator
+import faulthandler
+import os
+import re
+import select
+import subprocess
+import sys
+import threading
+
+THRESHOLD_SECONDS = 8
+REQUESTS = count(1)
+
+
+def run_diagnostic(command: list[str], timeout: int = 4) -> str:
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"{type(exc).__name__}: {exc}\n"
+    if result.returncode:
+        return f"exit={result.returncode}\n{result.stdout}"
+    return result.stdout
+
+
+def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
+    # The parent closes this pipe on RPC completion or exit. The separate
+    # process can still collect GPU data when the server is stuck with the GIL.
+    ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - monotonic()))
+    if ready:
+        return
+    print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
+    with prefix.with_suffix(".gpu.log").open("w", buffering=1) as output:
+        print(datetime.now(timezone.utc).isoformat(), file=output)
+        print(
+            run_diagnostic(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=uuid,name,pci.bus_id,driver_version,memory.used,"
+                    "memory.total,utilization.gpu,temperature.gpu",
+                    "--format=csv",
+                ]
+            ),
+            file=output,
+        )
+        print("NVIDIA kernel messages from the preceding minute:", file=output)
+        kernel_log = run_diagnostic(
+            ["dmesg", "--since", "1 minute ago", "--time-format", "iso"]
+        )
+        if kernel_log.startswith(
+            ("exit=", "FileNotFoundError", "TimeoutExpired", "PermissionError")
+        ):
+            print(kernel_log, file=output)
+        else:
+            matching = [
+                line
+                for line in kernel_log.splitlines()
+                if re.search(r"\b(?:NVRM|Xid|SXid)\b", line, re.IGNORECASE)
+            ]
+            print("\n".join(matching[-100:]) or "(none)", file=output)
+
+
+@contextmanager
+def trace_registration(
+    prefix: Path, seconds: float = THRESHOLD_SECONDS
+) -> Iterator[None]:
+    stack_path = prefix.with_suffix(".stack.log")
+    started = monotonic()
+    with stack_path.open("w") as stack_log:
+        watchdog = subprocess.Popen(
+            [
+                sys.executable,
+                __file__,
+                "--capture-gpu",
+                str(prefix),
+                str(started + seconds),
+            ],
+            stdin=subprocess.PIPE,
+        )
+        threading.Thread(target=watchdog.wait, daemon=True).start()
+        faulthandler.dump_traceback_later(seconds, repeat=True, file=stack_log)
+        try:
+            yield
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+            if watchdog.stdin is not None:
+                watchdog.stdin.close()
+            if stack_path.stat().st_size == 0:
+                stack_path.unlink()
+            elapsed = monotonic() - started
+            print(
+                f"REGISTRATION_PROBE {prefix.name} dispatch_seconds={elapsed:.3f}",
+                flush=True,
+            )
+
+
+def main() -> None:
+    if len(sys.argv) == 4 and sys.argv[1] == "--capture-gpu":
+        capture_gpu_after_deadline(Path(sys.argv[2]), float(sys.argv[3]))
+        return
+
+    # First Party
+    from lmcache.cli.main import main as lmcache_main
+    from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
+        GrpcAioMultiprocessServer,
+    )
+
+    dispatch = GrpcAioMultiprocessServer.dispatch
+    active = False
+
+    async def traced_dispatch(server, registered, request, context):
+        nonlocal active
+        # faulthandler has one timer per process. This workload has one vLLM
+        # worker. In case of overlap, monitor the oldest registration.
+        if registered.operation != "register_kv_cache" or active:
+            return await dispatch(server, registered, request, context)
+        active = True
+        prefix = Path(f"registration-probe-{os.getpid()}-{next(REQUESTS)}")
+        try:
+            with trace_registration(prefix):
+                return await dispatch(server, registered, request, context)
+        finally:
+            active = False
+
+    GrpcAioMultiprocessServer.dispatch = traced_dispatch  # type: ignore[method-assign]
+    print(
+        f"REGISTRATION_PROBE armed threshold={THRESHOLD_SECONDS}s pid={os.getpid()}",
+        flush=True,
+    )
+    lmcache_main()
+
+
+if __name__ == "__main__":
+    main()
