@@ -178,10 +178,11 @@ jobs:
 
             - name: Build Apple Silicon CPU-only wheel
               run: |
-                # setup-python's own build flags can otherwise override the
-                # deployment target for the native extensions.
-                export CFLAGS="-arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
-                export LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                # setup-python is a universal2 build. Override both its
+                # architectures and its native-extension deployment target.
+                export ARCHFLAGS="-arch arm64"
+                export CFLAGS="${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                export LDFLAGS="${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
                 NO_GPU_EXT=1 python -m build --wheel --no-isolation \
                   --skip-dependency-check
                 test -z "$(git status --porcelain)"
@@ -200,6 +201,10 @@ jobs:
                     exit 1
                   fi
                   binaries=("${wheel_contents}/lmcache/${mod}".*.so)
+                  if [[ "$(lipo -archs "${binaries[0]}")" != "arm64" ]]; then
+                    echo "::error::${mod} is not an arm64-only binary"
+                    exit 1
+                  fi
                   minos="$(otool -l "${binaries[0]}" | awk '/minos/ { print $2; exit }')"
                   if [[ "${minos}" != "${MACOSX_DEPLOYMENT_TARGET}" ]]; then
                     echo "::error::${mod} targets macOS ${minos}, expected ${MACOSX_DEPLOYMENT_TARGET}"
