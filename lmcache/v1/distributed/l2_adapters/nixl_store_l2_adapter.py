@@ -35,6 +35,7 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 )
 from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
     nixl_backend_memory_tags,
+    nixl_backend_params,
 )
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
@@ -1004,7 +1005,9 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
       backends (GDS, GDS_MT, POSIX, HF3FS), must include
       ``file_path``. May also include ``use_direct_io``
       (default ``"false"``) and other backend-specific
-      keys.
+      keys. ``HF3FS`` registers L1 with ``mem_config``
+      ``dram`` and rejects ``dram_zc`` (see
+      ``nixl_backend_params``).
     - pool_size: Number of storage descriptors to
       pre-allocate (must be > 0).
     """
@@ -1029,7 +1032,7 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
                     "backend %r" % backend
                 )
         self.backend = backend
-        self.backend_params = backend_params
+        self.backend_params = nixl_backend_params(backend, backend_params)
         self.pool_size = pool_size
 
     @classmethod

@@ -44,6 +44,7 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 )
 from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
     nixl_backend_memory_tags,
+    nixl_backend_params,
 )
 from lmcache.v1.distributed.l2_adapters.nixl_store_agents.dynamic_nixl_store_agent import (  # noqa: E501
     DynamicNixlStorageAgent,
@@ -639,6 +640,8 @@ class DynamicNixlStoreL2AdapterConfig(L2AdapterConfigBase):
     - backend: Nixl storage backend (GDS, GDS_MT, POSIX, HF3FS).
     - backend_params: Backend-specific parameters as a dict of string
       key-value pairs. Must include ``file_path`` and ``use_direct_io``.
+      ``HF3FS`` registers L1 with ``mem_config`` ``dram`` and rejects
+      ``dram_zc`` (see ``nixl_backend_params``).
     """
 
     def __init__(
@@ -651,7 +654,7 @@ class DynamicNixlStoreL2AdapterConfig(L2AdapterConfigBase):
                 "backend must be one of %s, got %r" % (_VALID_DYNAMIC_BACKENDS, backend)
             )
         self.backend = backend
-        self.backend_params = backend_params
+        self.backend_params = nixl_backend_params(backend, backend_params)
 
     @classmethod
     def from_dict(cls, d: dict) -> DynamicNixlStoreL2AdapterConfig:

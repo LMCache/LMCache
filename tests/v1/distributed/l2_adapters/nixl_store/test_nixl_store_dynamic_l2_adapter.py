@@ -98,6 +98,33 @@ def test_dynamic_nixl_storage_agent_is_abstract() -> None:
     assert not inspect.isabstract(FileDynamicNixlStorageAgent)
 
 
+@pytest.mark.parametrize("mem_config", [None, "auto", "dram"])
+def test_hf3fs_registers_l1_through_copy(mem_config: str | None) -> None:
+    """HF3FS registers L1 with mem_config dram, however the config is built."""
+    backend_params = {"file_path": "/tmp/nixl", "use_direct_io": "false"}
+    if mem_config is not None:
+        backend_params["mem_config"] = mem_config
+    config = DynamicNixlStoreL2AdapterConfig(
+        backend="HF3FS", backend_params=backend_params
+    )
+    assert config.backend_params["mem_config"] == "dram"
+
+
+def test_hf3fs_rejects_zero_copy_registration() -> None:
+    """HF3FS zero-copy registration is rejected when the config is parsed."""
+    with pytest.raises(ValueError, match="dram_zc"):
+        DynamicNixlStoreL2AdapterConfig.from_dict(
+            {
+                "backend": "HF3FS",
+                "backend_params": {
+                    "file_path": "/tmp/nixl",
+                    "use_direct_io": "false",
+                    "mem_config": "dram_zc",
+                },
+            }
+        )
+
+
 def test_file_agent_creates_directory_before_nixl_initialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
