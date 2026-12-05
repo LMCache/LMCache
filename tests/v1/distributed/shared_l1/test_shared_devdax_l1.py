@@ -41,7 +41,7 @@ from lmcache.v1.memory_orchestrator.api import (
 )
 from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
 from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import get_event_bus
+from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.platform import current_device_spec
 from tests.v1.distributed.shared_l1.utils import (
     CAPACITY,
@@ -302,7 +302,7 @@ def test_finish_write_and_reserve_read_reports_only_what_succeeded(
     manager = make_manager("owner")
     events: dict[EventType, dict] = {}
     monkeypatch.setattr(
-        get_event_bus(), "publish", lambda e: events.update({e.event_type: e.metadata})
+        EventBus, "publish", lambda _bus, e: events.update({e.event_type: e.metadata})
     )
     manager.reserve_write([key(1), key(2)], [False, False], LAYOUT)
     reserve_read = MemoryOrchestratorClient.reserve_read
