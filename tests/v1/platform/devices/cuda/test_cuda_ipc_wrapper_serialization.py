@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from multiprocessing import Queue
-from typing import Any
 import multiprocessing as mp
 
 # Third Party
@@ -10,10 +9,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.transport.zmq.codec import (
-    get_customized_decoder,
-    get_customized_encoder,
-)
+from tests.v1.platform.grpc_ipc import decode_wrappers, encode_wrappers
 
 
 def _get_cuda_ipc_wrapper():
@@ -29,20 +25,18 @@ def _get_cuda_ipc_wrapper():
     reason="requires available CUDA runtime",
 )
 def test_cudaipc_wrapper_serialization():
-    """Test custom encoder/decoder for single CudaIPCWrapper object."""
+    """A single CUDA IPC wrapper round-trips through gRPC."""
     CudaIPCWrapper = _get_cuda_ipc_wrapper()
-    encoder = get_customized_encoder(type=CudaIPCWrapper)
-    decoder = get_customized_decoder(type=CudaIPCWrapper)
 
     # Create a sample tensor
     original_tensor = torch.randn(3, 4, device=torch_device_type)
     wrapper = CudaIPCWrapper(original_tensor)
 
     # Encode the wrapper
-    encoded = encoder.encode(wrapper)
+    encoded = encode_wrappers([wrapper])
 
     # Decode the wrapper
-    decoded_wrapper = decoder.decode(encoded)
+    (decoded_wrapper,) = decode_wrappers(encoded)
     assert isinstance(decoded_wrapper, CudaIPCWrapper), (
         "Decoded object is not of type CudaIPCWrapper"
     )
@@ -57,7 +51,7 @@ def test_cudaipc_wrapper_serialization():
     reason="requires available CUDA runtime",
 )
 def test_cudaipc_wrapper_list_serialization():
-    """Test custom encoder/decoder for list of CudaIPCWrapper objects."""
+    """A list of CUDA IPC wrappers round-trips through gRPC."""
     CudaIPCWrapper = _get_cuda_ipc_wrapper()
     wrappers = []
     for _ in range(5):
@@ -65,14 +59,11 @@ def test_cudaipc_wrapper_list_serialization():
         wrapper = CudaIPCWrapper(tensor)
         wrappers.append(wrapper)
 
-    encoder = get_customized_encoder(type=list[CudaIPCWrapper])
-    decoder = get_customized_decoder(type=list[CudaIPCWrapper])
-
     # Encode the list of wrappers
-    encoded = encoder.encode(wrappers)
+    encoded = encode_wrappers(wrappers)
 
     # Decode the list of wrappers
-    decoded_wrappers = decoder.decode(encoded)
+    decoded_wrappers = decode_wrappers(encoded)
 
     assert len(decoded_wrappers) == len(wrappers), (
         "Decoded list length does not match original"
@@ -92,8 +83,7 @@ def _worker_process_deserialize_and_reconstruct(
     try:
         # Decode the list of wrappers
         torch_dev.init()
-        decoder = get_customized_decoder(type=list[Any])
-        decoded_wrappers = decoder.decode(encoded_data)
+        decoded_wrappers = decode_wrappers(encoded_data)
 
         # Convert each wrapper back to tensor and compute checksum
         checksums = []
@@ -151,8 +141,7 @@ def test_cudaipc_wrapper_multiprocess_serialization():
         test_data.append((expected_checksum, expected_shape))
 
     # Serialize the wrappers
-    encoder = get_customized_encoder(type=list[CudaIPCWrapper])
-    encoded_data = encoder.encode(wrappers)
+    encoded_data = encode_wrappers(wrappers)
 
     # Create a queue for results
     result_queue = ctx.Queue()
@@ -219,8 +208,8 @@ def _worker_reconstruct_offset_tensor(encoded_data: bytes, result_queue: Queue):
     try:
         CudaIPCWrapper = _get_cuda_ipc_wrapper()
         torch_dev.init()
-        decoder = get_customized_decoder(type=CudaIPCWrapper)
-        wrapper = decoder.decode(encoded_data)
+        (wrapper,) = decode_wrappers(encoded_data)
+        assert isinstance(wrapper, CudaIPCWrapper)
         tensor = wrapper.to_tensor()
         result_queue.put(
             (
@@ -270,8 +259,7 @@ def test_cudaipc_wrapper_nonzero_storage_offset():
     assert wrapper.shape == tuple(view.shape)
     assert wrapper.stride == tuple(view.stride())
 
-    encoder = get_customized_encoder(type=CudaIPCWrapper)
-    encoded = encoder.encode(wrapper)
+    encoded = encode_wrappers([wrapper])
 
     result_queue = ctx.Queue()
     process = ctx.Process(
