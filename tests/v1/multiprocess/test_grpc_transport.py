@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -20,9 +21,9 @@ import torch
 import zmq
 
 # First Party
-from lmcache.v1.client.transport.errors import (
-    MPRequestError,
-    MPServerUnavailableError,
+from lmcache.v1.client.kv_event_subscriber import (
+    KVEventStreamClosed,
+    MPKVEventSubscriber,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.transport.grpc_impl.client import (
@@ -41,6 +42,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.ext_server_module import ExtServerModuleRouter
 from lmcache.v1.multiprocess.modules.blend import BlendModule
@@ -72,6 +74,10 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
     validate_method_handler,
 )
 from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
+from lmcache.v1.transport.errors import (
+    MPRequestError,
+    MPServerUnavailableError,
+)
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc import proto_codec
 from lmcache.v1.transport.grpc.codecs import (
@@ -89,6 +95,7 @@ from lmcache.v1.transport.grpc.utils import (
     INITIAL_RECONNECT_BACKOFF_MS,
     MAX_RECONNECT_BACKOFF_MS,
 )
+from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -137,13 +144,12 @@ class _Calls:
     lookup: tuple[IPCCacheServerKey, int] | None = None
     allocation: tuple[int, str, list[BlockAllocationRecord]] | None = None
     clear_force: bool | None = None
-    chunk_negotiation: int | None = None
 
 
 @pytest.fixture(params=_GRPC_SERVER_MODES)
 def grpc_client(
     request: pytest.FixtureRequest,
-) -> Iterator[tuple[GrpcMultiprocessClient, _Calls]]:
+) -> Iterator[tuple[RequestClient, _Calls]]:
     calls = _Calls()
 
     class FakeModules:
@@ -192,21 +198,36 @@ def grpc_client(
             requires_client_affinity=True,
         )
         def prepare_retrieve(
-            self, key: IPCCacheServerKey, instance_id: int
+            self,
+            key: IPCCacheServerKey,
+            instance_id: int,
+            chunk_start: int = 0,
+            chunk_count: int = 0,
         ) -> PrepareRetrieveResponse:
             assert key.request_configs == {"blend": True}
             assert instance_id == 7
+            assert (chunk_start, chunk_count) == (2, 3)
             return PrepareRetrieveResponse(
                 success=True,
                 data=b"retrieved",
                 context={"slot": 3},
             )
 
+        @request_handler(
+            HandlerType.BLOCKING,
+            requires_client_affinity=True,
+        )
+        def commit_retrieve(
+            self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
+        ) -> bool:
+            return failed
+
         @request_handler()
         def register_kv_cache_engine_driven_context(
             self, payload: RegisterEngineDrivenContextPayload
         ) -> RegisterEngineDrivenContextResponse:
             assert payload.num_physical_slots == 32
+            assert payload.chunk_size == 32
             return RegisterEngineDrivenContextResponse("shared-memory", 4096)
 
         @request_handler(HandlerType.BLOCKING)
@@ -216,11 +237,6 @@ def grpc_client(
         @request_handler(HandlerType.BLOCKING)
         def clear(self, force: bool = False) -> None:
             calls.clear_force = force
-
-        @request_handler()
-        def negotiate_chunk_size(self, required_chunk_alignment: int) -> int:
-            calls.chunk_negotiation = required_chunk_alignment
-            return 640
 
         @request_handler(operation="noop")
         def debug(self) -> str:
@@ -271,9 +287,7 @@ def grpc_client(
     )
     server = build_grpc_request_server([modules], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         yield client, calls
     finally:
@@ -314,13 +328,6 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
         clear_codec.request_encoder((), {"force": True})
     ) == (True,)
 
-    negotiate_codec = registry.by_full_name[
-        "lmcache.mp.ManagementService.NegotiateChunkSize"
-    ]
-    assert negotiate_codec.operation == "negotiate_chunk_size"
-    assert negotiate_codec.payload_types == (int,)
-    assert negotiate_codec.response_type is int
-
     registration_codec = registry.by_full_name[
         "lmcache.mp.EngineDrivenService.RegisterKvCacheEngineDrivenContext"
     ]
@@ -335,6 +342,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
             "hidden_dim_size": 128,
             "dtype_str": "float16",
             "use_mla": False,
+            "chunk_size": 32,
             "num_physical_slots": 32,
         },
     )
@@ -348,6 +356,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
             hidden_dim_size=128,
             dtype_str="float16",
             use_mla=False,
+            chunk_size=32,
             num_physical_slots=32,
         ),
     )
@@ -381,7 +390,6 @@ import importlib.abc
 import sys
 
 banned = (
-    "lmcache.v1.client.transport.zmq_impl",
     "lmcache.v1.multiprocess.transport.zmq_impl",
 )
 
@@ -448,9 +456,9 @@ import sys
 
 banned = (
     "cachetools",
-    "lmcache.utils",
+    "lmcache.v1.distributed.utils",
     "lmcache.v1.transport.futures",
-    "lmcache.v1.multiprocess.transport.base",
+    "lmcache.v1.transport.request_client",
 )
 
 
@@ -487,7 +495,7 @@ def test_generated_protobuf_type_stubs_are_available() -> None:
 def test_client_channel_bounds_connect_timeout_and_reconnect_backoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The client channel uses the same reconnect bounds as the ZMQ client."""
+    """The client channel bounds connection timeouts and reconnect backoff."""
     captured: dict[str, Any] = {}
     insecure_channel = grpc.insecure_channel
 
@@ -679,8 +687,42 @@ def test_response_encoder_compiles_its_codec_once(
     assert len(compiled) == after_first
 
 
+def test_tcp_alias_preserves_caller_context() -> None:
+    """A ``tcp://`` endpoint reaches a gRPC server and leaves caller context open."""
+
+    class Health:
+        @request_handler()
+        def ping(self, instance_id: int | None) -> bool:
+            return instance_id is None
+
+    class CallerContext:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        def term(self) -> None:
+            self.closed = True
+
+    server = GrpcMultiprocessServer(
+        "grpc://127.0.0.1:0",
+        max_cpu_workers=1,
+        max_gpu_workers=1,
+        grpc_server_workers=1,
+    )
+    context = CallerContext()
+    with closing(server):
+        server.add_modules([Health()])
+        server.start()
+        url = f"tcp://127.0.0.1:{server.bound_port}"
+        with closing(RequestClientFactory.create(url, context=context)) as client:
+            assert client.ping(None).result(timeout=5) is True
+        assert not context.closed
+
+
 def test_generated_grpc_services_communicate_end_to_end(
-    grpc_client: tuple[GrpcMultiprocessClient, _Calls],
+    grpc_client: tuple[RequestClient, _Calls],
 ) -> None:
     client, calls = grpc_client
     key = IPCCacheServerKey(
@@ -714,11 +756,13 @@ def test_generated_grpc_services_communicate_end_to_end(
             "skipped": [[0, 1], [], [3]],
         }
     )
-    assert client.prepare_retrieve(key, 7).result(5) == PrepareRetrieveResponse(
+    assert client.prepare_retrieve(key, 7, 2, 3).result(5) == PrepareRetrieveResponse(
         success=True,
         data=b"retrieved",
         context={"slot": 3},
     )
+    assert client.commit_retrieve(key, 7, True).result(5) is True
+    assert client.commit_retrieve(key, 7).result(5) is False
     registration = client.register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=7,
@@ -729,6 +773,7 @@ def test_generated_grpc_services_communicate_end_to_end(
             hidden_dim_size=128,
             dtype_str="float16",
             use_mla=False,
+            chunk_size=32,
             num_physical_slots=32,
         )
     ).result(5)
@@ -738,8 +783,6 @@ def test_generated_grpc_services_communicate_end_to_end(
     assert calls.clear_force is False
     assert client.clear(force=True).result(5) is None
     assert calls.clear_force is True
-    assert client.negotiate_chunk_size(640).result(5) == 640
-    assert calls.chunk_negotiation == 640
     assert client.noop().result(5) == "ok"
 
     records = [BlockAllocationRecord("request", [4], [5, 6])]
@@ -754,7 +797,7 @@ def test_generated_grpc_services_communicate_end_to_end(
 
 
 def test_generated_grpc_server_module_call_round_trips(
-    grpc_client: tuple[GrpcMultiprocessClient, _Calls],
+    grpc_client: tuple[RequestClient, _Calls],
 ) -> None:
     client, _calls = grpc_client
 
@@ -773,8 +816,8 @@ def test_generated_grpc_server_module_call_round_trips(
 def test_call_fails_like_a_timeout_when_the_server_goes_away(
     grpc_server_mode: str,
 ) -> None:
-    """A call the server never answers because it went away fails with an
-    error that callers catching ``TimeoutError``, as they do for ZMQ, handle."""
+    """A call the server never answers because it went away fails with a
+    ``TimeoutError`` subclass so callers catching ``TimeoutError`` handle it."""
     entered = threading.Event()
     release = threading.Event()
 
@@ -910,6 +953,102 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
         server.close()
 
 
+@pytest.mark.parametrize(
+    "installed", [False, pytest.param(True, marks=requires_pygrpc_native)]
+)
+def test_auto_server_mode_follows_pygrpc_native(
+    monkeypatch: pytest.MonkeyPatch, installed: bool
+) -> None:
+    if not installed:
+        find_spec = grpc_server_builder.importlib.util.find_spec
+        monkeypatch.setattr(
+            grpc_server_builder.importlib.util,
+            "find_spec",
+            lambda name, *args: None if name == "pygrpc_native" else find_spec(name),
+        )
+    expected = (
+        grpc_server_builder.GrpcNativeMultiprocessServer
+        if installed
+        else grpc_server_builder.GrpcAioMultiprocessServer
+    )
+    config = MPServerConfig(transport="grpc", host="127.0.0.1", port=0)
+    assert config.grpc_server_mode == "auto"
+    worker = build_grpc_request_server([], config)
+    try:
+        p2p = build_grpc_request_server([], config, rpc_client=P2PClient)
+        try:
+            assert type(worker) is expected
+            assert type(p2p) is expected
+        finally:
+            p2p.close(wait=True)
+    finally:
+        worker.close(wait=True)
+
+
+@pytest.mark.parametrize("failure", ["read", "encode"])
+@pytest.mark.parametrize("grpc_server_mode", _GRPC_SERVER_MODES)
+def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
+    grpc_server_mode: str, failure: str
+) -> None:
+    subscriptions = 0
+
+    class Module:
+        @request_handler()
+        def subscribe_kv_events(
+            self, instance_id: int, model_name: str, cursor: int, max_events: int
+        ) -> MessagingStream[KVEventBatch]:
+            nonlocal subscriptions
+            subscriptions += 1
+            attempt = subscriptions
+            sent = False
+
+            def read(closed: threading.Event) -> KVEventBatch:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return KVEventBatch(True, attempt, attempt, False, [])
+                if attempt == 1:
+                    if failure == "encode":
+                        return cast(KVEventBatch, object())
+                    raise RuntimeError("event bus failed")
+                closed.wait()
+                raise StopIteration
+
+            return MessagingStream(read, lambda: None)
+
+    config = MPServerConfig(
+        transport="grpc",
+        host="127.0.0.1",
+        port=0,
+        grpc_server_mode=cast(Any, grpc_server_mode),
+    )
+    server = build_grpc_request_server([cast(Any, Module())], config)
+    server.start()
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    updates: list[KVEventBatch | KVEventStreamClosed] = []
+    resubscribed = threading.Event()
+
+    def on_update(subscriber: MPKVEventSubscriber) -> None:
+        for update in subscriber.drain():
+            updates.append(update)
+            if isinstance(update, KVEventBatch) and update.incarnation == 2:
+                resubscribed.set()
+
+    subscriber = MPKVEventSubscriber(client, 1, "model", on_update)
+    try:
+        subscriber.start()
+        assert resubscribed.wait(10)
+        assert updates == [
+            KVEventBatch(True, 1, 1, False, []),
+            KVEventStreamClosed(),
+            KVEventBatch(True, 2, 2, False, []),
+        ]
+    finally:
+        subscriber.close()
+        client.close()
+        server.close()
+
+
 def test_aio_server_releases_threads_when_bind_fails() -> None:
     """A failed bind leaves no event loop or worker threads behind."""
     before = set(threading.enumerate())
@@ -978,7 +1117,7 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
 
 @pytest.mark.parametrize("grpc_server_mode", ["sync", "aio"])
 def test_second_server_cannot_bind_a_served_port(grpc_server_mode: str) -> None:
-    """Like ZMQ, a second server fails instead of sharing the first one's port."""
+    """A second server fails instead of sharing the first one's port."""
     first = build_grpc_request_server(
         [],
         MPServerConfig(
@@ -1009,63 +1148,6 @@ def _affinity_workers() -> int:
     return sum(t.name.startswith("grpc-affinity") for t in threading.enumerate())
 
 
-@pytest.mark.parametrize("grpc_server_mode", _GRPC_SERVER_MODES)
-def test_zmq_client_reports_a_grpc_server_instead_of_waiting(
-    grpc_server_mode: str,
-) -> None:
-    """A ZMQ client pointed at a gRPC server fails its calls with a clear error
-    instead of waiting for them to time out, including a call already sent."""
-    server = build_grpc_request_server(
-        [],
-        MPServerConfig(
-            transport="grpc",
-            host="127.0.0.1",
-            port=0,
-            grpc_server_mode=cast(Any, grpc_server_mode),
-        ),
-    )
-    server.start()
-    client = RequestClientFactory.create(f"tcp://127.0.0.1:{server.bound_port}")
-    try:
-        in_flight = client.noop()
-        with pytest.raises(ConnectionError, match="speaks gRPC"):
-            in_flight.result(timeout=10)
-        with pytest.raises(ConnectionError, match="speaks gRPC"):
-            client.noop().result(timeout=2)
-        with pytest.raises(ConnectionError, match="speaks gRPC"):
-            next(client.subscribe_kv_events(1, "model", 0, 16))
-    finally:
-        client.close()
-        server.close()
-
-
-@pytest.mark.parametrize("grpc_server_mode", _GRPC_SERVER_MODES)
-def test_zmq_stream_open_before_grpc_detection_fails(grpc_server_mode: str) -> None:
-    """A stream opened right after connecting is usually already sent when the
-    mismatch is found. It fails with the error instead of ending quietly."""
-    server = build_grpc_request_server(
-        [],
-        MPServerConfig(
-            transport="grpc",
-            host="127.0.0.1",
-            port=0,
-            grpc_server_mode=cast(Any, grpc_server_mode),
-        ),
-    )
-    server.start()
-    try:
-        for _ in range(3):
-            client = RequestClientFactory.create(f"tcp://127.0.0.1:{server.bound_port}")
-            try:
-                stream = client.subscribe_kv_events(1, "model", 0, 16)
-                with pytest.raises(ConnectionError, match="speaks gRPC"):
-                    next(stream)
-            finally:
-                client.close()
-    finally:
-        server.close()
-
-
 def test_client_reports_a_zmq_server_instead_of_waiting() -> None:
     """Unary and streaming calls to a ZMQ server fail with a clear error
     instead of waiting for a gRPC server that never comes, including calls
@@ -1080,8 +1162,9 @@ def test_client_reports_a_zmq_server_instead_of_waiting() -> None:
             in_flight.result(timeout=10)
         with pytest.raises(ConnectionError, match="speaks ZMQ"):
             next(stream)
-        with pytest.raises(ConnectionError, match="speaks ZMQ") as first:
+        with pytest.raises(ConnectionError, match="--transport grpc") as first:
             client.noop().result(timeout=1)
+        assert "tcp://" not in str(first.value)
         with pytest.raises(ConnectionError, match="speaks ZMQ") as second:
             client.noop().result(timeout=1)
         assert first.value is not second.value

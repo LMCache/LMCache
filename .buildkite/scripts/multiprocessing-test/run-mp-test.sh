@@ -15,14 +15,13 @@ export VLLM_PORT="${VLLM_PORT:-8000}"
 export VLLM_BASELINE_PORT="${VLLM_BASELINE_PORT:-9000}"
 export MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-300}"
 export BUILD_ID="${BUILD_ID:-local_$$}"
-export LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-zmq}"
+export LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-    zmq) export LMCACHE_REQUEST_SCHEME="tcp" ;;
     grpc) export LMCACHE_REQUEST_SCHEME="grpc" ;;
     *)
         echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'"
-        echo "Valid values: zmq, grpc"
+        echo "Valid values: grpc"
         exit 1
         ;;
 esac

@@ -16,16 +16,24 @@ import logging
 import pytest
 
 # First Party
-from lmcache.v1.kv_layer_groups import ObjectGroupInfo
-from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.multiprocess.object_group_transfer import (
     direct_copy,
     direct_transfer_supported,
     dispatch,
+    gpu_dma,
 )
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 
 _FMT_ELIGIBLE = 3  # NL_X_NB_BS_HS
 _FMT_HND = 6  # NL_X_TWO_NB_NH_BS_HS
+
+
+def _unowned() -> MagicMock:
+    """An object outside any L1: host memory."""
+    obj = MagicMock()
+    obj.get_l1_manager.return_value = None
+    return obj
 
 
 def _cache_context(
@@ -56,8 +64,8 @@ def native(monkeypatch):
         f == _FMT_ELIGIBLE or (f == _FMT_HND and sd.nh == 1)
     )
     monkeypatch.setattr(direct_copy, "device_ops", ops)
-    monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: True)
-    monkeypatch.setattr(dispatch, "native_plan_available", lambda: True)
+    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: True)
+    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)
     monkeypatch.setattr(direct_copy, "_direct_copy_logged_rejections", set())
     return ops
 
@@ -138,12 +146,6 @@ def test_missing_host_block_ids_is_unsupported(native):
     assert _supported(_cache_context([_FMT_ELIGIBLE]), block_ids_host=()) is False
 
 
-def test_gds_objects_are_unsupported(native):
-    gds = MagicMock(spec=GDSMemoryObject)
-    cc = _cache_context([_FMT_ELIGIBLE])
-    assert _supported(cc, memory_objs=[MagicMock(), gds]) is False
-
-
 # ------------------------------------------------------------------ #
 #  Dispatch                                                            #
 # ------------------------------------------------------------------ #
@@ -151,15 +153,15 @@ def test_gds_objects_are_unsupported(native):
 
 def _dispatch(monkeypatch, block_ids_host):
     """Run ``transfer_kv_per_object_group`` with both planners stubbed out."""
-    cc = _cache_context([_FMT_ELIGIBLE])
+    cc = attach_dma_contexts(_cache_context([_FMT_ELIGIBLE]))
     direct = MagicMock()
     staged = MagicMock()
-    monkeypatch.setattr(dispatch, "run_direct_transfer", direct)
-    monkeypatch.setattr(dispatch, "run_object_group_transfer_plan", staged)
+    monkeypatch.setattr(gpu_dma, "run_direct_transfer", direct)
+    monkeypatch.setattr(gpu_dma, "run_object_group_transfer_plan", staged)
     dispatch.transfer_kv_per_object_group(
         cc,
         block_ids_gpu=[MagicMock()],
-        memory_objs=[MagicMock()],
+        memory_objs=[_unowned()],
         object_group_id=0,
         batch_size=1,
         skip_first_n_tokens=0,
@@ -185,7 +187,7 @@ def test_dispatch_falls_back_to_kernel_without_host_block_ids(monkeypatch, nativ
 def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
     """Missing build or driver support short-circuits before any eligibility
     work."""
-    monkeypatch.setattr(dispatch, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
     direct, staged = _dispatch(monkeypatch, [[1, 2]])
     direct.assert_not_called()
     staged.assert_called_once()
