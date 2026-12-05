@@ -8,20 +8,85 @@ worker thread.  Within each worker, tasks execute sequentially in FIFO order.
 This is used for GPU-bound request handlers (STORE / RETRIEVE) so that all
 operations for a given vLLM instance land on one thread, eliminating the need
 for per-instance locks on the shared temporary GPU buffer.
+
+A task may return a Deferred: its worker and its key are then free, and
+the submitter's future completes, on the worker, when the Deferred does.
+Later tasks of the same key may run before that, so whatever finishes a
+Deferred must not rely on the key's next tasks waiting for it.
 """
 
 # Standard
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
+from dataclasses import dataclass
+from typing import Any, Callable, TypeVar
 import queue
 import threading
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.multiprocess.deferred import Deferred
 
 logger = init_logger(__name__)
 
+T = TypeVar("T")
+
 # Sentinel object to signal worker shutdown
 _SHUTDOWN = object()
+
+
+def _complete_from(target: "Future[T]", source: "Future[T]") -> None:
+    """Give target the result or exception source finished with; a cancelled
+    source fails target with CancelledError."""
+    if source.cancelled():
+        target.set_exception(CancelledError())
+        return
+    exc = source.exception()
+    if exc is not None:
+        target.set_exception(exc)
+    else:
+        target.set_result(source.result())
+
+
+@dataclass
+class _Task:
+    """One submitted call and the future of its submitter."""
+
+    future: "Future[Any]"
+    fn: Callable[..., Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
+
+@dataclass
+class _Resume:
+    """Queued when a Deferred completes: the submitter's future and it."""
+
+    future: "Future[Any]"
+    deferred: "Future[Any]"
+
+
+@dataclass
+class _Call:
+    """A callback posted to a worker from any thread."""
+
+    callback: Callable[[], None]
+
+
+# post, on a pool worker's thread only.
+_worker_local = threading.local()
+
+
+def current_worker_poster() -> Callable[[Callable[[], None]], None] | None:
+    """Return a way to run a callback later on the calling pool worker.
+
+    The callback may be posted from any thread. It runs on the worker
+    between tasks and is dropped once the pool is shut down. It must not
+    raise.
+
+    Returns:
+        post(callback), or None if the caller is not a pool worker.
+    """
+    return getattr(_worker_local, "post", None)
 
 
 class AffinityThreadPool:
@@ -73,17 +138,51 @@ class AffinityThreadPool:
 
     @staticmethod
     def _worker(q: queue.Queue) -> None:
+        # Futures whose Deferred is pending. Only this thread touches it,
+        # so it needs no lock.
+        pending: set["Future[Any]"] = set()
+
+        def run(task: _Task) -> None:
+            """Run one task; complete its future now or when its Deferred
+            does."""
+            if not task.future.set_running_or_notify_cancel():
+                return
+            try:
+                result = task.fn(*task.args, **task.kwargs)
+            except BaseException as exc:
+                task.future.set_exception(exc)
+                return
+            if not isinstance(result, Deferred):
+                task.future.set_result(result)
+            elif result.done():
+                _complete_from(task.future, result)
+            else:
+                pending.add(task.future)
+                future = task.future
+
+                def resume(done: "Future[Any]") -> None:
+                    q.put(_Resume(future, done))
+
+                result.add_done_callback(resume)
+
+        def post(callback: Callable[[], None]) -> None:
+            q.put(_Call(callback))
+
+        _worker_local.post = post
         while True:
             item = q.get()
             if item is _SHUTDOWN:
                 break
-            future, fn, args, kwargs = item
-            if future.set_running_or_notify_cancel():
-                try:
-                    result = fn(*args, **kwargs)
-                    future.set_result(result)
-                except BaseException as exc:
-                    future.set_exception(exc)
+            if isinstance(item, _Call):
+                item.callback()
+            elif isinstance(item, _Resume):
+                pending.discard(item.future)
+                _complete_from(item.future, item.deferred)
+            else:
+                run(item)
+        error = RuntimeError("AffinityThreadPool was shut down")
+        for future in pending:
+            future.set_exception(error)
 
     # ------------------------------------------------------------------
     # Routing
@@ -134,18 +233,21 @@ class AffinityThreadPool:
     def submit(self, fn, *args, affinity_key: int = 0, **kwargs) -> Future:
         """Submit *fn* for execution on the worker bound to *affinity_key*.
 
-        Returns a :class:`concurrent.futures.Future`.
+        Returns a :class:`concurrent.futures.Future`. If *fn* returns a
+        Deferred, the future completes when that does, on the worker; later
+        tasks of *affinity_key* do not wait for it.
         """
         future: Future = Future()
         slot = self._slot_for_key(affinity_key)
-        self._queues[slot].put((future, fn, args, kwargs))
+        self._queues[slot].put(_Task(future, fn, args, kwargs))
         return future
 
     def shutdown(self, wait: bool = True) -> None:
         """Shut down the pool.
 
         Sends a shutdown sentinel to every worker.  If *wait* is true, blocks
-        until all workers have exited.
+        until all workers have exited. A task whose Deferred is still pending
+        then fails with RuntimeError.
         """
         for q in self._queues:
             q.put(_SHUTDOWN)

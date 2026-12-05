@@ -93,6 +93,23 @@ class DMAContext(ABC):
         """
         on_done(True)
 
+    @property
+    def kernel_stream(self) -> object:
+        """The stream this context queues a retrieve's kernels on.
+
+        The cache context's stream for an on-stream context. A context that
+        queues kernels after flush returns may use a stream of its own; that
+        stream first waits for the work queued on the cache context's stream
+        before the flush.
+        """
+        return self._cache_context.stream
+
+    def abort(self) -> None:  # noqa: B027 -- on-stream contexts keep nothing
+        """Drop the steps kept since the last flush; nothing to do on-stream.
+
+        Called in place of flush when the retrieve failed.
+        """
+
     @abstractmethod
     def close(self) -> None:
         """Release what the engine holds; called once, by the cache context."""
@@ -126,19 +143,43 @@ class RetrieveDMAContexts:
             self._contexts[engine] = create()
         return self._contexts[engine]
 
+    def kernel_stream(self, default: object) -> object:
+        """Return the stream the retrieve's last kernels are queued on.
+
+        Args:
+            default: The cache context's stream.
+
+        Returns:
+            The kernel stream of the context that has one of its own, else
+            default. A retrieve uses at most one such context.
+        """
+        for context in self._contexts.values():
+            if context.kernel_stream is not default:
+                return context.kernel_stream
+        return default
+
     def flush(self, transfers_ran: bool, on_done: Callable[[bool], None]) -> None:
         """Flush the contexts, then call on_done once. Call after the last
         transfer.
 
         Args:
-            transfers_ran: Whether every transfer ran; if not, nothing is
-                flushed.
+            transfers_ran: Whether every transfer ran; if not, the contexts
+                are aborted and nothing is flushed.
             on_done: Called once, on the calling thread: True if every step
                 was queued.
+
+        Raises:
+            Exception: What a context's flush raised; the contexts not
+                flushed yet are aborted first.
         """
         contexts = list(self._contexts.values())
-        if not transfers_ran or not contexts:
-            on_done(transfers_ran)
+        if not transfers_ran:
+            for context in contexts:
+                context.abort()
+            on_done(False)
+            return
+        if not contexts:
+            on_done(True)
             return
         results: list[bool] = []
 
@@ -147,8 +188,13 @@ class RetrieveDMAContexts:
             if len(results) == len(contexts):
                 on_done(all(results))
 
-        for context in contexts:
-            context.flush(context_done)
+        for index, context in enumerate(contexts):
+            try:
+                context.flush(context_done)
+            except Exception:
+                for unflushed in contexts[index + 1 :]:
+                    unflushed.abort()
+                raise
 
 
 _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(

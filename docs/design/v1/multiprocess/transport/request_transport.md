@@ -102,6 +102,19 @@ so running them one at a time removes the need for the per-device transfer
 lock (which risked deadlocking with the implicit CUDA driver lock). Handlers
 sharing the key never overlap -- that is the whole contract.
 
+An affinity handler may return a `Deferred[T]`
+(`lmcache/v1/multiprocess/deferred.py`) when its answer is not known yet. Its
+worker and the client's key are then free: the same client's later
+affinity handlers may run, and be answered, before the `Deferred` completes.
+Handlers still never overlap, but whatever completes a `Deferred` must not
+rely on the next handlers waiting for it; the NIC DMA context, for example,
+accepts the next retrieve's steps while it still reads the last one's.
+Replies carry the request id, so answering out of order is safe. The ZMQ,
+sync and aio servers send the reply from the worker; the native server
+sends it from the thread that completes the `Deferred`. If the pool shuts
+down first, the pending request fails.
+Handlers without client affinity may not return a `Deferred`.
+
 Ordering is neither guaranteed nor needed. When two requests are causally
 related -- `prepare_store` before `commit_store`, or a lookup followed by the
 retrieve that consumes its result -- the client waits for the first response

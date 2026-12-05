@@ -2,6 +2,7 @@
 """Tests for AffinityThreadPool."""
 
 # Standard
+from concurrent.futures import CancelledError
 import threading
 import time
 
@@ -9,7 +10,11 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+from lmcache.v1.multiprocess.affinity_pool import (
+    AffinityThreadPool,
+    current_worker_poster,
+)
+from lmcache.v1.multiprocess.deferred import Deferred
 
 
 def test_submit_returns_correct_result():
@@ -246,3 +251,106 @@ def test_shutdown_no_wait():
     pool.submit(lambda: time.sleep(0.5), affinity_key=0)
     # Should return immediately without waiting
     pool.shutdown(wait=False)
+
+
+def test_deferred_result_frees_the_worker_and_its_key():
+    """The same key's next task runs while the Deferred is pending."""
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    first = pool.submit(lambda: deferred, affinity_key=0)
+    same_key = pool.submit(lambda: 2, affinity_key=0)
+    assert same_key.result(timeout=5) == 2
+    assert not first.done()
+    deferred.set_result(1)
+    assert first.result(timeout=5) == 1
+    pool.shutdown()
+
+
+def test_deferred_future_completes_on_its_worker():
+    """Whoever completes the Deferred, the future's callbacks run on the
+    worker, like those of a task that returned a value."""
+    pool = AffinityThreadPool(max_workers=1, thread_name_prefix="held")
+    deferred: Deferred[int] = Deferred()
+    threads: list[str] = []
+    called = threading.Event()
+
+    def record(_future: object) -> None:
+        threads.append(threading.current_thread().name)
+        called.set()
+
+    pool.submit(lambda: deferred, affinity_key=0).add_done_callback(record)
+    # The worker is past the first task once it has run this one.
+    pool.submit(lambda: None, affinity_key=1).result(timeout=5)
+    deferred.set_result(1)
+    assert called.wait(5)
+    assert threads == ["held-0"]
+    pool.shutdown()
+
+
+def test_shutdown_fails_a_pending_deferred():
+    pool = AffinityThreadPool(max_workers=1)
+    pending: Deferred[int] = Deferred()
+    first = pool.submit(lambda: pending, affinity_key=0)
+    pool.submit(lambda: None, affinity_key=0).result(timeout=5)
+    pool.shutdown()
+    with pytest.raises(RuntimeError, match="shut down"):
+        first.result(timeout=5)
+
+
+def test_deferred_exception_reaches_the_future():
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    future = pool.submit(lambda: deferred, affinity_key=0)
+    deferred.set_exception(ValueError("late failure"))
+    with pytest.raises(ValueError, match="late failure"):
+        future.result(timeout=5)
+    pool.shutdown()
+
+
+def test_cancelled_deferred_fails_the_future():
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    future = pool.submit(lambda: deferred, affinity_key=0)
+    deferred.cancel()
+    with pytest.raises(CancelledError):
+        future.result(timeout=5)
+    pool.shutdown()
+
+
+def test_there_is_no_worker_poster_off_a_worker():
+    assert current_worker_poster() is None
+
+
+def test_a_posted_callback_runs_on_its_worker_while_a_deferred_is_pending():
+    """Another thread hands work back to the worker that owns a cache
+    context while that worker's task waits for its Deferred."""
+    pool = AffinityThreadPool(max_workers=1, thread_name_prefix="post")
+    pending: Deferred[int] = Deferred()
+    posters: list = []
+
+    started = threading.Event()
+
+    def task() -> Deferred[int]:
+        posters.append(current_worker_poster())
+        started.set()
+        return pending
+
+    future = pool.submit(task, affinity_key=0)
+    ran = threading.Event()
+    threads: list[str] = []
+    assert started.wait(5)
+    posters[0](lambda: (threads.append(threading.current_thread().name), ran.set()))
+    assert ran.wait(5)
+    assert threads == ["post-0"] and not future.done()
+    pending.set_result(3)
+    assert future.result(timeout=5) == 3
+    pool.shutdown()
+
+
+def test_a_callback_posted_after_shutdown_is_dropped():
+    pool = AffinityThreadPool(max_workers=1)
+    poster = pool.submit(current_worker_poster, affinity_key=0).result(timeout=5)
+    pool.shutdown()
+    ran: list[bool] = []
+    poster(lambda: ran.append(True))
+    assert ran == []

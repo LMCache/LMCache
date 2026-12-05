@@ -25,16 +25,23 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    RetrieveDMAContexts,
     retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    DMA_CONTEXT_TYPES,
     TransferEngine,
+    build_dma_contexts,
+    get_dma_context,
     run_step,
     select_engine,
     split_into_runs,
     stage,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
+from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
+    GpuDmaContext,
+    GpuDmaEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
@@ -54,9 +61,28 @@ _TAGS_BY_L1 = {
 }
 
 
+class _OnStreamContext(DMAContext):
+    """A context with the on-stream defaults and nothing to release."""
+
+    def maybe_execute_bulky_transfer(self, transfer) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _nic_context_without_staging(monkeypatch) -> None:
+    """The real NIC context registers staging with a transfer channel; these
+    tests only route steps to it."""
+    monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, _OnStreamContext)
+
+
 def _cache_context() -> MagicMock:
     """A cache context whose storage manager has L1 managers 1 to 6."""
-    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__)
+    return attach_dma_contexts(
+        MagicMock(), _TAGS_BY_L1.__getitem__, list(_TAGS_BY_L1.values())
+    )
 
 
 def _owned_by(l1_manager_id: int | None) -> MemoryObj:
@@ -266,15 +292,6 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(
     assert done == [result]
 
 
-def test_a_step_of_objects_a_peer_owns_is_not_implemented(cache_context):
-    """Inside a retrieve and outside one."""
-    step = _step([_peer()], [torch.arange(2)], [])
-    with pytest.raises(NotImplementedError):
-        run_step(NIC, cache_context, step)
-    with retrieve_dma_contexts(), pytest.raises(NotImplementedError):
-        run_step(NIC, cache_context, step)
-
-
 def test_an_off_stream_step_outside_a_retrieve_is_an_error(nic_engine, cache_context):
     """Nothing would flush its context later; not a missing feature."""
     with pytest.raises(RuntimeError, match="retrieve_dma_contexts") as error:
@@ -402,3 +419,95 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         transfer_key="test",
     )
     assert calls == [("gpu_dma", (0, 2))]
+
+
+class _RecordingContext(_OnStreamContext):
+    """Logs its flush and abort under a name; its flush may raise."""
+
+    def __init__(self, name: str, log: list, error: Exception | None = None) -> None:
+        super().__init__(MagicMock(), MagicMock())
+        self._name, self._log, self._error = name, log, error
+
+    def flush(self, on_done) -> None:
+        self._log.append(("flush", self._name))
+        if self._error is not None:
+            raise self._error
+        on_done(True)
+
+    def abort(self) -> None:
+        self._log.append(("abort", self._name))
+
+
+def test_a_failed_retrieve_aborts_its_contexts_in_place_of_the_flush():
+    """A context outlives the retrieve, so steps it kept must not reach the
+    next one."""
+    log: list = []
+    done: list[bool] = []
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _RecordingContext("gpu", log))
+    contexts.get(NIC, lambda: _RecordingContext("nic", log))
+    contexts.flush(False, done.append)
+    assert log == [("abort", "gpu"), ("abort", "nic")]
+    assert done == [False]
+
+
+def test_a_flush_that_raises_aborts_the_contexts_not_flushed_yet():
+    log: list = []
+    done: list[bool] = []
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _RecordingContext("gpu", log, RuntimeError("boom")))
+    contexts.get(NIC, lambda: _RecordingContext("nic", log))
+    with pytest.raises(RuntimeError, match="boom"):
+        contexts.flush(True, done.append)
+    assert log == [("flush", "gpu"), ("abort", "nic")]
+    assert done == []
+
+
+class _OwnStreamContext(_OnStreamContext):
+    """Queues its kernels on a stream of its own after the flush."""
+
+    @property
+    def kernel_stream(self) -> object:
+        return "own-stream"
+
+
+def test_a_retrieve_completes_on_the_stream_its_kernels_end_on():
+    """The cache context's stream if every context is on-stream; else the
+    off-stream context's own stream."""
+    cache_context = MagicMock(stream="cache-stream")
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _OnStreamContext(MagicMock(), cache_context))
+    assert contexts.kernel_stream(cache_context.stream) == "cache-stream"
+    contexts.get(NIC, lambda: _OwnStreamContext(MagicMock(), cache_context))
+    assert contexts.kernel_stream(cache_context.stream) == "own-stream"
+
+
+@pytest.mark.parametrize(
+    "l1_ids, built",
+    [
+        ((), {GPU}),
+        ((1,), {GPU}),
+        ((1, 2), {GPU, NVME}),
+        ((1, 3), {GPU, NIC}),
+    ],
+)
+def test_only_the_engines_of_the_servers_l1s_get_a_context(l1_ids, built):
+    """GPU DMA always (objects no L1 owns use it); NVMe DMA only with a GDS
+    L1; NIC DMA only with a DRAM shadow L1, so a server that never borrows
+    allocates no NIC staging."""
+    cache_context = MagicMock()
+    attached: dict = {}
+    cache_context.attach_dma_contexts = attached.update
+    cache_context.dma_context = attached.__getitem__
+    build_dma_contexts(
+        cache_context,
+        _TAGS_BY_L1.__getitem__,
+        [_TAGS_BY_L1[l1_id] for l1_id in l1_ids],
+    )
+    assert isinstance(get_dma_context(cache_context, GPU), GpuDmaContext)
+    for engine in (GPU, NVME, NIC):
+        if engine in built:
+            get_dma_context(cache_context, engine)
+        else:
+            with pytest.raises(LookupError):
+                get_dma_context(cache_context, engine)
