@@ -39,16 +39,16 @@ _INSTANCE_ID_BASE = 1000
 # round-trips.
 _DEFAULT_RPC_TIMEOUT_S = 10.0
 
-# How long LOOKUP polls one L2 -> L1 prefetch before reporting a timeout.
-# The prefetch runs asynchronously on the server, so the bench's former
-# fixed 50 x 50 ms polling budget reported a still-running prefetch as a
-# miss (issue #6743).
+# Deadline for one LOOKUP to observe its asynchronous L2 -> L1 prefetch:
+# long enough for the slow L2 reads this bench targets (#6743 needed 6.6 s),
+# short enough to bound a stuck prefetch. A fixed poll count cannot tell a
+# live prefetch from a missing one.
 _PREFETCH_POLL_TIMEOUT_S = 30.0
 
 # Poll back-off: quick early samples for the common fast prefetch, then
 # coarse samples so a long wait does not flood the server with RPCs. The
-# 50 ms cap matches the old polling resolution, so a completed prefetch is
-# observed with the same latency bias as before.
+# 50 ms cap bounds the completion-detection bias while keeping the RPC
+# rate low.
 _PREFETCH_POLL_INITIAL_INTERVAL_S = 0.005
 _PREFETCH_POLL_MAX_INTERVAL_S = 0.05
 
