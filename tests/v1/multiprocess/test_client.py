@@ -106,7 +106,7 @@ def test_business_callers_create_clients_through_factory() -> None:
         repo_root / "tests/v1/multiprocess/test_mq.py",
         repo_root / "tests/v1/multiprocess/test_kv_event_registration.py",
         repo_root / "tests/v1/multiprocess/test_zmq_auth.py",
-        repo_root / "tests/v1/multiprocess/test_p2p_controller.py",
+        repo_root / "tests/v1/multiprocess/modules/test_p2p_controller.py",
         repo_root / "tests/v1/multiprocess/test_protocols.py",
         repo_root / "tests/v1/multiprocess/transport_test_utils.py",
         repo_root / "tests/cli/commands/bench/server_bench/test_server_bench.py",
