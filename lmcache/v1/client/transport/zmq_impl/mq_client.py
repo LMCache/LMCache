@@ -479,6 +479,17 @@ class MessageQueueClient:
         if self._peer_check.disconnected(self.pending_streams):
             self._start_probe()
 
+    def fail_pending(self) -> None:
+        """Fail every pending and queued request; runs on the socket loop.
+
+        Called when the client is unregistered, so ``close()`` with
+        requests still in flight does not leave their callers blocked
+        forever.
+        """
+        self._fail_all(
+            "The message queue client is closed while the request was pending."
+        )
+
     def close(self) -> None:
         self._polling_loop.unregister(self)
         ClientPollingLoop.release_instance()
