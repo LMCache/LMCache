@@ -112,6 +112,24 @@ def test_store_stages_each_batch_after_its_kernel(harness):
     ]
 
 
+def test_kernel_gets_the_staging_tensors_of_its_batch(harness):
+    """The kernel is handed each chunk's staging tensor itself: an address
+    would not say which device holds the chunk."""
+    cc, _ = harness
+    slots = [torch.zeros(1, 2, CHUNK, 8) for _ in range(SLOTS)]
+    cc.get_temp_kernel_group_buffer.side_effect = lambda slot, kg: slots[slot]
+    launched: list[list[torch.Tensor]] = []
+    staged_copy.device_ops.multi_layer_block_kv_transfer.side_effect = (
+        lambda pointers, buffers, *rest: launched.append(buffers)
+    )
+
+    _run(cc, _objects(3), H2D)
+
+    assert len(launched) == 2
+    assert all(a is b for a, b in zip(launched[0], slots, strict=True))
+    assert all(a is b for a, b in zip(launched[1], slots[:1], strict=True))
+
+
 def test_chunk_range_limits_the_chunks_and_their_block_ids(harness):
     cc, log = harness
     _run(cc, _objects(6), H2D, chunk_range=(3, 5))

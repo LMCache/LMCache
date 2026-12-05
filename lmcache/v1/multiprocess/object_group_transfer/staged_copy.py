@@ -300,8 +300,10 @@ def _launch_batch_kernels(
         group_lmcache_chunk_size = cache_context.get_slots_per_chunk_in_sw(
             kernel_group_id
         )
+        # Tensors, not addresses: an address does not say which device holds
+        # it, and the torch kernel then reads device memory from the host.
         tmp_gpu_buffers_batched = [
-            staging.get_temp_kernel_group_buffer(i, kernel_group_id).data_ptr()
+            staging.get_temp_kernel_group_buffer(i, kernel_group_id)
             for i in range(batch_len)
         ]
         device_ops.multi_layer_block_kv_transfer(

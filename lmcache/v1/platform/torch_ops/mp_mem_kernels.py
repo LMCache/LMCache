@@ -253,7 +253,13 @@ def _normalize_lmcache_objects(
     Accepts either a list of chunk tensors or a ``list[int]`` of raw CPU pointers.
     When a pointer list is provided *shape_desc*, *lmcache_chunk_size*,
     *format_spec*, and *dtype* must be supplied so the tensors can be
-    reconstructed via :func:`_tensor_from_ptr` on the CPU.
+    reconstructed via :func:`_tensor_from_ptr` on the CPU. A pointer says
+    nothing about where its memory lives, so device-resident chunks must be
+    passed as tensors.
+
+    A single-plane format's chunk tensor may carry the leading size-1 plane
+    axis of a staging buffer (``[1, NL, tokens, hidden]``); it is returned
+    as a ``[NL, tokens, hidden]`` view of the same memory.
     """
     if not isinstance(lmcache_objects_ptrs, list):
         raise TypeError(
@@ -263,7 +269,17 @@ def _normalize_lmcache_objects(
     if not lmcache_objects_ptrs:
         return []
     if isinstance(lmcache_objects_ptrs[0], torch.Tensor):
-        return lmcache_objects_ptrs  # type: ignore[return-value]
+        chunks = cast("list[torch.Tensor]", lmcache_objects_ptrs)
+        if format_spec is not None and (
+            format_spec.is_mla
+            or format_spec.is_fused_packed
+            or format_spec.is_single_kv
+        ):
+            return [
+                chunk[0] if chunk.dim() == 4 and chunk.shape[0] == 1 else chunk
+                for chunk in chunks
+            ]
+        return chunks
     if isinstance(lmcache_objects_ptrs[0], int):
         # Pointer mode: reconstruct chunk tensors (always on CPU).
         if (
