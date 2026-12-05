@@ -86,11 +86,12 @@ fi
 "${MUSA_PYTHON}" -c 'import torch; print("BUILD TORCH:", torch.__version__)'
 
 "${MUSA_PYTHON}" -m pip install --no-cache-dir \
+    -c "${PROJECT_DIR}/requirements/build.txt" \
     ninja \
     "packaging>=24.2" \
     "setuptools>=77.0.3,<81.0.0" \
     setuptools_scm \
-    "setuptools-rust>=1.11,<2" \
+    setuptools-rust \
     grpcio==1.78.0 \
     grpcio-tools==1.78.0 \
     wheel \
