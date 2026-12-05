@@ -1641,10 +1641,21 @@ class LMCacheMPWorkerAdapter:
                 )
         self.kv_caches = kv_caches
         self.engine_group_infos = list(engine_group_infos)
-        # Reused when heartbeat recovery re-registers.
-        self._layout_hints = (
-            layout_hints if layout_hints is not None else vllm_layout_hints()
+        hints = layout_hints if layout_hints is not None else vllm_layout_hints()
+        strategy = self.parallel_strategy
+        plain_tp = (
+            strategy.pp_size == 1
+            and strategy.n_servers == 1
+            and strategy.dcp_size == 1
+            and strategy.kv_world_size == strategy.tp_size
         )
+        if not plain_tp:
+            # The server maps its KV ranks to TP ranks when it reshards across
+            # TP sizes; PP, DCP and multiple servers break that mapping.
+            hints = hints.copy()
+            hints.pop("total_num_kv_heads", None)
+        # Reused when heartbeat recovery re-registers.
+        self._layout_hints = hints
         self._send_register_kv_caches_request(kv_caches)
 
     def start_heartbeat(self) -> None:
