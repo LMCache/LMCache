@@ -16,11 +16,18 @@ from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer import assembled_dma
+from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
+    native_plan_available,
+)
 import lmcache.lmcache_native as lmcache_native
 
 H2D = lmcache_native.TransferDirection.H2D
 ROWS = (2, 3, 4)  # kv_size, num_layers, num_tokens
 NUM_ROWS = 2 * 3 * 4
+# The plan types come from the device backend; the torch fallback has none.
+_NATIVE_PLAN = pytest.mark.skipif(
+    not native_plan_available(), reason="Requires the native transfer plan"
+)
 
 
 def _source(
@@ -300,3 +307,38 @@ def test_each_kernel_group_lands_at_its_own_offset(
         group(out, dst0, 8),
         torch.cat([group(lo, src0, 4), group(hi, src0, 4)], dim=1),
     )
+
+
+@_NATIVE_PLAN
+def test_a_staging_plan_has_one_strided_copy_per_span() -> None:
+    """For the native transfer plan, each span of a lazy source becomes one
+    2-D staging copy that starts at the source's allocator offset."""
+    low, high = _source(4, lazy=True), _source(4, lazy=True)
+    cast(MagicMock, low).meta = MagicMock(address=0x40)
+    cast(MagicMock, high).data_ptr = 0x2000
+    cast(MagicMock, high).meta = MagicMock(address=0x80)
+    chunk = _chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8)))
+    buffer = MagicMock(spec=torch.Tensor)
+    buffer.nbytes = chunk.get_size()
+    buffer.data_ptr.return_value = 0x9000
+
+    copies = assembled_dma.staging_copies([chunk], [buffer], True)
+
+    assert sorted(
+        (c.dest, c.dest_pitch, c.src, c.src_pitch, c.nbytes, c.height, c.host_offset)
+        for c in copies
+    ) == [
+        (0x9000, 16, 0x1000, 8, 8, NUM_ROWS, 0x40),
+        (0x9008, 16, 0x2000, 8, 8, NUM_ROWS, 0x80),
+    ]
+
+
+@_NATIVE_PLAN
+def test_a_staging_plan_refuses_a_pageable_source() -> None:
+    """A source that is neither lazy nor pinned cannot be copied by pointer,
+    so it has no place in a native plan."""
+    chunk = _chunk((_source(8), RowSpan(0, 0, 16)))
+    buffer = torch.zeros(chunk.get_size(), dtype=torch.uint8)
+
+    with pytest.raises(ValueError):
+        assembled_dma.staging_copies([chunk], [buffer], True)

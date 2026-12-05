@@ -145,7 +145,7 @@ object fails at its first such step with `NotImplementedError`, as before
 | `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
 | `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
 | `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
-| An `AssembledChunk` (row spans of other objects); its sources must be in `(DRAM, LOCAL)` or `(CXL, LOCAL)` L1s, or no L1 | Assembled DMA | one 2-D H2D copy per (source, kernel group) into the staging region | `kernel`, per batch |
+| An `AssembledChunk` (row spans of other objects); its sources must be in `(DRAM, LOCAL)` or `(CXL, LOCAL)` L1s, or no L1 | Assembled DMA | one 2-D H2D copy per (source, kernel group) into the staging region | `kernel` (native plan when every source is pinned local host memory and the backend has a strided copy, else per batch) |
 
 `select_engine` reads the owner id on the object (`get_l1_manager`), asks
 the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
@@ -301,10 +301,25 @@ it still takes about a fifth of the whole-source copy's time. Copying whole
 sources and gathering on the GPU therefore never wins on these shapes, and
 is not implemented.
 
-Assembled chunks always take the kernel path: the dispatcher offers only
-plain host-memory runs to the direct path. On the direct path each
+Assembled chunks always take the kernel path: `AssembledDmaContext` never
+takes the direct path. On the direct path each
 (kv, layer, block) entry would become one 2-D entry per source, multiplying
 entries that already cost ~0.6 us of CPU each.
+
+A run whose sources are all pinned local host memory, on a backend with a
+strided copy and the native plan, is queued by one
+`run_object_group_transfer_plan` call, like a GPU DMA run without the direct
+path. `assembled_dma.staging_copies` builds each batch's `StagingCopy`
+descriptors; a 2-D copy is one with `height > 1`, `nbytes` bytes per row and
+`src_pitch` / `dest_pitch` between rows, and the plan issues it with
+`lmcache_memcpy_2d_async` (a one-row copy with `lmcache_memcpy_async`). Any other run is staged per batch as above.
+Staging from Python costs a few native calls per batch, each releasing and
+re-taking the GIL; while gRPC and P2P threads hold it (a burst of requests),
+each re-take waits and the GPU idles. On one H200 node with Qwen3-4B,
+16K-token prompts and 64 concurrent requests, TP 1 to TP 2 (assembled) had
+a decode-side request p50 latency of 4.3-4.5 s against 3.0 s for TP 2 to TP 2;
+with the plan it is 2.6 s, and the slowest retrieve fell from 499 ms to
+68 ms.
 
 ## Problem
 

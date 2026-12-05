@@ -4,14 +4,13 @@ and give each run to its engine's context."""
 
 # Standard
 from functools import partial
-from typing import Sequence, cast
+from typing import Sequence
 
 # Third Party
 import torch
 
 # First Party
 from lmcache.v1.common.assembled_chunk import ChunkSource
-from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     maybe_execute_bulky_transfer,
@@ -61,12 +60,9 @@ def transfer_kv_per_object_group(
         ValueError: If a None entry is found on retrieve.
         NotImplementedError: If an object is owned by a peer.
     """
-    # A context that moves a whole run reads only its own run, whose chunks
-    # are all L1 objects; the assembled engine's context moves none.
-    l1_objs = cast(Sequence[MemoryObj | None], memory_objs)
     for engine, start, end in split_into_runs(cache_context, memory_objs):
         transfer = BulkyTransfer(
-            l1_objs,
+            memory_objs,
             object_group_id,
             (start, end),
             skip_first_n_tokens,

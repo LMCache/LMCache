@@ -19,7 +19,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache import torch_dev, torch_device_type
+from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.v1.common.custom_types import EngineType
 
 pytest.importorskip("cupy", reason="GPU cache context tests require cupy")
@@ -36,6 +36,7 @@ from lmcache.v1.memory_allocators.lazy_memory_allocator import (  # noqa: E402
 )
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
+    assembled_dma,
     build_dma_contexts,
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
@@ -187,12 +188,20 @@ def _retrieve(
 
 @pytest.mark.parametrize("source_tp", [1, 4])
 @pytest.mark.parametrize("with_host_block_ids", [False, True])
+@pytest.mark.parametrize("native_plan", [True, False])
 def test_assembled_retrieve_matches_destination_objects(
-    allocator: LazyMemoryAllocator, source_tp: int, with_host_block_ids: bool
+    allocator: LazyMemoryAllocator,
+    monkeypatch: pytest.MonkeyPatch,
+    source_tp: int,
+    with_host_block_ids: bool,
+    native_plan: bool,
 ) -> None:
     """Pages written from an assembled chunk equal those written from the
     destination-form object, whether or not the caller offers the direct
-    path; the first chunks stay plain objects, as a same-TP prefix does."""
+    path and whether the run takes the native plan or is staged per batch;
+    the first chunks stay plain objects, as a same-TP prefix does."""
+    if not native_plan:
+        monkeypatch.setattr(assembled_dma, "native_plan_available", lambda: False)
     ctx, tensors = _make_context()
     blocks_per_chunk = _CHUNK // _BLOCK_TOKENS
     block_ids = [random.sample(range(_NUM_BLOCKS), 6 * blocks_per_chunk)]
@@ -217,3 +226,37 @@ def test_assembled_retrieve_matches_destination_objects(
                 assert torch.equal(got.view(torch.int16), want.view(torch.int16))
     finally:
         ctx.close()
+
+
+def test_an_assembled_run_is_one_native_call(
+    allocator: LazyMemoryAllocator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run of assembled chunks is queued by one native plan call, not by a
+    strided copy and a kernel launch per step: each Python-level call
+    releases and re-takes the GIL, which other server threads hold during a
+    burst of requests."""
+    plans: list[int] = []
+    step_copies: list[int] = []
+    execute = device_ops.execute_object_group_transfer
+
+    def counting_execute(*args: object, **kwargs: object) -> object:
+        plans.append(1)
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(device_ops, "execute_object_group_transfer", counting_execute)
+    monkeypatch.setattr(
+        device_ops,
+        "lmcache_memcpy_2d_async",
+        lambda *args: step_copies.append(1),
+    )
+    ctx, _ = _make_context()
+    blocks_per_chunk = _CHUNK // _BLOCK_TOKENS
+    block_ids = [random.sample(range(_NUM_BLOCKS), 6 * blocks_per_chunk)]
+    try:
+        _, assembled = _chunks(allocator, source_tp=1)
+        _retrieve(ctx, block_ids, assembled[:6], [])
+    finally:
+        ctx.close()
+
+    assert plans == [1]
+    assert step_copies == []
