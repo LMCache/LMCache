@@ -194,10 +194,30 @@ def test_hash_key_validation() -> None:
     assert not _hash_key(_tokens(3 * CHUNK), 0, 2 * CHUNK + 5).has_unfull_chunk(CHUNK)
     with pytest.raises(ValueError, match="either"):
         IPCCacheServerKey(
-            "m", 1, 0, pack_token_ids([1]), 0, 1, "r", "", None, b"x" * 32
+            model_name="m",
+            world_size=1,
+            worker_id=0,
+            token_bytes=pack_token_ids([1]),
+            start=0,
+            end=1,
+            request_id="r",
+            cache_salt="",
+            request_configs=None,
+            chunk_hashes=b"x" * 32,
         )
     with pytest.raises(ValueError, match="whole number"):
-        IPCCacheServerKey("m", 1, 0, b"", 0, 1, "r", "", None, b"x" * 31)
+        IPCCacheServerKey(
+            model_name="m",
+            world_size=1,
+            worker_id=0,
+            token_bytes=b"",
+            start=0,
+            end=1,
+            request_id="r",
+            cache_salt="",
+            request_configs=None,
+            chunk_hashes=b"x" * 31,
+        )
 
 
 @pytest.mark.parametrize("hit_chunks", [-1, 4])
