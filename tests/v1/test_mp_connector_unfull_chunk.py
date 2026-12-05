@@ -36,8 +36,16 @@ except ImportError:  # vLLM with vllm-project/vllm#61452
 
     # Groups name their manager; LMCache reads a layer's kind from it.
     GROUPS_HAVE_MANAGER_CONFIG = True
+    # vllm-project/vllm#63830 removed mamba_cache_mode: Mamba prefix caching
+    # is align mode only.
+    HAS_ALL_MODE_MAMBA = "mamba_cache_mode" in MambaManager.Params.__dataclass_fields__
 else:
     GROUPS_HAVE_MANAGER_CONFIG = False
+    HAS_ALL_MODE_MAMBA = True
+
+needs_all_mode_mamba = pytest.mark.skipif(
+    not HAS_ALL_MODE_MAMBA, reason="vLLM after vllm-project/vllm#63830 has no all mode"
+)
 
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
@@ -155,6 +163,7 @@ def test_speculative_decoding_does_not_block_unfull_chunks(
     _construct_scheduler(monkeypatch, num_speculative_tokens=2)
 
 
+@needs_all_mode_mamba
 def test_unfull_chunk_rejects_draft_tokens_for_all_mode_mamba(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -166,6 +175,7 @@ def test_unfull_chunk_rejects_draft_tokens_for_all_mode_mamba(
         )
 
 
+@needs_all_mode_mamba
 def test_unfull_chunk_accepts_all_mode_mamba_without_draft_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
