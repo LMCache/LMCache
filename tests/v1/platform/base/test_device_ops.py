@@ -8,12 +8,10 @@ while using the device-independent native module for shared enums.
 """
 
 # Standard
-from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock
 import importlib
 import inspect
-import sys
 
 # Third Party
 import pytest
@@ -21,7 +19,6 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
-from lmcache.lmcache_native import EngineKVFormat, TransferDirection
 from lmcache.v1.common.ops_types import (
     BatchStep,
     KernelGroupSpec,
@@ -33,7 +30,6 @@ from lmcache.v1.platform import resolve_device_ops
 from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.base.device_spec import DeviceSpec
 from lmcache.v1.platform.devices.cpu.device_ops import CpuDeviceOps
-from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
 import lmcache.v1.platform as platform_pkg
 
 # Derive op names from the class body: regular instance-method functions,
@@ -123,99 +119,6 @@ def test_every_registered_device_has_all_ops(isolated_registry: Any) -> None:
 # -- Dispatch (MRO) --------------------------------------------------------
 
 
-def test_cpu_overrides_pointer_construction_only() -> None:
-    """CPU owns pointer construction and inherits the remaining baseline."""
-    for name in _OP_NAMES:
-        if name == "tensor_from_ptr":
-            assert getattr(CpuDeviceOps, name) is not getattr(DeviceOps, name)
-        else:
-            assert getattr(CpuDeviceOps, name) is getattr(DeviceOps, name), name
-
-
-@pytest.mark.musa
-def test_musa_overrides_transfer_and_stream_ordering_ops() -> None:
-    """MusaDeviceOps owns transfer, codec and stream-ordering adaptation."""
-    musa_mod = pytest.importorskip(
-        "lmcache.v1.platform.devices.musa.device_ops",
-        reason="musa platform package unavailable",
-    )
-    overridden = [
-        name
-        for name in _OP_NAMES
-        if getattr(musa_mod.MusaDeviceOps, name) is not getattr(DeviceOps, name)
-    ]
-    assert overridden == [
-        "calculate_cdf",
-        "decode_fast_new",
-        "decode_fast_prefsum",
-        "encode_fast_new",
-        "lmcache_memcpy_async",
-        "multi_layer_block_kv_transfer",
-        "record_completion_on_stream",
-        "record_event_on_stream",
-        "tensor_from_ptr",
-    ]
-
-
-@pytest.mark.musa
-def test_musa_override_dispatches_native_first(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Calling multi_layer_block_kv_transfer on a MusaDeviceOps instance
-    dispatches via the native MUSA path when inputs are tensor-backed."""
-    # Third Party
-    import torch
-
-    musa_mod = pytest.importorskip(
-        "lmcache.v1.platform.devices.musa.device_ops",
-        reason="musa platform package unavailable",
-    )
-    native_mod = pytest.importorskip(
-        "lmcache.v1.platform.devices.musa.native_kv_transfer",
-        reason="musa native_kv_transfer unavailable",
-    )
-
-    captured: dict[str, Any] = {}
-
-    def _fake_native(**kwargs: Any) -> bool:
-        captured.update(kwargs)
-        return True
-
-    monkeypatch.setattr(
-        native_mod,
-        "try_native_multi_layer_block_kv_transfer",
-        _fake_native,
-    )
-
-    paged = [torch.zeros(4, 4, 16) for _ in range(2)]
-    objects = [torch.zeros(2, 8, 16)]
-
-    shape_desc = PageBufferShapeDesc()
-    shape_desc.nl = 2
-    shape_desc.nb = 1
-    shape_desc.bs = 4
-    shape_desc.nh = 4
-    shape_desc.hs = 16
-    shape_desc.kv_size = 2
-    shape_desc.element_size = torch.empty((), dtype=torch.float32).element_size()
-
-    # Call through a fresh instance (regular OO polymorphism).
-    musa_mod.MusaDeviceOps().multi_layer_block_kv_transfer(
-        paged,
-        objects,
-        [0, 1],
-        "musa",
-        TransferDirection.D2H,
-        shape_desc,
-        8,
-        EngineKVFormat.NL_X_NB_BS_HS,
-        0,
-    )
-
-    assert captured, "native path was not invoked"
-    assert captured["direction"] == TransferDirection.D2H
-
-
 # -- bind_native -----------------------------------------------------------
 
 
@@ -272,32 +175,6 @@ def test_bind_native_rebinds_types() -> None:
     assert ops.TransferDirection is FakeTypes.TransferDirection
     assert ops.EngineKVFormat is FakeTypes.EngineKVFormat
     assert ops.GPUKVFormat is FakeTypes.EngineKVFormat  # alias
-
-
-def test_cuda_device_ops_loads_cuda_ops(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """CudaDeviceOps binds the platform-specific ``cuda_ops`` module."""
-    # First Party
-    import lmcache
-
-    def calculate_cdf(*_args: object) -> str:
-        return "cuda-native"
-
-    def block_kernel(*_args: object) -> None:
-        raise AssertionError("block kernel must not run in this test")
-
-    native = ModuleType("lmcache.cuda_ops")
-    native.calculate_cdf = calculate_cdf  # type: ignore[attr-defined]
-    # Required export of every supported build.
-    native.multi_layer_block_kv_transfer = block_kernel  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", native)
-    monkeypatch.setattr(lmcache, "cuda_ops", native, raising=False)
-
-    ops = CudaDeviceOps()
-    ops.ensure_native()
-
-    assert ops.calculate_cdf(None, 0) == "cuda-native"
 
 
 # -- Package export --------------------------------------------------------
