@@ -220,6 +220,25 @@ class TestNegatives:
         assert decision.jobs[0].reason == classifier.REASON_ALREADY_RETRIED
         assert any("run_attempt" in note for note in decision.notes)
 
+    def test_delayed_first_attempt_event_does_not_classify_new_attempt(self):
+        run = dict(RUN_PR, run_attempt=2)
+        replacement = dict(LOST_RUNNER_JOB, id=999, conclusion=None, steps=[])
+        decision = classifier.classify(
+            run,
+            [replacement],
+            {},
+            triggering_attempt=1,
+        )
+
+        assert decision.rerun_job_ids == ()
+        assert decision.jobs == ()
+        assert decision.triggering_attempt == 1
+        assert decision.current_attempt == 2
+        assert decision.superseded is True
+        summary = classifier.render_summary(decision)
+        assert "Triggering attempt: 1; current attempt: 2; superseded: yes" in summary
+        assert "999" not in summary
+
     def test_mixed_evidence_is_not_rerun(self):
         annotations = {
             LOST_RUNNER_JOB["id"]: [
@@ -305,12 +324,15 @@ class TestCli:
                 str(decision_path),
                 "--summary-out",
                 str(summary_path),
+                "--triggering-attempt",
+                "1",
             ]
         )
 
         assert exit_code == 0
         decision = json.loads(decision_path.read_text(encoding="utf-8"))
         assert decision["rerun_job_ids"] == [LOST_RUNNER_JOB["id"]]
+        assert decision["triggering_attempt"] == decision["current_attempt"] == 1
         assert "Rerun requested" in summary_path.read_text(encoding="utf-8")
         assert str(LOST_RUNNER_JOB["id"]) in capsys.readouterr().out
 
