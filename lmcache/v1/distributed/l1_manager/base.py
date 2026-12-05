@@ -543,7 +543,8 @@ class BaseL1Manager(L1ManagerInterface):
         Note:
             A staging object is invisible to readers and to other tags until
             it is admitted. Different tags may stage the same key at the same
-            time.
+            time. Duplicate keys within a single call are processed once,
+            using the first occurrence's ``is_temporary`` flag.
         """
         if len(keys) != len(is_temporary):
             raise ValueError(
@@ -554,8 +555,13 @@ class BaseL1Manager(L1ManagerInterface):
         need_to_allocate: list[tuple[ObjectKey, bool]] = []
         ret: dict[ObjectKey, L1OperationResult] = {}
         successful_keys: list[ObjectKey] = []
+        seen: set[ObjectKey] = set()
 
         for key, is_temp in zip(keys, is_temporary, strict=True):
+            if key in seen:
+                continue
+            seen.add(key)
+
             if key in self._objects and not allow_resident:
                 ret[key] = (L1Error.KEY_NOT_WRITABLE, None)
                 continue
@@ -580,50 +586,48 @@ class BaseL1Manager(L1ManagerInterface):
 
             need_to_allocate.append((key, is_temp))
 
-        # Early return if no allocation is needed
-        if len(need_to_allocate) == 0:
-            return ret
-
-        err, allocated_objs = self._memory_manager.allocate(
-            layout_desc, len(need_to_allocate)
-        )
-
-        if err != L1Error.SUCCESS:
-            for key, _ in need_to_allocate:
-                ret[key] = (L1Error.OUT_OF_MEMORY, None)
-
-            # Free the memory if partial allocation succeeded
-            if allocated_objs:
-                self._memory_manager.free(allocated_objs)
-
-        else:
-            for (key, is_temp), mem_obj in zip(
-                need_to_allocate, allocated_objs, strict=True
-            ):
-                mem_obj.set_l1_manager(self._l1_manager_id)
-                entry = L1ObjectState(
-                    memory_obj=mem_obj,
-                    write_lock=TTLLock(self._write_ttl_seconds),
-                    read_lock=TTLLock(self._read_ttl_seconds),
-                    is_temporary=is_temp,
-                )
-                entry.write_lock.lock()
-                self._put_staging(key, tag, entry)
-                ret[key] = (L1Error.SUCCESS, mem_obj)
-                successful_keys.append(key)
-
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_reserved_write(successful_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_WRITE_RESERVED,
-                metadata={
-                    "l1_tag": self._config.tag,
-                    "keys": successful_keys,
-                    "tag": tag,
-                },
+        if need_to_allocate:
+            err, allocated_objs = self._memory_manager.allocate(
+                layout_desc, len(need_to_allocate)
             )
-        )
+
+            if err != L1Error.SUCCESS:
+                for key, _ in need_to_allocate:
+                    ret[key] = (L1Error.OUT_OF_MEMORY, None)
+
+                # Free the memory if partial allocation succeeded
+                if allocated_objs:
+                    self._memory_manager.free(allocated_objs)
+
+            else:
+                for (key, is_temp), mem_obj in zip(
+                    need_to_allocate, allocated_objs, strict=True
+                ):
+                    mem_obj.set_l1_manager(self._l1_manager_id)
+                    entry = L1ObjectState(
+                        memory_obj=mem_obj,
+                        write_lock=TTLLock(self._write_ttl_seconds),
+                        read_lock=TTLLock(self._read_ttl_seconds),
+                        is_temporary=is_temp,
+                    )
+                    entry.write_lock.lock()
+                    self._put_staging(key, tag, entry)
+                    ret[key] = (L1Error.SUCCESS, mem_obj)
+                    successful_keys.append(key)
+
+        if successful_keys:
+            for listener in self._registered_listeners:
+                listener.on_l1_keys_reserved_write(successful_keys)
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.L1_WRITE_RESERVED,
+                    metadata={
+                        "l1_tag": self._config.tag,
+                        "keys": successful_keys,
+                        "tag": tag,
+                    },
+                )
+            )
         return ret
 
     @l1_mgr_synchronized

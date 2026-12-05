@@ -4,7 +4,8 @@
 # Standard
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event as ThreadingEvent
+import time
 
 # Third Party
 import pytest
@@ -16,6 +17,8 @@ from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -29,6 +32,7 @@ def key(index: int) -> ObjectKey:
 
 class RecordingListener(L1ManagerListener):
     def __init__(self) -> None:
+        self.write_reserved_calls: list[list[ObjectKey]] = []
         self.written: list[ObjectKey] = []
         self.read_reserved: list[ObjectKey] = []
         self.read_finished: list[ObjectKey] = []
@@ -40,7 +44,7 @@ class RecordingListener(L1ManagerListener):
         self.read_finished.extend(keys)
 
     def on_l1_keys_reserved_write(self, keys: list[ObjectKey]) -> None:
-        pass
+        self.write_reserved_calls.append(list(keys))
 
     def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
         self.written.extend(keys)
@@ -109,9 +113,9 @@ def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> No
     obj_key = key(1)
     l1.reserve_write([obj_key], [False], LAYOUT)
     l1.finish_write_and_reserve_read([obj_key])
-    callback_started = Event()
-    release_callback = Event()
-    removing = Event()
+    callback_started = ThreadingEvent()
+    release_callback = ThreadingEvent()
+    removing = ThreadingEvent()
 
     class BlockingListener(RecordingListener):
         def on_l1_keys_read_finished(self, keys: list[ObjectKey]) -> None:
@@ -242,3 +246,179 @@ def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> 
     assert l1.reserve_read([key(5)])[key(5)][0] is L1Error.SUCCESS
     assert l1.get_prefetch_locked_bytes() == 0
     l1.finish_read([key(5)])
+
+
+@pytest.mark.parametrize(
+    "complete_op",
+    ["finish_write", "finish_write_and_delete", "finish_write_and_reserve_read"],
+)
+def test_reserve_write_deduplicates_duplicate_keys(
+    l1: L1ManagerInterface, complete_op: str
+) -> None:
+    """Duplicate keys in one reserve_write allocate once without leaking memory
+    or inflating staging_bytes."""
+    listener = RecordingListener()
+    l1.register_listener(listener)
+    dup_key = key(10)
+
+    reserved = l1.reserve_write([dup_key, dup_key], [False, True], LAYOUT, tag="w")
+    err, obj = reserved[dup_key]
+    assert err is L1Error.SUCCESS and obj is not None
+    size = obj.get_size()
+
+    assert l1.get_staging_memory_usage() == size
+    assert l1.get_memory_usage()[0] == size
+    assert listener.write_reserved_calls == [[dup_key]]
+
+    if complete_op == "finish_write":
+        assert l1.finish_write([dup_key], tag="w") == {dup_key: L1Error.SUCCESS}
+        assert l1.get_staging_memory_usage() == 0
+        assert l1.get_memory_usage()[0] == size
+        assert l1.delete([dup_key]) == {dup_key: L1Error.SUCCESS}
+    elif complete_op == "finish_write_and_delete":
+        assert l1.finish_write_and_delete([dup_key], tag="w") == {
+            dup_key: L1Error.SUCCESS
+        }
+    else:
+        admitted_err, admitted_obj = l1.finish_write_and_reserve_read(
+            [dup_key], tag="w"
+        )[dup_key]
+        assert admitted_err is L1Error.SUCCESS and admitted_obj is obj
+        assert l1.get_staging_memory_usage() == 0
+        assert l1.finish_read([dup_key]) == {dup_key: L1Error.SUCCESS}
+        assert l1.delete([dup_key]) == {dup_key: L1Error.SUCCESS}
+
+    assert l1.get_staging_memory_usage() == 0
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_reserve_write_duplicate_keys_fit_single_slot_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 1-slot L1 succeeds on [k, k] instead of requesting 2 buffers and
+    failing with OUT_OF_MEMORY."""
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    single_slot = DramL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=ALIGN, use_lazy=False, shm_name="")
+        )
+    )
+    try:
+        dup_key = key(11)
+        reserved = single_slot.reserve_write([dup_key, dup_key], [False, False], LAYOUT)
+        err, obj = reserved[dup_key]
+        assert err is L1Error.SUCCESS and obj is not None
+        assert single_slot.get_staging_memory_usage() == obj.get_size()
+        assert single_slot.finish_write_and_delete([dup_key]) == {
+            dup_key: L1Error.SUCCESS
+        }
+        assert single_slot.get_staging_memory_usage() == 0
+        assert single_slot.get_memory_usage()[0] == 0
+    finally:
+        single_slot.close()
+
+
+@pytest.mark.parametrize(
+    "handover_keys",
+    [
+        pytest.param([key(12)], id="single-key"),
+        pytest.param([key(12), key(12)], id="duplicate-key"),
+    ],
+)
+def test_reserve_write_expired_handover_notifies_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch, handover_keys: list[ObjectKey]
+) -> None:
+    """Handing over an expired staging buffer notifies listeners and the event
+    bus even when no fresh allocation is needed, and does not overwrite SUCCESS
+    with KEY_NOT_WRITABLE when the same key is repeated in the batch."""
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    bus = init_event_bus(EventBusConfig(enabled=True, max_queue_size=10_000))
+    reserved_events: list[Event] = []
+    bus.subscribe(EventType.L1_WRITE_RESERVED, reserved_events.append)
+    bus.start()
+    manager = DramL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name=""),
+            write_ttl_seconds=1,
+        )
+    )
+    try:
+        listener = RecordingListener()
+        manager.register_listener(listener)
+        dup_key = handover_keys[0]
+
+        first = manager.reserve_write([dup_key], [False], LAYOUT, tag="w")
+        err, first_obj = first[dup_key]
+        assert err is L1Error.SUCCESS and first_obj is not None
+        size = first_obj.get_size()
+        time.sleep(1.2)
+
+        again = manager.reserve_write(
+            handover_keys, [False] * len(handover_keys), LAYOUT, tag="w"
+        )
+        assert again[dup_key] == (L1Error.SUCCESS, first_obj)
+        assert manager.get_staging_memory_usage() == size
+        assert listener.write_reserved_calls == [[dup_key], [dup_key]]
+
+        assert manager.finish_write_and_delete([dup_key], tag="w") == {
+            dup_key: L1Error.SUCCESS
+        }
+        assert manager.get_staging_memory_usage() == 0
+        assert manager.get_memory_usage()[0] == 0
+    finally:
+        manager.close()
+        bus.stop()
+        init_event_bus(EventBusConfig(enabled=False))
+
+    assert [
+        (event.metadata["keys"], event.metadata["tag"]) for event in reserved_events
+    ] == [([dup_key], "w"), ([dup_key], "w")]
+
+
+def test_reserve_write_oom_skips_empty_notifications(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reserve_write that reserves zero keys due to OOM does not emit empty
+    listener callbacks or L1_WRITE_RESERVED events."""
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    bus = init_event_bus(EventBusConfig(enabled=True, max_queue_size=10_000))
+    reserved_events: list[Event] = []
+    bus.subscribe(EventType.L1_WRITE_RESERVED, reserved_events.append)
+    bus.start()
+    manager = DramL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=ALIGN, use_lazy=False, shm_name="")
+        )
+    )
+    try:
+        assert manager.reserve_write([key(20)], [False], LAYOUT)[key(20)][0] is (
+            L1Error.SUCCESS
+        )
+        listener = RecordingListener()
+        manager.register_listener(listener)
+
+        oom = manager.reserve_write([key(21)], [False], LAYOUT)
+        assert oom[key(21)] == (L1Error.OUT_OF_MEMORY, None)
+        assert listener.write_reserved_calls == []
+    finally:
+        manager.close()
+        bus.stop()
+        init_event_bus(EventBusConfig(enabled=False))
+
+    assert len(reserved_events) == 1
+    assert reserved_events[0].metadata["keys"] == [key(20)]
