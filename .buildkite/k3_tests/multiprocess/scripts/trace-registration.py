@@ -2,6 +2,7 @@
 """CI-only wrapper for the fault_tolerance job's grpc.aio server."""
 
 # Standard
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import count
@@ -38,11 +39,54 @@ def run_diagnostic(command: list[str], timeout: int = 4) -> str:
     return result.stdout
 
 
+def watch_gpu_events(stop: threading.Event, events: deque[str]) -> None:
+    """Subscribe to visible-device Xids without access to the host kernel log."""
+    try:
+        # Third Party
+        import pynvml
+    except ImportError as exc:
+        events.append(f"NVML unavailable: {exc}")
+        return
+
+    try:
+        pynvml.nvmlInit()
+        try:
+            event_set = pynvml.nvmlEventSetCreate()
+            try:
+                for index in range(pynvml.nvmlDeviceGetCount()):
+                    device = pynvml.nvmlDeviceGetHandleByIndex(index)
+                    pynvml.nvmlDeviceRegisterEvents(
+                        device, pynvml.nvmlEventTypeXidCriticalError, event_set
+                    )
+                events.append("NVML Xid subscription active")
+                while not stop.is_set():
+                    try:
+                        event = pynvml.nvmlEventSetWait(event_set, 250)
+                    except pynvml.NVMLError_Timeout:
+                        continue
+                    uuid = pynvml.nvmlDeviceGetUUID(event.device)
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    events.append(f"{stamp} {uuid} Xid {event.eventData}")
+            finally:
+                pynvml.nvmlEventSetFree(event_set)
+        finally:
+            pynvml.nvmlShutdown()
+    except pynvml.NVMLError as exc:
+        events.append(f"NVML event collection failed: {exc}")
+
+
 def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
     # The parent closes this pipe on RPC completion or exit. The separate
     # process can still collect GPU data when the server is stuck with the GIL.
+    events: deque[str] = deque(maxlen=32)
+    stop_events = threading.Event()
+    event_thread = threading.Thread(
+        target=watch_gpu_events, args=(stop_events, events), daemon=True
+    )
+    event_thread.start()
     ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - monotonic()))
     if ready:
+        stop_events.set()
         return
     print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
     with prefix.with_suffix(".gpu.log").open("w", buffering=1) as output:
@@ -73,6 +117,11 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
                 if re.search(r"\b(?:NVRM|Xid|SXid)\b", line, re.IGNORECASE)
             ]
             print("\n".join(matching[-100:]) or "(none)", file=output)
+        stop_events.set()
+        event_thread.join(timeout=0.5)
+        print("NVML events during registration:", file=output)
+        for event in events.copy():
+            print(event, file=output)
 
 
 @contextmanager
@@ -103,10 +152,9 @@ def trace_registration(
             if stack_path.stat().st_size == 0:
                 stack_path.unlink()
             elapsed = monotonic() - started
-            print(
-                f"REGISTRATION_PROBE {prefix.name} dispatch_seconds={elapsed:.3f}",
-                flush=True,
-            )
+            timing = f"REGISTRATION_PROBE {prefix.name} dispatch_seconds={elapsed:.3f}"
+            print(timing, flush=True)
+            prefix.with_suffix(".timing.log").write_text(f"{timing}\n")
 
 
 def main() -> None:
