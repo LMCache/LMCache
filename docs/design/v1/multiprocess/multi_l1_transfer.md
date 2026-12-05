@@ -58,15 +58,16 @@ class DMAContext(ABC):
 | | GPU DMA | NVMe DMA | NIC DMA |
 |---|---|---|---|
 | context class | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
-| `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | False | False |
-| `run_step`, `flush` | default (on-stream) | default (on-stream) | `run_step` rejects the step: not implemented |
-| `close` | nothing to release | nothing to release | nothing to release |
+| `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | aligned I/O overlapped on slot streams, else False | False |
+| `run_step`, `flush` | default (on-stream) | default (on-stream), in its own slots | `run_step` rejects the step: not implemented |
+| `close` | nothing to release | drains its slot streams, deregisters its slots | nothing to release |
 
 Every engine states its bulky-transfer path and what it releases; only
 `run_step` and `flush` have a default.
 
-Every context stages in the cache context's slots and queues on its one
-stream, so allocation, GDS registration and order are exactly as before.
+GPU DMA and NIC DMA stage in the cache context's slots and queue on its one
+stream. NVMe DMA stages in slots of its own, registered with the GDS slab;
+see [NVMe DMA](#nvme-dma-overlapped-aligned-io).
 
 `register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
 whatever its `_create_cache_context` hook returned, so an override of the
@@ -110,7 +111,7 @@ class NvmeDmaContext(DMAContext):
 - `create_dma_stream` returns a new stream on `cuda` (also `rocm`), `gcu`, `musa`, `npu` and `cpu` (a `StubStream`); a backend without the override returns the context's own stream.
 - The engine orders its stream against the cache context's stream and drains it in `close`, which runs before the cache context releases its KV mappings.
 
-No engine uses these yet.
+NVMe DMA uses both.
 
 ## Which engine
 
@@ -161,5 +162,55 @@ today, so that body can become
 ## Not done here
 
 - A registry (`register_dma`) replacing the engine tables: left out to keep this change small.
-- An engine that uses a stream or slots of its own, and the ordering between streams: #5701 is the first.
+- Overlap across the cache contexts of one slab (TP ranks): #5701 planned it as its part 2.
 - Which thread queues a deferred scatter (NIC): the context's affinity thread or the engine's poller.
+
+## NVMe DMA: overlapped aligned I/O
+
+The design, the scheduling and the measurements are Dongjoo Seo's
+(DongDongJu), from [#5701](https://github.com/LMCache/LMCache/pull/5701);
+this is that change on the `DMAContext` interface.
+
+```python
+# nvme_dma.py
+class NvmeDmaContext(DMAContext):
+    def __init__(self, engine, cache_context):
+        # Nothing without a live GDS slab. Otherwise:
+        slots = cache_context.allocate_dma_staging(max_batch_size, 64 KiB)
+        register_gds_gpu_buffer(slots.buffer)       # on the context's stream
+        self._staging = slots                       # every step stages here
+        # io_concurrency > 0: that many slot streams, aligned for cuFile
+        streams = [cache_context.create_dma_stream() for _ in range(n)]
+        slab.register_aligned_stream(device, stream)
+
+    def maybe_execute_bulky_transfer(self, run):
+        steps = run_staged_loop(..., batch_size=1, run_step=steps.append)
+        if not eligible(steps): return False        # before any I/O
+        overlap(steps); return True
+```
+
+- **Slots.** `SlotStaging` starts every object group of every slot on a
+  64 KiB address, so each object's region is page aligned; the cache
+  context's own staging is no longer registered with GDS. Cost on a server
+  with a GDS L1: one more buffer of `max_batch_size` chunks per cache
+  context, plus under 64 KiB of padding per object group and slot.
+- **Eligible run.** Every object is a `GDSMemoryObject` of one slab with
+  `io_concurrency > 0`, its size is its staging region's, and its slab space
+  is whole aligned pages. A retrieve also needs host block ids with no block
+  written twice, since scatters on different streams run in any order.
+- **Overlap.** Chunk i goes to slot stream i % n. The slot streams first
+  wait on the cache context's stream. A read is drained and its byte count
+  checked (`synchronize_and_check`) before its scatter is launched on its
+  slot stream; a write is gathered, padded with zeros to a page, written,
+  and checked when its slot is needed again or at the end.
+- **Failure.** On any error the context drains what it can, then makes the
+  cache context's stream wait for every slot stream used, so the read-lock
+  release, write commit or abort the handler queues there runs after the
+  slots' DMA. A short transfer raises `GdsIOError` (the stream drained); a
+  failed drain raises the platform's error and keeps the transfers so a later
+  drain checks them. If even the wait cannot be queued, the slots are
+  abandoned: later runs decline, `run_step` raises, and `close` neither
+  deregisters nor frees them.
+- **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
+  0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
+  0x7) and direct IO; otherwise the slab logs a warning and stays at 0.
