@@ -178,9 +178,7 @@ def test_lookup_and_lock_serves_mixed_replication_requester_rows() -> None:
 
     ctx.storage_manager.submit_prefetch_task.assert_called_once()
     (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
-    assert [row.keys for row in spec.key_groups] == [
-        row.keys for row in requester_rows
-    ]
+    assert [row.keys for row in spec.key_groups] == [row.keys for row in requester_rows]
     assert [row.layout_desc for row in spec.key_groups] == [
         layouts[0],
         layouts[0],
