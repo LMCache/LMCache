@@ -710,6 +710,9 @@ class PrefetchController(StorageControllerInterface):
         self._prefetch_results_lock = threading.Lock()
         self._prefetch_results_cv = threading.Condition(self._prefetch_results_lock)
         self._completed_results: dict[PrefetchRequestId, PrefetchResult] = {}
+        # Requests whose result is not yet published and is still wanted by a
+        # caller (not abandoned).  Guarded by the results lock.
+        self._requests_awaiting_result: set[PrefetchRequestId] = set()
 
         # Map eventfds to adapter indices for quick lookup in poll.
         # Relies on the L2AdapterInterface contract that every adapter
@@ -798,6 +801,8 @@ class PrefetchController(StorageControllerInterface):
         with self._submission_lock:
             request_id = self._next_request_id
             self._next_request_id += 1
+            with self._prefetch_results_lock:
+                self._requests_awaiting_result.add(request_id)
             if use_l2:
                 timeout = (
                     self._l2_load_timeout
@@ -860,6 +865,28 @@ class PrefetchController(StorageControllerInterface):
             return self._prefetch_results_cv.wait_for(
                 lambda: request_id in self._completed_results, timeout=timeout
             )
+
+    def abandon_prefetch_request(
+        self, request_id: PrefetchRequestId
+    ) -> dict[ObjectKey, int]:
+        """
+        Give up a prefetch request whose result nobody will retrieve.
+
+        Thread-safe. A finished request loses its result; one in progress
+        releases every lock it holds when it finishes and publishes no
+        result; one already retrieved is left unchanged.
+
+        Args:
+            request_id: The request ID from submit_prefetch_request.
+
+        Returns:
+            The read locks the caller now holds and must release, as key to
+            the id of the L1 manager holding it; empty when there are none.
+        """
+        with self._prefetch_results_lock:
+            self._requests_awaiting_result.discard(request_id)
+            result = self._completed_results.pop(request_id, None)
+        return result.l1_owners if result is not None else {}
 
     def report_status(self) -> dict:
         """Return a status dict for the prefetch controller."""
@@ -1330,7 +1357,9 @@ class PrefetchController(StorageControllerInterface):
             used_bytes, total_bytes = l1_manager.get_memory_usage()
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
-            locked_bytes = l1_manager.get_prefetch_locked_bytes()
+            locked_bytes = max(
+                0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+            )
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (
@@ -1948,7 +1977,7 @@ class PrefetchController(StorageControllerInterface):
         *,
         timed_out: bool,
     ) -> None:
-        """Store one result, disarm its deadline, and wake waiters."""
+        """Disarm the deadline and publish the result if it is still wanted."""
         if request.caller_state is not CallerState.ACTIVE:
             return
         request.caller_state = (
@@ -1956,9 +1985,15 @@ class PrefetchController(StorageControllerInterface):
         )
         self._armed.pop(request.request_id, None)
         with self._prefetch_results_lock:
-            self._completed_results[request.request_id] = result
-            # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
-            self._prefetch_results_cv.notify_all()
+            abandoned = request.request_id not in self._requests_awaiting_result
+            if not abandoned:
+                self._requests_awaiting_result.remove(request.request_id)
+                self._completed_results[request.request_id] = result
+                # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
+                self._prefetch_results_cv.notify_all()
+        # On timeout, outstanding I/O keeps its L2 locks and staging buffers.
+        if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
+            self._release_l1_read_locks(request)
 
     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
         """Give up on a request after an error: return everything it holds,
@@ -2010,13 +2045,17 @@ class PrefetchController(StorageControllerInterface):
             if keys:
                 self._l1_managers[l1_idx].finish_write_and_delete(keys, tag=tag)
         if release_l1_read_locks:
-            for l1_idx, cells in states.l1_locked_keys.items():
-                for row, keys in _gather_keys_by_row(request.key_groups, cells):
-                    if keys:
-                        self._l1_managers[l1_idx].finish_read(
-                            keys, read_locks=row.num_kv_readers
-                        )
+            self._release_l1_read_locks(request)
         request.key_states = PrefetchKeyState()
+
+    def _release_l1_read_locks(self, request: InFlightPrefetchRequest) -> None:
+        for l1_idx, cells in request.key_states.l1_locked_keys.items():
+            for row, keys in _gather_keys_by_row(request.key_groups, cells):
+                if keys:
+                    self._l1_managers[l1_idx].finish_read(
+                        keys, read_locks=row.num_kv_readers
+                    )
+        request.key_states.l1_locked_keys = MapState()
 
     def _next_poll_timeout_ms(self) -> int:
         """Return the poll interval bounded by the nearest armed deadline.

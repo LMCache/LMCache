@@ -700,12 +700,18 @@ def test_multi_l1_cli_preserves_deadline(timeout: float | None) -> None:
 
 
 @pytest.mark.parametrize(
-    "policy_type", [DefaultPrefetchPolicy, BufferOnlyPrefetchPolicy]
+    ("policy_type", "abandoned"),
+    [
+        (DefaultPrefetchPolicy, False),
+        (BufferOnlyPrefetchPolicy, False),
+        (DefaultPrefetchPolicy, True),
+    ],
 )
 def test_partial_deadline_keeps_affinity_and_drains_without_store(
     managers: list[DramL1Manager],
     monkeypatch: pytest.MonkeyPatch,
     policy_type: type[DefaultPrefetchPolicy],
+    abandoned: bool,
 ) -> None:
     policy, kept = "full", [0, 2]
     configs = [MockL2AdapterConfig(0.05, 10.0) for _ in managers]
@@ -755,16 +761,22 @@ def test_partial_deadline_keeps_affinity_and_drains_without_store(
         request_id = submit(controller, keys, policy)
         assert slow.load_entered.wait(10)
         assert fast.load_result_consumed.wait(10)
+        if abandoned:
+            assert controller.abandon_prefetch_request(request_id) == {}
         clock.advance(1)
-        assert wait_for_condition(lambda: result_ready(controller, request_id))
+        assert wait_for_condition(lambda: draining_count(controller) == 1)
         result = controller.query_prefetch_result(request_id)
-        assert result is not None
-        assert result.hit_cells[0].get_indices_list() == kept
-        assert result.l1_owners == {
-            keys[index]: managers[1].l1_manager_id for index in kept
-        }
+        if abandoned:
+            assert result is None
+        else:
+            assert result is not None
+            assert result.hit_cells[0].get_indices_list() == kept
+            assert result.l1_owners == {
+                keys[index]: managers[1].l1_manager_id for index in kept
+            }
+        retained_locks = 0 if abandoned else len(kept)
         assert managers[0].report_status()["staging_object_count"] == 1
-        assert managers[1].report_status()["read_locked_count"] == len(kept)
+        assert managers[1].report_status()["read_locked_count"] == retained_locks
         assert all(managers[0].get_object_state(keys[index]) is None for index in kept)
 
         # Drain cleanup must preserve both callers' read locks.
@@ -781,8 +793,11 @@ def test_partial_deadline_keeps_affinity_and_drains_without_store(
             policy_type is DefaultPrefetchPolicy
         )
         assert managers[0].report_status()["read_locked_count"] == 0
-        assert managers[1].report_status()["read_locked_count"] == len(kept)
-        managers[1].finish_read([keys[index] for index in kept])
+        assert managers[1].report_status()["read_locked_count"] == max(
+            retained_locks, 1
+        )
+        if not abandoned:
+            managers[1].finish_read([keys[index] for index in kept])
         assert managers[1].report_status()["read_locked_count"] == 1
         managers[1].finish_read([keys[0]])
         assert managers[1].report_status()["read_locked_count"] == 0

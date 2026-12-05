@@ -12,6 +12,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    L1_ONLY_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -22,6 +23,7 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.transport.errors import InvalidRequestError
 
 
 class ShmPoolInfo(TypedDict):
@@ -117,6 +119,30 @@ def finish_lookup_read(
         )
 
 
+def validate_shard_geometry(world_size: int, tp_replicas: int, dcp_shards: int) -> None:
+    """Validate the rank grouping and the number of token shards per group."""
+    if (
+        world_size <= 0
+        or not 1 <= dcp_shards <= tp_replicas
+        or world_size % tp_replicas
+        or tp_replicas % dcp_shards
+    ):
+        raise InvalidRequestError(
+            f"Invalid shard geometry: world_size={world_size}, "
+            f"tp_replicas={tp_replicas}, dcp_shards={dcp_shards}. "
+            "World size must be positive and divisible by the replica count, "
+            "which must be positive and divisible by the positive shard count."
+        )
+
+
+def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
+    groups = tuple(
+        (desc.tp_replicas(group_id), desc.dcp_shards(group_id))
+        for group_id in range(desc.num_object_groups)
+    )
+    return groups if any(group != (1, 1) for group in groups) else ()
+
+
 class LayoutDescRegistry:
     """Registry of layouts and hashing metadata keyed by model and world size.
 
@@ -147,7 +173,7 @@ class LayoutDescRegistry:
         """Register a layout descriptor for a (model_name, world_size) pair.
 
         Re-registering the same pair increments the active registration
-        count. The latest descriptor is retained for lookups.
+        count if the shard geometry matches the active registration.
 
         Args:
             model_name: The model name.
@@ -169,9 +195,9 @@ class LayoutDescRegistry:
                 describes every object group of ``attn_desc``.
 
         Raises:
-            ValueError: If the chunk size or hash algorithm conflicts with an
-                existing registration, or ``shard_replication_desc`` describes
-                a different number of object groups than ``attn_desc``.
+            ValueError: If the chunk size, hash algorithm, or shard geometry
+                conflicts with an active registration, or the shard geometry
+                is invalid for the world size and object groups.
         """
         key = (model_name, world_size)
         attn_desc = replace(attn_desc, world_size=world_size)
@@ -184,6 +210,16 @@ class LayoutDescRegistry:
                 f"{shard_replication_desc.num_object_groups} object groups but "
                 f"attn_desc has {attn_desc.num_object_groups}"
             )
+        for group_id in range(attn_desc.num_object_groups):
+            validate_shard_geometry(
+                world_size,
+                shard_replication_desc.tp_replicas(group_id),
+                shard_replication_desc.dcp_shards(group_id),
+            )
+        geometry = _shard_geometry(shard_replication_desc)
+        if not geometry:
+            shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+
         if group_layout_descs is None:
             group_layout_descs = {
                 gid: layout_desc for gid in range(attn_desc.num_object_groups)
@@ -217,11 +253,16 @@ class LayoutDescRegistry:
                     f"hash algorithm {hash_algorithm!r}"
                 )
 
+            if _shard_geometry(entry.shard_replication_desc) != geometry:
+                raise InvalidRequestError(
+                    f"KV cache registration {key!r} conflicts with the active "
+                    "shard geometry"
+                )
+
             entry.layout_desc = layout_desc
             entry.attn_desc = attn_desc
             entry.group_layout_descs = group_layout_descs
             entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
-            entry.shard_replication_desc = shard_replication_desc
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:
@@ -429,6 +470,7 @@ class MPCacheServerContext:
         self._requires_global_chunk_size = requires_global_chunk_size
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
+        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
 
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
@@ -449,6 +491,16 @@ class MPCacheServerContext:
         """
         self._session_manager.close()
         self._storage_manager.close()
+
+    @property
+    def stores_unfull_chunks(self) -> bool:
+        """Whether a STORE also writes the key's unfull chunk (its tail).
+
+        False under the ``skip_l1`` store policy: there L1 is only a write
+        buffer that the L2 store empties, and tails never go to L2, so nothing
+        would free them. The full chunks of the same STORE are still written.
+        """
+        return self._stores_unfull_chunks
 
     @property
     def default_chunk_size(self) -> int:
@@ -609,7 +661,8 @@ class MPCacheServerContext:
 
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
-            key is tagged with the registration's effective full chunk size.
+            key is tagged with the registration's effective full chunk size
+            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -623,7 +676,7 @@ class MPCacheServerContext:
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.set_tokens(key.token_bytes)
         unfull_hash = TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))
-        return [
+        unfull_keys = [
             group_keys[0]
             for group_keys in ipc_key_to_object_keys(
                 key,
@@ -635,6 +688,11 @@ class MPCacheServerContext:
                 chunk_size,
             )
         ]
+        # Lookups read tails from L1 only, so an L2 copy is never read
+        # (#6747). Each key owns its extra_attributes copy.
+        for unfull_key in unfull_keys:
+            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+        return unfull_keys
 
     @staticmethod
     def _compute_shm_pool_info(

@@ -32,6 +32,7 @@ from lmcache.integration.vllm.utils import (
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
 from lmcache.v1.common.group_view import slice_block_ids_per_group
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import (
     TOKEN_STRIDE,
     num_packed_tokens,
@@ -44,6 +45,9 @@ if TYPE_CHECKING:
 
     # First Party
     from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata
+
+
+logger = init_logger(__name__)
 
 
 def _make_token_ids_tensor(token_ids: Sequence[int]) -> torch.Tensor:
@@ -139,16 +143,23 @@ class LMCacheMPRequestTracker:
     # time would put the context length back on the scheduler's critical path.
     packed_tokens: bytearray = field(default_factory=bytearray)
 
-    def __init__(self, request: "Request"):
+    def __init__(self, request: "Request") -> None:
         self._request = request
         self.request_id = request.request_id
         self.cache_salt: str = request.cache_salt or ""
-        self.request_configs = apply_lora_tag(
-            extract_request_configs_from_request(request), request.lora_request
-        )
-        self.max_offload_tokens = (self.request_configs or {}).get(
-            "lmcache.max_offload_tokens"
-        )
+        request_configs = extract_request_configs_from_request(request)
+        self.max_offload_tokens = None
+        offload_limit_key = "lmcache.max_offload_tokens"
+        if request_configs is not None and offload_limit_key in request_configs:
+            limit = request_configs[offload_limit_key]
+            if type(limit) is int and limit >= 0:
+                self.max_offload_tokens = limit
+            else:
+                logger.warning(
+                    "Ignoring %s: expected a non-negative integer", offload_limit_key
+                )
+                del request_configs[offload_limit_key]
+        self.request_configs = apply_lora_tag(request_configs, request.lora_request)
         self.lookup_started_at = None
         self.all_token_ids = request.all_token_ids
         self.num_prompt_tokens = request.num_prompt_tokens
@@ -354,6 +365,7 @@ class LMCacheMPRequestMetadata:
         group_tokens_per_block: list[int],
         *,
         save_decode_cache: bool = False,
+        num_hash_lookahead_tokens: int = 0,
     ) -> "LMCacheMPRequestMetadata | None":
         """
         Generate the store metadata for the current request tracker.
@@ -369,6 +381,9 @@ class LMCacheMPRequestMetadata:
             save_decode_cache: Whether to store chunks containing generated
                 tokens. Defaults to storing only complete chunks within the
                 initial prompt, including when decode fills its partial tail.
+            num_hash_lookahead_tokens: vLLM's ``num_hash_lookahead_tokens``:
+                tokens after a block that its hash covers. A chunk is offered
+                only once they exist.
 
         Returns:
             Metadata for newly storable chunks, or None when no complete
@@ -419,7 +434,7 @@ class LMCacheMPRequestMetadata:
             default=0,
         )
         min_available_tokens = min(
-            len(tracker.all_token_ids),
+            len(tracker.all_token_ids) - num_hash_lookahead_tokens,
             allocated_tokens,
             computed_tokens,
         )
@@ -469,6 +484,8 @@ class LMCacheMPRequestMetadata:
         tail_grid_tokens: int,
         boundary_state_blocks: Mapping[int, Mapping[int, int]],
         boundary_state_groups: Collection[int],
+        *,
+        num_speculative_tokens: int = 0,
     ) -> list[tuple["LMCacheMPRequestMetadata", list[int]]]:
         """Generate store metadata for the prompt's newly storable unfull chunks.
 
@@ -485,7 +502,9 @@ class LMCacheMPRequestMetadata:
           once computed.
         - Exact, ``B = P``, for a request that ends at its prompt
           (``tracker.ends_at_prompt``, e.g. a disaggregated prefill) once the
-          prompt is computed. Skipped when ``P`` is a multiple of ``C``.
+          prompt is computed. Skipped when ``P`` is a multiple of ``C``, and
+          for align-mode Mamba models under speculative decoding: draft tokens
+          advance the running state block it would read.
 
         Notes:
             The stored blocks are never rewritten after ``B``: attention rows
@@ -506,6 +525,8 @@ class LMCacheMPRequestMetadata:
                 ``{boundary token: {engine group: block id}}``.
             boundary_state_groups: Engine groups whose state at a grid
                 boundary must come from ``boundary_state_blocks``.
+            num_speculative_tokens: Draft tokens per step; 0 when speculative
+                decoding is off.
 
         Returns:
             One ``(metadata, boundary-state block IDs it reads)`` pair per newly
@@ -540,6 +561,7 @@ class LMCacheMPRequestMetadata:
                 boundaries[tail_boundary] = []
         if (
             tracker.ends_at_prompt
+            and not (boundary_state_groups and num_speculative_tokens > 0)
             and computed_tokens >= num_prompt_tokens
             # A chunk-aligned prompt length is a full chunk's.
             and num_prompt_tokens % lmcache_tokens_per_chunk != 0
