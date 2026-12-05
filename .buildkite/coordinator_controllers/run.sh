@@ -32,7 +32,7 @@ uv pip install -r requirements/common.txt
 uv pip install -r requirements/proto.txt
 python lmcache/v1/transport/grpc/_proto_gen/_generate.py
 . tools/ensure_rust.sh
-uv pip install "setuptools-rust>=1.11,<1.14"
+uv pip install -c requirements/build.txt setuptools-rust
 NO_GPU_EXT=1 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.0.0+ci \
     uv pip install -e . --no-build-isolation
 python -c "import lmcache; print('lmcache', lmcache.__version__)"
