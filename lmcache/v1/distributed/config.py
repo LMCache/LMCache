@@ -6,7 +6,7 @@ Configuration for distributed storage manager
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast, get_args
 import argparse
 import json
 import math
@@ -26,6 +26,9 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.platform import current_device_spec
 
 logger = init_logger(__name__)
+
+L2PrefetchSourcePriority = Literal["p2p_first", "storage_first"]
+L2_PREFETCH_SOURCE_PRIORITIES = get_args(L2PrefetchSourcePriority)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
 
@@ -781,7 +784,19 @@ class StorageManagerConfig:
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
 
+    l2_prefetch_source_priority: L2PrefetchSourcePriority | None = None
+    """Preferred L2 source when multiple adapters hold a key."""
+
     def __post_init__(self) -> None:
+        priority = self.l2_prefetch_source_priority
+        if priority is not None:
+            # Import after config initialization, as in add_storage_manager_args.
+            # First Party
+            from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+                get_prefetch_policy_class,
+            )
+
+            get_prefetch_policy_class(self.prefetch_policy, source_priority=priority)
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
         else:
@@ -1126,9 +1141,16 @@ def add_storage_manager_args(
         default="default",
         help="L2 prefetch policy. Determines which adapter loads each key "
         "when multiple adapters have it, and whether loaded keys stay in L1. "
-        "Default is 'default' (pick the first adapter by index, keep loaded "
-        "keys in L1). 'skip_l1' deletes them after the read. 'retain' is a "
-        "deprecated alias of 'default'.",
+        "The 'default' policy keeps loaded keys in L1. 'skip_l1' deletes them "
+        "after the read. 'retain' is a deprecated alias of 'default'.",
+    )
+    policy_group.add_argument(
+        "--l2-prefetch-source-priority",
+        type=str,
+        choices=L2_PREFETCH_SOURCE_PRIORITIES,
+        default=None,
+        help="For built-in prefetch policies, prefer a peer (p2p_first) or a storage "
+        "backend (storage_first) on overlapping hits. Defaults to adapter index order.",
     )
     policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
@@ -1255,6 +1277,7 @@ def parse_args_to_config(
             l2_adapter_config=parse_args_to_l2_adapters_config(args),
             store_policy=args.l2_store_policy,
             prefetch_policy=args.l2_prefetch_policy,
+            l2_prefetch_source_priority=args.l2_prefetch_source_priority,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
         )
@@ -1338,6 +1361,7 @@ def parse_args_to_config(
         l2_adapter_config=l2_adapter_config,
         store_policy=args.l2_store_policy,
         prefetch_policy=args.l2_prefetch_policy,
+        l2_prefetch_source_priority=args.l2_prefetch_source_priority,
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
     )

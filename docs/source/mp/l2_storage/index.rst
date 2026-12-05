@@ -109,7 +109,8 @@ Select policies via CLI:
        ``--eviction-policy noop`` to avoid useless LRU overhead.
    * - ``--l2-prefetch-policy``
      - ``default``
-     - For each key, pick the first (lowest-indexed) adapter that has it.
+     - Serve local L1 hits first. For the remaining keys, pick the
+       lowest-indexed adapter that has the key by default.
        Prefetched keys are **retained** in L1, so later requests for the
        same prefix (e.g. a shared system prompt) hit L1.
    * - ``--l2-prefetch-policy``
@@ -120,6 +121,11 @@ Select policies via CLI:
 
 ``--l2-prefetch-policy retain`` is a deprecated alias of ``default`` and logs
 a warning.
+
+When both a peer and a storage backend hold a key, set
+``--l2-prefetch-source-priority p2p_first`` to read from the peer L1, or
+``--l2-prefetch-source-priority storage_first`` to read from storage.
+Within each source class, the lowest adapter index wins.
 
 Prefetch Concurrency
 ~~~~~~~~~~~~~~~~~~~~~

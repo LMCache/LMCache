@@ -16,6 +16,7 @@ after the reader that requested them has finished.
 # Standard
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import cast
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -29,6 +30,11 @@ from lmcache.v1.distributed.bitmap_ops.fold import (
     all_grouped,
     fold_unfold_grouped,
 )
+from lmcache.v1.distributed.config import (
+    L2_PREFETCH_SOURCE_PRIORITIES,
+    L2PrefetchSourcePriority,
+)
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import PeerL2AdapterConfigBase
 from lmcache.v1.distributed.storage_controllers.utils import (
     Bitmap2D,
     L1ManagerDescriptor,
@@ -195,12 +201,13 @@ class PrefetchPolicy(ABC):
 
 
 class DefaultPrefetchPolicy(PrefetchPolicy):
-    """Serve every needed cell from the lowest-indexed tier that holds it.
+    """Serve local L1 hits first, in ascending L1 manager index order.
 
-    L1 managers are considered before L2 adapters, and within a tier lower
-    indices win. Everything loaded from L2 is retained in L1, like keys kept
-    by the default store policy.
+    L2 adapters are considered in index order unless a source class is preferred.
+    Within a class the lowest adapter index wins. Loaded keys are retained in L1.
     """
+
+    source_priority: L2PrefetchSourcePriority | None = None
 
     def plan_load(
         self,
@@ -211,7 +218,7 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
         l2_adapter_descs: dict[int, L2AdapterDescriptor],
         fetching_policy: FetchingPolicy,
     ) -> PrefetchPlan:
-        """Plan the needed cells, L1 first, then L2, lowest index first.
+        """Plan the needed cells from local L1 first, then from eligible L2 adapters.
 
         For ``prefix``, it will consider the sliding window. For ``full``
         and ``whole_chunk``, it will require all sliding windows being negative
@@ -278,7 +285,19 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
             needed = Bitmap2D(retain) & found
 
         l1_plan, needed = _plan_tier(needed, l1_locked_keys, sorted(l1_manager_descs))
-        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, sorted(l2_adapter_descs))
+        if self.source_priority is None:
+            adapter_order = sorted(l2_adapter_descs)
+        else:
+            prefer_peer = self.source_priority == "p2p_first"
+
+            def source_order(index: int) -> tuple[bool, int]:
+                is_peer = isinstance(
+                    l2_adapter_descs[index].config, PeerL2AdapterConfigBase
+                )
+                return (is_peer != prefer_peer, index)
+
+            adapter_order = sorted(l2_adapter_descs, key=source_order)
+        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, adapter_order)
         return PrefetchPlan(l1_planned_keys=l1_plan, l2_planned_keys=l2_plan)
 
     def plan_l1_retention(
@@ -373,25 +392,59 @@ def get_registered_prefetch_policies() -> list[str]:
     return list(_PREFETCH_POLICY_REGISTRY)
 
 
-def create_prefetch_policy(name: str) -> PrefetchPolicy:
+def get_prefetch_policy_class(
+    name: str, *, source_priority: L2PrefetchSourcePriority | None = None
+) -> type[PrefetchPolicy]:
+    """Return the registered policy class for the given name and source priority.
+
+    Raises:
+        ValueError: If the name or priority is invalid, or an external policy
+            is used with an explicit source priority.
+    """
+    if (
+        source_priority is not None
+        and source_priority not in L2_PREFETCH_SOURCE_PRIORITIES
+    ):
+        raise ValueError(
+            f"Invalid l2_prefetch_source_priority {source_priority!r}, "
+            f"expected one of {L2_PREFETCH_SOURCE_PRIORITIES}"
+        )
+    if name not in _PREFETCH_POLICY_REGISTRY:
+        known = ", ".join(sorted(_PREFETCH_POLICY_REGISTRY)) or "(none)"
+        raise ValueError(f"Unknown prefetch policy {name!r}. Known: {known}")
+    if source_priority is not None and name not in _BUILTIN_PREFETCH_POLICY_NAMES:
+        raise ValueError(
+            f"External prefetch policy {name!r} does not support "
+            "--l2-prefetch-source-priority"
+        )
+    return _PREFETCH_POLICY_REGISTRY[name]
+
+
+def create_prefetch_policy(
+    name: str, *, source_priority: L2PrefetchSourcePriority | None = None
+) -> PrefetchPolicy:
     """
     Create a prefetch policy instance by name.
 
     Args:
         name: Registered policy name.
+        source_priority: Preferred L2 source for a built-in policy.
 
     Returns:
         A new PrefetchPolicy instance.
 
     Raises:
-        ValueError: If no policy is registered under the given name.
+        ValueError: If the name or priority is invalid, or an external policy
+            is used with an explicit source priority.
     """
-    if name not in _PREFETCH_POLICY_REGISTRY:
-        known = ", ".join(sorted(_PREFETCH_POLICY_REGISTRY)) or "(none)"
-        raise ValueError(f"Unknown prefetch policy {name!r}. Known: {known}")
-    return _PREFETCH_POLICY_REGISTRY[name]()
+    policy = get_prefetch_policy_class(name, source_priority=source_priority)()
+    if source_priority is not None:
+        cast(DefaultPrefetchPolicy, policy).source_priority = source_priority
+    return policy
 
 
 register_prefetch_policy("default", DefaultPrefetchPolicy)
 register_prefetch_policy("skip_l1", BufferOnlyPrefetchPolicy)
 register_prefetch_policy("retain", DefaultPrefetchPolicy)
+# Capture the built-in names before plugin modules register their policies.
+_BUILTIN_PREFETCH_POLICY_NAMES = frozenset(get_registered_prefetch_policies())

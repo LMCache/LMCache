@@ -399,12 +399,15 @@ which adapter; no cell is planned twice, and every planned cell is locked in
 the tier it is planned from. `plan_l1_retention` decides, per key loaded from
 an adapter into an L1 manager, whether it stays resident after the retrieve.
 
-`DefaultPrefetchPolicy` (`"default"`) serves each needed cell from the
-lowest-indexed tier that holds it and retains everything loaded from L2, as
-the default store policy keeps stored keys. `BufferOnlyPrefetchPolicy`
-(`"skip_l1"`) plans the same way and retains nothing, for buffer-only mode
-with the `"skip_l1"` store policy. `"retain"` is a deprecated alias of
-`"default"`.
+`DefaultPrefetchPolicy` (`"default"`) serves local L1 hits first and keeps
+keys loaded from L2 in L1. `BufferOnlyPrefetchPolicy` (`"skip_l1"`) uses the
+same load plan and deletes those keys from L1 after the reader finishes.
+`"retain"` is a deprecated alias of `"default"`.
+
+When multiple adapters hold a needed cell, the lowest adapter index wins by
+default. The built-in policies accept `--l2-prefetch-source-priority` to
+prefer peer L1 (`p2p_first`) or a storage backend (`storage_first`). Within
+each class, the lowest adapter index still wins.
 
 Policies are selected by name via `--l2-prefetch-policy` (default: `"default"`).
 New policies self-register with `register_prefetch_policy(name, cls)` at import
