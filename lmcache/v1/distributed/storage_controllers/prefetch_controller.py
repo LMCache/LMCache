@@ -41,7 +41,7 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.bitmap_ops.fold import all_grouped, fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -410,7 +410,7 @@ def _build_request(
 
 def _needs_l2_lookup(
     key_groups: list[GroupedObjectKeys],
-    l1_locked_keys: MapState,
+    l1_found: Bitmap2D,
     fetching_policy: FetchingPolicy,
 ) -> bool:
     """Return whether to look up L2, i.e. L1 alone does not serve the whole request.
@@ -420,7 +420,6 @@ def _needs_l2_lookup(
     holds every cell. L1 hits are always planned from L1, so L2 cannot add to
     such a request.
     """
-    l1_found = _merged_or_zeros(l1_locked_keys, key_groups)
     num_chunks = len(key_groups[0].keys)
     if fetching_policy == "full" or fetching_policy == "whole_chunk":
         return l1_found.popcount() < len(key_groups) * num_chunks
@@ -486,6 +485,9 @@ class InFlightPrefetchRequest:
     # Cells loaded from L2 so far, one row per key group; empty until the
     # first load result is admitted.
     l2_loaded_cells: Bitmap2D = field(default_factory=lambda: Bitmap2D([]))
+
+    # Original grid positions submitted to each L2 adapter.
+    l2_lookup_cells: dict[int, Bitmap2D] = field(default_factory=dict)
 
     # Every cell an allowed L1 held or an L2 lookup pinned, recorded before
     # the plan trims anything; reported as found_cells at finish.
@@ -575,7 +577,8 @@ class PrefetchController(StorageControllerInterface):
        the calling thread and is complete when the call returns.
     2. Read-locks the keys resident in the allowed L1 managers and submits
        lookup-and-lock tasks to every live, allowed L2 adapter, unless L1
-       alone serves the request; that request finishes here.
+       alone serves the request; that request finishes here. Columns held
+       in every row of L1 are omitted from L2 lookups.
     3. Plans which cells to serve from L1 and which to load from L2, and
        releases every lock outside the plan.
     4. Reserves L1 staging buffers for the L2 plan; on reservation failures
@@ -1299,8 +1302,7 @@ class PrefetchController(StorageControllerInterface):
         """Create the in-flight prefetch request and start the lookup phase"""
         request = _build_request(request_id, spec)
         self._in_flight_requests[request_id] = request
-        flattened_keys = request.get_flattened_keys()
-        self._lock_l1_keys(request)
+        l1_found = self._lock_l1_keys(request)
 
         # Submit lookup requests to the eligible L2 adapters.
         active_adapters = {
@@ -1315,7 +1317,7 @@ class PrefetchController(StorageControllerInterface):
         # _advance_request does.
         if not active_adapters or not _needs_l2_lookup(
             request.key_groups,
-            request.key_states.l1_locked_keys,
+            l1_found,
             request.fetching_policy,
         ):
             self._plan_load(request, {})
@@ -1323,37 +1325,46 @@ class PrefetchController(StorageControllerInterface):
             self._retire_request(request)
             return
 
-        # TODO(ApostaC): Here, we submit the full keys to L2 adapters.
-        # In the future, we can do `All keys - L1 hit keys` to reduce the
-        # L2 lookup overhead.
-        # However, for P2P case, this will require the storage manager to
-        # support unequal length of key groups. We left this as future refactor
-        # TODOs.
+        # Full and compact results have different positions in the original grid.
+        full_cells = l1_found.ones_like()
+        compact_cells = full_cells - Bitmap2D(all_grouped(l1_found.to_list()))
+        full_keys = request.get_flattened_keys()
+        compact_keys = _gather_keys(request.key_groups, compact_cells)
+        event_keys = compact_keys
         for adapter_idx, adapter in active_adapters.items():
+            if adapter.requires_lookup_for_recency:
+                lookup_cells, lookup_keys = full_cells, full_keys
+                event_keys = full_keys
+            else:
+                lookup_cells, lookup_keys = compact_cells, compact_keys
             task_id = adapter.submit_lookup_and_lock_task(
-                flattened_keys, spec.group_layout_descs
+                lookup_keys, spec.group_layout_descs
             )
             request.inflight_lookup_tasks[adapter_idx] = task_id
+            request.l2_lookup_cells[adapter_idx] = lookup_cells
 
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_PREFETCH_LOOKUP_SUBMITTED,
                 metadata={
                     "request_id": request_id,
-                    "key_count": len(flattened_keys),
+                    "key_count": len(event_keys),
                     "adapter_count": len(request.inflight_lookup_tasks),
-                    "key_count_per_salt": Counter(k.cache_salt for k in flattened_keys),
+                    "key_count_per_salt": Counter(k.cache_salt for k in event_keys),
                 },
             )
         )
 
-    def _lock_l1_keys(self, request: InFlightPrefetchRequest) -> None:
+    def _lock_l1_keys(self, request: InFlightPrefetchRequest) -> Bitmap2D:
         """Read-lock every key of the request that is resident in an allowed
         L1 manager and record the hits in ``l1_locked_keys`` and
         ``found_cells``.
 
         Args:
             request: The request whose keys are looked up.
+
+        Returns:
+            The union of L1 read locks across allowed managers.
 
         Note:
             Locks are taken regardless of the lock mode; under ``NO_LOCK``
@@ -1362,6 +1373,7 @@ class PrefetchController(StorageControllerInterface):
         flattened_keys = request.get_flattened_keys()
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
+        l1_found = request.found_cells.zeros_like()
         completed = False
         try:
             for l1_idx, l1_manager in self._l1_managers.items():
@@ -1392,11 +1404,13 @@ class PrefetchController(StorageControllerInterface):
                     res_bitmap, num_rows, num_cols
                 )
                 request.key_states.l1_locked_keys[l1_idx] = l1_found_bitmap
-                request.found_cells += l1_found_bitmap
+                l1_found += l1_found_bitmap
             completed = True
         finally:
             if not completed:
                 self._release_all_locks(request)
+        request.found_cells = l1_found
+        return l1_found
 
     def _plan_load(
         self,
@@ -1454,8 +1468,6 @@ class PrefetchController(StorageControllerInterface):
             signaled_adapters: Set of adapter indices that have signaled
                 completion of lookup tasks.
         """
-        num_rows = len(request.key_groups)
-        num_cols = len(request.key_groups[0].keys)
         for adapter_idx in list(request.inflight_lookup_tasks):
             if adapter_idx not in signaled_adapters:
                 continue
@@ -1467,12 +1479,9 @@ class PrefetchController(StorageControllerInterface):
             if result is None:
                 continue
 
-            # Update the l2 locked key states
-            # NOTE: since we do full global bitmap for L2 load, we use
-            # _scatter_bitmaps_full_global instead of _scatter_bitmaps here.
-            # Will be changed in the future after we implemented partial L2
-            # lookup.
-            l2_found_bitmap = _scatter_bitmaps_full_global(result, num_rows, num_cols)
+            l2_found_bitmap = _scatter_bitmaps(
+                request.l2_lookup_cells.pop(adapter_idx), result
+            )
             request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
             request.found_cells += l2_found_bitmap
 

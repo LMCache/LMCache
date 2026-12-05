@@ -81,6 +81,8 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import get_event_bus
 from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
     BorrowingMockL2AdapterConfig,
@@ -169,7 +171,8 @@ def make_l1_config(
     """Create an L1 manager config of the given capacity.
 
     A non-lazy pool enforces ``size_in_bytes`` exactly; the default follows
-    the platform's preferred allocation mode.
+    the platform's preferred allocation mode. Test managers use private
+    allocations so multiple tiers in one process have separate pools.
     """
     return L1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
@@ -177,6 +180,7 @@ def make_l1_config(
             use_lazy=should_use_lazy_alloc() if use_lazy is None else use_lazy,
             init_size_in_bytes=min(size_in_bytes, 64 * 1024 * 1024),
             align_bytes=0x1000,
+            shm_name="",
         ),
         write_ttl_seconds=600,
         read_ttl_seconds=300,
@@ -1469,17 +1473,205 @@ class TestSlidingWindowRows:
 
 
 class LookupCountingAdapter(MockL2Adapter):
-    """MockL2Adapter that counts the lookup tasks submitted to it."""
+    """MockL2Adapter that records submitted lookup batches."""
 
     def __init__(self) -> None:
         super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
         self.lookup_count = 0
+        self.lookup_keys: list[list[ObjectKey]] = []
 
     def submit_lookup_and_lock_task(
         self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
     ) -> L2TaskId:
+        """Record the public lookup input before submitting the task."""
         self.lookup_count += 1
+        self.lookup_keys.append(list(keys))
         return super().submit_lookup_and_lock_task(keys, group_layout_descs)
+
+
+class TestPartialL2Lookup:
+    @pytest.mark.parametrize(
+        "resident_columns, lookup_columns",
+        [
+            (([], []), [0, 1, 2, 3, 4]),
+            (([0, 1, 2], [0, 1, 2]), [3, 4]),
+            (([0, 2, 4], [0, 2, 4]), [1, 3]),
+            (([0, 1, 2, 3], [0, 2]), [1, 3, 4]),
+        ],
+        ids=["cold", "prefix", "holes", "different_rows"],
+    )
+    def test_lookup_omits_only_complete_l1_columns(
+        self,
+        l1_manager: DramL1Manager,
+        resident_columns: tuple[list[int], list[int]],
+        lookup_columns: list[int],
+    ) -> None:
+        """L2 receives a rectangular subset; results retain original positions."""
+        adapter = LookupCountingAdapter()
+        rows = [[make_object_key(i, gid=gid) for i in range(5)] for gid in range(2)]
+        keys = [key for row in rows for key in row]
+        store_keys_in_l2(adapter, keys, make_layout())
+        resident = [
+            row[i]
+            for row, columns in zip(rows, resident_columns, strict=True)
+            for i in columns
+        ]
+        if resident:
+            write_keys_to_l1(l1_manager, resident, make_layout())
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            expected_keys = [row[i] for row in rows for i in lookup_columns]
+            with patch.object(get_event_bus(), "publish") as publish:
+                request_id = ctrl.submit_prefetch_request(
+                    make_spec(
+                        [make_group(row, gid=gid) for gid, row in enumerate(rows)],
+                        fetching_policy="prefix",
+                    )
+                )
+                result = wait_for_result(ctrl, request_id)
+            assert adapter.lookup_keys == [expected_keys]
+            lookup_events = [
+                call.args[0]
+                for call in publish.call_args_list
+                if call.args[0].event_type == EventType.L2_PREFETCH_LOOKUP_SUBMITTED
+            ]
+            assert [event.metadata["key_count"] for event in lookup_events] == [
+                len(expected_keys)
+            ]
+            assert row_bits(result, 0) == list(range(5))
+            assert row_bits(result, 1) == list(range(5))
+            assert hit_counts(result) == (len(resident), len(keys) - len(resident))
+            assert result is not None and result.found_cells is not None
+            assert [row.get_indices_list() for row in result.found_cells] == [
+                list(range(5)),
+                list(range(5)),
+            ]
+            assert_read_locked(l1_manager, keys)
+            assert_l2_unlocked(adapter)
+            l1_manager.finish_read(keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    @pytest.mark.parametrize("dram_only", [False, True])
+    def test_lookup_uses_only_allowed_l1_managers(
+        self, l1_manager: DramL1Manager, dram_only: bool
+    ) -> None:
+        """Filtering uses the union of allowed L1 tiers, never excluded tiers."""
+        adapter = LookupCountingAdapter()
+        cxl = DramL1Manager(make_l1_config())
+        keys = [make_object_key(i) for i in range(5)]
+        write_keys_to_l1(l1_manager, [keys[0], keys[2]], make_layout())
+        write_keys_to_l1(cxl, [keys[1], keys[4]], make_layout())
+        store_keys_in_l2(adapter, keys, make_layout())
+        ctrl = make_dram_cxl_controller(l1_manager, cxl, [adapter])
+        ctrl.start()
+        try:
+            spec = single_row_spec(
+                keys,
+                allowed_l1_memory_tags=frozenset({DRAM_TAGS}) if dram_only else None,
+            )
+            result = wait_for_result(ctrl, ctrl.submit_prefetch_request(spec))
+            assert adapter.lookup_keys == [
+                [keys[1], keys[3], keys[4]] if dram_only else [keys[3]]
+            ]
+            assert row_bits(result) == list(range(5))
+            assert hit_counts(result) == ((2, 3) if dram_only else (4, 1))
+            assert_l2_unlocked(adapter)
+            if dram_only:
+                assert cxl.is_key_evictable(keys[1])
+                assert cxl.is_key_evictable(keys[4])
+                l1_manager.finish_read(keys)
+            else:
+                l1_manager.finish_read([keys[0], keys[2], keys[3]])
+                cxl.finish_read([keys[1], keys[4]])
+        finally:
+            ctrl.stop()
+            adapter.close()
+            cxl.close()
+
+    @pytest.mark.parametrize(
+        "middle_l2_columns, retained, hits, found",
+        [
+            ([3], [0, 1, 2, 3, 4, 5], (3, 3), [0, 1, 2, 3, 4, 5]),
+            ([], [0, 1, 2], (2, 1), [0, 1, 2, 4, 5]),
+        ],
+        ids=["complete_prefix", "middle_miss"],
+    )
+    def test_sparse_results_from_multiple_adapters_keep_their_columns(
+        self,
+        l1_manager: DramL1Manager,
+        middle_l2_columns: list[int],
+        retained: list[int],
+        hits: tuple[int, int],
+        found: list[int],
+    ) -> None:
+        """Merge compact results at their original columns before prefix folding."""
+        adapters = [LookupCountingAdapter(), LookupCountingAdapter()]
+        keys = [make_object_key(i) for i in range(6)]
+        write_keys_to_l1(l1_manager, [keys[0], keys[2], keys[4]], make_layout())
+        store_keys_in_l2(adapters[0], [keys[1], keys[5]], make_layout())
+        if middle_l2_columns:
+            store_keys_in_l2(
+                adapters[1], [keys[i] for i in middle_l2_columns], make_layout()
+            )
+        ctrl = make_controller(l1_manager, adapters)
+        ctrl.start()
+        try:
+            result = wait_for_result(
+                ctrl, ctrl.submit_prefetch_request(single_row_spec(keys))
+            )
+            assert row_bits(result) == retained
+            assert hit_counts(result) == hits
+            assert result is not None and result.found_cells is not None
+            assert result.found_cells[0].get_indices_list() == found
+            for adapter in adapters:
+                assert adapter.lookup_keys == [[keys[1], keys[3], keys[5]]]
+                assert_l2_unlocked(adapter)
+            assert l1_manager.is_key_evictable(keys[4]) == (4 not in retained)
+            l1_manager.finish_read([keys[i] for i in retained])
+        finally:
+            ctrl.stop()
+            for adapter in adapters:
+                adapter.close()
+
+
+@pytest.mark.parametrize("window, expected_probes", [(2, 46), (8, 34)])
+def test_window_tail_only_trims_columns_warm_in_both_rows(
+    l1_manager: DramL1Manager, window: int, expected_probes: int
+) -> None:
+    """Windowed rows with a cold new tail share only part of their L1 overlap."""
+    adapter = LookupCountingAdapter()
+    full = [make_object_key(i, gid=0) for i in range(25)]
+    sliding = [make_object_key(i, gid=1) for i in range(25)]
+    layout = make_layout()
+    store_keys_in_l2(adapter, full + sliding, layout)
+    write_keys_to_l1(l1_manager, full[:-1] + sliding[-window - 1 : -1], layout)
+    ctrl = make_controller(l1_manager, [adapter])
+    ctrl.start()
+    try:
+        result = wait_for_result(
+            ctrl,
+            ctrl.submit_prefetch_request(
+                make_spec(
+                    [make_group(full, gid=0), make_group(sliding, gid=1, window=window)]
+                )
+            ),
+        )
+        assert len(adapter.lookup_keys) == 1
+        expected = (
+            full[: -window - 1] + full[-1:] + sliding[: -window - 1] + sliding[-1:]
+        )
+        assert len(expected) == expected_probes
+        assert adapter.lookup_keys[0] == expected
+        assert row_bits(result, 0) == list(range(25))
+        assert row_bits(result, 1) == list(range(25 - window, 25))
+        assert_l2_unlocked(adapter)
+        l1_manager.finish_read(full + sliding[-window:])
+    finally:
+        ctrl.stop()
+        adapter.close()
 
 
 class TestL1ServesWholeRequest:
@@ -2482,6 +2674,59 @@ def _p2p_peers(
     finally:
         for adapter in adapters:
             adapter.close()
+
+
+def test_p2p_lookup_preserves_peer_recency_for_l1_covered_columns(
+    l1_manager: DramL1Manager,
+) -> None:
+    """A peer refreshes the covered prefix while a local adapter skips it."""
+    keys = [make_object_key(i) for i in range(4)]
+    cold_keys = [make_object_key(i) for i in range(100, 102)]
+    peer_order = keys + cold_keys
+    lookup_sizes: list[int] = []
+    local = LookupCountingAdapter()
+    layout = make_layout()
+    write_keys_to_l1(l1_manager, keys[:2], layout)
+    store_keys_in_l2(local, keys[2:3], layout)
+
+    def peer_lookup(
+        requested: list[ObjectKey], _layouts: dict[int, MemoryLayoutDesc]
+    ) -> _PeerFuture:
+        lookup_sizes.append(len(requested))
+        for key in requested:
+            peer_order.remove(key)
+            peer_order.append(key)
+        return _PeerFuture(value=7)
+
+    with _p2p_peers(["holds"], len(keys)) as (peers, clients):
+        client = clients[0]
+        client.p2p_lookup_and_lock.side_effect = peer_lookup
+        client.p2p_query_lookup_results.side_effect = lambda *_args: _PeerFuture(
+            value=[
+                TransferChannelAddress(offset=i, size=1)
+                for i in range(lookup_sizes[-1])
+            ]
+        )
+        ctrl = make_controller(l1_manager, [local, *peers], DefaultPrefetchPolicy())
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+            result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == [0, 1, 2, 3]
+            l1_manager.finish_read(keys)
+            assert local.lookup_keys == [keys[2:]]
+            assert wait_for_condition(
+                lambda: sum(
+                    len(call.args[0])
+                    for call in client.p2p_unlock_objects.call_args_list
+                )
+                == lookup_sizes[-1]
+            )
+            assert peer_order[:2] == cold_keys
+            assert client.p2p_lookup_and_lock.call_args.args[0] == keys
+        finally:
+            ctrl.stop()
+            local.close()
 
 
 class TestP2PPeerFailures:
