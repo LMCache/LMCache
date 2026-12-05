@@ -28,7 +28,7 @@ from fastapi import FastAPI
 import httpx
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_coordinator.background_loops import (
     BackgroundLoops,
@@ -82,7 +82,7 @@ from lmcache.v1.mp_coordinator.persistence.store import (
 from lmcache.v1.mp_coordinator.views import build_views
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.server_config import ServerConfigRegistry
-from lmcache.v1.utils.router_discovery import discover_api_routers
+from lmcache.v1.server_common.router_discovery import discover_api_routers
 
 logger = init_logger(__name__)
 
@@ -310,7 +310,12 @@ def create_app(
     app.state.http_authentication = (
         http_authentication or CoordinatorAuthenticationConfig()
     )
-    app.add_middleware(CoordinatorAuthenticationMiddleware)
+    # ``None`` keeps the historical list; a configured tuple replaces it, so
+    # an operator can require a key for /metrics or for every path.
+    app.add_middleware(
+        CoordinatorAuthenticationMiddleware,
+        public_paths=config.public_endpoints,
+    )
 
     apis_path = Path(__file__).parent / "http_apis"
     package = f"{__package__}.http_apis"

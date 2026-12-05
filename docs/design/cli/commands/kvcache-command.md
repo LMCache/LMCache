@@ -19,13 +19,14 @@ sequence.
 
 ### All management goes through HTTP
 
-ZMQ is reserved for **performance-critical data-path** communication between the
-inference engine and LMCache (store, retrieve, prefetch). Every `lmcache kvcache`
-CLI operation goes through the **MP HTTP server**
-(`lmcache/v1/multiprocess/http_server.py`).
+The gRPC request transport is reserved for **performance-critical data-path**
+communication between the inference engine and LMCache (store, retrieve,
+prefetch). Every `lmcache kvcache` CLI operation goes through the **MP HTTP
+server** (`lmcache/v1/multiprocess/http_server.py`).
 
-Today some operations (e.g. `pin`) only have ZMQ implementations. These
-need new HTTP endpoints on the MP HTTP server before the CLI can use them.
+Today some operations (e.g. `pin`) only have request-transport
+implementations. These need new HTTP endpoints on the MP HTTP server before
+the CLI can use them.
 
 ### Indexing KV caches
 
@@ -228,8 +229,8 @@ All CLI operations target the **MP HTTP server**
 | CLI sub-command | What exists today | New endpoint needed on MP HTTP server |
 |----------------|------------------|---------------------------------------|
 | `info` | No per-request HTTP endpoint | `GET /kvcache-info?request_id=...` returning chunk ranges, locations, pinned status |
-| `pin` | ZMQ only (no HTTP) | `POST /pin` accepting request-id, returning OK or REJECTED with reason |
-| `compress` | ZMQ only (no HTTP) | `POST /compress` accepting request-id + method |
+| `pin` | Not yet exposed over HTTP | `POST /pin` accepting request-id, returning OK or REJECTED with reason |
+| `compress` | Not yet exposed over HTTP | `POST /compress` accepting request-id + method |
 
 ---
 

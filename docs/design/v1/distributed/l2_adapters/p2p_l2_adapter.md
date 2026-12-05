@@ -25,16 +25,18 @@ the full system context.
 
 | Dependency | Used for |
 |---|---|
-| `RequestClient` → peer's P2P controller | lookup-and-lock, query, unlock, reserve-write and finish-write RPCs over ZMQ or gRPC |
+| `P2PClient` → peer's P2P controller | lookup-and-lock, query, unlock, reserve-write and finish-write RPCs over gRPC |
 | `TransferChannelContext` / `TransferChannelClient` | translating local L1 addresses + reading and writing the peer's L1 |
 | `PeriodicEventNotifier` | pulsing the lookup / load event fds, and the store fd when writes are enabled (see below) |
 
 ## Class layout
 
 ```
-PeerL2AdapterBase   lookup/unlock RPCs, event fds, no-op stores, close
-└── P2PL2Adapter    import the peer region; RDMA load and, when enabled,
-                    RDMA store over the transfer channel
+PeerL2AdapterBase             lookup/unlock RPCs, event fds, no-op stores, close
+├── P2PL2Adapter              import the peer region; RDMA load and, when enabled,
+│                             RDMA store over the transfer channel
+└── BorrowingPeerL2AdapterBase  keep the owner's lock as a lease; no copy
+    └── GdrPeerL2Adapter      see [gdr_peer_l2_adapter.md](gdr_peer_l2_adapter.md)
 ```
 
 The base holds the RPC control plane so another way of reading a peer can
@@ -58,7 +60,12 @@ means, while the polling, timeout and failure handling around it stay shared:
 | Strategy | What `_process_lookup_result` does with a hit |
 |---|---|
 | Copy (`P2PL2Adapter`) | records the address; a later load copies the bytes into local L1 |
-| Lend (a follow-up subclass, e.g. GPU-direct or CXL in place) | keeps the reservation and hands L1 a borrowed view; no copy, no local capacity |
+| Borrow (`BorrowingPeerL2AdapterBase`) | keeps the reservation; the load binds it into the shadow L1's placeholder; no copy, no local capacity |
+
+`BorrowingPeerL2AdapterBase` wants a `SHADOW` L1. Its `submit_load_task`
+binds each placeholder to the key's reservation through the
+`_bind_borrowed_object` hook, and `close` refuses while a lease is live. See
+[gdr_peer_l2_adapter.md](gdr_peer_l2_adapter.md).
 
 ## Lifecycle
 
@@ -69,9 +76,10 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
 1. **lookup-and-lock** — send `P2P_LOOKUP_AND_LOCK([keys, group_layout_descs])` to the
    peer; it read-locks every L1-resident key (sparse; gaps allowed) and
    returns a task id.
-2. **query** — poll `P2P_QUERY_LOOKUP_RESULTS(task_id)`; once ready the peer
-   returns one `TransferChannelAddress` per key (invalid offset for keys it did
-   not lock). The adapter stashes the valid addresses keyed by `ObjectKey` and
+2. **query** — `P2P_QUERY_LOOKUP_RESULTS(task_id)`, sent as soon as the
+   lookup is acknowledged; once ready the peer returns one
+   `TransferChannelAddress` per key (invalid offset for keys it did not
+   lock). The adapter stashes the valid addresses keyed by `ObjectKey` and
    reports a found/not-found `Bitmap` to the prefetch controller.
 3. **load** — for the found keys, translate the local destination objects'
    `(shm_offset, shm_byte_length)` into transfer-channel addresses, pair them
@@ -79,37 +87,83 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
    maps the read's `succeeded_mask` to a `Bitmap`.
 4. **unlock** — `P2P_UNLOCK_OBJECTS([keys])` releases the peer's read locks and
    drops the stashed addresses. Fire-and-forget: the result future is not awaited.
+   An address stays until every lookup that hit its key has been unlocked.
 
 `group_layout_descs` (one `MemoryLayoutDesc` per object group) is the advisory
 hint added to the L2 lookup interface; the P2P adapter forwards the real
 descriptors verbatim so the peer can size objects.
 
-## Why the periodic notifier
+## Completion signaling
 
-Neither the lookup RPC nor the transfer-channel read exposes a completion fd:
-the request response resolves asynchronously in the selected transport, and
-the RDMA read completes inside the transfer engine. So the adapter registers
-its lookup and load event fds with the `PeriodicEventNotifier` singleton, which
-pulses them every few milliseconds. Each pulse drives the prefetch controller
-to re-poll `query_lookup_and_lock_result` / `query_load_result`, which in turn
-check the in-flight RPC / transfer state. With writes disabled the store fd is
-not pulsed; the no-op store signals it directly on submit. With writes enabled
-the store fd is pulsed too, so the store controller keeps calling
-`pop_completed_store_tasks` to notice finished transfers and expired stores
-(see *Store* below).
+The lookup is driven by RPC completions, not by polling. The lookup and query
+RPC futures run a done-callback on the gRPC channel's thread (or on the
+sending thread when the call is already done):
 
-Both RPCs are non-blocking handlers, so the adapter uses **submit-then-wait**:
-`submit_lookup_and_lock_task` submits the lookup and waits (hard-coded ~3 s) for
-the task id; each `query_lookup_and_lock_result` pulse submits
-`P2P_QUERY_LOOKUP_RESULTS` and waits — `None` means not ready (re-queried on the
-next pulse), addresses mean ready.
+```
+submit_lookup_and_lock_task ──► P2P_LOOKUP_AND_LOCK ──ack──► P2P_QUERY_LOOKUP_RESULTS
+  (returns at once)                                              │ addresses
+                                                                 ▼
+                                     store addresses, signal the lookup event fd
+```
+
+`submit_lookup_and_lock_task` returns immediately, so the prefetch loop never
+blocks on a peer, and a completed lookup is picked up on the next prefetch-loop
+wakeup instead of the next periodic pulse (one pulse is up to
+`--periodic-notifier-interval-ms`, 5 ms by default). The lookup task state is
+shared with those callbacks and guarded by a lock. Failures stay bounded:
+
+- an ack that does not arrive within ~3 s, or a failed ack, is a miss;
+- an unanswered result query is not sent again: a gRPC call fails once the
+  connection is seen to drop, and a copy of one stuck behind an unready
+  channel or a silent peer would wait the same way;
+- a failed query is retried once, and a second failure is a miss;
+- the lookup deadline (`lookup_timeout_s`) still bounds the whole lookup;
+- a lookup acknowledgement that fails because the peer is down
+  (`UNAVAILABLE` or `CANCELLED`) or past the ~3 s lookup RPC deadline (a
+  frozen peer) marks the peer unhealthy (`_PeerHealth`); other ack errors
+  are only a miss. While marked, lookups to the peer are a miss at once,
+  without an RPC, and the first of them sends a probe that no request waits
+  on: a lookup of no keys. It locks nothing, so it waits for a connection
+  with the ~3 s deadline, and a peer that is down is probed at most once per
+  deadline. An acknowledged probe clears the mark. Trade-off: a peer that acks lookups but
+  never answers their queries is not marked, and each lookup to it waits
+  `lookup_timeout_s`.
+
+The lookup RPC fails fast instead of waiting for a connection and has the
+~3 s deadline, so lookups no longer pile up behind a peer that is down:
+waiting for a connection, they were all sent, and read-locked their keys
+until the peer's read TTL, when the peer came back. The query still waits
+for a connection and has no deadline: it is only sent after the peer acked,
+so a short connection drop delays it instead of losing the result, and the
+peer hands a result out once, so a reply after a deadline would be lost
+with its read locks.
+The deadline does not stop a peer from running a lookup that it received in
+time but handled after the deadline (for example while its handler threads
+were busy): the requester has dropped it by then, so its read locks last
+until the TTL.
+
+The transfer-channel read exposes no completion fd: the RDMA read completes
+inside the transfer engine. So the adapter also registers its lookup and load
+event fds with the `PeriodicEventNotifier` singleton, which pulses them every
+few milliseconds. Each pulse drives the prefetch controller to re-poll
+`query_load_result` (and a lookup whose result was not ready yet). With writes
+disabled the store fd is not pulsed; the no-op store signals it directly on
+submit. With writes enabled the store fd is pulsed too, so the store controller
+keeps calling `pop_completed_store_tasks` to notice finished transfers and
+expired stores (see *Store* below).
 
 ## Timeouts
 
 P2P is error-prone, so both queries are bounded by a per-task deadline
 (`lookup_timeout_s` / `load_timeout_s`). A lookup past its deadline returns an
-all-zero `Bitmap` (treated as a miss); a load past its deadline returns an
-all-zero `Bitmap` (treated as a failure). The prefetch controller then trims
+all-zero `Bitmap` (treated as a miss) unless its result already arrived, in
+which case the result is used so the peer's read locks are released normally
+(a reply arriving after the expiring poll is dropped, and those locks expire
+with the peer's lock TTL). The same holds whenever the peer may have locked
+keys the requester never learns: an ack that lands after its deadline, or a
+lookup whose result query failed twice. The requester cannot unlock keys it
+does not know were locked, so those locks also expire by TTL. A load past its deadline returns an all-zero
+`Bitmap` (treated as a failure). The prefetch controller then trims
 those keys as if the peer never had them.
 
 On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
@@ -178,10 +232,14 @@ RESERVING ──► WRITING ──► COMMITTING ──► success
 
 Because the reservation's callback runs on the receive thread while the store
 loop polls, the store bookkeeping is guarded by one lock. A callback for a
-store that already failed (deadline, close) does nothing.
+store that already failed does not start a transfer. If it is the reservation
+answer that arrives after the store's deadline, the adapter immediately asks
+the peer to discard the buffers it reserved, so they do not stay reserved
+until the peer's write TTL.
 
-Why callbacks and not polling or waiting, measured across two nodes with
-about 1 GB per store task over ZMQ (median per-task latency):
+Why callbacks and not polling or waiting: the original store-path implementation
+was measured across two nodes with about 1 GB per task over ZMQ (median
+per-task latency):
 
 | Object size × count | Poll every step on the 5 ms pulse | Wait for the reservation in `submit_store_task` | Callbacks |
 |---|---|---|---|
@@ -196,6 +254,9 @@ callbacks `submit_store_task` returns in under 0.1 ms in every case; the
 receive thread is busy for 0.25 ms (16 keys) to 2.4 ms (1000 keys) while it
 submits the transfer.
 
+These figures motivate the callback design; they predate the independent P2P
+gRPC control service and are not current gRPC performance evidence.
+
 **Success means every key of the task is resident on the peer.** A store
 policy may delete the local copies after a successful store, so a task where
 the peer reserved, received or committed only some keys is a failure
@@ -206,7 +267,7 @@ the keys that were written and committed.
 |---|---|---|
 | Peer L1 full | invalid addresses, task fails | nothing reserved; counted in `l1.allocation.failed` with `during="p2p_store"` |
 | Key already resident or being written on the peer | invalid address, task fails | untouched |
-| Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline | whatever it reserved expires by the L1 write TTL |
+| Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline; buffers from an answer that arrives later are handed back at once | buffers it reserved without the requester ever hearing of it (for example a request delivered after the requester dropped the peer) expire by the L1 write TTL |
 | RDMA write fails for some keys | sends the mask, task fails | commits the written keys, frees the rest |
 | Transfer not finished at the deadline | tells the peer to discard, task fails | frees the buffers |
 | Requester dies mid-store | — | reservation expires by the L1 write TTL; eviction or the next writer of the key takes the buffer |
@@ -244,18 +305,29 @@ storage manager owns its lifecycle. The config carries the peer's two URLs:
 ```json
 {
   "type": "p2p",
-  "peer_mq_server_url": "tcp://peer-host:5555",
+  "peer_mq_server_url": "grpc://peer-host:9555",
   "peer_transfer_channel_server_url": "peer-host:7600",
   "lookup_timeout_s": 10.0,
   "load_timeout_s": 10.0,
   "write_enabled": false,
-  "store_timeout_s": 10.0
+  "store_timeout_s": 10.0,
+  "write_l1_usage_threshold": 0.7
 }
 ```
 
-`write_enabled` and `store_timeout_s` are optional and default to the values
-shown. Adapters the P2P controller creates for discovered peers use the
-defaults, so they do not write.
+`peer_mq_server_url` points to the peer's independent gRPC control service;
+its port must match the peer's `--p2p-rpc-port` (9555 in this example).
+
+`write_enabled`, `store_timeout_s` and `write_l1_usage_threshold` are optional
+and default to the values shown. The adapter itself does not read
+`write_l1_usage_threshold`; it is the local DRAM L1 usage from which the `p2p`
+store policy sends objects to this adapter (see
+[`storage_controllers/store_policy.md`](../storage_controllers/store_policy.md)).
+
+The adapters the P2P controller creates for discovered peers take the three
+values from the server's P2P flags: `--enable-p2p-write`,
+`--p2p-store-timeout` and `--p2p-write-l1-usage-threshold`. Without
+`--enable-p2p-write` they do not write.
 
 ## close()
 
