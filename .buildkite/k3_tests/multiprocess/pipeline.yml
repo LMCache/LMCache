@@ -471,6 +471,7 @@ steps:
           # Build 7326 hit the 10s MP request timeout during startup KV
           # registration. Use the 60s timeout used by autostart and SGLang.
           LMCACHE_MP_MQ_TIMEOUT: "60"
+          CI_TRACE_KV_REGISTRATION: "1"
         timeout_in_minutes: 30
         agents: { queue: "k8s" }
         plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
