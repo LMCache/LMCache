@@ -86,3 +86,5 @@ _zz_report()
 
 def test_zz_i149203_canary():
     assert True
+
+# sync-trigger bump: 2026-12-05T11:40Z
