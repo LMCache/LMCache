@@ -14,6 +14,7 @@ from typing import Callable, Protocol, Sequence
 import torch
 
 # First Party
+from lmcache.v1.common.assembled_chunk import ChunkSource
 from lmcache.v1.memory_management import MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
@@ -62,7 +63,9 @@ class BulkyTransfer:
     """Consecutive chunks of one object group, all of one engine.
 
     Attributes:
-        memory_objs: One object per chunk of the whole group.
+        memory_objs: One chunk of the whole group per entry; the run's
+            entries are of the kind its engine moves (L1 objects for GPU DMA,
+            assembled chunks for assembled DMA).
         object_group_id: Object group index.
         chunk_range: [start, end) chunks of the run.
         skip_first_n_tokens: Leading tokens not written.
@@ -73,7 +76,7 @@ class BulkyTransfer:
         block_ids_host: The same ids on the host; may be empty.
     """
 
-    memory_objs: Sequence[MemoryObj | None]
+    memory_objs: Sequence[ChunkSource | None]
     object_group_id: int
     chunk_range: tuple[int, int]
     skip_first_n_tokens: int

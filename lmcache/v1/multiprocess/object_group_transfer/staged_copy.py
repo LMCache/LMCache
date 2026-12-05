@@ -13,6 +13,7 @@ from lmcache import device_ops
 from lmcache.v1.common.assembled_chunk import ChunkSource
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.ops_types import StagingCopy
 from lmcache.v1.gpu_connector.gpu_ops import build_staging_copies
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
@@ -47,7 +48,7 @@ def native_plan_available() -> bool:
 def run_object_group_transfer_plan(
     cache_context: BaseCacheContext,
     block_ids_gpu: list[torch.Tensor],
-    memory_objs: Sequence[MemoryObj | None],
+    memory_objs: Sequence[ChunkSource | None],
     object_group_id: int,
     batch_size: int,
     skip_first_n_tokens: int,
@@ -55,6 +56,9 @@ def run_object_group_transfer_plan(
     *,
     transfer_key: str,
     chunk_range: tuple[int, int] | None = None,
+    build_staging: Callable[
+        [Sequence[Any], Sequence[torch.Tensor], bool], list[StagingCopy]
+    ] = build_staging_copies,
 ) -> None:
     """Plan and execute one object group's transfer in a single native call.
 
@@ -65,14 +69,14 @@ def run_object_group_transfer_plan(
     throughout) and hands the whole plan to ``execute_object_group_transfer``,
     which issues all of it on the stream within a single GIL release.
 
-    Requires every object in the range to be host memory (staged through
-    the lazy-allocator path).
+    Requires every chunk in the range to be one ``build_staging`` accepts.
 
     Args:
         cache_context: The GPU cache context containing the KV cache information.
         block_ids_gpu: GPU block IDs, indexed by LMCache KV group index.
-        memory_objs: The MemoryObj instances to copy. None entries are only
-            valid for D2H (the batch is skipped); H2D raises.
+        memory_objs: The chunks to copy, of the kind ``build_staging`` takes.
+            None entries are only valid for D2H (the batch is skipped); H2D
+            raises.
         object_group_id: Index of the object group being copied.
         batch_size: Number of memory objects per batched copy.
         skip_first_n_tokens: Tokens to skip writing at the start of the range.
@@ -81,10 +85,15 @@ def run_object_group_transfer_plan(
             on every phase-timing sample (a request issues several transfers,
             so the request id cannot identify one).
         chunk_range: ``[start, end)`` chunks to move; None means all.
+        build_staging: Builds the ``StagingCopy`` descriptors of one batch
+            from its objects, their staging regions and whether it is H2D;
+            the default copies whole lazy objects, the assembled DMA engine
+            passes one that copies column spans.
 
     Raises:
         ValueError: If a None entry is found in memory_objs when direction is
-            H2D, or if an object's size does not match its GPU staging buffer.
+            H2D, or as ``build_staging`` raises (the default: an object's size
+            does not match its GPU staging buffer); nothing is queued then.
     """
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
@@ -178,7 +187,7 @@ def run_object_group_transfer_plan(
 
         skip_tokens_in_chunk = effective_start - batch_start_token
 
-        staging = build_staging_copies(
+        staging = build_staging(
             memory_object_batch,
             object_group_buffers[:batch_len],
             is_h2d,

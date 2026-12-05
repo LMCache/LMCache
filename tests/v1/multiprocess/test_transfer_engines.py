@@ -457,6 +457,8 @@ def test_assembled_chunks_skip_the_direct_path(
     """With the direct path available, plain host runs take it and the
     assembled chunks between them are staged by their own engine."""
     calls: list[tuple[str, tuple[int, int]]] = []
+    # The mock chunks have no sources for the engine's native plan.
+    monkeypatch.setattr(assembled_dma, "native_plan_available", lambda: False)
     monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: True)
     monkeypatch.setattr(gpu_dma, "direct_transfer_supported", lambda *a: True)
     monkeypatch.setattr(
