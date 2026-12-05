@@ -269,7 +269,7 @@ echo "--- :python: Installing LMCache from source"
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE:-0.0.0+ci}"
 uv pip freeze | sort > /tmp/env-before-lmcache.txt
 . tools/ensure_rust.sh
-uv pip install -r requirements/build.txt
+uv pip install "setuptools-rust>=1.11,<1.14"
 uv pip install -e . --no-build-isolation
 
 # Editable installs do not run setuptools' build_py hook. Install the pinned

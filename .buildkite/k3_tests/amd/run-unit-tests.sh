@@ -32,7 +32,7 @@ uv pip install -r requirements/rocm_core.txt
 uv pip install -r requirements/common.txt
 uv pip install -r requirements/test.txt
 . tools/ensure_rust.sh
-uv pip install -r requirements/build.txt
+uv pip install "setuptools-rust>=1.11,<1.14"
 uv pip install -e . --no-build-isolation
 uv pip freeze
 
