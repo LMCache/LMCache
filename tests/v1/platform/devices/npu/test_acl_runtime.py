@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise real ACL context helpers with CPU-only native boundary substitutes."""
+"""Exercise ACL context helpers and Host allocation discovery on CPU."""
 
 # Standard
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call
+import ctypes
 import logging
 import sys
 
@@ -13,7 +15,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.platform.devices.npu import acl_context
+from lmcache.v1.platform.devices.npu import acl_runtime
 
 _TARGET_CONTEXT = 0x2000
 _OTHER_CONTEXT = 0x1000
@@ -44,7 +46,7 @@ def acl(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setitem(sys.modules, "hixl", None)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
 
-    boundary.runtime = acl_context
+    boundary.runtime = acl_runtime
     return boundary
 
 
@@ -121,7 +123,7 @@ def test_restore_failure_preserves_call_outcome(
     """A restoration RuntimeError must not replace a result or the original error."""
     # LMCache loggers do not propagate to pytest's root log handler.
     monkeypatch.setattr(
-        acl_context.logger, "handlers", [*acl_context.logger.handlers, caplog.handler]
+        acl_runtime.logger, "handlers", [*acl_runtime.logger.handlers, caplog.handler]
     )
     body_error = ValueError("native call failed")
     result = object()
@@ -190,3 +192,49 @@ def test_acl_getter_error_propagates_before_context_switch(
                 body()
     body.assert_not_called()
     acl.native.set_context.assert_not_called()
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["missing-acl", "missing-free"])
+def test_load_host_allocation_uses_ctypes_pair(
+    monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    """Both operations use libascendcl if the official pair is incomplete."""
+    python_malloc = Mock()
+    acl = SimpleNamespace(rt=SimpleNamespace(malloc_host=python_malloc))
+    monkeypatch.setitem(sys.modules, "acl", acl if partial else None)
+    monkeypatch.setenv("ASCEND_HOME_PATH", "/opt/ascend/ascend-toolkit")
+
+    def malloc(ptr: Any, size: int) -> int:
+        ptr[0] = 0xCAFE0000
+        return 0 if size == 4096 else 1
+
+    malloc_fn = ctypes.CFUNCTYPE(
+        ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t
+    )(malloc)
+    free_fn = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)(
+        lambda ptr: 0 if ptr == 0xCAFE0000 else 1
+    )
+    dlopen = Mock(
+        return_value=SimpleNamespace(aclrtMallocHost=malloc_fn, aclrtFreeHost=free_fn)
+    )
+    monkeypatch.setattr(acl_runtime.ctypes, "CDLL", dlopen)
+
+    ops = acl_runtime.load_host_allocation()
+    ptr, code = ops.malloc_host(4096)
+    assert (ptr, code) == (0xCAFE0000, 0)
+    assert ops.free_host(ptr) == 0
+    python_malloc.assert_not_called()
+    dlopen.assert_called_once_with("/opt/ascend/ascend-toolkit/lib64/libascendcl.so")
+
+
+def test_load_host_allocation_raises_without_acl_or_lib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host allocation cannot degrade gracefully when no ACL binding is available."""
+    monkeypatch.setitem(sys.modules, "acl", None)
+    monkeypatch.delenv("ASCEND_HOME_PATH", raising=False)
+    monkeypatch.setattr(acl_runtime.glob, "glob", lambda pattern: [])
+    monkeypatch.setattr(acl_runtime.ctypes.util, "find_library", lambda name: None)
+
+    with pytest.raises(RuntimeError, match="aclrtMallocHost/aclrtFreeHost"):
+        acl_runtime.load_host_allocation()

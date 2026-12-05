@@ -214,7 +214,7 @@ points:
 
 `impl/hixl_impl.py` registers the `hixl` factory. Selecting it loads CANN's
 official `hixl` Python package and the ACL context helpers from
-`lmcache.v1.platform.devices.npu.acl_context`, which use the `acl.rt` API.
+`lmcache.v1.platform.devices.npu.acl_runtime`, which use the `acl.rt` API.
 Factory discovery alone loads neither package.
 Notable points:
 

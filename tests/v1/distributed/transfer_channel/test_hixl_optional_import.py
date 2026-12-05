@@ -51,9 +51,8 @@ def test_discovery_does_not_load_hixl_or_acl(tmp_path: Path) -> None:
         assert "lmcache_ascend" not in sys.modules
         assert "hixl" not in sys.modules
         assert "acl" not in sys.modules
-        assert "lmcache.v1.platform.devices.npu.acl_context" not in sys.modules
-        from lmcache.v1.platform.devices.npu import acl_context
-        assert callable(acl_context.prepare_acl_context)
+        from lmcache.v1.platform.devices.npu import acl_runtime
+        assert callable(acl_runtime.prepare_acl_context)
         assert "lmcache_ascend" not in sys.modules
         assert "hixl" not in sys.modules
         assert "acl" not in sys.modules

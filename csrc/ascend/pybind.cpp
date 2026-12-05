@@ -22,12 +22,6 @@
 namespace py = pybind11;
 
 PYBIND11_MODULE(npu_ops, m) {
-  m.def("alloc_pinned_ptr", &alloc_pinned_ptr,
-        "Allocate ACL Host bytes without device mapping. Caller prepares the "
-        "runtime and owns the returned address.");
-  m.def("free_pinned_ptr", &free_pinned_ptr,
-        "Free an original alloc_pinned_ptr address after all users and "
-        "communication registrations are finished.");
   m.def("alloc_pinned_numa_ptr", &alloc_pinned_numa_ptr);
   m.def("free_pinned_numa_ptr", &free_pinned_numa_ptr);
 

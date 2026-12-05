@@ -2,8 +2,8 @@
 
 `lmcache/v1/platform/devices/npu/` wires Ascend NPU (`torch.npu` from
 `torch_npu`) into the platform device registry. The MP native core (host
-bindings, recorders, pinned allocation and the Ascend C block-transfer kernel)
-lives in `csrc/ascend/` and is built in-tree as `lmcache.npu_ops`.
+bindings, recorders, NUMA pinned allocation and the Ascend C block-transfer
+kernel) lives in `csrc/ascend/` and is built in-tree as `lmcache.npu_ops`.
 `NpuDeviceOps` imports `lmcache_ascend`, when installed, to activate its
 patches. The NPU backend initializes runtime before Host allocation and
 provides helpers for borrowing, switching and restoring ACL contexts.
@@ -15,7 +15,7 @@ provides helpers for borrowing, switching and restoring ACL contexts.
 | `event_ipc.py` | `NpuEventIPCBackend`: CUDA-style event ABI adapter with a runtime constructor check and device-pinned export |
 | `cache_context.py` | `NpuCacheContext`: device pointer tables, `_TempNpuBuffer` staging, transfer stream |
 | `device_ops.py` | `NpuDeviceOps`: imports `lmcache_ascend` as an optional activation hook, then binds `lmcache.npu_ops`; initializes runtime before Host allocation; stream-ordered completion/event recording; torch `copy_`-based memcpy |
-| `acl_context.py` | Borrow, switch and restore calling-thread ACL contexts for HIXL; lazily uses CANN's official `acl.rt` Python API |
+| `acl_runtime.py` | Select ACL bindings for Host allocation and registration. Borrow, switch and restore thread contexts for HIXL via the official `acl.rt` Python API. |
 | `pin_memory.py` | Host-memory pinning via CANN `acl` / `libascendcl` |
 
 `NpuEventIPCBackend.check_event_support(device)` checks the Python event ABI,
@@ -44,14 +44,20 @@ launch gate, the UB budget -- is [`block_transfer_contract.md`](block_transfer_c
 
 ## Host allocation and ACL context lifetime
 
-`NpuDeviceOps.ensure_native()` installs the `alloc_pinned_ptr` wrapper after
-bulk binding so the raw allocator cannot bypass `torch.npu.init()`. Binding
-does not initialize runtime, and allocation does not override the caller's
-device selection. Initialization failures propagate before allocation.
-`lmcache.npu_ops.alloc_pinned_ptr` allocates pure ACL Host memory without
-implicit registration or device mapping. The allocator owns the bytes;
+`NpuDeviceOps.alloc_pinned_ptr()` calls `torch.npu.init()` on demand before
+allocating Host memory. The backend uses the official `acl.rt.malloc_host`
+and `free_host` pair when available, or binds the same two operations in
+`libascendcl` via ctypes. Allocation preserves the caller's device selection.
+The allocator owns the bytes;
 HIXL or Mooncake TE owns its communication registration. Release registrations
 before freeing the original Host pointer, with runtime still alive.
+
+To exercise ordinary Mixed L1 allocation and release on an Ascend host, run
+the existing allocator test with the NPU backend selected:
+
+```bash
+LMCACHE_DEVICE_BACKEND=npu python -m pytest -q tests/v1/test_memory_management.py::test_mixed_allocator_owns_returned_tensor_object
+```
 
 The ACL context helpers borrow handles without owning runtime lifetime.
 `prepare_acl_context` selects and checks the logical device and requires a

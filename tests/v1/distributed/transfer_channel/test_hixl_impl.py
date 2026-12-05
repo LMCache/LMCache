@@ -33,7 +33,7 @@ from lmcache.v1.distributed.transfer_channel.impl.hixl_impl import (
     HixlTransferChannelClient,
     HixlTransferChannelContext,
 )
-from lmcache.v1.platform.devices.npu import acl_context
+from lmcache.v1.platform.devices.npu import acl_runtime
 
 
 class _Operation(IntEnum):
@@ -114,8 +114,8 @@ def native_sdk(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             TransferOpDesc=_Descriptor,
         ),
     )
-    monkeypatch.setattr(acl_context, "prepare_acl_context", runtime.prepare_acl_context)
-    monkeypatch.setattr(acl_context, "use_acl_context", runtime.use_acl_context)
+    monkeypatch.setattr(acl_runtime, "prepare_acl_context", runtime.prepare_acl_context)
+    monkeypatch.setattr(acl_runtime, "use_acl_context", runtime.use_acl_context)
     monkeypatch.setenv("LMCACHE_HIXL_ENGINE_ID", "127.0.0.1:19100")
     for suffix in ("DEVICE_ID", "CONNECT_TIMEOUT_MS", "COMM_LISTEN_PORT"):
         monkeypatch.delenv("LMCACHE_HIXL_" + suffix, raising=False)
