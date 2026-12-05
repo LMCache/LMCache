@@ -64,7 +64,7 @@ _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.
 _P2P_WRITE_TAG = "p2p"
 
 
-def _group_keys_into_rows(
+def _group_keys_by_object_group_and_rank(
     keys: list[ObjectKey],
     group_layout_descs: dict[int, MemoryLayoutDesc],
 ) -> list[GroupedObjectKeys]:
@@ -337,7 +337,7 @@ class P2PController(DiscoverableModule):
             task_id = self._next_task_id
             self._next_task_id += 1
 
-        key_groups = _group_keys_into_rows(keys, group_layout_descs)
+        key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
         if key_groups:
             # NOTE: only objects already resident in the local DRAM L1 (the L1
             # registered with the transfer channel) are locked, from no other
