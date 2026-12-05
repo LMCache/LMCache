@@ -75,6 +75,10 @@ Limits
 - There is no authentication or tenant isolation: every attached server reads
   every object. Attach servers of one trust domain only.
 
+The shared L1 skips temporary writes, including a trailing partial chunk
+requested with ``lmcache.temporary_unfull_chunk``. Full chunks can still be
+stored and reused by a peer.
+
 Prefill/decode handoff
 ----------------------
 

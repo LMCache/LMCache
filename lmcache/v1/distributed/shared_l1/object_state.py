@@ -152,14 +152,19 @@ class OrchestratedObjectState:
         layout_desc: MemoryLayoutDesc,
         tag: str,
     ) -> dict[ObjectKey, L1OperationResult]:
-        """Reserve extents for this writer; outages and full regions skip storage."""
-        if len(keys) != len(is_temporary) or any(is_temporary):
-            raise ValueError("Shared writes require one non-temporary flag per key")
+        """Reserve durable extents; temporary keys remain KEY_NOT_WRITABLE."""
+        flags = dict(zip(keys, is_temporary, strict=True))
         ret: dict[ObjectKey, L1OperationResult] = dict.fromkeys(
             keys, (L1Error.KEY_NOT_WRITABLE, None)
         )
         with self._lock:
-            pending = [key for key in ret if (key, tag) not in self._writes]
+            pending = [
+                key
+                for key, temporary in flags.items()
+                if not temporary and (key, tag) not in self._writes
+            ]
+        if not pending:
+            return ret
         size = get_size_bytes(layout_desc.shapes, layout_desc.dtypes)
         wire = WireLayout(
             tuple(map(tuple, layout_desc.shapes)),

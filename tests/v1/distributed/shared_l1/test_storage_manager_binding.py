@@ -97,6 +97,18 @@ def test_shared_region_cannot_overlap_a_private_arena(
         storage(*([shared, private] if shared_first else [private, shared]))
 
 
+def test_temporary_write_skips_shared_l1(
+    make_store: Callable[..., StorageManager], usage: Callable[[], RegionUsage]
+) -> None:
+    writer = make_store("writer")
+    before = usage()
+    assert writer.reserve_write([key(1)], LAYOUT, is_temporary=True) == {}
+    after = usage()
+    assert (after.allocated_bytes, after.writing) == (before.allocated_bytes, 0)
+    put(writer, [key(1)], LAYOUT)
+    assert usage().valid == 1
+
+
 @pytest.mark.parametrize("capacity", [2 * 4096])
 def test_mixed_owners_complete_per_l1_and_a_full_region_reserves_nothing(
     make_store: Callable[..., StorageManager],

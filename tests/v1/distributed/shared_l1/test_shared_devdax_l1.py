@@ -282,8 +282,13 @@ def test_region_facts_refused_calls_and_close(
     assert status["is_healthy"] and status["shared"]["state"] == "available"
     assert status["quarantined_bytes"] == status["quarantined_object_count"] == 0
     assert manager.get_object_state(key(1)) is None
-    with pytest.raises(ValueError, match="temporary"):
-        manager.reserve_write([key(1)], [True], LAYOUT)
+    with pytest.raises(ValueError):
+        manager.reserve_write([key(1)], [], LAYOUT)
+    result = manager.reserve_write([key(1), key(2)], [True, False], LAYOUT)
+    assert result[key(1)] == (L1Error.KEY_NOT_WRITABLE, None)
+    assert result[key(2)][0] == L1Error.SUCCESS
+    manager.finish_write_and_delete([key(2)])
+    del result
     for call in (
         manager.get_devdax_arena_statuses,
         lambda: manager.add_devdax_device(str(region), 4096),
