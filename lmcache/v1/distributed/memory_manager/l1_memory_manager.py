@@ -229,6 +229,8 @@ class L1MemoryManager:
             size=self._size_in_bytes,
             align_bytes=self._align_bytes,
             stable_registration_size=stable_registration_size,
+            use_hugepages=isinstance(self._allocator, MixedMemoryAllocator)
+            and self._allocator.use_hugepages,
         )
 
     def close(self) -> None:
