@@ -31,6 +31,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
 
 if TYPE_CHECKING:
     # First Party
@@ -41,6 +42,26 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MQ_TIMEOUT_SECONDS = 300.0
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
+
+def _token_count(token_ids: Sequence[int] | bytes) -> int:
+    """Count tokens in a sequence or an immutable big-endian uint32 buffer.
+
+    Args:
+        token_ids: Unpacked token IDs or their packed wire representation.
+
+    Returns:
+        The number of tokens in the prefix.
+
+    Raises:
+        ValueError: If a packed buffer ends with an incomplete token.
+    """
+    if isinstance(token_ids, bytes):
+        count, remainder = divmod(len(token_ids), TOKEN_STRIDE)
+        if remainder:
+            raise ValueError("Packed SGLang tokens must contain whole uint32 words")
+        return count
+    return len(token_ids)
 
 
 class _ImmediateFuture:
@@ -462,6 +483,21 @@ class UnifiedLMCacheMPConnector:
             mamba_transfer_tokens=mamba_transfer_tokens,
         )
 
+    def device_indices_for_linker_load(
+        self,
+        full_indices: torch.Tensor,
+        *,
+        swa_indices: Optional[torch.Tensor],
+        mamba_indices: Optional[torch.Tensor] = None,
+        mamba_transfer_tokens: int = 0,
+    ) -> list[torch.Tensor]:
+        return self._sglang_kv_adapter.device_indices_for_linker_load(
+            full_indices,
+            swa_indices=swa_indices,
+            mamba_indices=mamba_indices,
+            mamba_transfer_tokens=mamba_transfer_tokens,
+        )
+
     def parallel_all_reduce(self, tensor: torch.Tensor, op: dist.ReduceOp) -> None:
         """Synchronize a tensor across the connector's TP and PP ranks."""
         self._parallel_all_reduce(tensor, op)
@@ -685,16 +721,20 @@ class UnifiedLMCacheMPConnector:
         worker_id: Optional[int],
         request_configs: Optional[dict[str, Any]] = None,
     ) -> IPCCacheServerKey:
+        """Build a key for an absolute range of the operation's full prefix."""
         if self._model_revision:
             request_configs = {
                 **(request_configs or {}),
                 "lmcache.tag.revision": self._model_revision,
             }
-        return IPCCacheServerKey.from_token_ids(
+        token_ids = operation.token_ids
+        return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.kv_world_size,
             worker_id=worker_id,
-            token_ids=operation.token_ids,
+            token_bytes=(
+                token_ids if isinstance(token_ids, bytes) else pack_token_ids(token_ids)
+            ),
             start=start,
             end=end,
             request_id=operation.request_id,
@@ -705,21 +745,35 @@ class UnifiedLMCacheMPConnector:
     def submit_lookup(
         self,
         request_id: str,
-        token_ids: list[int],
+        token_ids: Sequence[int] | bytes,
         *,
         local_hit_tokens: int,
         cache_salt: str,
     ) -> LMCacheLookupOperation:
+        """Submit a lookup and retain the prefix for retrieve and lock release.
+
+        Args:
+            request_id: Request that owns the lookup.
+            token_ids: Full prefix as token IDs or big-endian uint32 bytes.
+            local_hit_tokens: Tokens already present in the SGLang cache.
+            cache_salt: Salt used to namespace the cache keys.
+
+        Returns:
+            The lookup to poll for the aligned hit length.
+
+        Raises:
+            ValueError: If a packed buffer ends with an incomplete token.
+        """
         self._ensure_heartbeat_started()
 
+        aligned_end = _token_count(token_ids) // self.chunk_size * self.chunk_size
         operation = LMCacheLookupOperation(
             request_id=request_id,
-            token_ids=list(token_ids),
+            token_ids=token_ids if isinstance(token_ids, bytes) else list(token_ids),
             local_hit_tokens=int(local_hit_tokens),
             cache_salt=cache_salt,
         )
         self._lookups[request_id] = operation
-        aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
         if aligned_end == 0:
             operation.total_hit_tokens = 0
             return operation
@@ -797,7 +851,9 @@ class UnifiedLMCacheMPConnector:
         result = self._sync_leader_int(result)
         if result < 0:
             return None
-        aligned_end = len(operation.token_ids) // self.chunk_size * self.chunk_size
+        aligned_end = (
+            _token_count(operation.token_ids) // self.chunk_size * self.chunk_size
+        )
         operation.total_hit_tokens = min(max(result, 0), aligned_end)
         operation.locks_held = operation.total_hit_tokens > 0
         previous_store_end = self._store_submitted_tokens.get(operation.request_id, 0)
@@ -1127,24 +1183,48 @@ class UnifiedLMCacheMPConnector:
     def submit_store(
         self,
         request_id: str,
-        token_ids: list[int],
+        token_ids: Sequence[int] | bytes,
         device_indices: list[torch.Tensor] | torch.Tensor,
         *,
         device_indices_start: int,
         cache_salt: str,
+        store_start: Optional[int] = None,
     ) -> Optional[LMCacheStoreOperation]:
+        """Submit the next chunk-aligned KV range for a request.
+
+        Args:
+            request_id: Request whose KV cache is being stored.
+            token_ids: Full prefix as token IDs or big-endian uint32 bytes.
+                Unpacked inputs must stay stable until this call returns.
+            device_indices: Device slots for each KV group, or one tensor for
+                a single group.
+            device_indices_start: Chunk-aligned token offset of those slots.
+            cache_salt: Salt used to namespace the cache keys.
+            store_start: Explicit chunk-aligned store offset when the linker
+                already knows the cached prefix length.
+
+        Returns:
+            The operation to complete, or None if no range is ready to store.
+
+        Raises:
+            ValueError: If the packed prefix has an incomplete token or the
+                store offsets and device indices cannot cover the range.
+        """
         self._ensure_heartbeat_started()
 
-        aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
-        start = self.get_store_start(request_id, aligned_end)
+        aligned_end = _token_count(token_ids) // self.chunk_size * self.chunk_size
+        if store_start is None:
+            start = self.get_store_start(request_id, aligned_end)
+        else:
+            start = store_start
+        if start < 0 or start > aligned_end or start % self.chunk_size:
+            raise ValueError(
+                "LMCache store start must be chunk-aligned and within "
+                f"[0, end]: request_id={request_id!r}, start={start}, "
+                f"end={aligned_end}"
+            )
         if aligned_end <= start:
             return None
-        lookup = LMCacheLookupOperation(
-            request_id=request_id,
-            token_ids=list(token_ids),
-            local_hit_tokens=0,
-            cache_salt=cache_salt,
-        )
         if (
             device_indices_start < 0
             or device_indices_start > start
@@ -1216,8 +1296,17 @@ class UnifiedLMCacheMPConnector:
                 if transfer_ctx is None:
                     raise RuntimeError("LMCache KV tensors are not registered")
                 blocks = self._expand_engine_group_block_ids(engine_group_blocks)
+                key_operation = LMCacheLookupOperation(
+                    request_id=request_id,
+                    token_ids=token_ids,
+                    local_hit_tokens=0,
+                    cache_salt=cache_salt,
+                )
                 key = self._create_key(
-                    lookup, start=start, end=aligned_end, worker_id=self.kv_worker_id
+                    key_operation,
+                    start=start,
+                    end=aligned_end,
+                    worker_id=self.kv_worker_id,
                 )
                 event = transfer_ctx.create_recorded_event()
                 future = transfer_ctx.submit_store(

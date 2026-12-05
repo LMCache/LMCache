@@ -2,6 +2,7 @@
 """Metadata shared by the SGLang unified LMCache integration."""
 
 # Standard
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -18,8 +19,10 @@ if TYPE_CHECKING:
 
 @dataclass
 class LMCacheLookupOperation:
+    """Track a lookup with its legacy token snapshot or packed linker prefix."""
+
     request_id: str
-    token_ids: list[int]
+    token_ids: Sequence[int] | bytes
     local_hit_tokens: int
     cache_salt: str
     submission_future: Any = None
@@ -45,7 +48,7 @@ class SGLangKVComponentGroup:
 @dataclass
 class LMCacheLoadOperation:
     request_id: str
-    token_ids: list[int]
+    token_ids: Sequence[int] | bytes
     start: int
     end: int
     local_hit_tokens: int
@@ -97,3 +100,35 @@ class LMCachePendingStore:
     operation: LMCacheStoreOperation
     node_id: "NodeId"
     lock_params: "DecLockRefParams"
+
+
+@dataclass
+class LMCacheLinkerQueuedLoad:
+    lookup: Any
+    group_indices: list[torch.Tensor]
+    local_hit_tokens: int
+    owned_device_indices: torch.Tensor
+
+
+@dataclass
+class LMCacheLinkerStartedLoadBatch:
+    rids: list[str]
+    operations: list[Any]
+    submitted: bool
+
+
+@dataclass
+class LMCacheLinkerPendingStore:
+    request_id: str
+    operation: Any
+
+
+@dataclass(frozen=True)
+class LMCacheLinkerCollectedPrefix:
+    """Carry the radix path as big-endian uint32 tokens for a linker store."""
+
+    token_bytes: bytes
+    node_start: int
+    extra_key: Optional[str]
+    cache_salt: Optional[str]
+    terminal_hash: str
