@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 # First Party
-from lmcache import torch_dev
+from lmcache import device_ops, torch_dev
 from lmcache.v1.common.buffer_registration import BufferRegistration
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.group_view import (
@@ -398,7 +398,8 @@ class GPUCacheContext(BaseCacheContext):
         object_group_transfer: "ObjectGroupTransfer | None",
     ) -> None:
         """Body of ``__init__``; split out so the constructor can roll
-        back partially imported KV mappings on failure.
+        back partially imported KV mappings on failure. The native stream pool
+        binding retrieves the context stream from PyTorch with the GIL released.
         """
         unwrapped = unwrap_kv_cache_tensors(kv_caches)
         kv_caches_norm, engine_kv_formats = normalize_and_discover_per_layer_formats(
@@ -458,8 +459,17 @@ class GPUCacheContext(BaseCacheContext):
             full_sw_kv=full_sw_kv,
         )
 
-        # GPU streams
-        self.cuda_stream_ = torch_dev.Stream(device=self.device_)
+        get_pool_stream = getattr(device_ops, "get_cuda_stream_from_pool", None)
+        if get_pool_stream is None:
+            self.cuda_stream_ = torch_dev.Stream(device=self.device_)
+        else:
+            # The first pool lookup on each GPU creates streams in bulk.
+            stream_id, device_index, device_type = get_pool_stream(self.device_.index)
+            self.cuda_stream_ = torch_dev.Stream(
+                stream_id=stream_id,
+                device_index=device_index,
+                device_type=device_type,
+            )
 
         # Third Party
         import cupy

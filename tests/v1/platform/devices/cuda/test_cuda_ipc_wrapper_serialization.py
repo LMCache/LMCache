@@ -2,6 +2,7 @@
 # Standard
 from multiprocessing import Queue
 from typing import Any
+from unittest.mock import Mock
 import multiprocessing as mp
 
 # Third Party
@@ -9,7 +10,9 @@ import pytest
 import torch
 
 # First Party
-from lmcache import torch_dev, torch_device_type
+from lmcache import device_ops, torch_dev, torch_device_type
+from lmcache.v1.platform.base.ipc_wire import TensorMetadata
+from lmcache.v1.platform.devices.cuda.ipc_wire import CudaIPCData
 from lmcache.v1.transport.zmq.codec import (
     get_customized_decoder,
     get_customized_encoder,
@@ -21,6 +24,57 @@ def _get_cuda_ipc_wrapper():
     from lmcache.v1.platform.devices.cuda.ipc_wrapper import CudaIPCWrapper
 
     return CudaIPCWrapper
+
+
+@pytest.mark.parametrize(
+    ("has_preopen", "rebuild_fails"),
+    [(True, False), (True, True), (False, False)],
+)
+def test_cudaipc_mapping_stays_alive_during_storage_rebuild(
+    monkeypatch: pytest.MonkeyPatch, has_preopen: bool, rebuild_fails: bool
+) -> None:
+    """Keep the native mapping through the Torch call and release it on error."""
+    wrapper_cls = _get_cuda_ipc_wrapper()
+    handle = (1, b"mapping", 32, 0, b"counter", 0, b"event", True)
+    wrapper = wrapper_cls.from_wire(
+        CudaIPCData(
+            version=1,
+            metadata=TensorMetadata("float32", (2,), (2,), 3, "device-uuid"),
+            handle=handle,
+        )
+    )
+    monkeypatch.setattr(
+        wrapper_cls, "_get_device_index_from_uuid", Mock(return_value=0)
+    )
+    mapping = Mock()
+    preopen = Mock(return_value=mapping)
+    if has_preopen:
+        monkeypatch.setattr(
+            device_ops, "preopen_cuda_ipc_mapping", preopen, raising=False
+        )
+    else:
+        monkeypatch.delattr(device_ops, "preopen_cuda_ipc_mapping", raising=False)
+    backing = torch.arange(8, dtype=torch.float32)
+    empty_on_device = torch.empty((), dtype=backing.dtype)
+    monkeypatch.setattr(torch, "empty", Mock(return_value=empty_on_device))
+
+    def rebuild_storage(device_index: int, *args: object) -> torch.UntypedStorage:
+        assert device_index == 0
+        assert args == handle[1:]
+        if has_preopen:
+            preopen.assert_called_once_with(0, handle[1])
+        mapping.close.assert_not_called()
+        if rebuild_fails:
+            raise RuntimeError("Torch storage rebuild failed")
+        return backing.untyped_storage()
+
+    monkeypatch.setattr(torch.UntypedStorage, "_new_shared_cuda", rebuild_storage)
+    if rebuild_fails:
+        with pytest.raises(RuntimeError, match="Torch storage rebuild failed"):
+            wrapper.to_tensor()
+    else:
+        torch.testing.assert_close(wrapper.to_tensor(), backing[3:7:2])
+    assert mapping.close.call_count == int(has_preopen)
 
 
 @pytest.mark.cuda
