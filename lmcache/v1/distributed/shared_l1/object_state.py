@@ -432,6 +432,8 @@ class OrchestratedObjectState:
             "temporary_count": 0,
             "staging_object_count": writes,
             "staging_bytes": staging,
+            "quarantined_object_count": 0,
+            "quarantined_bytes": 0,
             "memory_used_bytes": staging,
             "memory_total_bytes": self.capacity_bytes,
             "memory_configured_bytes": self.capacity_bytes,

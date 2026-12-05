@@ -277,8 +277,10 @@ def test_region_facts_refused_calls_and_close(
     assert not manager.owns_range(str(region), CAPACITY, 4096)
     assert manager.get_capacity_bytes() == CAPACITY
     assert manager.get_memory_usage() == (0, CAPACITY)
+    assert manager.get_quarantined_memory_usage() == 0
     status = manager.report_status()
     assert status["is_healthy"] and status["shared"]["state"] == "available"
+    assert status["quarantined_bytes"] == status["quarantined_object_count"] == 0
     assert manager.get_object_state(key(1)) is None
     with pytest.raises(ValueError, match="temporary"):
         manager.reserve_write([key(1)], [True], LAYOUT)

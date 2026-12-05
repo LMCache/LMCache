@@ -406,6 +406,12 @@ class DevDaxL1Manager(BaseL1Manager):
             return super().get_staging_memory_usage()
         return self._shared.get_staging_memory_usage()
 
+    def get_quarantined_memory_usage(self) -> int:
+        """Shared extents retire at the orchestrator and hold no local quarantine."""
+        if self._shared is None:
+            return super().get_quarantined_memory_usage()
+        return 0
+
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
         """Track prefetch hits in the local state that owns their read locks."""
         if self._shared is None:
