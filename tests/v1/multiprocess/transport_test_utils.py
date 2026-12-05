@@ -35,8 +35,7 @@ def request_server_url(transport: RequestTransport, port: int) -> str:
     Returns:
         A transport-specific request URL.
     """
-    del transport
-    return f"grpc://127.0.0.1:{port}"
+    return f"{transport}://127.0.0.1:{port}"
 
 
 def request_server_config(

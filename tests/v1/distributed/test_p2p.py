@@ -54,6 +54,7 @@ from lmcache.v1.transport.grpc._proto_gen import (
     p2p_service_pb2,
     p2p_service_pb2_grpc,
 )
+from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 
 def test_run_cache_server_closes_built_p2p_server_on_startup_failure(
@@ -176,18 +177,21 @@ def test_run_cache_server_closes_engine_when_peer_listener_build_fails(
 
 
 @pytest.mark.parametrize(
-    ("worker_transport", "peer_mode"),
+    ("worker_transport", "peer_mode", "explicit_peer_port"),
     [
-        ("grpc", "sync"),
+        ("grpc", "sync", True),
+        ("grpc", "aio", False),
+        pytest.param("grpc", "native", False, marks=requires_pygrpc_native),
     ],
 )
 def test_independent_peer_channel(
     worker_transport: Literal["grpc"],
     peer_mode: Literal["sync", "aio", "native"],
+    explicit_peer_port: bool,
     unused_tcp_port_factory: Callable[[], int],
     tmp_path: Path,
 ) -> None:
-    """P2P has its own port and lifetime with the gRPC worker transport."""
+    """P2P has its own port and lifetime with either worker transport."""
     keys = [ObjectKey(b"chunk", "model", 0)]
     layouts = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
     addresses = [TransferChannelAddress(offset=8, size=16)]
@@ -242,8 +246,8 @@ def test_independent_peer_channel(
     key_file = tmp_path / "key"
     key_file.write_text("secret\n")
     parser = add_p2p_args(argparse.ArgumentParser())
-    peer_port = unused_tcp_port_factory()
-    args = ["--p2p-rpc-port", str(peer_port)]
+    peer_port = unused_tcp_port_factory() if explicit_peer_port else 0
+    args = ["--p2p-rpc-port", str(peer_port)] if peer_port else []
     p2p_config = parse_args_to_p2p_config(parser.parse_args(args))
     assert p2p_config.rpc_port == peer_port
     config = MPServerConfig(
@@ -272,7 +276,7 @@ def test_independent_peer_channel(
     worker = create_request_server(modules_for_service(modules, "worker"), config)
     worker.start()
     worker_client = RequestClientFactory.create(
-        f"grpc://127.0.0.1:{config.port}", api_key="secret"
+        f"{worker_transport}://127.0.0.1:{config.port}", api_key="secret"
     )
     client = P2PClient(peer_url, api_key="secret")
     unauthorized = P2PClient(peer_url, api_key="wrong")

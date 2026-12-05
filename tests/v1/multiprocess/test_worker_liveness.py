@@ -366,7 +366,7 @@ def test_registration_probe_detects_reaped_context_on_live_server(
     )
     config = MPServerConfig(transport=transport, host="127.0.0.1", port=0)
     server: Any = create_request_server([management], config)
-    url = f"grpc://127.0.0.1:{server.bound_port}"
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
     client = RequestClientFactory.create(url)
     registration = (
@@ -1034,7 +1034,6 @@ def test_unknown_and_expired_token_bindings_skip_stores(monkeypatch) -> None:
     ("transport", "grpc_server_mode"),
     [
         ("grpc", "sync"),
-        ("grpc", "sync"),
         ("grpc", "aio"),
         pytest.param("grpc", "native", marks=requires_pygrpc_native),
     ],
@@ -1058,7 +1057,7 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
         liveness_targets=[module],
     )
     server: Any = create_request_server([management, module], config)
-    url = f"grpc://127.0.0.1:{server.bound_port}"
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
     client = RequestClientFactory.create(url)
     streams = []

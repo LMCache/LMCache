@@ -2,10 +2,13 @@
 """Tests for server-module handlers served on the client's affinity thread."""
 
 # Standard
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
 import queue
 import threading
+
+# Third Party
+import pytest
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -132,13 +135,16 @@ def test_router_status_lists_affinity_methods() -> None:
     }
 
 
-def test_affinity_call_holds_back_later_affinity_requests() -> None:
+@pytest.mark.parametrize("transport", ["grpc"])
+def test_affinity_call_holds_back_later_affinity_requests(
+    transport: Literal["grpc"],
+) -> None:
     """The call runs on the client's affinity thread, can report progress
     before it returns, and holds back the client's later affinity requests."""
     plugin = _LayerwisePlugin()
     router = _router(plugin)
     config = MPServerConfig(
-        transport="grpc",
+        transport=transport,
         host="127.0.0.1",
         port=0,
         max_cpu_workers=1,
@@ -146,7 +152,7 @@ def test_affinity_call_holds_back_later_affinity_requests() -> None:
         grpc_server_workers=4,
     )
     server: Any = create_request_server([plugin, router], config)
-    url = f"grpc://127.0.0.1:{server.bound_port}"
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
     client = RequestClientFactory.create(url)
     try:

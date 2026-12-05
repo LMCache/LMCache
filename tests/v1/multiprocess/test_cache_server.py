@@ -322,9 +322,7 @@ def client(
     """
     Fixture that provides a request client for each test function.
     """
-    del request_transport
-    scheme = "grpc"
-    server_url = f"{scheme}://{SERVER_HOST}:{SERVER_PORT}"
+    server_url = f"{request_transport}://{SERVER_HOST}:{SERVER_PORT}"
     client = RequestClientFactory.create(server_url)
     yield client
     # Client cleanup

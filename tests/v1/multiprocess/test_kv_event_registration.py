@@ -259,7 +259,7 @@ def test_registration_errors_reach_client_and_leave_server_usable(
         max_cpu_workers=1,
     )
     server: Any = create_request_server([module, cast(Any, RejectingModule())], config)
-    url = f"grpc://127.0.0.1:{server.bound_port}"
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
     client = RequestClientFactory.create(url)
     try:
@@ -268,15 +268,14 @@ def test_registration_errors_reach_client_and_leave_server_usable(
             client.register_kv_cache(*_payload(2, KVEventProfile("other", 16))).result(
                 timeout=5
             )
-        expected_code = "INVALID_ARGUMENT"
-        assert error.value.code == expected_code
+        assert error.value.code == "INVALID_ARGUMENT"
         assert (
             "KV event profile conflicts with registration 1 "
             "for model 'model', world size 2"
         ) in error.value.details
         with pytest.raises(MPRequestError) as rejected:
             client.clear(False).result(timeout=5)
-        assert rejected.value.code == expected_code
+        assert rejected.value.code == "INVALID_ARGUMENT"
         assert "clear rejected without changing state" in rejected.value.details
         assert client.register_kv_cache(*_payload(2)).result(timeout=5) == PROFILE
         assert len(created) == module.tracked_instance_count() == 2

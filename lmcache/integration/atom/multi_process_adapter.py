@@ -16,7 +16,6 @@ import uuid
 
 # Third Party
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
@@ -143,7 +142,7 @@ class AtomMPSchedulerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -366,7 +365,7 @@ class AtomMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,

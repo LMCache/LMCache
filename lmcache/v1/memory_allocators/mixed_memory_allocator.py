@@ -57,6 +57,15 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
 
         self.size = size
 
+        segment_bytes = memory_management.pinned_pool_segment_bytes(size)
+        if use_paging and segment_bytes is not None:
+            # Pages are laid out back to back, so one could lie across a
+            # boundary between two host registrations.
+            raise ValueError(
+                "Paged allocation is not supported for a pinned pool that is "
+                "registered in more than one range"
+            )
+
         self.buffer = memory_management._allocate_cpu_memory(
             size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
         )
@@ -80,7 +89,9 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             )
         else:
             self.pin_allocator = TensorMemoryAllocator(
-                self.buffer, align_bytes=self.align_bytes
+                self.buffer,
+                align_bytes=self.align_bytes,
+                segment_bytes=segment_bytes,
             )
 
         self.host_mem_lock = threading.Lock() if not use_paging else nullcontext()
