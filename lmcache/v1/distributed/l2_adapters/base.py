@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.l2_adapters.health import HealthProbe
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
@@ -138,6 +140,8 @@ class L2AdapterInterface(ABC):
         self._backend_name: str = ""
         self._shared: bool = False
         self._event_bus = get_event_bus()
+        # Installed by the health monitor; see ``set_data_plane_reporter``.
+        self._data_plane_reporter: Callable[[bool, str], None] | None = None
 
         # Centralized byte accounting. Subclasses pass ``sizes`` to
         # ``_notify_keys_stored`` / ``_notify_keys_deleted`` and the base
@@ -620,6 +624,212 @@ class L2AdapterInterface(ABC):
                 # view is fully detached from the adapter's live state.
                 bytes_by_cache_salt=MappingProxyType(per_salt_snapshot),
             )
+
+    #####################
+    # Health Interface
+    #####################
+
+    # Opt-in. Whether an adapter can tell that its backend is gone, and can
+    # re-establish its connection when the backend returns, depends on the
+    # backend. The framework (``L2HealthMonitor``) only manages adapters that
+    # declare support; for every other adapter nothing changes: it stays
+    # routable and ``reconnect`` is never called.
+    #
+    # What the monitor guarantees: it never starts a probe or a reconnect once
+    # it was stopped or the adapter was unregistered, and it then joins the
+    # ones in flight for at most their budget plus a short grace. It cannot
+    # kill a thread, so a call that has not returned by then may still be
+    # inside the adapter when ``close`` runs, and may return after it; its
+    # result is ignored.
+    #
+    # What an adapter must do:
+    #
+    # * Return from ``probe_health`` and ``reconnect`` within the ``timeout_s``
+    #   they are given, reporting failure (``ProbeStatus.UNREACHABLE``,
+    #   ``L2ReconnectError``) if it cannot finish in time. Every blocking step
+    #   needs its own deadline. A well-behaved call is then always done before
+    #   ``close`` runs.
+    # * Tolerate a call that is not: ``probe_health`` and ``reconnect`` must be
+    #   safe to run while ``close`` runs and after it returned. They must not
+    #   use a resource ``close`` released, ``reconnect`` must not open a new
+    #   connection on a closed adapter, and both should fail fast. ``close``
+    #   may interrupt a call that is blocked, for example by closing the
+    #   connection it waits on.
+    #
+    # ``supports_health_probe`` and ``supports_reconnect`` are read once, when
+    # the adapter is registered, and must not change.
+
+    @property
+    def supports_health_probe(self) -> bool:
+        """Whether :meth:`probe_health` is implemented.
+
+        When ``True``, the health monitor probes this adapter periodically,
+        stops routing new work to it while its backend is down, and resumes
+        routing once a probe succeeds.
+        """
+        return False
+
+    def probe_health(self, timeout_s: float) -> HealthProbe:
+        """Check whether the backend is alive and this adapter can use it.
+
+        Called from the monitor's thread, never concurrently with another
+        ``probe_health`` or with :meth:`reconnect` on the same adapter, but
+        concurrently with ``submit_*``. It must not read or write any L1
+        buffer.
+
+        The probe must exercise the same path real traffic takes, so it
+        reports a broken adapter as well as a dead backend. A backend that
+        answers while the adapter's own connection is broken is
+        ``ProbeStatus.RECONNECT_NEEDED``, not ``OK``.
+
+        A probe is not expected to detect a data plane that fails while the
+        control plane answers (for example, a peer whose RPC endpoint is up
+        while the transfer channel behind it is gone): telling that apart
+        would take a real transfer of a known object on every probe. An
+        adapter with such a separate data path reports those failures, and
+        when the path works again, with :meth:`report_data_plane` instead. A
+        probe of such an adapter checks that the backend answers, so that the
+        monitor does not reconnect to a backend that is gone.
+
+        Args:
+            timeout_s: The budget for the whole probe, whatever steps it has;
+                return within it, with ``UNREACHABLE`` if the backend did not
+                answer in time. The monitor treats a probe that has not
+                returned shortly after that as ``UNREACHABLE``, so waiting
+                longer is wasted, and shutdown joins it only that long: one
+                still running after that may overlap ``close``.
+
+        Returns:
+            What the probe found.
+
+        Raises:
+            NotImplementedError: ``supports_health_probe`` is ``False``.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement probe_health"
+        )
+
+    @property
+    def supports_reconnect(self) -> bool:
+        """Whether :meth:`reconnect` is implemented.
+
+        An adapter whose connection recovers by itself once the backend is
+        back (for example, one that opens a connection per operation) needs no
+        reconnect: a successful probe is enough to resume routing.
+        """
+        return False
+
+    def reconnect(self, timeout_s: float) -> None:
+        """Re-establish the connection to the backend without a restart.
+
+        Called by the monitor when :meth:`probe_health` reports
+        ``RECONNECT_NEEDED``, or reports ``OK`` while the adapter has reported
+        its data plane unhealthy with :meth:`report_data_plane` (an adapter
+        whose backend is unreachable is not reconnected). Never concurrently
+        with another ``reconnect`` or ``probe_health`` on the same adapter.
+
+        On normal return:
+
+        * New tasks work. The adapter has verified that, for example by
+          running a probe on the new connection.
+        * Every task submitted before the call is in one of two states: it has
+          a result that the usual ``query_*``/``pop_*`` calls return, with its
+          event fd signaled (a task that could not finish gets a failure
+          result: store unsuccessful, empty bitmap), or its backend I/O is
+          still running and will report by itself.
+
+        An adapter must not report a task as finished while its backend I/O
+        can still touch the task's L1 buffer: it ends that I/O first, for
+        example by closing the old client. If it can neither end nor wait for
+        the I/O, it raises, and the controllers keep the buffers pinned.
+
+        An adapter that reported its data plane unhealthy calls
+        ``report_data_plane(True)`` before returning, once the new connection
+        carried a transfer. Returning normally without it leaves the adapter
+        unavailable, and the monitor reconnects again on its next round.
+
+        Args:
+            timeout_s: The budget for the whole reconnect; return within it.
+                An adapter that cannot finish in time raises
+                ``L2ReconnectError``. Shutdown joins the reconnect only that
+                long (plus a short grace): one still running after that may
+                overlap ``close``, and must not leave a new connection behind
+                on a closed adapter.
+
+        Raises:
+            L2ReconnectError: The connection could not be restored. The
+                monitor retries on a later cycle.
+            NotImplementedError: ``supports_reconnect`` is ``False``.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement reconnect")
+
+    def set_data_plane_reporter(
+        self, reporter: Callable[[bool, str], None] | None
+    ) -> None:
+        """Install the callback that :meth:`report_data_plane` forwards to.
+
+        Called by the health monitor when it registers an adapter that
+        supports probing (with ``None`` when it unregisters it), so the
+        adapter never holds a reference to the monitor. Wrapping adapters
+        forward the call to the adapter they wrap, which owns the data path.
+
+        Args:
+            reporter: Called with ``(healthy, reason)``; ``None`` removes it.
+        """
+        self._data_plane_reporter = reporter
+
+    def report_data_plane(self, healthy: bool, reason: str = "") -> None:
+        """Report whether the adapter's data plane works.
+
+        For an adapter whose data path can fail while :meth:`probe_health`
+        still succeeds (a peer whose RPC endpoint answers while the transfer
+        connection behind it is gone), and which can therefore tell, and is
+        the only one that can tell, when that path works again. An adapter
+        whose probe sees every fault never needs to call it. Without an
+        installed reporter (the adapter does not support probing, or the
+        monitor is disabled) the call does nothing.
+
+        * ``report_data_plane(False, reason)`` takes the adapter out of
+          rotation at once. If the adapter supports reconnect, the monitor then
+          calls :meth:`reconnect` on its next round, as if the probe had
+          returned ``RECONNECT_NEEDED``, unless the probe says the backend is
+          unreachable: reconnecting to a backend that is gone only waits for
+          the handshake to time out. Otherwise the adapter stays unavailable.
+        * Only ``report_data_plane(True)`` puts it back. A successful probe
+          does not: it cannot see the data plane. The adapter calls it once it
+          has seen the data plane work, typically at the end of
+          :meth:`reconnect` after a transfer on the new connection succeeded.
+          An adapter that reports ``False`` and never ``True`` stays out of
+          rotation for good.
+
+        Contract:
+
+        * Non-blocking and never raises, so it is safe on a transfer thread
+          and on every failed request. Reports that change nothing are cheap;
+          a report of ``False`` while the data plane is already reported
+          unhealthy is only counted, so a dead peer does not cause a log
+          storm.
+        * Report ``False`` only for transport and data-plane errors
+          (connection lost, transfer failed, I/O error). A miss, or a backend
+          refusing a request (full, not found, rejected), is a result, not a
+          health event; reporting it would take healthy capacity out of
+          rotation.
+        * Do not call it from a timer: report what a transfer or a
+          :meth:`reconnect` saw. Report only about the current connection. The
+          monitor takes reports in the order they arrive, so a failure of a
+          transfer that was started on a connection that has since been
+          replaced must not be reported after the new connection was reported
+          healthy; the adapter drops such a failure.
+
+        Args:
+            healthy: ``False`` when the data plane failed, ``True`` when it
+                works again.
+            reason: Short human-readable cause of a failure, shown in
+                ``/status`` and logs.
+        """
+        reporter = self._data_plane_reporter
+        if reporter is not None:
+            reporter(healthy, reason)
 
     #####################
     # Cleanup Interface
