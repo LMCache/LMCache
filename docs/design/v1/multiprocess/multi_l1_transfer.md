@@ -1,7 +1,6 @@
 # DMA Transfer Interface: One DMAContext per Engine
 
-Status: **implemented** for GPU DMA and NVMe DMA; NIC DMA is a placeholder
-that rejects its steps. The copy paths are described in
+Status: **implemented**. The copy paths are described in
 [lmcache_driven_transfer_copy_paths.md](lmcache_driven_transfer_copy_paths.md).
 
 Goal: several L1s can be enabled at once. Shared transfer code branches on no
@@ -50,6 +49,7 @@ class DMAContext(ABC):
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
     def flush(self, on_done) -> None: ...   # reports when all is queued
+    def abort(self) -> None: ...            # the retrieve failed: drop kept steps
 
     @abstractmethod
     def close(self) -> None: ...            # release what it holds
@@ -59,18 +59,22 @@ class DMAContext(ABC):
 |---|---|---|---|
 | context class | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
 | `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | False | False |
-| `run_step`, `flush` | default (on-stream) | default (on-stream) | `run_step` rejects the step: not implemented |
-| `close` | nothing to release | nothing to release | nothing to release |
+| `run_step` | default (on-stream) | default (on-stream) | keeps the step |
+| `flush` | default (on-stream) | default (on-stream) | reads the kept steps, then queues their kernels |
+| `abort` | default | default | drops the kept steps |
+| `close` | nothing to release | nothing to release | waits for reads in flight, then deregisters its staging |
 
 Every engine states its bulky-transfer path and what it releases; only
-`run_step` and `flush` have a default.
+`run_step`, `flush` and `abort` have a default.
 
-Every context stages in the cache context's slots and queues on its one
-stream, so allocation, GDS registration and order are exactly as before.
+GPU DMA and NVMe DMA stage in the cache context's slots; NIC DMA has slots
+of its own. All queue on the cache context's one stream.
 
 `register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
 whatever its `_create_cache_context` hook returned, so an override of the
-hook needs no change. Code that creates a cache context itself calls it
+hook needs no change. It builds GPU DMA and each engine an L1 of the server
+selects, so NIC DMA, which registers staging when it is built, exists only on
+a server with a DRAM shadow L1. Code that creates a cache context itself calls it
 before the first transfer; a second call raises. The cache context holds the
 contexts (`attach_dma_contexts`, `dma_context(kind)`) and its `close` closes
 them first (`close_dma_contexts`). `lmcache/v1/platform` cannot import the
@@ -106,7 +110,7 @@ class NvmeDmaContext(DMAContext):
     def maybe_execute_bulky_transfer(self, run): ...     # its own path
 ```
 
-- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each slot starts on a multiple of `alignment` bytes. `buffer` is the one allocation, for the engine's driver to register.
+- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each object group in each slot starts on a multiple of `alignment` bytes, so an engine that reads in aligned pages (NIXL) can read every group of a hybrid model's chunk. `buffer` is the one allocation, for the engine's driver to register.
 - `create_dma_stream` returns a new stream on `cuda` (also `rocm`), `gcu`, `musa`, `npu` and `cpu` (a `StubStream`); a backend without the override returns the context's own stream.
 - The engine orders its stream against the cache context's stream and drains it in `close`, which runs before the cache context releases its KV mappings.
 
@@ -135,7 +139,8 @@ def select_engine(cache_context, memory_obj) -> TransferEngine:
 
 `get_l1_memory_tags` is `StorageManager.get_l1_memory_tags`: the storage
 manager owns the id-to-L1 mapping. `register_kv_cache` hands the method to
-`build_dma_contexts(cache_context, get_l1_memory_tags)`, which keeps it with
+`build_dma_contexts(cache_context, get_l1_memory_tags, l1_memory_tags)`
+(the second is the tags of its L1s), which keeps the lookup with
 the cache context's DMA contexts, so the transfer package needs no storage
 manager and no global. An id the storage manager does not know raises
 `LookupError`. Every L1 that exists today selects the engine it did before. No

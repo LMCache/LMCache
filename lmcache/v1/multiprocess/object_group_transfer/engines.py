@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Protocol, Sequence, cast
+from typing import Callable, Collection, Hashable, Protocol, Sequence, cast
 import enum
 
 # Third Party
@@ -48,8 +48,7 @@ class TransferEngine(enum.Enum):
     NVME_DMA = "nvme_dma"
     """Storage-backed object: a file read or write against GPU memory."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory. Not
-    implemented yet."""
+    """Object a peer owns: a transfer-channel read into GPU memory."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -149,7 +148,7 @@ def stage(
 
     Raises:
         ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
@@ -165,8 +164,13 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     get_l1_memory_tags: Callable[[int], MemoryTags],
+    l1_memory_tags: Collection[MemoryTags],
 ) -> None:
-    """Build and attach one context per engine.
+    """Build and attach a context for each engine the server's L1s use.
+
+    GPU DMA always gets one: objects no L1 owns use it. Another engine gets
+    one only if an L1's tags select it, so a context that registers staging
+    (NIC DMA) exists only on a server that needs it.
 
     Call once, before the first transfer. register_kv_cache does, for
     whatever cache context its hook returns.
@@ -175,16 +179,26 @@ def build_dma_contexts(
         cache_context: A cache context without DMA contexts.
         get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
             storage manager; select_engine asks it.
+        l1_memory_tags: The memory tags of the server's L1s.
 
     Raises:
         RuntimeError: If contexts are attached already; what this call
             built is closed.
+        Exception: What a context's constructor raised; the contexts built
+            before it are closed.
     """
+    engines = {TransferEngine.GPU_DMA} | {
+        ENGINE_BY_MEMORY_TAGS[tags]
+        for tags in l1_memory_tags
+        if tags in ENGINE_BY_MEMORY_TAGS
+    }
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
+            if engine not in engines:
+                continue
             context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
@@ -231,7 +245,7 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
             queued on return.
     """

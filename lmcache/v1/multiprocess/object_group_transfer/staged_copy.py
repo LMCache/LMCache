@@ -381,7 +381,7 @@ def run_staged_loop(
 
     Raises:
         ValueError: If a None entry is found on retrieve.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     lmcache_chunk_size = cache_context.lmcache_tokens_per_chunk
     kv_groups_manager = cache_context.kv_layer_groups_manager
