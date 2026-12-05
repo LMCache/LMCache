@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ZMQ contracts shared by request clients and servers."""
+"""ZMQ contracts used by the ZMQ request server."""
 
 ZMQ_MIGRATION_DOC_URL = (
-    "https://docs.lmcache.ai/mp/request_transport.html#mp-migrating-from-zmq"
+    "https://docs.lmcache.ai/mp/request_transport.html#transport-schemes"
 )

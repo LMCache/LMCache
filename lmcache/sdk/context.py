@@ -15,7 +15,6 @@ import uuid
 # Third Party
 import requests
 import torch
-import zmq
 
 # First Party
 from lmcache.sdk.wrapper.ring_mapping import RingMapping, RingStateError
@@ -106,11 +105,7 @@ class LMCacheSDKContext:
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
-        self._zmq_context = zmq.Context()
-        self._req_client: RequestClient = RequestClientFactory.create(
-            url,
-            context=self._zmq_context,
-        )
+        self._req_client: RequestClient = RequestClientFactory.create(url)
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
