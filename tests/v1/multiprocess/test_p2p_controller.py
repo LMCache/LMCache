@@ -326,6 +326,64 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
     ]
 
 
+def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
+    """Keys interleaved across kv ranks and object groups, with the same
+    chunk hash on several ranks, get their row's hits back at their own
+    request positions."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
+        total_requested_keys=1
+    )
+    layouts = {0: _make_layout_desc(), 1: _make_layout_desc()}
+
+    def key(chunk: bytes, kv_rank: int, object_group_id: int) -> ObjectKey:
+        return ObjectKey(
+            chunk_hash=chunk,
+            model_name="m",
+            kv_rank=kv_rank,
+            object_group_id=object_group_id,
+        )
+
+    keys = [
+        key(b"c0", 0, 0),  # row (0, 0), col 0
+        key(b"c0", 1, 0),  # row (0, 1), col 0
+        key(b"c0", 0, 1),  # row (1, 0), col 0
+        key(b"c1", 0, 0),  # row (0, 0), col 1
+        key(b"c1", 1, 0),  # row (0, 1), col 1
+        key(b"c1", 0, 1),  # row (1, 0), col 1
+    ]
+    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
+    assert [row.keys for row in spec.key_groups] == [
+        [keys[0], keys[3]],
+        [keys[1], keys[4]],
+        [keys[2], keys[5]],
+    ]
+
+    row_00 = Bitmap(2)
+    row_00.set(1)  # keys[3]
+    row_01 = Bitmap(2)
+    row_01.set(0)  # keys[1]
+    row_10 = Bitmap(2, 2)  # keys[2], keys[5]
+    ctx.storage_manager.query_prefetch_status.return_value = _result(
+        [row_00, row_01, row_10]
+    )
+    found = [keys[3], keys[1], keys[2], keys[5]]
+    objs = [MagicMock(shm_offset=100 * i, shm_byte_length=i) for i in (3, 1, 2, 5)]
+    ctx.storage_manager.unsafe_read.return_value = (found, objs)
+
+    addresses = controller.p2p_query_lookup_results(task_id)
+    ctx.storage_manager.unsafe_read.assert_called_once_with(found)
+    assert addresses == [
+        TransferChannelAddress(offset=-1, size=0),
+        TransferChannelAddress(offset=100, size=1),
+        TransferChannelAddress(offset=200, size=2),
+        TransferChannelAddress(offset=300, size=3),
+        TransferChannelAddress(offset=-1, size=0),
+        TransferChannelAddress(offset=500, size=5),
+    ]
+
+
 def test_query_lookup_results_exactly_once():
     """Re-querying a completed task returns None (the job is consumed)."""
     controller, ctx = _make_controller()

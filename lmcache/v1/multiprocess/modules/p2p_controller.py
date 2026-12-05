@@ -342,8 +342,6 @@ class P2PController(DiscoverableModule):
             # NOTE: only objects already resident in the local DRAM L1 (the L1
             # registered with the transfer channel) are locked, from no other
             # L1 and no L2; "full" keeps every resident key, gaps allowed.
-            # Each key takes one read lock: the requester unlocks each key
-            # once, whatever its own ``num_kv_readers``.
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
