@@ -122,3 +122,22 @@ event stream report placements of private L1 copies. The coordinator's
 ``shared_modules`` and private Device-DAX capacity on each instance. Fleet
 reporting identifies one shared pool per backend type. Consult the memory
 orchestrator for the region's occupied bytes.
+
+Measuring peer retrieval
+------------------------
+
+With two dedicated MP servers, run the writer on the GPU host of the first
+server, then run the reader on the GPU host of the second. Use a new run ID
+and the same chunk sizes on both hosts. The default layout needs 2 GiB of
+cache capacity for the 64-chunk prefix and 4 GiB of GPU payload buffers on
+the reader at a server chunk size of 256 tokens.
+
+.. code-block:: bash
+
+   python benchmarks/microbenchmark/shared_devdax_peer.py write --rpc-url grpc://localhost:5555 --run-id trial-1
+   python benchmarks/microbenchmark/shared_devdax_peer.py read --rpc-url grpc://localhost:5555 --run-id trial-1 --clear-reader http://localhost:8080
+
+The optional clear empties the reader's entire MP cache before each timed
+pair. The JSONL samples give lookup, GPU retrieval and total latency for the
+first read and its immediate repeat. Every payload is checked byte for byte
+outside the timed interval.
