@@ -257,7 +257,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
        server: an object key does not say how a world size splits into TP and
        PP, so a PP or DCP source would be read as TP and give **wrong KV**. A
        source engine registered on this server is checked (it must report the
-       same KV head count); one on another server is not. Ignored, with a
+       same KV head count and the object layout, so the same dtype and head
+       size); one on another server is not. Ignored, with a
        warning, on a backend without a native strided host-to-device copy.
    * - ``--kv-load-policy``
      - ``DEFAULT``
