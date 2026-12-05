@@ -2,7 +2,7 @@
 """GPU DMA engine: objects held in host memory (DRAM, DevDAX)."""
 
 # Standard
-from typing import Sequence
+from typing import Sequence, cast
 
 # Third Party
 import torch
@@ -70,16 +70,18 @@ class GpuDmaContext(DMAContext):
             ValueError: If a retrieve finds a None object.
         """
         start, end = transfer.chunk_range
+        # A GPU DMA run holds L1 objects only.
+        memory_objs = cast(Sequence[MemoryObj | None], transfer.memory_objs)
         if batch_memcpy_available() and direct_transfer_supported(
             self._cache_context,
             transfer.object_group_id,
-            transfer.memory_objs[start:end],
+            memory_objs[start:end],
             transfer.block_ids_host,
         ):
             run_direct_transfer(
                 self._cache_context,
                 transfer.block_ids_host,
-                transfer.memory_objs,
+                memory_objs,
                 transfer.object_group_id,
                 transfer.skip_first_n_tokens,
                 transfer.direction,
@@ -90,7 +92,7 @@ class GpuDmaContext(DMAContext):
             run_object_group_transfer_plan(
                 self._cache_context,
                 transfer.block_ids_gpu,
-                transfer.memory_objs,
+                memory_objs,
                 transfer.object_group_id,
                 transfer.batch_size,
                 transfer.skip_first_n_tokens,

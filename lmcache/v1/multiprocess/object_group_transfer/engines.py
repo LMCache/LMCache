@@ -14,11 +14,16 @@ import enum
 import torch
 
 # First Party
+from lmcache.v1.common.assembled_chunk import AssembledChunk, ChunkSource
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
+)
+from lmcache.v1.multiprocess.object_group_transfer.assembled_dma import (
+    AssembledDmaContext,
+    AssembledDmaEngine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
@@ -50,6 +55,9 @@ class TransferEngine(enum.Enum):
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory. Not
     implemented yet."""
+    ASSEMBLED_DMA = "assembled_dma"
+    """Chunk built from row spans of host-memory objects: strided host/GPU
+    copies. Read only."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -77,27 +85,68 @@ _L1_TAG_LOOKUP = "l1_tag_lookup"
 
 
 def select_engine(
-    cache_context: BaseCacheContext, memory_obj: MemoryObj
+    cache_context: BaseCacheContext, memory_obj: ChunkSource
 ) -> TransferEngine:
     """Return the engine for the memory tags of the object's L1.
 
     Args:
         cache_context: The transfer's cache context.
-        memory_obj: An L1 object.
+        memory_obj: An L1 object or an assembled chunk.
 
     Returns:
         The engine that moves objects of that L1; GPU DMA for an object no
-        L1 owns (host memory).
+        L1 owns (host memory); assembled DMA for an assembled chunk.
 
     Raises:
         LookupError: The storage manager has no L1 with the owner's id.
         KeyError: No engine moves objects with the L1's tags.
     """
+    if isinstance(memory_obj, AssembledChunk):
+        return TransferEngine.ASSEMBLED_DMA
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
     return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
+
+
+def has_local_host_bytes(tags: MemoryTags) -> bool:
+    """Whether objects of an L1 with these tags have host bytes on this node:
+    GPU DMA moves them and they are not borrowed. An assembled chunk reads
+    only such sources.
+
+    Args:
+        tags: An L1's memory tags.
+
+    Returns:
+        True for local DRAM or Device-DAX; False for a borrow (no local
+        bytes), GDS, a peer's objects, or tags no engine moves.
+    """
+    return (
+        ENGINE_BY_MEMORY_TAGS.get(tags) is TransferEngine.GPU_DMA
+        and tags.residency is MemoryResidency.LOCAL
+    )
+
+
+def can_assemble_from(cache_context: BaseCacheContext, memory_obj: MemoryObj) -> bool:
+    """Whether an assembled chunk can read ``memory_obj``.
+
+    Args:
+        cache_context: The transfer's cache context.
+        memory_obj: A source object.
+
+    Returns:
+        True if no L1 owns it (host memory) or its L1 has local host bytes
+        (:func:`has_local_host_bytes`).
+
+    Raises:
+        LookupError: The storage manager has no L1 with the owner's id.
+    """
+    l1_manager_id = memory_obj.get_l1_manager()
+    if l1_manager_id is None:
+        return True
+    lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
+    return has_local_host_bytes(lookup.get_l1_memory_tags(l1_manager_id))
 
 
 class DMAEngine(Protocol):
@@ -127,12 +176,14 @@ _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
     TransferEngine.NIC_DMA: NicDmaEngine(),
+    # Its runs hold only assembled chunks: select_engine maps nothing else to it.
+    TransferEngine.ASSEMBLED_DMA: cast(DMAEngine, AssembledDmaEngine()),
 }
 
 
 def stage(
     engine: TransferEngine,
-    memory_objs: Sequence[MemoryObj],
+    memory_objs: Sequence[ChunkSource],
     buffers: Sequence[torch.Tensor],
     direction: "lmcache_native.TransferDirection",
 ) -> None:
@@ -151,13 +202,15 @@ def stage(
         ValueError: If a host-memory object and its region differ in size.
         NotImplementedError: If an object is owned by a peer.
     """
-    _ENGINES[engine].stage(memory_objs, buffers, direction)
+    # A run holds only chunks that select_engine maps to its engine.
+    _ENGINES[engine].stage(cast(Sequence[MemoryObj], memory_objs), buffers, direction)
 
 
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
     TransferEngine.NVME_DMA: NvmeDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
+    TransferEngine.ASSEMBLED_DMA: AssembledDmaContext,
 }
 """Each engine's context class."""
 
@@ -252,7 +305,7 @@ def run_step(
 
 def split_into_runs(
     cache_context: BaseCacheContext,
-    memory_objs: Sequence[MemoryObj | None],
+    memory_objs: Sequence[ChunkSource | None],
 ) -> list[tuple[TransferEngine, int, int]]:
     """Split a group's chunks into consecutive same-engine runs.
 
