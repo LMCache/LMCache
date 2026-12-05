@@ -12,16 +12,12 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
-    DevDaxL1ManagerConfig,
     L1ManagerConfig,
+    get_shared_devdax_config,
     validate_shared_devdax_l1,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.internal_api import (
-    L1ManagerListener,
-    L1MemoryDesc,
-    L1OperationResult,
-)
+from lmcache.v1.distributed.internal_api import L1MemoryDesc, L1OperationResult
 from lmcache.v1.distributed.l1_manager.base import (
     BaseL1Manager,
     L1ObjectState,
@@ -33,7 +29,6 @@ from lmcache.v1.memory_allocators.devdax_memory_allocator import (
     DevDaxArenaStatus,
     DevDaxRemoveMode,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
 
 logger = init_logger(__name__)
 
@@ -66,7 +61,8 @@ class DevDaxL1Manager(BaseL1Manager):
             ValueError: If the device or shared region configuration is invalid.
         """
         memory_config = config.memory_config
-        if isinstance(config, DevDaxL1ManagerConfig) and config.shared is not None:
+        shared = get_shared_devdax_config(config)
+        if shared is not None:
             # Private L1s do not require the gRPC client or generated bindings.
             # First Party
             from lmcache.v1.distributed.shared_l1.object_state import (
@@ -75,10 +71,10 @@ class DevDaxL1Manager(BaseL1Manager):
 
             validate_shared_devdax_l1(config)
             self._shared: OrchestratedObjectState | None = OrchestratedObjectState(
-                config.shared, memory_config
+                shared, memory_config
             )
             try:
-                self._init_reporting(config)
+                self._init_reporting(config, shared=True)
             except BaseException:
                 self._shared.close()
                 raise
@@ -258,16 +254,21 @@ class DevDaxL1Manager(BaseL1Manager):
         return self._arenas.remove_device(device_path, mode, offset_in_bytes)
 
     def reserve_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
-        """Reserve reads; a shared region leases through the orchestrator."""
+        """Reserve reads, checking imported views against the caller's layout."""
         if self._shared is None:
-            return super().reserve_read(keys, read_locks)
-        ret = self._shared.reserve_read(keys, validate_read_locks(read_locks))
+            return super().reserve_read(keys, read_locks, layout_desc=layout_desc)
+        ret = self._shared.reserve_read(
+            keys, validate_read_locks(read_locks), layout_desc=layout_desc
+        )
         leased = self._own(ret)
-        for listener in self._listeners():
-            listener.on_l1_keys_reserved_read(leased)
-        self._publish_shared(EventType.L1_READ_RESERVED, {"keys": leased})
+        with self._lock:
+            self._report_read_reserved(leased)
         return ret
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
@@ -285,9 +286,8 @@ class DevDaxL1Manager(BaseL1Manager):
             return super().finish_read(keys, read_locks)
         ret = self._shared.finish_read(keys, validate_read_locks(read_locks))
         done = [key for key, err in ret.items() if err == L1Error.SUCCESS]
-        for listener in self._listeners():
-            listener.on_l1_keys_read_finished(done)
-        self._publish_shared(EventType.L1_READ_FINISHED, {"keys": done})
+        with self._lock:
+            self._report_read_finished(done)
         return ret
 
     def reserve_write(
@@ -306,9 +306,8 @@ class DevDaxL1Manager(BaseL1Manager):
             )
         ret = self._shared.reserve_write(keys, is_temporary, layout_desc, tag)
         granted = self._own(ret)
-        for listener in self._listeners():
-            listener.on_l1_keys_reserved_write(granted)
-        self._publish_shared(EventType.L1_WRITE_RESERVED, {"keys": granted, "tag": tag})
+        with self._lock:
+            self._report_write_reserved(granted, tag)
         return ret
 
     def finish_write(
@@ -319,7 +318,8 @@ class DevDaxL1Manager(BaseL1Manager):
             return super().finish_write(keys, tag)
         ret = self._shared.finish_writes(keys, tag, publish=True)
         done = [key for key, err in ret.items() if err == L1Error.SUCCESS]
-        self._report_shared_write_finished(done)
+        with self._lock:
+            self._report_write_finished(done)
         return ret
 
     def finish_write_and_reserve_read(
@@ -339,12 +339,9 @@ class DevDaxL1Manager(BaseL1Manager):
         # not read-reserved.
         leased = self._own(ret)
         unleased = [key for key in done if ret[key][0] != L1Error.SUCCESS]
-        for listener in self._listeners():
-            listener.on_l1_keys_finish_write_and_reserve_read(leased)
-        self._publish_shared(
-            EventType.L1_WRITE_FINISHED_AND_READ_RESERVED, {"keys": leased}
-        )
-        self._report_shared_write_finished(unleased)
+        with self._lock:
+            self._report_write_and_read_reserved(leased)
+            self._report_write_finished(unleased)
         return ret
 
     def delete(
@@ -361,9 +358,8 @@ class DevDaxL1Manager(BaseL1Manager):
         ret = self._shared.delete(keys)
         deleted = [key for key, err in ret.items() if err == L1Error.SUCCESS]
         if deleted:
-            for listener in self._listeners():
-                listener.on_l1_keys_deleted_by_manager(deleted)
-            self._publish_shared(EventType.L1_KEYS_EVICTED, {"keys": deleted})
+            with self._lock:
+                self._report_evicted(deleted)
         return ret
 
     def finish_write_and_delete(
@@ -373,9 +369,10 @@ class DevDaxL1Manager(BaseL1Manager):
         if self._shared is None:
             return super().finish_write_and_delete(keys, tag)
         ret = self._shared.finish_writes(keys, tag, publish=False)
-        self._report_staging_gone(
-            [key for key, err in ret.items() if err != L1Error.KEY_NOT_EXIST]
-        )
+        with self._lock:
+            self._report_staging_gone(
+                [key for key, err in ret.items() if err != L1Error.KEY_NOT_EXIST]
+            )
         return ret
 
     def clear(self, force: bool = False) -> None:
@@ -462,27 +459,3 @@ class DevDaxL1Manager(BaseL1Manager):
                 obj.set_l1_manager(self.l1_manager_id)
                 keys.append(key)
         return keys
-
-    def _listeners(self) -> list[L1ManagerListener]:
-        with self._lock:
-            return list(self._registered_listeners)
-
-    def _report_shared_write_finished(self, keys: list[ObjectKey]) -> None:
-        """Notify listeners and the event bus that shared ``keys`` committed."""
-        if not keys:
-            return
-        for listener in self._listeners():
-            listener.on_l1_keys_write_finished(keys)
-        self._publish_shared(EventType.L1_WRITE_FINISHED, {"keys": keys})
-
-    def _publish_shared(
-        self, event_type: EventType, metadata: dict[str, object]
-    ) -> None:
-        # ``shared`` keeps region-owned placements out of per-server cache
-        # events, which would otherwise report one object once per server.
-        self._event_bus.publish(
-            Event(
-                event_type=event_type,
-                metadata={"l1_tag": self.config.tag, "shared": True, **metadata},
-            )
-        )

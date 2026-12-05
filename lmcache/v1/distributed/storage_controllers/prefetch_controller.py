@@ -42,7 +42,6 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
-from lmcache.v1.distributed.config import DevDaxL1ManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -1371,33 +1370,15 @@ class PrefetchController(StorageControllerInterface):
                     continue
                 locked = Bitmap2D.zeros(num_rows, num_cols)
                 request.key_states.l1_locked_keys[l1_idx] = locked
-                config = self._l1_manager_descriptors[l1_idx].config
-                shared = (
-                    isinstance(config, DevDaxL1ManagerConfig)
-                    and config.shared is not None
-                )
                 locked_keys: list[ObjectKey] = []
                 for row_idx, row in enumerate(request.key_groups):
-                    result = l1_manager.reserve_read(row.keys, row.num_kv_readers)
+                    result = l1_manager.reserve_read(
+                        row.keys, row.num_kv_readers, layout_desc=row.layout_desc
+                    )
                     for col, key in enumerate(row.keys):
                         if result[key][0] == L1Error.SUCCESS:
                             locked[row_idx].set(col)
                             locked_keys.append(key)
-                    # Record every lease in the row before checking peer layouts.
-                    if shared:
-                        for key, (err, obj) in result.items():
-                            if (
-                                err == L1Error.SUCCESS
-                                and obj is not None
-                                and (
-                                    obj.get_shapes() != row.layout_desc.shapes
-                                    or obj.get_dtypes() != row.layout_desc.dtypes
-                                )
-                            ):
-                                raise ValueError(
-                                    f"Shared Device-DAX object {key} "
-                                    "does not have the reader's layout"
-                                )
                 if locked_keys:
                     l1_manager.track_prefetch_locked(locked_keys)
                 request.found_cells += locked

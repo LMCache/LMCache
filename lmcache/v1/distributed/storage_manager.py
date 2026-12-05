@@ -30,9 +30,9 @@ from lmcache.v1.distributed.api import (
     Tier,
 )
 from lmcache.v1.distributed.config import (
-    DevDaxL1ManagerConfig,
     EvictionConfig,
     StorageManagerConfig,
+    get_shared_devdax_config,
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
@@ -1663,10 +1663,7 @@ class StorageManager:
                 adapter would bind to a shared Device-DAX L1.
         """
         manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
-        if (
-            isinstance(manager.config, DevDaxL1ManagerConfig)
-            and manager.config.shared is not None
-        ):
+        if get_shared_devdax_config(manager.config) is not None:
             raise ValueError(
                 f"L2 adapter {get_type_name_for_config(config)!r} resolves to "
                 f"shared Device-DAX L1 {manager.config.tag!r}; L2 adapters can "

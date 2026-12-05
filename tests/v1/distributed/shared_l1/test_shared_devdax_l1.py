@@ -49,6 +49,9 @@ from tests.v1.distributed.shared_l1.utils import (
     region_file,
     shared_config,
 )
+from tests.v1.distributed.test_l1_interface import (
+    assert_unregister_waits_for_active_read_callback,
+)
 from tests.v1.memory_orchestrator.harness import Orchestrator
 
 pytestmark = pytest.mark.no_shared_allocator
@@ -135,6 +138,10 @@ def test_peer_discovers_published_object_through_another_path(
     assert reader.finish_read([key(1)])[key(1)] is L1Error.SUCCESS
     assert writer.owns_range(str(alias), offset + CAPACITY - 1, 1)
     assert not writer.owns_range(str(alias), 0, offset)
+
+
+def test_unregister_waits_for_shared_read_callback(make_manager: Factory) -> None:
+    assert_unregister_waits_for_active_read_callback(make_manager("owner"))
 
 
 def test_concurrent_writers_and_overlapping_reads(

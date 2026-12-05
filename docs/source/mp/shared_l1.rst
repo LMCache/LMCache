@@ -93,8 +93,9 @@ Failures and reset
   ``state: unavailable`` until an RPC succeeds.
 - **Lost FinishWrite reply**: the store reports failure and the extent is not
   reused; a later writer may find the key committed.
-- **Malformed grant, or a peer layout that differs from the reader's**: the
-  grant is released and logged, never reported as capacity pressure.
+- The server logs malformed read grants and releases their leases. If a peer
+  object's layout differs from the reader's, prefetch fails before the visibility
+  fence and releases all leases it acquired for that lookup.
 - **Epoch change or** ``RESET_REQUIRED``: status shows ``state: disabled``,
   and the L1 serves nothing until the server restarts after a reset.
 - **Server restart**: registering the ``client_id`` again retires the previous
@@ -110,5 +111,6 @@ this server's write grants and read leases: ``memory_used_bytes`` is its
 uncommitted write payload, ``memory_total_bytes`` is the region's capacity, and
 the ``shared`` section reports ``state`` and ``disabled_reason``. Every
 attached server reports the region's capacity, in ``/status`` and in the
-``lmcache_mp_l1_*`` gauges, so do not sum it across servers. Placements in a
-shared L1 are not reported as fleet cache events.
+``lmcache_mp_l1_*`` gauges, so do not sum it across servers. The orchestrator
+owns placements in this region. Fleet cache events and the per-server CPU KV
+event stream report placements of private L1 copies.

@@ -586,6 +586,25 @@ def test_cpu_events_preserve_tokens_parents_and_deduplicate_ranks() -> None:
     assert module.read_kv_events("model", removed.next_cursor, 8).events == []
 
 
+def test_shared_l1_events_cannot_announce_or_retain_a_server_local_copy() -> None:
+    module, bus = _event_module()
+    key = _event_key(1)
+    _bind_kv(bus, [key])
+    region = {"keys": [key], "l1_tag": "pool", "shared": True}
+    private = {"keys": [key], "l1_tag": "private"}
+
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, **region)
+    assert module.read_kv_events("model", 0, 8).events == []
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, **private)
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED_AND_READ_RESERVED, **region)
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, **private)
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, **region)
+    assert [r.kind for r in module.read_kv_events("model", 0, 8).events] == [
+        "stored",
+        "removed",
+    ]
+
+
 @pytest.mark.parametrize("groups", [1, 2])
 def test_cpu_events_require_every_committed_rank_and_group(groups: int) -> None:
     """A token binding and all but one committed object cannot advertise a chunk."""

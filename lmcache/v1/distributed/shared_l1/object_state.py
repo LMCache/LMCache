@@ -240,9 +240,13 @@ class OrchestratedObjectState:
         return ret
 
     def reserve_read(
-        self, keys: list[ObjectKey], count: int
+        self,
+        keys: list[ObjectKey],
+        count: int,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
-        """Acquire visibility before exposing newly leased views."""
+        """Validate the row and acquire visibility before adopting its leases."""
         ret: dict[ObjectKey, L1OperationResult] = dict.fromkeys(
             keys, (L1Error.KEY_NOT_EXIST, None)
         )
@@ -255,10 +259,7 @@ class OrchestratedObjectState:
             return ret
         rejected: list[bytes] = []
         accepted = []
-        with ExitStack() as cleanup:
-            cleanup.callback(
-                self._request, "FinishRead", self._client.finish_read, rejected
-            )
+        try:
             with self._lock:
                 if self._disabled_reason is not None:
                     return ret
@@ -271,19 +272,37 @@ class OrchestratedObjectState:
                         logger.error("Invalid shared read grant: %s", exc)
                         rejected.extend(grant.leases)
                         continue
+                    if layout_desc is not None and (
+                        hold.view.get_shapes() != layout_desc.shapes
+                        or hold.view.get_dtypes() != layout_desc.dtypes
+                    ):
+                        raise ValueError(
+                            f"Shared Device-DAX object {key} "
+                            "does not have the reader's layout"
+                        )
                     accepted.append((key, hold, grant.leases))
-                try:
-                    self._visibility.acquire(
-                        [(h.view.data_ptr, h.view.get_size()) for _, h, _ in accepted]
-                    )
-                except BaseException:
-                    for _, _, leases in accepted:
-                        rejected.extend(leases)
-                    raise
+                self._visibility.acquire(
+                    [(h.view.data_ptr, h.view.get_size()) for _, h, _ in accepted]
+                )
                 for key, hold, leases in accepted:
                     hold.leases.extend(leases)
                     self._reads[key] = hold
                     ret[key] = (L1Error.SUCCESS, hold.view)
+        except BaseException:
+            # The orchestrator granted the whole batch. Return even the leases
+            # after a rejected key, while leaving earlier reservations intact.
+            self._request(
+                "FinishRead",
+                self._client.finish_read,
+                [
+                    lease
+                    for grant in grants
+                    if grant.status is ReadStatus.READ_GRANTED
+                    for lease in grant.leases
+                ],
+            )
+            raise
+        self._request("FinishRead", self._client.finish_read, rejected)
         return ret
 
     def _read_hold(

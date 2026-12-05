@@ -42,6 +42,13 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
 - Implementations are built by `create_l1_manager(config)` /
   `create_l1_managers(configs)` (`l1_manager/factory.py`), which pick the
   subclass from the config; callers never name a subclass.
+- Prefetch passes the row's `num_kv_readers` and `layout_desc` to
+  `reserve_read`. The layout is optional for ordinary key-based reads.
+  Managers importing peer data validate its shapes and dtypes before adopting
+  the row's leases. A rejected lookup preserves leases from other requests.
+- Lifecycle callbacks finish before `unregister_listener` returns. A shared
+  Device-DAX manager takes the manager lock for notification after its
+  orchestrator RPC and visibility fence complete.
 
 ```text
 StorageManager, PrefetchController, StoreController,

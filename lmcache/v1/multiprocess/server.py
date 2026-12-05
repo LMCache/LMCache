@@ -22,9 +22,9 @@ from lmcache.usage_telemetry.mp import InitializeMPUsageContext
 from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.config import (
-    DevDaxL1ManagerConfig,
     StorageManagerConfig,
     add_storage_manager_args,
+    get_shared_devdax_config,
     parse_args_to_config,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -311,8 +311,8 @@ def check_shared_devdax_support(
             auto transfer, CacheBlend, P2P or a runtime plugin.
     """
     if not any(
-        isinstance(c, DevDaxL1ManagerConfig) and c.shared is not None
-        for c in storage_manager_config.l1_manager_configs
+        get_shared_devdax_config(config) is not None
+        for config in storage_manager_config.l1_manager_configs
     ):
         return
     if mp_config.supported_transfer_mode != "lmcache_driven":

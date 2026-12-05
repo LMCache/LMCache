@@ -31,6 +31,7 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
+from lmcache.v1.distributed.shared_l1.visibility import Visibility
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.memory_orchestrator.api import RegionUsage
 from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
@@ -145,11 +146,20 @@ def test_grouped_rows_split_between_private_and_shared_l1s(
     result = prefetch(writer, PrefetchTaskSpec(rows))
     assert [b.get_indices_list() for b in result.hit_cells] == [[0, 1]] * 2
     assert len({result.l1_owners[k] for k in keys}) == 2
-    writer.finish_read_prefetched(keys, l1_owners=result.l1_owners)
-    # A wrong shared layout releases every lock taken, the private ones included.
-    wrong = GroupedObjectKeys(rows[1].keys, 1, LAYOUT)
+    writer.finish_read_prefetched(keys[:-1], l1_owners=result.l1_owners)
+    # A rejected row must leave the earlier reader's lease and visibility intact.
+    acquired: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        Visibility, "acquire", lambda _, ranges: acquired.extend(ranges)
+    )
+    wrong = GroupedObjectKeys(rows[1].keys, 1, LAYOUT, num_kv_readers=2)
     with pytest.raises(ValueError, match="reader's layout"):
         writer.submit_prefetch_task(PrefetchTaskSpec([rows[0], wrong]))
+    assert not acquired
+    assert usage().read_leases == 1
+    with writer.read_prefetched_results(keys[-1:], result.l1_owners) as objects:
+        assert objects is not None and torch.all(objects[0].tensor == 2)
+    writer.finish_read_prefetched(keys[-1:], l1_owners=result.l1_owners)
     assert usage().read_leases == 0
     assert writer.report_status()["l1_managers"]["private"]["read_locked_count"] == 0
 

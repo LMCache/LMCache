@@ -187,6 +187,8 @@ fail. An epoch mismatch disables the manager until restart.
 A shared region exposes neither local eviction nor arena hot-plug. After
 copies drain, closing the manager retires its client and releases the mapping.
 Exported views must be released before the mapping can finish closing.
-The prefetch controller checks the peer layout after recording the read leases,
-so a mismatch releases every lease acquired by the request. The MP server
+Prefetch passes each row's expected layout and reader count to `reserve_read`.
+The shared L1 checks the peer views before its visibility fence. A mismatch
+returns the row's new leases to the orchestrator. Prefetch releases the locks
+it already recorded for earlier rows and managers. The MP server
 requires LMCache-driven transfers. See the [shared L1 guide](../../../../source/mp/shared_l1.rst).
