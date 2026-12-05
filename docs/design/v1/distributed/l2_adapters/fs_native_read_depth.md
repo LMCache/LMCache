@@ -114,3 +114,17 @@ validation and completion publishing to derived classes: the cost of a reader
 is backend-specific, a `redis` reader would be one more socket and that path
 needs pipelining instead, and `aerospike` shares one client with its own
 thread pool.
+
+## Compact byte ranges
+
+The native read pool also accepts `submit_batch_get_ranges`. A batch supplies
+the expected full file size and an ordered list of byte ranges per file. The
+ranges must exactly fill each writable destination. Range loads share the
+read pool, destination byte budget and per-key completion reporting with
+ordinary full loads. The caller owns each destination through completion.
+
+The worker verifies the size of the opened file before reading. It uses
+positioned reads to pack ranges in the supplied order. A truncated source is
+reported as a failed key. The request uses direct I/O only if every range
+offset, length and destination address meets the filesystem alignment.
+This interface leaves cache selection and GPU page mapping to its caller.
