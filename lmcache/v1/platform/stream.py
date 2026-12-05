@@ -43,6 +43,16 @@ class CompletionEvent:
         """Return whether the event's preceding stream work has completed."""
         return self._spec.is_stream_event_complete(self._event)
 
+    def queue_wait(self, stream: object) -> None:
+        """Make work queued on stream from now on run after this event.
+
+        The wait is queued on the device; the host does not block.
+
+        Args:
+            stream: The stream that waits.
+        """
+        self._spec.wait_stream_event(self._event, stream)
+
 
 def current_stream(device: object) -> object:
     """Return the current stream for ``device`` through its DeviceSpec."""

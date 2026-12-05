@@ -162,13 +162,19 @@ class FakeTransport:
 
 
 class FakeKernelEvent:
-    """A completion event the test completes by hand."""
+    """A completion event the test completes by hand; log gets the streams
+    that wait for it."""
 
-    def __init__(self) -> None:
+    def __init__(self, stream: object = None, log: list[Any] | None = None) -> None:
         self.complete = False
+        self.stream = stream
+        self._log = log if log is not None else []
 
     def is_complete(self) -> bool:
         return self.complete
+
+    def queue_wait(self, stream: object) -> None:
+        self._log.append(("wait", self, stream))
 
 
 class FakeCacheContext:
@@ -176,7 +182,7 @@ class FakeCacheContext:
 
     def __init__(self, max_batch_size: int = 2) -> None:
         self.device = torch.device("cpu")
-        self.stream = None
+        self.stream = "cache-stream"
         self.cupy_stream = None
         self.max_batch_size = max_batch_size
         self.kv_layer_groups_manager = SimpleNamespace(
@@ -203,6 +209,9 @@ class FakeCacheContext:
 
     def get_temp_staging_buffer(self, num_bytes: int) -> torch.Tensor | None:
         return self._own.get_temp_staging_buffer(num_bytes)
+
+    def create_dma_stream(self) -> str:
+        return "nic-stream"
 
     def attach_dma_contexts(self, contexts: dict[Any, Any]) -> None:
         self._attached.update(contexts)

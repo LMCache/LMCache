@@ -286,6 +286,9 @@ class _RetrieveCompletion:
         session_id: The request id.
         end_event_metadata: Static MP_RETRIEVE_END metadata.
         started_at: time.perf_counter() when the retrieve started.
+        kernel_stream: The stream the retrieve's last kernels are queued
+            on; the cache context's stream unless a DMA context queues them
+            on its own, which the handler sets before the flush.
         total_bytes: Bytes transferred; set before the flush.
         response: The reply: (event handle, succeeded).
     """
@@ -302,6 +305,7 @@ class _RetrieveCompletion:
     session_id: str
     end_event_metadata: dict[str, Any]
     started_at: float
+    kernel_stream: object
     total_bytes: int = 0
     response: Deferred[tuple[bytes, bool]] = field(default_factory=Deferred)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -330,9 +334,13 @@ class _RetrieveCompletion:
                     failure: Exception | None = None
                     handle = b""
                     try:
-                        self.event_backend.record_event(
-                            self.event, cache_context.stream
-                        )
+                        self.event_backend.record_event(self.event, self.kernel_stream)
+                        if self.kernel_stream is not cache_context.stream:
+                            # The lock release and the end event below are
+                            # queued on the cache context's stream.
+                            self.event_backend.wait_event(
+                                self.event, cache_context.stream
+                            )
                         handle = self.event_backend.export_event(
                             self.event, cache_context.device
                         )
@@ -1574,6 +1582,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "transfer_key": transfer_key,
                 },
                 started_at=st,
+                kernel_stream=cache_context.stream,
             )
             try:
                 for obj_group_id in range(num_object_groups):
@@ -1628,6 +1637,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
                 completion.total_bytes = total_bytes
+                completion.kernel_stream = dma_contexts.kernel_stream(
+                    cache_context.stream
+                )
                 try:
                     dma_contexts.flush(retrieve_succeeded, completion.finish)
                 except Exception:

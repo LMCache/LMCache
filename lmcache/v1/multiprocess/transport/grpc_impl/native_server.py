@@ -372,8 +372,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         Deferred is answered when it completes, with the same codes.
 
         Returns:
-            The handler's Deferred if it returned one, so the affinity pool
-            holds the client's later calls until it completes; else None.
+            The handler's Deferred if it returned one, else None.
         """
         registered = method.registered
         front = self._front

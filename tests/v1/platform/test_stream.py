@@ -55,6 +55,9 @@ class _FakeDeviceSpec:
         self.calls.append(("is_stream_event_complete", event))
         return self.event_complete
 
+    def wait_stream_event(self, event: object, value: object) -> None:
+        self.calls.append(("wait_stream_event", event, value))
+
 
 def test_stream_operations_dispatch_through_device_spec(
     monkeypatch: pytest.MonkeyPatch,
@@ -87,6 +90,17 @@ def test_stream_operations_dispatch_through_device_spec(
         ("is_stream_event_complete", "event"),
         ("is_stream_event_complete", "event"),
     ]
+
+
+def test_a_stream_waits_for_a_completion_event_on_the_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait is queued on the stream, not taken on the host."""
+    spec = _FakeDeviceSpec()
+    monkeypatch.setattr(stream, "get_device_spec", Mock(return_value=spec))
+    completion = stream.record_completion_event(SimpleNamespace(type="x"), "first")
+    completion.queue_wait("second")
+    assert spec.calls[-1] == ("wait_stream_event", "event", "second")
 
 
 def test_stream_specs_are_cached_by_device_type(

@@ -161,32 +161,48 @@ class _KeptStep:
 
 @dataclass(eq=False)
 class _Retrieve:
-    """One flush: its waves and its report."""
+    """One flush: its report and its steps whose kernels are not queued.
+
+    Attributes:
+        on_done: The flush's report.
+        start: Recorded on the cache context's stream at the flush, after
+            the work the retrieve queued there.
+        unqueued: Steps whose kernels are not queued yet.
+        waited: Whether the NIC stream waits for start.
+        reported: Whether on_done was called; its later steps are dropped.
+    """
 
     on_done: Callable[[bool], None]
-    waiting: "deque[list[_KeptStep]]"
+    start: CompletionEvent
     unqueued: int
-    failed: bool = False
+    waited: bool = False
     reported: bool = False
 
 
 @dataclass(eq=False)
+class _WaveStep:
+    """A step of a wave and the consecutive slots it was given."""
+
+    retrieve: _Retrieve
+    step: StepTransfer
+    view: _SlotView
+    first_slot: int
+    slots: int
+
+
+@dataclass(eq=False)
 class _Wave:
-    """Steps read together into one half of the slots.
+    """Steps read together, possibly of several retrieves.
 
     Attributes:
-        retrieve: The flush the wave belongs to.
-        half: Index of the half it fills.
-        steps: Each step with its slot view.
-        reads: One per source; (read, its objects).
+        steps: The steps in the order they were queued.
+        reads: One per source: (read, its objects, retrieves it reads for).
         event: Recorded after the wave's kernels; None if none were queued.
         abandoned: A read outlived its lease and has not stopped yet.
     """
 
-    retrieve: _Retrieve
-    half: int
-    steps: list[tuple[StepTransfer, _SlotView]]
-    reads: list[tuple[PendingRead, list[BorrowedMemoryObj]]] = field(
+    steps: list[_WaveStep]
+    reads: list[tuple[PendingRead, list[BorrowedMemoryObj], set[_Retrieve]]] = field(
         default_factory=list
     )
     event: CompletionEvent | None = None
@@ -194,30 +210,41 @@ class _Wave:
 
     def reads_stopped(self) -> bool:
         """Whether the transport stopped every read."""
-        return all(read.is_finished() for read, _ in self.reads)
+        return all(read.is_finished() for read, _, _ in self.reads)
 
     def reads_settled(self) -> bool:
         """Whether every read stopped or outlived a lease."""
         return all(
             read.is_finished() or not all(obj.is_valid() for obj in objs)
-            for read, objs in self.reads
+            for read, objs, _ in self.reads
         )
 
     def kernels_finished(self) -> bool:
         return self.event is None or self.event.is_complete()
 
+    def retrieves(self) -> list[_Retrieve]:
+        """The retrieves with a step in the wave, in step order."""
+        return list(dict.fromkeys(step.retrieve for step in self.steps))
+
 
 class NicDmaContext(DMAContext):
-    """Reads a retrieve's borrowed objects into its own staging slots.
+    """Reads borrowed objects of the engine's retrieves into its own slots.
 
     The slots are max(2 * max_batch_size, NIC_STAGING_BYTES / chunk bytes),
-    in two halves, allocated and registered with the transfer channel when
-    the context is built, i.e. when the engine registers its KV cache. A
-    wave of steps fills at most one half, so the next wave's reads overlap
-    the previous wave's kernels. A half is reused once the kernels reading
-    it finished.
+    allocated and registered with the transfer channel when the context is
+    built, i.e. when the engine registers its KV cache. Flushed steps of
+    every retrieve wait in one queue. Whenever slots are free, a wave takes
+    steps from its head, of any retrieve, each into consecutive free slots,
+    at most half the slots per wave, so a wave's reads overlap the previous
+    wave's kernels. A wave reads with one read_many per source. Its slots
+    are reused once the kernels reading them finished.
 
-    Every method but close runs on the cache context's affinity worker.
+    The kernels go on a stream of the context's own, so a retrieve's late
+    kernels and its completion do not wait for what the engine's next
+    retrieve queued on the cache context's stream.
+
+    Every method but close and kernel_stream runs on the cache context's
+    affinity worker.
     """
 
     def __init__(self, engine: "NicDmaEngine", cache_context: BaseCacheContext) -> None:
@@ -232,28 +259,35 @@ class NicDmaContext(DMAContext):
         """
         super().__init__(engine, cache_context)
         self._watcher = engine
+        self._stream = cache_context.create_dma_stream()
         self._slots: SlotStaging | None = None
         self._half_slots = 0
         # Bytes from one slot's start to the next one's.
         self._slot_stride = 0
+        self._free: list[bool] = []
         self._transfer_channel: TransferChannelContext | None = None
         self._region_id = -1
         self._kept: list[_KeptStep] = []
         # The block ids last kept and their copy: the batches of one
         # staging share it.
         self._ids_copy: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
-        self._retrieve: _Retrieve | None = None
+        self._queue: deque[tuple[_Retrieve, _KeptStep]] = deque()
         self._post: Callable[[Callable[[], None]], None] | None = None
-        # Guards _closed and _halves against close, which also must not
+        # Guards _closed and _waves against close, which also must not
         # overlap a kernel launch.
         self._lock = threading.Lock()
         self._closed = False
-        self._halves: list[_Wave | None] = [None, None]
+        self._waves: list[_Wave] = []
         self._create_slots()
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
         """Take no run as a whole: run_step keeps each step for flush."""
         return False
+
+    @property
+    def kernel_stream(self) -> object:
+        """The context's own stream: the kernels are queued after flush."""
+        return self._stream
 
     def run_step(self, step: StepTransfer) -> None:
         """Keep a retrieve step for flush; nothing is read or queued yet.
@@ -302,62 +336,76 @@ class NicDmaContext(DMAContext):
         )
 
     def flush(self, on_done: Callable[[bool], None]) -> None:
-        """Read the kept steps and queue their kernels; return at once.
+        """Queue the kept steps for reading; return at once.
 
-        Per wave: one read_many per source, then, once every read finished,
-        the wave's kernels on the affinity worker.
+        It may be called for the next retrieve before this one reported.
+        The steps are read when slots are free, with the queued steps of
+        other retrieves; their kernels are queued on kernel_stream once
+        their reads finished, after the work queued on the cache context's
+        stream before this call.
 
         Args:
             on_done: Called once on the calling affinity worker. True after
-                the last wave's kernels are queued, at once if no step was
-                kept. False once a read failed, a lease ended while its
-                read was unfinished, no half of the slots can become free,
-                or the context was closed; later waves are then not read,
-                and kernels of earlier waves may already be queued.
+                the retrieve's last kernels are queued, at once if no step
+                was kept. False once a wave's reads settled and one of its
+                reads for it failed or outlived its lease, no slots can
+                become free, or the context was closed; its later steps are
+                then not read, and kernels of its earlier steps may already
+                be queued. Other retrieves of that wave go on.
 
         Raises:
             RuntimeError: If steps were kept and the caller is not an
                 affinity worker.
         """
         kept, self._kept, self._ids_copy = self._kept, [], None
+        cache_context = self._cache_context
+        start = record_completion_event(cache_context.device, cache_context.stream)
+        post = current_worker_poster()
+        if not kept or post is None:
+            # The retrieve completes on kernel_stream.
+            start.queue_wait(self._stream)
         if not kept:
             on_done(True)
             return
-        post = current_worker_poster()
         if post is None:
             raise RuntimeError(
                 "The NIC DMA context queues its kernels on the affinity worker "
                 "that flushed it: flush it on one"
             )
         self._post = post
-        waves: deque[list[_KeptStep]] = deque()
-        used = self._half_slots
-        for step in kept:
-            if used + step.slots > self._half_slots:
-                waves.append([])
-                used = 0
-            waves[-1].append(step)
-            used += step.slots
-        self._retrieve = _Retrieve(on_done, waves, len(waves))
+        retrieve = _Retrieve(on_done, start, len(kept))
+        self._queue.extend((retrieve, step) for step in kept)
         self._start_waves()
 
     def abort(self) -> None:
-        """Drop the kept steps; no read was started for them."""
+        """Drop the kept steps; no read was started for them.
+
+        The retrieve still completes on kernel_stream, so that stream waits
+        for the work queued on the cache context's stream.
+        """
         self._kept, self._ids_copy = [], None
+        cache_context = self._cache_context
+        record_completion_event(cache_context.device, cache_context.stream).queue_wait(
+            self._stream
+        )
 
     def close(self) -> None:
         """Stop reading, then release the slots. Any thread may call it.
 
-        Waits until each read in flight finished or outlived a lease, and
-        the kernels already queued finished. The slots are deregistered and
-        freed only if every read finished; else they stay registered, since
-        late bytes may still land in them. Pending flushes report False.
+        Queued retrieves report False on the affinity worker. Waits until
+        each read in flight finished or outlived a lease, and the kernels
+        already queued finished. The slots are deregistered and freed only
+        if every read finished; else they stay registered, since late bytes
+        may still land in them. Retrieves in flight report False.
         """
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            waves = [wave for wave in self._halves if wave is not None]
+            waves = list(self._waves)
+            post = self._post
+        if post is not None:
+            post(self._start_waves)
         if waves:
             settled = threading.Event()
             self._watcher.watch(
@@ -396,6 +444,7 @@ class NicDmaContext(DMAContext):
         self._transfer_channel = transfer_channel
         self._slot_stride = _slot_start(slots, 1) - _slot_start(slots, 0)
         self._slots = slots
+        self._free = [True] * (2 * self._half_slots)
         logger.info(
             "NIC staging: %d slots, %d MiB on %s",
             2 * self._half_slots,
@@ -404,115 +453,173 @@ class NicDmaContext(DMAContext):
         )
 
     def _start_waves(self) -> None:
-        """Start the current flush's waves that find a free half."""
-        retrieve = self._retrieve
-        while retrieve is not None and not retrieve.reported and retrieve.waiting:
-            busy = [wave for wave in self._halves if wave is not None]
-            if len(busy) == len(self._halves):
-                # A read that outlived its lease may never stop.
-                if all(wave.abandoned for wave in busy):
-                    self._fail(retrieve)
+        """Start waves from the queue's head while their steps find slots."""
+        while self._queue:
+            if self._closed:
+                for retrieve, _ in self._queue:
+                    self._report(retrieve, False)
+                self._queue.clear()
                 return
-            self._start_wave(retrieve, self._halves.index(None))
+            steps: list[tuple[_Retrieve, _KeptStep, int]] = []
+            used = 0
+            while self._queue:
+                retrieve, kept = self._queue[0]
+                if retrieve.reported:
+                    self._queue.popleft()
+                    continue
+                if used + kept.slots > self._half_slots:
+                    break
+                first = self._allocate(kept.slots)
+                if first is None:
+                    break
+                self._queue.popleft()
+                steps.append((retrieve, kept, first))
+                used += kept.slots
+            if steps:
+                self._start_wave(steps)
+            elif self._queue and all(wave.abandoned for wave in self._waves):
+                # Only reads that outlived their lease hold slots, and they
+                # may never stop.
+                self._report(self._queue.popleft()[0], False)
+            else:
+                return
 
-    def _start_wave(self, retrieve: _Retrieve, half: int) -> None:
-        """Start one read per source for the next wave, into half."""
-        wave = _Wave(retrieve, half, [])
+    def _start_wave(self, steps: list[tuple[_Retrieve, _KeptStep, int]]) -> None:
+        """Start one read per source for steps, each in its slots."""
         slots = cast(SlotStaging, self._slots)
         base = slots.buffer.data_ptr()
-        per_source: dict[str, list[tuple[BorrowedMemoryObj, int]]] = {}
-        slot = half * self._half_slots
-        for kept in retrieve.waiting.popleft():
-            view = _SlotView(slots, slot)
-            slot += kept.slots
-            wave.steps.append((kept.step, view))
+        wave = _Wave([])
+        per_source: dict[
+            str, tuple[list[tuple[BorrowedMemoryObj, int]], set[_Retrieve]]
+        ] = {}
+        for retrieve, kept, first in steps:
+            view = _SlotView(slots, first)
+            wave.steps.append(_WaveStep(retrieve, kept.step, view, first, kept.slots))
             regions = kept.step.staging_regions(view)
             for memory_obj, region in zip(kept.step.memory_objs, regions, strict=True):
                 obj = cast(BorrowedMemoryObj, memory_obj)
-                per_source.setdefault(obj.source, []).append(
-                    (obj, region.data_ptr() - base)
-                )
+                targets, retrieves = per_source.setdefault(obj.source, ([], set()))
+                targets.append((obj, region.data_ptr() - base))
+                retrieves.add(retrieve)
         started = False
         # Under the lock, so close either sees the wave with its reads or
         # stops it here.
         with self._lock:
             closed = self._closed
             if not closed:
-                self._halves[half] = wave
+                self._waves.append(wave)
                 try:
-                    for targets in per_source.values():
+                    for targets, retrieves in per_source.values():
                         # One adapter serves a source, so any of its objects
                         # reads them all.
                         read = targets[0][0].read_many(self._region_id, targets)
-                        wave.reads.append((read, [obj for obj, _ in targets]))
+                        wave.reads.append((read, [o for o, _ in targets], retrieves))
                     started = True
                 except Exception:
                     # Transport errors have many types; the reads already
-                    # started still land in the half.
+                    # started still land in the slots.
                     logger.exception("Cannot start reading objects a peer owns")
+        if closed:
+            self._release(wave)
         if not started:
-            self._fail(retrieve)
+            for retrieve in wave.retrieves():
+                self._report(retrieve, False)
         if closed:
             return
         self._watch(wave.reads_settled, partial(self._wave_settled, wave))
 
     def _wave_settled(self, wave: _Wave) -> None:
-        """Queue the wave's kernels if its bytes landed; else fail its
-        flush. The half is freed once nothing reads or writes it."""
-        retrieve = wave.retrieve
-        landed = wave.reads_stopped() and all(r.succeeded() for r, _ in wave.reads)
+        """Queue the kernels of the wave's retrieves whose bytes landed; fail
+        the others. The slots are freed once nothing reads or writes them."""
+        for read, _, retrieves in wave.reads:
+            if not (read.is_finished() and read.succeeded()):
+                logger.warning("A peer read failed; its blocks are recomputed")
+                for retrieve in retrieves:
+                    self._report(retrieve, False)
         cache_context = self._cache_context
+        queued: list[_Retrieve] = []
+        broken: list[_Retrieve] = []
         with self._lock:
-            queue = landed and not retrieve.failed and not self._closed
-            if queue:
+            closed = self._closed
+            if not closed:
                 with (
                     torch_dev.device(cache_context.device),
-                    torch_dev.stream(cache_context.stream),
+                    torch_dev.stream(self._stream),
                 ):
-                    try:
-                        for step, view in wave.steps:
-                            step.launch_kernels(view, step.block_ids)
-                    except Exception:
-                        # Kernel errors have many types; the kernels queued
-                        # before it still read the half.
-                        logger.exception("Cannot queue the kernels of a peer read")
-                        queue = False
-                    wave.event = record_completion_event(
-                        cache_context.device, cache_context.stream
-                    )
-        if queue:
-            retrieve.unqueued -= 1
-            if retrieve.unqueued == 0:
-                self._report(retrieve, True)
-        else:
-            if not landed:
-                logger.warning("A peer read failed; the blocks are recomputed")
-            self._fail(retrieve)
+                    launched = False
+                    for item in wave.steps:
+                        retrieve = item.retrieve
+                        if retrieve.reported or retrieve in broken:
+                            continue
+                        if not retrieve.waited:
+                            retrieve.start.queue_wait(self._stream)
+                            retrieve.waited = True
+                        launched = True
+                        try:
+                            item.step.launch_kernels(item.view, item.step.block_ids)
+                        except Exception:
+                            # Kernel errors have many types; the kernels
+                            # queued before it still read the slots.
+                            logger.exception("Cannot queue the kernels of a peer read")
+                            broken.append(retrieve)
+                            continue
+                        retrieve.unqueued -= 1
+                        if retrieve.unqueued == 0:
+                            queued.append(retrieve)
+                    if launched:
+                        wave.event = record_completion_event(
+                            cache_context.device, self._stream
+                        )
+        if closed:
+            broken = wave.retrieves()
+        for retrieve in broken:
+            self._report(retrieve, False)
+        for retrieve in queued:
+            self._report(retrieve, True)
         if wave.event is not None:
-            self._watch(wave.event.is_complete, partial(self._free_half, wave))
+            self._watch(wave.event.is_complete, partial(self._free_wave, wave))
         elif wave.reads_stopped():
-            self._free_half(wave)
+            self._free_wave(wave)
         else:
             wave.abandoned = True
-            self._watch(wave.reads_stopped, partial(self._free_half, wave))
+            self._watch(wave.reads_stopped, partial(self._free_wave, wave))
             self._start_waves()
 
-    def _free_half(self, wave: _Wave) -> None:
-        with self._lock:
-            self._halves[wave.half] = None
+    def _free_wave(self, wave: _Wave) -> None:
+        self._release(wave)
         self._start_waves()
 
-    def _fail(self, retrieve: _Retrieve) -> None:
-        retrieve.failed = True
-        retrieve.waiting.clear()
-        self._report(retrieve, False)
+    def _allocate(self, count: int) -> int | None:
+        """Take the first count consecutive free slots; None if there are
+        none."""
+        run = 0
+        for slot, free in enumerate(self._free):
+            run = run + 1 if free else 0
+            if run == count:
+                first = slot - count + 1
+                self._free[first : slot + 1] = [False] * count
+                return first
+        return None
+
+    def _release(self, wave: _Wave) -> None:
+        """Give the wave's slots back and forget it."""
+        with self._lock:
+            if wave in self._waves:
+                self._waves.remove(wave)
+        for item in wave.steps:
+            self._free[item.first_slot : item.first_slot + item.slots] = [
+                True
+            ] * item.slots
 
     def _report(self, retrieve: _Retrieve, succeeded: bool) -> None:
         if retrieve.reported:
             return
         retrieve.reported = True
-        if self._retrieve is retrieve:
-            self._retrieve = None
+        if not retrieve.waited:
+            # The retrieve completes on the NIC stream even if none of its
+            # kernels ran.
+            retrieve.start.queue_wait(self._stream)
+            retrieve.waited = True
         retrieve.on_done(succeeded)
 
     def _watch(self, check: Callable[[], bool], then: Callable[[], None]) -> None:

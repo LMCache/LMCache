@@ -199,6 +199,10 @@ class DeviceSpec:
         """Record ``event`` after work already queued on ``stream``."""
         event.record(stream)
 
+    def wait_stream_event(self, event: Any, stream: object) -> None:
+        """Make work queued on ``stream`` from now on wait for ``event``."""
+        stream.wait_event(event)  # type: ignore[attr-defined]
+
     def is_stream_event_complete(self, event: object) -> bool:
         """Return whether a previously recorded stream event has completed."""
         event_object: Any = event

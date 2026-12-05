@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A handler that returns a Deferred is answered when the Deferred
-completes, on every request server, and its worker is free meanwhile."""
+completes, on every request server, and its worker and client are free
+meanwhile."""
 
 # Standard
 from typing import Any
@@ -79,18 +80,16 @@ def served(request: pytest.FixtureRequest) -> Any:
 
 
 def test_the_reply_waits_for_the_deferred_and_the_worker_does_not(served) -> None:
-    """The one affinity worker serves another client meanwhile; the same
-    client's next request waits, so its handlers never overlap."""
+    """The one affinity worker serves other requests meanwhile, the same
+    client's included: its next request is answered first."""
     module, client, other = served
     first = client.ping(1)
     assert module.entered.wait(5)
-    second = client.ping(2)
+    assert client.ping(2).result(5) is True
     assert other.ping(2).result(5) is True
     assert not first.query()
-    assert not second.query()
     module.pending.set_result(True)
     assert first.result(5) is True
-    assert second.result(5) is True
 
 
 def test_a_deferred_failure_fails_the_request(served) -> None:

@@ -3,6 +3,7 @@
 into the context's own slots, and scattered only after the reads landed."""
 
 # Standard
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 import threading
@@ -38,6 +39,7 @@ from tests.v1.multiprocess.nic_dma_test_utils import (
 )
 
 _WORKER = "nic-test-0"
+_NIC_STREAM = "nic-stream"
 # Long enough for the watcher to act on a state it must not act on.
 _SETTLE_S = 0.05
 
@@ -49,21 +51,33 @@ def _disjoint(*span_lists: list[tuple[int, int]]) -> bool:
 
 @pytest.fixture
 def nic(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
-    """A NIC context with four slots (two per half) on a fake peer.
+    """A NIC context with four slots, at most two per wave, on a fake peer.
 
     retrieve(*steps) runs them and the flush on the affinity worker and
     returns the list its on_done appends (succeeded, thread name) to.
+    events are the kernel events, recorded on the NIC stream; log also
+    holds every event record, stream wait and stream switch.
     """
     log: list[Any] = []
     events: list[FakeKernelEvent] = []
     transport = FakeTransport(log)
 
     def record_completion_event(device: object, stream: object) -> FakeKernelEvent:
-        events.append(FakeKernelEvent())
-        return events[-1]
+        event = FakeKernelEvent(stream, log)
+        log.append(("record", event, stream))
+        if stream == _NIC_STREAM:
+            events.append(event)
+        return event
+
+    @contextmanager
+    def on_stream(stream: object) -> Iterator[None]:
+        log.append(("on", stream))
+        yield
 
     monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: transport)
     monkeypatch.setattr(nic_dma, "record_completion_event", record_completion_event)
+    monkeypatch.setattr(nic_dma.torch_dev, "stream", on_stream)
+    monkeypatch.setattr(nic_dma.torch_dev, "device", lambda device: nullcontext())
     monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
     engine = NicDmaEngine()
     cache_context = FakeCacheContext(max_batch_size=2)
@@ -138,11 +152,11 @@ def test_objects_are_read_once_per_source_and_scattered_after_they_landed(nic) -
     ]
 
 
-def test_a_wave_fills_half_the_slots_and_a_half_is_reused_after_its_kernels(
+def test_a_wave_takes_at_most_half_the_slots_reused_after_its_kernels(
     nic,
 ) -> None:
-    """Two waves read at once, one per half. The third waits for the first
-    wave's kernels to finish, not only to be queued."""
+    """Two waves read at once. The third waits for the first wave's kernels
+    to finish, not only to be queued."""
     objs = [nic.transport.borrowed() for _ in range(6)]
     steps = [chunk_step(objs[i : i + 2], nic.log) for i in (0, 2, 4)]
     done = nic.retrieve(*steps)
@@ -237,7 +251,7 @@ def test_a_lease_that_ends_mid_read_fails_the_retrieve_and_keeps_its_slots(
 
 
 def test_a_retrieve_fails_at_once_when_no_slots_can_become_free(nic) -> None:
-    """Both halves hold a read that outlived its lease and may never stop:
+    """Every slot holds a read that outlived its lease and may never stop:
     the next retrieve is not left waiting for them."""
     for started in (1, 2):
         objs = [nic.transport.borrowed() for _ in range(2)]
@@ -254,19 +268,26 @@ def test_a_retrieve_fails_at_once_when_no_slots_can_become_free(nic) -> None:
 
 
 def test_a_retrieve_that_failed_before_its_flush_leaves_nothing_behind(nic) -> None:
-    """Its kept steps are dropped: the next retrieve reads only its own."""
+    """Its kept steps are dropped, and a retrieve in flight goes on: the
+    next retrieve reads only its own."""
+    in_flight = nic.transport.borrowed()
+    first = nic.retrieve(chunk_step([in_flight], nic.log))
+    (first_read,) = nic.transport.wait_for_reads(1)
     dropped = [nic.transport.borrowed() for _ in range(2)]
     failed = nic.retrieve(chunk_step(dropped, nic.log), transfers_ran=False)
     assert failed == [(False, _WORKER)]
 
     objs = [nic.transport.borrowed() for _ in range(2)]
     done = nic.retrieve(chunk_step(objs, nic.log))
-    (read,) = nic.transport.wait_for_reads(1)
+    read = nic.transport.wait_for_reads(2)[1]
     assert [obj for obj, _ in read.targets] == objs
+    first_read.finish(True)
     read.finish(True)
-    wait_until(lambda: bool(done))
+    wait_until(lambda: bool(done) and bool(first))
+    assert first == done == [(True, _WORKER)]
     assert [entry[2] for entry in kernels(nic.log)] == [
-        [payload_of(obj) for obj in objs]
+        [payload_of(in_flight)],
+        [payload_of(obj) for obj in objs],
     ]
 
 
@@ -393,3 +414,152 @@ def test_close_keeps_the_slots_of_a_read_that_never_stops(nic) -> None:
     closing.join(5)
     assert not closing.is_alive()
     assert nic.transport.deregistered == [] and len(nic.transport.regions) == 1
+
+
+def test_retrieves_flushed_back_to_back_read_at_once_and_report_apart(nic) -> None:
+    """Each retrieve starts reading while slots are free, and reports after
+    its own kernels, whichever lands first."""
+    objs = [nic.transport.borrowed() for _ in range(4)]
+    dones = [nic.retrieve(chunk_step([obj], nic.log)) for obj in objs]
+    reads = nic.transport.wait_for_reads(4)
+    assert [[obj for obj, _ in read.targets] for read in reads] == [[o] for o in objs]
+    assert _disjoint(*(read.spans for read in reads))
+
+    reads[3].finish(True)
+    wait_until(lambda: bool(dones[3]))
+    assert dones[:3] == [[], [], []]
+    assert [entry[2] for entry in kernels(nic.log)] == [[payload_of(objs[3])]]
+    for read in reads[:3]:
+        read.finish(True)
+    wait_until(lambda: all(dones))
+    assert all(done == [(True, _WORKER)] for done in dones)
+
+
+def _fill_slots(nic) -> tuple[list[list[tuple[bool, str]]], list[Any]]:
+    """Two retrieves of two slots each: every slot is busy."""
+    dones = [
+        nic.retrieve(chunk_step([nic.transport.borrowed() for _ in range(2)], nic.log))
+        for _ in range(2)
+    ]
+    return dones, nic.transport.wait_for_reads(2)
+
+
+def test_retrieves_queued_while_the_slots_are_busy_share_one_read_per_peer(
+    nic,
+) -> None:
+    """Freed slots take the queued steps of several retrieves in one wave:
+    one read per peer. Each retrieve reports after its own kernels."""
+    _, busy = _fill_slots(nic)
+    c, d = nic.transport.borrowed("peer-a"), nic.transport.borrowed("peer-a")
+    done_c = nic.retrieve(chunk_step([c], nic.log))
+    done_d = nic.retrieve(chunk_step([d], nic.log))
+    time.sleep(_SETTLE_S)
+    assert len(nic.transport.reads) == 2
+
+    busy[0].finish(True)
+    wait_until(lambda: len(nic.events) == 1)
+    nic.events[0].complete = True
+    (packed,) = nic.transport.wait_for_reads(3)[2:]
+    assert [obj for obj, _ in packed.targets] == [c, d]
+    packed.finish(True)
+    wait_until(lambda: bool(done_c) and bool(done_d))
+    assert done_c == done_d == [(True, _WORKER)]
+    assert [entry[2] for entry in kernels(nic.log)[1:]] == [
+        [payload_of(c)],
+        [payload_of(d)],
+    ]
+
+
+def test_a_failed_read_fails_only_the_retrieves_it_read_for(nic) -> None:
+    """A wave of two retrieves from two peers: one peer fails, the other
+    retrieve is still scattered and succeeds."""
+    _, busy = _fill_slots(nic)
+    a, b = nic.transport.borrowed("peer-a"), nic.transport.borrowed("peer-b")
+    done_a = nic.retrieve(chunk_step([a], nic.log))
+    done_b = nic.retrieve(chunk_step([b], nic.log))
+    busy[0].finish(True)
+    wait_until(lambda: len(nic.events) == 1)
+    nic.events[0].complete = True
+    read_a, read_b = nic.transport.wait_for_reads(4)[2:]
+    read_b.finish(False)
+    read_a.finish(True)
+    wait_until(lambda: bool(done_a) and bool(done_b))
+    assert done_b == [(False, _WORKER)]
+    assert done_a == [(True, _WORKER)]
+    assert [entry[2] for entry in kernels(nic.log)[1:]] == [[payload_of(a)]]
+
+
+def test_kernels_go_on_the_nic_stream_after_the_work_queued_before_flush(
+    nic,
+) -> None:
+    """At flush an event is recorded on the cache context's stream; the NIC
+    stream waits for it before the retrieve's kernels, then records the
+    kernels' event. The NIC stream is what the retrieve completes on."""
+    assert nic.context.kernel_stream == _NIC_STREAM
+    obj = nic.transport.borrowed()
+    done = nic.retrieve(chunk_step([obj], nic.log))
+    nic.transport.wait_for_reads(1)[0].finish(True)
+    wait_until(lambda: bool(done))
+    (start,) = [e[1] for e in nic.log if e[0] == "record" and e[2] != _NIC_STREAM]
+    assert start.stream == nic.cache_context.stream
+    order = [e[0] for e in nic.log if e[0] in ("record", "wait", "on", "kernels")]
+    assert order == ["record", "on", "wait", "kernels", "record"]
+    assert ("wait", start, _NIC_STREAM) in nic.log
+    assert ("on", _NIC_STREAM) in nic.log
+
+
+def test_close_fails_the_queued_retrieves_and_waits_for_the_reads_in_flight(
+    nic,
+) -> None:
+    dones, busy = _fill_slots(nic)
+    queued = nic.retrieve(chunk_step([nic.transport.borrowed()], nic.log))
+    closing = threading.Thread(target=nic.context.close)
+    closing.start()
+    wait_until(lambda: bool(queued))
+    assert queued == [(False, _WORKER)]
+    closing.join(_SETTLE_S)
+    assert closing.is_alive()
+    for read in busy:
+        read.finish(True)
+    closing.join(5)
+    assert not closing.is_alive()
+    assert len(nic.transport.reads) == 2 and kernels(nic.log) == []
+    wait_until(lambda: all(dones))
+    assert all(done == [(False, _WORKER)] for done in dones)
+
+
+def _nic_stream_waits_for_cache_stream_work(nic, before: int) -> bool:
+    """Whether, after log entry before, the NIC stream waits for an event
+    recorded on the cache context's stream."""
+    return any(
+        e[0] == "wait" and e[2] == _NIC_STREAM and e[1].stream == "cache-stream"
+        for e in nic.log[before:]
+    )
+
+
+@pytest.mark.parametrize("outcome", ["failed read", "aborted", "nothing kept"])
+def test_a_retrieve_without_kernels_still_completes_after_its_cache_stream_work(
+    nic, outcome
+) -> None:
+    """The retrieve completes on the NIC stream, so that stream must follow
+    the retrieve's on-stream work even when none of its kernels run."""
+    before = len(nic.log)
+    if outcome == "failed read":
+        done = nic.retrieve(chunk_step([nic.transport.borrowed()], nic.log))
+        nic.transport.wait_for_reads(1)[0].finish(False)
+        wait_until(lambda: bool(done))
+    elif outcome == "aborted":
+        step = chunk_step([nic.transport.borrowed()], nic.log)
+        done = nic.retrieve(step, transfers_ran=False)
+    else:
+        done = []
+
+        def flush_nothing() -> None:
+            with retrieve_dma_contexts() as contexts:
+                contexts.get(TransferEngine.NIC_DMA, lambda: nic.context)
+                contexts.flush(True, lambda ok: done.append((ok, "")))
+
+        nic.on_worker(flush_nothing)
+    assert done[0][0] is (outcome == "nothing kept")
+    assert _nic_stream_waits_for_cache_stream_work(nic, before)
+    assert kernels(nic.log) == []

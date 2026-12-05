@@ -51,7 +51,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     order: list[Any] = []
     ended: list[dict] = []
     handed_off: list[StepTransfer] = []
-    state = SimpleNamespace(flush=None, record_error=None, release=order.append)
+    state = SimpleNamespace(
+        flush=None, record_error=None, release=order.append, kernel_stream=None
+    )
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", _NoopDispatcher)
     monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda c, b: b)
     monkeypatch.setattr(transfer.torch_dev, "device", lambda d: nullcontext())
@@ -125,6 +127,10 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         def flush(self, on_done: Callable[[bool], None]) -> None:
             state.flush(on_done)
 
+        @property
+        def kernel_stream(self) -> object:
+            return state.kernel_stream or cache_context.stream
+
     off_stream = _Context(MagicMock(), cache_context)
     cache_context.dma_context = lambda kind: (
         off_stream
@@ -150,6 +156,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         state=state,
         entry=entry,
         cache_context=cache_context,
+        backend=backend,
     )
 
 
@@ -204,6 +211,25 @@ def test_a_retrieve_is_answered_when_its_last_context_reports(
     late[0](not succeeded)
     assert harness.order == completed
     assert response.result() == (b"completion-handle", succeeded)
+
+
+def test_a_retrieve_completes_behind_kernels_on_a_stream_of_their_own(
+    harness,
+) -> None:
+    """The completion event goes on the stream the off-stream context queues
+    its kernels on; the cache context's stream waits for it before the read
+    locks are released and the end event is published."""
+    late: list[Callable[[bool], None]] = []
+    harness.state.flush = late.append
+    harness.state.kernel_stream = "own-stream"
+    harness.handed_off.append(_step())
+    response = harness.retrieve()
+    late[0](True)
+    assert response.result(timeout=0) == (b"completion-handle", True)
+    calls = [call for call in harness.backend.calls if call[0] in ("record", "wait")]
+    event = calls[-1][1]
+    assert calls[-2:] == [("record", event, "own-stream"), ("wait", event, "stream")]
+    assert harness.order[-3:] == _COMPLETION
 
 
 def test_an_error_while_completing_a_retrieve_becomes_the_reply(harness) -> None:

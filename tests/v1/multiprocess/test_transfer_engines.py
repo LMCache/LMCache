@@ -463,6 +463,25 @@ def test_a_flush_that_raises_aborts_the_contexts_not_flushed_yet():
     assert done == []
 
 
+class _OwnStreamContext(_OnStreamContext):
+    """Queues its kernels on a stream of its own after the flush."""
+
+    @property
+    def kernel_stream(self) -> object:
+        return "own-stream"
+
+
+def test_a_retrieve_completes_on_the_stream_its_kernels_end_on():
+    """The cache context's stream if every context is on-stream; else the
+    off-stream context's own stream."""
+    cache_context = MagicMock(stream="cache-stream")
+    contexts = RetrieveDMAContexts()
+    contexts.get(GPU, lambda: _OnStreamContext(MagicMock(), cache_context))
+    assert contexts.kernel_stream(cache_context.stream) == "cache-stream"
+    contexts.get(NIC, lambda: _OwnStreamContext(MagicMock(), cache_context))
+    assert contexts.kernel_stream(cache_context.stream) == "own-stream"
+
+
 @pytest.mark.parametrize(
     "l1_ids, built",
     [

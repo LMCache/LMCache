@@ -157,3 +157,21 @@ def test_a_retrieve_of_borrowed_objects_is_answered_after_they_were_scattered(
         *_COMPLETION,
     ]
     assert server.ended[-1]["num_tokens"] == 2 * _CHUNK_SIZE
+
+
+def test_the_next_retrieve_of_an_instance_reads_before_the_previous_is_answered(
+    server,
+) -> None:
+    """The instance's next retrieve does not wait for the previous reply:
+    both read at once, and each is answered after its own kernels."""
+    first = server.retrieve()
+    server.transport.wait_for_reads(1)
+    second = server.retrieve()
+    reads = server.transport.wait_for_reads(2)
+    assert not first.done() and not second.done()
+
+    reads[1].finish(True)
+    assert second.result(timeout=5) == (b"completion-handle", True)
+    assert not first.done()
+    reads[0].finish(True)
+    assert first.result(timeout=5) == (b"completion-handle", True)
