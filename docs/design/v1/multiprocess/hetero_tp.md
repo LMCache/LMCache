@@ -425,6 +425,15 @@ operator sets it. A lookup whose own TP equals it skips the cross-TP stage.
   `chunk_size`. The segments are taken on that object layout, so the engine's
   own paged layout does not matter, but a source whose objects pack K and V
   differently has rows the plan would slice at the wrong offsets.
+- An object row must be the rank's heads one after another, each of the same
+  width; the spans slice nothing else. The store kernel gives such rows for
+  every per-layer attention format (split, fused-packed or single K/V, NHD
+  or HND, blocks-first or not, cross-layer), which a GPU test checks format
+  by format. A registration whose kernel groups may not
+  (`rows_split_by_head`: an MLA format, per-block scales, a folded block
+  axis, compressed tokens, recurrent state, a connector-private extra group,
+  or a head count other than the rank's) keeps no head count, so the planner
+  neither reads it nor serves it.
 - The engine must send the KV head count. vLLM does; the SGLang MP connector
   sends only `kv_list_layout`, so the cross-TP stage is off for SGLang.
 
@@ -479,6 +488,10 @@ Unit level:
 - For every pair, the planner's lock counts equal the number of reads the
   retrieves of all B ranks make, and `free_lookup_locks` releases the same
   set.
+- For each per-head KV format the CUDA block kernel supports, in bf16 and
+  fp8: source ranks stored by the kernel, a destination object assembled by
+  the planner's head spans and loaded by the kernel equal the destination
+  rank's heads byte for byte, for TP 1->2, 2->1, 4->2 and 2->4.
 
 ## Next phases
 

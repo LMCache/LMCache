@@ -62,6 +62,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     trim_and_stage_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.tp_reshard import rows_split_by_head
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -751,6 +752,18 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             for gid in range(num_object_groups)
         }
         attn_desc = kv_groups_manager.get_attn_desc()
+        total_num_kv_heads = layout_hints.get("total_num_kv_heads")
+        if total_num_kv_heads is not None and not rows_split_by_head(
+            kv_groups_manager.kernel_groups, total_num_kv_heads, world_size
+        ):
+            # Cross-TP plans slice rows by head; leave this registration out.
+            logger.warning(
+                "Model %s at world size %d: KV rows are not whole heads, so "
+                "cross-TP reads of its KV are off",
+                model_name,
+                world_size,
+            )
+            total_num_kv_heads = None
         try:
             self._ctx.layout_desc_registry.register(
                 model_name,
@@ -764,7 +777,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
-                total_num_kv_heads=layout_hints.get("total_num_kv_heads"),
+                total_num_kv_heads=total_num_kv_heads,
             )
         except ValueError:
             cache_context.close()

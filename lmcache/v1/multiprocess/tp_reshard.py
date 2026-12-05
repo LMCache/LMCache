@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Head-sharded KV read across tensor-parallel sizes.
 
-A head-sharded object stores, per kernel group, a dense
-``[kv_size, num_layers, num_tokens, local_heads * head_elems]`` tensor. Heads
-are contiguous and innermost, so the heads a rank needs are one byte range of
-every token row. This module maps the heads of a destination rank at one TP
+A head-sharded object stores, per kernel group, a dense tensor whose last
+dimension is one token row of ``local_heads * head_elems`` elements, heads
+outermost within the row, so the heads a rank needs are one byte range of
+every row. :func:`rows_split_by_head` checks that a registration's kernel
+groups have such rows; a registration without them reports no head count, so
+no plan reads or serves it. This module maps the heads of a destination rank at one TP
 size onto the source ranks at another TP size and describes them as a
 :data:`~lmcache.v1.distributed.api.ReadPlan`; the retrieve copies the ranges
 straight into the KV cache.
@@ -29,6 +31,8 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.kv_format.specs.registry import get_spec_class
+from lmcache.v1.common.kv_layer_groups import KernelGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
@@ -111,6 +115,45 @@ def local_kv_heads(num_kv_heads: int, tp: int) -> int:
     return num_kv_heads // tp
 
 
+def rows_split_by_head(
+    kernel_groups: list[KernelGroupInfo], num_kv_heads: int, tp: int
+) -> bool:
+    """Return whether every kernel group's object row is whole heads of one rank.
+
+    A cross-TP read slices each row by head, so a row must be the rank's
+    ``num_kv_heads // tp`` heads one after another, each of the same width:
+    a per-layer attention KV format (split, fused-packed or single K/V), one
+    token per slot, with the rank's head count. MLA latents, rows that carry
+    per-block scales, folded block axes, compressed tokens, recurrent state
+    and connector-private extra groups have rows that are not, or not only,
+    heads.
+
+    Args:
+        kernel_groups: The registration's kernel groups.
+        num_kv_heads: KV heads of the whole model.
+        tp: The registration's TP size.
+
+    Returns:
+        True if a plan may slice these rows by head.
+    """
+    if not is_valid_tp(num_kv_heads, tp):
+        return False
+    local_heads = num_kv_heads // tp
+    for group in kernel_groups:
+        if (
+            group.engine_kv_format is None
+            or group.recurrent_state
+            or group.extra_object_group_tag != 0
+            or group.tokens_per_block not in (0, group.slots_per_block)
+            or group.shape_desc.nh != local_heads
+        ):
+            return False
+        spec = get_spec_class(group.engine_kv_format)
+        if spec.is_mla or spec.is_pbs_fused or spec.requires_blocked_scale_repacking:
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class HeadCopy:
     """Copy ``num_heads`` heads from a source rank into a destination rank.
@@ -161,6 +204,33 @@ def plan_head_reshard(
         copies.append(HeadCopy(src_rank, src_head, head - dst_first, n))
         head += n
     return copies
+
+
+def head_row_spans(
+    copy: HeadCopy, layout: MemoryLayoutDesc, local_heads: int
+) -> tuple[RowSpan, ...]:
+    """Return the byte spans of one head copy, one per kernel group.
+
+    Args:
+        copy: The heads to copy.
+        layout: Layout of the destination object, whose rows hold
+            ``local_heads`` heads of equal width.
+        local_heads: Heads per destination row.
+
+    Returns:
+        One :class:`RowSpan` per kernel group, in kernel-group order.
+    """
+    spans = []
+    for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True):
+        head_bytes = shape[-1] // local_heads * dtype.itemsize
+        spans.append(
+            RowSpan(
+                copy.src_head * head_bytes,
+                copy.dst_head * head_bytes,
+                copy.num_heads * head_bytes,
+            )
+        )
+    return tuple(spans)
 
 
 def reshard_layout_desc(
@@ -306,19 +376,12 @@ class HeteroTPPlan:
         read_plan: ReadPlan = {}
         for rows, source_rows in zip(self._groups, self._cross_tp_groups, strict=True):
             layout = rows[0].layout_desc
-            head_bytes = [
-                shape[-1] // dst_heads * dtype.itemsize
-                for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True)
-            ]
             for chunk in range(found):
                 for rank, row in enumerate(rows):
                     read_plan[row.keys[start + chunk]] = tuple(
                         RowSegment(
                             source_rows[c.src_rank].keys[chunk],
-                            tuple(
-                                RowSpan(c.src_head * b, c.dst_head * b, c.num_heads * b)
-                                for b in head_bytes
-                            ),
+                            head_row_spans(c, layout, dst_heads),
                         )
                         for c in self._copies[rank]
                     )

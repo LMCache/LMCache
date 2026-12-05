@@ -6,12 +6,15 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.kv_layer_groups import KernelGroupInfo
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.multiprocess.tp_reshard import (
     is_valid_tp,
     plan_head_reshard,
     reshard_layout_desc,
+    rows_split_by_head,
 )
+import lmcache.lmcache_native as lmcache_native
 
 TP_SIZES = [1, 2, 4, 8, 16]
 HEAD_COUNTS = [1, 2, 8]
@@ -82,3 +85,75 @@ def test_layout_desc_scales_last_dim() -> None:
     assert at_tp1.dtypes == [torch.bfloat16]
     back = reshard_layout_desc(at_tp1, num_kv_heads=8, from_tp=1, to_tp=2)
     assert back.shapes == desc.shapes
+
+
+_FMT = lmcache_native.EngineKVFormat
+# Formats whose rows hold no per-head split: MLA latents, with or without
+# per-block scales.
+_NO_HEAD_ROWS = {
+    int(_FMT.NL_X_NB_BS_HS),
+    int(_FMT.NL_X_NB_BSV_BSS),
+    int(_FMT.NL_X_NP_X_NB_BS_ONE_HS),
+}
+_ALL_FORMATS = [
+    getattr(_FMT, name) for name in dir(_FMT) if name.startswith(("NL_", "NB_"))
+]
+
+
+def _kernel_group(
+    fmt: "lmcache_native.EngineKVFormat",
+    nh: int = 4,
+    bs: int = 16,
+    tokens_per_block: int = 16,
+    **kwargs: object,
+) -> KernelGroupInfo:
+    shape_desc = lmcache_native.PageBufferShapeDesc()
+    shape_desc.kv_size = 2
+    shape_desc.nl = 2
+    shape_desc.nb = 8
+    shape_desc.bs = bs
+    shape_desc.nh = nh
+    shape_desc.hs = 128
+    shape_desc.element_size = 2
+    return KernelGroupInfo(
+        layer_indices=[0, 1],
+        shape_desc=shape_desc,
+        dtype=torch.bfloat16,
+        engine_kv_format=fmt,
+        tokens_per_block=tokens_per_block,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("fmt", _ALL_FORMATS, ids=lambda f: f.name)
+def test_rows_split_by_head_per_format(fmt: "lmcache_native.EngineKVFormat") -> None:
+    """Every attention format with per-head rows qualifies; MLA formats do not."""
+    expected = int(fmt) not in _NO_HEAD_ROWS
+    assert rows_split_by_head([_kernel_group(fmt)], 8, 2) is expected
+
+
+@pytest.mark.parametrize(
+    "group, num_kv_heads, tp",
+    [
+        (_kernel_group(_FMT.NL_X_TWO_NB_BS_NH_HS, nh=8), 8, 2),  # replicated heads
+        (_kernel_group(_FMT.NL_X_TWO_NB_BS_NH_HS), 8, 3),  # TP does not divide
+        (_kernel_group(_FMT.NL_X_TWO_NB_BS_NH_HS, tokens_per_block=64), 8, 2),
+        (_kernel_group(_FMT.NL_X_TWO_NB_BS_NH_HS, recurrent_state=True), 8, 2),
+        (_kernel_group(_FMT.NL_X_TWO_NB_BS_NH_HS, extra_object_group_tag=1), 8, 2),
+        (_kernel_group(None), 8, 2),  # type: ignore[arg-type]
+    ],
+    ids=["head_count", "tp", "compressed", "recurrent", "extra_group", "no_format"],
+)
+def test_rows_not_split_by_head(
+    group: KernelGroupInfo, num_kv_heads: int, tp: int
+) -> None:
+    """A group whose rows are not this rank's heads, one per slot, disqualifies."""
+    assert not rows_split_by_head([group], num_kv_heads, tp)
+
+
+def test_one_bad_group_disqualifies_the_registration() -> None:
+    """All kernel groups must qualify, not just the first."""
+    good = _kernel_group(_FMT.NL_X_TWO_NB_BS_NH_HS)
+    bad = _kernel_group(_FMT.NL_X_NB_BS_HS)
+    assert rows_split_by_head([good, good], 8, 2)
+    assert not rows_split_by_head([good, bad], 8, 2)
