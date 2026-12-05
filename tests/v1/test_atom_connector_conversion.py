@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only tests for the ATOM -> LMCache conversion layer.
 
-The descriptor shapes follow the external-connector design (v3): ATOM hands
+The descriptor shapes follow the external-connector API (v1): ATOM hands
 over named tensors plus kernel groups, chunk hashes plus block ids, and asks
 for a chunk hasher. These conversions are pure functions, so the whole boundary
 between the projects can be exercised without an AMD GPU.
 """
 
 # Standard
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -307,6 +308,53 @@ class TestNativeStateGroups:
         with pytest.raises(ValueError, match="must agree on"):
             engine_group_infos_from_atom(layout)
 
+    def test_mixed_factors_are_allowed_for_separate_object_groups(self):
+        """A server that keeps one object group per kernel group can mix factors."""
+        layout = AtomStoreLayout(
+            tensors={"page.0": object(), "image.0": object()},
+            groups=(
+                AtomKernelGroup(
+                    tensor_names=("page.0",),
+                    engine_group_id=0,
+                    tokens_per_block=16,
+                    tp_replicas=2,
+                    dcp_shards=1,
+                ),
+                AtomKernelGroup(
+                    tensor_names=("image.0",),
+                    engine_group_id=1,
+                    tokens_per_block=16,
+                    tp_replicas=1,
+                    dcp_shards=1,
+                ),
+            ),
+        )
+
+        _, infos = engine_group_infos_from_atom(layout, separate_object_groups=True)
+
+        assert [(i.tp_replicas, i.dcp_shards) for i in infos] == [(2, 1), (1, 1)]
+
+    def test_num_blocks_is_validated(self):
+        layout = AtomStoreLayout(
+            tensors={"layer.0": object()},
+            groups=(
+                AtomKernelGroup(
+                    tensor_names=("layer.0",),
+                    engine_group_id=0,
+                    tokens_per_block=16,
+                ),
+            ),
+        )
+
+        engine_group_infos_from_atom(layout)
+        with pytest.raises(ValueError, match="num_blocks must be a positive"):
+            engine_group_infos_from_atom(replace(layout, num_blocks=0))
+        with pytest.raises(ValueError, match="num_blocks must be a positive"):
+            engine_group_infos_from_atom(replace(layout, num_blocks=True))
+
+        _, infos = engine_group_infos_from_atom(replace(layout, num_blocks=4))
+        assert infos[0].engine_group_id == 0
+
 
 class TestTransferSpec:
     HASHES = bytes([7]) * 64  # two chunks
@@ -418,6 +466,36 @@ class TestTransferSpec:
         spec = transfer_spec_from_atom(self._request())
 
         assert spec.token_ids == []
+
+    def test_token_ids_are_forwarded_when_request_has_no_hashes(self):
+        tokens = list(range(16))
+        spec = transfer_spec_from_atom(self._request(hashes=None, token_ids=tokens))
+
+        assert spec.token_ids == tokens
+        assert spec.chunk_hashes is None
+
+    def test_both_token_forms_are_rejected(self):
+        with pytest.raises(ValueError, match="exactly one of hashes or token_ids"):
+            transfer_spec_from_atom(
+                self._request(hashes=bytes([1]) * 32, token_ids=[1, 2, 3, 4])
+            )
+
+    def test_neither_token_form_is_rejected(self):
+        with pytest.raises(ValueError, match="exactly one of hashes or token_ids"):
+            transfer_spec_from_atom(self._request(hashes=None))
+
+    def test_short_token_ids_are_rejected(self):
+        with pytest.raises(ValueError, match="token ids for a range ending at 16"):
+            transfer_spec_from_atom(self._request(hashes=None, token_ids=[1, 2]))
+
+    def test_state_units_are_forwarded(self):
+        spec = transfer_spec_from_atom(self._request(state_units=(9, 10)))
+
+        assert spec.state_units == (9, 10)
+
+    def test_the_dataclass_rejects_both_token_forms(self):
+        with pytest.raises(ValueError, match="exactly one of hashes or token_ids"):
+            AtomTransferRequest(block_ids=[0], hashes=bytes([1]) * 32, token_ids=[1])
 
 
 class TestChunkHasher:

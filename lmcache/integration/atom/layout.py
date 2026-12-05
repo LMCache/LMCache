@@ -4,7 +4,7 @@
 ATOM describes its KV store as named tensors plus the kernel groups that read
 them; LMCache registers the same information as :class:`EngineGroupInfo`
 values. The descriptor shapes here mirror ``atom/kv_transfer/offload/mp/api.py``
-in the external-connector design (v3), so ATOM can hand its own objects over
+in the external-connector API (v1), so ATOM can hand its own objects over
 unchanged and LMCache owns the conversion to its registration payload.
 
 The input is duck-typed: any object carrying ``tensor_names``,
@@ -59,6 +59,8 @@ class AtomStoreLayout:
     Attributes:
         tensors: Named tensors ATOM registered, in registration order.
         groups: Kernel groups reading those tensors.
+        num_blocks: Engine block count ATOM registered. ``None`` keeps the
+            older constructor usable; when set it must be a positive integer.
         native_state: ATOM's native-state spec, carried for the transfer path.
             The groups of the state image are ordinary ``KernelGroup`` values in
             ``groups``, so this is not read here: one registration path covers
@@ -68,6 +70,7 @@ class AtomStoreLayout:
 
     tensors: Mapping[str, Any]
     groups: tuple[AtomKernelGroup, ...] = field(default_factory=tuple)
+    num_blocks: int | None = None
     native_state: Any | None = None
 
 
@@ -89,6 +92,8 @@ def _optional_field(group: Any, name: str, default: Any) -> Any:
 
 def engine_group_infos_from_atom(
     layout: AtomStoreLayout,
+    *,
+    separate_object_groups: bool = False,
 ) -> tuple[tuple[str, ...], list[EngineGroupInfo]]:
     """Build LMCache engine groups from an ATOM store layout.
 
@@ -99,6 +104,10 @@ def engine_group_infos_from_atom(
     Args:
         layout: ATOM's store layout: named tensors, kernel groups, optional
             native-state spec.
+        separate_object_groups: Whether the server keeps one object group per
+            kernel group. When set, groups may disagree on
+            ``(tp_replicas, dcp_shards)``; otherwise all groups share one
+            object group and must agree.
 
     Returns:
         The tensors in registration order, plus one :class:`EngineGroupInfo`
@@ -109,8 +118,9 @@ def engine_group_infos_from_atom(
         ValueError: If there are no groups or tensors, a group names an unknown
             or already claimed tensor, a tensor is read by no group, engine group
             ids are not dense from 0, a token count is not positive, a group's
-            replication factors are invalid, or groups disagree on their
-            replication factors.
+            replication factors are invalid, ``num_blocks`` is not positive,
+            or groups disagree on their replication factors while
+            ``separate_object_groups`` is false.
     """
     descriptors = list(layout.groups)
     if not descriptors:
@@ -121,6 +131,11 @@ def engine_group_infos_from_atom(
     tensor_index = {name: index for index, name in enumerate(tensor_names)}
     if len(tensor_index) != len(tensor_names):
         raise ValueError("ATOM tensor names must be unique")
+    if layout.num_blocks is not None:
+        if type(layout.num_blocks) is not int or layout.num_blocks < 1:
+            raise ValueError(
+                f"ATOM num_blocks must be a positive integer, got {layout.num_blocks!r}"
+            )
 
     infos: list[EngineGroupInfo] = []
     claimed: dict[str, int] = {}
@@ -200,7 +215,7 @@ def engine_group_infos_from_atom(
         raise ValueError(
             f"ATOM engine group ids must be dense from 0; got {sorted(group_ids)}"
         )
-    if len(factors) > 1:
+    if len(factors) > 1 and not separate_object_groups:
         raise ValueError(
             "ATOM groups share one object group, so they must agree on "
             f"(tp_replicas, dcp_shards); got {sorted(factors)}. Register groups "
