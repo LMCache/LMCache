@@ -189,7 +189,7 @@ CLI arguments
 
 MPRuntimePluginLauncher.__init__(
     runtime_plugin_config,   # locations + extra_config
-    mp_config,               # request server config (ZMQ or gRPC)
+    mp_config,               # request server config
     storage_manager_config,  # storage config
     obs_config,              # observability config
     http_config,             # HTTP config (optional)
