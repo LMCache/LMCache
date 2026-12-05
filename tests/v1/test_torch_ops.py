@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from pathlib import Path
 from typing import Any, Union
 import ctypes
 import os
@@ -2639,9 +2640,11 @@ def scenario_record_drain_event(ops: Any, device: str) -> dict[str, torch.Tensor
             [
                 sys.executable,
                 "-c",
+                "import runpy, sys; "
                 "from lmcache import cuda_ops; "
-                "from tests.v1.test_torch_ops import _assert_record_drain_event; "
-                "_assert_record_drain_event(cuda_ops, 'cuda')",
+                "scenario = runpy.run_path(sys.argv[1]); "
+                "scenario['_assert_record_drain_event'](cuda_ops, 'cuda')",
+                str(Path(__file__).resolve()),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
