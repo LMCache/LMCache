@@ -161,6 +161,10 @@ class DeviceOps:
     def free_shm_pinned_ptr(self, ptr, size=0, shm_name=""):
         return torch_ops.free_shm_pinned_ptr(ptr, size, shm_name)
 
+    def pinned_registration_span(self, size: int) -> int:
+        """Length of the ranges a pinned pool of ``size`` bytes is registered in."""
+        return torch_ops.pinned_registration_span(size)
+
     # ── Ops: KV transfer ─────────────────────────────────────────────
 
     def tensor_from_ptr(

@@ -128,10 +128,10 @@ that wrote the change does not satisfy this gate.
 #### AI-assisted update loop
 
 Use `/create-pr-explainer` in Claude Code or `$create-pr-explainer` in Codex
-to generate the reviewer guide. Codex discovers the repository skill through
-`.agents/skills/create-pr-explainer`, a symlink to
+to decide whether a reviewer guide is needed. Both tools use
 [the shared workflow](.claude/skills/create-pr-explainer/SKILL.md).
-Both tools use that file for content, validation, and publication requirements.
+Use the workflow's criteria to skip, reuse, or generate the bilingual HTML.
+Record the decision for the current head in the PR description.
 
 For a PR containing AI-generated code, the same gate applies after every AI-assisted update,
 not just when the PR is first opened:
@@ -139,12 +139,15 @@ not just when the PR is first opened:
 1. Move the PR back to draft before asking reviewers to look at the new code.
 2. Re-evaluate and refresh the PR title and description against the new head, including
    claims, validation results, compatibility notes, and known gaps.
-3. Regenerate the HTML reviewer explainer and replace its attachment or link in the PR.
+3. Reassess the full PR and follow the explainer workflow. If keeping a guide
+   from an earlier head, check the cumulative changes since the explained
+   revision. Record both the explained and current SHAs and why a new guide
+   was unnecessary.
 4. Rerun relevant checks, then have the submitting human review every new or changed line.
 5. Mark the PR ready again only after the checklist reflects that latest human review.
 
-The HTML explainer should help a reviewer who has no prior context understand the change. It
-must be self-contained and include:
+When a guide is needed, make it self-contained so a reviewer without prior context can
+follow the change. Include:
 
 - a visual overview and a file-by-file explanation of the meaningful code changes;
 - end-to-end call-chain diagrams, including ownership boundaries and extension points;
@@ -153,8 +156,8 @@ must be self-contained and include:
 - compatibility and performance risks, validation evidence, missing coverage, and focused
   questions for reviewers.
 
-Write the explainer at the depth of a reviewer-facing technical article, not a decorative
-summary. A non-trivial PR should normally include at least three substantive visuals: a
+Write the explainer as a reviewer-facing technical article. For a non-trivial PR that needs
+a guide, normally include at least three substantive visuals: a
 before/after architecture view, an end-to-end sequence or data-flow view, and a
 responsibility/extension-boundary or test-coverage view. Tie diagrams and annotated code
 walkthroughs to real symbols, files, inputs, outputs, state transitions, error paths, and
@@ -164,10 +167,9 @@ fallback or rollout behavior, remaining gaps, and a concrete suggested review or
 When motion would materially clarify a call chain or state transition, add a lightweight
 animated or step-through diagram with visible pause, replay, or step controls. It must have
 a complete static fallback, respect `prefers-reduced-motion`, avoid distracting auto-looping,
-and work offline. Screenshots and decorative graphics do not count as substantive visuals;
-small or documentation-only changes may use fewer diagrams when the explainer states why.
+and work offline. Screenshots and decorative graphics do not count as substantive visuals.
 
-The AI tool must upload the `.html` file and put its link directly in the PR description. A
+When publishing a new guide, upload the `.html` file and link it in the PR description. A
 GitHub attachment that downloads the HTML for local viewing is acceptable. Do not post a
 separate comment or wrap one HTML file in a zip archive. Do not create or enable Pages,
 another repository, a branch, a gist, or a different hosting resource for the explainer.
