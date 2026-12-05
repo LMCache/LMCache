@@ -33,6 +33,22 @@ import threading
 from lmcache.v1.distributed.internal_api import QuotaEntry
 from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
 
+# The largest quota, in bytes, that either server accepts: a byte count must
+# fit in a signed 64-bit integer.
+MAX_QUOTA_LIMIT_BYTES = 2**63 - 1
+# The same cap in whole GiB, for the HTTP APIs that take ``limit_gb``.
+MAX_QUOTA_LIMIT_GB = MAX_QUOTA_LIMIT_BYTES // 1024**3
+
+
+def _check_limit_bytes(limit_bytes: int) -> None:
+    """Raise ``ValueError`` unless ``0 <= limit_bytes <= MAX_QUOTA_LIMIT_BYTES``."""
+    if limit_bytes < 0:
+        raise ValueError(f"limit_bytes must be non-negative (got {limit_bytes})")
+    if limit_bytes > MAX_QUOTA_LIMIT_BYTES:
+        raise ValueError(
+            f"limit_bytes must be at most {MAX_QUOTA_LIMIT_BYTES} (got {limit_bytes})"
+        )
+
 
 class QuotaManager:
     """Thread-safe registry of byte quotas keyed by ``cache_salt``.
@@ -61,14 +77,14 @@ class QuotaManager:
     def set_quota(self, cache_salt: str, limit_bytes: int) -> None:
         """Create or update the quota for ``cache_salt``.
 
-        Raises ``ValueError`` for a negative limit. A zero limit is
-        accepted and behaves identically to having no entry at all
+        Raises ``ValueError`` for a negative limit or one above
+        ``MAX_QUOTA_LIMIT_BYTES``. A zero limit is accepted and behaves
+        identically to having no entry at all
         (keys under this salt will be evicted next cycle) — the
         difference is purely bookkeeping: the entry shows up in
         ``list_quotas()`` until removed.
         """
-        if limit_bytes < 0:
-            raise ValueError(f"limit_bytes must be non-negative (got {limit_bytes})")
+        _check_limit_bytes(limit_bytes)
         with self._lock:
             self._limits[cache_salt] = limit_bytes
 
@@ -105,10 +121,11 @@ class QuotaManager:
                 gives every unregistered salt that byte budget.
 
         Raises:
-            ValueError: If ``limit_bytes`` is negative.
+            ValueError: If ``limit_bytes`` is negative or above
+                ``MAX_QUOTA_LIMIT_BYTES``.
         """
-        if limit_bytes is not None and limit_bytes < 0:
-            raise ValueError(f"limit_bytes must be non-negative (got {limit_bytes})")
+        if limit_bytes is not None:
+            _check_limit_bytes(limit_bytes)
         with self._lock:
             self._default_limit_bytes = limit_bytes
 
