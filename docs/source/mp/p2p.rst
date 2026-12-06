@@ -88,8 +88,9 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-lookup-timeout SECONDS``
      - Deadline for a peer lookup before it counts as a miss (default ``30``).
    * - ``--p2p-load-timeout SECONDS``
-     - Deadline for a peer KV read before it counts as a failure
-       (default ``30``).
+     - Deadline for an unfinished peer KV read (default ``30``). A read
+       already complete when polled returns its per-key result, even after
+       the deadline.
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
    * - ``--enable-p2p-write``
