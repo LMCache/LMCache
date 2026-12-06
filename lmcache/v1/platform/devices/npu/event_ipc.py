@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard
+import os
 from typing import Any
 
 # First Party
@@ -39,20 +40,45 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
     ``ipc_handle``, ``from_ipc_handle``), so the default adapter applies
     directly. ``check_event_support`` also validates runtime acceptance of
     ``interprocess=True``; the Python API can exist without runtime support.
+
+    CANN device event resources (notify slots backing each
+    ``aclrtCreateEvent``) are far scarcer than CUDA's, so the exported-event
+    liveness window shrinks from the historical 2048 to a small ring;
+    aged-out events are settled via ``synchronize()`` before their last
+    reference is dropped, so ``aclrtDestroyEvent`` reclaims them
+    deterministically. Without this, a long-serving MP worker accumulates
+    live driver events until event creation fails with error 207001
+    ("driver error: out of memory").
     """
 
-    def __init__(self, event_module: Any | None = None) -> None:
+    _DEFAULT_RING_SIZE = 128
+    _RING_SIZE_ENV = "LMCACHE_NPU_EVENT_RING_SIZE"
+
+    def __init__(
+        self,
+        event_module: Any | None = None,
+        exported_event_ring_size: int | None = None,
+    ) -> None:
         """Create an NPU event IPC backend.
 
         Args:
             event_module: Optional torch.npu-like module. Defaults to the
                 installed torch_npu; injectable for tests.
+            exported_event_ring_size: Liveness-window size for exported
+                events. Defaults to the ``LMCACHE_NPU_EVENT_RING_SIZE``
+                environment variable or 128.
         """
+        if exported_event_ring_size is None:
+            raw = os.environ.get(self._RING_SIZE_ENV)
+            exported_event_ring_size = (
+                int(raw) if raw is not None else self._DEFAULT_RING_SIZE
+            )
         super().__init__(
             event_module=(
                 event_module if event_module is not None else _torch_npu_module()
             ),
             device_type="npu",
+            exported_event_ring_size=exported_event_ring_size,
         )
 
     def check_event_support(self, device: object) -> None:
@@ -126,3 +152,18 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
                 exc,
             )
             raise
+
+    def _on_event_evicted(self, event: Any) -> None:
+        """Settle an event before its last reference is dropped.
+
+        Args:
+            event: The evicted backend-native event.
+        """
+        try:
+            event.synchronize()  # type: ignore[attr-defined]
+        except Exception:
+            logger.warning(
+                "NPU exported-event reclaim: synchronize failed; "
+                "dropping reference anyway.",
+                exc_info=True,
+            )
