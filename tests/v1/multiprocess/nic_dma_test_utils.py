@@ -201,9 +201,6 @@ class FakeCacheContext:
     ) -> torch.Tensor:
         return self._own.get_temp_kernel_group_buffer(batch_idx, kernel_group_idx)
 
-    def get_temp_staging_buffer(self, num_bytes: int) -> torch.Tensor | None:
-        return self._own.get_temp_staging_buffer(num_bytes)
-
     def attach_dma_contexts(self, contexts: dict[Any, Any]) -> None:
         self._attached.update(contexts)
 

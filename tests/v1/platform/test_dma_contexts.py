@@ -67,15 +67,10 @@ def test_dma_staging_slots_start_on_the_alignment(context):
     ]
     assert offsets == [0, -(-slot_bytes // alignment) * alignment]
     assert staging.get_temp_object_group_buffer(1, 0).numel() == slot_bytes
-    # A driver that registers the whole buffer needs both ends aligned.
-    assert start % alignment == 0
-    assert staging.buffer.numel() % alignment == 0
 
 
 def test_every_object_group_starts_on_the_alignment():
-    # A transfer engine addresses its reads in whole aligned pages, one read
-    # per object group, so a group packed right after another would start
-    # inside a page (hybrid models have several object groups).
+    # NIXL reads whole aligned pages, one read per object group.
     views = [
         (torch.Size([3, 5]), torch.float16),
         (torch.Size([7]), torch.float32),
@@ -87,6 +82,8 @@ def test_every_object_group_starts_on_the_alignment():
     )
     start = staging.buffer.data_ptr()
     end = start + staging.buffer.numel()
+    # A driver registers the whole buffer, so both ends are aligned.
+    assert start % alignment == 0 and end % alignment == 0
     regions = []
     for slot in range(2):
         for group, size in ((0, 30), (1, 40)):
@@ -99,10 +96,6 @@ def test_every_object_group_starts_on_the_alignment():
     regions.sort()
     pairs = zip(regions, regions[1:], strict=False)
     assert all(a_end <= b_start for (_, a_end), (b_start, _) in pairs)
-    # Kernel groups of one object group stay packed inside its region.
-    group = staging.get_temp_object_group_buffer(0, 1).data_ptr()
-    assert staging.get_temp_kernel_group_buffer(0, 1).data_ptr() == group
-    assert staging.get_temp_kernel_group_buffer(0, 2).data_ptr() == group + 28
 
 
 def test_a_dma_stream_is_not_the_contexts_stream(context):

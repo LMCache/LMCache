@@ -338,7 +338,7 @@ def test_the_slots_are_registered_when_the_context_is_built(nic) -> None:
 
 
 def test_a_context_whose_staging_cannot_be_registered_is_not_built(
-    nic, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The engine's registration fails loudly instead of serving without
     staging; nothing stays registered."""
@@ -349,6 +349,7 @@ def test_a_context_whose_staging_cannot_be_registered_is_not_built(
 
     monkeypatch.setattr(refused, "register_memory_region", refuse)
     monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: refused)
+    monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
     with pytest.raises(ValueError, match="region refused"):
         NicDmaContext(NicDmaEngine(), FakeCacheContext())  # type: ignore[arg-type]
     assert refused.regions == {}
