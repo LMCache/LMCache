@@ -391,6 +391,7 @@ class TestStoreInterface:
         assert wait_for_event_fd(adpt.get_store_event_fd())
         retry_result = adpt.pop_completed_store_tasks()[retry_task_id]
         assert retry_result.is_successful()
+        assert retry_result.bytes_transferred() > 0
 
     def test_store_fails_atomically_when_batch_exceeds_pool(
         self, adapter: tuple[NixlStoreL2Adapter, torch.Tensor]
