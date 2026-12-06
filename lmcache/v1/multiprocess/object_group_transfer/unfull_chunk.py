@@ -295,43 +295,44 @@ def _launch_unfull_chunk_kernels(
         for kernel_group_id in kernel_group_ids
         if has_unfull_chunk_lead_block(cache_context, kernel_group_id)
     ]
+    # Tensors, not addresses: an address does not say which device holds it,
+    # and the torch kernel then reads device memory from the host.
     if lead_group_ids:
         layout = get_unfull_chunk_layout_desc(cache_context, object_group_id)
-        offsets = list(
-            accumulate(
-                (
-                    shape.numel() * dtype.itemsize
-                    for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True)
-                ),
-                initial=0,
-            )
-        )
-        regular_ptrs = [
-            object_buffer.data_ptr() + offset
-            for offset in offsets[: len(kernel_group_ids)]
+        region_sizes = [
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True)
         ]
-        lead_ptrs = {
-            kernel_group_id: object_buffer.data_ptr() + offset
-            for kernel_group_id, offset in zip(
-                lead_group_ids, offsets[len(kernel_group_ids) : -1], strict=True
+        regions = [
+            object_buffer[offset : offset + size].view(dtype).view(shape)
+            for offset, size, shape, dtype in zip(
+                accumulate(region_sizes, initial=0),
+                region_sizes,
+                layout.shapes,
+                layout.dtypes,
+                strict=False,
             )
-        }
+        ]
+        regular_buffers = regions[: len(kernel_group_ids)]
+        lead_buffers = dict(
+            zip(lead_group_ids, regions[len(kernel_group_ids) :], strict=True)
+        )
     else:
-        regular_ptrs = [
-            staging.get_temp_kernel_group_buffer(0, kernel_group_id).data_ptr()
+        regular_buffers = [
+            staging.get_temp_kernel_group_buffer(0, kernel_group_id)
             for kernel_group_id in kernel_group_ids
         ]
-        lead_ptrs = {}
+        lead_buffers = {}
 
-    for kernel_group_id, regular_ptr in zip(
-        kernel_group_ids, regular_ptrs, strict=True
+    for kernel_group_id, regular_buffer in zip(
+        kernel_group_ids, regular_buffers, strict=True
     ):
         group_block_ids = block_ids_gpu[kernel_group_id]
         lead = lead_blocks[kernel_group_id]
         if lead:
             device_ops.multi_layer_block_kv_transfer(
                 cache_context.get_kernel_group_kv_pointers(kernel_group_id),
-                [lead_ptrs[kernel_group_id]],
+                [lead_buffers[kernel_group_id]],
                 group_block_ids[:lead],
                 cache_context.device,
                 direction,
@@ -344,7 +345,7 @@ def _launch_unfull_chunk_kernels(
             )
         device_ops.multi_layer_block_kv_transfer(
             cache_context.get_kernel_group_kv_pointers(kernel_group_id),
-            [regular_ptr],
+            [regular_buffer],
             group_block_ids[lead:],
             cache_context.device,
             direction,
