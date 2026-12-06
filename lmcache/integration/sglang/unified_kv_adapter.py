@@ -80,12 +80,20 @@ class SGLangUnifiedKVAdapter:
         for component_type in self.tree_components:
             if component_type is ComponentType.FULL:
                 component_pool = getattr(kv_pool, "full_kv_pool", kv_pool)
-                tensors = self._resolve_pool_tensors(component_pool)
-                tensor_rows_per_block = (self.page_size,) * len(tensors)
+                tensors, tensor_rows_per_block = self._resolve_pool_tensors(
+                    component_pool
+                )
                 dsa_tensors = self._resolve_dsa_indexer_tensors(component_pool)
                 if dsa_tensors:
                     tensors = (*tensors, *dsa_tensors)
                     tensor_rows_per_block += (1,) * len(dsa_tensors)
+                qsa_tensors, qsa_rows_per_block = self._resolve_qsa_indexer_tensors(
+                    kv_pool,
+                    expected_token_rows=tensors[0].shape[0],
+                )
+                if qsa_tensors:
+                    tensors = (*tensors, *qsa_tensors)
+                    tensor_rows_per_block += qsa_rows_per_block
                 groups.append(
                     SGLangKVComponentGroup(
                         name=component_type.name.lower(),
@@ -104,7 +112,9 @@ class SGLangUnifiedKVAdapter:
                         f"SWA component requires an SWA KV sub-pool, got "
                         f"{type(kv_pool).__name__}"
                     )
-                tensors = self._resolve_pool_tensors(component_pool)
+                tensors, tensor_rows_per_block = self._resolve_pool_tensors(
+                    component_pool
+                )
                 groups.append(
                     SGLangKVComponentGroup(
                         name=component_type.name.lower(),
@@ -112,7 +122,7 @@ class SGLangUnifiedKVAdapter:
                         sliding_window_size=self.aligned_swa_window_size(),
                         tokens_per_block=self.page_size,
                         slots_per_block=self.page_size,
-                        tensor_rows_per_block=(self.page_size,) * len(tensors),
+                        tensor_rows_per_block=tensor_rows_per_block,
                         recurrent_state=False,
                     )
                 )
@@ -190,9 +200,24 @@ class SGLangUnifiedKVAdapter:
                 raise AssertionError(f"Unexpected LMCache component {component_type}")
         return result
 
-    def _resolve_pool_tensors(self, kv_pool) -> tuple[torch.Tensor, ...]:
+    def _resolve_pool_tensors(
+        self, kv_pool: Any
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[int, ...]]:
+        # Page-interleaved sharded pools stripe logical pages across ranks, so
+        # one rank's local tensor cannot be addressed by logical FULL page IDs.
+        shard_size = getattr(kv_pool, "shard_size", None)
+        if shard_size is not None and shard_size > 1:
+            raise NotImplementedError(
+                "LMCache MP does not support page-interleaved sharded SGLang KV pools"
+            )
+
         kv_buffer = getattr(kv_pool, "kv_buffer", None)
         if kv_buffer is not None:
+            if getattr(kv_pool, "kv_scale_buffer", None) is not None:
+                raise NotImplementedError(
+                    "LMCache MP does not yet support scaled MLA pool "
+                    f"{type(kv_pool).__name__}"
+                )
             if not kv_buffer:
                 raise NotImplementedError("LMCache cannot register an empty MLA pool")
             tensors = tuple(
@@ -202,7 +227,7 @@ class SGLangUnifiedKVAdapter:
             )
             if not tensors:
                 raise NotImplementedError("DSA pool has no locally owned KV buffers")
-            return tensors
+            return tensors, (self.page_size,) * len(tensors)
 
         k_buffer = getattr(kv_pool, "k_buffer", None)
         v_buffer = getattr(kv_pool, "v_buffer", None)
@@ -214,7 +239,207 @@ class SGLangUnifiedKVAdapter:
             raise NotImplementedError(
                 "LMCacheUnifiedRadixCache currently supports NHD MHA pools only"
             )
-        return tuple([*k_buffer, *v_buffer])
+        tensors = tuple([*k_buffer, *v_buffer])
+        rows_per_block = (self.page_size,) * len(tensors)
+        scale_tensors, scale_rows_per_block = self._resolve_mha_scale_tensors(
+            kv_pool,
+            num_layers=len(k_buffer),
+            expected_token_rows=k_buffer[0].shape[0],
+        )
+        if scale_tensors:
+            tensors = (*tensors, *scale_tensors)
+            rows_per_block += scale_rows_per_block
+        return tensors, rows_per_block
+
+    def _fold_mha_scale_buffer(
+        self,
+        tensor: torch.Tensor,
+        *,
+        expected_num_blocks: int,
+    ) -> torch.Tensor:
+        """Expose one contiguous MHA scale buffer as page-native 2-D uint8 bytes."""
+        # Folding per-page scales into [pages, page_bytes] uint8 avoids CUDA
+        # 2-byte transfer-unit crashes on odd per-head scale widths (e.g.
+        # head_dim=96/160 MXFP8) and keeps UE8M0 (float8_e8m0fnu) scales opaque
+        # to LMCache dtype tables without copying.
+        folded = tensor.view(torch.uint8).reshape(expected_num_blocks, -1)
+        if folded.shape[1] == 0 or folded.shape[1] % 2 != 0:
+            raise NotImplementedError(
+                "LMCache MP requires even, non-empty per-page MHA scale byte "
+                f"widths, got {folded.shape[1]} bytes from shape "
+                f"{tuple(tensor.shape)} ({tensor.dtype})"
+            )
+        return folded
+
+    def _resolve_mha_scale_tensors(
+        self,
+        kv_pool: Any,
+        *,
+        num_layers: int,
+        expected_token_rows: int,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[int, ...]]:
+        """Return page-native uint8 scale tensors for a quantized NHD MHA pool."""
+        k_scales = getattr(kv_pool, "k_scale_buffer", None)
+        v_scales = getattr(kv_pool, "v_scale_buffer", None)
+        native_k_scales = getattr(kv_pool, "native_k_scale_buffer", None)
+        native_v_scales = getattr(kv_pool, "native_v_scale_buffer", None)
+
+        if (k_scales is None) != (v_scales is None):
+            raise NotImplementedError(
+                f"MHA KV pool {type(kv_pool).__name__} must provide "
+                "k_scale_buffer and v_scale_buffer together"
+            )
+        if (native_k_scales is None) != (native_v_scales is None):
+            raise NotImplementedError(
+                f"MHA KV pool {type(kv_pool).__name__} must provide "
+                "native_k_scale_buffer and native_v_scale_buffer together"
+            )
+        if k_scales is None and native_k_scales is None:
+            return (), ()
+
+        if self.page_size <= 0 or expected_token_rows % self.page_size != 0:
+            raise ValueError(
+                "Scaled MHA KV pool rows must be page-aligned, got "
+                f"rows={expected_token_rows}, page_size={self.page_size}"
+            )
+        expected_num_blocks = expected_token_rows // self.page_size
+
+        tensors: list[torch.Tensor] = []
+
+        if k_scales is not None and v_scales is not None:
+            if len(k_scales) != num_layers or len(v_scales) != num_layers:
+                raise ValueError(
+                    f"MHA KV scale buffers must match layer count {num_layers}, "
+                    f"got k={len(k_scales)}, v={len(v_scales)}"
+                )
+            linear_pair = (*k_scales, *v_scales)
+            if any(not tensor.is_contiguous() for tensor in linear_pair):
+                raise NotImplementedError(
+                    "LMCache MP requires contiguous MHA KV scale buffers"
+                )
+            if getattr(kv_pool, "mxfp8_sf_interleaved", False):
+                # Interleaved MXFP8 swizzles scale factors strictly within each
+                # page in 5-D [pages, heads, 32, page_size // 32, sf_dim] order,
+                # so dim 0 addresses complete pages 1:1 with FULL blocks.
+                if any(
+                    tensor.dim() != 5 or tensor.shape[0] != expected_num_blocks
+                    for tensor in linear_pair
+                ):
+                    shapes = [tuple(tensor.shape) for tensor in linear_pair]
+                    raise NotImplementedError(
+                        "LMCache MP expects 5-D page-native interleaved MXFP8 "
+                        f"scale buffers with {expected_num_blocks} pages, "
+                        f"got {shapes}"
+                    )
+            else:
+                if any(
+                    tensor.dim() not in (2, 3) or tensor.shape[0] != expected_token_rows
+                    for tensor in linear_pair
+                ):
+                    shapes = [tuple(tensor.shape) for tensor in linear_pair]
+                    raise NotImplementedError(
+                        "LMCache MP expects 2-D or 3-D token-row MHA scale "
+                        f"buffers with {expected_token_rows} rows, got {shapes}"
+                    )
+            tensors.extend(
+                self._fold_mha_scale_buffer(
+                    tensor, expected_num_blocks=expected_num_blocks
+                )
+                for tensor in linear_pair
+            )
+
+        if native_k_scales is not None and native_v_scales is not None:
+            if len(native_k_scales) != num_layers or len(native_v_scales) != num_layers:
+                raise ValueError(
+                    "Native FP4 KV scale buffers must match layer count "
+                    f"{num_layers}, got k={len(native_k_scales)}, "
+                    f"v={len(native_v_scales)}"
+                )
+            native_pair = (*native_k_scales, *native_v_scales)
+            if any(not tensor.is_contiguous() for tensor in native_pair):
+                raise NotImplementedError(
+                    "LMCache MP requires contiguous native FP4 KV scale buffers"
+                )
+            # Native NVFP4 stores [pages, heads, page_size, scale_dim] with
+            # V-scale 4-token interleave confined inside each page.
+            if any(
+                tensor.dim() != 4 or tensor.shape[0] != expected_num_blocks
+                for tensor in native_pair
+            ):
+                shapes = [tuple(tensor.shape) for tensor in native_pair]
+                raise NotImplementedError(
+                    "LMCache MP expects 4-D page-native FP4 scale buffers with "
+                    f"{expected_num_blocks} pages, got {shapes}"
+                )
+            tensors.extend(
+                self._fold_mha_scale_buffer(
+                    tensor, expected_num_blocks=expected_num_blocks
+                )
+                for tensor in native_pair
+            )
+
+        return tuple(tensors), (1,) * len(tensors)
+
+    def _resolve_qsa_indexer_tensors(
+        self,
+        kv_pool: Any,
+        *,
+        expected_token_rows: int,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[int, ...]]:
+        """Return QSA compressed-K indexer tensors that share FULL block IDs."""
+        buffers = getattr(kv_pool, "qsa_compressed_k_buffer_pool", None)
+        if buffers is None:
+            return (), ()
+        if not buffers:
+            raise NotImplementedError(
+                f"QSA pool {type(kv_pool).__name__} has no compressed indexer buffers"
+            )
+        compress_ratio = getattr(kv_pool, "qsa_compress_ratio", None)
+        if (
+            compress_ratio is None
+            or int(compress_ratio) <= 0
+            or self.page_size <= 0
+            or self.page_size % int(compress_ratio) != 0
+        ):
+            raise ValueError(
+                "QSA compressed indexer requires page_size to be a positive "
+                f"multiple of qsa_compress_ratio, got page_size={self.page_size}, "
+                f"qsa_compress_ratio={compress_ratio}"
+            )
+        rows_per_block = self.page_size // int(compress_ratio)
+        compressed_page_size = getattr(kv_pool, "qsa_compressed_page_size", None)
+        if (
+            compressed_page_size is not None
+            and int(compressed_page_size) != rows_per_block
+        ):
+            raise ValueError(
+                "QSA qsa_compressed_page_size does not match "
+                f"page_size // qsa_compress_ratio: {compressed_page_size} != "
+                f"{rows_per_block}"
+            )
+        if expected_token_rows % self.page_size != 0:
+            raise ValueError(
+                "QSA FULL pool rows must be page-aligned, got "
+                f"rows={expected_token_rows}, page_size={self.page_size}"
+            )
+        expected_rows = (expected_token_rows // self.page_size) * rows_per_block
+        tensors = tuple(buffers)
+        if any(tensor.dim() != 3 for tensor in tensors):
+            shapes = [tuple(tensor.shape) for tensor in tensors]
+            raise NotImplementedError(
+                f"LMCache MP expects 3-D QSA compressed indexer buffers, got {shapes}"
+            )
+        if any(not tensor.is_contiguous() for tensor in tensors):
+            raise NotImplementedError(
+                "LMCache MP requires contiguous QSA compressed indexer buffers"
+            )
+        if any(tensor.shape[0] != expected_rows for tensor in tensors):
+            shapes = [tuple(tensor.shape) for tensor in tensors]
+            raise ValueError(
+                "QSA compressed indexer capacity does not match FULL block "
+                f"count: expected {expected_rows} rows, got {shapes}"
+            )
+        return tensors, (rows_per_block,) * len(tensors)
 
     def _resolve_dsa_indexer_tensors(self, kv_pool) -> tuple[torch.Tensor, ...]:
         """Return page-native DSA indexers that share FULL block IDs."""
