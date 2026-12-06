@@ -102,11 +102,10 @@ print(f"Number of IDs: {num_of_ids}")
 # exclude invalid data
 print("Veryfing trace..")
 data = [d for d in tqdm(data) if not invalid_conversations(d["conversations"])]
-excluded_ids = len(data)
-num_of_ids -= excluded_ids
+excluded_ids = num_of_ids - len(data)
 print(f"Excluded number of IDs: {excluded_ids}")
 
-data_to_process = int(num_of_ids * args.parse)
+data_to_process = int(len(data) * args.parse)
 data = data[:data_to_process]
 print(f"Data to process: {data_to_process}")
 
