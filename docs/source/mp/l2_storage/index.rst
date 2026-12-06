@@ -64,9 +64,9 @@ Multiple Adapters (Cascade)
 ---------------------------
 
 You can configure multiple L2 adapters by repeating the ``--l2-adapter``
-argument.  Adapters are used in the order they are specified.  The
-``StoreController`` pushes data to all configured adapters, and the
-``PrefetchController`` queries adapters in order during lookups.
+argument. Their order sets the static adapter indices. The prefetch
+controller queries eligible adapters, then chooses a source for each key
+from the lookup hits.
 
 .. code-block:: bash
 
@@ -109,7 +109,8 @@ Select policies via CLI:
        ``--eviction-policy noop`` to avoid useless LRU overhead.
    * - ``--l2-prefetch-policy``
      - ``default``
-     - For each key, pick the first (lowest-indexed) adapter that has it.
+     - Serve local L1 hits first. For the remaining keys, pick the
+       lowest-indexed adapter that has the key by default.
        Prefetched keys are **retained** in L1, so later requests for the
        same prefix (e.g. a shared system prompt) hit L1.
    * - ``--l2-prefetch-policy``
@@ -120,6 +121,12 @@ Select policies via CLI:
 
 ``--l2-prefetch-policy retain`` is a deprecated alias of ``default`` and logs
 a warning.
+
+For overlapping L2 hits, each explicit adapter ``read_order`` and the single
+``--p2p-read-order`` must be distinct positive integers. Lower orders win
+and unordered adapters come last. Peers sharing the discovery setting and
+adapters without an order are each ranked by adapter index.
+See :ref:`mp-l2-read-order` for an example.
 
 Prefetch Concurrency
 ~~~~~~~~~~~~~~~~~~~~~

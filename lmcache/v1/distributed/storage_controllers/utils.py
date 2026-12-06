@@ -10,7 +10,7 @@ and the L1 affinity resolver for L2 adapters.
 
 # Standard
 from collections.abc import ItemsView, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeVar
 
 # First Party
@@ -38,6 +38,12 @@ class L2AdapterDescriptor:
 
     config: L2AdapterConfigBase
     """The adapter's configuration object."""
+
+    read_order: int = field(init=False)
+    """Effective order at registration. The caller can reuse its mutable config."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "read_order", self.config.read_order)
 
     @property
     def type_name(self) -> str:

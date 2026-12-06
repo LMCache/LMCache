@@ -361,6 +361,10 @@ def _start_cache_server(
     start_prometheus_http_server: bool,
     coordinator_config: CoordinatorConfig,
 ) -> tuple[RequestServer, MPCacheServer, EventBus]:
+    if mp_config.p2p_config.read_order is not None:
+        storage_manager_config = replace(
+            storage_manager_config, p2p_read_order=mp_config.p2p_config.read_order
+        )
     # Before any event IPC backend is resolved (KV-cache registration), so
     # the setting is observed by every resolver in this process.
     set_isolated_ipc(mp_config.isolated_ipc)

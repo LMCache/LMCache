@@ -785,7 +785,9 @@ class P2PController(DiscoverableModule):
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
         )
         try:
-            adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
+            adapter_id = self._ctx.storage_manager.add_l2_adapter(
+                config, discovered_peer=True
+            )
         except Exception:
             logger.exception("Failed to add P2P adapter for peer %s", inst.instance_id)
             return False

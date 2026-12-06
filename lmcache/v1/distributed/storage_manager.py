@@ -7,6 +7,7 @@ Distributed multi-tier storage manager for MP mode
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import copy
 from typing import Any, Iterator, Optional, cast
 import threading
 import time
@@ -47,6 +48,7 @@ from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInter
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     get_type_name_for_config,
+    validate_read_order,
 )
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2DeviceOwner,
@@ -65,6 +67,7 @@ from lmcache.v1.distributed.storage_controllers import (
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     create_prefetch_policy,
+    validate_read_order_policy,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     create_store_policy,
@@ -140,6 +143,7 @@ class StorageManager:
                 range another L1 owns, no L1 has the memory tags an L2 adapter
                 wants, or a policy name is unknown.
         """
+        config = config.snapshot_read_orders()
         with ExitStack() as cleanup:
             self._event_bus = get_event_bus()
 
@@ -175,6 +179,8 @@ class StorageManager:
             self._adapters_lock = threading.Lock()
 
             # L2 adapters:
+            self._prefetch_policy_name = config.prefetch_policy
+            self._p2p_read_order = config.p2p_read_order
             self._next_adapter_id = 0
             self._registered_l2_listeners: list[L2AdapterListener] = []
             self._l2_adapters: dict[int, L2AdapterInterface] = {}
@@ -1185,11 +1191,14 @@ class StorageManager:
         self._publish_capacity_changed()
         return result
 
-    def add_l2_adapter(self, config: L2AdapterConfigBase) -> int:
+    def add_l2_adapter(
+        self, config: L2AdapterConfigBase, *, discovered_peer: bool = False
+    ) -> int:
         """Blocking function to add a new L2 adapter at runtime. Thread-safe.
 
         Args:
             config: The adapter configuration.
+            discovered_peer: Use the coordinator-discovered peer group's order.
 
         Returns:
             The stable id assigned to the new adapter.
@@ -1198,9 +1207,25 @@ class StorageManager:
             ValueError: If no L1 has the memory tags the adapter wants, the
                 adapter registers a single L1 memory region while its L1 spans
                 more than one Device-DAX arena, or a DAX device is already
-                mapped by L1 or another L2 adapter.
+                mapped by L1 or another L2 adapter, or its read order is invalid.
         """
         with self._lifecycle_lock:
+            # The caller can edit its config while the backend factory is running.
+            config = copy(config)
+            if discovered_peer:
+                if config.read_order != -1 or get_type_name_for_config(config) != "p2p":
+                    raise ValueError(
+                        "Only discovered P2P adapters can inherit the peer read order"
+                    )
+                if self._p2p_read_order is not None:
+                    config.read_order = self._p2p_read_order
+            elif config.read_order != -1:
+                validate_read_order_policy(self._prefetch_policy_name)
+                assigned = {d.read_order for d in self._adapter_descriptors.values()}
+                if self._p2p_read_order is not None:
+                    assigned.add(self._p2p_read_order)
+                validate_read_order(config.read_order, assigned)
+
             # Mirror of the check in add_l1_devdax_device: a single-region
             # adapter may only be added while L1 is exactly one memory region.
             adapter_name = requires_single_l1_memory_region(config)
@@ -1663,6 +1688,7 @@ class StorageManager:
         manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
+        descriptor = L2AdapterDescriptor(index=adapter_id, config=config)
         adapter: L2AdapterInterface = create_l2_adapter(
             config, manager.get_l1_memory_desc()
         )
@@ -1672,7 +1698,6 @@ class StorageManager:
                 serde=create_serde_processor(config.serde_config),
                 l1_manager=manager,
             )
-        descriptor = L2AdapterDescriptor(index=adapter_id, config=config)
         # Stamp the registered type name so the adapter's cache events on
         # the observability bus carry their backend identity.
         adapter.set_backend_identity(descriptor.type_name, shared=config.shared)

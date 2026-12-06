@@ -12,6 +12,7 @@ import os
 import uuid
 
 # First Party
+from lmcache.cli.commands.base import positive_int
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
 from lmcache.v1.multiprocess.ext_server_module import (
@@ -271,13 +272,21 @@ class P2PConfig:
     """Used fraction of the local DRAM L1 at which newly written objects are
     stored into a peer instead of staying local, in (0, 1]."""
 
+    read_order: int | None = None
+    """Optional positive read order inherited by dynamically discovered peers."""
+
     def __post_init__(self) -> None:
-        """Validate the write settings.
+        """Validate peer read and write settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If an explicit read order is invalid, the store timeout
+                is not positive, or the usage threshold is outside (0, 1].
         """
+        if self.read_order is not None:
+            # First Party
+            from lmcache.v1.distributed.l2_adapters.config import validate_read_order
+
+            validate_read_order(self.read_order)
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -784,6 +793,14 @@ def add_p2p_args(
         help="Seconds before a peer lookup result counts as a miss. Default is 30.",
     )
     group.add_argument(
+        "--p2p-read-order",
+        type=positive_int,
+        default=None,
+        help="Read order for all discovered peers, compared with storage adapter "
+        "read_order values (1 first). Each explicit order must be distinct. "
+        "Unordered adapters follow in index order.",
+    )
+    group.add_argument(
         "--p2p-load-timeout",
         type=float,
         default=30.0,
@@ -839,6 +856,7 @@ def parse_args_to_p2p_config(
         rpc_port=getattr(args, "p2p_rpc_port", 0),
         lookup_timeout=getattr(args, "p2p_lookup_timeout", 30.0),
         load_timeout=getattr(args, "p2p_load_timeout", 30.0),
+        read_order=getattr(args, "p2p_read_order", None),
         transfer_engine=getattr(args, "p2p_transfer_engine", "nixl"),
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),

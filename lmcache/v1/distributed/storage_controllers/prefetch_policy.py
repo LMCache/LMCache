@@ -195,11 +195,10 @@ class PrefetchPolicy(ABC):
 
 
 class DefaultPrefetchPolicy(PrefetchPolicy):
-    """Serve every needed cell from the lowest-indexed tier that holds it.
+    """Serve local L1 hits first, in ascending L1 manager index order.
 
-    L1 managers are considered before L2 adapters, and within a tier lower
-    indices win. Everything loaded from L2 is retained in L1, like keys kept
-    by the default store policy.
+    L2 hits use ascending explicit read order, then unordered adapters.
+    The lowest adapter index breaks ties. Loaded keys are retained in L1.
     """
 
     def plan_load(
@@ -211,7 +210,7 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
         l2_adapter_descs: dict[int, L2AdapterDescriptor],
         fetching_policy: FetchingPolicy,
     ) -> PrefetchPlan:
-        """Plan the needed cells, L1 first, then L2, lowest index first.
+        """Plan the needed cells from local L1 first, then from eligible L2 adapters.
 
         For ``prefix``, it will consider the sliding window. For ``full``
         and ``whole_chunk``, it will require all sliding windows being negative
@@ -278,7 +277,14 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
             needed = Bitmap2D(retain) & found
 
         l1_plan, needed = _plan_tier(needed, l1_locked_keys, sorted(l1_manager_descs))
-        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, sorted(l2_adapter_descs))
+
+        def adapter_order(index: int) -> tuple[bool, int, int]:
+            order = l2_adapter_descs[index].read_order
+            return (order == -1, order, index)
+
+        l2_plan, _needed = _plan_tier(
+            needed, l2_locked_keys, sorted(l2_adapter_descs, key=adapter_order)
+        )
         return PrefetchPlan(l1_planned_keys=l1_plan, l2_planned_keys=l2_plan)
 
     def plan_l1_retention(
@@ -373,9 +379,25 @@ def get_registered_prefetch_policies() -> list[str]:
     return list(_PREFETCH_POLICY_REGISTRY)
 
 
-def create_prefetch_policy(name: str) -> PrefetchPolicy:
+def validate_read_order_policy(name: str) -> None:
+    """Check that a configured read order is supported by the named policy.
+
+    Args:
+        name: The configured prefetch policy name.
+
+    Raises:
+        ValueError: If the policy is unknown or externally registered.
     """
-    Create a prefetch policy instance by name.
+    if name not in _PREFETCH_POLICY_REGISTRY:
+        raise ValueError(f"Unknown prefetch policy {name!r}")
+    if name not in _BUILTIN_PREFETCH_POLICY_NAMES:
+        raise ValueError(
+            f"External prefetch policy {name!r} does not support read_order"
+        )
+
+
+def create_prefetch_policy(name: str) -> PrefetchPolicy:
+    """Create a prefetch policy instance by name.
 
     Args:
         name: Registered policy name.
@@ -395,3 +417,5 @@ def create_prefetch_policy(name: str) -> PrefetchPolicy:
 register_prefetch_policy("default", DefaultPrefetchPolicy)
 register_prefetch_policy("skip_l1", BufferOnlyPrefetchPolicy)
 register_prefetch_policy("retain", DefaultPrefetchPolicy)
+# Capture the built-in names before plugin modules register their policies.
+_BUILTIN_PREFETCH_POLICY_NAMES = frozenset(get_registered_prefetch_policies())

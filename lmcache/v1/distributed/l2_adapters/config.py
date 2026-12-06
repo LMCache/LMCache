@@ -13,6 +13,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 import json
@@ -32,6 +33,28 @@ from lmcache.v1.distributed.serde import SerdeConfig
 logger = init_logger(__name__)
 
 T = TypeVar("T", bound="L2AdapterConfigBase")
+
+
+def validate_read_order(value: object, assigned: Collection[int] = ()) -> int:
+    """Return an explicit adapter read order.
+
+    Args:
+        value: The configured order, with 1 read first.
+        assigned: Orders already claimed by storage adapters or peer discovery.
+
+    Returns:
+        The validated read order.
+
+    Raises:
+        ValueError: If the value is not a positive integer or is already assigned.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"read_order must be a positive integer, got {value!r}")
+    if value in assigned:
+        raise ValueError(
+            f"Duplicate read_order {value}: explicit orders must be distinct"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -168,6 +191,17 @@ class L2AdapterConfigBase(ABC):
     stored on ``eviction_config``; the L2EvictionController is then created
     for this adapter in the StorageManager.
     """
+
+    _read_order: int = -1
+
+    @property
+    def read_order(self) -> int:
+        """Positive prefetch order, or -1 for an adapter with no explicit order."""
+        return self._read_order
+
+    @read_order.setter
+    def read_order(self, value: object) -> None:
+        self._read_order = validate_read_order(value)
 
     #: Populated by ``_parse_eviction_config`` after ``from_dict``; ``None``
     #: means L2 eviction is disabled for this adapter.
@@ -437,7 +471,8 @@ def add_l2_adapters_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     group = parser.add_argument_group(
         "L2 Adapters",
         "L2 adapter instances. Each --l2-adapter is a JSON object with 'type' and "
-        "type-specific keys. Repeat for multiple adapters.",
+        "type-specific keys. Optional read_order must be a distinct positive integer "
+        "(1 first). Unordered adapters follow. Repeat for multiple adapters.",
     )
     group.add_argument(
         "--l2-adapter",
@@ -510,7 +545,12 @@ def parse_args_to_l2_adapters_config(args: argparse.Namespace) -> L2AdaptersConf
                 raise ValueError(
                     "affinity_tag was removed; L1 affinity is resolved from memory tags"
                 )
-            adapter_cfg = config_cls.from_dict(d)
+            # Backend configs may forward unknown keys to their native clients.
+            adapter_cfg = config_cls.from_dict(
+                {k: v for k, v in d.items() if k != "read_order"}
+            )
+            if "read_order" in d:
+                adapter_cfg.read_order = d["read_order"]
             adapter_cfg.shared = bool(d.get("shared", False))
             adapter_cfg.eviction_config = L2AdapterConfigBase._parse_eviction_config(d)
             adapter_cfg.persist_config = L2AdapterConfigBase._parse_persist_config(d)
