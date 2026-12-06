@@ -273,7 +273,6 @@ class LayoutDescRegistry:
                 entry.attn_desc = attn_desc
                 entry.group_layout_descs = group_layout_descs
                 entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
-                entry.shard_replication_desc = shard_replication_desc
                 entry.ref_count += 1
 
         if self._check_layouts is not None:
