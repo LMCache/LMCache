@@ -96,6 +96,7 @@ from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.custom_types import RequestSnapshotEntry
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
 from lmcache.v1.common.utils import CacheRemoveEvent
+from lmcache.v1.platform import current_device_spec
 
 try:
     # First Party
@@ -153,6 +154,11 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 _REVISION_TAG_KEY = "lmcache.tag.revision"
 _MAX_LCM_EXPANSION_FACTOR = 4
 _USE_VMM_API_KEY = "lmcache.mp.use_vmm_api"
+
+
+def _device_supports_vmm_api() -> bool:
+    """Return whether the current device can back KV cache with VMM."""
+    return current_device_spec.supports_vmm_api()
 
 
 def _worker_extra_config(vllm_config: "VllmConfig") -> dict[str, Any]:
@@ -2018,7 +2024,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 mechanism used by VMM allocations.
 
         Returns:
-            - ``LEGACY_IPC`` when ``use_vmm_api`` is explicitly false.
+            - ``LEGACY_IPC`` when ``use_vmm_api`` is explicitly false, or
+              when it is unset and the device has no VMM implementation.
             - ``EXPORTS_FABRIC`` in automatic or explicit VMM mode with
               ``isolated_ipc``.
             - ``EXPORTS_FD`` in automatic or explicit VMM mode otherwise.
@@ -2027,11 +2034,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if KVCacheAccess is None:
             return None
         extra_config = kv_transfer_config.kv_connector_extra_config
-        if _USE_VMM_API_KEY in extra_config and not resolve_extra_config_value(
+        vmm_configured = _USE_VMM_API_KEY in extra_config
+        use_vmm_api = resolve_extra_config_value(
             extra_config, ExtraConfigDefault.use_vmm_api
-        ):
+        )
+        if vmm_configured and not use_vmm_api:
             # Legacy CUDA IPC handles cannot express driver-mapped memory, so
             # the KV cache must stay a plain allocation.
+            return KVCacheAccess.LEGACY_IPC
+        if not vmm_configured and not _device_supports_vmm_api():
+            # No VMM implementation on this backend: fd import cannot work, and
+            # vLLM rejects a config that asks for it. Keep the legacy path.
             return KVCacheAccess.LEGACY_IPC
         if resolve_extra_config_value(extra_config, ExtraConfigDefault.isolated_ipc):
             # Isolated IPC refuses POSIX fds, and an allocation that can

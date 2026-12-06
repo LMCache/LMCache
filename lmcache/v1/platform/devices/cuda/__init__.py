@@ -102,6 +102,10 @@ class CudaDeviceSpec(DeviceSpec):
 
     _event_backend_cache: "EventIPCBackend | None" = None
 
+    def supports_vmm_api(self) -> bool:
+        """CUDA can back a KV cache with VMM allocations."""
+        return True
+
     @property
     def device_type(self) -> str:
         return "cuda"
