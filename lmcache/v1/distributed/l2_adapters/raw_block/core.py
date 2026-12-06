@@ -265,6 +265,10 @@ class RawBlockCore:
 
         self._meta_seq: int = 0
         self._meta_usage_warned = False
+        # Checkpoints skipped because the payload did not fit in one metadata
+        # copy, and the size of the last payload, for report_status().
+        self._meta_checkpoint_skipped_count = 0
+        self._meta_last_payload_bytes = 0
         self._meta_dirty_total: int = 0
         self._meta_persisted: int = 0
         self._inflight_io_count: int = 0
@@ -1000,6 +1004,11 @@ class RawBlockCore:
                 "metadata_seq": self._meta_seq,
                 "metadata_dirty_total": self._meta_dirty_total,
                 "metadata_persisted": self._meta_persisted,
+                "metadata_checkpoint_skipped_count": (
+                    self._meta_checkpoint_skipped_count
+                ),
+                "metadata_last_payload_bytes": self._meta_last_payload_bytes,
+                "metadata_payload_capacity_bytes": self._meta_payload_capacity(),
                 "inflight_io_count": self._inflight_io_count,
                 "use_odirect": self.use_odirect,
                 "enable_zero_copy": self.enable_zero_copy,
@@ -1895,6 +1904,10 @@ class RawBlockCore:
     def _write_checkpoint(self, payload: bytes, dirty_total_snapshot: int) -> bool:
         """Write one checkpoint copy and advance persisted metadata counters."""
         payload_cap = self._meta_payload_capacity()
+        with self._lock:
+            self._meta_last_payload_bytes = len(payload)
+            if len(payload) > payload_cap:
+                self._meta_checkpoint_skipped_count += 1
         if len(payload) > payload_cap:
             logger.warning(
                 "RawBlockCore metadata payload too large (%d > %d), "
