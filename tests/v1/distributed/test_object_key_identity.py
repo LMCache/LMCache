@@ -2,8 +2,9 @@
 """Typed object identities preserve the existing construction contracts."""
 
 # Standard
+from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, dataclass, replace
 from types import ModuleType
 import pickle  # noqa: TID251
 import subprocess
@@ -14,6 +15,7 @@ import msgspec
 import pytest
 
 # First Party
+from lmcache.v1.common.frozen_dict import FrozenDict
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
 from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
@@ -65,11 +67,124 @@ def test_structural_roundtrip_preserves_identity(codec: ModuleType) -> None:
     assert hash(recovered) == hash(key)
 
 
+def test_large_python_identity_fields_roundtrip() -> None:
+    key = ObjectKey(b"chunk", "model", kv_rank=-(1 << 63) - 1, object_group_id=1 << 63)
+    assert key.kv_rank == -(1 << 63) - 1
+    assert key.object_group_id == 1 << 63
+    recovered = pickle.loads(pickle.dumps(key))
+    assert recovered == key
+    assert {key: "cached"}[recovered] == "cached"
+
+
+def test_pickled_identity_with_tags_preserves_matching_fields() -> None:
+    identity = ObjectKeyIdentity(b"chunk", 7, "model", tags={"tenant": "a"})
+    payload = pickle.dumps(identity, protocol=0)
+    assert b"clmcache.v1.distributed.api\nObjectKeyIdentity\n" in payload
+    recovered = pickle.loads(payload)
+    assert recovered == identity
+    assert {identity: "cached"}[recovered] == "cached"
+
+
+class _IdentityWithChunkHashDefault(ObjectKeyIdentity):
+    chunk_hash = b"default"
+
+
+def test_pickled_identity_subclass_restores_instance_chunk_hash() -> None:
+    identity = _IdentityWithChunkHashDefault(b"chunk", 7, "model", tags={"tenant": "a"})
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _IdentityWithChunkHashDefault
+    assert recovered.chunk_hash == b"chunk"
+    assert recovered == identity
+    assert {identity: "cached"}[recovered] == "cached"
+
+
+class _IdentityWithNewChunkHashDefault(ObjectKeyIdentity):
+    def __new__(
+        cls, *args: object, **kwargs: object
+    ) -> "_IdentityWithNewChunkHashDefault":
+        identity = super().__new__(cls)
+        ObjectKeyIdentity.__init__(identity, b"default", 0, "default")
+        return identity
+
+
+def test_pickled_identity_subclass_overrides_chunk_hash_set_by_new() -> None:
+    identity = _IdentityWithNewChunkHashDefault(b"chunk", 7, "model")
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _IdentityWithNewChunkHashDefault
+    assert recovered.chunk_hash == b"chunk"
+    assert recovered == identity
+
+
+@dataclass(frozen=True)
+class _ScopedIdentity(ObjectKeyIdentity):
+    scope: str = ""
+
+
+def test_pickled_identity_subclass_keeps_type_and_state() -> None:
+    identity = _ScopedIdentity(
+        b"chunk", 7, "model", tags={"tenant": "a"}, scope="scope"
+    )
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _ScopedIdentity
+    assert recovered == identity
+    assert {identity: "cached"}[recovered] == "cached"
+    assert isinstance(recovered.tags, FrozenDict)
+    with pytest.raises(TypeError, match="immutable"):
+        recovered.tags["tenant"] = "b"
+
+
+class _IdentityWithDefaultTags(ObjectKeyIdentity):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        object.__setattr__(self, "tags", defaultdict(str, self.tags))
+
+
+def test_pickled_identity_subclass_preserves_default_tag_factory() -> None:
+    identity = _IdentityWithDefaultTags(b"chunk", 7, "model", tags={"tenant": "a"})
+    recovered = pickle.loads(pickle.dumps(identity))
+    assert type(recovered) is _IdentityWithDefaultTags
+    assert isinstance(recovered.tags, defaultdict)
+    assert recovered.tags == {"tenant": "a"}
+    assert recovered.tags.default_factory is str
+
+
 def test_existing_field_validation_is_preserved() -> None:
     with pytest.raises(ValueError, match="object_group_id"):
         ObjectKey(b"chunk", "model", 0, object_group_id=-1)
     with pytest.raises(ValueError, match="cache_salt"):
         ObjectKey(b"chunk", "model", 0, cache_salt="bad/salt")
+
+
+def test_native_identity_rejects_replacing_or_removing_the_backing_key() -> None:
+    native = pytest.importorskip("lmcache.lmcache_rust_core")
+    key = ObjectKey(b"chunk", "model", 7)
+    entries = {key: "value"}
+    backing_key = "_native_key"
+    with pytest.raises(FrozenInstanceError):
+        setattr(key.identity, backing_key, native.ObjectKey(b"other", "model", 7))
+    with pytest.raises(FrozenInstanceError):
+        delattr(key.identity, backing_key)
+    with pytest.raises(FrozenInstanceError):
+        type(key.identity).__init__(
+            key.identity, chunk_hash=b"other", model_name="model", kv_rank=7
+        )
+    assert entries[ObjectKey(b"chunk", "model", 7)] == "value"
+
+
+def test_native_key_round_trips_python_surrogates() -> None:
+    pytest.importorskip("lmcache.lmcache_rust_core")
+    model = "model\ud800"
+    salt = "\udfff\U0001f680"
+    tags = {"tenant\ud801": "\udc00"}
+    key = ObjectKey(b"chunk", model, 7, cache_salt=salt, tags=tags)
+    python_key = ObjectKey(
+        identity=ObjectKeyIdentity(b"chunk", 7, model, 0, salt, tags)
+    )
+    assert key == python_key
+    assert {key: "value"}[python_key] == "value"
+    assert key.model_name == model
+    assert key.cache_salt == salt
+    assert key.identity.tags == tags
 
 
 @pytest.mark.parametrize(

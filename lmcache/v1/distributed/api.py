@@ -2,13 +2,12 @@
 """
 Defines the data structures that will be used by the
 distributed storage manager public functions
-
-Could be implemented by native code in the future
 """
 
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
 
@@ -17,6 +16,18 @@ from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed._object_key_identity import (
+    ObjectKeyIdentity as ObjectKeyIdentity,
+)
+from lmcache.v1.distributed._object_key_identity import (
+    _NativeObjectKeyIdentity,
+)
+from lmcache.v1.distributed._object_key_identity import (
+    require_native_object_keys as require_native_object_keys,
+)
+from lmcache.v1.distributed._object_key_identity import (
+    validate_identity_tags as validate_identity_tags,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -192,13 +203,6 @@ class MemoryTags:
     """Where the bytes reside relative to this host."""
 
 
-def validate_identity_tags(tags: Mapping[str, str]) -> None:
-    """Validate identity tag names and values."""
-    for name, value in tags.items():
-        if not isinstance(name, str) or not name or not isinstance(value, str):
-            raise ValueError("tags require non-empty string names and string values")
-
-
 def get_request_tags(
     request_configs: Mapping[str, object] | None,
 ) -> Mapping[str, str]:
@@ -240,30 +244,6 @@ def _get_object_identity_tags(
     if chunk_size is None:
         return tags
     return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
-
-
-@dataclass(frozen=True)
-class ObjectKeyIdentity:
-    """Matching fields shared by local objects and internal wire messages."""
-
-    chunk_hash: bytes
-    kv_rank: int
-    model_name: str
-    object_group_id: int = 0
-    cache_salt: str = ""
-    tags: Mapping[str, str] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if "@" in self.model_name:
-            raise ValueError("model_name must not contain '@'")
-        if self.object_group_id < 0:
-            raise ValueError("object_group_id must be >= 0")
-        if any(char in self.cache_salt for char in "@/\\\x00"):
-            raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
-        if len(self.cache_salt) > 128:
-            raise ValueError("cache_salt exceeds max length 128")
-        validate_identity_tags(self.tags)
-        object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
@@ -337,7 +317,7 @@ class ObjectKey:
         if identity is None:
             if chunk_hash is None or model_name is None or kv_rank is None:
                 raise TypeError("chunk_hash, model_name and kv_rank are required")
-            identity = ObjectKeyIdentity(
+            identity = _NativeObjectKeyIdentity(
                 chunk_hash=chunk_hash,
                 model_name=model_name,
                 kv_rank=kv_rank,
@@ -353,8 +333,12 @@ class ObjectKey:
             or cache_salt is not None
             or tags is not None
         ):
-            identity = replace(
-                identity,
+            build_identity = (
+                _NativeObjectKeyIdentity
+                if type(identity) is _NativeObjectKeyIdentity
+                else partial(replace, identity)
+            )
+            identity = build_identity(
                 chunk_hash=chunk_hash
                 if chunk_hash is not None
                 else identity.chunk_hash,
@@ -380,10 +364,10 @@ class ObjectKey:
         )
 
     def __hash__(self) -> int:
-        """Hash the identity, computing it at most once per object.
+        """Hash the identity once.
 
         Returns:
-            The hash of ``identity``; ``extra_attributes`` never contributes.
+            The identity hash; ``extra_attributes`` never contributes.
 
         Note:
             The value is kept as a non-field instance attribute, so it stays
