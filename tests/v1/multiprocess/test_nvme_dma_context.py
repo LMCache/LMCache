@@ -317,11 +317,15 @@ def test_a_slot_that_cannot_be_drained_is_reported_and_never_used_again(setup):
     assert setup.backend.calls[calls:] == []
 
 
-def test_slot_streams_another_context_owns_turn_overlap_off(setup):
-    """Two contexts on one stream would check each other's transfers."""
+@pytest.mark.parametrize("owner", ["another context", "the context's stream"])
+def test_a_slot_stream_owned_elsewhere_turns_overlap_off(setup, owner):
+    """A shared stream would mix two owners' transfers."""
     _start_slab()
     first = setup.cache_context()
-    setup.next_handle = 100  # the second context is handed the same handles
+    if owner == "another context":
+        setup.next_handle = 100  # the same handles again
+    else:
+        setup.new_stream = lambda: setup.main  # type: ignore[method-assign]
     second = setup.cache_context()
     _transfer(second, _objects(2), H2D)
     assert setup.ordered == [(0, 2)]
@@ -418,15 +422,6 @@ def test_without_a_slab_the_context_holds_nothing(setup):
     context.allocate_dma_staging.assert_not_called()
     context.create_dma_stream.assert_not_called()
     get_dma_context(context, TransferEngine.NVME_DMA).close()
-
-
-def test_a_slot_stream_that_is_the_contexts_stream_turns_overlap_off(setup):
-    """A stream cuFile knows as ordinary cannot be an aligned one too."""
-    _start_slab()
-    setup.new_stream = lambda: setup.main  # type: ignore[method-assign]
-    context = setup.cache_context()
-    _transfer(context, _objects(2), H2D)
-    assert setup.ordered == [(0, 2)]
 
 
 def test_close_releases_the_slot_streams_then_the_slots(setup):

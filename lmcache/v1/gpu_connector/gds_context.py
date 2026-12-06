@@ -341,15 +341,10 @@ class GDSContext:
             self._submissions.pop(raw_stream, None)
 
     def register_aligned_stream(self, device: object, stream: object) -> None:
-        """Register a stream for transfer_aligned_async; it has one owner.
-
-        Args:
-            device: Device owning the stream.
-            stream: The owner. Registering it again does nothing.
+        """Register stream, its only owner, for transfer_aligned_async.
 
         Raises:
-            ValueError: If the handle is an ordinary stream's or another
-                owner's.
+            ValueError: If the handle is an ordinary or another owner's stream.
         """
         raw_stream = platform_stream.stream_handle(device, stream)
         with self._registry_lock:
@@ -396,20 +391,17 @@ class GDSContext:
         gpu_buffer: torch.Tensor,
         direction: SlabDirection,
     ) -> None:
-        """DMA a chunk in whole pages on the current stream, an aligned one.
+        """DMA a chunk in whole pages on the current, aligned stream.
 
-        A write zeroes the padding first. synchronize_and_check checks the
-        result.
+        A write zeroes the padding first; synchronize_and_check checks it.
 
         Args:
-            memory_obj: The chunk; supports_aligned_transfer must hold.
-            gpu_buffer: Page-aligned registered region of the object's size
-                rounded up to a page.
+            memory_obj: The chunk.
+            gpu_buffer: Registered region of its size rounded up to a page.
             direction: READ fills gpu_buffer, WRITE stores it.
 
         Raises:
-            ValueError: If the stream, the region or the slab space is not
-                aligned.
+            ValueError: If the stream, region or slab space is not aligned.
         """
         device = gpu_buffer.device
         stream = platform_stream.current_stream(device)

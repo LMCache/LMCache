@@ -64,8 +64,7 @@ def _check(err: "CUfileError", op: str) -> None:
 
 
 _STREAM_REGISTER_FLAGS = 0x7
-# The same plus page-aligned inputs (0x8): buffer offset, file offset and
-# size are all multiples of 4 KiB.
+# Plus 0x8: buffer offset, file offset and size are all 4 KiB aligned.
 _ALIGNED_STREAM_REGISTER_FLAGS = 0xF
 
 
