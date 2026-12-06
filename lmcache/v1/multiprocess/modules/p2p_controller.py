@@ -222,6 +222,9 @@ class P2PController(DiscoverableModule):
         self._orch_lock = threading.Lock()
         self._state = _P2PState.UNREGISTERED
         self._adapters: dict[str, _PeerAdapter] = {}
+        # (instance id, registration time) of registrations a newer one at
+        # the same transfer URL replaced; poll thread only.
+        self._superseded: set[tuple[str, float]] = set()
 
         self._instances_url = ""
         self._http_client: httpx.Client | None = None
@@ -641,10 +644,15 @@ class P2PController(DiscoverableModule):
         # leaves its old registration listed until it goes stale; the most
         # recent registration is the process listening there now. Our own
         # URL is skipped too, as it may still list our previous process.
+        # A replaced registration stays ignored until it leaves the listing,
+        # so it is not reconnected (to a dead process) if the newer one
+        # leaves first.
+        self._superseded &= {(i.instance_id, i.registration_time) for i in instances}
         by_url: dict[str, _PeerInstance] = {}
         for inst in instances:
             if (
                 inst.instance_id == self._instance_id
+                or (inst.instance_id, inst.registration_time) in self._superseded
                 or inst.p2p_advertised_url == self._p2p_config.advertise_url
                 or not inst.p2p_advertised_url
                 or not inst.ip
@@ -655,6 +663,7 @@ class P2PController(DiscoverableModule):
             if held is not None:
                 if inst.registration_time <= held.registration_time:
                     inst, held = held, inst
+                self._superseded.add((held.instance_id, held.registration_time))
                 logger.debug(
                     "Ignoring P2P peer %s: its transfer URL %s is held by the "
                     "newer registration %s",
