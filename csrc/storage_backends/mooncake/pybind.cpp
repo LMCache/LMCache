@@ -32,5 +32,8 @@ PYBIND11_MODULE(lmcache_mooncake, m) {
            py::arg("l1_registration") =
                lmcache::connector::L1RegistrationConfig{},
            py::arg("per_op_workers") = py::none())
+      .def_property_readonly(
+          "nof_alignment",
+          &lmcache::connector::MooncakeConnector::nof_alignment)
           LMCACHE_BIND_CONNECTOR_METHODS(lmcache::connector::MooncakeConnector);
 }

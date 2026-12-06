@@ -1680,7 +1680,7 @@ class RecordingNativeConnector(MockNativeConnector):
 
 
 def create_unaligned_memory_obj(
-    logical_size: int = 4000, phy_size: int = 4096, fill: int = 7
+    logical_size: int = 4000, phy_size: int = 4096, fill: int = 7, alignment: int = 1
 ) -> tuple[TensorMemoryObj, torch.Tensor]:
     """Build an arena-backed TensorMemoryObj with alignment padding.
 
@@ -1689,7 +1689,9 @@ def create_unaligned_memory_obj(
     at the start of a ``phy_size``-byte physical slot. Returns the object and
     the backing arena (kept alive and inspected by round-trip tests).
     """
-    arena = torch.full((phy_size,), fill, dtype=torch.uint8)
+    backing = torch.full((phy_size + alignment - 1,), fill, dtype=torch.uint8)
+    offset = -backing.data_ptr() % alignment
+    arena = backing[offset : offset + phy_size]
     raw_data = arena[:logical_size]
     metadata = MemoryObjMetadata(
         shape=torch.Size([logical_size]),
@@ -1724,6 +1726,29 @@ def padded_adapter():
 
 class TestPadBuffersToAlignment:
     """Tests for the pad_buffers_to_alignment mode of submit_store/load."""
+
+    @pytest.mark.parametrize(
+        ("alignment", "expected_bytes"), [(512, 4608), (4096, 8192), (0, 8192)]
+    )
+    def test_store_alignment_rounds_frame_within_slot(
+        self, alignment: int, expected_bytes: int
+    ) -> None:
+        client = RecordingNativeConnector()
+        adapter = NativeConnectorL2Adapter(
+            client,
+            _MEMORY_TAGS,
+            pad_buffers_to_alignment=True,
+            store_alignment=alignment,
+        )
+        try:
+            obj, slot = create_unaligned_memory_obj(4125, 8192, fill=7, alignment=4096)
+            adapter.submit_store_task([create_object_key(1)], [obj])
+            assert client.set_lengths == [expected_bytes]
+            assert torch.all(slot[:4125] == 7)
+            assert not slot[4125:expected_bytes].any()
+            assert torch.all(slot[expected_bytes:] == 7)
+        finally:
+            adapter.close()
 
     def test_padded_view_covers_physical_size_and_is_zero_copy(self):
         """The padded view spans phy_size and shares the logical prefix."""
