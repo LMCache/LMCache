@@ -223,8 +223,8 @@ class StoreMixin:
 
     def _drain_fingerprints_sync(self) -> None:
         """Sync-drain pending fingerprint registrations (the async drainer
-        races at low max_tokens). Must not clear ``_pending_fp_hashes`` —
-        only the async drainer owns that."""
+        races at low max_tokens). Removes only the hashes of jobs drained
+        here, leaving any hashes still queued on a CUDA stream intact."""
         while True:
             try:
                 job = self._fingerprint_queue.get_nowait()
@@ -238,6 +238,9 @@ class StoreMixin:
                 self._emit_fingerprints_registered(rid, n_new)
             except Exception:
                 logger.exception("CB fingerprint registration failed (sync drain)")
+            finally:
+                with self._pending_fp_lock:
+                    self._pending_fp_hashes.difference_update(chunk_hashes)
 
     def _emit_fingerprints_registered(self, rid: str, num_chunks: int) -> None:
         """Publish CB_FINGERPRINTS_REGISTERED for one drained registration job.

@@ -45,6 +45,8 @@ def _make_engine():
     eng._event_bus = MagicMock()
     eng._token_range_matcher = MagicMock()
     eng._token_range_matcher.chunk_size = _CHUNK
+    eng._pending_fp_lock = threading.Lock()
+    eng._pending_fp_hashes = set()
     return eng
 
 
