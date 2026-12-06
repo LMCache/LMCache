@@ -134,7 +134,9 @@ Each kernel group section includes:
 L2 adapter sections are generated for each adapter in
 `storage_manager.l2_adapters`. Fields shown depend on the adapter type:
 
-- **Type** and **Health** — always shown.
+- **Type** and **Health** — always shown. **Health** is the adapter's
+  `is_healthy`; for an adapter whose backend the health monitor probes, it also
+  requires the backend to be healthy (its `state` in `/status`).
 - **Backend** — Nixl adapter backend (e.g., `nixl_rdma`).
 - **Base path** — filesystem adapter storage directory.
 - **Stored objects** — number of cached objects (Mock, Nixl).
