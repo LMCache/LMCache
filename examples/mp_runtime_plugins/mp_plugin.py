@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Example MP runtime plugin for LMCache multiprocess server.
 
-In MP (multiprocess / ZMQ) mode the config passed via
+In MP (multiprocess) mode the config passed via
 ``LMCACHE_RUNTIME_PLUGIN_CONFIG`` is an **aggregated JSON dict**
 containing ``mp_config``, ``storage_manager_config``, and
 ``obs_config`` sections -- NOT a single ``LMCacheEngineConfig``.
