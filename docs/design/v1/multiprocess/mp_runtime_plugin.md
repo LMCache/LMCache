@@ -72,7 +72,7 @@ primitives) and is also reused by the `/config` HTTP endpoint.
 
 ### `RuntimePluginLauncher` (base)
 
-The base launcher (in `lmcache.v1.plugin`) handles:
+The base launcher (in `lmcache.v1.server_common.plugin`) handles:
 
 - Discovering plugin files (`.py` / `.sh`) in configured locations
 - Role-based filtering (skipped when `role=None`)
