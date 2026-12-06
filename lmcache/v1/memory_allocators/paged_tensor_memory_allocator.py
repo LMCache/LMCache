@@ -135,9 +135,10 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
             free_block = self.free_blocks.popleft()
         except IndexError:
             logger.debug(
-                f"Failed to allocate memory for "
-                f"tensor({shapes}, {dtypes}) because "
-                "no free blocks is available"
+                "Failed to allocate memory for "
+                "tensor(%s, %s) because no free blocks is available",
+                shapes,
+                dtypes,
             )
             return None
 
@@ -188,9 +189,10 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
                 free_block = self.free_blocks.popleft()
             except IndexError:
                 logger.debug(
-                    f"Failed to allocate memory for "
-                    f"tensor({shapes}, {dtypes}) because "
-                    "no free blocks is available"
+                    "Failed to allocate memory for "
+                    "tensor(%s, %s) because no free blocks is available",
+                    shapes,
+                    dtypes,
                 )
                 self.batched_free(allocated_blocks, update_stats=False)
                 return None
