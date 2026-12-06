@@ -19,8 +19,10 @@ from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
-RAW_BLOCK_IO_ENGINES = frozenset({"posix", "io_uring"})
+RAW_BLOCK_IO_ENGINES = frozenset({"posix", "io_uring", "libblkio"})
 DEFAULT_IOURING_QUEUE_DEPTH = 256
+# libblkio driver used when ``io_engine='libblkio'`` and none is configured.
+DEFAULT_BLKIO_DRIVER = "io_uring"
 _MAX_FDP_PLACEMENT_ID = 0xFFFF
 
 # FDP placement ID semantics are shared by design across raw-block write paths.
@@ -80,7 +82,7 @@ def normalize_raw_block_io_engine(
 
     Args:
         io_engine: Explicit engine string. Valid values are ``"posix"``,
-            and ``"io_uring"``.
+            ``"io_uring"``, and ``"libblkio"``.
         use_iouring: Legacy boolean knob. Used only when ``io_engine`` is not
             set.
         use_uring: Legacy boolean alias. Used only when ``io_engine`` is not
@@ -128,7 +130,8 @@ class RawBlockIOConfig:
     Attributes:
         device_path: Raw-device path.
         block_align: Block alignment in bytes.
-        io_engine: Normalized engine name (``"posix"`` or ``"io_uring"``).
+        io_engine: Normalized engine name (``"posix"``, ``"io_uring"``, or
+            ``"libblkio"``).
         use_odirect: Whether O_DIRECT I/O is required.
     """
 
@@ -195,6 +198,32 @@ class IoUringBlockIOConfig(RawBlockIOConfig):
                 f"max_data_transfer_size ({self.max_data_transfer_size}) must be "
                 f"a multiple of block_align ({self.block_align})"
             )
+
+
+@dataclass(frozen=True)
+class LibblkioBlockIOConfig(RawBlockIOConfig):
+    """Configuration for the synchronous libblkio engine.
+
+    Requires the Rust raw-block extension built with the ``blkio`` cargo
+    feature.
+
+    Attributes:
+        blkio_driver: libblkio driver name, e.g. ``"io_uring"`` or
+            ``"virtio-blk-vhost-user"``.
+    """
+
+    blkio_driver: str = DEFAULT_BLKIO_DRIVER
+
+    def __post_init__(self) -> None:
+        """Validate the libblkio engine's field-level options."""
+        super().__post_init__()
+        if self.io_engine != "libblkio":
+            raise ValueError(
+                "LibblkioBlockIOConfig: io_engine must be 'libblkio', "
+                f"got {self.io_engine!r}"
+            )
+        if not self.blkio_driver:
+            raise ValueError("LibblkioBlockIOConfig: blkio_driver must not be empty")
 
 
 class RawBlockIO(ABC):
@@ -479,7 +508,17 @@ class _RustRawBlockEngine(RawBlockIO):
             io_engine=self._io_engine_name,
             iouring_queue_depth=self._iouring_queue_depth,
             use_uring_cmd=self._use_uring_cmd,
+            **self._engine_device_kwargs(),
         )
+
+    def _engine_device_kwargs(self) -> dict[str, Any]:
+        """Return engine-specific ``RawBlockDevice`` keyword arguments.
+
+        Engines override this to pass options that only they understand, so
+        the shared constructor call stays compatible with wheels that predate
+        those options.
+        """
+        return {}
 
     def capacity_bytes(self) -> int:
         """Return the usable raw-device size in bytes."""
@@ -661,6 +700,72 @@ class PosixBlockIO(_RustRawBlockEngine):
     def max_batch_size(self) -> int:
         """posix reads one buffer per call, so it never batches."""
         return 1
+
+
+class LibblkioBlockIO(PosixBlockIO):
+    """Synchronous libblkio engine used for ``io_engine='libblkio'``.
+
+    Reuses the posix engine's one-buffer-per-call read/write path; the Rust
+    ``RawBlockDevice`` routes each call through libblkio instead of
+    ``pread``/``pwrite``. Calls on one device are serialized by the Rust layer
+    because libblkio queues are not thread-safe.
+    """
+
+    def __init__(
+        self,
+        device_path: str,
+        *,
+        use_odirect: bool,
+        block_align: int,
+        blkio_driver: str = DEFAULT_BLKIO_DRIVER,
+    ) -> None:
+        """Initialize the libblkio engine.
+
+        Args:
+            device_path: Raw-device path.
+            use_odirect: Whether O_DIRECT I/O is required.
+            block_align: Block alignment in bytes.
+            blkio_driver: libblkio driver name.
+        """
+        super().__init__(
+            device_path,
+            use_odirect=use_odirect,
+            use_uring_cmd=False,
+            io_engine="libblkio",
+            iouring_queue_depth=DEFAULT_IOURING_QUEUE_DEPTH,
+            block_align=block_align,
+            max_data_transfer_size=0,
+        )
+        self._blkio_driver = blkio_driver
+
+    @classmethod
+    def from_config(cls, cfg: RawBlockIOConfig) -> "LibblkioBlockIO":
+        """Build a libblkio engine from its normalized config object.
+
+        Args:
+            cfg: Engine config; must be a ``LibblkioBlockIOConfig``.
+
+        Returns:
+            A ``LibblkioBlockIO`` configured from ``cfg``.
+
+        Raises:
+            ValueError: If ``cfg`` is not a ``LibblkioBlockIOConfig``.
+        """
+        if not isinstance(cfg, LibblkioBlockIOConfig):
+            raise ValueError(
+                f"LibblkioBlockIO requires LibblkioBlockIOConfig, got "
+                f"{type(cfg).__name__}"
+            )
+        return cls(
+            device_path=cfg.device_path,
+            use_odirect=cfg.use_odirect,
+            block_align=cfg.block_align,
+            blkio_driver=cfg.blkio_driver,
+        )
+
+    def _engine_device_kwargs(self) -> dict[str, Any]:
+        """Pass the configured libblkio driver to ``RawBlockDevice``."""
+        return {"blkio_driver": self._blkio_driver}
 
 
 class IoUringBlockIO(_RustRawBlockEngine):
@@ -1183,14 +1288,17 @@ def make_raw_block_io(cfg: RawBlockIOConfig) -> RawBlockIO:
             parameters.
 
     Returns:
-        A ``PosixBlockIO`` for a ``PosixBlockIOConfig`` or an
-        ``IoUringBlockIO`` for an ``IoUringBlockIOConfig``.
+        A ``PosixBlockIO`` for a ``PosixBlockIOConfig``, a ``LibblkioBlockIO``
+        for a ``LibblkioBlockIOConfig``, or an ``IoUringBlockIO`` for an
+        ``IoUringBlockIOConfig``.
 
     Raises:
         ValueError: If ``cfg`` does not describe a supported engine.
     """
     if isinstance(cfg, PosixBlockIOConfig):
         return PosixBlockIO.from_config(cfg)
+    if isinstance(cfg, LibblkioBlockIOConfig):
+        return LibblkioBlockIO.from_config(cfg)
     if isinstance(cfg, IoUringBlockIOConfig):
         return IoUringBlockIO.from_config(cfg)
     raise ValueError(f"Unsupported raw-block io engine config: {type(cfg).__name__}")
