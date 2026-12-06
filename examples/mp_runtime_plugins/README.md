@@ -87,6 +87,6 @@ You should see plugin output in the server logs:
 
 ```
 [mp_plugin] Started
-[mp_plugin] config: {"mp_config": {"transport": "zmq", "host": "localhost", "port": 5555, "chunk_size": 256, ...}, ...}
+[mp_plugin] config: {"mp_config": {"transport": "grpc", "host": "localhost", "port": 5555, "chunk_size": 256, ...}, ...}
 [mp_plugin] heartbeat #0
 ```
