@@ -10,7 +10,7 @@ the fields. Sharing the encoding keeps the sections agreeing on it.
 from typing import cast
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ObjectKey, identity_wire_tags
 from lmcache.v1.distributed.key_codec import decode_tags, encode_tags
 
 EncodedKey = tuple[bytes, str, int, int, str] | tuple[bytes, str, int, int, str, str]
@@ -28,7 +28,7 @@ def encode_key(key: ObjectKey) -> EncodedKey:
         key.object_group_id,
         key.cache_salt,
     )
-    token = encode_tags(key.identity.tags)
+    token = encode_tags(identity_wire_tags(key.identity))
     return (*fields, token) if token else fields
 
 

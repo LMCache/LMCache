@@ -19,6 +19,7 @@ message ObjectKeyIdentity {
   int64 object_group_id = 4;
   string cache_salt = 5;
   map<string, string> tags = 6;
+  string engine_dtype = 7;
 }
 
 // Cache key used by engine and CacheBlend RPCs.
@@ -37,6 +38,7 @@ message IpcCacheServerKey {
   reserved "num_kv_readers";
   // Client-computed chunk hashes of [0, end), sent instead of token_bytes.
   bytes chunk_hashes = 11;
+  string engine_dtype = 12;
 }
 
 // Store / Retrieve and CacheBlend retrieve share this reply shape.

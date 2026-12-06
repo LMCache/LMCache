@@ -29,6 +29,7 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
     ObjectKeyIdentity,
+    identity_wire_tags,
     ipc_key_to_object_keys,
 )
 
@@ -199,7 +200,7 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
             key.identity.model_name,
             ObjectKey.WorldSizeFromKVRank(key.identity.kv_rank),
             key.identity.cache_salt,
-            tuple(key.identity.tags.items()),
+            tuple(identity_wire_tags(key.identity).items()),
         )
         for key in keys
     }
@@ -219,4 +220,41 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
         cache_salt=cache_salt,
         tags=dict(tags),
         chunk_hashes=list(dict.fromkeys(key.chunk_hash for key in keys)),
+    )
+
+
+def _lookup_ipc_key(
+    model_name: str,
+    world_size: int,
+    token_ids: list[int],
+    cache_salt: str,
+    *,
+    tags: Mapping[str, str] | None = None,
+) -> IPCCacheServerKey:
+    """Build the lookup-side IPC key (no ``worker_id``, so every rank).
+
+    Raises:
+        ValueError: A key field (e.g. ``cache_salt``) is invalid.
+    """
+    identity = ObjectKeyIdentity(
+        chunk_hash=b"",
+        kv_rank=0,
+        model_name=model_name,
+        cache_salt=cache_salt,
+        tags=tags or {},
+    )
+    matching_tags = identity_wire_tags(identity)
+    return IPCCacheServerKey.from_token_ids(
+        model_name=model_name,
+        world_size=world_size,
+        worker_id=None,
+        token_ids=token_ids,
+        start=0,
+        end=len(token_ids),
+        request_id="",
+        cache_salt=cache_salt,
+        engine_dtype=identity.engine_dtype,
+        request_configs={
+            f"lmcache.tag.{name}": value for name, value in matching_tags.items()
+        },
     )
