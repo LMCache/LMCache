@@ -131,19 +131,18 @@ class Backend(FileGDSBackend):
             "cuFileBufDeregister",
         )
 
-    def register_stream(self, raw_stream: int) -> None:
-        """Use cuFile's FIXED_* flags (0x7) for per-submission IO parameters."""
-        self._register_stream(raw_stream, _STREAM_REGISTER_FLAGS)
-
     def supports_aligned_streams(self) -> bool:
         """cuFile takes the page-aligned stream flag."""
         return True
 
     def register_aligned_stream(self, raw_stream: int) -> None:
         """Register with the FIXED_* flags and page-aligned inputs (0xF)."""
-        self._register_stream(raw_stream, _ALIGNED_STREAM_REGISTER_FLAGS)
+        self.register_stream(raw_stream, _ALIGNED_STREAM_REGISTER_FLAGS)
 
-    def _register_stream(self, raw_stream: int, flags: int) -> None:
+    def register_stream(
+        self, raw_stream: int, flags: int = _STREAM_REGISTER_FLAGS
+    ) -> None:
+        """Use cuFile's FIXED_* flags (0x7) for per-submission IO parameters."""
         # Third Party
         from cufile.bindings import libcufile
 

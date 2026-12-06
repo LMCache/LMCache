@@ -167,61 +167,33 @@ today, so that body can become
 
 ## NVMe DMA: overlapped aligned I/O
 
-The design, the scheduling and the measurements are Dongjoo Seo's
-(DongDongJu), from [#5701](https://github.com/LMCache/LMCache/pull/5701);
-this is that change on the `DMAContext` interface.
+The design and the measurements are Dongjoo Seo's (DongDongJu), from
+[#5701](https://github.com/LMCache/LMCache/pull/5701); this is that change
+on the `DMAContext` interface, in `NvmeDmaContext`.
 
-```python
-# nvme_dma.py
-class NvmeDmaContext(DMAContext):
-    def __init__(self, engine, cache_context):
-        # Nothing without a live GDS slab. Otherwise:
-        slots = cache_context.allocate_dma_staging(max_batch_size, 64 KiB)
-        for slot in range(max_batch_size):          # on the context's stream
-            register_gds_gpu_buffer(slots.slot_buffer(slot))
-        self._staging = slots                       # every step stages here
-        # io_concurrency > 0: that many private slot streams, aligned for cuFile
-        streams = [cache_context.create_dma_stream() for _ in range(n)]
-        slab.register_aligned_stream(device, stream)
-
-    def maybe_execute_bulky_transfer(self, run):
-        steps = run_staged_loop(..., batch_size=1, run_step=steps.append)
-        if not eligible(steps): return False        # before any I/O
-        overlap(steps); return True
-```
-
-- **Slots.** `SlotStaging` starts every object group of every slot on a
-  64 KiB address, so each object's region is page aligned; the cache
-  context's own staging is no longer registered with GDS. Each slot is
-  registered with GDS as a buffer of its own, so no registered region spans
-  two slots and two slot streams never transfer into one region. Cost on a
-  server with a GDS L1: one more buffer of `max_batch_size` chunks per cache
-  context, plus under 64 KiB of padding per object group and slot.
-- **Slot streams.** On CUDA `create_dma_stream` creates a stream only the
-  DMA uses; `torch.cuda.Stream` comes from a per-device pool and can be
-  another context's. A slab's aligned stream has one owner: a handle another
-  stream object registered is refused, and overlap stays off for that
-  context. Otherwise one context would check and consume the other's
-  transfers in `synchronize_and_check`.
-- **Eligible run.** Every object is a `GDSMemoryObject` of one slab with
-  `io_concurrency > 0`, its size is its staging region's, and its slab space
-  is whole aligned pages. A retrieve also needs host block ids with no block
-  written twice, since scatters on different streams run in any order.
-- **Overlap.** Chunk i goes to slot stream i % n. The slot streams first
-  wait on the cache context's stream. A read is drained and its byte count
-  checked (`synchronize_and_check`) before its scatter is launched on its
-  slot stream, and the scatter is waited for before the slot is reused; a
-  write is gathered, padded with zeros to a page, written, and checked when
-  its slot is needed again or at the end. Nothing is in flight when the run
-  returns, so the cache context's stream needs no wait.
-- **Failure.** On any error the context drains every slot stream still in
-  use. A short transfer raises `GdsIOError` (the stream drained). If a slot
-  stream cannot be drained, its DMA may still run: the context raises
-  `UnconfirmedDMAError` and abandons its slots (later runs decline,
-  `run_step` raises, `close` neither deregisters nor frees them). On that
-  error `retrieve` releases no read lock and raises, so the engine gets the
-  error instead of the completion event. A stream registration
-  that fails part-way is undone before the error is raised.
+- **Slots.** The context allocates its own `SlotStaging`
+  (`allocate_dma_staging`, 64 KiB alignment) and registers each slot with
+  GDS as a buffer of its own, so no registered region spans two slots. The
+  cache context's staging is no longer registered. Cost: one more buffer of
+  `max_batch_size` chunks per cache context on a server with a GDS L1.
+- **Slot streams.** With `io_concurrency > 0` the context opens that many
+  streams (`create_dma_stream`) and registers them as aligned. On CUDA each
+  is private, not from torch's pool, and a slab's aligned stream has one
+  owner: a second owner would consume the first one's results in
+  `synchronize_and_check`. A stream the slab refuses turns overlap off.
+- **Eligible run.** One `GDSMemoryObject` per chunk, all of one slab with
+  `io_concurrency > 0`, each the size of its staging region with whole
+  aligned pages of slab space. A retrieve also needs host block ids with no
+  block written twice. Any other run is staged in order.
+- **Overlap.** Chunk i goes to slot stream i % n, after the cache context's
+  stream. A read is checked (`synchronize_and_check`), then scattered and
+  waited for before its slot is reused. A write is gathered, zero-padded to
+  a page, written, and checked. Nothing is in flight when the run returns.
+- **Failure.** A short transfer raises `GdsIOError` after every slot stream
+  drained. If one cannot be drained, the context raises
+  `UnconfirmedDMAError` and never uses or frees its slots again; `retrieve`
+  then keeps the read locks and raises, so the engine gets no completion
+  event.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.

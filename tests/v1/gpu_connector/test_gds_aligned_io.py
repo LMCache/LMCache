@@ -86,13 +86,7 @@ def test_io_concurrency_needs_aligned_streams_and_direct_io(
     context = _context(FakeBackend(aligned), direct_io=direct_io)
     assert context.io_concurrency == expected
     context.close()
-
-
-def test_io_concurrency_is_off_by_default(streams, backend):
-    context = GDSContext(backend)
-    context.initialize(GdsL1Config("fake://slab", 1 << 26))
-    assert context.io_concurrency == 0
-    context.close()
+    assert GdsL1Config("fake://slab", 1 << 26).io_concurrency == 0
 
 
 @pytest.mark.parametrize("value", [-1, 5, True, 1.0])
@@ -164,7 +158,13 @@ def test_an_aligned_transfer_splits_at_registered_regions(context, backend, stre
 
 @pytest.mark.parametrize(
     "case",
-    ["unaligned buffer", "unaligned slab offset", "small reservation", "wrong size"],
+    [
+        "unaligned buffer",
+        "unaligned slab offset",
+        "small reservation",
+        "wrong size",
+        "ordinary stream",
+    ],
 )
 def test_an_aligned_transfer_rejects_what_it_cannot_move_whole(context, streams, case):
     buffer = _aligned_buffer(4 * PAGE)
@@ -178,21 +178,14 @@ def test_an_aligned_transfer_rejects_what_it_cannot_move_whole(context, streams,
         obj = _object(512, PAGE + 1)
     elif case == "small reservation":
         obj = _object(0, PAGE + 1, physical=PAGE + 1)
-    else:
+    elif case == "wrong size":
         region = buffer[: 3 * PAGE]
+    else:
+        _on_stream(streams, 1)
     slab_side = case in ("unaligned slab offset", "small reservation")
     assert context.supports_aligned_transfer(obj) is not slab_side
     with pytest.raises(ValueError):
         context.transfer_aligned_async(obj, region, SlabDirection.READ)
-
-
-def test_an_aligned_transfer_needs_an_aligned_stream(context, streams):
-    buffer = _aligned_buffer(2 * PAGE)
-    context.register_gpu_buffer(buffer)
-    with pytest.raises(ValueError, match="aligned stream"):
-        context.transfer_aligned_async(
-            _object(0, PAGE), buffer[:PAGE], SlabDirection.READ
-        )
 
 
 def test_a_short_transfer_is_reported_after_the_stream_drains(

@@ -259,27 +259,20 @@ class NvmeDmaContext(DMAContext):
         slots: SlotStaging,
     ) -> GDSContext | None:
         """Return the one slab of the steps' objects if the run can overlap."""
-        if not steps:
+        objs = [obj for step in steps for obj in step.memory_objs]
+        if len(objs) != len(steps) or not steps:
             return None
-        slab: GDSContext | None = None
-        owner: int | None = None
+        if not all(isinstance(obj, GDSMemoryObject) for obj in objs):
+            return None
+        owners = {obj.get_l1_manager() for obj in objs}
+        slab = get_l1_gds_context(owners.pop())
+        if owners or slab not in self._aligned_slabs:
+            return None
         view = _OneSlot(slots, 0)
-        for step in steps:
-            if len(step.memory_objs) != 1:
-                return None
-            obj = step.memory_objs[0]
-            if not isinstance(obj, GDSMemoryObject):
-                return None
-            if slab is None:
-                owner = obj.get_l1_manager()
-                slab = get_l1_gds_context(owner)
-                if slab not in self._aligned_slabs:
-                    return None
-            elif obj.get_l1_manager() != owner:
-                return None
+        for step, obj in zip(steps, objs, strict=True):
             (region,) = step.staging_regions(view)
             if obj.get_size() != region.numel() or not slab.supports_aligned_transfer(
-                obj
+                cast(GDSMemoryObject, obj)
             ):
                 return None
         if transfer.direction == lmcache_native.TransferDirection.H2D:
