@@ -11,10 +11,6 @@ import socket
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.errors import (
-    MPRequestError,
-    MPServerUnavailableError,
-)
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     ENV_MP_TRANSFER_MODE,
@@ -27,6 +23,7 @@ from lmcache.v1.multiprocess.modules import management
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.transfer_mode import MPTransferMode
+from lmcache.v1.transport.errors import MPRequestError, MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 from tests.v1.multiprocess.transport_test_utils import (
