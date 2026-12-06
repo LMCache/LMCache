@@ -458,10 +458,11 @@ class NixlTransferChannelContext(TransferChannelContext):
 
         self.agent_name = str(uuid.uuid4())
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
-        # Transfers resolve the remote agent's metadata on every submit, from
-        # the prefetch and store threads, while the handshake can add a remote
-        # agent at any time. The agent runs without internal locking, so this
-        # lock serializes those calls.
+        # Transfers resolve the remote agent's metadata and the local
+        # registrations on every submit, from the prefetch and store threads,
+        # while the handshake can add a remote agent and a caller can register
+        # a region at any time. The agent runs without internal locking, so
+        # this lock serializes those calls.
         self.remote_md_lock = threading.Lock()
 
         # Local regions by id. L1 is registered first and is the only one
@@ -546,7 +547,8 @@ class NixlTransferChannelContext(TransferChannelContext):
             )
         mem_type, dev_id = ("cpu", 0) if device_id is None else ("VRAM", device_id)
         reg_descs = self.agent.get_reg_descs([(ptr, size, dev_id, "")], mem_type)
-        self.agent.register_memory(reg_descs)
+        with self.remote_md_lock:
+            self.agent.register_memory(reg_descs)
         region = next(self._region_ids)
         self._region_sizes[region] = size
         self._reg_descs[region] = reg_descs
@@ -566,7 +568,8 @@ class NixlTransferChannelContext(TransferChannelContext):
             raise KeyError(region)
         del self._region_sizes[region]
         del self._region_bases[region]
-        self.agent.deregister_memory(self._reg_descs.pop(region))
+        with self.remote_md_lock:
+            self.agent.deregister_memory(self._reg_descs.pop(region))
 
     def get_local_xfer_descs(
         self, region: int, addresses: list[TransferChannelAddress]
