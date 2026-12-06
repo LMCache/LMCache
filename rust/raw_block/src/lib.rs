@@ -15,11 +15,15 @@
 //!   submission/completion loop. All alignment checks are performed before
 //!   enqueuing; violations result in an immediate Python `ValueError`.
 
+pub mod checkpoint;
+mod key_codec;
+mod object_store;
+
 use pyo3::exceptions::{
     PyDeprecationWarning, PyMemoryError, PyOSError, PyRuntimeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyByteArray, PyBytes};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
@@ -2485,6 +2489,40 @@ impl RawBlockDevice {
         })
     }
 
+    fn checkpoint_layout(
+        &self,
+        metadata_bytes: u64,
+        magic: &[u8],
+        version: u32,
+        max_transfer_bytes: Option<usize>,
+    ) -> PyResult<(checkpoint::CheckpointLayout, usize)> {
+        if metadata_bytes > self.size {
+            return Err(PyValueError::new_err(
+                "checkpoint region exceeds device size",
+            ));
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("device is closed"));
+        }
+        let magic = magic
+            .try_into()
+            .map_err(|_| PyValueError::new_err("checkpoint magic must be eight bytes"))?;
+        let layout =
+            checkpoint::CheckpointLayout::new(metadata_bytes, self.alignment, magic, version)?;
+        let chunk_len = max_transfer_bytes.unwrap_or(if self.use_uring_cmd {
+            // The namespace's transfer limit is not cached by RawBlockDevice.
+            self.alignment
+        } else {
+            1024 * 1024
+        });
+        if chunk_len == 0 || !chunk_len.is_multiple_of(self.alignment) {
+            return Err(PyValueError::new_err(
+                "max_transfer_bytes must be a positive multiple of device alignment",
+            ));
+        }
+        Ok((layout, chunk_len))
+    }
+
     /// Build NVMe command data for io_uring_cmd operations.
     /// Returns None if use_uring_cmd is disabled.
     fn _build_nvme_cmd_data(&self, dtype: u8, dspec: u16) -> PyResult<Option<NvmeCmdData>> {
@@ -2540,6 +2578,102 @@ impl RawBlockDevice {
             io_engine,
             iouring_queue_depth,
         )
+    }
+
+    /// Read the latest CRC-valid mirrored checkpoint using this device's I/O engine.
+    #[pyo3(signature = (metadata_bytes, magic, version, max_read_bytes = None))]
+    fn read_checkpoint<'py>(
+        &self,
+        py: Python<'py>,
+        metadata_bytes: u64,
+        magic: &[u8],
+        version: u32,
+        max_read_bytes: Option<usize>,
+    ) -> PyResult<Option<(u64, Bound<'py, PyBytes>)>> {
+        let (layout, chunk_len) =
+            self.checkpoint_layout(metadata_bytes, magic, version, max_read_bytes)?;
+        let checkpoint = layout.read_latest(|mut offset, output| {
+            for chunk in output.chunks_mut(chunk_len) {
+                let result = (|| -> PyResult<()> {
+                    let buf = PyByteArray::new_with(py, chunk.len(), |data| {
+                        data.fill(0);
+                        Ok(())
+                    })?;
+                    if self.use_iouring {
+                        let batch = self.batched_read(
+                            py,
+                            vec![offset],
+                            vec![buf.clone().into_any()],
+                            vec![chunk.len()],
+                        )?;
+                        let (success, _) = self.wait_iouring_exceptions(py, batch)?;
+                        if success.as_slice() != [true] {
+                            return Err(PyOSError::new_err("checkpoint read failed"));
+                        }
+                    } else {
+                        self.pread_into(py, offset, buf.as_any(), chunk.len(), None)?;
+                    }
+                    // The local bytearray is not exposed to Python callers and
+                    // all operations using it have completed.
+                    chunk.copy_from_slice(unsafe { buf.as_bytes() });
+                    Ok(())
+                })();
+                result.map_err(io::Error::other)?;
+                offset += chunk.len() as u64;
+            }
+            Ok(())
+        })?;
+        Ok(checkpoint.map(|c| (c.sequence, PyBytes::new(py, &c.payload))))
+    }
+
+    /// Write one mirrored checkpoint copy, publishing its header after the payload.
+    #[pyo3(signature = (metadata_bytes, magic, version, sequence, payload,
+                        placement_id = None, max_write_bytes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn write_checkpoint(
+        &self,
+        py: Python<'_>,
+        metadata_bytes: u64,
+        magic: &[u8],
+        version: u32,
+        sequence: u64,
+        payload: &[u8],
+        placement_id: Option<i32>,
+        max_write_bytes: Option<usize>,
+    ) -> PyResult<()> {
+        let (layout, chunk_len) =
+            self.checkpoint_layout(metadata_bytes, magic, version, max_write_bytes)?;
+        layout.write(sequence, payload, |mut offset, input| {
+            for chunk in input.chunks(chunk_len) {
+                let result = (|| -> PyResult<()> {
+                    let buf = PyBytes::new(py, chunk);
+                    if self.use_iouring {
+                        let batch = self.batched_write(
+                            py,
+                            vec![offset],
+                            vec![buf.into_any()],
+                            vec![chunk.len()],
+                            placement_id.map(|id| vec![Some(id)]),
+                            None,
+                        )?;
+                        let (success, errors) = self.wait_iouring_exceptions(py, batch)?;
+                        if success.as_slice() != [true] {
+                            return Err(errors.into_iter().next().map_or_else(
+                                || PyOSError::new_err("checkpoint write failed"),
+                                |(_, err)| err,
+                            ));
+                        }
+                    } else {
+                        self.pwrite_from_buffer(py, offset, buf.as_any(), None, None)?;
+                    }
+                    Ok(())
+                })();
+                result.map_err(io::Error::other)?;
+                offset += chunk.len() as u64;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     // Expose cached size to Python.
@@ -4015,6 +4149,7 @@ fn lmcache_rust_raw_block_io(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()
         py.get_type::<NvmeUnrecoveredReadError>(),
     )?;
     m.add_class::<RawBlockDevice>()?;
+    m.add_class::<object_store::RawBlockConnector>()?;
     Ok(())
 }
 
