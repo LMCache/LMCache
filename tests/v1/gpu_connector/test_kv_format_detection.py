@@ -99,6 +99,34 @@ def test_vllm_blocks_first_fused_hnd():
     assert fmt_hnd == F.NL_X_NB_NH_BS_CS
 
 
+def test_vllm_cpu_kt_v_packing():
+    """vLLM CPU attention: same shape as the fused HND cache, told apart only
+    by the declared head_packing; the tensor is kept raw."""
+    raw = [_t(NB, NH, BS, 2 * HS) for _ in range(NL)]
+    fmt, out = detect_format(
+        raw, EngineType.VLLM, {"kv_layout": "HND", "head_packing": "kt_v"}
+    )
+    assert fmt == F.NL_X_NB_NH_KT_V
+    assert out[0].data_ptr() == raw[0].data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("kv", "kv_layout"),
+    [
+        ([_t(NB, BS, NH, 2 * HS) for _ in range(NL)], "NHD"),
+        ([_t(2, NB, NH, BS, HS) for _ in range(NL)], "HND"),
+    ],
+    ids=["fused_nhd", "flash_attn_hnd"],
+)
+def test_vllm_kt_v_packing_on_other_layout_raises(kv, kv_layout):
+    """A declared packing that does not fit the cache must fail, not be
+    copied as [K | V] rows."""
+    with pytest.raises(ValueError, match="kt_v"):
+        detect_format(
+            kv, EngineType.VLLM, {"kv_layout": kv_layout, "head_packing": "kt_v"}
+        )
+
+
 def test_sglang_unified_components_keep_explicit_block_geometry() -> None:
     kv = [_t(NB, BS, NH, HS) for _ in range(2 * NL)]
 

@@ -32,6 +32,10 @@ BlockLayout resolve_layout(PageBufferShapeDesc d, EngineKVFormat format) {
   const auto facts = format_facts(format);
   TORCH_CHECK(format != EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS,
               "Variable-width plane tuples require tensor-form transfer");
+  // Its facts match NL_X_NB_NH_BS_CS, but K is stored transposed: copying it
+  // as [K | V] rows would misread it. Only the CPU torch path converts it.
+  TORCH_CHECK(format != EngineKVFormat::NL_X_NB_NH_KT_V,
+              "K-transposed KV (vLLM CPU) requires the CPU torch transfer");
   const int expected_kv = (facts.is_mla || facts.is_fused_packed ||
                            format == EngineKVFormat::NL_X_NB_BS_NH_HS)
                               ? 1

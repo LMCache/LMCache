@@ -25,7 +25,10 @@ import torch
 
 # First Party
 from lmcache.v1.common.custom_types import EngineType
-from lmcache.v1.common.group_view import engine_group_layer_indices
+from lmcache.v1.common.group_view import (
+    engine_group_layer_indices,
+    non_attention_layer_indices,
+)
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import (
@@ -110,6 +113,7 @@ class CPUCacheContext(BaseCacheContext):
             engine_group_layer_indices(engine_group_infos),
             engine_type,
             layout_hints,
+            non_attention_layers=non_attention_layer_indices(engine_group_infos),
         )
         kv_caches_list: list[torch.Tensor] = list(kv_caches_normalized)
         num_layers_val = len(engine_kv_formats)

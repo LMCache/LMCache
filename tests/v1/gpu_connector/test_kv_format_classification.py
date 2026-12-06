@@ -49,6 +49,7 @@ EXPECTED = {
     F.NL_X_NB_BS_NH_TWO_HS: (False, False, True, False, False),
     F.NL_X_NB_NH_BS_CS: (False, False, True, False, False),
     F.NL_X_NB_BS_NH_CS: (False, False, True, False, False),
+    F.NL_X_NB_NH_KT_V: (False, False, True, False, False),
     F.NL_X_NB_BS_HS: (False, False, True, True, False),
     F.NL_X_NB_BSV_BSS: (False, False, True, True, False),
     F.NL_X_NP_X_NB_BS_ONE_HS: (False, False, True, True, True),
@@ -69,6 +70,7 @@ EXPECTED_SPEC_FACTS = {
     F.NL_X_NB_BS_NH_TWO_HS: (False, True, False, False),
     F.NL_X_NB_NH_BS_CS: (True, True, False, False),
     F.NL_X_NB_BS_NH_CS: (False, True, False, False),
+    F.NL_X_NB_NH_KT_V: (True, True, False, False),
     F.NL_X_NB_BS_HS: (False, False, False, False),
     F.NL_X_NB_BSV_BSS: (False, False, False, False),
     F.NL_X_TWO_X_NB_BS_NH_HS: (False, False, False, False),
@@ -156,6 +158,12 @@ def test_blocked_scale_is_distinct_from_regular_mla() -> None:
     """Keep blocked-scale physical encoding distinct from ordinary MLA."""
     assert get_spec_class(F.NL_X_NB_BS_HS).requires_blocked_scale_repacking is False
     assert get_spec_class(F.NL_X_NB_BSV_BSS).requires_blocked_scale_repacking is True
+
+
+def test_k_transposed_is_distinct_from_fused_kv() -> None:
+    """Keep vLLM CPU's K-transposed packing distinct from [K | V] rows."""
+    assert get_spec_class(F.NL_X_NB_NH_BS_CS).is_k_transposed is False
+    assert get_spec_class(F.NL_X_NB_NH_KT_V).is_k_transposed is True
 
 
 def _all_formats():

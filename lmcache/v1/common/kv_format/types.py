@@ -25,6 +25,9 @@ DiscoverableKVCache = Union[torch.Tensor, list["DiscoverableKVCache"]]
 KVLayoutName = Literal["NHD", "HND", "BLHNC", "BLNHC"]
 KV_LAYOUT_NAMES: tuple[str, ...] = get_args(KVLayoutName)
 
+KVHeadPacking = Literal["kt_v"]
+KV_HEAD_PACKINGS: tuple[str, ...] = get_args(KVHeadPacking)
+
 
 class LayoutHints(TypedDict, total=False):
     """Hints passed from a serving engine to LMCache during KV cache
@@ -45,9 +48,17 @@ class LayoutHints(TypedDict, total=False):
         tokens_per_block: Tokens per paged block. Used by TRT-LLM to reshape
             its pool tensor.
         head_dim: Per-head dimension. Used by TRT-LLM (same).
+        head_packing: How a fused-K/V cache lays out each (block, head)
+            region, when it is not ``block_size`` rows of ``[K | V]``. The
+            shape can't show this, so the engine must declare it. Absent
+            means ``[K | V]`` rows.
+            ``"kt_v"`` -- K transposed (``[head_size, block_size]``), then V
+            (``[block_size, head_size]``): vLLM's CPU attention kernels
+            (ISA ``vec`` / ``vec16``).
     """
 
     kv_layout: KVLayoutName
     num_kv_heads: int
     tokens_per_block: int
     head_dim: int
+    head_packing: KVHeadPacking

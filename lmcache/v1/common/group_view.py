@@ -179,6 +179,27 @@ def engine_group_layer_indices(
     return [sorted(indices) for indices in per_group]
 
 
+def non_attention_layer_indices(groups: Sequence[EngineGroupInfo]) -> set[int]:
+    """Return the layers whose pages hold no attention KV.
+
+    These are recurrent state (Mamba/GDN) and connector-private extra pools
+    (e.g. the CacheBlend fused-aux pool). Attention-only layout hints such as
+    ``head_packing`` must not be applied to them.
+
+    Args:
+        groups: The LMCache KV groups, in protocol order.
+
+    Returns:
+        The registered tensor indices of those layers; empty for none.
+    """
+    return {
+        idx
+        for group in groups
+        if group.recurrent_state or group.extra_object_group_tag > 0
+        for idx in group.layer_indices
+    }
+
+
 def expand_engine_block_ids(
     groups: Sequence[EngineGroupInfo],
     engine_side_block_ids: Sequence[Sequence[int]] | Sequence[int],

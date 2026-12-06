@@ -416,6 +416,33 @@ def cb_aux_pool_entries(kv_caches) -> "list[tuple[str, int]]":
     return entries
 
 
+def non_attention_layer_names(
+    kv_cache_config: Any, kv_caches: Mapping[str, Any]
+) -> set[str]:
+    """Return the registered layers whose KV is not attention KV.
+
+    These are Mamba / linear-attention state, scratch groups (never
+    transferred) and CacheBlend aux pools. Attention-only layout facts, such
+    as vLLM CPU's ``head_packing``, must not be read from or applied to them.
+
+    Args:
+        kv_cache_config: vLLM ``KVCacheConfig``, or ``None`` (one attention
+            group).
+        kv_caches: Registered KV tensors keyed by layer name.
+
+    Returns:
+        The names of those layers; empty for attention-only models.
+    """
+    names = {name for name, _ in cb_aux_pool_entries(kv_caches)}
+    groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+    for group in groups:
+        scratch = is_scratch_group(group)
+        for name, spec in group_layer_specs(group).items():
+            if scratch or _is_mamba_spec(spec):
+                names.add(name)
+    return names
+
+
 def _resolve_per_layer_recurrent(
     vllm_groups: Sequence[Any],
     layer_to_idx: Mapping[str, int],
@@ -604,6 +631,10 @@ def create_engine_group_infos_from_vllm(
         layer_index_groups,
         EngineType.VLLM,
         layout_hints,
+        non_attention_layers={
+            layer_to_idx[name]
+            for name in non_attention_layer_names(kv_cache_config, kv_caches)
+        },
     )
     num_layers = len(engine_kv_formats)
     # Layers absent from every engine group's ``layer_names`` are cross-layer
