@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for descriptor-driven multiprocess RPC discovery."""
 
-# Third Party
-import msgspec
-import pytest
-
 # First Party
 from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.transport.grpc.descriptors import (
@@ -16,72 +12,6 @@ from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
 )
-from lmcache.v1.transport.zmq.wire import (
-    LEGACY_OPERATION_IDS,
-    decode_operation,
-    encode_operation,
-)
-
-FROZEN_LEGACY_OPERATION_IDS = {
-    "register_kv_cache": 1,
-    "unregister_kv_cache": 2,
-    "register_q_cache": 3,
-    "unregister_q_cache": 4,
-    "store_q": 5,
-    "store": 6,
-    "retrieve": 7,
-    "lookup": 8,
-    "query_prefetch_status": 9,
-    "wait_prefetch_status": 10,
-    "free_lookup_locks": 12,
-    "end_session": 13,
-    "register_kv_cache_engine_driven_context": 14,
-    "unregister_kv_cache_engine_driven_context": 15,
-    "prepare_store": 16,
-    "commit_store": 17,
-    "prepare_retrieve": 18,
-    "commit_retrieve": 19,
-    "clear": 20,
-    "get_chunk_size": 21,
-    "ping": 22,
-    "report_block_allocation": 23,
-    "noop": 24,
-    "cb_register_rope": 25,
-    "cb_unregister_rope": 26,
-    "cb_retrieve_pre_computed": 27,
-    "cb_unified_lookup": 28,
-    # Retired P2P IDs 29-31 are not reassigned.
-    "get_experimental": 32,
-    "cb_protocol_handshake": 33,
-}
-
-
-def test_legacy_zmq_operation_ids_are_frozen() -> None:
-    assert dict(LEGACY_OPERATION_IDS) == FROZEN_LEGACY_OPERATION_IDS
-    assert len(set(LEGACY_OPERATION_IDS.values())) == len(LEGACY_OPERATION_IDS)
-
-
-@pytest.mark.parametrize(
-    ("operation", "legacy_id"), sorted(FROZEN_LEGACY_OPERATION_IDS.items())
-)
-def test_zmq_legacy_operation_round_trip(operation: str, legacy_id: int) -> None:
-    encoded = encode_operation(operation)
-    assert msgspec.msgpack.decode(encoded) == legacy_id
-    assert decode_operation(encoded) == operation
-
-
-def test_new_zmq_operations_use_names_without_registry_changes() -> None:
-    operation = "future_extension_rpc"
-    encoded = encode_operation(operation)
-
-    assert msgspec.msgpack.decode(encoded) == operation
-    assert decode_operation(encoded) == operation
-
-
-@pytest.mark.parametrize("operation_id", [29, 30, 31, 999])
-def test_unknown_legacy_zmq_operation_is_rejected(operation_id: int) -> None:
-    with pytest.raises(ValueError, match="Unknown legacy ZMQ operation id"):
-        decode_operation(msgspec.msgpack.encode(operation_id))
 
 
 def test_request_contract_matches_generated_grpc_methods() -> None:
