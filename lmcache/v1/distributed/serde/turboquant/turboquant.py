@@ -367,6 +367,28 @@ def _make_tq_tensors_for_layer(
     return pi_t, midpoints, centroids
 
 
+def _layer_batch_size(
+    num_tokens: int, num_heads: int, cfg: TurboQuantSerdeConfig
+) -> int:
+    # Normalization, GEMMs and casts need floating-point intermediates. Keep
+    # groups small even when the encoded object itself is only a few MiB.
+    workspace_per_layer = max(1, num_tokens * num_heads * cfg.head_dim * 24)
+    return max(1, min(8, (64 * 1024 * 1024) // workspace_per_layer))
+
+
+def _make_tq_rotations(
+    cfg: TurboQuantSerdeConfig,
+    first_layer: int,
+    last_layer: int,
+    device: torch.device,
+) -> torch.Tensor:
+    rotations = []
+    for layer in range(first_layer, last_layer):
+        rotation, _, _ = _make_tq_tensors_for_layer(cfg, layer, torch.device("cpu"))
+        rotations.append(rotation)
+    return torch.stack(rotations).to(device=device)
+
+
 def _tensor_nbytes(tensor: torch.Tensor) -> int:
     """Return the number of bytes occupied by a tensor.
 
@@ -624,26 +646,38 @@ class TurboQuantSerializer(Serializer):
             )
             slot_mapping = _make_slot_mapping(num_tokens, cuda_device)
 
-            # LMCache layout: [2, L, T, hidden_dim]
-            # Kernel input layout per layer: key/value [T, H, D]
-            for compressed_idx, layer_idx in enumerate(range(quant_start, quant_end)):
+            batch_size = (
+                1 if cfg.key_fp8 else _layer_batch_size(num_tokens, num_heads, cfg)
+            )
+            if not cfg.key_fp8:
+                _, midpoints_cpu = _solve_lloyd_max(cfg.head_dim, cfg.centroid_bits)
+                midpoints = midpoints_cpu.to(device=cuda_device)
+            for layer_idx in range(quant_start, quant_end, batch_size):
+                layer_end = min(layer_idx + batch_size, quant_end)
+                batch_layers = layer_end - layer_idx
+                compressed_idx = layer_idx - quant_start
                 k_tensor = (
-                    src_work[0, layer_idx]
-                    .view(num_tokens, num_heads, head_dim)
+                    src_work[0, layer_idx:layer_end]
+                    .view(batch_layers * num_tokens, num_heads, head_dim)
                     .contiguous()
                 )
                 value = (
-                    src_work[1, layer_idx]
-                    .view(num_tokens, num_heads, head_dim)
+                    src_work[1, layer_idx:layer_end]
+                    .view(batch_layers * num_tokens, num_heads, head_dim)
                     .contiguous()
                 )
-                pi_t, midpoints, _ = _make_tq_tensors_for_layer(
-                    cfg, layer_idx, cuda_device
-                )
+                if cfg.key_fp8:
+                    pi_t, midpoints, _ = _make_tq_tensors_for_layer(
+                        cfg, layer_idx, cuda_device
+                    )
+                    cache = dst_view[compressed_idx]
+                else:
+                    pi_t = _make_tq_rotations(cfg, layer_idx, layer_end, cuda_device)
+                    cache = dst_view[compressed_idx : compressed_idx + batch_layers]
                 triton_turboquant_store(
                     k_tensor,
                     value,
-                    dst_view[compressed_idx],
+                    cache,
                     slot_mapping,
                     pi_t,
                     midpoints,
@@ -790,19 +824,47 @@ class TurboQuantDeserializer(Deserializer):
                 if not cfg.key_fp8
                 else head_dim
             )
-            k_out = torch.empty(
-                (1, num_heads, alloc_len, head_dim),
-                dtype=torch.float16,
-                device=cuda_device,
-            )
-            v_out = torch.empty_like(k_out)
-
-            for compressed_idx, layer_idx in enumerate(range(quant_start, quant_end)):
-                kv_cache_layer = src_view[compressed_idx]
-                pi_t, _, centroids = _make_tq_tensors_for_layer(
-                    cfg, layer_idx, cuda_device
+            if cfg.key_fp8:
+                k_out = torch.empty(
+                    (1, num_heads, alloc_len, head_dim),
+                    dtype=torch.float16,
+                    device=cuda_device,
                 )
-                grid = (alloc_len, num_heads)
+                v_out = torch.empty_like(k_out)
+            batch_size = (
+                1 if cfg.key_fp8 else _layer_batch_size(num_tokens, num_heads, cfg)
+            )
+            if not cfg.key_fp8:
+                centroids_cpu, _ = _solve_lloyd_max(cfg.head_dim, cfg.centroid_bits)
+                centroids = centroids_cpu.to(device=cuda_device)
+            for layer_idx in range(quant_start, quant_end, batch_size):
+                layer_end = min(layer_idx + batch_size, quant_end)
+                batch_layers = layer_end - layer_idx
+                compressed_idx = layer_idx - quant_start
+                if cfg.key_fp8:
+                    kv_cache_layer = src_view[compressed_idx]
+                    pi_t, _, centroids = _make_tq_tensors_for_layer(
+                        cfg, layer_idx, cuda_device
+                    )
+                    grid = (alloc_len, num_heads)
+                    head_axis, token_axis = 1, 2
+                else:
+                    kv_cache_layer = src_view[
+                        compressed_idx : compressed_idx + batch_layers
+                    ]
+                    pi_t = _make_tq_rotations(cfg, layer_idx, layer_end, cuda_device)
+                    k_out = torch.empty(
+                        (batch_layers, num_tokens, num_heads, head_dim),
+                        dtype=torch.float16,
+                        device=cuda_device,
+                    )
+                    # The kernel rounds V to FP16 before storing, including
+                    # when the final destination is BF16.
+                    v_out = dst_work[1, layer_idx:layer_end].view(
+                        batch_layers, num_tokens, num_heads, head_dim
+                    )
+                    grid = (num_tokens, batch_layers * num_heads)
+                    head_axis, token_axis = 2, 1
                 _tq_full_dequant_kv[grid](
                     kv_cache_layer,
                     block_table,
@@ -810,15 +872,15 @@ class TurboQuantDeserializer(Deserializer):
                     k_out,
                     v_out,
                     k_out.stride(0),
-                    k_out.stride(1),
-                    k_out.stride(2),
+                    k_out.stride(head_axis),
+                    k_out.stride(token_axis),
                     v_out.stride(0),
-                    v_out.stride(1),
-                    v_out.stride(2),
-                    kv_cache_layer.stride(0),
-                    kv_cache_layer.stride(1),
-                    kv_cache_layer.stride(2),
-                    block_table.stride(0),
+                    v_out.stride(head_axis),
+                    v_out.stride(token_axis),
+                    kv_cache_layer.stride(-4),
+                    kv_cache_layer.stride(-3),
+                    kv_cache_layer.stride(-2),
+                    block_table.stride(0) if cfg.key_fp8 else 0,
                     HEAD_DIM=head_dim,
                     BLOCK_SIZE=cfg.block_size,
                     NUM_KV_HEADS=num_heads,
@@ -831,24 +893,36 @@ class TurboQuantDeserializer(Deserializer):
                     BLOCK_D=block_d,
                     NORM_CORRECTION=1 if cfg.norm_correction else 0,
                     FP8_E4B15=_use_fp8_e4b15(cuda_device.index or 0),
+                    stride_cache_batch=0 if cfg.key_fp8 else kv_cache_layer.stride(0),
                     num_warps=4,
                 )
 
-                k_layer = k_out[0, :, :num_tokens, :].transpose(0, 1).contiguous()
                 if not cfg.key_fp8:
-                    # Restore the original key after TurboQuant's WHT rotation.
-                    k_layer = torch.matmul(
-                        k_layer.to(torch.float32), pi_t.T.contiguous()
-                    ).to(k_out.dtype)
-                k_tensor = k_layer.contiguous().view(num_tokens, hidden_dim)
-                value = (
-                    v_out[0, :, :num_tokens, :]
-                    .transpose(0, 1)
-                    .contiguous()
-                    .view(num_tokens, hidden_dim)
-                )
-                dst_work[0, layer_idx].copy_(k_tensor.to(dst_work.dtype))
-                dst_work[1, layer_idx].copy_(value.to(dst_work.dtype))
+                    k_float = k_out.float().view(batch_layers, -1, head_dim)
+                    inverse = pi_t.transpose(1, 2).contiguous()
+                    restored = torch.empty_like(k_float)
+                    for layer in range(batch_layers):
+                        torch.mm(k_float[layer], inverse[layer], out=restored[layer])
+                    # Preserve the legacy FP32 -> FP16 -> destination rounding.
+                    k_tensor = restored.to(torch.float16).view(
+                        batch_layers, num_tokens, hidden_dim
+                    )
+                    dst_work[0, layer_idx:layer_end].copy_(k_tensor.to(dst_work.dtype))
+                else:
+                    k_tensor = (
+                        k_out[0, :, :num_tokens, :]
+                        .transpose(0, 1)
+                        .contiguous()
+                        .view(num_tokens, hidden_dim)
+                    )
+                    value = (
+                        v_out[0, :, :num_tokens, :]
+                        .transpose(0, 1)
+                        .contiguous()
+                        .view(num_tokens, hidden_dim)
+                    )
+                    dst_work[0, layer_idx].copy_(k_tensor.to(dst_work.dtype))
+                    dst_work[1, layer_idx].copy_(value.to(dst_work.dtype))
             offset += compressed_bytes
 
         last_raw_layers = num_layers - quant_end
