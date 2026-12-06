@@ -24,6 +24,17 @@ class ShadowL1MemoryManager:
     bytes are someone else's, and frees an object by ending its lease.
     Satisfies ``L1MemoryManagerProtocol``."""
 
+    def __init__(
+        self, placeholder_type: type[BorrowedMemoryObj] = BorrowedMemoryObj
+    ) -> None:
+        """Hand out placeholders of placeholder_type.
+
+        Args:
+            placeholder_type: The borrowed object class the borrowers of
+                this shadow's segment bind.
+        """
+        self._placeholder_type = placeholder_type
+
     def allocate(
         self, layout_desc: MemoryLayoutDesc, count: int
     ) -> tuple[L1Error, list[MemoryObj]]:
@@ -34,7 +45,7 @@ class ShadowL1MemoryManager:
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
         )
         objects: list[MemoryObj] = [
-            BorrowedMemoryObj(
+            self._placeholder_type(
                 MemoryObjMetadata(
                     shape=layout_desc.shapes[0],
                     dtype=layout_desc.dtypes[0],
