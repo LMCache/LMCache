@@ -10,7 +10,7 @@
 # Scenarios run in order on the same cluster:
 #   basic               s0 gets every chunk from s1; bytes match s1's.
 #   peer_killed         kill -9 s1: s0 lookups miss within the P2P timeouts,
-#                       s0 recomputes and drops the dead peer.
+#                       s0 marks the peer unhealthy, recomputes and drops it.
 #   peer_restart        s1 restarts (same id, OS-assigned P2P RPC port):
 #                       s0 reconnects and gets P2P hits again.
 #   coordinator_restart kill -9 the coordinator and restart it on its port:
@@ -28,9 +28,6 @@ TOTAL_CHUNKS=$((NUM_SEQS * NUM_TOKENS / 256))
 # Bound on any single cold lookup, including one against a dead peer
 # (--p2p-lookup-timeout and --p2p-load-timeout are 2 s below).
 MAX_LOOKUP_MS=10000
-# Lower bound on the slowest cold lookup against the dead peer: proves s0
-# still held its adapter and waited out --p2p-lookup-timeout.
-MIN_DEAD_PEER_LOOKUP_MS=1000
 WAIT_TIMEOUT=60
 
 # NIXL rejects tcp,self when it sees an NVIDIA GPU, even a hidden one;
@@ -156,9 +153,29 @@ sys.exit(sys.argv[1] not in urls(json.load(sys.stdin)))
 ' "grpc://127.0.0.1:${port}"
 }
 
+# The controller drops a peer from p2p_peer_count before it drains and
+# closes the peer's L2 adapter, so also wait for the adapter to go.
 s0_has_no_peer() {
-  curl -fs --max-time 2 "http://127.0.0.1:${HTTP[0]}/status" |
-    grep -q '"p2p_peer_count": *0'
+  local status
+  status=$(curl -fs --max-time 2 "http://127.0.0.1:${HTTP[0]}/status") || return 1
+  grep -q '"p2p_peer_count": *0' <<<"${status}" &&
+    grep -q '"num_l2_adapters": *0' <<<"${status}"
+}
+
+# s0 still holds its adapter for s1 and skips it as unreachable.
+s0_marked_s1_unhealthy() {
+  curl -fs --max-time 2 "http://127.0.0.1:${HTTP[0]}/status" | python3 -c '
+import json, sys
+def adapters(o):
+    if isinstance(o, dict):
+        if "peer_mq_server_url" in o:
+            yield o
+        o = list(o.values())
+    if isinstance(o, list):
+        for v in o:
+            yield from adapters(v)
+sys.exit(not any(a["is_healthy"] is False for a in adapters(json.load(sys.stdin))))
+'
 }
 
 # bench <name> <server index> <first sequence id>
@@ -171,6 +188,10 @@ bench() {
     --num-tokens "${NUM_TOKENS}" --interval 0.5 \
     --start "$3" --end "$(($3 + NUM_SEQS))" >"${out}" 2>&1 ||
     fail "bench $1 exited with status $?"
+  # The bench exits 0 when an operation fails: a lookup whose result never
+  # came, or a failed store or retrieve that a later warm request would hide.
+  ! grep -E '\] (LOOKUP|STORE|RETRIEVE):? [a-z_ ]*(timeout|failed)' "${out}" >&2 ||
+    fail "bench $1: an operation failed or timed out"
   echo "${out}"
 }
 
@@ -225,7 +246,7 @@ scenario_peer_killed() {
   expect_local_checksums "${fill}"
   kill9 "${SERVER_PID[1]}"
   # s0 still holds an adapter for the dead peer here: the coordinator keeps
-  # s1 for --instance-timeout (20 s), asserted by the lower lookup bound.
+  # s1 for --instance-timeout (20 s), asserted by the unhealthy mark below.
   read=$(bench peer_killed_read_s0 0 100)
   hits=$(cold_hits "${read}")
   [ "${hits}" = "0/${TOTAL_CHUNKS}" ] || fail "peer_killed: cold hits ${hits} from a dead peer"
@@ -234,14 +255,14 @@ scenario_peer_killed() {
   [ -n "${ms}" ] || fail "peer_killed: no cold lookup times in ${read}"
   awk -v ms="${ms}" -v max="${MAX_LOOKUP_MS}" 'BEGIN {exit !(ms + 0 <= max)}' ||
     fail "peer_killed: cold lookup took ${ms} ms (bound ${MAX_LOOKUP_MS} ms)"
-  awk -v ms="${ms}" -v min="${MIN_DEAD_PEER_LOOKUP_MS}" 'BEGIN {exit !(ms + 0 >= min)}' ||
-    fail "peer_killed: max cold lookup ${ms} ms < ${MIN_DEAD_PEER_LOOKUP_MS} ms, the dead peer was never looked up"
-  wait_until "${WAIT_TIMEOUT}" "s0 to drop the dead peer" s0_has_no_peer
+  s0_marked_s1_unhealthy || fail "peer_killed: s0 did not mark the dead peer unhealthy"
+  # Count before the removal, so an error while removing the adapter counts.
   errors_before=$(grep -c "LMCache ERROR" "${LOG_DIR}/cpu_device_p2p_s0.log" || true)
+  wait_until "${WAIT_TIMEOUT}" "s0 to drop the dead peer" s0_has_no_peer
   read=$(bench peer_killed_after_s0 0 110)
   expect_local_checksums "${read}"
   [ "$(grep -c "LMCache ERROR" "${LOG_DIR}/cpu_device_p2p_s0.log" || true)" = "${errors_before}" ] ||
-    fail "peer_killed: s0 logged new errors after dropping the dead peer"
+    fail "peer_killed: s0 logged errors while or after dropping the dead peer"
   healthy 0 || fail "peer_killed: s0 unhealthy"
   log "peer_killed: s0 recomputed (max cold lookup ${ms} ms) and dropped the peer"
 }
