@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import Mock, call, patch
 import ctypes
 import dataclasses
+import errno
 import importlib.util
 import stat
 import sys
@@ -562,6 +563,57 @@ def test_raw_block_core_rejects_work_after_terminal_worker_failure(
     finally:
         core.close()
     assert core.report_status()["is_healthy"] is False
+
+
+@dataclasses.dataclass
+class _DiscardRejectingRawDevice(_RecordingRawDevice):
+    """Recording device whose discard fails, as on a device without TRIM."""
+
+    discard_attempts: int = 0
+
+    def discard(self, offset: int, length: int) -> None:
+        self.discard_attempts += 1
+        raise OSError(errno.EOPNOTSUPP, "discard is not supported")
+
+
+def test_raw_block_core_starts_when_device_rejects_discard(tmp_path: Path) -> None:
+    fake = _DiscardRejectingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    core = _make_core_with_fake(
+        tmp_path / "raw-block", fake, "posix", discard_unused_on_init=True
+    )
+    key = encode_object_key(make_object_key(710))
+    payload = b"discard-rejected"
+    try:
+        assert fake.discard_attempts == 1
+        assert core.put_many([key], [make_memory_obj(payload)]).results == [True]
+        loaded = make_empty_memory_obj(len(payload))
+        assert core.load_many_into([key.encoded], [loaded]) == [True]
+        assert memory_obj_bytes(loaded) == payload
+    finally:
+        core.close()
+
+
+@requires_rust_raw_block_io
+@pytest.mark.parametrize("load_checkpoint_on_init", [False, True])
+def test_raw_block_core_discard_with_nothing_recovered_clears_device(
+    tmp_path: Path,
+    load_checkpoint_on_init: bool,
+) -> None:
+    # With no usable checkpoint the metadata region is discarded too, so an
+    # old checkpoint cannot outlive the slots it points to.
+    capacity = 8 * 1024 * 1024
+    path = tmp_path / "raw_block_discard.bin"
+    path.write_bytes(b"\xab" * capacity)
+    config = replace(
+        make_raw_block_core_config(path, capacity_bytes=capacity),
+        load_checkpoint_on_init=load_checkpoint_on_init,
+        discard_unused_on_init=True,
+    )
+    core = RawBlockCore(config)
+    try:
+        assert path.read_bytes().count(0) == capacity
+    finally:
+        core.close()
 
 
 @requires_rust_raw_block_io
