@@ -153,10 +153,11 @@ class LayoutDescRegistry:
     registration is unregistered.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, default_token_hasher: TokenHasher | None = None) -> None:
         # Key: (model_name, world_size) -> layout descriptor entry
         self._registry: dict[tuple[str, int], _LayoutDescEntry] = {}
         self._lock = threading.Lock()
+        self._default_token_hasher = default_token_hasher
 
     def register(
         self,
@@ -227,11 +228,21 @@ class LayoutDescRegistry:
         with self._lock:
             entry = self._registry.get(key)
             if entry is None:
+                token_hasher = (
+                    self._default_token_hasher
+                    if (
+                        self._default_token_hasher is not None
+                        and self._default_token_hasher.chunk_size == chunk_size
+                        and self._default_token_hasher.hash_algorithm_name
+                        == hash_algorithm
+                    )
+                    else TokenHasher(
+                        chunk_size=chunk_size, hash_algorithm=hash_algorithm
+                    )
+                )
                 self._registry[key] = _LayoutDescEntry(
                     chunk_size=chunk_size,
-                    token_hasher=TokenHasher(
-                        chunk_size=chunk_size, hash_algorithm=hash_algorithm
-                    ),
+                    token_hasher=token_hasher,
                     layout_desc=layout_desc,
                     ref_count=1,
                     attn_desc=attn_desc,
@@ -483,7 +494,9 @@ class MPCacheServerContext:
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
-        self._layout_desc_registry = LayoutDescRegistry()
+        self._layout_desc_registry = LayoutDescRegistry(
+            default_token_hasher=self._default_token_hasher
+        )
 
     def close(self) -> None:
         """

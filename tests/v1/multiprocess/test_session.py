@@ -13,6 +13,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.multiprocess.session import Session, SessionManager
 
 
@@ -342,3 +343,46 @@ class TestSessionManagerRemoveReturnsSession:
         """remove() on a non-existent request_id should return None."""
         mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
         assert mgr.remove("no-such-id") is None
+
+
+class TestSessionHasherBinding:
+    """Tests for lazy bind-once hasher binding and positional compatibility."""
+
+    def test_unbound_session_binds_once_and_preserves_positional_tokens(
+        self, hasher: TokenHasher
+    ) -> None:
+        """Unbound sessions bind once; positional tokens remain supported."""
+        # Third positional arg must remain ``tokens`` for backwards compatibility.
+        pos_session = Session("req-pos", hasher, pack_token_ids([1, 2, 3, 4]))
+        assert pos_session.hasher_bound is True
+        assert len(pos_session.get_hashes(0)) == 1
+
+        mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
+        owner_key = ObjectKey(ObjectKey.IntHash2Bytes(1), "model", 0)
+
+        session = mgr.get_or_create("req-bind")
+        assert session.hasher is hasher
+        assert session.hasher_bound is False
+        tokens = list(range(8))
+        session.set_tokens(pack_token_ids(tokens))
+        assert len(session.get_hashes(0, 8)) == 2
+        session.record_prefetch_result(1, (0,), {owner_key: 1})
+
+        hasher_8 = TokenHasher(chunk_size=8, hash_algorithm="blake3")
+        bound = mgr.get_or_create("req-bind", hasher_8)
+        assert bound is session
+        assert bound.hasher is hasher_8
+        assert bound.hasher_bound is True
+        assert bound.prefetch_hit_chunks == 1
+        assert bound.get_prefetch_owners() == {owner_key: 1}
+        assert [TokenHasher.hash_to_bytes(h) for h in bound.get_hashes(0, 8)] == (
+            hasher_8.compute_chunk_hashes(tokens)
+        )
+
+        # Once bound, a subsequent mismatched hasher leaves hasher and locks intact.
+        hasher_6 = TokenHasher(chunk_size=6, hash_algorithm="blake3")
+        mgr.get_or_create("req-bind", hasher_6)
+        assert bound.hasher is hasher_8
+        assert bound.num_chunks_processed == 1
+        assert bound.prefetch_hit_chunks == 1
+        assert bound.get_prefetch_owners() == {owner_key: 1}
