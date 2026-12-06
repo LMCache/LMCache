@@ -76,7 +76,7 @@ def _future(call: grpc.Future[Any], decode: Callable[[Any], T]) -> MessagingFutu
 
 
 class P2PClient:
-    """Call only the peer service; no worker methods or ZMQ support.
+    """Call only the peer service; no worker request methods.
 
     Args:
         server_url: Peer endpoint using grpc:// or grpc+unix://.
