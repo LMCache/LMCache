@@ -1656,6 +1656,63 @@ class TestSGLangRecovery:
         )
 
 
+def _group(*dtypes: torch.dtype) -> SimpleNamespace:
+    return SimpleNamespace(
+        kv_tensors=[SimpleNamespace(dtype=dtype) for dtype in dtypes]
+    )
+
+
+def test_group_dtype_tag_lists_every_group() -> None:
+    """Two engines may agree on group 0 and differ later; keys must differ."""
+    # First Party
+    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+        _groups_kv_dtype_tag,
+    )
+
+    engine_a = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.bfloat16)])
+    engine_b = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.float32)])
+
+    assert engine_a == "f16;bf16"
+    assert engine_b == "f16;f32"
+    assert engine_a != engine_b
+
+
+def test_group_dtype_tag_keeps_tensor_order() -> None:
+    """Two components at different positions do not hold the same bytes."""
+    # First Party
+    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+        _groups_kv_dtype_tag,
+    )
+
+    forward = _groups_kv_dtype_tag([_group(torch.float16, torch.bfloat16)])
+    reverse = _groups_kv_dtype_tag([_group(torch.bfloat16, torch.float16)])
+
+    assert forward == "f16,bf16"
+    assert reverse == "bf16,f16"
+    assert forward != reverse
+
+
+def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> None:
+    """SGLang's 36-layer/72-tensor signature must fit the 256-char identity."""
+    # First Party
+    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+        _groups_kv_dtype_tag,
+    )
+
+    all_bf16 = [_group(*([torch.bfloat16] * 72))]
+    last_f16 = [_group(*([torch.bfloat16] * 71), torch.float16)]
+
+    signature = _groups_kv_dtype_tag(all_bf16)
+    changed = _groups_kv_dtype_tag(last_f16)
+
+    assert len(signature) <= 256
+    assert signature.startswith("sha256:")
+    assert len(changed) <= 256
+    assert changed.startswith("sha256:")
+    assert signature != changed
+    assert signature == _groups_kv_dtype_tag(all_bf16)
+
+
 class TestSGLangModelRevision(unittest.TestCase):
     """Exercise revision isolation through public cache operations."""
 
@@ -1720,10 +1777,10 @@ class TestSGLangModelRevision(unittest.TestCase):
                 )
                 lookup_identity = lookup_objects[0][0].identity
                 self.assertEqual(lookup_identity, store_objects[0][0].identity)
-                self.assertEqual(
-                    dict(lookup_identity.tags),
-                    {"revision": revision} if revision is not None else {},
-                )
+                expected_tags = {"kv_dtype": "f32"}
+                if revision is not None:
+                    expected_tags["revision"] = revision
+                self.assertEqual(dict(lookup_identity.tags), expected_tags)
                 identities.add(lookup_identity)
 
         self.assertEqual(len(identities), 3)
