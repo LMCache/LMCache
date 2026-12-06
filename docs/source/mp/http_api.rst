@@ -1147,7 +1147,8 @@ for the empty salt; see the section intro).
      - Description
    * - ``limit_gb``
      - float
-     - Required. The quota in GB. Must be finite and non-negative.
+     - Required. The quota in GB, from ``0`` to ``8589934591``
+       (``2**63 - 1`` bytes).
 
 **Response** (``200 OK``):
 
@@ -1159,7 +1160,7 @@ for the empty salt; see the section intro).
 
 - ``200``: quota set or updated.
 - ``400``: malformed JSON, missing ``limit_gb``, non-numeric ``limit_gb``,
-  ``nan`` / ``inf``, or a negative value.
+  ``nan`` / ``inf``, a negative value, or a value above ``8589934591``.
 - ``503``: engine not initialized.
 
 **Example:**
