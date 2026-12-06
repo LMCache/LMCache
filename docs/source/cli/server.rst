@@ -47,15 +47,18 @@ Commonly used flags include:
 
    * - Flag
      - Description
-   * - ``--transport {zmq,grpc}``
-     - Request transport exposed by the server (default: ``zmq``).
+   * - ``--transport``
+     - Request transport exposed by the server (default: ``grpc``).
+       See :doc:`/mp/request_transport`.
    * - ``--host HOST``
      - Bind address for the server.
    * - ``--port PORT``
      - Request-transport port.
    * - ``--chunk-size N``
-     - Minimum KV cache chunk size in tokens. The vLLM MP connector may
-       negotiate it upward; see :doc:`/mp/chunk_size_negotiation`.
+     - Minimum KV cache chunk size in tokens. MP integrations can resolve a
+       larger effective size per model and world size. CacheBlend and
+       Coordinator require the configured size to match every model's
+       effective size. See :doc:`/mp/chunk_size_negotiation`.
    * - ``--l1-size-gb GB``
      - L1 (CPU/DRAM) cache capacity in GB.
    * - ``--eviction-policy POLICY``
@@ -68,10 +71,11 @@ Commonly used flags include:
      - Base number of request worker threads.
    * - ``--grpc-server-workers N``
      - gRPC dispatch threads (used only with ``--transport grpc``).
-   * - ``--grpc-server-mode {sync,aio,native}``
-     - gRPC server implementation (used only with ``--transport grpc``).
-       Default is ``sync``. ``native`` needs the ``pygrpc-native``
-       package and does not support request authentication.
+   * - ``--grpc-server-mode {auto,sync,aio,native}``
+     - gRPC server implementation (used with ``--transport grpc`` and by
+       the P2P listener).
+       Default is ``auto``, which picks ``native`` when the
+       ``pygrpc-native`` package is installed and ``aio`` otherwise.
    * - ``--api-key-file PATH``
      - Read a key accepted by the HTTP API and the request transport. Repeat
        during key rotation. Both ZMQ and gRPC enforce it; see

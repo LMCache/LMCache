@@ -33,7 +33,7 @@ fi
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
 GPU_DEVICE="${GPU_DEVICE:-0}"
 
-LMCACHE_PORT="${LMCACHE_PORT:-6555}"        # ZMQ port (vLLM <-> lmcache)
+LMCACHE_PORT="${LMCACHE_PORT:-6555}"        # gRPC request port (vLLM <-> lmcache)
 LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"  # HTTP port (clear-cache, status)
 VLLM_PORT="${VLLM_PORT:-8000}"
 
