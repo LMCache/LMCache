@@ -824,9 +824,10 @@ class PrefetchController(StorageControllerInterface):
         """
         Give up a prefetch request whose result nobody will retrieve.
 
-        Thread-safe. A finished request loses its result; one in progress
-        releases every lock it holds when it finishes and publishes no
-        result; one already retrieved is left unchanged.
+        Thread-safe. A finished request loses its result; one still queued
+        is dropped without starting, unless the loop is admitting it at that
+        moment; one in progress releases every lock it holds when it finishes
+        and publishes no result; one already retrieved is left unchanged.
 
         Args:
             request_id: The request ID from submit_prefetch_request.
@@ -836,8 +837,20 @@ class PrefetchController(StorageControllerInterface):
             the id of the L1 manager holding it; empty when there are none.
         """
         with self._prefetch_results_lock:
+            was_awaiting = request_id in self._requests_awaiting_result
             self._requests_awaiting_result.discard(request_id)
             result = self._completed_results.pop(request_id, None)
+        # A queued request may be the head that keeps the queue waiting.
+        # Wake the loop to drop it now rather than at the next poll timeout.
+        # Only the loop knows whether the request is queued or in progress,
+        # so abandoning one in progress also wakes it while anything is
+        # queued. That costs one extra pass over the queue head.
+        # A session can end while stop() runs. Checking _stop_flag under
+        # _submission_lock keeps this from writing to the closed event fd.
+        if was_awaiting:
+            with self._submission_lock:
+                if not self._stop_flag.is_set():
+                    self._wake_pending_admission()
         return result.l1_owners if result is not None else {}
 
     def report_status(self) -> dict:
@@ -964,7 +977,10 @@ class PrefetchController(StorageControllerInterface):
         for manager in self._l1_managers.values():
             manager.unregister_listener(self._admission_listener)
         self._cleanup_in_flight_requests()
-        self._submission_efd.close()
+        # abandon_prefetch_request may still wake the loop from another
+        # thread. It checks _stop_flag under this lock before notifying.
+        with self._submission_lock:
+            self._submission_efd.close()
         self._adapter_ctrl_efd.close()
 
     def add_adapter(
@@ -1221,13 +1237,23 @@ class PrefetchController(StorageControllerInterface):
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits.
+        waits. A queued request found abandoned is dropped without starting.
         """
         while self._high_priority_queue or self._pending_queue:
             queue = self._high_priority_queue or self._pending_queue
-            if not self._can_admit_new_prefetch(queue[0][1]):
+            request_id, spec = queue[0]
+            with self._prefetch_results_lock:
+                abandoned = request_id not in self._requests_awaiting_result
+            # Checked before admission, so a request abandoned while queued
+            # does no L1 or L2 work and does not hold up the ones behind it.
+            # One abandoned after this check still runs if it is admitted, and
+            # publishes no result.
+            if abandoned:
+                queue.popleft()
+                continue
+            if not self._can_admit_new_prefetch(spec):
                 return
-            request_id, spec = queue.popleft()
+            queue.popleft()
             try:
                 self._start_lookup_phase(request_id, spec)
             except Exception:
