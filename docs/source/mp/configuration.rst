@@ -434,6 +434,10 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-load-timeout``
      - ``30.0``
      - Seconds before a peer load counts as a failure.
+   * - ``--p2p-read-order``
+     - (unset)
+     - One positive read order for all peers this server discovers. It must
+       differ from every explicitly configured storage adapter order. See :ref:`mp-l2-read-order`.
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
@@ -821,13 +825,17 @@ Source: ``lmcache/v1/distributed/config.py``
      - ``default``
      - L2 prefetch policy.  Determines which adapter loads each key
        when multiple adapters have it.
-       The ``default`` policy picks the first adapter (lowest index) and
-       keeps prefetched keys in L1.
+       The ``default`` policy keeps prefetched keys in L1.
        The ``skip_l1`` policy uses the same load plan, but prefetched keys
        are temporary (deleted after the reader finishes);
        ``--enable-p2p-write`` selects it automatically.
        Choices: ``default``, ``skip_l1``.  ``retain`` is a deprecated alias
        of ``default``.
+       If the peer lookup misses, a storage hit can serve the key. If both
+       hit and the peer is selected, the controller releases the storage read
+       lock. A subsequent peer load failure counts as a miss for this prefetch
+       without a retry from storage. The stored copy remains available for a
+       later request.
    * - ``--l2-prefetch-inflight-watermark``
      - ``0.5``
      - Fraction of L1 capacity, in (0, 1], that in-flight prefetch
@@ -853,7 +861,7 @@ L2 adapters are configured via repeatable ``--l2-adapter <JSON>`` arguments.
 Each JSON object must include a ``"type"`` field that selects the adapter type.
 Each adapter stores from and reloads into an L1 chosen automatically; see
 :doc:`multi_l1`.
-The order of ``--l2-adapter`` arguments determines the adapter order (cascade).
+The order of ``--l2-adapter`` arguments determines the static adapter indices.
 
 Registered adapter types: ``nixl_store``, ``nixl_store_dynamic``, ``fs``,
 ``fs_native``, ``mock``, ``mooncake_store``, ``aerospike``, ``bigtable``,
@@ -868,10 +876,37 @@ documented on its own page under :doc:`Secondary KV Storage <l2_storage/index>`
 ``raw_block``, ``dax``, ``mooncake_store``, ``aerospike``, ``bigtable``,
 ``sagemaker-hyperpod``, ``hfbucket``, ``resp``, ``valkey``).
 
+.. _mp-l2-read-order:
+
 Multiple adapters (cascade)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Pass ``--l2-adapter`` multiple times.  Adapters are used in the order given:
+When multiple adapters have the same key, the built-in prefetch policies
+prefer the lowest explicit ``read_order`` (1 first). Adapters with this field
+omitted come last. Each explicit adapter order and the single
+``--p2p-read-order`` must be distinct positive integers. Gaps are allowed.
+The peer order is reserved even before the first peer is discovered. Among
+discovered peers, or among unordered adapters, the lowest adapter index wins.
+Local L1 hits still take precedence.
+
+Set ``read_order`` on the outer ``--l2-adapter`` object. With ``fault_inject``,
+put it alongside ``inner``; a ``read_order`` inside ``inner`` is rejected.
+Inspect ``GET /config`` for startup orders and ``GET /config/adapters`` for
+live adapters, including discovered peers. An omitted order is shown as ``null``.
+
+For example, this reader prefers local disk, then a discovered peer, then
+shared storage. If only the peer order is set, even ``--p2p-read-order 3``
+puts peers ahead of every unordered storage adapter. Omitting every order
+preserves the original index order. External prefetch policies require
+these settings to be omitted.
+
+.. code-block:: bash
+
+    --l2-adapter '{"type":"fs","base_path":"/ssd/cache","read_order":1}' \
+    --p2p-read-order 2 \
+    --l2-adapter '{"type":"fs","base_path":"/mnt/shared/cache","shared":true}'
+
+Multiple adapters can also use the same backend with different settings:
 
 .. code-block:: bash
 

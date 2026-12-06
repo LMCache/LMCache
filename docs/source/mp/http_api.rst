@@ -489,6 +489,11 @@ serialized via ``safe_asdict``; other values go through ``make_json_safe``.
 Useful for confirming what the process actually loaded — including
 environment overrides — without restarting.
 
+``storage_manager.p2p_read_order`` is the effective order reserved for
+discovered peers. Entries in ``storage_manager.l2_adapter_config.adapters``
+give each startup adapter's ``index``, ``type_name`` and ``read_order``.
+An unset order is ``null``.
+
 **Response** (``200 OK``):
 
 .. code-block:: json
@@ -543,11 +548,13 @@ This is the single live adapter listing; it supersedes the old
 
     {
       "adapters": [
-        {"index": 0, "type_name": "S3L2Adapter", "tier": "l2", "primary": true, "reconfigurable": false},
-        {"index": 1, "type_name": "dax", "tier": "l2", "primary": false, "reconfigurable": true}
+        {"index": 0, "type_name": "s3", "tier": "l2", "primary": true, "reconfigurable": false, "read_order": null},
+        {"index": 1, "type_name": "dax", "tier": "l2", "primary": false, "reconfigurable": true, "read_order": 2}
       ]
     }
 
+``read_order`` is the adapter's order at registration, including the inherited
+order of a discovered peer, or ``null`` when unset.
 ``primary`` is ``true`` only on the first entry. ``reconfigurable`` is
 ``true`` for adapters that accept ``/reconfigure`` operations — pass that
 adapter's ``type_name`` as the ``{backend}`` path parameter to

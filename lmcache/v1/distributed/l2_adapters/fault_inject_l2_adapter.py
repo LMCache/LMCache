@@ -114,6 +114,10 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
         inner = d.get("inner")
         if not isinstance(inner, dict):
             raise ValueError("'inner' must be an adapter spec dict with a 'type' field")
+        if "read_order" in inner:
+            raise ValueError(
+                "inner.read_order is invalid; set read_order on the outer adapter"
+            )
         inner_type = inner.get("type")
         if not isinstance(inner_type, str):
             raise ValueError("'inner' adapter spec must include a string 'type'")

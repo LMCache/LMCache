@@ -236,11 +236,25 @@ manager. Neither raises; invalid input yields an empty plan.
 A policy plans every L1 hit from L1; the controller relies on this to skip
 L2 for a request the L1 hits alone serve.
 
-- `"default"`: serve each needed cell from the lowest-indexed tier that holds
-  it (L1 managers before L2 adapters); everything loaded from L2 stays in L1.
+- `"default"`: serve local L1 hits first, choosing the lowest manager index
+  when several managers hold a cell. Keys loaded from L2 stay in L1.
 - `"skip_l1"`: same plan; nothing loaded from L2 is retained. Temporary
   objects are deleted once the retrieve that requested them finishes.
 - `"retain"`: deprecated alias of `"default"`; logs a warning.
+
+For each remaining cell, built-in policies select the matching adapter with
+the lowest explicit `read_order` (a positive integer). Ordered adapters
+precede unordered ones. Each explicit storage order and the single
+`--p2p-read-order` must be distinct. All discovered peers inherit that one
+order, even when they join later. Among those peers, or among unordered
+adapters, the lowest adapter index wins. A lookup miss at every ordered
+source still allows an unordered adapter to serve the cell. Each adapter keeps
+the order it had at registration, even if the caller reuses its configuration.
+
+A peer lookup miss leaves any storage hit eligible. If both sources hit
+and the plan selects the peer, the controller releases the storage read
+lock. If the peer load then fails, the cell counts as a miss for this
+prefetch. The stored copy remains available for later requests.
 
 `"prefix"` fetching plans the longest prefix every row can serve under its
 window (`fold_unfold_grouped`). `"full"` fetching plans every found cell;
@@ -258,7 +272,8 @@ way; its one fetching-policy check is the L2-lookup skip in step 2:
 | at finish | L1 locks only | a chunk whose load failed for one row is not a hit, and its other rows are unlocked |
 
 Policies self-register with `register_prefetch_policy(name, cls)` and are
-selected with `--l2-prefetch-policy`.
+selected with `--l2-prefetch-policy`. External policies use their own source
+selection rules. An explicit adapter or peer read order requires a built-in policy.
 
 ## Events
 

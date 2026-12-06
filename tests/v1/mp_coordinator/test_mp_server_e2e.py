@@ -13,11 +13,14 @@ skip them. The coordinator integration pipeline,
 """
 
 # Standard
+from collections.abc import Callable
+from dataclasses import replace
 from urllib.parse import urlsplit
 import os
 import pathlib
 
 # Third Party
+from prometheus_client.parser import text_string_to_metric_families
 import httpx
 import pytest
 
@@ -382,6 +385,107 @@ def test_a_prefetch_through_the_coordinator_warms_l1(tmp_path: pathlib.Path) -> 
                 }
                 assert settle(status, finished) == finished
                 assert settle(lambda: directory(url), l1 | l2) == l1 | l2
+
+
+@pytest.mark.parametrize(("peer_order", "source"), [(1, "p2p"), (3, "fs")])
+def test_read_order_selects_the_load_source(
+    tmp_path: pathlib.Path,
+    free_tcp_port_factory: Callable[[], int],
+    monkeypatch: pytest.MonkeyPatch,
+    peer_order: int,
+    source: str,
+) -> None:
+    """Serve the same chunks from peer L1 or shared storage according to the CLI."""
+    pytest.importorskip("mooncake.engine")
+    monkeypatch.setenv("MC_TE_PROTOCOL", "tcp")
+    monkeypatch.setenv("MC_TE_DEVICE", "")
+    pool = shared_l2(tmp_path / "pool")
+
+    def peer_args() -> list[str]:
+        return [
+            "--p2p-transfer-engine",
+            "mooncake_te",
+            "--p2p-advertise-url",
+            f"127.0.0.1:{free_tcp_port_factory()}",
+        ]
+
+    with (
+        running_coordinator() as url,
+        running_server(
+            url, tmp_path, "writer", [pool], extra_args=peer_args()
+        ) as writer,
+        running_server(
+            url,
+            tmp_path,
+            "reader",
+            [replace(pool, options={**pool.options, "read_order": 2})],
+            extra_args=[
+                *peer_args(),
+                "--l2-prefetch-policy",
+                "default",
+                "--p2p-read-order",
+                str(peer_order),
+            ],
+        ) as reader,
+        kv_client(writer.rpc_url, MODEL) as producer,
+        kv_client(reader.rpc_url, MODEL),
+        httpx.Client(base_url=reader.http_url) as api,
+    ):
+        assert settle(lambda: api.get("/status").json()["p2p_peer_count"], 1) == 1
+        config = api.get("/config").raise_for_status().json()
+        assert config["mp"]["p2p_config"]["read_order"] == peer_order
+        storage = config["storage_manager"]
+        assert storage["p2p_read_order"] == peer_order
+        assert storage["l2_adapter_config"]["adapters"] == [
+            {"index": 0, "type_name": "fs", "read_order": 2}
+        ]
+        live = api.get("/config/adapters").raise_for_status().json()["adapters"]
+        assert [(a["type_name"], a["read_order"]) for a in live] == [
+            ("fs", 2),
+            ("p2p", peer_order),
+        ]
+        producer.store(TOKENS)
+        keys = keys_of(MODEL, TOKENS)
+        placements = {
+            Placement("writer", *tier, key, producer.chunk_bytes)
+            for tier in (L1, SHARED_L2)
+            for key in keys
+        }
+        assert settle(lambda: directory(url), placements) == placements
+
+        job = api.post(
+            "/cache/prefetches",
+            json={
+                "model_name": MODEL,
+                "world_size": 1,
+                "token_ids": TOKENS,
+            },
+        )
+        job.raise_for_status()
+        request_id = job.json()["request_id"]
+        finished = {
+            "request_id": request_id,
+            "status": "completed",
+            "found_keys": len(keys),
+            "total_keys": len(keys),
+        }
+        assert (
+            settle(lambda: api.get(f"/cache/prefetches/{request_id}").json(), finished)
+            == finished
+        )
+
+        def load_sources() -> set[str]:
+            metrics = api.get("/metrics")
+            metrics.raise_for_status()
+            return {
+                sample.labels["l2_name"]
+                for family in text_string_to_metric_families(metrics.text)
+                for sample in family.samples
+                if sample.name == "lmcache_mp_l2_load_completed_requests_total"
+                and sample.value > 0
+            }
+
+        assert settle(load_sources, {source}) == {source}
 
 
 def test_a_prefetch_by_key_through_the_coordinator_loads_past_a_missing_chunk(

@@ -27,7 +27,9 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     BufferOnlyPrefetchPolicy,
     DefaultPrefetchPolicy,
@@ -185,6 +187,71 @@ def _assert_plan_contract(
 
 
 class TestDefaultPrefix:
+    @pytest.mark.parametrize(
+        ("orders", "expected"),
+        [
+            ((None, None, None), {0: [[0]], 1: [[1]], 2: [[2]]}),
+            ((None, None, 3), {2: [[0, 1, 2]]}),
+            ((3, 1, 2), {1: [[0, 1]], 2: [[2]]}),
+            ((1, None, 2), {0: [[0]], 2: [[1, 2]]}),
+        ],
+    )
+    def test_read_order_on_overlapping_hits(
+        self,
+        orders: tuple[int | None, int | None, int | None],
+        expected: dict[int, list[list[int]]],
+    ) -> None:
+        """Select separately for each chunk across local FS, shared FS and peer."""
+        local = FSL2AdapterConfig(base_path="/ssd")
+        shared = FSL2AdapterConfig(base_path="/mnt/shared")
+        shared.shared = True
+        peer = P2PL2AdapterConfig("localhost:8500", "localhost:8501")
+        descriptors = {}
+        for index, (config, order) in enumerate(
+            zip((local, shared, peer), orders, strict=True)
+        ):
+            if order is not None:
+                config.read_order = order
+            descriptors[index] = L2AdapterDescriptor(index=index, config=config)
+        hits = _state({0: [_row(3, 0)], 1: [_row(3, 0, 1)], 2: [_row(3, 0, 1, 2)]})
+
+        plan = DefaultPrefetchPolicy().plan_load(
+            [_group(3)], MapState(), hits, {}, descriptors, "prefix"
+        )
+
+        assert _snapshot(plan.l2_planned_keys, [0, 1, 2]) == expected
+
+    def test_ordered_peer_miss_keeps_unordered_storage_hit(self) -> None:
+        """An unordered store serves keys missing from every ordered source."""
+        peer = P2PL2AdapterConfig("localhost:8500", "localhost:8501")
+        peer.read_order = 3
+        descriptors = {
+            0: L2AdapterDescriptor(index=0, config=FSL2AdapterConfig(base_path="/ssd")),
+            2: L2AdapterDescriptor(index=2, config=peer),
+        }
+        hits = _state({0: [_row(2, 0, 1)], 2: [_row(2, 0)]})
+        plan = DefaultPrefetchPolicy().plan_load(
+            [_group(2)], MapState(), hits, {}, descriptors, "prefix"
+        )
+        assert _snapshot(plan.l2_planned_keys, [0, 2]) == {0: [[1]], 2: [[0]]}
+
+    @pytest.mark.parametrize("peer_order", [None, 3])
+    def test_peer_ties_use_index_instead_of_discovery_list_order(
+        self, peer_order: int | None
+    ) -> None:
+        """Two peers inheriting one setting can arrive in reverse index order."""
+        descriptors = {}
+        for index in (2, 0):
+            peer = P2PL2AdapterConfig(f"peer{index}:8500", f"peer{index}:8501")
+            if peer_order is not None:
+                peer.read_order = peer_order
+            descriptors[index] = L2AdapterDescriptor(index=index, config=peer)
+        hits = _state({2: [_row(1, 0)], 0: [_row(1, 0)]})
+        plan = DefaultPrefetchPolicy().plan_load(
+            [_group(1)], MapState(), hits, {}, descriptors, "prefix"
+        )
+        assert _snapshot(plan.l2_planned_keys, [2, 0]) == {0: [[0]]}
+
     def test_l1_hit_is_served_from_l1_not_l2(self) -> None:
         """A cell held by both tiers is planned from L1 only."""
         groups = [_group(4)]
@@ -447,6 +514,49 @@ class TestDefaultWholeChunk:
 
 
 class TestDefaultContract:
+    def test_reusing_adapter_config_preserves_the_original_load_order(self) -> None:
+        config = FSL2AdapterConfig(base_path="/ssd")
+        config.read_order = 1
+        first = L2AdapterDescriptor(index=2, config=config)
+        config.read_order = 4
+        second = L2AdapterDescriptor(index=0, config=config)
+        plan = create_prefetch_policy("default").plan_load(
+            [_group(1)],
+            MapState(),
+            _state({0: [_row(1, 0)], 2: [_row(1, 0)]}),
+            {},
+            {0: second, 2: first},
+            "prefix",
+        )
+        assert _snapshot(plan.l2_planned_keys, [0, 2]) == {2: [[0]]}
+
+    @pytest.mark.parametrize("policy_name", ["default", "skip_l1", "retain"])
+    @pytest.mark.parametrize("fetching_policy", ["prefix", "full", "whole_chunk"])
+    def test_read_order_only_ranks_l2_hits(
+        self, policy_name: str, fetching_policy: FetchingPolicy
+    ) -> None:
+        """Within each group, local L1 wins; the peer then serves its own hits."""
+        peer = P2PL2AdapterConfig("localhost:8500", "localhost:8501")
+        peer.read_order = 1
+        adapters = {
+            0: L2AdapterDescriptor(index=0, config=FSL2AdapterConfig(base_path="/ssd")),
+            2: L2AdapterDescriptor(index=2, config=peer),
+        }
+        groups = [_group(3, gid=0), _group(3, gid=1)]
+        l1 = _state({0: [_row(3, 0), _row(3, 1)]})
+        l2 = _state(
+            {
+                0: [_row(3, 0, 1, 2), _row(3, 0, 1, 2)],
+                2: [_row(3, 0, 1), _row(3, 1, 2)],
+            }
+        )
+
+        plan = create_prefetch_policy(policy_name).plan_load(
+            groups, l1, l2, _l1_descs(0), adapters, fetching_policy
+        )
+        assert _snapshot(plan.l1_planned_keys, [0]) == {0: [[0], [1]]}
+        assert _snapshot(plan.l2_planned_keys, [0, 2]) == {0: [[2], [0]], 2: [[1], [2]]}
+
     @pytest.mark.parametrize("fetching_policy", ["prefix", "full", "whole_chunk"])
     def test_plan_obeys_locking_and_uniqueness(
         self, fetching_policy: FetchingPolicy
