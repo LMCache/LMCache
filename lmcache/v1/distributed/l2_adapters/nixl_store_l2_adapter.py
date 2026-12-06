@@ -519,6 +519,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
+        self._inflight_stores: set[ObjectKey] = set()
 
         # Task ID management
         self._next_task_id: L2TaskId = 0
@@ -794,6 +795,11 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         or transfer failure, all allocated storage slots are freed and the
         task is marked as failed.
 
+        A key is added to ``_inflight_stores`` once it has been allocated
+        storage slots, and removed again when the task commits or fails. Keys
+        that are already stored or still in flight are skipped, so overlapping
+        store tasks for the same key do not allocate a second copy.
+
         Args:
             keys: Keys identifying each object to store.
             objects: Memory objects whose contents will be written to storage.
@@ -809,9 +815,9 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             stored_keys = []
             storage_objs = []
             for key, obj in zip(keys, objects, strict=False):
-                # Skip if key already exists to avoid leaking pool slots
+                # Skip keys already stored or still being stored by another task
                 with self._lock:
-                    if key in self._memory_objects:
+                    if key in self._memory_objects or key in self._inflight_stores:
                         continue
 
                 mem_addr = obj.meta.address
@@ -827,6 +833,8 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                 mem_indices_flat.extend(mem_indices)
                 storage_indices_flat.extend(storage_indices)
 
+                with self._lock:
+                    self._inflight_stores.add(key)
                 stored_keys.append(key)
                 storage_objs.append(
                     NixlStoreObj(
@@ -859,6 +867,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             with self._lock:
                 for key, storage_obj in zip(stored_keys, storage_objs, strict=False):
                     self._memory_objects[key] = storage_obj
+                    self._inflight_stores.discard(key)
                     storage_obj.decrease_pin_count()
             if stored_keys:
                 stored_sizes = [obj.size for obj in storage_objs]
@@ -872,6 +881,10 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
             # Free storage indices after preparation or transfer failures.
             self.nixl_agent.pool.batched_free(storage_indices_flat)
+
+            with self._lock:
+                for key in stored_keys:
+                    self._inflight_stores.discard(key)
 
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
