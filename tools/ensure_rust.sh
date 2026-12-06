@@ -12,21 +12,42 @@ if [ -z "$lmcache_rust_minimum" ]; then
 fi
 
 lmcache_rust_supported() {
-    for lmcache_rust_tool in "${CARGO:-cargo}" "${RUSTC-${CARGO_BUILD_RUSTC-rustc}}"; do
-        lmcache_rust_version=$("$lmcache_rust_tool" --version 2>/dev/null) || return 1
-        printf '%s\n' "$lmcache_rust_version" | awk -v minimum="$lmcache_rust_minimum" '
-            NR == 1 {
-                if ($2 !~ /^[0-9]+\.[0-9]+\.[0-9]+/) exit 1
-                split($2, actual, ".")
-                split(minimum, required, ".")
+    lmcache_cargo=$(command -v "${1:-${CARGO:-cargo}}") || return 1
+    lmcache_rustc=$(command -v "${2:-${RUSTC:-${CARGO_BUILD_RUSTC:-rustc}}}") || return 1
+    case "$lmcache_cargo" in
+        /*) ;;
+        *) lmcache_cargo="$PWD/$lmcache_cargo" ;;
+    esac
+    case "$lmcache_rustc" in
+        /*) ;;
+        *) lmcache_rustc="$PWD/$lmcache_rustc" ;;
+    esac
+    lmcache_cargo_version=$("$lmcache_cargo" --version 2>/dev/null) || return 1
+    lmcache_rustc_version=$("$lmcache_rustc" --version 2>/dev/null) || return 1
+
+    # Match the release series and check the minimum, allowing patch updates.
+    printf '%s\n' "$lmcache_cargo_version" "$lmcache_rustc_version" |
+        awk -v minimum="$lmcache_rust_minimum" '
+            function supported(actual, required, i) {
                 for (i = 1; i <= 3; i++) {
-                    if (actual[i]+0 > required[i]+0) exit 0
-                    if (actual[i]+0 < required[i]+0) exit 1
+                    if (actual[i]+0 != required[i]+0)
+                        return actual[i]+0 > required[i]+0
                 }
+                return 1
             }
-            END { if (NR == 0) exit 1 }
-        ' || return 1
-    done
+            NR == 1 && $1 == "cargo" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+/ {
+                split($2, cargo, /[.-]/)
+            }
+            NR == 2 && $1 == "rustc" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+/ {
+                split($2, rustc, /[.-]/)
+            }
+            END {
+                split(minimum, required, ".")
+                exit !((1 in cargo) && (1 in rustc) &&
+                    cargo[1] == rustc[1] && cargo[2] == rustc[2] &&
+                    supported(cargo, required) && supported(rustc, required))
+            }
+        '
 }
 
 if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && ! lmcache_rust_supported; then
@@ -35,6 +56,10 @@ fi
 if ! lmcache_rust_supported; then
     if ! command -v rustup >/dev/null 2>&1 &&
         [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]; then
+        if ! command -v curl >/dev/null 2>&1; then
+            echo "Install curl or provide a supported Rust toolchain to build LMCache" >&2
+            return 1
+        fi
         (
             installer=$(curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs) &&
                 printf '%s\n' "$installer" | sh -s -- -y --quiet --profile minimal --no-modify-path --default-toolchain none
@@ -43,33 +68,21 @@ if ! lmcache_rust_supported; then
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
     export RUSTUP_TOOLCHAIN=stable
     if ! lmcache_stable_rustc=$(rustup which --toolchain stable rustc 2>/dev/null) ||
-        ! lmcache_stable_cargo=$(rustup which --toolchain stable cargo 2>/dev/null) || ! (
-        PATH="${lmcache_stable_cargo%/*}:$PATH"
-        CARGO="$lmcache_stable_cargo"
-        RUSTC="$lmcache_stable_rustc"
-        lmcache_rust_supported
-    ); then
+        ! lmcache_stable_cargo=$(rustup which --toolchain stable cargo 2>/dev/null) || \
+        ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
         rustup toolchain install stable --profile minimal || return 1
         lmcache_stable_rustc=$(rustup which --toolchain stable rustc) || return 1
         lmcache_stable_cargo=$(rustup which --toolchain stable cargo) || return 1
     fi
     export PATH="${lmcache_stable_cargo%/*}:$PATH"
-    export CARGO="$lmcache_stable_cargo"
-    export RUSTC="$lmcache_stable_rustc"
-    if ! lmcache_rust_supported; then
-        printf 'Cargo and the selected Rust compiler (%s) must both report version %s or newer\n' \
-            "$RUSTC" "$lmcache_rust_minimum" >&2
+    if ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
+        printf 'Cargo and rustc must share a release series and both meet the Rust minimum (%s)\n' \
+            "$lmcache_rust_minimum" >&2
         return 1
     fi
-elif [ -z "${RUSTC+x}${CARGO_BUILD_RUSTC+x}" ]; then
-    # Use the validated PATH compiler even if Cargo config sets build.rustc.
-    RUSTC=$(command -v rustc) || return 1
-    case "$RUSTC" in
-        /*) ;;
-        *) RUSTC="$PWD/$RUSTC" ;;
-    esac
-    export RUSTC
 fi
-unset lmcache_rust_minimum lmcache_rust_tool lmcache_rust_version \
-    lmcache_stable_rustc lmcache_stable_cargo
+# Use the checked pair for the build, including when Cargo config sets build.rustc.
+export CARGO="$lmcache_cargo" RUSTC="$lmcache_rustc"
+unset lmcache_rust_minimum lmcache_cargo lmcache_rustc \
+    lmcache_cargo_version lmcache_rustc_version lmcache_stable_rustc lmcache_stable_cargo
 unset -f lmcache_rust_supported
