@@ -224,9 +224,9 @@ capacity) can omit steps 2–6 and rely on the base class no-op defaults.
 1. The underlying C++ connector must implement `do_single_delete()` (built-in Redis
    and FS connectors do; third-party plugins may not — in which case `delete()` is a
    no-op). A connector that overrides `do_single_delete_result()` instead (built-in
-   FS and HF3FS) also reports a key that is already absent as `NOT_FOUND`, and the
-   adapter stops tracking it. Other connectors report such a key as not deleted,
-   like a failed delete, so it stays tracked.
+   FS, HF3FS and NIXL FILE storage) also reports a key that is already absent as
+   `NOT_FOUND`, and the adapter stops tracking it. Other connectors report such a
+   key as not deleted, like a failed delete, so it stays tracked.
 2. The adapter must be configured with `max_capacity_gb > 0` to enable client-side
    size tracking for `get_usage()`. Without it, `get_usage()` returns `(-1, -1)` and
    the eviction controller will not trigger.
