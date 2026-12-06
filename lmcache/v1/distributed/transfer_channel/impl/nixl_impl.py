@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional, Union
 import importlib
 import itertools
 import math
+import os
 import threading
 import uuid
 
@@ -28,6 +29,10 @@ from lmcache.v1.distributed.transfer_channel.abstract import (
 )
 from lmcache.v1.distributed.transfer_channel.factory import (
     register_transfer_channel_factory,
+)
+from lmcache.v1.distributed.transfer_channel.impl.ucx_rdma_check import (
+    UcxRdmaStatus,
+    check_ucx_rdma,
 )
 
 if TYPE_CHECKING:
@@ -413,6 +418,24 @@ class NixlTransferChannelContext(TransferChannelContext):
         self.agent_name = str(uuid.uuid4())
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
 
+        # Report once whether UCX can use RDMA, read from the same environment
+        # UCX read when the agent was created. UCX falls back to TCP silently,
+        # so this log line is the only sign of it. Skipped for other backends.
+        # The check only reads files; if one can't be read, say so and go on,
+        # because a log line must never stop P2P from starting.
+        if "UCX" in backends:
+            try:
+                status = check_ucx_rdma(os.environ)
+            except OSError as e:
+                logger.info(
+                    "NIXL transfer channel: could not check whether UCX can use "
+                    "RDMA (%s). Set UCX_PROTO_INFO=y to print the transport UCX "
+                    "picks for each operation.",
+                    e,
+                )
+            else:
+                self._log_rdma_status(status)
+
         # Local regions by id. L1 is registered first and is the only one
         # peers see.
         self._region_sizes: dict[int, int] = {}
@@ -721,6 +744,32 @@ class NixlTransferChannelContext(TransferChannelContext):
             remote_agent_name=server_agent_name,
             remote_dlist_handle=remote_handle,
         )
+
+    @staticmethod
+    def _log_rdma_status(status: UcxRdmaStatus) -> None:
+        """Log once what UCX can use, warning on a silent TCP fallback."""
+        if status.rdma_usable:
+            logger.info(
+                "NIXL transfer channel: UCX can use RDMA devices %s (%d of %d "
+                "found). Set UCX_PROTO_INFO=y to print the transport UCX picks "
+                "for each operation.",
+                ", ".join(status.usable_devices),
+                len(status.usable_devices),
+                len(status.rdma_devices),
+            )
+        elif status.rdma_devices:
+            logger.warning(
+                "NIXL transfer channel: RDMA devices %s are present but UCX "
+                "cannot use them: %s. P2P transfers will go over TCP, which is "
+                "several times slower than RDMA.",
+                ", ".join(status.rdma_devices),
+                status.reason,
+            )
+        else:
+            logger.info(
+                "NIXL transfer channel: no RDMA devices found; UCX will send "
+                "P2P transfers over TCP."
+            )
 
 
 ############################################################
