@@ -131,11 +131,15 @@ void submit_blocks(sycl::queue& queue, const uintptr_t* paged_ptrs,
           } else if (layout.blocked_scale) {
             const size_t token = i / row_units;
             const size_t column = i % row_units;
-            const size_t value_units = row_units - 4 / sizeof(Unit);
+            // Same rule as the CUDA kernels: the per-token scale is 8 bytes
+            // when the row divides by 8 (DeepSeek-V4 main KV), else 4.
+            const size_t scale_units =
+                ((row_units * sizeof(Unit)) % 8 == 0 ? 8 : 4) / sizeof(Unit);
+            const size_t value_units = row_units - scale_units;
             engine_i = column < value_units
                            ? token * value_units + column
-                           : d.bs * value_units + token * (4 / sizeof(Unit)) +
-                                 column - value_units;
+                           : d.bs * value_units + token * scale_units + column -
+                                 value_units;
           }
           uint8_t* engine_addr = engine + engine_i * sizeof(Unit);
           uint8_t* object_addr = object + i * sizeof(Unit);

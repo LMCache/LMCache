@@ -42,7 +42,7 @@ existing contract.
 
 | RPC | Payload → Response | Semantics |
 |---|---|---|
-| `CB_REGISTER_ROPE` | `(instance_id, cos_sin_ipc[], head_size, is_neox, group_to_cache[], group_rot[][])` → `None` | idempotent; strips baked mscale; MLA must declare its rope window; zero caches = NoPE |
+| `CB_REGISTER_ROPE` | `(instance_id, cos_sin_ipc[], head_size, is_neox, group_to_cache[], group_rot[][])` → `None` | idempotent; strips baked mscale; MLA must declare its rope window; zero caches = NoPE. A `group_rot` entry is `[]` (skip), `[offset, width]` on a float row, or `[offset, width, at_scalar]` to rotate a uint8 row through a float view (offset and width in view elements) |
 | `CB_UNREGISTER_ROPE` | `(instance_id)` → `None` | KV cache stays registered |
 | `CB_UNIFIED_LOOKUP` | `(key, tp_size)` → `CBUnifiedLookupResult \| None` | submit-once / poll-on-recall; `None` = defer, client re-issues |
 | `CB_RETRIEVE_PRE_COMPUTED` | `(key, matches[], gpu_block_ids[][], instance_id, event_ipc)` → `(event_ipc, scatter_ran)` | event is server-recorded; may be called more than once per request |
@@ -216,6 +216,23 @@ mappings; work encoded as numpy int64 tables) enqueued in a single
 `cuda_ops` call. There is no fallback path: when the plan cannot be built
 the retrieve fails cleanly and the client degrades that request to full
 recompute.
+
+**Rope windows.** Each engine group declares one re-RoPE window. A window
+that does not fit a float row is a registration error and the plan is
+declined. On a viewed uint8 row (the 3-element form), a kernel group in the
+same engine group that is too narrow for the window is a side plane (the DSA
+indexer K next to the packed main KV) and is copied without rotation.
+
+**Compressed groups.** A kernel group may keep one slot per `ratio` tokens
+(`ratio = tokens_per_block / slots_per_block`). The plan maps tokens to
+slots per group (`s = token // ratio`, then
+`slot = block_ids[s // slots_per_block] * slots_per_block + s % slots_per_block`),
+counts and offsets its scatter rows in slots, and steps the fused rope
+position by `ratio`. A shifted match must therefore land on the model's
+**shift grid**, the largest `ratio` over its registered kernel groups: the
+matcher and the coordinator leg drop matches whose shift
+`cur_st - old_st` is not a multiple of it, and the planner declines a run
+that is off the grid.
 
 A chunk matched at several positions is staged from host once per step:
 the planner groups its copies, and later copies in a step are
