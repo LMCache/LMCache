@@ -1210,6 +1210,41 @@ def test_dax_adapter_usage_tracks_cache_salt_by_slot(tmp_path):
         adapter.close()
 
 
+def test_dax_adapter_duplicate_stores_charge_each_key_once(tmp_path: Path) -> None:
+    slot_bytes = 2048
+    adapter, _ = make_adapter(tmp_path, slot_bytes=slot_bytes, max_slots=2)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    first = create_object_key(37, cache_salt="alice")
+    second = create_object_key(38, cache_salt="alice")
+    obj = create_memory_obj(fill_value=1)
+    try:
+        store_and_wait(adapter, first, obj)
+        for keys, expected_bytes in (
+            ([first], 0),
+            ([first, second, second], slot_bytes),
+        ):
+            task_id = adapter.submit_store_task(keys, [obj] * len(keys))
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            result = adapter.pop_completed_store_tasks()[task_id]
+            assert result.is_successful()
+            assert result.bytes_transferred() == expected_bytes
+
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 2 * slot_bytes
+        assert dict(usage.bytes_by_cache_salt) == {"alice": 2 * slot_bytes}
+        assert listener.stored == [[first], [second]]
+        assert listener.accessed == [[first], [first, second]]
+
+        adapter.delete([first, second])
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 0
+        assert not usage.bytes_by_cache_salt
+    finally:
+        obj.ref_count_down()
+        adapter.close()
+
+
 def test_dax_adapter_close_waits_for_inflight_tasks(tmp_path, monkeypatch):
     adapter, _ = make_adapter(tmp_path, slot_bytes=2048, max_slots=2)
     obj = create_memory_obj(fill_value=2)
