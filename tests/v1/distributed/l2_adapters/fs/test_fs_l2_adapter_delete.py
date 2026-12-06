@@ -22,6 +22,10 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
+from lmcache.v1.distributed.eviction import L2EvictionPolicy
+from lmcache.v1.distributed.eviction_policy.isolated_lru import (
+    IsolatedLRUEvictionPolicy,
+)
 from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters import fs_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
@@ -220,6 +224,43 @@ class TestDelete:
             time.sleep(0.01)
         assert listener.deleted == [k]
         assert adp.get_usage().total_bytes_used == 15
+
+    def test_key_restored_while_its_batch_deletes_stays_counted_and_evictable(
+        self, adapter: AdapterFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """delete([a, b]) finds a's file already gone, and a is stored again
+        while b's unlink is still running. The new a must stay counted and
+        evictable once the batch finishes."""
+        adp, listener = adapter
+        lru = IsolatedLRUEvictionPolicy()
+        adp.register_listener(L2EvictionPolicy(lru))
+        a, b = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [a, b], [b"a" * 10, b"b" * 15])
+        (tmp_path / encode_fs_filename(a)).unlink()  # removed by an operator
+
+        b_path = tmp_path / encode_fs_filename(b)
+        release = threading.Event()
+        real_unlink = aiofiles.os.unlink
+
+        async def unlink_holding_b(path: Path) -> None:
+            while Path(path) == b_path and not release.is_set():
+                await asyncio.sleep(0.01)
+            await real_unlink(path)
+
+        monkeypatch.setattr(aiofiles.os, "unlink", unlink_holding_b)
+        monkeypatch.setattr(fs_l2_adapter, "DELETE_TIMEOUT_S", 0.1)
+
+        adp.delete([a, b])  # a is done, b is held
+        _store_and_wait(adp, [a], [b"A" * 20])
+        release.set()
+
+        deadline = time.monotonic() + 5.0
+        while b not in listener.deleted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert b in listener.deleted
+        assert adp.get_usage().total_bytes_used == 20
+        actions = lru.get_eviction_actions(1.0, cache_salt="alice")
+        assert [key for action in actions for key in action.keys] == [a]
 
     def test_large_batch_deletes_all_and_notifies(
         self, adapter: AdapterFixture

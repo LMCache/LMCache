@@ -900,12 +900,14 @@ class FSL2Adapter(L2AdapterInterface):
         file was already gone is included; one whose unlink failed is not.
 
         Reports here, not in ``delete()``, so a delete that outlives
-        ``delete()``'s wait still releases its bytes, and so a size is
-        dropped in the same step that releases it.
+        ``delete()``'s wait still releases its bytes. Each key is reported as
+        soon as its own unlink returns, not after the whole batch, so a store
+        of the same key that lands while the rest of the batch is deleting
+        stays counted and tracked.
         """
         sem = asyncio.Semaphore(self._DELETE_CONCURRENCY)
 
-        async def _delete_one(key: ObjectKey) -> ObjectKey | None:
+        async def _delete_one(key: ObjectKey) -> None:
             file_path = self._key_to_path(key)
             async with sem:
                 try:
@@ -917,15 +919,10 @@ class FSL2Adapter(L2AdapterInterface):
                     pass
                 except OSError:
                     logger.exception("FSL2Adapter failed to delete %s", file_path)
-                    return None
-            return key
+                    return
+                self._notify_keys_deleted([key], [self._stored_sizes.pop(key, 0)])
 
-        results = await asyncio.gather(*(_delete_one(k) for k in keys))
-
-        deleted_keys = [key for key in results if key is not None]
-        if deleted_keys:
-            deleted_sizes = [self._stored_sizes.pop(key, 0) for key in deleted_keys]
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        await asyncio.gather(*(_delete_one(k) for k in keys))
 
 
 # Self-register config type and adapter factory
