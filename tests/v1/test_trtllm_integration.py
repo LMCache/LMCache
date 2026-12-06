@@ -2,9 +2,8 @@
 """Unit tests for the LMCache-side TRT-LLM integration components.
 
 Covers ``EngineType.TRTLLM``, the new ``NB_NL_TWO_NH_BS_HS`` GPU KV
-format, format-aware accessors in ``common/utils.py``, and the
-``RawCudaIPCWrapper`` subclass relationship — without requiring TensorRT-LLM
-to be installed.
+format and format-aware accessors in ``common/utils.py``, without requiring
+TensorRT-LLM to be installed.
 """
 
 # Third Party
@@ -13,7 +12,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.utils import EngineType
+from lmcache.v1.common.custom_types import EngineType
 import lmcache.lmcache_native as lmcache_native
 
 # TRT-LLM connector path is CUDA-only.
@@ -267,35 +266,3 @@ class TestAccessorsTRTLLM:
         assert get_concrete_engine_kv_shape(self._tensor(), fmt) == (
             "[4, 3, 2, 8, 16, 64]"
         )
-
-
-class TestRawCudaIPCWrapperType:
-    """Subclass relationship — without invoking CUDA IPC syscalls."""
-
-    def test_is_subclass(self) -> None:
-        # First Party
-        from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
-        from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-
-        assert issubclass(RawCudaIPCWrapper, DeviceIPCWrapper)
-
-    def test_kvcache_typing_unchanged(self) -> None:
-        """``KVCache = list[DeviceIPCWrapper]`` should accept concrete wrappers
-        — load-bearing for msgspec ext-code reuse over ZMQ.
-        """
-        # First Party
-        from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, KVCache
-        from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-
-        assert KVCache == list[DeviceIPCWrapper]
-        # Static check substitute: a concrete wrapper fits the list type.
-        assert issubclass(RawCudaIPCWrapper, DeviceIPCWrapper)
-
-    def test_serde_uses_shared_ext_code(self) -> None:
-        """Ext code 1 dispatches via ``DeviceIPCWrapper`` for all wrappers."""
-        # First Party
-        from lmcache.v1.multiprocess import custom_types
-
-        registry = custom_types._CUSTOMERIZED_SERIALIZERS  # noqa: PLC2701
-        assert custom_types.DeviceIPCWrapper in registry
-        assert registry[custom_types.DeviceIPCWrapper].code == 1

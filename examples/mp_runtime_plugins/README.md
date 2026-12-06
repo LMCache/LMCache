@@ -3,7 +3,7 @@
 ## Overview
 
 This directory contains example runtime plugins designed for the
-**multiprocess (MP / ZMQ) server** mode of LMCache.
+**multiprocess (MP) server** mode of LMCache.
 
 > **Key difference from non-MP plugins:**
 > In MP mode the `LMCACHE_RUNTIME_PLUGIN_CONFIG` environment variable
