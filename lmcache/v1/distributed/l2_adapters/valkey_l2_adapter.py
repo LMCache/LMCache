@@ -29,7 +29,7 @@ from __future__ import annotations
 # Standard
 from collections import defaultdict
 from collections.abc import Sequence
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
 import functools
@@ -501,6 +501,13 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(slots=True, eq=False)
+class _StoredKey:
+    """Original byte charge. Each successful store gets a distinct record."""
+
+    size: int
+
+
 @dataclass
 class _SubmitTaskBatchState:
     """Shared per-batch state used by per-key future callbacks.
@@ -606,10 +613,9 @@ class ValkeyL2Adapter(L2AdapterInterface):
         # Client-side lock refcounts (in-flight lookups pin keys).
         self._locked_keys: dict[ObjectKey, int] = defaultdict(int)
 
-        # Stored sizes, so delete can report accurate per-key byte deltas.
-        # NOTE: grows unbounded under server-side eviction (delete is never
-        # called); shared across remote adapters, best fixed in the base class.
-        self._key_sizes: dict[ObjectKey, int] = {}
+        # Serialize accounting and listener publication, separately from task/FD state.
+        self._accounting_lock = threading.RLock()
+        self._stored_keys: dict[ObjectKey, _StoredKey] = {}
 
         self._next_task_id: L2TaskId = 0
         self._lock: threading.Lock = threading.Lock()
@@ -792,33 +798,34 @@ class ValkeyL2Adapter(L2AdapterInterface):
     def _finalize_store(self, batch: _SubmitTaskBatchState) -> None:
         """Publish the final ``L2StoreResult`` for ``batch``.
 
-        Accounting (``_notify_keys_stored``) is fired outside
-        ``self._lock`` so a slow listener cannot stall the next submit.
+        Publish the store and its byte charge together so an overlapping
+        delete cannot deliver an older notification after a rewrite.
         """
         all_ok = all(batch.per_key_ok)
 
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
         bytes_transferred = 0
-        with self._lock:
+        with self._accounting_lock:
             for k, sz, ok in zip(
                 batch.keys, batch.sizes, batch.per_key_ok, strict=True
             ):
                 if not ok:
                     continue
                 stored_keys.append(k)
-                if k in self._key_sizes:
-                    stored_sizes.append(0)
-                else:
-                    self._key_sizes[k] = sz
-                    stored_sizes.append(sz)
-                    bytes_transferred += sz
+                previous = self._stored_keys.get(k)
+                self._stored_keys[k] = _StoredKey(previous.size if previous else sz)
+                delta = 0 if previous else sz
+                stored_sizes.append(delta)
+                bytes_transferred += delta
+            if stored_keys:
+                self._notify_keys_stored(stored_keys, stored_sizes)
+
+        with self._lock:
             self._completed_stores[batch.task_id] = L2StoreResult(
                 all_ok, bytes_transferred
             )
 
-        if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
         self._store_efd.notify()
 
     def pop_completed_store_tasks(
@@ -1145,12 +1152,16 @@ class ValkeyL2Adapter(L2AdapterInterface):
         """Synchronously delete a batch of keys from Valkey.
 
         Locked keys (pinned by an in-flight lookup/load) are skipped —
-        deleting a value mid-read would corrupt the load. The remaining
-        keys are deleted; blocks until each per-key future completes or
-        ``request_timeout`` is hit. Only keys whose DEL actually removed a
-        value (glide returns ``1``) are reported via
-        ``_notify_keys_deleted`` with their original stored size from
-        ``_key_sizes``. A closed adapter deletes nothing.
+        deleting a value mid-read would corrupt the load. A completed DEL
+        confirms that the key was removed or was already absent. In either
+        case, release its recorded size and notify deletion listeners. If
+        a local store overlaps the delete, check whether the key still exists
+        before releasing its charge. A failed or superseded observation leaves
+        the key tracked for retry.
+        A closed adapter deletes nothing.
+
+        Args:
+            keys: Object keys to remove from Valkey.
         """
         if not keys:
             return
@@ -1166,26 +1177,36 @@ class ValkeyL2Adapter(L2AdapterInterface):
         if not deletable:
             return
 
+        with self._accounting_lock:
+            observed = [self._stored_keys.get(key) for key in deletable]
         wire_keys = [self._wire_key(k) for k in deletable]
         futures = [self._pool.submit_delete(wk) for wk in wire_keys]
-
-        deleted_keys: list[ObjectKey] = []
-        deleted_sizes: list[int] = []
-        for i, fut in enumerate(futures):
-            try:
-                deleted = bool(fut.result(timeout=self._config.request_timeout))
-            except Exception as e:
-                logger.warning("Valkey DEL failed for key idx %d: %s", i, e)
+        absent: dict[ObjectKey, _StoredKey | None] = {}
+        for key, wire_key, previous, future in zip(
+            deletable, wire_keys, observed, futures, strict=True
+        ):
+            if self._eviction_reply(future) is None:
                 continue
-            if not deleted:
-                continue
-            deleted_keys.append(deletable[i])
-            with self._lock:
-                size = self._key_sizes.pop(deletable[i], 0)
-            deleted_sizes.append(size)
+            with self._accounting_lock:
+                current = self._stored_keys.get(key)
+            if current is not previous and current is not None:
+                # SET and DEL use independent clients. Either may have run last.
+                exists = self._eviction_reply(self._pool.submit_exists(wire_key))
+                if exists is not False:
+                    continue
+            absent[key] = current
 
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        with self._accounting_lock:
+            deleted_keys: list[ObjectKey] = []
+            deleted_sizes: list[int] = []
+            for key, record in absent.items():
+                if self._stored_keys.get(key) is not record:
+                    continue
+                self._stored_keys.pop(key, None)
+                deleted_keys.append(key)
+                deleted_sizes.append(record.size if record else 0)
+            if deleted_keys:
+                self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``; the base
     # class maintains totals from ``_notify_keys_stored`` /
@@ -1241,6 +1262,18 @@ class ValkeyL2Adapter(L2AdapterInterface):
         self._lookup_efd.close()
         self._load_efd.close()
         logger.info("ValkeyL2Adapter closed")
+
+    def _eviction_reply(self, future: Future[bool]) -> bool | None:
+        """Return the DEL or EXISTS reply, or None if the outcome is unknown."""
+        try:
+            error = future.exception(timeout=self._config.request_timeout)
+        except (CancelledError, TimeoutError):
+            logger.exception("Valkey eviction request did not complete")
+            return None
+        if error is not None:
+            logger.warning("Valkey eviction request failed: %s", error)
+            return None
+        return future.result()
 
     def _new_task_id(self) -> L2TaskId:
         """Allocate the next task id. Caller must hold ``self._lock``."""
