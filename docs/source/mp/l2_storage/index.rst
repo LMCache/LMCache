@@ -214,8 +214,11 @@ policy evicts a fraction of the least-recently-used keys.
      - Description
    * - ``--eviction-policy``
      - *(required)*
-     - Policy name: ``LRU``, ``ARC``, ``IsolatedLRU``, or ``noop``. ``ARC``
+     - Policy name: ``LRU``, ``ARC``, ``IsolatedLRU``, ``S3FIFO``, or
+       ``noop``. ``ARC``
        balances recent and frequent keys using key-only ghost history.
+       ``S3FIFO`` uses small, main, and key-only ghost FIFO queues with 2-bit
+       frequency counters to filter one-hit scans.
        ``IsolatedLRU``
        maintains one LRU list per ``cache_salt`` and relies on per-salt
        quotas registered via the ``/quota`` HTTP endpoints; see
@@ -259,7 +262,8 @@ drops by ``eviction_ratio``.
      - Description
    * - ``eviction_policy``
      - *(required)*
-     - Policy name: ``"LRU"``, ``"ARC"``, ``"IsolatedLRU"``, or ``"noop"``.
+     - Policy name: ``"LRU"``, ``"ARC"``, ``"IsolatedLRU"``, ``"S3FIFO"``,
+       or ``"noop"``.
    * - ``trigger_watermark``
      - ``0.8``
      - Adapter usage fraction [0, 1] above which eviction is triggered.
@@ -286,6 +290,8 @@ drops by ``eviction_ratio``.
 To use ARC for an adapter, set ``"eviction_policy": "ARC"`` in that
 adapter's ``"eviction"`` object. ARC operates independently for each adapter
 because every ``L2AdapterEvictionState`` owns its own policy instance.
+Similarly, set ``"eviction_policy": "S3FIFO"`` to enable per-adapter S3-FIFO
+eviction.
 
 **Adapter support:**
 

@@ -73,7 +73,7 @@ JSON spec passed to `--l2-adapter`:
 
 | Field               | Type    | Default | Description                                                     |
 |---------------------|---------|---------|-----------------------------------------------------------------|
-| `eviction_policy`   | string  | —       | Policy name: `"LRU"`, `"ARC"`, `"IsolatedLRU"`, or `"noop"`. Required. |
+| `eviction_policy`   | string  | —       | Policy name: `"LRU"`, `"ARC"`, `"IsolatedLRU"`, `"S3FIFO"`, or `"noop"`. Required. |
 | `trigger_watermark` | float   | `0.8`   | Usage fraction [0, 1] above which eviction is triggered.        |
 | `eviction_ratio`    | float   | `0.2`   | Fraction of **used** capacity to evict each cycle.              |
 
@@ -157,6 +157,7 @@ to evict. It has no knowledge of adapters or listeners:
 EvictionPolicy (abstract)
   ├─ LRUEvictionPolicy   — evicts least-recently-used keys
   ├─ ARCEvictionPolicy   — balances recent and frequently accessed keys
+  ├─ S3FIFOEvictionPolicy — small/main/ghost FIFOs with 2-bit frequency counters
   ├─ IsolatedLRUEvictionPolicy — maintains one LRU list per cache salt
   └─ NoOpEvictionPolicy  — never evicts
 ```
@@ -178,6 +179,16 @@ break a tie at the adaptive boundary. MP eviction runs later in an independent
 pressure loop, so there is no corresponding `x`. The MP policy follows the
 request-independent threshold used by vLLM's CPU-offload ARC variant: select
 from `T1` when `len(T1) >= int(p)`, otherwise select from `T2`.
+
+`S3FIFOEvictionPolicy` implements the SOSP'23 S3-FIFO algorithm with three FIFO
+queues (`small`, `main`, and key-only `ghost`) and 2-bit saturating frequency
+counters (`0..3`). New keys enter `small` (default 10% of observed resident
+capacity). On eviction, accessed keys in `small` (`freq > 0`) are promoted to
+`main`, while unaccessed one-hit keys are evicted and—once removal is
+confirmed—recorded in `ghost`. Keys in `main` receive second chances while
+`freq > 0` and are evicted without entering `ghost` once `freq` reaches `0`.
+Recreated keys found in `ghost` bypass probation and enter `main` directly.
+Hit-path touches only increment a counter in O(1) without reordering queues.
 
 ## Adapter Implementation Guide
 
@@ -293,7 +304,8 @@ for each L2AdapterEvictionState:
 ## Relationship to L1 Eviction
 
 L1 and L2 eviction share the same policy classes (`LRUEvictionPolicy`,
-`ARCEvictionPolicy`, `IsolatedLRUEvictionPolicy`, `NoOpEvictionPolicy`) and the
+`ARCEvictionPolicy`, `S3FIFOEvictionPolicy`, `IsolatedLRUEvictionPolicy`,
+`NoOpEvictionPolicy`) and the
 same listener-bridge pattern (composition over multi-inheritance). They differ
 in how they are wired:
 
