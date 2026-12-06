@@ -26,6 +26,7 @@ from lmcache.v1.common.periodic_thread import (
     ThreadRunSummary,
     create_periodic_thread,
 )
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
@@ -67,6 +68,8 @@ class EngineDrivenContextEntry:
         worker_set_id: ID shared by workers that can be unregistered together.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
+        token_hasher: Registered token hasher for this instance's model and
+            world size, captured at registration while holding a registry ref.
     """
 
     metadata: EngineDrivenContextMetadata
@@ -76,6 +79,7 @@ class EngineDrivenContextEntry:
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     worker_set_id: str | None = None
+    token_hasher: TokenHasher | None = None
 
 
 class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -547,6 +551,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
             )
+        entry.token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            payload.model_name, payload.world_size
+        )
         with self._lock:
             self._engine_driven_contexts[payload.instance_id] = entry
             self._strategies[payload.instance_id] = strategy
@@ -675,7 +682,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             group_keys=group_keys,
             skipped_chunks=skipped_chunks,
         )
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(
+            key.request_id, entry.token_hasher
+        )
         session.extras["store_start_time"] = time.perf_counter()
         self._start_transfer(
             key,
@@ -724,7 +733,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
         last_page = chunk_count == 0
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(
+            key.request_id, entry.token_hasher
+        )
         st = None
         result = False
         try:
@@ -867,7 +878,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     key, instance_id, chunk_start, end, window_keys, window_firsts
                 )
             raise
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(
+            key.request_id, entry.token_hasher
+        )
         if chunk_start == 0:
             session.extras["retrieve_start_time"] = time.perf_counter()
             if response.success:
@@ -964,7 +977,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             Whether the transfer is recorded as successful.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(
+            key.request_id, entry.token_hasher
+        )
         st = session.extras.pop("retrieve_start_time", None)
         with self._lock:
             unread = self._unread_retrieve_pages.pop(

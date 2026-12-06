@@ -263,6 +263,9 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    # Registered token hasher for this request's model; None on no_gpu_context
+    # early exits (no registration exists yet).
+    token_hasher: TokenHasher | None = None
 
 
 class LookupModule(DiscoverableModule):
@@ -395,6 +398,7 @@ class LookupModule(DiscoverableModule):
             self._register_empty_prefetch_job(
                 key,
                 chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 early_exit_reason="empty_chunk_hashes",
             )
             return
@@ -465,6 +469,7 @@ class LookupModule(DiscoverableModule):
             self._register_empty_prefetch_job(
                 key,
                 chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 early_exit_reason="no_group_layout_descs",
             )
             return
@@ -486,6 +491,7 @@ class LookupModule(DiscoverableModule):
                 key,
                 requested_tokens=looked_up_tokens,
                 chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
                 attn_desc=attn_desc,
                 engine_covered_chunks=start_chunk,
@@ -520,6 +526,7 @@ class LookupModule(DiscoverableModule):
                 key,
                 requested_tokens=probed_tokens,
                 chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
                 attn_desc=attn_desc,
                 start_chunk=start_chunk,
@@ -594,6 +601,7 @@ class LookupModule(DiscoverableModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
+                token_hasher=token_hasher,
             )
         )
 
@@ -882,6 +890,7 @@ class LookupModule(DiscoverableModule):
         key: IPCCacheServerKey,
         requested_tokens: int = 0,
         chunk_size: int | None = None,
+        token_hasher: TokenHasher | None = None,
         num_object_groups: int = 1,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         start_chunk: int = 0,
@@ -895,6 +904,7 @@ class LookupModule(DiscoverableModule):
             key: The lookup's cache key.
             requested_tokens: Hit-rate denominator tokens; 0 on early exits.
             chunk_size: Effective chunk size, when registration is known.
+            token_hasher: Registered token hasher, when registration is known.
             num_object_groups: Object groups of the request's layout.
             attn_desc: The request's attention window descriptor.
             start_chunk: First chunk of the looked-up range; reported as the
@@ -938,6 +948,7 @@ class LookupModule(DiscoverableModule):
                 cache_salt=key.cache_salt,
                 early_exit_reason=early_exit_reason,
                 unfull_chunk_lookup_key=key if probe_unfull_chunk else None,
+                token_hasher=token_hasher,
             )
         )
 
@@ -985,7 +996,16 @@ class LookupModule(DiscoverableModule):
         # hit prefix, sliding-window groups only its in-window suffix).
         # The unfull chunk's owners join the full chunks', so a retrieve and
         # free_lookup_locks release it on the L1 that holds its locks.
-        session = self._ctx.session_manager.get_or_create(job.request_id)
+        if job.early_exit_reason == "no_gpu_context":
+            # No model was registered at lookup time, so avoid creating a new
+            # session pinned to the server default hasher.
+            session = self._ctx.session_manager.get(job.request_id)
+        elif job.token_hasher is not None:
+            session = self._ctx.session_manager.get_or_create(
+                job.request_id, job.token_hasher
+            )
+        else:
+            session = self._ctx.session_manager.get_or_create(job.request_id)
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
             self._lock_unfull_chunk(
                 job.unfull_chunk_lookup_key, found_count, job.attn_desc
@@ -993,11 +1013,12 @@ class LookupModule(DiscoverableModule):
             if job.unfull_chunk_lookup_key is not None
             else (0, 0, {})
         )
-        session.record_prefetch_result(
-            found_count,
-            tuple(range(job.attn_desc.num_object_groups)),
-            {**result.l1_owners, **unfull_chunk_owners},
-        )
+        if session is not None:
+            session.record_prefetch_result(
+                found_count,
+                tuple(range(job.attn_desc.num_object_groups)),
+                {**result.l1_owners, **unfull_chunk_owners},
+            )
 
         chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size
