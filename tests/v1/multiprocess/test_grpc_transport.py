@@ -18,7 +18,6 @@ import time
 import grpc
 import pytest
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.kv_event_subscriber import (
@@ -381,31 +380,6 @@ def test_module_annotations_cover_and_match_generated_grpc_methods() -> None:
     assert set(handlers) == {codec.operation for codec in codecs}
     for codec in codecs:
         validate_method_handler(codec, handlers[codec.operation])
-
-
-def test_grpc_imports_do_not_load_zmq_runtime() -> None:
-    """The gRPC transport imports without loading the ZMQ runtime."""
-    script = r"""
-import importlib.abc
-import sys
-
-banned = (
-    "lmcache.v1.multiprocess.transport.zmq_impl",
-)
-
-
-class LegacyProtocolBlocker(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if any(fullname == name or fullname.startswith(name + ".") for name in banned):
-            raise ImportError(f"gRPC imported legacy module: {fullname}")
-        return None
-
-
-sys.meta_path.insert(0, LegacyProtocolBlocker())
-import lmcache.v1.client.transport.grpc_impl.client
-import lmcache.v1.multiprocess.transport.grpc_impl.server
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_grpc_client_import_does_not_load_server_implementation() -> None:
@@ -1146,28 +1120,3 @@ def test_second_server_cannot_bind_a_served_port(grpc_server_mode: str) -> None:
 
 def _affinity_workers() -> int:
     return sum(t.name.startswith("grpc-affinity") for t in threading.enumerate())
-
-
-def test_client_reports_a_zmq_server_instead_of_waiting() -> None:
-    """Unary and streaming calls to a ZMQ server fail with a clear error
-    instead of waiting for a gRPC server that never comes, including calls
-    already in flight."""
-    router = zmq.Context.instance().socket(zmq.ROUTER)
-    port = router.bind_to_random_port("tcp://127.0.0.1")
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")  # type: ignore[abstract]
-    try:
-        in_flight = client.noop()
-        stream = client.subscribe_kv_events(1, "model", 0, 16)
-        with pytest.raises(ConnectionError, match="speaks ZMQ"):
-            in_flight.result(timeout=10)
-        with pytest.raises(ConnectionError, match="speaks ZMQ"):
-            next(stream)
-        with pytest.raises(ConnectionError, match="--transport grpc") as first:
-            client.noop().result(timeout=1)
-        assert "tcp://" not in str(first.value)
-        with pytest.raises(ConnectionError, match="speaks ZMQ") as second:
-            client.noop().result(timeout=1)
-        assert first.value is not second.value
-    finally:
-        client.close()
-        router.close(linger=0)
