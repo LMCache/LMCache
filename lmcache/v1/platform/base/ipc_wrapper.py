@@ -180,8 +180,9 @@ class DeviceIPCWrapper:
         if device_index is None:
             raise RuntimeError(
                 f"Device UUID {device_uuid} not found in the discovered "
-                "devices. Please make sure the process can see all the "
-                "accelerator devices"
+                "devices. Device IPC requires both processes to run on the "
+                "same host and the referenced device to be visible to the "
+                "receiving process."
             )
         return device_index
 
