@@ -68,6 +68,8 @@ class FakeBackend(GDSBackend):
         self.aligned = aligned
         self.slab = FakeSlab(1 << 26)
         self.calls: list[tuple[str, int]] = []
+        # Registering one of these stream handles as aligned fails.
+        self.failing_aligned: set[int] = set()
 
     def supports_aligned_streams(self) -> bool:
         return self.aligned
@@ -85,6 +87,8 @@ class FakeBackend(GDSBackend):
         self.calls.append(("stream", raw_stream))
 
     def register_aligned_stream(self, raw_stream: int) -> None:
+        if raw_stream in self.failing_aligned:
+            raise RuntimeError("stream registration failed")
         self.calls.append(("aligned_stream", raw_stream))
 
     def deregister_stream(self, raw_stream: int) -> None:

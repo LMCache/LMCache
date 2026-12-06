@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """NVMe DMA engine: objects held in a GDS slab.
 
-The context owns staging slots registered with the slab. With the slab's
-io_concurrency set, it reads or writes up to that many chunks of a run at
-once, each on a slot stream of its own, in whole aligned pages. The overlap
-scheduling, the aligned layout and the byte check before a scatter are
-Dongjoo Seo's (DongDongJu), from LMCache PR #5701.
+The context owns staging slots, each registered with the slab on its own.
+With the slab's io_concurrency set, it reads or writes up to that many
+chunks of a run at once, each on a slot stream of its own, in whole aligned
+pages. The overlap scheduling, the aligned layout, the per-slot registration
+and the byte check before a scatter are Dongjoo Seo's (DongDongJu), from
+LMCache PR #5701.
 """
 
 # Standard
@@ -21,6 +22,7 @@ import torch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.gpu_connector.gds_context import (
     GDSContext,
+    GdsIOError,
     SlabDirection,
     deregister_gds_gpu_buffer,
     get_l1_gds_context,
@@ -32,8 +34,12 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAContext,
+    UnconfirmedDMAError,
+)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
+from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform import torch_dev
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.dma_resources import SlotStaging
@@ -47,7 +53,7 @@ measured with 64 KiB."""
 
 _PAGE = 4096
 
-# Slots a context could neither drain nor order behind: kept, never freed.
+# Slots whose streams a context could not drain: kept, never freed.
 _abandoned_slots: list[SlotStaging] = []
 
 
@@ -128,7 +134,7 @@ class NvmeDmaContext(DMAContext):
     """Slab-backed objects, staged in slots of its own.
 
     Without a live slab it holds nothing. Otherwise it allocates
-    max_batch_size slots, registers them on the cache context's stream, and
+    max_batch_size slots, registers each on the cache context's stream, and
     stages every step there, so the cache context's own staging needs no GDS
     registration. With io_concurrency set it also opens that many slot
     streams, registered for aligned I/O, and takes eligible runs whole.
@@ -150,8 +156,8 @@ class NvmeDmaContext(DMAContext):
         self._slots: SlotStaging | None = None
         self._slot_streams: list[Any] = []
         self._aligned_slabs: list[GDSContext] = []
-        # Set when slot DMA may still run and cannot be ordered: the slots
-        # must not be used or freed again.
+        # Set when a slot stream could not be drained: its DMA may still
+        # run, so the slots must not be used or freed again.
         self._abandoned = False
         slabs = live_gds_contexts()
         if not slabs:
@@ -159,8 +165,7 @@ class NvmeDmaContext(DMAContext):
         slots = cache_context.allocate_dma_staging(
             cache_context.max_batch_size, STAGING_ALIGNMENT
         )
-        with torch_dev.stream(cache_context.stream):
-            register_gds_gpu_buffer(slots.buffer)
+        self._register_slots(slots, cache_context.max_batch_size)
         self._slots = slots
         self._staging = slots
         concurrency = min(
@@ -189,8 +194,8 @@ class NvmeDmaContext(DMAContext):
         Raises:
             ValueError: If a retrieve finds a None object.
             GdsIOError: If a read or write fell short.
-            RuntimeError: If a slot stream could not be drained; the cache
-                context's stream is ordered after the slots first.
+            UnconfirmedDMAError: If a slot stream could not be drained: its
+                DMA may still run, and the slots are not used again.
         """
         if self._slots is None or not self._slot_streams or self._abandoned:
             return False
@@ -253,33 +258,56 @@ class NvmeDmaContext(DMAContext):
         if not drained:
             _abandoned_slots.append(slots)
             return
+        self._deregister_slots(slots, self._cache_context.max_batch_size)
+
+    def _register_slots(self, slots: SlotStaging, count: int) -> None:
+        """Register each slot as a buffer of its own; all or none.
+
+        No registered region then spans two slots, so two slot streams never
+        transfer into one region.
+        """
+        done = 0
+        try:
+            with torch_dev.stream(self._cache_context.stream):
+                for slot in range(count):
+                    register_gds_gpu_buffer(slots.slot_buffer(slot))
+                    done += 1
+        except BaseException:
+            self._deregister_slots(slots, done)
+            raise
+
+    def _deregister_slots(self, slots: SlotStaging, count: int) -> None:
+        """Deregister the first count slots."""
         with torch_dev.stream(self._cache_context.stream):
-            deregister_gds_gpu_buffer(slots.buffer)
+            for slot in range(count):
+                deregister_gds_gpu_buffer(slots.slot_buffer(slot))
 
     def _open_slot_streams(self, count: int, slabs: list[GDSContext]) -> None:
         """Create count slot streams and register them with each slab.
 
-        A stream that cannot be aligned (it is already an ordinary one)
-        turns overlap off instead of failing.
+        A stream that cannot be aligned (it is an ordinary one, or another
+        owner's) turns overlap off instead of failing. Any failure leaves no
+        stream registered.
         """
         device = self._cache_context.device
         streams = [self._cache_context.create_dma_stream() for _ in range(count)]
-        for slab in slabs:
-            registered = []
-            try:
+        registered: list[tuple[GDSContext, Any]] = []
+        try:
+            for slab in slabs:
                 for stream in streams:
                     slab.register_aligned_stream(device, stream)
-                    registered.append(stream)
-            except ValueError as error:
-                logger.warning("NVMe transfers stay in order: %s", error)
-                for stream in registered:
+                    registered.append((slab, stream))
+        except BaseException as error:
+            for slab, stream in reversed(registered):
+                try:
                     slab.deregister_aligned_stream(device, stream)
-                for done in self._aligned_slabs:
-                    for stream in streams:
-                        done.deregister_aligned_stream(device, stream)
-                self._aligned_slabs = []
-                return
-            self._aligned_slabs.append(slab)
+                except Exception:
+                    logger.exception("Could not release an NVMe slot stream")
+            if not isinstance(error, ValueError):
+                raise
+            logger.warning("NVMe transfers stay in order: %s", error)
+            return
+        self._aligned_slabs = list(slabs)
         self._slot_streams = streams
 
     def _slab_for(
@@ -334,18 +362,16 @@ class NvmeDmaContext(DMAContext):
     ) -> None:
         """Queue each step on slot stream i % n, retiring the oldest first.
 
-        A retired read is checked, then scattered on its slot stream; a
-        retired write is checked. Whatever happens, the cache context's
-        stream ends up waiting for every slot stream used, so what the
-        handler queues there next runs after the slots' DMA.
+        A retired read is checked, scattered on its slot stream and
+        waited for; a retired write is checked. Nothing is in flight on
+        return, so what the handler queues next needs no wait.
         """
         cache_stream = self._cache_context.stream
         streams = self._slot_streams
         is_h2d = direction == lmcache_native.TransferDirection.H2D
         slab_direction = SlabDirection.READ if is_h2d else SlabDirection.WRITE
         pending: deque[_Pending] = deque()
-        used = streams[: len(steps)]
-        for stream in used:
+        for stream in streams[: len(steps)]:
             stream.wait_stream(cache_stream)
         try:
             for index, step in enumerate(steps):
@@ -368,49 +394,47 @@ class NvmeDmaContext(DMAContext):
             while pending:
                 self._retire(slab, pending[0], is_h2d, slots)
                 pending.popleft()
-        except BaseException:
-            self._drain_quietly(slab, pending)
-            raise
-        finally:
-            self._order_after(used)
+        except BaseException as error:
+            if self._drain(slab, pending):
+                raise
+            self._abandoned = True
+            raise UnconfirmedDMAError(
+                "An NVMe slot stream could not be drained; its slots are abandoned"
+            ) from error
 
     def _retire(
         self, slab: GDSContext, item: _Pending, is_h2d: bool, slots: SlotStaging
     ) -> None:
-        """Drain the chunk's slot stream and check its I/O; scatter a read."""
+        """Drain the chunk's slot stream and check its I/O; scatter a read
+        and wait for it, so the slot is free and the blocks are written."""
+        device = self._cache_context.device
         stream = self._slot_streams[item.slot]
-        slab.synchronize_and_check(self._cache_context.device, stream)
+        slab.synchronize_and_check(device, stream)
         if is_h2d:
             with torch_dev.stream(stream):
                 item.step.launch_kernels(
                     _OneSlot(slots, item.slot), item.step.block_ids
                 )
+            platform_stream.synchronize_stream(device, stream)
 
-    def _drain_quietly(self, slab: GDSContext, pending: deque[_Pending]) -> None:
-        """Drain what is still queued after a failure; errors are logged."""
+    def _drain(self, slab: GDSContext, pending: deque[_Pending]) -> bool:
+        """Drain what is still queued after a failure; errors are logged.
+
+        Returns:
+            False if a slot stream could not be drained.
+        """
+        drained = True
         for item in pending:
             try:
                 slab.synchronize_and_check(
                     self._cache_context.device, self._slot_streams[item.slot]
                 )
+            except GdsIOError:
+                logger.exception("NVMe slot %d fell short", item.slot)
             except Exception:
                 logger.exception("NVMe slot %d did not drain", item.slot)
-
-    def _order_after(self, streams: Sequence[Any]) -> None:
-        """Make the cache context's stream wait for streams.
-
-        Raises:
-            RuntimeError: If it cannot; the slots are abandoned.
-        """
-        try:
-            for stream in streams:
-                self._cache_context.stream.wait_stream(stream)
-        except Exception as error:
-            self._abandoned = True
-            raise RuntimeError(
-                "Could not order the cache context after the NVMe slot "
-                "streams; the slots are abandoned"
-            ) from error
+                drained = False
+        return drained
 
 
 def _padded(buffer: torch.Tensor, region: torch.Tensor) -> torch.Tensor:

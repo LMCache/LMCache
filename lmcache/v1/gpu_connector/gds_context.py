@@ -200,7 +200,8 @@ class GDSContext:
         self._nbytes: list[int] = []
         self._registered_streams: set[int] = set()  # maintained for close()
         # Aligned streams (raw handle -> users) and how many may overlap.
-        self._aligned_streams: dict[int, int] = {}
+        # Raw handle -> the stream object that registered it, its only user.
+        self._aligned_streams: dict[int, object] = {}
         self._io_concurrency = 0
 
     def initialize(self, config: GdsL1Config) -> None:
@@ -351,45 +352,52 @@ class GDSContext:
             self._submissions.pop(raw_stream, None)
 
     def register_aligned_stream(self, device: object, stream: object) -> None:
-        """Register a stream for transfer_aligned_async; once per use.
+        """Register a stream for transfer_aligned_async.
+
+        The stream has one owner: synchronize_and_check checks everything
+        its handle ran, so a second user would take the first one's results.
+        Registering the same stream again does nothing.
 
         Args:
             device: Device owning the stream.
             stream: A stream of its own, not one a buffer is registered on.
 
         Raises:
-            ValueError: If the stream is registered as an ordinary stream.
+            ValueError: If the stream is registered as an ordinary stream,
+                or its handle belongs to another stream object.
             NotImplementedError: If the backend has no aligned streams.
         """
         raw_stream = platform_stream.stream_handle(device, stream)
         with self._registry_lock:
             if raw_stream in self._registered_streams:
                 raise ValueError("An ordinary stream cannot also be an aligned one")
-            if raw_stream not in self._aligned_streams:
-                self.backend.register_aligned_stream(raw_stream)
-                self._aligned_streams[raw_stream] = 0
-            self._aligned_streams[raw_stream] += 1
+            if raw_stream in self._aligned_streams:
+                if self._aligned_streams[raw_stream] is not stream:
+                    raise ValueError("The aligned stream belongs to another owner")
+                return
+            self.backend.register_aligned_stream(raw_stream)
+            self._aligned_streams[raw_stream] = stream
 
     def deregister_aligned_stream(self, device: object, stream: object) -> None:
-        """Drain the stream, then drop one use; the last use releases it.
+        """Drain the stream, then release it.
 
         Args:
             device: Device owning the stream.
-            stream: A stream passed to register_aligned_stream.
+            stream: A stream passed to register_aligned_stream; any other
+                is left alone.
 
         Raises:
             RuntimeError: If the drain fails; the stream stays registered.
         """
-        platform_stream.synchronize_stream(device, stream)
         raw_stream = platform_stream.stream_handle(device, stream)
+        with self._registry_lock:
+            if self._aligned_streams.get(raw_stream) is not stream:
+                return
+        platform_stream.synchronize_stream(device, stream)
         with self._submissions_lock:
             self._submissions.pop(raw_stream, None)
         with self._registry_lock:
-            users = self._aligned_streams.get(raw_stream, 0)
-            if users > 1:
-                self._aligned_streams[raw_stream] = users - 1
-                return
-            if users == 1 and self.initialized:
+            if self.initialized:
                 try:
                     self.backend.deregister_stream(raw_stream)
                 except Exception as e:

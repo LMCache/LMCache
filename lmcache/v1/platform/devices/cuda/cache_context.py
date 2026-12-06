@@ -342,6 +342,28 @@ class _TempGPUBuffer:
         )
 
 
+class _OwnedCUDAStream(torch.cuda.ExternalStream):
+    """A CUDA stream created for one owner, and the object keeping it alive.
+
+    torch.cuda.Stream hands out streams of a per-device pool, so two owners
+    can get the same one. From LMCache PR #5701.
+    """
+
+    cupy_stream: "cupy.cuda.Stream"
+
+    @classmethod
+    def create(cls, device: torch.device) -> "_OwnedCUDAStream":
+        """Create a stream on device that nothing else uses."""
+        # Third Party
+        import cupy
+
+        with torch.cuda.device(device):
+            owner = cupy.cuda.Stream(non_blocking=True)
+            stream = cls(owner.ptr, device=device)
+            stream.cupy_stream = owner
+            return stream
+
+
 class GPUCacheContext(BaseCacheContext):
     """
     Manages the shape and pointers to vLLM GPU KV cache tensors.
@@ -655,5 +677,5 @@ class GPUCacheContext(BaseCacheContext):
         return self._temp_buffer.get_cache_size_per_token()
 
     def create_dma_stream(self) -> Any:
-        """Return a new stream on the device for a DMA to own."""
-        return torch_dev.Stream(device=self.device_)
+        """Return a new stream on the device that only the DMA uses."""
+        return _OwnedCUDAStream.create(self.device_)

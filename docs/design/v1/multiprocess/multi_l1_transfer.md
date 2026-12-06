@@ -177,9 +177,10 @@ class NvmeDmaContext(DMAContext):
     def __init__(self, engine, cache_context):
         # Nothing without a live GDS slab. Otherwise:
         slots = cache_context.allocate_dma_staging(max_batch_size, 64 KiB)
-        register_gds_gpu_buffer(slots.buffer)       # on the context's stream
+        for slot in range(max_batch_size):          # on the context's stream
+            register_gds_gpu_buffer(slots.slot_buffer(slot))
         self._staging = slots                       # every step stages here
-        # io_concurrency > 0: that many slot streams, aligned for cuFile
+        # io_concurrency > 0: that many private slot streams, aligned for cuFile
         streams = [cache_context.create_dma_stream() for _ in range(n)]
         slab.register_aligned_stream(device, stream)
 
@@ -191,9 +192,17 @@ class NvmeDmaContext(DMAContext):
 
 - **Slots.** `SlotStaging` starts every object group of every slot on a
   64 KiB address, so each object's region is page aligned; the cache
-  context's own staging is no longer registered with GDS. Cost on a server
-  with a GDS L1: one more buffer of `max_batch_size` chunks per cache
+  context's own staging is no longer registered with GDS. Each slot is
+  registered with GDS as a buffer of its own, so no registered region spans
+  two slots and two slot streams never transfer into one region. Cost on a
+  server with a GDS L1: one more buffer of `max_batch_size` chunks per cache
   context, plus under 64 KiB of padding per object group and slot.
+- **Slot streams.** On CUDA `create_dma_stream` creates a stream only the
+  DMA uses; `torch.cuda.Stream` comes from a per-device pool and can be
+  another context's. A slab's aligned stream has one owner: a handle another
+  stream object registered is refused, and overlap stays off for that
+  context. Otherwise one context would check and consume the other's
+  transfers in `synchronize_and_check`.
 - **Eligible run.** Every object is a `GDSMemoryObject` of one slab with
   `io_concurrency > 0`, its size is its staging region's, and its slab space
   is whole aligned pages. A retrieve also needs host block ids with no block
@@ -201,16 +210,18 @@ class NvmeDmaContext(DMAContext):
 - **Overlap.** Chunk i goes to slot stream i % n. The slot streams first
   wait on the cache context's stream. A read is drained and its byte count
   checked (`synchronize_and_check`) before its scatter is launched on its
-  slot stream; a write is gathered, padded with zeros to a page, written,
-  and checked when its slot is needed again or at the end.
-- **Failure.** On any error the context drains what it can, then makes the
-  cache context's stream wait for every slot stream used, so the read-lock
-  release, write commit or abort the handler queues there runs after the
-  slots' DMA. A short transfer raises `GdsIOError` (the stream drained); a
-  failed drain raises the platform's error and keeps the transfers so a later
-  drain checks them. If even the wait cannot be queued, the slots are
-  abandoned: later runs decline, `run_step` raises, and `close` neither
-  deregisters nor frees them.
+  slot stream, and the scatter is waited for before the slot is reused; a
+  write is gathered, padded with zeros to a page, written, and checked when
+  its slot is needed again or at the end. Nothing is in flight when the run
+  returns, so the cache context's stream needs no wait.
+- **Failure.** On any error the context drains every slot stream still in
+  use. A short transfer raises `GdsIOError` (the stream drained). If a slot
+  stream cannot be drained, its DMA may still run: the context raises
+  `UnconfirmedDMAError` and abandons its slots (later runs decline,
+  `run_step` raises, `close` neither deregisters nor frees them). On that
+  error `retrieve` records no completion event and releases no read lock,
+  and the engine gets the error instead of a result. A stream registration
+  that fails part-way is undone before the error is raised.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.

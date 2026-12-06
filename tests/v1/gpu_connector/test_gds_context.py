@@ -573,7 +573,9 @@ def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backen
 @requires_gds
 def test_gds_aligned_streams_overlap_writes_and_reads(gds_slab_dir: Path):
     """Four chunks written then read back, each on its own aligned stream,
-    all in flight at once; the size is not a whole page, so padding moves."""
+    all in flight at once; the size is not a whole page, so padding moves.
+    Each slot is registered on its own: the 24 MiB slots do not line up with
+    the 16 MiB registration regions."""
     cfg = GdsL1Config(
         file_location=str(gds_slab_dir), size_in_bytes=64 << 20, io_concurrency=4
     )
@@ -583,7 +585,7 @@ def test_gds_aligned_streams_overlap_writes_and_reads(gds_slab_dir: Path):
         ctx.close()
         pytest.skip("this GDS backend has no aligned streams")
     mgr = GDSL1MemoryManager(cfg)
-    size, stride = (4 << 20) + 100, 8 << 20
+    size, stride = (4 << 20) + 100, 24 << 20
     err, objs = mgr.allocate(
         MemoryLayoutDesc(shapes=[torch.Size([size])], dtypes=[torch.uint8]), 4
     )
@@ -594,9 +596,11 @@ def test_gds_aligned_streams_overlap_writes_and_reads(gds_slab_dir: Path):
     staging = staging[first : first + 4 * stride]
     streams = [torch_dev.Stream() for _ in range(4)]
     padded = -(-size // 4096) * 4096
-    regions = [staging[i * stride : i * stride + padded] for i in range(4)]
+    slots = [staging[i * stride : (i + 1) * stride] for i in range(4)]
+    regions = [slot[:padded] for slot in slots]
     try:
-        ctx.register_gpu_buffer(staging)
+        for slot in slots:
+            ctx.register_gpu_buffer(slot)
         for stream in streams:
             ctx.register_aligned_stream(device, stream)
         for i, region in enumerate(regions):
@@ -617,6 +621,7 @@ def test_gds_aligned_streams_overlap_writes_and_reads(gds_slab_dir: Path):
             assert torch.all(region[:size] == i + 1).item()
         for stream in streams:
             ctx.deregister_aligned_stream(device, stream)
-        ctx.deregister_gpu_buffer(staging)
+        for slot in slots:
+            ctx.deregister_gpu_buffer(slot)
     finally:
         ctx.close()

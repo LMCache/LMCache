@@ -101,18 +101,19 @@ def test_io_concurrency_is_zero_to_four(value):
         GdsL1Config("fake://slab", 1 << 26, io_concurrency=value)
 
 
-def test_an_aligned_stream_is_registered_once_per_use_and_released_last(
+def test_an_aligned_stream_belongs_to_the_one_that_registered_it(
     context, backend, streams
 ):
+    """Two owners of one handle would check each other's transfers."""
     stream = SimpleNamespace(handle=21)
     context.register_aligned_stream("cpu", stream)
     context.register_aligned_stream("cpu", stream)
     assert backend.calls == [("aligned_stream", 21)]
-    context.deregister_aligned_stream("cpu", stream)
-    assert ("deregister_stream", 21) not in backend.calls
+    with pytest.raises(ValueError, match="another owner"):
+        context.register_aligned_stream("cpu", SimpleNamespace(handle=21))
     context.deregister_aligned_stream("cpu", stream)
     assert backend.calls[-1] == ("deregister_stream", 21)
-    assert streams.synced == [21, 21]
+    assert streams.synced == [21]
 
 
 def test_a_stream_is_either_aligned_or_ordinary(context, streams):

@@ -154,3 +154,21 @@ def test_dma_staging_without_alignment_is_packed():
     ]
     assert offsets == [0, 37, 81, 118]
     assert staging.buffer.numel() == 162
+
+
+def test_a_dma_staging_slot_is_one_range_holding_its_object_groups():
+    staging = _two_object_groups(3, 4096)
+    end = staging.buffer.data_ptr()
+    for slot in range(3):
+        whole = staging.slot_buffer(slot)
+        last = staging.get_temp_object_group_buffer(slot, 1)
+        # The slots follow each other and fill the buffer.
+        assert whole.data_ptr() == end
+        assert (
+            whole.data_ptr() == staging.get_temp_object_group_buffer(slot, 0).data_ptr()
+        )
+        end = whole.data_ptr() + whole.numel()
+        assert end >= last.data_ptr() + last.numel()
+    assert end == staging.buffer.data_ptr() + staging.buffer.numel()
+    with pytest.raises(ValueError, match="slot"):
+        staging.slot_buffer(3)

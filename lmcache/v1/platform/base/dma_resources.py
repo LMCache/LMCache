@@ -70,6 +70,31 @@ class SlotStaging:
         """The whole allocation, as one flat uint8 tensor."""
         return self._buffer
 
+    def slot_buffer(self, slot: int) -> torch.Tensor:
+        """Return one slot whole: every byte of the buffer is in one slot.
+
+        Args:
+            slot: The slot.
+
+        Returns:
+            Its flat uint8 range, from its first object group to the next
+            slot or the end of the buffer.
+
+        Raises:
+            ValueError: If the slot does not exist.
+        """
+        if not 0 <= slot < self._slots:
+            raise ValueError(
+                f"Invalid slot {slot} for a staging of {self._slots} slots"
+            )
+        start = self._object_group_regions[(slot, 0)][0]
+        end = (
+            self._object_group_regions[(slot + 1, 0)][0]
+            if slot + 1 < self._slots
+            else self._buffer.numel()
+        )
+        return self._buffer[start:end]
+
     def get_temp_object_group_buffer(
         self, batch_idx: int, object_group_idx: int
     ) -> torch.Tensor:
