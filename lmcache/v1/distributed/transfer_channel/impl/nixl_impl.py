@@ -472,7 +472,7 @@ class NixlTransferChannelContext(TransferChannelContext):
 
     @property
     def align_bytes(self) -> int:
-        """The L1 alignment; see the base class."""
+        """The L1 alignment."""
         return self._align
 
     def register_memory_region(

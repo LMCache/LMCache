@@ -32,10 +32,8 @@ class SlotStaging:
             object_groups: The kernel groups of each object group, in order.
             device: Device the slots live on.
             slots: Number of slots.
-            alignment: Each object group in each slot starts on an address
-                that is a multiple of this many bytes, and the buffer ends
-                on one, so a transfer engine can read every group in whole
-                aligned pages.
+            alignment: Each object group starts on a multiple of this many
+                bytes, and the buffer ends on one.
         """
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
@@ -61,7 +59,6 @@ class SlotStaging:
                     offset - start,
                 )
         size = -(-offset // alignment) * alignment
-        # Over-allocated, so an aligned view of size bytes fits.
         storage = torch.empty(size + alignment - 1, dtype=torch.uint8, device=device)
         start = (-storage.data_ptr()) % alignment
         self._buffer = storage[start : start + size]

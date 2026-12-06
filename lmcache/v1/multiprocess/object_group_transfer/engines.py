@@ -166,11 +166,7 @@ def build_dma_contexts(
     get_l1_memory_tags: Callable[[int], MemoryTags],
     l1_memory_tags: Collection[MemoryTags],
 ) -> None:
-    """Build and attach a context for each engine the server's L1s use.
-
-    GPU DMA always gets one: objects no L1 owns use it. Another engine gets
-    one only if an L1's tags select it, so a context that registers staging
-    (NIC DMA) exists only on a server that needs it.
+    """Build and attach GPU DMA and each engine the server's L1s select.
 
     Call once, before the first transfer. register_kv_cache does, for
     whatever cache context its hook returns.

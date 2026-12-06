@@ -221,8 +221,8 @@ class P2PController(DiscoverableModule):
         self._orch_lock = threading.Lock()
         self._state = _P2PState.UNREGISTERED
         self._adapters: dict[str, _PeerAdapter] = {}
-        # Adapter id -> (peer id, transfer url) of removals the storage
-        # manager refused so far. The peer is not added again meanwhile.
+        # Adapter id -> (peer id, transfer url) of refused removals, retried
+        # every cycle.
         self._pending_removals: dict[int, tuple[str, str]] = {}
 
         self._instances_url = ""
@@ -241,9 +241,9 @@ class P2PController(DiscoverableModule):
             coordinator_config: Coordinator connection used for peer discovery.
 
         Raises:
-            ValueError: There is not exactly one local DRAM L1, or it exposes
-                no registerable memory buffer; or the load mode's adapter
-                cannot work with the L1 read TTL and the load timeout.
+            ValueError: There is not exactly one local DRAM L1, it exposes
+                no registerable memory buffer, or the L1 read TTL does not
+                exceed the load timeout enough.
         """
         # Peers read the L1 registered with the transfer channel: the one
         # local DRAM L1.
@@ -320,8 +320,7 @@ class P2PController(DiscoverableModule):
 
         if self._p2p_config.enabled:
             if self._pending_removals:
-                # Those adapters may still be reading; closing the channel
-                # would release their transfers under them.
+                # Their reads may still be in flight.
                 logger.warning(
                     "%d P2P adapter(s) could not be removed; leaving the "
                     "transfer channel open",
@@ -550,10 +549,6 @@ class P2PController(DiscoverableModule):
 
     def _p2p_l1(self) -> L1ManagerInterface:
         """Return the local DRAM L1, the only L1 peers read and write.
-
-        Peer lookups lock keys in this L1 only, so the reads and unlocks that
-        follow name it as the owner and never touch another L1 (a borrower's
-        shadow L1, for one).
 
         Raises:
             ValueError: There is not exactly one local DRAM L1.
@@ -807,10 +802,8 @@ class P2PController(DiscoverableModule):
             inst: The peer to connect to.
 
         Returns:
-            True if the adapter was created and tracked; False also
-            while an earlier adapter of the peer's transfer url still waits
-            to be removed: it holds the url's transfer-channel client, which
-            its close will drop.
+            True if the adapter was created and tracked; False while an
+            earlier adapter of the same transfer url waits to be removed.
         """
         if any(
             url == inst.p2p_advertised_url for _, url in self._pending_removals.values()
@@ -858,14 +851,15 @@ class P2PController(DiscoverableModule):
         """The adapter config class of the configured load mode."""
         return cast(
             "type[P2PL2AdapterConfig]",
-            get_l2_adapter_config_class(self._p2p_config.adapter_type),
+            get_l2_adapter_config_class(
+                "p2p_gdr" if self._p2p_config.borrows else "p2p"
+            ),
         )
 
     def _remove_adapter(self, peer_id: str) -> None:
         """Drain and remove the peer L2 adapter for ``peer_id``.
 
-        A refused removal (a borrowing adapter with live leases) is retried
-        on every later cycle.
+        A refused removal (live leases) is retried every cycle.
 
         Args:
             peer_id: Instance id of the peer whose adapter to remove.
@@ -891,7 +885,6 @@ class P2PController(DiscoverableModule):
             try:
                 self._ctx.storage_manager.delete_l2_adapter(adapter_id)
             except Exception as exc:
-                # The first refusal was logged; this repeats every cycle.
                 logger.debug(
                     "P2P adapter for peer %s still cannot be removed: %s", peer_id, exc
                 )

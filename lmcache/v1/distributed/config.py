@@ -828,11 +828,10 @@ def with_shadow_l1(
 
     Args:
         config: The storage manager configuration.
-        segment: The segment whose shadow L1 the config must have.
+        segment: The segment to shadow.
 
     Returns:
-        config itself when it has one; otherwise a copy with a shadow L1
-        (tag shadow.<segment>, the first L1's lock TTLs) appended.
+        config, or a copy with a shadow L1 (the first L1's lock TTLs) appended.
     """
     if any(
         isinstance(c, ShadowL1ManagerConfig) and c.segment is segment

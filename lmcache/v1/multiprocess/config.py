@@ -233,27 +233,6 @@ class RuntimePluginConfig:
     """
 
 
-@dataclass(frozen=True)
-class _P2PLoadMode:
-    """What a --p2p-load-mode value selects."""
-
-    adapter_type: str
-    """Registered L2 adapter type that connects each peer."""
-
-    borrows: bool
-    """Peers' objects stay on the peer and are indexed by a shadow L1; such a
-    mode never stores into a peer."""
-
-    transfer_engine: str | None = None
-    """The only transfer engine the mode works with; None for any."""
-
-
-_P2P_LOAD_MODES = {
-    "l1": _P2PLoadMode("p2p", borrows=False),
-    "gdr": _P2PLoadMode("p2p_gdr", borrows=True, transfer_engine="nixl"),
-}
-
-
 @dataclass
 class P2PConfig:
     """Configuration for peer-to-peer KV transfer.
@@ -283,8 +262,8 @@ class P2PConfig:
     """Transfer-channel implementation to use."""
 
     load_mode: str = "l1"
-    """l1 copies a peer's objects into the DRAM L1 at lookup; gdr borrows
-    them and reads each into GPU memory at retrieve (needs nixl)."""
+    """l1: copy peer objects into the DRAM L1 at lookup. gdr: borrow them
+    and read them into GPU memory at retrieve."""
 
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
@@ -301,19 +280,13 @@ class P2PConfig:
 
         Raises:
             ValueError: If the store timeout is not positive, the usage
-                threshold is outside (0, 1], or the load mode does not work
-                with the transfer engine or with writes.
+                threshold is outside (0, 1], or gdr is combined with a
+                transfer engine other than nixl or with writes.
         """
-        mode = _P2P_LOAD_MODES[self.load_mode]
-        if mode.transfer_engine not in (None, self.transfer_engine):
-            raise ValueError(
-                f"--p2p-load-mode {self.load_mode} needs --p2p-transfer-engine "
-                f"{mode.transfer_engine}"
-            )
-        if mode.borrows and self.enable_write:
-            raise ValueError(
-                f"--p2p-load-mode {self.load_mode} excludes --enable-p2p-write"
-            )
+        if self.borrows and self.transfer_engine != "nixl":
+            raise ValueError("--p2p-load-mode gdr needs --p2p-transfer-engine nixl")
+        if self.borrows and self.enable_write:
+            raise ValueError("--p2p-load-mode gdr excludes --enable-p2p-write")
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -323,15 +296,9 @@ class P2PConfig:
             )
 
     @property
-    def adapter_type(self) -> str:
-        """Registered L2 adapter type the load mode connects each peer with."""
-        return _P2P_LOAD_MODES[self.load_mode].adapter_type
-
-    @property
     def borrows(self) -> bool:
-        """Whether the load mode leaves peers' objects on the peer, indexed
-        by a shadow L1."""
-        return _P2P_LOAD_MODES[self.load_mode].borrows
+        """Whether peer objects stay on the peer (gdr)."""
+        return self.load_mode == "gdr"
 
     @property
     def enabled(self) -> bool:
@@ -870,7 +837,7 @@ def add_p2p_args(
     group.add_argument(
         "--p2p-load-mode",
         type=str,
-        choices=list(_P2P_LOAD_MODES),
+        choices=["l1", "gdr"],
         default="l1",
         help=(
             "l1 (default): copy a peer's objects into the DRAM L1 at lookup. "

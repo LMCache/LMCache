@@ -82,19 +82,17 @@ class _Call:
     callback: Callable[[], None]
 
 
-# post, on a pool worker's thread only.
 _worker_local = threading.local()
 
 
 def current_worker_poster() -> Callable[[Callable[[], None]], None] | None:
-    """Return a way to run a callback later on the calling pool worker.
+    """Return post(callback), which runs callback on the calling worker.
 
-    The callback may be posted from any thread. It runs on the worker
-    between tasks, also while a key of that worker waits for a Deferred,
-    and is dropped once the pool is shut down. It must not raise.
+    post may be called from any thread. The callback runs between tasks,
+    also while a key waits for a Deferred, and must not raise.
 
     Returns:
-        post(callback), or None if the caller is not a pool worker.
+        post, or None if the caller is not a pool worker.
     """
     return getattr(_worker_local, "post", None)
 
