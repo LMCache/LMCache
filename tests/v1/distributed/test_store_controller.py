@@ -51,7 +51,7 @@ from lmcache.v1.distributed.storage_controllers.store_controller import (
     STORE_SLICE_MAX_KEYS,
     STORE_WINDOW_HOLD_ROUNDS,
     STORE_WINDOW_MAX_SLICES,
-    STORE_WINDOW_MIN_ROUND_SLICES,
+    STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS,
     StoreController,
     StoreListener,
     StoreWindow,
@@ -220,11 +220,14 @@ def make_descriptor(index: int) -> L2AdapterDescriptor:
     return L2AdapterDescriptor(index=index, config=config)
 
 
-def run_window_round(window: StoreWindow, elapsed_s: float) -> None:
-    """Finish one StoreWindow round of full-window slices that each took
-    ``elapsed_s``."""
-    for _ in range(max(window.limit, STORE_WINDOW_MIN_ROUND_SLICES)):
-        window.on_slice_done(elapsed_s, window_was_full=True)
+def run_window_round(
+    window: StoreWindow, elapsed_s: float, size_bytes: int = 1
+) -> None:
+    """Finish one StoreWindow round of full-window slices of ``size_bytes``
+    that each took ``elapsed_s``."""
+    for _ in range(window.round_size):
+        window.on_slice_done(elapsed_s, size_bytes, sent_in_flight=window.limit)
+        window.on_store_done()
 
 
 # =============================================================================
@@ -1346,10 +1349,10 @@ class TestBufferOnlyMode:
 class TestStoreWindow:
     """Tests for the per-adapter StoreWindow."""
 
-    def test_grows_while_more_stores_finish_as_fast(self) -> None:
-        """While rounds keep the base time, the window doubles every judged
-        round, the round after a change only refills it, and it stops at the
-        cap."""
+    def test_doubles_while_probes_add_throughput(self) -> None:
+        """While each doubling raises throughput past the gain threshold, the
+        window doubles every judged round, the round after a change only
+        refills it, and it stops at the cap."""
         window = StoreWindow()
         limits = []
         for _ in range(10):
@@ -1358,10 +1361,22 @@ class TestStoreWindow:
         assert limits[:6] == [2, 2, 4, 4, 8, 8]
         assert limits[6:] == [STORE_WINDOW_MAX_SLICES] * 4
 
-    def test_failed_probe_shrinks_and_doubles_the_hold(self) -> None:
-        """Where each extra slice only queues, a probe shrinks back after two
-        congested rounds, and each failed probe doubles how long the window
-        stays at one slice before the next probe."""
+    def test_one_slow_first_store_does_not_pass_a_probe(self) -> None:
+        """A slow first store, such as one that opens a connection, does not
+        make an L2 with flat throughput look faster at two slices."""
+        window = StoreWindow()
+        for elapsed_s in (0.3, 0.1, 0.1, 0.1):
+            window.on_slice_done(elapsed_s, 1, sent_in_flight=window.limit)
+            window.on_store_done()
+        assert window.limit == 2
+        run_window_round(window, 0.2)
+        run_window_round(window, 0.2)
+        assert window.limit == 1
+
+    def test_failed_probe_reverts_and_doubles_the_hold(self) -> None:
+        """Where each extra slice only queues, a probe reverts immediately and
+        each failed steady-state probe doubles how long the window holds before
+        probing again."""
         window = StoreWindow()
 
         def rounds_until_limit_changes() -> int:
@@ -1372,29 +1387,74 @@ class TestStoreWindow:
                 rounds += 1
             return rounds
 
-        assert rounds_until_limit_changes() == 1  # probe: 1 -> 2
-        assert rounds_until_limit_changes() == 3  # refill, 2 congested -> 1
+        assert rounds_until_limit_changes() == 1  # slow-start probe: 1 -> 2
+        assert rounds_until_limit_changes() == 2  # refill, flat throughput -> 1
         first_wait = rounds_until_limit_changes()  # refill, hold, probe
-        assert rounds_until_limit_changes() == 3
+        assert rounds_until_limit_changes() == 2  # refill, failed probe -> 1
         second_wait = rounds_until_limit_changes()
-        assert first_wait == 2 + 2 * STORE_WINDOW_HOLD_ROUNDS
-        assert second_wait == 2 + 4 * STORE_WINDOW_HOLD_ROUNDS
+        assert rounds_until_limit_changes() == 2
+        third_wait = rounds_until_limit_changes()
+        assert first_wait == 2 + STORE_WINDOW_HOLD_ROUNDS
+        assert second_wait == 2 + 2 * STORE_WINDOW_HOLD_ROUNDS
+        assert third_wait == 2 + 4 * STORE_WINDOW_HOLD_ROUNDS
 
-    def test_one_slow_round_does_not_shrink(self) -> None:
-        """A single congested round, such as one slow request on a jittery
-        L2, leaves the window as it is."""
+    def test_settled_window_ignores_brief_spikes_and_halves_on_congestion(
+        self,
+    ) -> None:
+        """A settled window ignores one outlier fast or slow round and larger
+        slices that take longer only in proportion, halves after two slow
+        rounds in a row, and probes again against the typical round."""
         window = StoreWindow()
-        for _ in range(4):
+        # Probe up to 8, then fail at 8 so the window settles at 4 and refills.
+        for _ in range(6):
             run_window_round(window, 0.1)
+        run_window_round(window, 0.2)
+        run_window_round(window, 0.1)
+
+        run_window_round(window, 0.0)
+        window.on_slice_done(0.1, 0, sent_in_flight=window.limit)
+        run_window_round(window, 0.2, size_bytes=2)
         assert window.limit == 4
+
         run_window_round(window, 1.0)
         assert window.limit == 4
+        run_window_round(window, 0.1)
+        run_window_round(window, 1.0)
+        assert window.limit == 4
+        run_window_round(window, 1.0)
+        assert window.limit == 2
+
+        for elapsed_s in (0.1, 0.08, 0.08, 0.1, 0.1, 0.1, 0.15, 0.15):
+            run_window_round(window, elapsed_s)
+        assert window.limit == 4
+
+    def test_probe_reverts_when_its_window_never_fills(self) -> None:
+        """Slices sent below a probed limit do not judge the probe, and once
+        two rounds' worth go out in a row without a full window, the probe
+        reverts; a slice sent with a full window restarts that count."""
+        window = StoreWindow()
+        run_window_round(window, 0.1)
+        assert window.limit == 2
+        unfull_to_revert = STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS * window.round_size
+
+        def finish_unfull_slices(count: int) -> None:
+            for _ in range(count):
+                window.on_slice_done(0.001, 1, sent_in_flight=1)
+                window.on_store_done()
+
+        finish_unfull_slices(unfull_to_revert - 1)
+        window.on_slice_done(0.1, 1, sent_in_flight=2)
+        window.on_store_done()
+        finish_unfull_slices(unfull_to_revert - 1)
+        assert window.limit == 2
+        finish_unfull_slices(1)
+        assert window.limit == 1
 
     def test_restarts_from_one_slice_after_idle(self) -> None:
         """After a submit round ends with nothing in flight, one slice is
         allowed until a store finishes."""
         window = StoreWindow()
-        for _ in range(4):
+        for _ in range(3):
             run_window_round(window, 0.1)
         assert window.slices_allowed(in_flight=2) == 4
         window.mark_idle()

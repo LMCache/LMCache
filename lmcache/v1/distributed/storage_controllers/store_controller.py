@@ -14,7 +14,6 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import enum
-import math
 import select
 import statistics
 import threading
@@ -66,26 +65,32 @@ STORE_CATCH_UP_MAX_KEYS = 32
 STORE_CATCH_UP_STEP_KEYS = 128
 
 # Upper bound of StoreWindow.limit, in slices.
-STORE_WINDOW_MAX_SLICES = 16
+STORE_WINDOW_MAX_SLICES = 8
 
-# StoreWindow grows while fewer than this many slices wait inside the
-# adapter, and shrinks once at least STORE_WINDOW_SHRINK_QUEUED wait.
-STORE_WINDOW_GROW_QUEUED = 0.5
-STORE_WINDOW_SHRINK_QUEUED = 0.8
+# Throughput gain a doubled StoreWindow probe must reach to stay at the new
+# limit.
+STORE_WINDOW_GROW_GAIN = 0.25
 
-# Rounds StoreWindow waits after a shrink before it grows again. Each probe
-# that fails (a grow followed by a shrink) doubles the wait, up to
-# STORE_WINDOW_MAX_HOLD_ROUNDS, so an L2 that gains nothing from more
-# stores is probed rarely; any other shrink resets it.
+# Multiple of the settled limit's baseline time per byte counted as congested.
+STORE_WINDOW_SHRINK_RATIO = 1.5
+
+# Rounds StoreWindow waits after a shrink before probing again, doubled on
+# each failed steady-state probe up to STORE_WINDOW_MAX_HOLD_ROUNDS.
 STORE_WINDOW_HOLD_ROUNDS = 4
 STORE_WINDOW_MAX_HOLD_ROUNDS = 64
 
-# Judged rounds in a row that must see queueing before StoreWindow shrinks,
-# so one slow request on a jittery L2 does not shrink it.
+# Steady-state congested rounds in a row before StoreWindow halves its limit.
 STORE_WINDOW_SHRINK_ROUNDS = 2
 
-# Fewest slices in one StoreWindow round, so its median is not one sample.
+# Rounds' worth of slices in a row that go out below a probed limit before the
+# probe reverts, so bursts too short to fill the window do not keep it raised.
+STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS = 2
+
+# Fewest slices in one StoreWindow round, so one slow first store cannot
+# decide a probe, and recent healthy rounds kept for the settled limit's
+# baseline.
 STORE_WINDOW_MIN_ROUND_SLICES = 4
+STORE_WINDOW_BASE_HISTORY = 8
 
 
 def _store_shape(key: ObjectKey) -> tuple[str, int]:
@@ -219,48 +224,56 @@ class StoreListener(L1ManagerListener):
 
 class StoreWindow:
     """How many store slices one L2 adapter may have in flight while stores
-    yield to prefetch loads, set the way TCP Vegas sets its window.
+    yield to prefetch loads.
 
-    A round is ``max(limit, STORE_WINDOW_MIN_ROUND_SLICES)`` finished slices.
-    The lowest round median seen is the adapter's base time; each round's
-    median estimates how many slices waited inside the adapter:
-    ``limit * (1 - base / round_median)``.
+    A round is ``max(limit, STORE_WINDOW_MIN_ROUND_SLICES)`` slices that went
+    out with a full window. Its time per byte is the upper median of their
+    completion times divided by their sizes, and its throughput is ``limit``
+    over that time:
 
-    - Below ``STORE_WINDOW_GROW_QUEUED``: one more slice in flight adds
-      throughput, as on L2s bound by round trips (object stores). If the
-      window was full during the round, the limit doubles until the first
-      shrink, then grows by one.
-    - At least ``STORE_WINDOW_SHRINK_QUEUED`` for
-      ``STORE_WINDOW_SHRINK_ROUNDS`` rounds in a row: more slices only
-      queue, as on L2s bound by bandwidth (one Redis, one disk). The limit
-      drops by one, or halves on the first shrink, and does not grow for
-      a hold of ``STORE_WINDOW_HOLD_ROUNDS`` rounds, doubled after each
-      failed probe (a grow followed by a shrink).
+    - While doubling raises throughput by at least ``STORE_WINDOW_GROW_GAIN``
+      over the median of the recent rounds at the old limit, as on L2s bound
+      by round trips (object stores), the limit keeps doubling up to
+      ``STORE_WINDOW_MAX_SLICES``. A probe that gains less reverts to the
+      previous limit, ends slow start, and holds for
+      ``STORE_WINDOW_HOLD_ROUNDS`` rounds, doubled after each failed
+      steady-state probe up to ``STORE_WINDOW_MAX_HOLD_ROUNDS``. A probe also
+      reverts this way once ``STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS`` rounds'
+      worth of slices in a row went out below its limit.
+    - At a settled limit, ``STORE_WINDOW_SHRINK_ROUNDS`` rounds in a row at
+      least ``STORE_WINDOW_SHRINK_RATIO`` times the baseline (about the lower
+      quartile of the last ``STORE_WINDOW_BASE_HISTORY`` healthy rounds) halve
+      the limit and reset the hold.
 
-    The round after a change only refills the window and is not judged.
-    A load that arrives waits behind about one round of stores.
-
-    Once a submit round ended with no store in flight on the adapter (a burst
-    ended, or stores waited for a load), only one slice goes out until a store
-    finishes, as TCP restarts from a small window after idle: a load that
-    arrives as a new burst starts waits behind one slice, not a whole window.
+    The round after a limit change only refills the window. Once a submit
+    round ends with no store in flight, only one slice goes out until a store
+    finishes, so a load arriving as a new burst starts waits behind one
+    slice, not a whole window.
 
     Only the store loop thread uses it.
     """
 
     def __init__(self) -> None:
         self.limit = 1
-        self._base_s = math.inf
+        self._prev_limit = 1
+        self._prev_tput = 0.0
+        self._slot_history: deque[float] = deque(maxlen=STORE_WINDOW_BASE_HISTORY)
         self._round: list[float] = []
-        self._round_full = False
+        # Slices in a row that went out below the limit during a probe.
+        self._unfull_slices = 0
         self._refilling = False
         self._slow_start = True
-        self._congested_rounds = 0
         self._probing = False
+        self._congested_rounds = 0
         self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
         self._hold_left = 0
         self._idle = False
         self._restarting = False
+
+    @property
+    def round_size(self) -> int:
+        """Full-window slices needed to complete the current round."""
+        return max(self.limit, STORE_WINDOW_MIN_ROUND_SLICES)
 
     def slices_allowed(self, in_flight: int) -> int:
         """Return how many slices may be in flight on the adapter now.
@@ -281,50 +294,121 @@ class StoreWindow:
         """Record that a store task on the adapter finished."""
         self._restarting = False
 
-    def on_slice_done(self, elapsed_s: float, window_was_full: bool) -> None:
+    def on_slice_done(
+        self, elapsed_s: float, size_bytes: int, sent_in_flight: int
+    ) -> None:
         """Record a finished slice of ``STORE_SLICE_MAX_KEYS`` keys.
 
         Args:
             elapsed_s: Seconds from submit to completion.
-            window_was_full: Whether ``limit`` slices were in flight on the
-                adapter once this one went out.
+            size_bytes: Bytes of the objects in the slice.
+            sent_in_flight: Slices in flight on the adapter once this one went
+                out, itself included.
         """
-        self._round.append(elapsed_s)
-        self._round_full = self._round_full or window_was_full
-        if len(self._round) < max(self.limit, STORE_WINDOW_MIN_ROUND_SLICES):
+        if size_bytes <= 0:
             return
+        if sent_in_flight != self.limit:
+            if self._probing:
+                self._unfull_slices += 1
+                if (
+                    self._unfull_slices
+                    >= STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS * self.round_size
+                ):
+                    self._fail_probe()
+                    self._round = []
+                    self._refilling = True
+            return
+        self._unfull_slices = 0
+        self._round.append(elapsed_s / size_bytes)
+        if len(self._round) < self.round_size:
+            return
+
+        round_s_per_byte = max(statistics.median_high(self._round), 1e-15)
+        self._round = []
+        if self._refilling:
+            self._refilling = False
+            return
+
         old_limit = self.limit
-        if not self._refilling:
-            median_s = statistics.median(self._round)
-            self._base_s = min(self._base_s, median_s)
-            queued = self.limit * (1 - self._base_s / median_s)
-            if queued >= STORE_WINDOW_SHRINK_QUEUED:
+        tput = self.limit / round_s_per_byte
+        if self._prev_tput == 0.0:
+            self._prev_tput = tput
+            self._slot_history.append(round_s_per_byte)
+            self._start_probe()
+        elif self._probing:
+            if tput >= self._prev_tput * (1.0 + STORE_WINDOW_GROW_GAIN):
+                self._prev_tput = tput
+                self._slot_history.clear()
+                self._slot_history.append(round_s_per_byte)
+                self._congested_rounds = 0
+                if self._slow_start and self.limit < STORE_WINDOW_MAX_SLICES:
+                    self._start_probe()
+                else:
+                    self._probing = False
+                    self._slow_start = False
+                    self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+            else:
+                self._fail_probe()
+        elif not self._slot_history:
+            # First judged round after a congestion shrink seeds the new limit.
+            self._slot_history.append(round_s_per_byte)
+            self._prev_tput = tput
+            if self._hold_left > 0:
+                self._hold_left -= 1
+        else:
+            if round_s_per_byte >= STORE_WINDOW_SHRINK_RATIO * self._slot_base_s():
                 self._congested_rounds += 1
+                if self._congested_rounds >= STORE_WINDOW_SHRINK_ROUNDS:
+                    self.limit = max(1, self.limit // 2)
+                    self._congested_rounds = 0
+                    self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+                    self._hold_left = self._hold_rounds
+                    self._slot_history.clear()
             else:
                 self._congested_rounds = 0
-                self._probing = False
-            if self._congested_rounds >= STORE_WINDOW_SHRINK_ROUNDS:
-                shrunk = self.limit // 2 if self._slow_start else self.limit - 1
-                self.limit = max(1, shrunk)
-                self._slow_start = False
-                self._congested_rounds = 0
-                if self._probing:
-                    self._hold_rounds = min(
-                        STORE_WINDOW_MAX_HOLD_ROUNDS, 2 * self._hold_rounds
-                    )
+                self._slot_history.append(round_s_per_byte)
+                # The median, not the best rounds, so that a probe round is
+                # compared with a typical round at the old limit.
+                self._prev_tput = self.limit / statistics.median(self._slot_history)
+                if self._hold_left > 0:
+                    self._hold_left -= 1
                 else:
-                    self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
-                self._probing = False
-                self._hold_left = self._hold_rounds
-            elif self._hold_left > 0:
-                self._hold_left -= 1
-            elif queued < STORE_WINDOW_GROW_QUEUED and self._round_full:
-                grown = 2 * self.limit if self._slow_start else self.limit + 1
-                self.limit = min(STORE_WINDOW_MAX_SLICES, grown)
-                self._probing = True
-        self._refilling = self.limit != old_limit
-        self._round = []
-        self._round_full = False
+                    self._start_probe()
+
+        if self.limit != old_limit:
+            self._refilling = True
+
+    def _slot_base_s(self) -> float:
+        """Time per byte at about the lower quartile of recent healthy rounds
+        at ``limit``, rounded up so one fast round among few is not the
+        baseline."""
+        ordered = sorted(self._slot_history)
+        return ordered[(len(ordered) + 2) // 4]
+
+    def _start_probe(self) -> None:
+        """Double ``limit`` to probe for more throughput, or end slow start at
+        the cap."""
+        if self.limit < STORE_WINDOW_MAX_SLICES:
+            self._prev_limit = self.limit
+            self.limit = min(STORE_WINDOW_MAX_SLICES, 2 * self.limit)
+            self._probing = True
+            self._unfull_slices = 0
+        else:
+            self._probing = False
+            self._slow_start = False
+
+    def _fail_probe(self) -> None:
+        """Revert a probe to the previous limit and hold before the next one,
+        doubling the hold after a failed steady-state probe."""
+        self.limit = self._prev_limit
+        self._probing = False
+        self._congested_rounds = 0
+        if self._slow_start:
+            self._slow_start = False
+            self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+        else:
+            self._hold_rounds = min(STORE_WINDOW_MAX_HOLD_ROUNDS, 2 * self._hold_rounds)
+        self._hold_left = self._hold_rounds
 
 
 class StorePhase(enum.Enum):
@@ -362,9 +446,12 @@ class InFlightStoreTask:
     submitted_at: float = 0.0
     """``time.monotonic()`` when the task went out."""
 
-    window_sample: bool | None = None
-    """For a task of ``STORE_SLICE_MAX_KEYS`` keys while stores yield, whether
-    the adapter's StoreWindow was full once it went out; None otherwise."""
+    submitted_bytes: int = 0
+    """Bytes of the objects submitted in this task."""
+
+    sent_in_flight: int | None = None
+    """For a task of ``STORE_SLICE_MAX_KEYS`` keys while stores yield, the
+    slices in flight on its adapter once it went out; None otherwise."""
 
 
 # Main class
@@ -1037,22 +1124,30 @@ class StoreController(StorageControllerInterface):
                 l1_mgr.finish_read(successful_keys)
                 continue
 
+            # All objects for a single store task share one layout (L1
+            # allocates uniform MemoryObjs per chunk), so total bytes is
+            # size * count — avoids summing N identical values.
+            total_bytes = successful_objs[0].get_size() * len(successful_objs)
             now = time.monotonic()
-            window_sample = None
+            sent_in_flight: int | None = None
             if (
                 self._has_inflight_loads is not None
                 and len(successful_keys) == STORE_SLICE_MAX_KEYS
             ):
-                in_flight = 1 + sum(
-                    1 for idx, _ in self._budget_deadlines if idx == adapter_index
+                sent_in_flight = 1 + sum(
+                    1
+                    for idx, tid in self._budget_deadlines
+                    if idx == adapter_index
+                    and len(self._in_flight_tasks[(idx, tid)].keys)
+                    == STORE_SLICE_MAX_KEYS
                 )
-                window_sample = in_flight >= self._windows[adapter_index].limit
             self._in_flight_tasks[(adapter_index, task_id)] = InFlightStoreTask(
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
                 submitted_at=now,
-                window_sample=window_sample,
+                submitted_bytes=total_bytes,
+                sent_in_flight=sent_in_flight,
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
                 now + self._read_ttl_seconds
@@ -1065,10 +1160,6 @@ class StoreController(StorageControllerInterface):
                     self._in_flight_bytes += size
                 self._locked_objects[key] = (holders + 1, size)
 
-            # All objects for a single store task share one layout (L1
-            # allocates uniform MemoryObjs per chunk), so total bytes is
-            # size * count — avoids summing N identical values.
-            total_bytes = successful_objs[0].get_size() * len(successful_objs)
             self._event_bus.publish(
                 Event(
                     event_type=EventType.L2_STORE_SUBMITTED,
@@ -1134,13 +1225,18 @@ class StoreController(StorageControllerInterface):
         success = task.l2_store_result
 
         l1_mgr.finish_read(task.read_locked_keys)
-        if self._budget_deadlines.pop(task_key, None) is not None:
+        in_budget = self._budget_deadlines.pop(task_key, None) is not None
+        if in_budget:
             self._release_budget(task)
-        now = time.monotonic()
-        window = self._windows[adapter_index]
-        if success and task.window_sample is not None:
-            window.on_slice_done(now - task.submitted_at, task.window_sample)
-        window.on_store_done()
+        if self._has_inflight_loads is not None:
+            window = self._windows[adapter_index]
+            if success and in_budget and task.sent_in_flight is not None:
+                window.on_slice_done(
+                    time.monotonic() - task.submitted_at,
+                    task.submitted_bytes,
+                    task.sent_in_flight,
+                )
+            window.on_store_done()
         del self._in_flight_tasks[task_key]
         self._status_in_flight_count -= 1
 

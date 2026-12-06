@@ -283,15 +283,22 @@ controller's queue instead of in the adapter's. When an adapter's last load
 finishes or is aborted, `PrefetchController` calls `StoreController.wake()`,
 and the next store goes out without waiting for `STORE_LOOP_POLL_TIMEOUT_MS`.
 
-Each adapter's limit comes from its `StoreWindow`, set the way TCP Vegas sets
-its window: it starts at one store and compares how long each round of
-4-key stores takes with the fastest round seen.
+Each adapter's limit comes from its `StoreWindow`: it starts at one store and
+measures throughput over rounds of at least four 4-key stores sent with a full
+window (`limit` over the round's upper median time per byte), so one slow
+store does not decide a probe and stores of different sizes compare fairly.
 
-- When more stores in flight finish just as fast, as on object stores bound
-  by round trips, the window grows: it doubles until the first shrink, then
-  grows by one, up to `STORE_WINDOW_MAX_SLICES` (16).
-- When they only wait inside the adapter, as on one Redis or one disk, it
-  shrinks and holds a few rounds before it probes again.
+- While doubling the window raises throughput by at least
+  `STORE_WINDOW_GROW_GAIN` (25%) over a typical recent round at the old
+  limit, as on object stores bound by round trips, the limit keeps doubling up
+  to `STORE_WINDOW_MAX_SLICES` (8). The round after each change only refills
+  the window.
+- When doubling adds less throughput, as on one Redis or one disk, it reverts
+  to the previous limit and holds before probing again (doubling the hold on
+  repeated failed probes); sustained slow rounds at a settled limit halve it.
+- When bursts are too short to fill a doubled window, it reverts the same way
+  after two rounds' worth of stores went out below the new limit, so short
+  bursts do not keep loads waiting behind a window nobody measured.
 
 A load waits behind about one window of stores. After a submit round ends
 with no store in flight on an adapter, its next store goes out alone until a
