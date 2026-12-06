@@ -1,4 +1,30 @@
 # LMCache CODEOWNERS
+#
+# What this file does
+#
+# GitHub reads this file when a pull request is opened and automatically
+# requests review from the owners of every path that pull request touches.
+# For any given path only the LAST matching rule in this file applies, so a
+# more specific rule further down replaces — rather than adds to — the
+# broader rule above it.
+#
+# A code owner is not the same as a committer
+#
+# Being listed here routes review requests. It does not by itself confer the
+# ability to approve or merge a pull request. The people who hold that role
+# are listed in MAINTAINERS.md at the repository root. Code ownership and
+# committership are granted separately: a path may be owned by someone who is
+# not a committer, and a committer need not own any path.
+#
+# There is no default owner
+#
+# This file deliberately contains no `*` rule, so a path that no rule below
+# matches gets no automatic reviewer. Opening a pull request does not by
+# itself notify any particular person; see "Ask for a review in Slack" in
+# CONTRIBUTING.md for how to get a human looking at your change.
+#
+# A GOVERNANCE.md describing project roles and how they are granted is
+# planned; it is tracked in issue #6944.
 
 # Memory management
 /lmcache/v1/memory_management.py       @sammshen @deng451e @chunxiaozheng @DongDongJu @ApostaC
