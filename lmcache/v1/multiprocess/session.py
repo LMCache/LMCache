@@ -56,6 +56,38 @@ class Session:
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    #: Whether ``hasher`` was explicitly supplied for this request's model
+    #: registration rather than defaulting to ``SessionManager._default_hasher``.
+    hasher_bound: bool = field(default=True, repr=False, kw_only=True)
+
+    def bind_hasher(self, hasher: TokenHasher) -> None:
+        """Bind an unbound session to its model registration's token hasher.
+
+        When the session was created without an explicit hasher (e.g. an
+        early-exit lookup created it before any token hashing occurred), adopts
+        ``hasher`` once while preserving recorded prefetch ownership. Once
+        bound, the session's hasher remains fixed for its lifetime.
+
+        Args:
+            hasher: Registered token hasher for this request's model.
+        """
+        if self.hasher_bound:
+            return
+        with self._lock:
+            if self.hasher_bound:
+                return
+            same_config = self.hasher is hasher or (
+                self.hasher.chunk_size == hasher.chunk_size
+                and self.hasher.hash_algorithm_name == hasher.hash_algorithm_name
+                and self.hasher.none_hash == hasher.none_hash
+            )
+            if not same_config:
+                self.chunk_hashes.clear()
+                self.last_prefix_hash = None
+                self.num_chunks_processed = 0
+                self.client_hashed_tokens = 0
+            self.hasher = hasher
+            self.hasher_bound = True
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
@@ -85,8 +117,8 @@ class Session:
         if not key.chunk_hashes:
             self.set_tokens(key.token_bytes)
             return
-        hashes = self.hasher.client_chunk_hashes(key)
         with self._lock:
+            hashes = self.hasher.client_chunk_hashes(key)
             if len(hashes) > self.num_chunks_processed:
                 self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
                 self.num_chunks_processed = len(hashes)
@@ -125,13 +157,13 @@ class Session:
             ValueError: If an explicit ``end`` exceeds the current tokens
                 (hashing past them yields valid-looking garbage).
         """
-        chunk_size = self.hasher.chunk_size
-        assert start % chunk_size == 0, (
-            f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
-        )
-        start_chunk = start // chunk_size
-
         with self._lock:
+            chunk_size = self.hasher.chunk_size
+            assert start % chunk_size == 0, (
+                f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
+            )
+            start_chunk = start // chunk_size
+
             held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
             if end is not None and end > held:
                 raise ValueError(
@@ -172,13 +204,13 @@ class Session:
             ValueError: If ``boundary`` is chunk-aligned or exceeds the current
                 tokens.
         """
-        chunk_size = self.hasher.chunk_size
-        if boundary % chunk_size == 0:
-            raise ValueError(
-                f"unfull chunk boundary ({boundary}) must not be a multiple of "
-                f"chunk_size ({chunk_size})"
-            )
         with self._lock:
+            chunk_size = self.hasher.chunk_size
+            if boundary % chunk_size == 0:
+                raise ValueError(
+                    f"unfull chunk boundary ({boundary}) must not be a multiple of "
+                    f"chunk_size ({chunk_size})"
+                )
             num_tokens = num_packed_tokens(self.tokens)
             if boundary > num_tokens:
                 raise ValueError(
@@ -285,19 +317,29 @@ class SessionManager:
 
         Args:
             request_id: Unique request identifier.
-            hasher: Token hasher for a newly created session. Defaults to the
-                manager's default hasher.
+            hasher: Token hasher for this request's model registration. When
+                omitted on creation, the session starts unbound with the
+                manager's default hasher until a caller supplies one. When
+                provided for an existing unbound session, binds it once via
+                :meth:`Session.bind_hasher`.
 
         Returns:
             The Session for this request_id.
         """
         with self._lock:
-            if request_id not in self._sessions:
-                self._sessions[request_id] = Session(
-                    request_id=request_id, hasher=hasher or self._default_hasher
+            session = self._sessions.get(request_id)
+            if session is None:
+                session = Session(
+                    request_id=request_id,
+                    hasher=hasher or self._default_hasher,
+                    hasher_bound=hasher is not None,
                 )
+                self._sessions[request_id] = session
                 logger.debug("Created session for request_id=%s", request_id)
-            return self._sessions[request_id]
+                return session
+        if hasher is not None:
+            session.bind_hasher(hasher)
+        return session
 
     def get(self, request_id: str) -> Optional[Session]:
         """Return an existing session without creating ownership state."""
