@@ -2341,47 +2341,49 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     def _add_chunk_stores(
         self,
         scheduler_output: SchedulerOutput,
-        tracker: LMCacheMPRequestTracker,
+        request_tracker: LMCacheMPRequestTracker,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        chunk_size = self.scheduler_adapter.lmcache_tokens_per_chunk
-        store = LMCacheMPRequestMetadata.GetStoreMetadata(
-            tracker,
-            chunk_size,
+        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+        r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+            request_tracker,
+            lmcache_tokens_per_chunk,
             self._group_tokens_per_block,
             save_decode_cache=self._save_decode_cache,
             num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
         )
-        if store is not None:
+        if r_meta is not None:
             used_blocks: list[int] = []
             block_state = getattr(scheduler_output, "kv_connector_block_state", None)
             offloads = getattr(block_state, "boundary_state_offloads", {})
             if offloads and self._boundary_state_groups and self._gpu_block_pool:
                 # vLLM can keep the state at a chunk's end in a detached
                 # checkpoint, leaving its request-table slot null.
-                for group, block_id, boundary in offloads.get(tracker.request_id, ()):
+                for group, block_id, boundary in offloads.get(
+                    request_tracker.request_id, ()
+                ):
                     if (
                         group not in self._boundary_state_groups
-                        or not store.op.start < boundary <= store.op.end
-                        or boundary % chunk_size
+                        or not r_meta.op.start < boundary <= r_meta.op.end
+                        or boundary % lmcache_tokens_per_chunk
                         or not block_id
                     ):
                         continue
                     span = self._group_tokens_per_block[group]
-                    index = (boundary - store.op.start) // span - 1
-                    if store.op.block_ids[group][index] == 0:
-                        store.op.block_ids[group][index] = block_id
+                    index = (boundary - r_meta.op.start) // span - 1
+                    if r_meta.op.block_ids[group][index] == 0:
+                        r_meta.op.block_ids[group][index] = block_id
                         used_blocks.append(block_id)
             if self.lazy_offload:
-                # The lazy manager snapshots hashes and pins when it drains.
-                self._lazy_offload_manager.add_store_candidate(store)
+                # In lazy_offload mode, add to pending queue instead of immediate store
+                self._lazy_offload_manager.add_store_candidate(r_meta)
             else:
-                self._pin_boundary_state_blocks(tracker.request_id, used_blocks)
-                metadata.add_request_metadata(store)
-                tracker.store_scheduled = True
+                self._pin_boundary_state_blocks(request_tracker.request_id, used_blocks)
+                metadata.add_request_metadata(r_meta)
+                request_tracker.store_scheduled = True
 
         if self._save_unfull_chunk:
-            self._add_unfull_chunk_stores(scheduler_output, tracker, metadata)
+            self._add_unfull_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _pin_boundary_state_blocks(self, request_id: str, block_ids: list[int]) -> None:
         if block_ids and (pool := self._gpu_block_pool) is not None:
