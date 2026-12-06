@@ -178,11 +178,15 @@ jobs:
 
             - name: Build Apple Silicon CPU-only wheel
               run: |
-                # setup-python is a universal2 build. Override both its
-                # architectures and its native-extension deployment target.
+                # setup-python is a universal2 build. Override its initial
+                # platform and linker flags as well as the deployment target.
                 export ARCHFLAGS="-arch arm64"
                 export CFLAGS="${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
                 export LDFLAGS="${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                export LDSHARED="clang++ -bundle -undefined dynamic_lookup ${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                export LDCXXSHARED="${LDSHARED}"
+                export _PYTHON_HOST_PLATFORM="macosx-${MACOSX_DEPLOYMENT_TARGET}-arm64"
+                test "$(python -c 'import sysconfig; print(sysconfig.get_platform())')" = "${_PYTHON_HOST_PLATFORM}"
                 NO_GPU_EXT=1 python -m build --wheel --no-isolation \
                   --skip-dependency-check
                 test -z "$(git status --porcelain)"
