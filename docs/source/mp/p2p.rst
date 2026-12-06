@@ -294,10 +294,12 @@ A peer that restarts at the same addresses (for example with a pinned
 ``--p2p-rpc-port`` and ``--p2p-advertise-url``) is reconnected at the next
 poll: each server registers with a random per-process incarnation token, and
 its peers rebuild the connection when the token changes. A peer that restarts
-under a new ``--instance-id`` replaces the older registration at the same
-transfer URL. A peer running a release that sends no token and restarted under
-the same ``--instance-id`` is reconnected only when one of its addresses
-changes.
+under a new ``--instance-id`` is connected in place of its older registration
+at the same transfer URL; the older one stays listed in ``/instances`` until
+the coordinator times it out, and its peers ignore it. A peer running a release
+that sends no token and restarted under the same ``--instance-id`` is
+reconnected only when one of its addresses changes, or when it was absent for
+more than three polls, so its peers had already dropped it.
 
 Using the agent skills
 ----------------------
