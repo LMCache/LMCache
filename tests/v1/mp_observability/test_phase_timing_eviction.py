@@ -9,16 +9,20 @@ import sys
 
 # Third Party
 import pytest
-import torch
 
 # First Party
+from lmcache.v1.platform import current_device_spec
 from tests.import_utils import repo_path
 
 
 @pytest.mark.cuda
 def test_phase_timing_eviction_releases_cuda_events_unlocked(tmp_path: Path) -> None:
     nvcc = shutil.which("nvcc")
-    if sys.platform != "linux" or not nvcc or not torch.cuda.is_available():
+    if (
+        sys.platform != "linux"
+        or not nvcc
+        or current_device_spec.backend_name != "cuda"
+    ):
         pytest.skip("requires a Linux CUDA development environment and a GPU")
         return
     src = repo_path("csrc", "cuda")  # test-import: allow -- native build under test
