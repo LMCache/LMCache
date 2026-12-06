@@ -38,6 +38,7 @@ from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
+    MemRegReq,
     NixlTransferChannelContext,
 )
 
@@ -640,3 +641,21 @@ def test_dialing_a_peer_of_another_protocol_version_fails_fast(fresh_contexts):
         responder.join(timeout=5.0)
     finally:
         server.close(linger=0)
+
+
+def test_second_stage_from_an_unknown_agent_is_rejected(fresh_contexts):
+    """A MemRegReq whose sender never completed stage one (e.g. the server
+    restarted in between) is refused instead of caching an unusable client."""
+    _, _, ctx_b, _ = fresh_contexts
+    request = msgspec.msgpack.encode(
+        MemRegReq(
+            sender_agent_name="never-introduced",
+            sender_advertise_url=_next_url(),
+            l1_base_ptr=0,
+        )
+    )
+
+    reply = msgspec.msgpack.decode(_raw_request(ctx_b.advertise_url, request))
+
+    assert reply["type"] == "ErrorResp"
+    assert ctx_b.get_num_connected_clients() == 0

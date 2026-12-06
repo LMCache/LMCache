@@ -199,7 +199,9 @@ points:
 - **Passive client creation.** When a peer dials this context's server and sends
   its L1 base address, the server registers a reverse `NixlTransferChannelClient`
   for that peer, so transfers can flow in either direction after a single
-  handshake.
+  handshake. It answers `ErrorResp` if the first stage never loaded that peer's
+  agent (e.g. the server restarted between the stages), instead of caching a
+  client that cannot transfer.
 - **One transfer path.** Reads and writes share the submit and poll code; the
   only difference is the `"READ"` / `"WRITE"` operation handed to
   `initialize_xfer`. The Mooncake implementation does the same with
