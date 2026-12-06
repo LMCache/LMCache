@@ -843,6 +843,34 @@ Source: ``lmcache/v1/distributed/config.py``
        registered file descriptors at this interval, waking
        controller poll loops for L2 adapters that lack native
        async completion callbacks.
+   * - ``--l2-health-check-interval-s``
+     - ``5``
+     - Seconds between health probes of L2 adapters that support them.
+       The result is part of each adapter's entry in ``/status``
+       (``l2_adapters``: ``state``, ``reason``, ``consecutive_failures``,
+       ``seconds_since_last_ok``, ``data_plane_ok`` and
+       ``dropped_failure_reports``, with
+       ``is_healthy`` false while the backend is not ``healthy``) and is
+       reported by the ``lmcache_mp.l2_adapter_available`` metric.  ``0``
+       disables probing and data-plane reports.  Adapters that do
+       not support probing, or all adapters while probing is disabled, are
+       unaffected: their ``/status`` entry stays as the adapter reports it.
+   * - ``--l2-health-probe-timeout-s``
+     - ``2``
+     - Seconds a health probe may take before it counts as a failure.
+       Shutting down, or removing an adapter, waits for a probe in
+       progress up to this long plus 1 s (5 s plus 1 s for a reconnect)
+       before closing the adapter.  One that has not returned by then is
+       left running: an adapter must return within its budget and tolerate
+       being called while or after it is closed.
+   * - ``--l2-health-failure-threshold``
+     - ``3``
+     - Consecutive failed probes before an L2 adapter is reported as
+       unavailable.  A data-plane failure that the adapter reports itself
+       makes it unavailable at once, and a successful probe does not
+       bring it back: only the adapter's report that the data plane works
+       again does (``data_plane_ok`` shows which it is).  An adapter that
+       supports reconnect is reconnected meanwhile.
 
 L2 Adapters
 -----------

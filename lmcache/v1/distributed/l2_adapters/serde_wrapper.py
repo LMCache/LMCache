@@ -30,6 +30,7 @@ invariants don't need to change.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import enum
 import select
@@ -55,6 +56,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
+from lmcache.v1.distributed.l2_adapters.health import HealthProbe
 from lmcache.v1.distributed.serde import (
     SerdeProcessor,
     SerdeTaskId,
@@ -353,6 +355,31 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def report_status(self) -> dict:
         inner_status = self._inner.report_status()
         return {**inner_status, "serde_wrapped": True}
+
+    @property
+    def supports_health_probe(self) -> bool:
+        """Whether the inner adapter implements ``probe_health``."""
+        return self._inner.supports_health_probe
+
+    def probe_health(self, timeout_s: float) -> HealthProbe:
+        """Probe the inner adapter's backend."""
+        return self._inner.probe_health(timeout_s)
+
+    @property
+    def supports_reconnect(self) -> bool:
+        """Whether the inner adapter implements ``reconnect``."""
+        return self._inner.supports_reconnect
+
+    def reconnect(self, timeout_s: float) -> None:
+        """Reconnect the inner adapter's backend."""
+        self._inner.reconnect(timeout_s)
+
+    def set_data_plane_reporter(
+        self, reporter: Callable[[bool, str], None] | None
+    ) -> None:
+        """Install the reporter on the inner adapter, which owns the data
+        path."""
+        self._inner.set_data_plane_reporter(reporter)
 
     # ------------------------------------------------------------------
     # Lifecycle
