@@ -82,6 +82,7 @@ def _ctx_with_hashes(n_chunks: int) -> MagicMock:
     ctx = MagicMock()
     ctx.default_chunk_size = CHUNK_SIZE
     token_hasher = MagicMock()
+    token_hasher.chunk_size = CHUNK_SIZE
     token_hasher.compute_packed_chunk_hashes.return_value = [
         bytes([i]) * 4 for i in range(n_chunks)
     ]
