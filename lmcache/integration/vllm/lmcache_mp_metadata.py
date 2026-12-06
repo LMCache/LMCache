@@ -271,6 +271,20 @@ class LMCacheMPRequestTracker:
                             break
                 block_ids.append(block_id)
 
+    def num_computed_tokens(self) -> int:
+        """Upper bound on the tokens whose KV is in the engine's blocks.
+
+        The APC hit is floored to the hit alignment, so scheduled tokens plus
+        the larger hit can fall short of the engine's real computed position
+        (a partial hybrid hit starts past the floored hit). Taking the max
+        keeps those tokens storable. Both store paths use this one bound.
+        """
+        return max(
+            self.num_scheduled_tokens
+            + max(self.num_vllm_hit_tokens, self.num_lmcache_hit_tokens),
+            self.num_engine_computed_tokens,
+        )
+
     def num_allocated_blocks(self) -> dict[int, int]:
         return {
             engine_group_idx: len(blocks)
@@ -413,11 +427,7 @@ class LMCacheMPRequestMetadata:
         #
         # Lower bound: vLLM's real computed position. Partial hybrid hits
         # (e.g. DCP) start past the floored vLLM hit.
-        computed_tokens = max(
-            tracker.num_scheduled_tokens
-            + max(tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens),
-            tracker.num_engine_computed_tokens,
-        )
+        computed_tokens = tracker.num_computed_tokens()
         # Each group covers ``len(block_ids) * tokens_per_block`` tokens; the
         # storable prefix is bounded by the least-covered group (e.g.
         # gemma-4 sliding: one 32-token ID covers 2x the tokens of a
@@ -539,9 +549,7 @@ class LMCacheMPRequestMetadata:
             // lmcache_tokens_per_chunk
             * lmcache_tokens_per_chunk
         )
-        computed_tokens = tracker.num_scheduled_tokens + max(
-            tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens
-        )
+        computed_tokens = tracker.num_computed_tokens()
         # Each boundary, with the boundary-state block per boundary-state group
         # it reads (empty: every block comes from the block table).
         boundaries: dict[int, list[int]] = {}
