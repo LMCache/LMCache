@@ -13,6 +13,7 @@ unless the corresponding stack is available.
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 import os
 import tempfile
@@ -550,9 +551,8 @@ def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backen
         monkeypatch.setattr(context, "register_gpu_buffer", register)
         monkeypatch.setattr(context, "deregister_gpu_buffer", deregister)
         tensor = torch.empty(4096, dtype=torch.uint8)
-        registration = gds_context.GDSBufferRegistration()
-        registration.register(tensor)
-        registration.deregister(tensor)
+        gds_context.register_gds_gpu_buffer(tensor)
+        gds_context.deregister_gds_gpu_buffer(tensor)
         register.assert_called_once_with(tensor)
         deregister.assert_called_once_with(tensor)
         with pytest.raises(ValueError, match="one GDS"):
@@ -568,3 +568,60 @@ def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backen
         gds_context.get_l1_gds_context(owner)
     gds_context.initialize_l1_gds_context(owner + 1, config)
     gds_context.close_l1_gds_context(owner + 1)
+
+
+@requires_gds
+def test_gds_aligned_streams_overlap_writes_and_reads(gds_slab_dir: Path):
+    """Four chunks written then read back, each on its own aligned stream,
+    all in flight at once; the size is not a whole page, so padding moves.
+    Each slot is registered on its own: the 24 MiB slots do not line up with
+    the 16 MiB registration regions."""
+    cfg = GdsL1Config(
+        file_location=str(gds_slab_dir), size_in_bytes=64 << 20, io_concurrency=4
+    )
+    ctx = GDSContext()
+    ctx.initialize(cfg)
+    if not ctx.io_concurrency:
+        ctx.close()
+        pytest.skip("this GDS backend has no aligned streams")
+    mgr = GDSL1MemoryManager(cfg)
+    size, stride = (4 << 20) + 100, 24 << 20
+    err, objs = mgr.allocate(
+        MemoryLayoutDesc(shapes=[torch.Size([size])], dtypes=[torch.uint8]), 4
+    )
+    assert err == L1Error.SUCCESS
+    device = torch.device(torch_device_type)
+    staging = torch.zeros(4 * stride + 65536, dtype=torch.uint8, device=device)
+    first = -staging.data_ptr() % 65536
+    staging = staging[first : first + 4 * stride]
+    streams = [torch_dev.Stream() for _ in range(4)]
+    padded = -(-size // 4096) * 4096
+    slots = [staging[i * stride : (i + 1) * stride] for i in range(4)]
+    regions = [slot[:padded] for slot in slots]
+    try:
+        for slot in slots:
+            ctx.register_gpu_buffer(slot)
+        for stream in streams:
+            ctx.register_aligned_stream(device, stream)
+        for i, region in enumerate(regions):
+            region[:size].fill_(i + 1)
+        torch_dev.synchronize()
+        for direction in (SlabDirection.WRITE, SlabDirection.READ):
+            if direction is SlabDirection.READ:
+                staging.zero_()
+                torch_dev.synchronize()
+            for stream, obj, region in zip(streams, objs, regions, strict=True):
+                with torch_dev.stream(stream):
+                    ctx.transfer_aligned_async(
+                        cast(GDSMemoryObject, obj), region, direction
+                    )
+            for stream in streams:
+                ctx.synchronize_and_check(device, stream)
+        for i, region in enumerate(regions):
+            assert torch.all(region[:size] == i + 1).item()
+        for stream in streams:
+            ctx.deregister_aligned_stream(device, stream)
+        for slot in slots:
+            ctx.deregister_gpu_buffer(slot)
+    finally:
+        ctx.close()
