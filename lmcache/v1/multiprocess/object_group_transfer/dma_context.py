@@ -32,11 +32,8 @@ if TYPE_CHECKING:
 
 
 class UnconfirmedDMAError(RuntimeError):
-    """A DMA may still be running: the engine could not confirm it stopped.
-
-    Whoever catches it must not report the transfer as finished, and must
-    keep what the DMA uses: the objects' locks and the blocks.
-    """
+    """A DMA may still be running. The caller must not report the transfer
+    finished, and must keep the locks and blocks the DMA uses."""
 
 
 class DMAContext(ABC):

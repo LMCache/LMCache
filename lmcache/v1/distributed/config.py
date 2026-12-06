@@ -390,16 +390,11 @@ class GdsL1Config:
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
 
     io_concurrency: int = 0
-    """Aligned transfers a GPU cache context overlaps, 0 to 4. 0 keeps every
-    transfer in order on the context's stream. Needs a backend with aligned
-    streams (cuFile) and use_direct_io."""
+    """Aligned transfers a cache context overlaps, 0 to 4; 0 keeps them in
+    order. Needs cuFile and use_direct_io."""
 
     def __post_init__(self) -> None:
-        """Check io_concurrency.
-
-        Raises:
-            ValueError: If io_concurrency is not an integer from 0 to 4.
-        """
+        """Raise ValueError unless io_concurrency is an integer from 0 to 4."""
         if type(self.io_concurrency) is not int or not 0 <= self.io_concurrency <= 4:
             raise ValueError("GDS io_concurrency must be an integer from 0 to 4")
 

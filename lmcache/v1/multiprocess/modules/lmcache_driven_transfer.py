@@ -1394,7 +1394,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             total_bytes = 0
             retrieve_succeeded = True
-            dma_confirmed = True
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1442,24 +1441,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
                     prefetched_keys.extend(unfull_retained_keys)
             except UnconfirmedDMAError:
-                # The copy may still write the blocks and read the objects:
-                # the engine gets this error instead of a completion event,
-                # and the read locks are kept.
-                logger.exception("A retrieve's DMA could not be confirmed stopped")
-                dma_confirmed = False
+                # The copy may still run: keep the read locks, and raise so
+                # the engine gets an error, not the completion event.
+                retained_keys = []
                 raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
-                if dma_confirmed:
-                    event_backend.record_event(event, cache_context.stream)
-                    if retained_keys:
-                        submit_callback_to_stream(
-                            cache_context.cupy_stream,
-                            "finish_read_by_owner",
-                            read_completion,
-                        )
+                event_backend.record_event(event, cache_context.stream)
+                if retained_keys:
+                    submit_callback_to_stream(
+                        cache_context.cupy_stream,
+                        "finish_read_by_owner",
+                        read_completion,
+                    )
                 num_tokens = (
                     num_chunks * chunk_size
                     + (key.end % chunk_size if unfull_obj_keys else 0)

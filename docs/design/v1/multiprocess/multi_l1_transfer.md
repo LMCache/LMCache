@@ -219,8 +219,8 @@ class NvmeDmaContext(DMAContext):
   stream cannot be drained, its DMA may still run: the context raises
   `UnconfirmedDMAError` and abandons its slots (later runs decline,
   `run_step` raises, `close` neither deregisters nor frees them). On that
-  error `retrieve` records no completion event and releases no read lock,
-  and the engine gets the error instead of a result. A stream registration
+  error `retrieve` releases no read lock and raises, so the engine gets the
+  error instead of the completion event. A stream registration
   that fails part-way is undone before the error is raised.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of

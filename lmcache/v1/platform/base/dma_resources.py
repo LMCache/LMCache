@@ -32,9 +32,8 @@ class SlotStaging:
             object_groups: The kernel groups of each object group, in order.
             device: Device the slots live on.
             slots: Number of slots.
-            alignment: Each object group of each slot starts on an address
-                that is a multiple of this many bytes, and the buffer ends
-                on one.
+            alignment: Byte boundary each object group starts on, e.g. 4096
+                for page-aligned I/O. 1 packs them with no padding.
         """
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
@@ -71,27 +70,16 @@ class SlotStaging:
         return self._buffer
 
     def slot_buffer(self, slot: int) -> torch.Tensor:
-        """Return one slot whole: every byte of the buffer is in one slot.
-
-        Args:
-            slot: The slot.
-
-        Returns:
-            Its flat uint8 range, from its first object group to the next
-            slot or the end of the buffer.
+        """Return one whole slot, up to the next slot or the buffer's end.
 
         Raises:
             ValueError: If the slot does not exist.
         """
         if not 0 <= slot < self._slots:
-            raise ValueError(
-                f"Invalid slot {slot} for a staging of {self._slots} slots"
-            )
-        start = self._object_group_regions[(slot, 0)][0]
-        end = (
-            self._object_group_regions[(slot + 1, 0)][0]
-            if slot + 1 < self._slots
-            else self._buffer.numel()
+            raise ValueError(f"Invalid slot {slot} of {self._slots} slots")
+        start, _ = self._object_group_regions[(slot, 0)]
+        end, _ = self._object_group_regions.get(
+            (slot + 1, 0), (self._buffer.numel(), 0)
         )
         return self._buffer[start:end]
 

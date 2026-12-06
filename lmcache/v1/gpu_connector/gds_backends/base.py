@@ -89,11 +89,7 @@ class GDSBackend(ABC):
 
     def register_aligned_stream(self, raw_stream: int) -> None:
         """Register a stream whose IO is all 4 KiB aligned: buffer offset,
-        file offset and size. deregister_stream releases it.
-
-        Raises:
-            NotImplementedError: Unless supports_aligned_streams is True.
-        """
+        file offset and size. deregister_stream releases it."""
         raise NotImplementedError(f"The {self.name} backend has no aligned streams")
 
     def close_driver(self) -> None:

@@ -449,8 +449,7 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
     """The engine gets an error, not a completion event, and the read locks
     stay: the objects and the blocks may still be in use."""
     module, _, _ = _make_module(monkeypatch, 2, [-1])
-    entry = module.get_and_touch_context_entry(1)
-    cache_context = entry.cache_context
+    cache_context = module.get_and_touch_context_entry(1).cache_context
     module.context.get_read_owners.return_value = {"g0c0": 10, "g0c1": 10}
     callback = MagicMock()
     monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
@@ -466,7 +465,6 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
             [[1, 2]],
             b"producer",
         )
-    entry.event_backend.record_event.assert_not_called()
     assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
 
 

@@ -343,11 +343,8 @@ class _TempGPUBuffer:
 
 
 class _OwnedCUDAStream(torch.cuda.ExternalStream):
-    """A CUDA stream created for one owner, and the object keeping it alive.
-
-    torch.cuda.Stream hands out streams of a per-device pool, so two owners
-    can get the same one. From LMCache PR #5701.
-    """
+    """A CUDA stream of one owner. torch.cuda.Stream comes from a
+    per-device pool, so two owners can get the same one. From PR #5701."""
 
     cupy_stream: "cupy.cuda.Stream"
 

@@ -43,10 +43,7 @@ _SUBMISSION_CHECKPOINT_EVERY = 64
 
 
 class GdsIOError(RuntimeError):
-    """A finished GDS transfer moved fewer bytes than asked, or failed.
-
-    The stream was drained before this is raised, so no DMA is pending.
-    """
+    """A finished GDS transfer moved fewer bytes than asked."""
 
 
 # L1 topology is established before GPU cache contexts register their buffers.
@@ -112,11 +109,7 @@ def close_l1_gds_context(owner: int) -> None:
 
 
 def live_gds_contexts() -> list["GDSContext"]:
-    """Return the initialized slab contexts of this process.
-
-    Returns:
-        The legacy singleton if initialized, then each L1's context.
-    """
+    """Return the initialized slab contexts of this process."""
     with _owner_contexts_lock:
         contexts = [get_gds_context(), *_owner_contexts.values()]
     return [context for context in contexts if context.initialized]
@@ -199,8 +192,7 @@ class GDSContext:
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
         self._registered_streams: set[int] = set()  # maintained for close()
-        # Aligned streams (raw handle -> users) and how many may overlap.
-        # Raw handle -> the stream object that registered it, its only user.
+        # Aligned streams: raw handle -> the stream object that owns it.
         self._aligned_streams: dict[int, object] = {}
         self._io_concurrency = 0
 
@@ -237,17 +229,14 @@ class GDSContext:
                 logger.warning("GDS driver cleanup failed: %s", cleanup_error)
             raise
         self._slab_path = self._slab_handle.path
-        if config.io_concurrency and not (
-            self._backend.supports_aligned_streams() and config.use_direct_io
-        ):
+        if self._backend.supports_aligned_streams() and config.use_direct_io:
+            self._io_concurrency = config.io_concurrency
+        elif config.io_concurrency:
             logger.warning(
-                "GDS io_concurrency %d needs aligned streams and direct IO; "
+                "GDS io_concurrency needs aligned streams and direct IO; "
                 "the %s backend keeps transfers in order",
-                config.io_concurrency,
                 self._backend.name,
             )
-        elif config.io_concurrency:
-            self._io_concurrency = config.io_concurrency
         logger.info(
             "GDSContext: %s slab opened at %s (%.1f GiB)",
             self._backend.name,
@@ -352,20 +341,15 @@ class GDSContext:
             self._submissions.pop(raw_stream, None)
 
     def register_aligned_stream(self, device: object, stream: object) -> None:
-        """Register a stream for transfer_aligned_async.
-
-        The stream has one owner: synchronize_and_check checks everything
-        its handle ran, so a second user would take the first one's results.
-        Registering the same stream again does nothing.
+        """Register a stream for transfer_aligned_async; it has one owner.
 
         Args:
             device: Device owning the stream.
-            stream: A stream of its own, not one a buffer is registered on.
+            stream: The owner. Registering it again does nothing.
 
         Raises:
-            ValueError: If the stream is registered as an ordinary stream,
-                or its handle belongs to another stream object.
-            NotImplementedError: If the backend has no aligned streams.
+            ValueError: If the handle is an ordinary stream's or another
+                owner's.
         """
         raw_stream = platform_stream.stream_handle(device, stream)
         with self._registry_lock:
@@ -379,41 +363,27 @@ class GDSContext:
             self._aligned_streams[raw_stream] = stream
 
     def deregister_aligned_stream(self, device: object, stream: object) -> None:
-        """Drain the stream, then release it.
-
-        Args:
-            device: Device owning the stream.
-            stream: A stream passed to register_aligned_stream; any other
-                is left alone.
+        """Drain a stream its owner registered, then release it.
 
         Raises:
             RuntimeError: If the drain fails; the stream stays registered.
         """
         raw_stream = platform_stream.stream_handle(device, stream)
-        with self._registry_lock:
-            if self._aligned_streams.get(raw_stream) is not stream:
-                return
+        if self._aligned_streams.get(raw_stream) is not stream:
+            return
         platform_stream.synchronize_stream(device, stream)
         with self._submissions_lock:
             self._submissions.pop(raw_stream, None)
         with self._registry_lock:
-            if self.initialized:
-                try:
-                    self.backend.deregister_stream(raw_stream)
-                except Exception as e:
-                    logger.warning("GDSContext: deregister aligned stream: %s", e)
-            self._aligned_streams.pop(raw_stream, None)
+            try:
+                self.backend.deregister_stream(raw_stream)
+            except Exception as e:
+                logger.warning("GDSContext: deregister aligned stream: %s", e)
+            del self._aligned_streams[raw_stream]
 
     def supports_aligned_transfer(self, memory_obj: GDSMemoryObject) -> bool:
-        """Whether the object's slab space takes whole aligned pages.
-
-        Args:
-            memory_obj: An object of this slab.
-
-        Returns:
-            True if its offset is page aligned and its reservation holds its
-            size rounded up to a page.
-        """
+        """Whether the object's slab space is page aligned and holds its
+        size rounded up to a page."""
         return (
             memory_obj.slab_offset % _GDS_ALIGNMENT == 0
             and memory_obj.get_physical_size()
@@ -428,8 +398,8 @@ class GDSContext:
     ) -> None:
         """DMA a chunk in whole pages on the current stream, an aligned one.
 
-        Its bytes past the object's size are zeroed before a write. Submitted
-        IO is kept until synchronize_and_check checks it.
+        A write zeroes the padding first. synchronize_and_check checks the
+        result.
 
         Args:
             memory_obj: The chunk; supports_aligned_transfer must hold.
@@ -438,27 +408,26 @@ class GDSContext:
             direction: READ fills gpu_buffer, WRITE stores it.
 
         Raises:
-            ValueError: If the stream is not aligned, or the object or the
-                region is not page aligned.
+            ValueError: If the stream, the region or the slab space is not
+                aligned.
         """
         device = gpu_buffer.device
         stream = platform_stream.current_stream(device)
         raw_stream = platform_stream.stream_handle(device, stream)
-        if raw_stream not in self._aligned_streams:
-            raise ValueError("transfer_aligned_async needs an aligned stream")
         size = memory_obj.get_size()
         padded = _round_up_to_page(size)
         buf = gpu_buffer.view(torch.uint8)
-        if buf.numel() != padded or buf.data_ptr() % _GDS_ALIGNMENT:
+        if (
+            raw_stream not in self._aligned_streams
+            or buf.numel() != padded
+            or buf.data_ptr() % _GDS_ALIGNMENT
+            or not self.supports_aligned_transfer(memory_obj)
+        ):
             raise ValueError(
-                f"An aligned transfer of {size} bytes needs a page-aligned "
-                f"region of {padded} bytes, got {buf.numel()}"
+                f"An aligned transfer of {size} bytes needs an aligned stream "
+                f"and a page-aligned region and slab space of {padded} bytes"
             )
-        if not self.supports_aligned_transfer(memory_obj):
-            raise ValueError(
-                f"Slab space at {memory_obj.slab_offset} is not whole aligned pages"
-            )
-        if direction is SlabDirection.WRITE and padded != size:
+        if direction is SlabDirection.WRITE:
             buf[size:].zero_()
         slab_op = (
             self._slab_read if direction is SlabDirection.READ else self._slab_write
@@ -474,35 +443,22 @@ class GDSContext:
             pos += seg_len
 
     def synchronize_and_check(self, device: object, stream: object) -> None:
-        """Drain a stream, then check every transfer it ran since last time.
-
-        Args:
-            device: Device owning the stream.
-            stream: The stream.
+        """Drain an aligned stream, then check the transfers it ran.
 
         Raises:
             GdsIOError: If a transfer moved fewer bytes than asked.
-            RuntimeError: If the drain fails; the transfers are kept, so a
-                later call checks them.
+            RuntimeError: If the drain fails; a later call checks them.
         """
         platform_stream.synchronize_stream(device, stream)
         raw_stream = platform_stream.stream_handle(device, stream)
         with self._submissions_lock:
             entry = self._submissions.pop(raw_stream, None)
-        if entry is None:
-            return
-        submissions = [
-            *(sub for _, batch in entry.inflight for sub in batch),
-            *entry.uncommitted,
-        ]
-        short = [sub for sub in submissions if sub.bytes_done != sub.size.value]
-        if short:
-            first = short[0]
-            raise GdsIOError(
-                f"{len(short)} GDS transfers fell short; at slab offset "
-                f"{first.file_offset.value}: {first.bytes_done} of "
-                f"{first.size.value} bytes"
-            )
+        for sub in entry.uncommitted if entry else ():
+            if sub.bytes_done != sub.size.value:
+                raise GdsIOError(
+                    f"GDS transfer at slab offset {sub.file_offset.value}: "
+                    f"{sub.bytes_done} of {sub.size.value} bytes"
+                )
 
     def transfer_async(
         self,
@@ -568,17 +524,12 @@ class GDSContext:
             self._buffers.clear()
             self._base_ptrs.clear()
             self._nbytes.clear()
-            for raw_stream in list(self._registered_streams):
+            for raw_stream in (*self._registered_streams, *self._aligned_streams):
                 try:
                     self.backend.deregister_stream(raw_stream)
                 except Exception as e:
                     logger.warning("GDSContext.close: deregister_stream: %s", e)
             self._registered_streams.clear()
-            for raw_stream in self._aligned_streams:
-                try:
-                    self.backend.deregister_stream(raw_stream)
-                except Exception as e:
-                    logger.warning("GDSContext.close: deregister_stream: %s", e)
             self._aligned_streams.clear()
         if self._slab_handle is not None:
             try:
