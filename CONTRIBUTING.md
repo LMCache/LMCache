@@ -221,8 +221,10 @@ GitHub Actions CI runs in two layers:
    tests even when no raw-block file changed.
 
 The 1-GPU unit tests (`buildkite/k3-unit-tests`) do not run on drafts. They start when you
-click **Ready for review** and on every later push, in parallel with the checks above. The
-other Buildkite pipelines keep their own label-based triggers.
+click **Ready for review** and on every later push, in parallel with the checks above. For
+a PR from a fork they do not start automatically: a maintainer starts them after reviewing
+the change, and the PR cannot merge until they pass. The other Buildkite pipelines keep
+their own label-based triggers.
 
 If a check fails, open its log from the **Checks** tab on the PR, reproduce and fix it
 locally, and push again. Every push re-runs the checks and cancels the previous in-flight
