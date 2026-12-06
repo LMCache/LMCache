@@ -248,6 +248,11 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         self._inner.submit_unlock(keys)
 
+    @property
+    def requires_lookup_for_recency(self) -> bool:
+        """Return whether the inner adapter needs lookup to refresh recency."""
+        return self._inner.requires_lookup_for_recency
+
     def submit_touch(self, keys: list[ObjectKey]) -> None:
         self._inner.submit_touch(keys)
 

@@ -405,6 +405,17 @@ class L2AdapterInterface(ABC):
         self._backend_name = name
         self._shared = shared
 
+    @property
+    def requires_lookup_for_recency(self) -> bool:
+        """Whether a lookup is needed to refresh recency beyond local listeners.
+
+        Returns:
+            False when request-end touches reach the adapter's eviction state.
+            Adapters whose eviction state is refreshed only by lookup must
+            return True.
+        """
+        return False
+
     def submit_touch(self, keys: list[ObjectKey]) -> None:
         """Mark ``keys`` accessed for eviction without moving any bytes.
 
