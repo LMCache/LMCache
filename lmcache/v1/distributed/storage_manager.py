@@ -43,7 +43,11 @@ from lmcache.v1.distributed.internal_api import (
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
-from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
+from lmcache.v1.distributed.l2_adapters.base import (
+    AdapterUsage,
+    L2AdapterInterface,
+    ObjectLayout,
+)
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     get_type_name_for_config,
@@ -1319,6 +1323,22 @@ class StorageManager:
         return [
             (desc, adapter) for _adapter_id, desc, adapter in self._snapshot_adapters()
         ]
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        """Run advisory layout checks on the active L2 adapters that support them.
+
+        Args:
+            layouts: Full-chunk object layouts of a registration.
+        """
+        for descriptor, adapter in self.l2_adapters():
+            if adapter.checks_object_layouts:
+                try:
+                    adapter.check_object_layouts(layouts)
+                except (RuntimeError, ValueError):
+                    logger.exception(
+                        "L2 adapter %d could not check registered object layouts",
+                        descriptor.index,
+                    )
 
     # Management APIs
     def clear(self, force: bool = False):

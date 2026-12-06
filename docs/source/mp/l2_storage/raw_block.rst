@@ -21,6 +21,8 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
 
 - ``device_path``: Raw device path or pre-sized file path.
 - ``slot_bytes``: Fixed slot size in bytes. Must be aligned to ``block_align``.
+  Optional with ``slot_size_classes_enabled``, where it is the segment size and
+  defaults to 256 MiB (see *Slot size classes* below).
 
 **Optional fields:**
 
@@ -84,6 +86,8 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   on default NVMe placement.
 - ``num_store_workers`` / ``num_lookup_workers`` / ``num_load_workers``:
   Worker-thread counts for each operation type.
+- ``slot_size_classes_enabled``: Let objects of one exact size share a slot
+  (default ``false``). See *Slot size classes* below.
 
 **Notes:**
 
@@ -234,6 +238,125 @@ use ordinary io_uring. When comparing performance, verify these fields and
 keep ``enable_zero_copy`` enabled in both cases to isolate registration from
 direct-buffer I/O.
 
+**Slot size classes:**
+
+By default every object takes a whole slot, so ``slot_bytes`` must be chosen
+from the object sizes before any engine registers, and a device shared by a
+small and a large object size (hybrid models, several models on one server)
+wastes most of each slot that holds a small object.
+
+With ``"slot_size_classes_enabled": true``, the operator does not need to know
+object sizes. The device is cut into segments of ``slot_bytes`` (default
+256 MiB when omitted), and any object that fits one is stored, including
+objects of a model registered later, without a restart. An object fits when
+``header_bytes + round_up(payload_len, block_align) <= slot_bytes``, so a
+payload of exactly ``slot_bytes`` does not. A segment holds
+``k = slot_bytes // stride`` objects of one *stride*, where the stride is
+``header_bytes`` plus the payload rounded up to ``block_align``; for example a
+256 MiB segment holds 13 objects of 18.67 MiB or 37 of 6.75 MiB. Objects sit at
+fixed offsets ``slot_offset + j * stride``, so a delete still writes nothing
+and a freed position is reused at once by the next object of the same stride.
+All strides larger than half a segment (``k = 1``) share one class and reuse
+each other's segments, as slots are reused without size classes.
+
+Raise ``slot_bytes`` only for objects above 256 MiB (for example a 70B model
+with 1024-token chunks, about 335 MB per object). Larger segments pack less
+well: a partly filled segment cannot take another size, so a change in the
+object-size mix waits longer for whole segments to free up. On small devices
+(tens of GiB) there are few segments, so the gain over the default layout can
+be smaller.
+
+A slot changes class only when neither on-device checkpoint copy lists an
+object in it; otherwise a restart could serve an older object from bytes a
+newer object of another class overwrote. (Objects of different strides that
+each fill a slot share the whole-slot class, so they reuse slots freely.) An
+emptied slot that a copy still names is *parked*: it keeps serving its own
+class, and it returns to the free pool after two successful checkpoints whose
+snapshots were taken after it emptied (a checkpoint already in flight then does
+not count). A store that finds no slot for its class while slots are parked
+fails at once, as on a full device, and wakes a checkpoint, so stores of a new
+class fail for the few seconds after the object-size mix changes. With size
+classes on, the checkpoint thread always runs; ``meta_enable_periodic=false``
+then only turns off the periodic writes.
+``report_status()["core"]["parked_segment_count"]`` shows the parked slots.
+
+Startup reads both checkpoint copies. If a copy stays unreadable after three
+attempts, or holds a valid checkpoint written with another ``meta_magic`` or
+``meta_version``, the adapter refuses to start: the exception fails the whole
+LMCache server. Fix the device or clear the metadata region (below). When a
+start loads nothing (``load_checkpoint_on_init=false``, or the device opened
+through another path name), slots listed by the unloaded copies keep their
+stride until the run's own checkpoints have replaced both copies, and a run
+without a successful store writes no checkpoint, so a later normal start still
+recovers that cache.
+
+Every object is one checkpoint entry (about 220 bytes), and a device now holds
+up to ``k`` times as many objects. The index must fit one checkpoint copy
+(half of ``meta_total_bytes``), so size ``meta_total_bytes`` to at least
+``2 * 220 * capacity / smallest stride``: for 7.68 TB of 6.75 MiB objects that
+is about 455 MiB, above the 256 MiB default. When the index approaches its copy,
+``get_usage()`` rises with it so the eviction controller evicts, and a store
+whose entry would not fit fails and raises usage to the eviction watermark
+until an entry of that size fits the stored index; every checkpoint therefore
+holds the whole index. A single entry larger than an empty checkpoint copy
+(for example with very long ``cached_positions``) only fails its store.
+
+Usage counts the stride of each stored object, in total and per
+``cache_salt`` (in-flight stores and objects left in a quarantined slot are not
+counted), so every eviction lowers it and one salt's objects never change
+another salt's value. Free sub-slots are not counted, so usage can stay below
+the eviction watermark while every slot holds some object. A store that finds
+no free sub-slot of its class and no free slot therefore fails and raises usage
+to the eviction watermark until an object of that class can be placed again:
+
+- the total, which drives global eviction;
+- per salt, the salts whose eviction can free a slot: every salt with objects
+  in the segment holding the fewest objects (also when several salts share
+  it), plus the storing salt when it has objects of the refused class.
+  Charging other salts would evict without emptying any segment.
+
+While an emptied segment waits for checkpoints to release it, this pressure
+is not reported (the checkpoint frees a slot without eviction) and the
+checkpoint thread is woken. While a store is refused, the raised value is what
+``/status``, ``get_usage()`` and the per-salt quota checks see: the adapter
+interface has a single usage signal. ``report_status()`` adds
+``occupied_segment_count`` (segments holding objects: the physical occupancy),
+``parked_segment_count`` and ``slot_refused_store_count`` (stores refused for
+lack of a sub-slot or slot). Checkpoint-index pressure (above) and this
+pressure raise the total and each salt's value independently, so the reported
+per-salt values need not sum to the reported total. Listeners receive the stride as each object's size.
+
+A confirmed payload media error retires the whole slot but drops only the
+objects whose bytes overlap the failed read; the others keep serving.
+
+Engine registration checks the size of each object group against
+``slot_bytes``. If a group cannot fit, the server logs the model, object group
+and minimum segment size. If a serializer's size estimate exceeds the segment,
+the server warns that fit cannot be confirmed. These diagnostics do not reject
+engine registration.
+
+The first store of each object size logs its stride and how many such objects
+fit one ``slot_bytes`` segment (INFO). If an object does not fit, the first
+such store logs the ``slot_bytes`` it needs (ERROR); every such store fails, as
+without size classes. Size classes assume a small fixed set of object sizes,
+as LMCache's chunk layouts produce; after 64 distinct sizes one summary line
+ends this logging.
+
+A device written without size classes keeps its cache when size classes are
+turned on with the same ``slot_bytes``. Changing ``slot_bytes``, including by
+omitting it to get the 256 MiB default, changes the device geometry, as does
+turning size classes off again or opening the device with an LMCache version
+without them: clear the metadata region first (the cache is lost):
+
+.. code-block:: bash
+
+    # meta_total_bytes / 1 MiB blocks; 256 for the default
+    dd if=/dev/zero of=/dev/nvme0n1 bs=1M count=256 conv=notrunc
+
+Size classes do not cover what the default layout does not cover either:
+``meta_verify_on_load=false``, torn writes or power loss with a volatile write
+cache, and changing the device geometry without clearing the metadata region.
+
 **Configuration examples:**
 
 Pass these L2 options to ``lmcache server``. For a server on
@@ -259,6 +382,9 @@ A bare ``127.0.0.1:5555`` also selects the default gRPC request transport.
 
     # With FDP discovery only, keeping KV data writes on default NVMe placement
     --l2-adapter '{"type": "raw_block", "device_path": "/dev/ng0n1", "slot_bytes": 1048576, "io_engine": "io_uring", "use_uring_cmd": true, "fdp_enabled": true, "fdp_data_placement_policy": "none", "use_odirect": false}'
+
+    # With slot size classes and eviction
+    --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_size_classes_enabled": true, "meta_total_bytes": 536870912, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.9, "eviction_ratio": 0.1}}'
 
     # With eviction
     --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "load_checkpoint_on_init": false, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.9, "eviction_ratio": 0.1}}'

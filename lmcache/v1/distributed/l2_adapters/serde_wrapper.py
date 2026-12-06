@@ -30,7 +30,7 @@ invariants don't need to change.
 from __future__ import annotations
 
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import enum
 import select
 import threading
@@ -54,6 +54,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
     L2TaskId,
+    ObjectLayout,
 )
 from lmcache.v1.distributed.serde import (
     SerdeProcessor,
@@ -322,6 +323,35 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     @property
     def supports_global_eviction(self) -> bool:
         return self._inner.supports_global_eviction
+
+    @property
+    def checks_object_layouts(self) -> bool:
+        return self._inner.checks_object_layouts
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        """Forward the layouts the inner adapter stores: serialized estimates.
+
+        Each layout becomes the serializer's size estimate, an upper bound of
+        the stored bytes. A layout whose estimate fails is logged as "fit not
+        confirmed" and skipped; the others are forwarded.
+
+        Args:
+            layouts: Registered object layouts before serialization.
+        """
+        serialized: list[ObjectLayout] = []
+        for layout in layouts:
+            try:
+                desc = serialized_layout_desc(layout.layout, self._serde)
+            except (RuntimeError, ValueError):
+                logger.exception(
+                    "Serde size estimate failed for %s object group %d; "
+                    "fit not confirmed",
+                    layout.model_name,
+                    layout.object_group_id,
+                )
+                continue
+            serialized.append(replace(layout, layout=desc, upper_bound=True))
+        self._inner.check_object_layouts(serialized)
 
     def get_usage(self) -> AdapterUsage:
         return self._inner.get_usage()

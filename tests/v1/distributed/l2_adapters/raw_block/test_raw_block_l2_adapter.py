@@ -15,15 +15,18 @@ import torch
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.raw_block import encode_object_key
 from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
     IoUringBlockIO,
     IoUringBlockIOConfig,
+    PosixBlockIO,
     RawBlockIOConfig,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
     RawBlockL2Adapter,
     RawBlockL2AdapterConfig,
+    SizeClassRawBlockL2Adapter,
 )
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L2AdapterEvictionState,
@@ -176,6 +179,50 @@ def _config_dict(**overrides) -> dict[str, object]:
     }
     config.update(overrides)
     return config
+
+
+_OMITTED = object()
+
+
+@pytest.mark.parametrize(
+    ("flag", "slot_bytes", "expected"),
+    [
+        (_OMITTED, 128 * 1024, 128 * 1024),
+        (False, 128 * 1024, 128 * 1024),
+        (True, 128 * 1024, 128 * 1024),
+        (True, _OMITTED, 256 * 1024 * 1024),
+        (False, _OMITTED, "slot_bytes must be a positive integer"),
+        (_OMITTED, _OMITTED, "slot_bytes must be a positive integer"),
+        ("false", _OMITTED, "slot_size_classes_enabled must be a boolean"),
+    ],
+    ids=[
+        "default-explicit",
+        "off-explicit",
+        "on-explicit",
+        "on-default",
+        "off-omitted",
+        "default-omitted",
+        "string-flag",
+    ],
+)
+def test_raw_block_l2_adapter_config_slot_size_classes_flag(
+    flag: object, slot_bytes: object, expected: object
+) -> None:
+    d = _config_dict()
+    del d["slot_bytes"]
+    if flag is not _OMITTED:
+        d["slot_size_classes_enabled"] = flag
+    if slot_bytes is not _OMITTED:
+        d["slot_bytes"] = slot_bytes
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            RawBlockL2AdapterConfig.from_dict(d)
+        return
+    config = RawBlockL2AdapterConfig.from_dict(d)
+    assert config.slot_bytes == expected
+    assert config.slot_size_classes_enabled is (flag is True)
+    assert config.to_core_config().slot_size_classes_enabled is (flag is True)
+    assert "slot_size_classes_enabled" in RawBlockL2AdapterConfig.help()
 
 
 def test_raw_block_l2_adapter_config_default_io_engine():
@@ -740,5 +787,160 @@ def test_raw_block_l2_adapter_uecc_preserves_healthy_slots(
         assert adapter.get_usage().total_bytes_used == 2 * core.slot_bytes
         _, restored = _run_load(adapter, keys, destinations)
         assert str(restored) == "11"
+    finally:
+        adapter.close()
+
+
+class _SizeRecordingListener(_RecordingListener):
+    def __init__(self):
+        super().__init__()
+        self.stored_sizes: list[list[int]] = []
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]):
+        super().on_l2_keys_stored(keys, sizes)
+        self.stored_sizes.append(list(sizes))
+
+
+@requires_raw_block_ext
+@pytest.mark.parametrize("enabled", [False, True])
+def test_raw_block_factory_picks_the_adapter_of_the_flag(
+    tmp_path: Path, enabled: bool
+) -> None:
+    dev_path = tmp_path / "dev.bin"
+    with open(dev_path, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    config = _make_config(str(dev_path))
+    config.slot_size_classes_enabled = enabled
+    adapter = create_l2_adapter(config)
+    try:
+        assert isinstance(adapter, SizeClassRawBlockL2Adapter) is enabled
+    finally:
+        adapter.close()
+    # A core of the other mode would misread the device: refused.
+    with pytest.raises(ValueError, match="SizeClassRawBlockCore"):
+        (RawBlockL2Adapter if enabled else SizeClassRawBlockL2Adapter)(config)
+
+
+@requires_raw_block_ext
+def test_raw_block_l2_adapter_slot_size_classes_report_strides_and_logical_bytes(
+    tmp_path: Path,
+) -> None:
+    dev_path = tmp_path / "dev.bin"
+    with open(dev_path, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    config = _make_config(str(dev_path))
+    config.slot_size_classes_enabled = True
+    stride = 4096 + 4096  # header + one 4 KiB payload block
+    keys = [
+        _create_object_key(i, cache_salt=s) for i, s in ((1, "a"), (2, "a"), (3, "b"))
+    ]
+    objects: list[MemoryObj] = [
+        _create_memory_obj(size=1024, fill_value=float(i)) for i in (1, 2, 3)
+    ]
+
+    adapter = SizeClassRawBlockL2Adapter(config)
+    listener = _SizeRecordingListener()
+    adapter.register_listener(listener)
+    try:
+        task_id = adapter.submit_store_task(keys, objects)
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        result = adapter.pop_completed_store_tasks()[task_id]
+        assert result.is_successful()
+        assert result.bytes_transferred() == 3 * 4096
+        assert listener.stored_sizes == [[stride] * 3]
+        # Usage is the strides of stored objects, not the segments they use.
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 3 * stride
+        assert dict(usage.bytes_by_cache_salt) == {"a": 2 * stride, "b": stride}
+
+        adapter.delete([keys[0]])
+        assert listener.deleted == [[keys[0]]]
+        assert adapter.get_usage().total_bytes_used == 2 * stride
+        adapter.delete([keys[2]])
+        assert dict(adapter.get_usage().bytes_by_cache_salt) == {"a": stride}
+    finally:
+        adapter.close()
+
+    adapter = SizeClassRawBlockL2Adapter(config)
+    listener = _SizeRecordingListener()
+    adapter.register_listener(listener)
+    try:
+        assert listener.stored == [[keys[1]]]
+        assert listener.stored_sizes == [[stride]]
+        assert adapter.get_usage().total_bytes_used == stride
+        destination = _create_memory_obj(size=1024)
+        _, bitmap = _run_load(adapter, [keys[1]], [destination])
+        assert bitmap is not None and str(bitmap) == "1"
+        assert bytes(destination.byte_array) == bytes(objects[1].byte_array)
+    finally:
+        adapter.close()
+
+
+@requires_raw_block_ext
+def test_raw_block_l2_adapter_slot_size_classes_report_each_stored_key_once(
+    tmp_path: Path,
+) -> None:
+    dev_path = tmp_path / "dev.bin"
+    with open(dev_path, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    config = _make_config(str(dev_path))
+    config.slot_size_classes_enabled = True
+    adapter = SizeClassRawBlockL2Adapter(config)
+    listener = _SizeRecordingListener()
+    adapter.register_listener(listener)
+    keys = [_create_object_key(1), _create_object_key(1), _create_object_key(2)]
+    objects: list[MemoryObj] = [
+        _create_memory_obj(size=1024),
+        _create_memory_obj(size=4096),
+        _create_memory_obj(size=2048),
+    ]
+    try:
+        task_id = adapter.submit_store_task(keys, objects)
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        result = adapter.pop_completed_store_tasks()[task_id]
+        # The first occurrence of key 1 is committed and reported once.
+        assert result.bytes_transferred() == 4096 + 8192
+        assert listener.stored == [[keys[0], keys[2]]]
+        assert listener.stored_sizes == [[4096 + 4096, 4096 + 8192]]
+    finally:
+        adapter.close()
+
+
+class _BatchingPosixIO(PosixBlockIO):
+    """POSIX engine that reports batching, so stores take the batched path."""
+
+    @property
+    def max_batch_size(self) -> int:
+        return 64
+
+
+@requires_raw_block_ext
+def test_raw_block_l2_adapter_slot_size_classes_restore_of_stored_keys_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Re-storing stored keys on the batched path succeeds and moves nothing."""
+    dev_path = tmp_path / "dev.bin"
+    with open(dev_path, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    config = _make_config(str(dev_path))
+    config.slot_size_classes_enabled = True
+    with patch.object(
+        raw_block_core, "make_raw_block_io", _BatchingPosixIO.from_config
+    ):
+        adapter = SizeClassRawBlockL2Adapter(config)
+    listener = _SizeRecordingListener()
+    adapter.register_listener(listener)
+    keys = [_create_object_key(i) for i in range(3)]
+    try:
+        transferred = []
+        for _ in range(2):
+            objects: list[MemoryObj] = [_create_memory_obj(size=1024) for _ in keys]
+            task_id = adapter.submit_store_task(keys, objects)
+            assert _wait_event_fd(adapter.get_store_event_fd())
+            result = adapter.pop_completed_store_tasks()[task_id]
+            assert result.is_successful()
+            transferred.append(result.bytes_transferred())
+        assert transferred == [3 * 4096, 0]
+        assert listener.stored == [keys]
     finally:
         adapter.close()
