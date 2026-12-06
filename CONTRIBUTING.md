@@ -207,6 +207,16 @@ GPU coverage does not run in GitHub Actions. It runs on Buildkite — unit tests
 runner plus the vLLM integration suite — and posts its own `buildkite/...` check, so read
 that one too rather than only the green Actions checks.
 
+If a CPU device job loses its hosted runner before LMCache work starts, the recovery
+workflow may rerun that job once. Recovery starts only after the parent workflow completes,
+then waits for a runner of its own. On the run described in #7101, those waits included
+the remaining parent jobs and nearly 20 minutes in the recovery queue; the queue's cause is
+unknown. A maintainer may rerun the workflow first. Recovery then reports the completed
+event's attempt and the current attempt, and skips the superseded event rather than
+examining the replacement jobs. A per-job completion trigger could remove the parent
+completion wait, but would need separate checks for job ownership, duplicate events, and
+the privileged rerun token before replacing this bounded workflow.
+
 GitHub Actions CI runs in two layers:
 
 1. **Draft.** Only **Test** runs, on Python 3.12, so you can iterate quickly. Each push
