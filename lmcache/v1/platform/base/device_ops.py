@@ -45,6 +45,8 @@ class DeviceOps:
     """
 
     device_type: ClassVar[str] = ""  # base is unregistered
+    # Whether the slow row-by-row lmcache_memcpy_2d_async was reported.
+    _warned_row_by_row_2d_copy: ClassVar[bool] = False
 
     # ── Shared types (explicit for static analysis) ────────────────────
     PageBufferShapeDesc = PageBufferShapeDesc
@@ -265,6 +267,74 @@ class DeviceOps:
 
     def lmcache_memcpy_async(self, *args, **kwargs):
         return torch_ops.lmcache_memcpy_async(*args, **kwargs)
+
+    def has_strided_copy(self) -> bool:
+        """Whether :meth:`lmcache_memcpy_2d_async` is a strided copy.
+
+        Binds the native module first. The portable version copies row by
+        row; a backend's own version, or one bound from its native module,
+        moves all rows in one call.
+
+        Returns:
+            True if this backend replaces the portable 2-D copy.
+        """
+        self.ensure_native()
+        copy = getattr(self.lmcache_memcpy_2d_async, "__func__", None)
+        return copy is not DeviceOps.lmcache_memcpy_2d_async
+
+    def lmcache_memcpy_2d_async(
+        self,
+        dest: int,
+        dest_pitch: int,
+        src: int,
+        src_pitch: int,
+        width: int,
+        height: int,
+        direction: "lmcache_native.TransferDirection",
+        host_buffer_offset: int,
+        host_buffer_alignment: int,
+    ) -> None:
+        """Copy ``height`` rows of ``width`` bytes between host and device.
+
+        Row ``r`` moves from ``src + r * src_pitch`` to
+        ``dest + r * dest_pitch``. Like :meth:`lmcache_memcpy_async`, no copy
+        crosses a ``host_buffer_alignment`` boundary of the host side's
+        allocator offset. This portable version issues one
+        :meth:`lmcache_memcpy_async` per row, and says once that it is slow;
+        backends with a strided copy replace it.
+
+        Args:
+            dest: Destination pointer.
+            dest_pitch: Bytes between consecutive destination rows.
+            src: Source pointer.
+            src_pitch: Bytes between consecutive source rows.
+            width: Bytes copied per row.
+            height: Number of rows.
+            direction: H2D (the host side is ``src``) or D2H (``dest``).
+            host_buffer_offset: Allocator virtual offset of the host side's
+                first row.
+            host_buffer_alignment: Registration granularity of the host
+                buffer; a power of two.
+        """
+        if not DeviceOps._warned_row_by_row_2d_copy:
+            DeviceOps._warned_row_by_row_2d_copy = True
+            logger.warning(
+                "%s has no strided copy: lmcache_memcpy_2d_async copies %d "
+                "rows one by one, which is slow for many narrow rows",
+                type(self).__name__,
+                height,
+            )
+        is_h2d = int(direction) == int(lmcache_native.TransferDirection.H2D)
+        host_pitch = src_pitch if is_h2d else dest_pitch
+        for row in range(height):
+            self.lmcache_memcpy_async(
+                dest + row * dest_pitch,
+                src + row * src_pitch,
+                width,
+                direction,
+                host_buffer_offset + row * host_pitch,
+                host_buffer_alignment,
+            )
 
     def rotary_embedding_k_fused(self, *args, **kwargs):
         return torch_ops.rotary_embedding_k_fused(*args, **kwargs)

@@ -70,6 +70,17 @@ PYBIND11_MODULE(cuda_ops, m) {
                                     host_buffer_offset, host_buffer_alignment);
       },
       py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "lmcache_memcpy_2d_async",
+      [](uintptr_t dest, size_t dest_pitch, uintptr_t src, size_t src_pitch,
+         size_t width, size_t height, int direction, size_t host_buffer_offset,
+         size_t host_buffer_alignment) {
+        return lmcache_memcpy_2d_async(
+            dest, dest_pitch, src, src_pitch, width, height,
+            static_cast<TransferDirection>(direction), host_buffer_offset,
+            host_buffer_alignment);
+      },
+      py::call_guard<py::gil_scoped_release>());
   m.def("encode_fast_new", &encode_cuda_new);
   m.def("decode_fast_new", &decode_cuda_new);
   m.def("decode_fast_prefsum", &decode_cuda_prefsum);
@@ -127,11 +138,21 @@ PYBIND11_MODULE(cuda_ops, m) {
   // Python side and consumed by execute_object_group_transfer.
   py::class_<StagingCopy>(m, "StagingCopy")
       .def(py::init([](uintptr_t dest, uintptr_t src, size_t nbytes,
-                       size_t host_offset) {
-             return StagingCopy{dest, src, nbytes, host_offset};
+                       size_t host_offset, size_t height, size_t src_pitch,
+                       size_t dest_pitch) {
+             return StagingCopy{dest,   src,       nbytes,    host_offset,
+                                height, src_pitch, dest_pitch};
            }),
            py::arg("dest"), py::arg("src"), py::arg("nbytes"),
-           py::arg("host_offset"));
+           py::arg("host_offset"), py::arg("height") = 1,
+           py::arg("src_pitch") = 0, py::arg("dest_pitch") = 0)
+      .def_readonly("dest", &StagingCopy::dest)
+      .def_readonly("src", &StagingCopy::src)
+      .def_readonly("nbytes", &StagingCopy::nbytes)
+      .def_readonly("host_offset", &StagingCopy::host_offset)
+      .def_readonly("height", &StagingCopy::height)
+      .def_readonly("src_pitch", &StagingCopy::src_pitch)
+      .def_readonly("dest_pitch", &StagingCopy::dest_pitch);
   py::class_<LaunchVar>(m, "LaunchVar")
       .def(
           py::init([](int group_idx, int64_t block_ids_offset, int total_blocks,

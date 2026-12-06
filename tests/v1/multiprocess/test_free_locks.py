@@ -26,6 +26,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.session import LookupLocks
 from lmcache.v1.transport.rpc import get_rpc_spec
 
 # Test helpers
@@ -151,6 +152,11 @@ def _make_free_locks_ctx(
     session = ctx.session_manager.get_or_create.return_value
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
+    session.get_read_plan.return_value = {}
+    # No replaced lookups: every range resolves as the current lookup.
+    session.lookup_locks_for.side_effect = lambda _start, _hit: LookupLocks(
+        lookup_start, hit_chunks, tuple(locked_gids), {}, {}
+    )
     session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
     return ctx
 
@@ -335,9 +341,11 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
     session = ctx.session_manager.get_or_create.return_value
-    session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
-        setattr(session, "prefetch_hit_chunks", hit),
-        setattr(session, "prefetch_locked_gids", gids),
+    session.record_prefetch_result.side_effect = (
+        lambda hit, gids, owners=None, read_plan=None: (
+            setattr(session, "prefetch_hit_chunks", hit),
+            setattr(session, "prefetch_locked_gids", gids),
+        )
     )
     owners = {"owner-map": 1}
     ctx.get_read_owners.return_value = owners
@@ -363,7 +371,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    session.record_prefetch_result.assert_called_once_with(2, (0,), owners)
+    session.record_prefetch_result.assert_called_once_with(2, (0,), owners, {})
     assert "req-sw" not in module._prefetch_jobs
     ctx.event_bus.publish.assert_called_once()
     assert (

@@ -342,3 +342,33 @@ class TestSessionManagerRemoveReturnsSession:
         """remove() on a non-existent request_id should return None."""
         mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
         assert mgr.remove("no-such-id") is None
+
+
+class TestReplacedLookups:
+    """A free names each range it releases by where that lookup started and
+    where its hit ended; the range is released with that lookup's locks."""
+
+    @staticmethod
+    def _key(start: int) -> IPCCacheServerKey:
+        return IPCCacheServerKey.from_token_ids(
+            model_name="model",
+            world_size=1,
+            worker_id=None,
+            token_ids=list(range(16)),
+            start=start,
+            end=16,
+            request_id="req-1",
+        )
+
+    def test_each_range_gets_the_lookup_that_started_and_ended_there(
+        self, session: Session
+    ) -> None:
+        """Two replaced lookups end at the same chunk; each range gets the one
+        that started at its start, and any other range the current lookup."""
+        for start, gid in ((4, 1), (8, 2), (0, 3)):
+            session.begin_lookup(self._key(start))
+            session.record_prefetch_result(3, (gid,))
+
+        assert session.lookup_locks_for(4, 3).locked_gids == (1,)
+        assert session.lookup_locks_for(8, 3).locked_gids == (2,)
+        assert session.lookup_locks_for(8, 3).locked_gids == (3,)

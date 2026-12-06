@@ -10,7 +10,7 @@ from typing import Sequence
 import torch
 
 # First Party
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.common.assembled_chunk import ChunkSource
 from lmcache.v1.multiprocess.object_group_transfer.api import BulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     maybe_execute_bulky_transfer,
@@ -25,7 +25,7 @@ import lmcache.lmcache_native as lmcache_native
 def transfer_kv_per_object_group(
     cache_context: BaseCacheContext,
     block_ids_gpu: list[torch.Tensor],
-    memory_objs: Sequence[MemoryObj | None],
+    memory_objs: Sequence[ChunkSource | None],
     object_group_id: int,
     batch_size: int,
     skip_first_n_tokens: int,
