@@ -7,6 +7,7 @@ recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Callable, ClassVar, cast
 from unittest.mock import MagicMock
 import gc
@@ -23,6 +24,7 @@ import torch
 # First Party
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
 from lmcache.integration.vllm.experimental.dispatcher import Dispatcher
+from lmcache.integration.vllm.utils import vllm_layout_hints
 from lmcache.integration.vllm.vllm_multi_process_adapter import (
     HeartbeatThread,
     LMCacheMPSchedulerAdapter,
@@ -971,28 +973,48 @@ def test_worker_set_id_requires_a_string(fake_adapter):
 
 def test_register_kv_caches_tuple_caches_use_engine_driven_context(
     fake_adapter, monkeypatch
-):
+) -> None:
     """CPU-only tuple caches register without requiring an IPC event."""
     adapter, req_client, _ = fake_adapter
     monkeypatch.setattr(
         "lmcache.v1.client.worker_transfer._supports_async_primitives",
         lambda: False,
     )
-    monkeypatch.setattr(
-        "lmcache.integration.vllm.utils.vllm_layout_hints",
-        lambda: {},
-        raising=False,
-    )
     # NL_X_TWO_X_NB_BS_NH_HS layout: [NB, BS, NH, HS] per plane.
     k = torch.randn(2, 8, 4, 8)
     v = torch.randn(2, 8, 4, 8)
     tuple_kv = {"layer.0": (k, v), "layer.1": (k, v)}
 
-    adapter.register_kv_caches(tuple_kv)
+    cache_config = SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: SimpleNamespace(name="LBNHC")
+    )
+    hints = vllm_layout_hints(SimpleNamespace(cache_config=cache_config))
+    adapter.register_kv_caches(tuple_kv, layout_hints=hints)
 
     assert adapter.kv_caches is tuple_kv
     req_client.register_kv_cache_engine_driven_context.assert_called_once()
     assert adapter.create_recorded_event() is None
+
+
+def test_register_kv_caches_rejects_hnd_tuple_before_rpc(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject a heads-first pair before registering or publishing a context."""
+    adapter, req_client, _ = fake_adapter
+    monkeypatch.setattr(
+        "lmcache.v1.client.worker_transfer._supports_async_primitives",
+        lambda: False,
+    )
+    k = torch.zeros(2, 4, 8, 16)
+    v = torch.zeros_like(k)
+
+    with pytest.raises(ValueError, match=r"HND.*per-layer \(K, V\)"):
+        adapter.register_kv_caches(
+            {"layer.0": (k, v)}, layout_hints={"kv_layout": "HND"}
+        )
+
+    req_client.register_kv_cache_engine_driven_context.assert_not_called()
+    assert adapter.transfer_ctx is None
 
 
 def test_submit_store_request_tracks_returned_future(fake_adapter, monkeypatch):
