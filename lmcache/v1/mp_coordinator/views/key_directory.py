@@ -24,7 +24,12 @@ import numpy as np
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey, Tier
+from lmcache.v1.distributed.api import (
+    STORED_LAYOUT_TAG,
+    ObjectKey,
+    ObjectKeyIdentity,
+    Tier,
+)
 from lmcache.v1.mp_coordinator.api import (
     UNKNOWN_TOKEN_OFFSET,
     BlendMatch,
@@ -51,6 +56,22 @@ if TYPE_CHECKING:
 from lmcache.v1.mp_coordinator.utils.encoding import decode_key, encode_key
 
 logger = init_logger(__name__)
+
+
+def _without_stored_layout(identity: ObjectKeyIdentity) -> ObjectKeyIdentity:
+    """``identity`` minus the internal stored-layout tag.
+
+    Token-addressed requests resolve keys without a KV registration, so they
+    cannot know a group's layout tag; matching a chunk's stored keys ignores
+    it, as it ignores the object group.
+    """
+    if STORED_LAYOUT_TAG not in identity.tags:
+        return identity
+    return replace(
+        identity,
+        tags={k: v for k, v in identity.tags.items() if k != STORED_LAYOUT_TAG},
+    )
+
 
 # Token ids are held as ``uint32``: a few hundred bytes per chunk instead
 # of the ~10 KB a ``tuple[int, ...]`` of boxed ints costs, and content
@@ -396,38 +417,74 @@ class KeyDirectory(View):
         if chunk_binding is None:
             return []
         world_size = ObjectKey.WorldSizeFromKVRank(key.identity.kv_rank)
+        wanted = _without_stored_layout(key.identity)
         return [
             stored_key
             for stored_key in chunk_binding.keys
             if ObjectKey.WorldSizeFromKVRank(stored_key.identity.kv_rank) == world_size
-            and replace(
-                stored_key.identity,
-                object_group_id=key.identity.object_group_id,
-                kv_rank=key.identity.kv_rank,
+            and _without_stored_layout(
+                replace(
+                    stored_key.identity,
+                    object_group_id=key.identity.object_group_id,
+                    kv_rank=key.identity.kv_rank,
+                )
             )
-            == key.identity
+            == wanted
         ]
 
     def _get_stored_keys_in_other_groups(self, key: ObjectKey) -> list[ObjectKey]:
-        """Return the stored keys that differ from ``key`` only in object group.
+        """Return the stored keys that differ from ``key`` only in object group
+        (and the internal stored-layout tag).
 
         Call under the directory lock.
         """
         chunk_binding = self._token_bindings.get(key.chunk_hash)
         if chunk_binding is None:
             return []
+        wanted = _without_stored_layout(key.identity)
         return [
             stored_key
             for stored_key in chunk_binding.keys
             if stored_key.object_group_id != key.object_group_id
-            and replace(
-                stored_key,
-                identity=replace(
-                    stored_key.identity, object_group_id=key.object_group_id
-                ),
+            and _without_stored_layout(
+                replace(stored_key.identity, object_group_id=key.object_group_id)
             )
-            == key
+            == wanted
         ]
+
+    def with_stored_layouts(self, keys: list[ObjectKey]) -> list[ObjectKey]:
+        """Replace each key that is not stored by its stored copies that differ
+        from it only in the internal stored-layout tag.
+
+        Keys resolved from tokens carry no layout tag; a group whose layout
+        changed stores tagged keys, and this maps the resolved key to them.
+
+        Args:
+            keys: Resolved keys.
+
+        Returns:
+            Each stored key as is; each unstored key replaced by its tagged
+            stored copies on the same object group and kv rank, or kept when
+            there are none.
+        """
+        with self._lock:
+            resolved: list[ObjectKey] = []
+            for key in keys:
+                binding = self._token_bindings.get(key.chunk_hash)
+                if binding is None or key in binding.keys:
+                    resolved.append(key)
+                    continue
+                wanted = _without_stored_layout(key.identity)
+                variants = sorted(
+                    (
+                        stored_key
+                        for stored_key in binding.keys
+                        if _without_stored_layout(stored_key.identity) == wanted
+                    ),
+                    key=lambda variant: sorted(variant.identity.tags.items()),
+                )
+                resolved.extend(variants or [key])
+            return resolved
 
     def get_token_ids(self, chunk_hashes: list[bytes]) -> list[tuple[int, ...]]:
         """Return the known token ids for each requested chunk hash.

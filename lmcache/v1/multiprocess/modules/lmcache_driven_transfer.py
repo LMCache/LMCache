@@ -14,7 +14,7 @@ import torch
 from lmcache import torch_dev
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
-from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.kv_layer_groups import KernelGroupInfo, ObjectGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -144,31 +144,85 @@ def all_null_chunk_masks(
     return masks
 
 
+#: ``STORED_LAYOUT_TAG`` value for object groups holding blocked-scale rows wider
+#: or narrower than the DSA indexer's 132 bytes. Older LMCache stored those
+#: planes as plain rows (engine block order), so their objects must not match.
+BLOCKED_SCALE_LAYOUT_TAG = "blocked_scale_v1"
+#: The 132-byte DSA indexer row was blocked-scale before wider records were
+#: supported and is stored as it always was, so its keys stay untagged.
+_INDEXER_ROW_BYTES = 132
+
+
+def _stored_layout_tags(
+    object_groups: Sequence[ObjectGroupInfo],
+    kernel_groups: Sequence[KernelGroupInfo],
+) -> tuple[str, ...]:
+    """Per object group, the ``STORED_LAYOUT_TAG`` its keys carry.
+
+    A group is tagged when one of its kernel groups is a blocked-scale page
+    whose rows are not the 132-byte indexer row, since those bytes are now
+    stored per token as values then scale.
+
+    Returns:
+        One tag per object group (``""`` when untagged), or ``()`` when no
+        object group is tagged.
+    """
+
+    # Imported here, not at module scope: the specs package resolves
+    # ``lmcache.device_ops`` on import.
+    # First Party
+    from lmcache.v1.common.kv_format.specs.registry import get_spec_class
+
+    def changed(kernel_group: KernelGroupInfo) -> bool:
+        fmt = kernel_group.engine_kv_format
+        if fmt is None or not get_spec_class(fmt).requires_blocked_scale_repacking:
+            return False
+        sd = kernel_group.shape_desc
+        return int(sd.hs) * int(sd.element_size) != _INDEXER_ROW_BYTES
+
+    tags = tuple(
+        BLOCKED_SCALE_LAYOUT_TAG
+        if any(changed(kernel_groups[i]) for i in g.kernel_group_indices)
+        else ""
+        for g in object_groups
+    )
+    return tags if any(tags) else ()
+
+
 def _fold_shard_replication_desc(
     object_groups: Sequence[ObjectGroupInfo],
     engine_group_infos: Sequence[EngineGroupInfo],
+    kernel_groups: Sequence[KernelGroupInfo] = (),
 ) -> ShardReplicationDesc:
-    """Fold ``EngineGroupInfo.tp_replicas`` / ``dcp_shards`` per object group.
+    """Fold ``EngineGroupInfo.tp_replicas`` / ``dcp_shards`` per object group,
+    plus each object group's stored-layout tag.
 
     Args:
         object_groups: The registration's object groups, each naming its
             kernel group indices.
         engine_group_infos: The registration's engine group infos, one per
             kernel group; empty means nothing is replicated.
+        kernel_groups: The registration's kernel groups, for the layout tags;
+            empty means no group is tagged.
 
     Returns:
         A :class:`ShardReplicationDesc` with one entry per object group, in
         object-group order, or the empty default when no object group is
-        replicated.
+        replicated or tagged.
     """
-    if not engine_group_infos:
-        return ShardReplicationDesc()
-    replicas = tuple(
-        min(engine_group_infos[i].tp_replicas for i in g.kernel_group_indices)
-        for g in object_groups
+    layout_tags = (
+        _stored_layout_tags(object_groups, kernel_groups) if kernel_groups else ()
+    )
+    replicas = (
+        tuple(
+            min(engine_group_infos[i].tp_replicas for i in g.kernel_group_indices)
+            for g in object_groups
+        )
+        if engine_group_infos
+        else ()
     )
     if not any(r > 1 for r in replicas):
-        return ShardReplicationDesc()
+        return ShardReplicationDesc(group_layout_tags=layout_tags)
     # DCP is deployment-wide: every replicated kernel group carries it.
     return ShardReplicationDesc(
         group_tp_replicas=replicas,
@@ -178,6 +232,7 @@ def _fold_shard_replication_desc(
             else 1
             for g, r in zip(object_groups, replicas, strict=True)
         ),
+        group_layout_tags=layout_tags,
     )
 
 
@@ -661,7 +716,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 group_layout_descs=group_layout_descs,
                 group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
                 shard_replication_desc=_fold_shard_replication_desc(
-                    kv_groups_manager.object_groups, engine_group_infos
+                    kv_groups_manager.object_groups,
+                    engine_group_infos,
+                    kv_groups_manager.kernel_groups,
                 ),
             )
         except ValueError:

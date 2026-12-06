@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey, Tier
+from lmcache.v1.distributed.api import STORED_LAYOUT_TAG, ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import (
     UNKNOWN_TOKEN_OFFSET,
     BlendNamespace,
@@ -1067,4 +1067,43 @@ def test_expansion_drops_groups_once_their_copies_are_deleted():
 
     assert directory.get_keys_across_object_groups([_grouped_key(1, 0)]) == [
         _grouped_key(1, 0)
+    ]
+
+
+def _layout_key(hash_byte: int, group: int, rank: int = 0) -> ObjectKey:
+    """A key of a group whose stored layout changed: tagged by the server."""
+    return ObjectKey(
+        chunk_hash=bytes([hash_byte]) * 4,
+        model_name="m",
+        kv_rank=rank,
+        object_group_id=group,
+        tags={STORED_LAYOUT_TAG: "blocked_scale_v1"},
+    )
+
+
+def test_a_token_resolved_key_maps_to_its_layout_tagged_stored_copy():
+    """Token-addressed requests resolve untagged keys; the directory maps one
+    to the tagged key actually stored, and leaves stored or unknown keys."""
+    directory = KeyDirectory()
+    directory.consume(_batch(keys=[_layout_key(1, 0), _grouped_key(2, 0)]))
+
+    assert directory.with_stored_layouts(
+        [_grouped_key(1, 0), _grouped_key(2, 0), _grouped_key(9, 0)]
+    ) == [_layout_key(1, 0), _grouped_key(2, 0), _grouped_key(9, 0)]
+
+
+def test_group_expansion_and_chunk_copies_ignore_the_layout_tag():
+    """A tagged group and an untagged one hold the same chunk: lookups by
+    tokens and deletes reach both."""
+    directory = KeyDirectory()
+    directory.consume(_batch(keys=[_layout_key(1, 0), _grouped_key(1, 1)]))
+    resolved = directory.with_stored_layouts([_grouped_key(1, 0)])
+
+    assert directory.get_keys_across_object_groups(resolved) == [
+        _layout_key(1, 0),
+        _grouped_key(1, 1),
+    ]
+    assert directory.get_stored_keys_of_chunks(resolved) == [
+        _layout_key(1, 0),
+        _grouped_key(1, 1),
     ]
