@@ -1137,6 +1137,16 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        MTP), attention models store both tails, align-mode Mamba hybrids
        store only the grid tail (no exact prompt-end tail), and Mamba
        hybrids in ``mamba_cache_mode="all"`` are rejected at startup.
+   * - ``lmcache.mp.store_prompt_end_state_only``
+     - ``false``
+     - For Mamba hybrids in ``mamba_cache_mode="align"``, store the recurrent
+       state only in the prompt's last full chunk and that of the prompt minus
+       its last token, instead of one state page per prefill step. A later
+       request sharing only part of the prompt hits less. Needs the chunk size
+       to equal the Mamba block size, and ``lmcache.mp.save_unfull_chunk``
+       when vLLM's hash block is smaller; rejected with speculative decoding,
+       ``lmcache.mp.lazy_offload``, or a vLLM without boundary-state hand-off.
+       See ``docs/design/integration/vllm/hybrid-kv-cache-groups.md``.
    * - ``lmcache.mp.server_urls``
      - *(unset)*
      - Multi-server deployment: list (or comma-separated string) of

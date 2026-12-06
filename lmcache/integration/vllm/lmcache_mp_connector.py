@@ -94,6 +94,7 @@ from lmcache.integration.vllm.utils import (
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.custom_types import RequestSnapshotEntry
+from lmcache.v1.common.group_view import slice_block_ids_per_group
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
 from lmcache.v1.common.utils import CacheRemoveEvent
 
@@ -627,6 +628,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       supported for models with per-request ring state
       (``CircularBufferSpec``). See
       ``docs/design/v1/multiprocess/unfull_chunk.md``.
+    - lmcache.mp.store_prompt_end_state_only: for align-mode Mamba groups,
+      store the full-chunk state only at the prompt end instead of at every
+      prefill step. Defaults to False.
     """
 
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
@@ -637,6 +641,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     _num_hash_lookahead_tokens: int = 0
     # Draft tokens per step; 0 when speculative decoding is off.
     _num_speculative_tokens: int = 0
+    # Groups whose state is stored only at the prompt end; empty when off.
+    _prompt_end_state_groups: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -710,6 +716,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
+        self._store_prompt_end_state_only = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.store_prompt_end_state_only", False
+            )
+        )
+        if not isinstance(self._store_prompt_end_state_only, bool):
+            raise ValueError("lmcache.mp.store_prompt_end_state_only must be a boolean")
         spec_config = getattr(vllm_config, "speculative_config", None)
         self._num_speculative_tokens = (
             spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
@@ -989,6 +1002,35 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if kv_cache_config is not None
             else []
         )
+        if self._store_prompt_end_state_only and self._boundary_state_groups:
+            # Under EAGLE / MTP vLLM caches the state before the prompt end;
+            # lazy offload drops a request's stores at a null (hashless) block;
+            # a state vLLM checkpoints inside a step arrives only as an offer.
+            if self._num_speculative_tokens > 0:
+                raise ValueError(
+                    "lmcache.mp.store_prompt_end_state_only does not support "
+                    "speculative decoding"
+                )
+            if self.lazy_offload:
+                raise ValueError(
+                    "lmcache.mp.store_prompt_end_state_only does not support "
+                    "lmcache.mp.lazy_offload"
+                )
+            if "kv_connector_block_state" not in SchedulerOutput.__dataclass_fields__:
+                raise ValueError(
+                    "lmcache.mp.store_prompt_end_state_only needs a vLLM that "
+                    "hands boundary states to connectors"
+                )
+            self._prompt_end_state_groups = tuple(self._boundary_state_groups)
+        elif (
+            self._store_prompt_end_state_only
+            and kv_cache_config is not None
+            and self.role == KVConnectorRole.SCHEDULER
+        ):
+            logger.warning(
+                "lmcache.mp.store_prompt_end_state_only has no effect: the "
+                "model has no align-mode Mamba KV cache group"
+            )
         # Grid of unfull-chunk boundaries: boundary-state offloads lie on vLLM's
         # prefix-cache hash grid; otherwise prefix-cache hits land on the
         # scheduler block.
@@ -1021,6 +1063,34 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                         f"LMCache chunk size {lmcache_tokens_per_chunk} must be "
                         f"a multiple of group {engine_group_idx} "
                         f"tokens_per_block {tokens_per_block}"
+                    )
+            # The kept chunk must be one vLLM state block. On a finer hash grid
+            # vLLM may checkpoint inside the last chunk, which only an
+            # unfull-chunk store keeps (conservative: that needs vLLM's
+            # fine-grained partial hits, which the connector cannot see).
+            if self._prompt_end_state_groups and kv_cache_config is not None:
+                if any(
+                    self._group_tokens_per_block[group] != lmcache_tokens_per_chunk
+                    for group in self._prompt_end_state_groups
+                ):
+                    raise ValueError(
+                        "lmcache.mp.store_prompt_end_state_only needs the LMCache "
+                        "chunk size to equal the Mamba block size"
+                    )
+                # Third Party
+                from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+
+                _, hash_block_size = resolve_kv_cache_block_sizes(
+                    kv_cache_config, vllm_config
+                )
+                if (
+                    not self._save_unfull_chunk
+                    and hash_block_size < lmcache_tokens_per_chunk
+                ):
+                    raise ValueError(
+                        "lmcache.mp.store_prompt_end_state_only needs "
+                        "lmcache.mp.save_unfull_chunk when vLLM's prefix-cache "
+                        "hash block is smaller than the LMCache chunk"
                     )
             if self.lazy_offload:
                 self._lazy_offload_manager = LazyOffloadManager(
@@ -2127,18 +2197,24 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
+            offers = self._prompt_end_state_offers(
+                scheduler_output, request_tracker.request_id
+            )
             r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
                 request_tracker,
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
                 num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+                prompt_end_state_groups=self._prompt_end_state_groups,
+                boundary_state_blocks=offers,
             )
             if r_meta is not None:
                 # In lazy_offload mode, add to pending queue instead of immediate store
                 if self.lazy_offload:
                     self._lazy_offload_manager.add_store_candidate(r_meta)
                 else:
+                    self._pin_prompt_end_states(request_tracker, r_meta, offers)
                     metadata.add_request_metadata(r_meta)
                     request_tracker.store_scheduled = True
             if self._save_unfull_chunk:
@@ -2186,12 +2262,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
+            offers = self._prompt_end_state_offers(
+                scheduler_output, request_tracker.request_id
+            )
             r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
                 request_tracker,
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
                 num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+                prompt_end_state_groups=self._prompt_end_state_groups,
+                boundary_state_blocks=offers,
             )
 
             if r_meta is not None:
@@ -2199,6 +2280,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 if self.lazy_offload:
                     self._lazy_offload_manager.add_store_candidate(r_meta)
                 else:
+                    self._pin_prompt_end_states(request_tracker, r_meta, offers)
                     metadata.add_request_metadata(r_meta)
                     request_tracker.store_scheduled = True
             if self._save_unfull_chunk:
@@ -2427,6 +2509,71 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 ).extend(boundary_state_block_ids)
             metadata.add_request_metadata(r_meta)
             tracker.store_scheduled = True
+
+    def _prompt_end_state_offers(
+        self, scheduler_output: SchedulerOutput, request_id: str
+    ) -> dict[int, dict[int, int]]:
+        """Collect the state blocks vLLM offered this step for the request's
+        prompt-end state groups.
+
+        Args:
+            scheduler_output: This step's scheduler output.
+            request_id: The request whose offers to read.
+
+        Returns:
+            ``{boundary token: {group: block id}}``; empty when the switch is
+            off or no block pool is bound to pin them.
+        """
+        offers: dict[int, dict[int, int]] = {}
+        if not self._prompt_end_state_groups or self._gpu_block_pool is None:
+            return offers
+        block_state = scheduler_output.kv_connector_block_state
+        if block_state is None:
+            return offers
+        for group, block_id, boundary in block_state.boundary_state_offloads.get(
+            request_id, ()
+        ):
+            if group in self._prompt_end_state_groups:
+                offers.setdefault(boundary, {})[group] = block_id
+        return offers
+
+    def _pin_prompt_end_states(
+        self,
+        tracker: LMCacheMPRequestTracker,
+        r_meta: LMCacheMPRequestMetadata,
+        offers: dict[int, dict[int, int]],
+    ) -> None:
+        """Pin the offered blocks a store took for a null block-table slot
+        until the request's stores finish; an offer is valid for one step.
+
+        Args:
+            tracker: The request's tracker.
+            r_meta: The store.
+            offers: The offers the store was built with.
+        """
+        if not offers or self._gpu_block_pool is None:
+            return
+        # vLLM also offers block-table blocks; those need no pin.
+        table = slice_block_ids_per_group(
+            tracker.allocated_block_ids,
+            self._group_tokens_per_block,
+            r_meta.op.start,
+            r_meta.op.end,
+        )
+        taken = [
+            stored
+            for group in self._prompt_end_state_groups
+            for old, stored in zip(
+                table[group], r_meta.op.block_ids[group], strict=True
+            )
+            if old != stored and stored != 0
+        ]
+        if taken:
+            pool = self._gpu_block_pool
+            pool.touch([pool.blocks[block_id] for block_id in taken])
+            self._pinned_boundary_state_blocks.setdefault(
+                tracker.request_id, []
+            ).extend(taken)
 
     def _release_boundary_state_blocks(self, request_id: str) -> None:
         """Unpin the boundary-state blocks a request's unfull-chunk stores read.
