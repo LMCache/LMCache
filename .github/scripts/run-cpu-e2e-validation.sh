@@ -336,6 +336,10 @@ PYEOF
   echo "${response}" | python3 -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['text'])"
 }
 
+# Usage: start_vllm [native_hit_reference]
+#   native_hit_reference  1 = also enable the native prefix cache and split-KV
+#                         for the native-versus-LMCache hit comparison
+#                         (Phase 2 / Step 5.7). Default: 0.
 start_vllm() {
   echo "Starting vLLM server..."
   # Export so multiproc_executor worker children inherit these. Without
@@ -351,7 +355,8 @@ start_vllm() {
   export VLLM_SERVER_DEV_MODE=1
   # Split-KV reductions can change greedy output between cold and cached
   # prefill. Keep them disabled by default for exact output comparisons.
-  export VLLM_CPU_ATTN_SPLIT_KV="${VLLM_CPU_ATTN_SPLIT_KV:-0}"
+  local split_kv="${VLLM_CPU_ATTN_SPLIT_KV:-0}"
+  local prefix_caching="--no-enable-prefix-caching"
   export VLLM_CPU_KVCACHE_SPACE="${VLLM_CPU_KVCACHE_SPACE}"
   export LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE}"
   # Force non-MLA attention backend when the matrix profile asks for it.
@@ -405,6 +410,20 @@ print(json.dumps({
   # Optional flags — appended only when set, so unrelated callers stay
   # bit-identical to the pre-refactor invocation.
   local -a extra_serve_args=()
+  if [ "${1:-0}" = "1" ]; then
+    # Two hits that reuse the same prefix compute the same suffix, so they
+    # stay comparable with split-KV enabled. Both caches reuse the same
+    # prefix only when the vLLM block size equals the LMCache chunk size.
+    split_kv=1
+    prefix_caching="--enable-prefix-caching"
+    extra_serve_args+=(--block-size "${LMCACHE_CHUNK_SIZE}")
+    # Raw logprobs hand BF16 logits to vLLM's Triton logprob kernels. On a CPU
+    # without AVX512-BF16, Triton-CPU can take over 20 minutes and 9 GiB to
+    # compile them, far past vLLM's 300 s worker timeout. Processed logits are
+    # an FP32 copy for every request with logits to process, which the
+    # comparison's min_tokens ensures, and those kernels compile in seconds.
+    extra_serve_args+=(--logprobs-mode processed_logprobs)
+  fi
   if [ -n "${VLLM_LOAD_FORMAT}" ]; then
     extra_serve_args+=(--load-format "${VLLM_LOAD_FORMAT}")
   fi
@@ -422,11 +441,12 @@ print(json.dumps({
   fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
-  PYTHONFAULTHANDLER=1 vllm serve "${VLLM_MODEL_ID}" \
+  PYTHONFAULTHANDLER=1 VLLM_CPU_ATTN_SPLIT_KV="${split_kv}" \
+    vllm serve "${VLLM_MODEL_ID}" \
     --port "${VLLM_PORT}" \
     --dtype bfloat16 \
     --disable-hybrid-kv-cache-manager \
-    --no-enable-prefix-caching \
+    "${prefix_caching}" \
     --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
     --kv-cache-memory-bytes "${kv_cache_bytes}" \
     --max-model-len "${VLLM_MAX_MODEL_LEN}" \
@@ -706,7 +726,18 @@ fi
 # VLLM_DEVICE is the modern env var (vLLM 0.8+)
 export VLLM_DEVICE=cpu
 export VLLM_TARGET_DEVICE=cpu
-start_vllm
+# A cold prefill and a cached-prefix prefill may differ numerically on CPU, so
+# Step 5.7 compares an LMCache hit with a native prefix-cache hit that reuses
+# the same prefix. Only opt-125m is covered: for an MLA model on a CPU without
+# AMX, vLLM turns its prefix cache off, so there is no native hit to compare.
+# The comparison shares this instance because every lmcache-driven vLLM
+# worker leaves its 1 GiB KV segment in /dev/shm, and a fourth instance would
+# fill the 4 GiB /dev/shm of the Buildkite pods.
+NATIVE_HIT_REFERENCE=0
+if [ "${VLLM_MODEL_ID}" = "facebook/opt-125m" ]; then
+  NATIVE_HIT_REFERENCE=1
+fi
+start_vllm "${NATIVE_HIT_REFERENCE}"
 
 echo "[Phase 2 / Step 5] Sending E2E test request"
 e2e_request_body="$(VLLM_MODEL_ID="${VLLM_MODEL_ID}" python3 -c "
@@ -775,6 +806,18 @@ elif [ "${EXPECTED_TRANSPORT}" = "inline" ]; then
   echo "✅ Transport mode confirmed: safe inline tensor codec"
 fi
 
+if [ "${NATIVE_HIT_REFERENCE}" = "1" ]; then
+  echo "[Phase 2 / Step 5.7] Comparing native prefix-cache and LMCache hits"
+  # Split-KV partitions depend on the thread count; record it for triage.
+  echo "vLLM OpenMP threads: $(grep -o 'OMP_NUM_THREADS=[0-9]*' "${VLLM_LOG}" | head -1 || true)"
+  python3 "${SHARED_SCRIPTS_DIR}/compare_cpu_cache_hits.py" \
+    --vllm-port "${VLLM_PORT}" \
+    --lmcache-http-port "${LMCACHE_HTTP_PORT}" \
+    --model "${VLLM_MODEL_ID}" \
+    --chunk-size "${LMCACHE_CHUNK_SIZE}"
+  echo "✅ LMCache hit reproduces the native prefix-cache hit"
+fi
+
 echo "[Phase 2 / Step 6] Cleaning up Phase 2 vLLM"
 stop_vllm
 echo "✅ Phase 2 cleanup completed"
@@ -790,7 +833,9 @@ echo "✅ CPU E2E validation passed"
 #   - Reset the external prefix cache through vLLM
 #   - request A → LMCache miss/store; request A again → LMCache hit
 #   - vLLM restart (instance 2): request A → LMCache hit (cross-instance)
-#   - All outputs must be identical (bit-exact with temperature=0)
+#   - All outputs must be identical (bit-exact with temperature=0). opt-125m
+#     compares cold with cold and hit with hit only: Phase 2 / Step 5.7 has
+#     compared its LMCache hit with a native prefix-cache hit instead.
 # ═══════════════════════════════════════════════════════════════════
 
 echo "=== Cache Hit Validation (Phase 3) ==="
@@ -921,19 +966,25 @@ if [ "${READ_DELTA}" -lt 1 ]; then
 fi
 echo "✅ LMCache cross-instance hit verified (${READ_DELTA} chunks read)"
 
-# Verify every output is identical.
+# Verify every output is identical. Where Phase 2 / Step 5.7 ran, only requests
+# that took the same path are compared: cold (1, 3) and LMCache hit (2, 4, 5).
 echo "[Phase 3 / Step 10] Verifying output consistency"
-for output_number in 2 3 4 5; do
-  output_var="OUTPUT_${output_number}"
-  output_value="${!output_var}"
-  if [ "${OUTPUT_1}" != "${output_value}" ]; then
-    echo "❌ Output mismatch between request 1 and request ${output_number}"
-    echo "  Output 1: ${OUTPUT_1}"
-    echo "  Output ${output_number}: ${output_value}"
+if [ "${NATIVE_HIT_REFERENCE}" = "1" ]; then
+  OUTPUT_PAIRS="1:3 2:4 2:5"
+else
+  OUTPUT_PAIRS="1:2 1:3 1:4 1:5"
+fi
+for output_pair in ${OUTPUT_PAIRS}; do
+  reference_var="OUTPUT_${output_pair%:*}"
+  output_var="OUTPUT_${output_pair#*:}"
+  if [ "${!reference_var}" != "${!output_var}" ]; then
+    echo "❌ Output mismatch between request ${output_pair%:*} and request ${output_pair#*:}"
+    echo "  Output ${output_pair%:*}: ${!reference_var}"
+    echo "  Output ${output_pair#*:}: ${!output_var}"
     false
   fi
 done
-echo "✅ All five outputs are identical — reset does not alter inference results"
+echo "✅ Outputs are identical (${OUTPUT_PAIRS}) — reset does not alter inference results"
 
 # Negative test: a completely different prompt should NOT hit the cache
 echo "[Phase 3 / Step 11] Request B (different prompt) — expecting cache MISS"
