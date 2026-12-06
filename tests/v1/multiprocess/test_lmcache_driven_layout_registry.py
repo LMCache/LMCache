@@ -274,6 +274,30 @@ def test_registry_derives_group_layout_descs_when_not_given() -> None:
     assert registry.find_group_layout_descs("m2", 1) == {0: layout, 1: layout}
 
 
+def test_registry_checks_only_full_chunk_layouts() -> None:
+    """Unfull-chunk tails are never stored to L2, so the layout check gets
+    only the full-chunk layouts."""
+    # First Party
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    checked: list[list[ObjectLayout]] = []
+    registry = LayoutDescRegistry(checked.append)
+    full = _layout()
+    tail = MemoryLayoutDesc(shapes=[torch.Size([4, 4])], dtypes=[torch.float16])
+    registry.register(
+        "m",
+        1,
+        full,
+        chunk_size=256,
+        hash_algorithm="blake3",
+        group_layout_descs={0: full},
+        group_unfull_chunk_layout_descs={0: tail},
+    )
+    assert checked == [[ObjectLayout("m", 0, layout=full)]]
+
+
 def test_registry_attn_desc_raises_when_unregistered() -> None:
     """find_attn_desc raises for an unknown (model, world_size) pair."""
     # First Party

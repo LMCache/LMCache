@@ -88,8 +88,6 @@ class ObjectLayout:
 
     model_name: str
     object_group_id: int
-    unfull: bool
-    """Whether this is the layout of a chunk shorter than the chunk size."""
     layout: MemoryLayoutDesc
     upper_bound: bool = False
     """Whether ``layout`` bounds the stored bytes from above (a serde estimate)

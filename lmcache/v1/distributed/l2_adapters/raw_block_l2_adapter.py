@@ -1492,7 +1492,7 @@ class SizeClassRawBlockL2Adapter(RawBlockL2Adapter):
         """Report registered layouts that may exceed the configured segment.
 
         Args:
-            layouts: Full and distinct unfull object layouts. An exact stride
+            layouts: Full-chunk object layouts. An exact stride
                 over ``slot_bytes`` means stores will fail. An oversized serde
                 estimate only means fit cannot be confirmed.
         """
@@ -1508,10 +1508,7 @@ class SizeClassRawBlockL2Adapter(RawBlockL2Adapter):
             if stride <= slot_bytes:
                 continue
 
-            name = (
-                f"{layout.model_name} object group {layout.object_group_id} "
-                f"({'unfull' if layout.unfull else 'full'} chunk)"
-            )
+            name = f"{layout.model_name} object group {layout.object_group_id}"
             if layout.upper_bound:
                 logger.warning(
                     "raw_block %s: %s has estimated stride up to %d bytes "

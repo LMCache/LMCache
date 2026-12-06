@@ -344,11 +344,10 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                 desc = serialized_layout_desc(layout.layout, self._serde)
             except (RuntimeError, ValueError):
                 logger.exception(
-                    "Serde size estimate failed for %s object group %d (%s "
-                    "chunks); fit not confirmed",
+                    "Serde size estimate failed for %s object group %d; "
+                    "fit not confirmed",
                     layout.model_name,
                     layout.object_group_id,
-                    "unfull" if layout.unfull else "full",
                 )
                 continue
             serialized.append(replace(layout, layout=desc, upper_bound=True))

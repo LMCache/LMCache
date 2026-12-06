@@ -1328,7 +1328,7 @@ class StorageManager:
         """Run advisory layout checks on the active L2 adapters that support them.
 
         Args:
-            layouts: Full and distinct unfull object layouts of a registration.
+            layouts: Full-chunk object layouts of a registration.
         """
         for descriptor, adapter in self.l2_adapters():
             if adapter.checks_object_layouts:
