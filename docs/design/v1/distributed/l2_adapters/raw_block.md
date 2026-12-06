@@ -314,8 +314,8 @@ that needs the metadata region cleared first.
   submission. A segment hands out sub-slots from a cursor plus a bitset of
   freed ones (state O(k) bits), and rebuilds its owner map when it shrinks
   below a quarter of its peak.
-- **Size check.** Engine registration checks each full-chunk and distinct
-  unfull-chunk object layout against `slot_bytes`. For an exact layout that
+- **Size check.** Engine registration checks each full-chunk object layout
+  against `slot_bytes` (unfull-chunk tails are not stored to L2). For an exact layout that
   cannot fit, the adapter logs the model, object group and minimum segment size.
   When a serde size estimate exceeds the segment, it warns that fit cannot be
   confirmed. Registration can still succeed because an L2 adapter is optional.

@@ -688,11 +688,11 @@ def test_layout_check_forwards_serialized_upper_bounds(
     wrapper = SerdeL2AdapterWrapper(inner, serde, l1)
     try:
         assert wrapper.checks_object_layouts
-        layout = ObjectLayout("m", 1, unfull=True, layout=KV_LAYOUT)
+        layout = ObjectLayout("m", 1, layout=KV_LAYOUT)
         wrapper.check_object_layouts([layout])
         serialized = MemoryLayoutDesc([torch.Size([SERIALIZED_BYTES])], [torch.uint8])
         assert inner.layout_calls == [
-            [ObjectLayout("m", 1, unfull=True, layout=serialized, upper_bound=True)]
+            [ObjectLayout("m", 1, layout=serialized, upper_bound=True)]
         ]
 
         def failing_estimate(layout_desc: MemoryLayoutDesc) -> int:
@@ -705,7 +705,6 @@ def test_layout_check_forwards_serialized_upper_bounds(
         other = ObjectLayout(
             "m",
             2,
-            unfull=False,
             layout=MemoryLayoutDesc([torch.Size([8])], [torch.uint8]),
         )
         wrapper.check_object_layouts([layout, other])

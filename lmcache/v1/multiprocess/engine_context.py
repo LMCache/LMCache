@@ -276,17 +276,14 @@ class LayoutDescRegistry:
                 entry.ref_count += 1
 
         if self._check_layouts is not None:
-            layouts = [
-                ObjectLayout(model_name, group_id, unfull=False, layout=desc)
-                for group_id, desc in group_layout_descs.items()
-            ]
-            if group_unfull_chunk_layout_descs is not None:
-                layouts.extend(
-                    ObjectLayout(model_name, group_id, unfull=True, layout=desc)
-                    for group_id, desc in group_unfull_chunk_layout_descs.items()
-                    if desc != group_layout_descs.get(group_id)
-                )
-            self._check_layouts(layouts)
+            # Unfull-chunk tails stay in L1 (#6786), so only full chunks
+            # reach L2.
+            self._check_layouts(
+                [
+                    ObjectLayout(model_name, group_id, layout=desc)
+                    for group_id, desc in group_layout_descs.items()
+                ]
+            )
 
     def unregister(self, model_name: str, world_size: int) -> None:
         """Unregister one layout descriptor registration for a pair.
