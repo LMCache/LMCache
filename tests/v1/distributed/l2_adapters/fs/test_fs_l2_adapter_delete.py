@@ -11,15 +11,19 @@ accounting and feed the coordinator's cache-event stream.
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
+import asyncio
+import threading
 import time
 
 # Third Party
+import aiofiles.os
 import pytest
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.l2_adapters import fs_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2Adapter,
     FSL2AdapterConfig,
@@ -186,6 +190,37 @@ class TestDelete:
         assert adp.get_usage().total_bytes_used == 40
         assert stuck_path.exists()
 
+    def test_delete_that_outlives_its_wait_still_releases_bytes(
+        self, adapter: AdapterFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """delete() stops waiting after DELETE_TIMEOUT_S, but the unlink
+        carries on. When it finishes, the key is reported with the size it
+        was stored with, so a slow delete does not leave its bytes counted."""
+        adp, listener = adapter
+        k, other = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [k, other], [b"k" * 10, b"o" * 15])
+
+        release = threading.Event()
+        real_unlink = aiofiles.os.unlink
+
+        async def held_unlink(path: Path) -> None:
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            await real_unlink(path)
+
+        monkeypatch.setattr(aiofiles.os, "unlink", held_unlink)
+        monkeypatch.setattr(fs_l2_adapter, "DELETE_TIMEOUT_S", 0.1)
+
+        adp.delete([k])  # returns once its wait runs out
+        assert listener.deleted == []
+        release.set()
+
+        deadline = time.monotonic() + 5.0
+        while listener.deleted != [k] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert listener.deleted == [k]
+        assert adp.get_usage().total_bytes_used == 15
+
     def test_large_batch_deletes_all_and_notifies(
         self, adapter: AdapterFixture
     ) -> None:
@@ -299,7 +334,13 @@ def test_quota_eviction_recovers_after_files_are_removed_externally(
         return adp.get_usage().bytes_by_cache_salt.get("alice", 0)
 
     def on_disk() -> int:
-        return sum(p.stat().st_size for p in tmp_path.glob("*.data"))
+        total = 0
+        for path in tmp_path.glob("*.data"):
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:  # evicted between glob and stat
+                pass
+        return total
 
     def wait_until_settled(timeout: float = 15.0) -> None:
         deadline = time.monotonic() + timeout

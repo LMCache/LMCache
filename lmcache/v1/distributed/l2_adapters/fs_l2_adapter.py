@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Optional, Union
 import asyncio
+import concurrent.futures
 import ctypes
 import errno
 import os
@@ -61,6 +62,10 @@ logger = init_logger(__name__)
 # at the transfer itself. Any of these means "use buffered I/O instead",
 # not "this key is lost". (ENOTSUP equals EOPNOTSUPP on Linux.)
 _DIRECT_IO_REFUSED_ERRNOS = frozenset({errno.EINVAL, errno.EOPNOTSUPP})
+
+# How long ``FSL2Adapter.delete()`` waits for its unlinks. A delete still
+# running then finishes in the background and reports its keys itself.
+DELETE_TIMEOUT_S = 30.0
 
 
 def _device_logical_block_size(path: Path) -> int:
@@ -446,6 +451,9 @@ class FSL2Adapter(L2AdapterInterface):
         is reported with size 0. A key whose file could not be removed is not
         reported and stays tracked.
 
+        Waits up to ``DELETE_TIMEOUT_S`` seconds. A delete still running then
+        finishes in the background and reports its keys when it does.
+
         Args:
             keys: The object keys to delete.
 
@@ -461,12 +469,16 @@ class FSL2Adapter(L2AdapterInterface):
                 self._execute_delete(keys),
                 self._loop,
             )
-            deleted_keys, deleted_sizes = fut.result(timeout=30.0)
+            fut.result(timeout=DELETE_TIMEOUT_S)
+        except concurrent.futures.TimeoutError:
+            logger.warning(
+                "FSL2Adapter delete of %d keys still running after %.0f s; "
+                "its keys are reported when it finishes",
+                len(keys),
+                DELETE_TIMEOUT_S,
+            )
         except Exception as e:
             logger.warning("FSL2Adapter delete failed: %s", e)
-            return
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``. The base
     # class maintains byte totals via ``_notify_keys_stored`` /
@@ -880,14 +892,16 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- delete ---------------------------------------------------------
 
-    async def _execute_delete(
-        self, keys: list[ObjectKey]
-    ) -> tuple[list[ObjectKey], list[int]]:
-        """Unlink each key's file concurrently.
+    async def _execute_delete(self, keys: list[ObjectKey]) -> None:
+        """Unlink each key's file concurrently and report the deleted keys.
 
-        Returns the keys no longer on disk, with the sizes recorded when
+        Reports the keys no longer on disk, with the sizes recorded when
         this adapter stored them (0 for a key it did not store). A key whose
         file was already gone is included; one whose unlink failed is not.
+
+        Reports here, not in ``delete()``, so a delete that outlives
+        ``delete()``'s wait still releases its bytes, and so a size is
+        dropped in the same step that releases it.
         """
         sem = asyncio.Semaphore(self._DELETE_CONCURRENCY)
 
@@ -909,8 +923,9 @@ class FSL2Adapter(L2AdapterInterface):
         results = await asyncio.gather(*(_delete_one(k) for k in keys))
 
         deleted_keys = [key for key in results if key is not None]
-        deleted_sizes = [self._stored_sizes.pop(key, 0) for key in deleted_keys]
-        return deleted_keys, deleted_sizes
+        if deleted_keys:
+            deleted_sizes = [self._stored_sizes.pop(key, 0) for key in deleted_keys]
+            self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
 
 # Self-register config type and adapter factory
