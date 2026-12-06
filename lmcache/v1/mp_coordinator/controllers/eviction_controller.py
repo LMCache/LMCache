@@ -39,6 +39,7 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
 )
 from lmcache.v1.mp_coordinator.utils.http import instance_url
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 from lmcache.v1.multiprocess.cache_control.object_service import (
     MAX_DELETE_BATCH,
@@ -85,6 +86,9 @@ class FleetEvictionController(Controller):
             :meth:`consume` reads sizes from it.
         registry: The fleet membership view; supplies the address a
             victim's DELETE is sent to.
+        key_directory: The fleet key directory; names the other rank and
+            object-group keys of a victim's chunk, so a sweep evicts whole
+            chunks.
         eviction_ratio: Fraction of tracked keys to evict per cycle.
         trigger_watermark: Eviction fires when usage reaches this
             fraction of the quota.
@@ -95,6 +99,7 @@ class FleetEvictionController(Controller):
         self,
         usage_manager: CacheUsageManager,
         registry: InstanceRegistry,
+        key_directory: KeyDirectory,
         eviction_ratio: float = 0.5,
         trigger_watermark: float = 1.0,
         check_interval: float = 0.0,
@@ -102,6 +107,7 @@ class FleetEvictionController(Controller):
         self._quota_manager = QuotaManager()
         self._usage_manager = usage_manager
         self._registry = registry
+        self._key_directory = key_directory
         self._eviction_ratio = max(0.0, min(1.0, eviction_ratio))
         self._trigger_watermark = trigger_watermark
         self._check_interval = check_interval
@@ -211,6 +217,7 @@ class FleetEvictionController(Controller):
         return cls(
             usage_manager=views.get(CacheUsageManager),
             registry=views.get(InstanceRegistry),
+            key_directory=views.get(KeyDirectory),
             eviction_ratio=config.eviction_ratio,
             trigger_watermark=config.trigger_watermark,
             check_interval=config.eviction_check_interval,
@@ -331,7 +338,8 @@ class FleetEvictionController(Controller):
         """Select eviction candidates per ``cache_salt``.
 
         Salts over ``watermark * quota`` get ``eviction_ratio`` of
-        their LRU keys; a quota of ``0`` means full eviction. Salts
+        their LRU keys; a quota of ``0`` means full eviction. Victims
+        are whole chunks: see :meth:`_take_whole_chunks`. Salts
         without an explicit quota use the registry's default limit
         (``QuotaManager.effective_limit_bytes``): until the external
         quota controller sets one (``PUT /quota/config``), the
@@ -360,9 +368,9 @@ class FleetEvictionController(Controller):
                     _pinned_chunk_key(key) not in self._pin_counts
                 ),
             )
-            keys_to_evict: list[ObjectKey] = []
-            for action in actions:
-                keys_to_evict.extend(action.keys)
+            keys_to_evict = self._take_whole_chunks(
+                [key for action in actions for key in action.keys]
+            )
 
             if keys_to_evict:
                 eviction_plan[cache_salt] = keys_to_evict
@@ -499,6 +507,45 @@ class FleetEvictionController(Controller):
             key_count,
             salt_count,
         )
+
+    def _take_whole_chunks(self, victims: list[ObjectKey]) -> list[ObjectKey]:
+        """Grow the policy's ``victims`` to whole chunks, oldest chunk first.
+
+        A chunk is stored once per kv rank and, with
+        ``--separate-object-groups``, once per object group, and each worker
+        stores its own share, so the shares enter the LRU apart. Evicting
+        only some of them leaves the chunk a lookup miss while the rest
+        still count against quota. Each victim therefore brings the other
+        shares of its chunk that hold L2 bytes (the directory also lists L1
+        placements, which this controller does not evict), and chunks are
+        taken in victim order until the policy's key count is reached, so a
+        sweep still frees about ``eviction_ratio`` of the keys. A chunk is
+        never split, so the last one can take the count past the policy's
+        by fewer keys than that chunk holds. The directory is asked one
+        chunk at a time, so victims past the count cost no lookup.
+
+        Args:
+            victims: The policy's picks, oldest first.
+
+        Returns:
+            The keys of the chunks taken, chunk by chunk; never empty when
+            ``victims`` is not.
+        """
+        taken_chunks: set[ObjectKey] = set()
+        taken: list[ObjectKey] = []
+        for victim in victims:
+            if len(taken) >= len(victims):
+                break
+            chunk_key = _pinned_chunk_key(victim)
+            if chunk_key in taken_chunks:
+                continue
+            taken_chunks.add(chunk_key)
+            taken.extend(
+                key
+                for key in self._key_directory.get_stored_keys_of_chunks([victim])
+                if self._usage_manager.get_key_bytes(Tier.L2, key) > 0
+            )
+        return taken
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:

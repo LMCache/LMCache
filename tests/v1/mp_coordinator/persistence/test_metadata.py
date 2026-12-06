@@ -23,6 +23,7 @@ from lmcache.v1.mp_coordinator.persistence.metadata import (
 )
 from lmcache.v1.mp_coordinator.persistence.store import LocalArtifactStore
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 
 
@@ -32,7 +33,9 @@ def _key(chunk_id: int) -> ObjectKey:
 
 def _controller() -> FleetEvictionController:
     return FleetEvictionController(
-        usage_manager=CacheUsageManager(), registry=InstanceRegistry()
+        usage_manager=CacheUsageManager(),
+        registry=InstanceRegistry(),
+        key_directory=KeyDirectory(),
     )
 
 

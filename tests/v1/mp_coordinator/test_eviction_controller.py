@@ -32,6 +32,7 @@ from lmcache.v1.mp_coordinator.views.instance_registry import (
     InstanceRegistry,
     MPInstance,
 )
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 
 
@@ -50,6 +51,7 @@ def _setup(
     default_limit_bytes: int | None = 0,
     check_interval: float = 0.0,
     instances: tuple[MPInstance, ...] = (),
+    key_directory: KeyDirectory | None = None,
 ) -> tuple[FleetEvictionController, QuotaManager, CacheUsageManager]:
     """Build the controller plus the quota registry it owns and the
     usage view it reads.
@@ -58,12 +60,14 @@ def _setup(
     enforcement — the steady state a quota controller configures via
     ``PUT /quota/config`` after re-syncing quotas — so most tests exercise
     armed behavior. Pass ``default_limit_bytes=None`` to exercise the
-    exempt boot state instead.
+    exempt boot state instead. Pass ``key_directory`` to keep the
+    directory the controller reads, and feed it with :func:`_store_shares`.
     """
     usage = CacheUsageManager()
     ctrl = FleetEvictionController(
         usage_manager=usage,
         registry=_make_registry(*instances),
+        key_directory=key_directory if key_directory is not None else KeyDirectory(),
         eviction_ratio=eviction_ratio,
         trigger_watermark=trigger_watermark,
         check_interval=check_interval,
@@ -1057,3 +1061,77 @@ def test_restored_per_rank_pins_load_as_one_pin():
     assert ctrl.list_pins("", "", 0, 10)[0] == 1
     ctrl.unpin([rank0])
     assert ctrl.filter_unpinned([rank1]) == [rank1]
+
+
+# -- Whole-chunk eviction -------------------------------------------------------
+#
+# A TP=2 chunk is stored once per rank, by each worker on its own, so its keys
+# reach the LRU apart. Losing any one makes the chunk a miss, so eviction takes
+# a chunk's keys together.
+
+
+def _store_shares(
+    ctrl: FleetEvictionController,
+    usage: CacheUsageManager,
+    directory: KeyDirectory,
+    keys: list[ObjectKey],
+    tier: Tier = Tier.L2,
+) -> None:
+    """Helper: store ``keys`` one batch each, fed to the directory, the usage
+    view and the controller in ``create_app``'s registration order."""
+    for key in keys:
+        batch = CacheEventBatch(
+            instance_id="node-a",
+            incarnation=1,
+            seq=1,
+            event_type=CacheEventType.STORE,
+            tier=tier,
+            backend="fs" if tier == Tier.L2 else "dram",
+            entries=[CacheEventEntry(key=key.to_encoded_object_key(), size_bytes=100)],
+        )
+        directory.consume(batch)
+        _broadcast(ctrl, usage, batch)
+
+
+@pytest.mark.parametrize(
+    "share",
+    [
+        pytest.param(lambda key, n: _on_rank(key, 2, n), id="kv_rank"),
+        pytest.param(_in_group, id="object_group"),
+    ],
+)
+def test_eviction_takes_every_share_of_a_victim_chunk(
+    share: Callable[[ObjectKey, int], ObjectKey],
+):
+    """Shares arrive one worker (or group) at a time, so the LRU front holds
+    the first share of every chunk. A sweep evicts whole chunks instead, and
+    about as many keys as the ratio asks for."""
+    directory = KeyDirectory()
+    ctrl, quota, usage = _setup(eviction_ratio=0.5, key_directory=directory)
+    quota.set_quota("s", 200)
+    chunk_a, chunk_b = _make_key("s", h="aa"), _make_key("s", h="bb")
+    _store_shares(
+        ctrl,
+        usage,
+        directory,
+        [share(chunk_a, 0), share(chunk_b, 0), share(chunk_a, 1), share(chunk_b, 1)],
+    )
+
+    plan = ctrl.compute_eviction_plan()
+
+    assert sorted(plan["s"], key=repr) == sorted(
+        [share(chunk_a, 0), share(chunk_a, 1)], key=repr
+    )
+
+
+def test_eviction_leaves_a_share_with_no_l2_bytes():
+    """The directory also lists L1 placements; only shares on L2 are the
+    controller's to delete."""
+    directory = KeyDirectory()
+    ctrl, _, usage = _setup(eviction_ratio=1.0, key_directory=directory)
+    chunk = _make_key("s")
+    rank0, rank1 = _on_rank(chunk, 2, 0), _on_rank(chunk, 2, 1)
+    _store_shares(ctrl, usage, directory, [rank0])
+    _store_shares(ctrl, usage, directory, [rank1], tier=Tier.L1)
+
+    assert ctrl.compute_eviction_plan()["s"] == [rank0]
