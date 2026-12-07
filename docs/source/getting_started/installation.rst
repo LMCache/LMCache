@@ -231,6 +231,11 @@ runtime, see :doc:`compatibility` before installing.
                             versions, build from source as described in
                             :doc:`/platform/devices/rbln/index`.
 
+                    .. tab-item:: Ascend NPU
+
+                        No prebuilt wheel is published. Install from source
+                        as shown in the **From Source** tab.
+
             .. tab-item:: Nightly
 
                 Nightly wheels are built from the latest ``dev`` branch each day at 07:30 UTC
@@ -335,6 +340,10 @@ runtime, see :doc:`compatibility` before installing.
                         is missing, the helper below installs a compiler matching the
                         installed runtime without upgrading it. Run the helper as root
                         in the container, or with ``sudo`` on a host.
+                        For ``intel-sycl-rt``, it prefers an exact compiler release,
+                        falling back to the newest available patch not newer than the
+                        runtime within the same major/minor release. A dpkg-managed
+                        runtime still requires an exact package version match.
 
                         .. code-block:: bash
 
@@ -406,6 +415,24 @@ runtime, see :doc:`compatibility` before installing.
                             SETUPTOOLS_SCM_PRETEND_VERSION="${BASE_VERSION}+maca${MACA_AI_VERSION:-0.0.0.0}" \
                             BUILD_WITH_MACA=1 pip install --no-deps --no-build-isolation -e .
 
+                    .. tab-item:: Ascend NPU
+
+                        .. code-block:: bash
+
+                            git clone https://github.com/LMCache/LMCache.git
+                            cd LMCache
+
+                            pip install -r requirements/build.txt
+                            TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip install -v --no-build-isolation -e .
+                            cd ..
+
+                            git clone --recurse-submodules https://github.com/LMCache/LMCache-Ascend.git
+                            cd LMCache-Ascend
+                            pip install -v --no-build-isolation -e .
+
+                        See :doc:`/platform/devices/npu/index` for the
+                        prerequisites and build notes.
+
 
     .. tab-item:: Docker
 
@@ -425,11 +452,19 @@ runtime, see :doc:`compatibility` before installing.
 
                 .. tab-set::
 
-                    .. tab-item:: CUDA 13.0
+                    .. tab-item:: CUDA 13.2
 
                         .. code-block:: bash
 
                             docker pull lmcache/vllm-openai:latest-nightly
+
+                        The nightly image follows vLLM main, which is built
+                        with CUDA 13.2. The host needs NVIDIA driver 595.45.04
+                        or newer, the driver NVIDIA lists for CUDA 13.2 in the
+                        `CUDA Toolkit release notes <https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html#cuda-driver>`_;
+                        install it on the host. On a 580.x driver, some
+                        models fail to load with ``the provided PTX was
+                        compiled with an unsupported toolchain``.
 
             .. tab-item:: SGLang
 

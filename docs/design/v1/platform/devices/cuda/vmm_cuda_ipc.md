@@ -96,6 +96,13 @@ exclusive process-global switches consulted in
 | `isolated_ipc` | `RawCudaIPCWrapper` (raw legacy IPC handles) |
 | `use_vmm_api` (`lmcache.v1.platform.ipc_policy`) | `VmmCudaIPCWrapper` |
 
+The vLLM connector derives `use_vmm_api` from the resolved engine config:
+the extensible KV cache and `enable_cumem_allocator` select the VMM wrapper.
+An explicit `lmcache.mp.use_vmm_api` value overrides detection. Before vLLM
+settles the extensible-cache default, the connector declares exportable VMM
+access unless the user explicitly disables it; this lets vLLM and LMCache
+agree on the allocator without a circular configuration dependency.
+
 `use_vmm_api` composes with `isolated_ipc`, enforced per allocation at
 wrap time: the fabric kind is isolation-clean (inline blob; the IMEX
 channel is device injection, not a shared namespace or volume — the
@@ -196,7 +203,7 @@ close the connection ----------------------------->  close fds this connection
   the exporter's physical memory.
 - The path is per server: workers derive it from the server URL's port
   (`fd_channel_path_for_url`) and pass it to `create_transfer_context`;
-  URLs without a port (`ipc://`, `grpc+unix://`) have no channel, and
+  URLs without a port (`grpc+unix://`) have no channel, and
   fd-kind registration fails with a pointed error.
 - The server unlinks a stale socket left by a killed server, but refuses
   to take over one another live process serves.

@@ -99,7 +99,7 @@ LOST_RUNNER_JOB = {
 
 TEST_FAILURE_JOB = {
     "id": 130132997999,
-    "name": "CPU device (ubuntu-22.04 / opt-125m / zmq)",
+    "name": "CPU device (ubuntu-22.04 / opt-125m / grpc)",
     "conclusion": "failure",
     "steps": [
         {"name": "Set up job", "status": "completed", "conclusion": "success"},
@@ -140,7 +140,7 @@ class TestPositive:
     def test_only_the_failed_job_is_selected(self):
         healthy = {
             "id": 2,
-            "name": "CPU device (ubuntu-22.04 / opt-125m / zmq)",
+            "name": "CPU device (ubuntu-22.04 / opt-125m / grpc)",
             "conclusion": "success",
             "steps": [
                 {"name": "Set up job", "status": "completed", "conclusion": "success"},
@@ -180,7 +180,7 @@ class TestNegatives:
                 {
                     "annotation_level": "failure",
                     "message": (
-                        "FAILED tests/cli/test_ping.py::TestDefaultUrls - "
+                        "FAILED tests/cli/commands/test_ping.py::TestDefaultUrls - "
                         "AssertionError"
                     ),
                 }

@@ -55,21 +55,23 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 import torch
-import zmq
 
 # First Party
-from lmcache.banner import print_banner_once
-from lmcache.integration.vllm.experimental import dispatch
+from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
 from lmcache.integration.vllm.kv_cache_group_edits import (
     apply_kv_cache_group_edits,
     validate_kv_cache_groups,
 )
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
-    get_tokens_per_block,
-    is_align_mode_mamba_spec,
-    is_per_request_state_spec,
-    is_scratch_spec,
+    group_prefix_replay_tokens,
+    group_specs,
+    is_align_mode_mamba_group,
+    is_per_request_state_group,
+    is_scratch_group,
+    is_windowed_group,
+    tokens_per_group_block,
+    vllm_mamba_cache_mode,
 )
 from lmcache.integration.vllm.lazy_offload_manager import LazyOffloadManager
 from lmcache.integration.vllm.lmcache_mp_metadata import (
@@ -89,9 +91,11 @@ from lmcache.integration.vllm.mp_server_launcher import (
 from lmcache.integration.vllm.utils import (
     vllm_layout_hints,
 )
-from lmcache.utils import CacheRemoveEvent
-from lmcache.utils import init_logger as lmcache_init_logger
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
+from lmcache.v1.common.banner import print_banner_once
+from lmcache.v1.common.custom_types import RequestSnapshotEntry
+from lmcache.v1.common.logging import init_logger as lmcache_init_logger
+from lmcache.v1.common.utils import CacheRemoveEvent
 
 try:
     # First Party
@@ -148,6 +152,38 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 # See ``get_request_tags`` in ``lmcache.v1.distributed.api``.
 _REVISION_TAG_KEY = "lmcache.tag.revision"
 _MAX_LCM_EXPANSION_FACTOR = 4
+_USE_VMM_API_KEY = "lmcache.mp.use_vmm_api"
+
+
+def _worker_extra_config(vllm_config: "VllmConfig") -> dict[str, Any]:
+    """Resolve the worker's VMM IPC mode from the active vLLM config.
+
+    An explicit ``lmcache.mp.use_vmm_api`` value remains authoritative. When
+    it is absent, the connector follows vLLM's resolved allocation mode:
+    extensible KV cache and the cuMem allocator both produce VMM-backed KV
+    memory.
+
+    Args:
+        vllm_config: The active, resolved vLLM engine configuration.
+
+    Returns:
+        Connector extra config with ``lmcache.mp.use_vmm_api`` resolved for
+        the worker adapter. The user-owned config mapping is not modified.
+    """
+    assert vllm_config.kv_transfer_config is not None
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    if _USE_VMM_API_KEY in extra_config:
+        return extra_config
+
+    model_config = getattr(vllm_config, "model_config", None)
+    use_vmm_api = bool(
+        getattr(vllm_config.cache_config, "enable_extensible_kv_cache", False)
+        or (
+            model_config is not None
+            and getattr(model_config, "enable_cumem_allocator", False)
+        )
+    )
+    return {**extra_config, _USE_VMM_API_KEY: use_vmm_api}
 
 
 def _convert_kv_event_hash(block_hash: bytes | int | None) -> bytes | int | None:
@@ -197,12 +233,7 @@ def _iter_kv_cache_specs(kv_cache_config: "KVCacheConfig | None") -> Iterable[An
     if kv_cache_config is None:
         return
     for group in kv_cache_config.kv_cache_groups:
-        group_spec = group.kv_cache_spec
-        per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
-        if isinstance(per_layer_specs, dict):
-            yield from per_layer_specs.values()
-        else:
-            yield group_spec
+        yield from group_specs(group)
 
 
 def get_group_tokens_per_block(
@@ -231,9 +262,9 @@ def get_group_tokens_per_block(
         if kv_cache_config is not None
         else ()
     )
-    return [
-        get_tokens_per_block(group.kv_cache_spec, dcp_size) for group in groups
-    ] or [vllm_config.cache_config.block_size * dcp_size]
+    return [tokens_per_group_block(group, dcp_size) for group in groups] or [
+        vllm_config.cache_config.block_size * dcp_size
+    ]
 
 
 def get_prefix_replay_tokens(kv_cache_config: "KVCacheConfig | None") -> int:
@@ -249,10 +280,7 @@ def get_prefix_replay_tokens(kv_cache_config: "KVCacheConfig | None") -> int:
         else ()
     )
     return max(
-        (
-            int(getattr(group.kv_cache_spec, "prefix_replay_tokens", 0) or 0)
-            for group in groups
-        ),
+        (group_prefix_replay_tokens(group) for group in groups),
         default=0,
     )
 
@@ -383,11 +411,13 @@ def get_resolved_attention_block_sizes(
         The resolved attention block sizes. Falls back to vLLM's cache block
         size when group metadata is unavailable.
     """
+    groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else ()
     block_sizes = {
         spec.block_size
-        for spec in _iter_kv_cache_specs(kv_cache_config)
+        for group in groups
+        if not is_scratch_group(group)
+        for spec in group_specs(group)
         if any(cls.__name__ == "AttentionSpec" for cls in type(spec).__mro__)
-        and not is_scratch_spec(spec)
     }
     if block_sizes:
         return block_sizes
@@ -407,8 +437,8 @@ def validate_mamba_step_alignment(
     safely -- the request tracker nulls the slot of a relocated speculative
     block, ``store`` never commits an all-null-block chunk and ``retrieve``
     loads only each object group's sliding-window suffix -- so
-    ``max_num_batched_tokens`` may exceed ``2 * block_size`` (with
-    ``--separate-object-groups``). Only the lower bound remains: a step must
+    ``max_num_batched_tokens`` may exceed ``2 * block_size`` (with object-group
+    separation). Only the lower bound remains: a step must
     advance at least one full block, or vLLM's block-aligned splitting
     (``Scheduler._mamba_block_aligned_split``) yields empty chunks and prefill
     cannot progress.
@@ -425,7 +455,7 @@ def validate_mamba_step_alignment(
         ValueError: If Mamba groups have inconsistent block sizes or
             ``max_num_batched_tokens < block_size``.
     """
-    if getattr(vllm_config.cache_config, "mamba_cache_mode", "none") != "align":
+    if vllm_mamba_cache_mode(vllm_config, kv_cache_config) != "align":
         return
     mamba_block_sizes = {
         spec.block_size
@@ -546,17 +576,17 @@ def _ensure_transport_scheme(server_url: str) -> str:
     """Ensure a multiprocess server URL carries a transport scheme.
 
     Preserve explicit schemes so the request client factory can select the
-    transport. Bare endpoints retain the legacy ZMQ TCP behavior.
+    transport. Bare endpoints default to gRPC.
 
     Args:
         server_url: A server URL, with or without a ``<scheme>://`` prefix.
 
     Returns:
-        The URL with a transport scheme, defaulting to ``tcp://``.
+        The URL with a transport scheme, defaulting to ``grpc://``.
     """
     if "://" in server_url:
         return server_url
-    return f"tcp://{server_url}"
+    return f"grpc://{server_url}"
 
 
 class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
@@ -567,20 +597,26 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
     Multi-server deployment:
     - lmcache.mp.server_urls: server URL list or comma-separated string,
-      e.g. "tcp://host1:6667,tcp://host2:6667".
+      e.g. "grpc://host1:6667,grpc://host2:6667".
 
     Single-server deployment:
     - lmcache.mp.host: the host of the LMCache server, e.g. "127.0.0.1" or
-      "tcp://127.0.0.1" (default "tcp://localhost"). The final URL is
-      "{host}:{port}". If no transport scheme is provided, "tcp://" is
+      "grpc://127.0.0.1" (default "grpc://localhost"). The final URL is
+      "{host}:{port}". If no transport scheme is provided, "grpc://" is
       automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
     - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
+    - lmcache.mp.chunk_size: optional client-side minimum chunk size.
+    - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
       enters vLLM's waiting queue. Disabled by default.
+    - lmcache.mp.request_snapshot: report observed active requests for
+      best-effort policy hints. Disabled by default.
+    - lmcache.mp.request_snapshot_interval_ms: nonnegative integer milliseconds
+      between snapshots. Defaults to 0 (every step).
     - lmcache.mp.save_decode_cache: also store chunks containing generated
       tokens. Defaults to False; only complete prompt chunks are stored.
     - lmcache.mp.save_unfull_chunk: also store the prompt's unfull chunk, with
@@ -596,6 +632,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
     # appends. The scheduler role sets it from the vLLM config.
     _mamba_relocation_window: int = 0
+    # vLLM's num_hash_lookahead_tokens under lazy offload; 0 otherwise, since
+    # eager stores read no vLLM block hashes.
+    _num_hash_lookahead_tokens: int = 0
+    # Draft tokens per step; 0 when speculative decoding is off.
+    _num_speculative_tokens: int = 0
 
     def __init__(
         self,
@@ -611,14 +652,21 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             kv_cache_config: Resolved cache groups, if supplied by vLLM.
 
         Raises:
-            ValueError: If cache geometry or auto-start configuration is invalid,
-                including auto-start with multiple server endpoints.
+            ValueError: If cache geometry, auto-start, or snapshot configuration
+                is invalid, including auto-start with multiple server endpoints.
             ConnectionError: If the configured MP server cannot be reached.
         """
-        # Older supported vLLM releases allow connectors to omit this value,
-        # while current vLLM's type declaration requires it.
         super().__init__(vllm_config, role, kv_cache_config)  # type: ignore[arg-type]
+        self._defer_kv_registration = hasattr(KVConnectorBase_V1, "on_kv_cache_ready")
+        if role == KVConnectorRole.WORKER and not self._defer_kv_registration:
+            logger.warning(
+                "vLLM lacks on_kv_cache_ready; keeping legacy KV registration "
+                "and lazy heartbeat startup. Upgrade vLLM to a version with "
+                "vllm-project/vllm#66574 to enable startup-ready registration."
+            )
         self._connector_stats = LMCacheMPConnectorStats()
+        self._pending_kv_caches: dict[str, torch.Tensor] | None = None
+        self._kv_cache_ready = False
 
         # Fail fast, before the server handshake below.
         kv_cache_config = getattr(self, "_kv_cache_config", None)
@@ -636,7 +684,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config, kv_cache_config
         )
         self._prefix_replay_tokens = get_prefix_replay_tokens(kv_cache_config)
-        mamba_cache_mode = getattr(vllm_config.cache_config, "mamba_cache_mode", "none")
+        # Windowed groups need a full-prompt hit reported as P - 1.
+        self._full_hit_holds_back_last_token = kv_cache_config is not None and any(
+            is_windowed_group(group) for group in kv_cache_config.kv_cache_groups
+        )
+        mamba_cache_mode = vllm_mamba_cache_mode(vllm_config, kv_cache_config)
         self._reserve_last_token_for_lookup = mamba_cache_mode in ("align", "all")
         scheduler_block_size = get_vllm_scheduler_block_size(
             vllm_config, kv_cache_config
@@ -659,21 +711,29 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
         spec_config = getattr(vllm_config, "speculative_config", None)
+        self._num_speculative_tokens = (
+            spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
+        )
         if (
             self._save_unfull_chunk
-            and spec_config is not None
-            and (spec_config.num_speculative_tokens or 0) > 0
+            and self._num_speculative_tokens > 0
+            and kv_cache_config is not None
+            and kv_cache_config.has_mamba_layers
+            and vllm_mamba_cache_mode(vllm_config, kv_cache_config) != "align"
         ):
-            # Draft rows sit past the prompt end in relocated Mamba blocks,
-            # so the state at the prompt end is not isolated.
+            # Draft tokens are written past the prompt end, so attention rows
+            # and align-mode boundary-state snapshots of an unfull chunk stay
+            # intact. Other Mamba modes have no snapshot: a tail would read
+            # the running state block, which draft tokens advance.
             raise ValueError(
-                "lmcache.mp.save_unfull_chunk does not support speculative decoding"
+                "lmcache.mp.save_unfull_chunk supports speculative decoding "
+                "only for attention models and align-mode Mamba hybrids"
             )
         if (
             self._save_unfull_chunk
             and kv_cache_config is not None
             and any(
-                is_per_request_state_spec(group.kv_cache_spec)
+                is_per_request_state_group(group)
                 for group in kv_cache_config.kv_cache_groups
             )
         ):
@@ -694,6 +754,28 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "lmcache.mp.eager_prefetch", False
             )
         )
+        self._request_snapshot_enabled: bool = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.request_snapshot", False
+            )
+        )
+        if not isinstance(self._request_snapshot_enabled, bool):
+            raise ValueError("lmcache.mp.request_snapshot must be a boolean")
+        snapshot_interval_ms = vllm_config.kv_transfer_config.get_from_extra_config(
+            "lmcache.mp.request_snapshot_interval_ms", 0
+        )
+        if (
+            not isinstance(snapshot_interval_ms, int)
+            or isinstance(snapshot_interval_ms, bool)
+            or snapshot_interval_ms < 0
+        ):
+            raise ValueError(
+                "lmcache.mp.request_snapshot_interval_ms must be a nonnegative integer"
+            )
+        self._request_snapshot_interval_seconds = snapshot_interval_ms / 1000.0
+        self._request_snapshot_next_report_time = 0.0
+        # Allow the final empty report to clear server state.
+        self._request_snapshot_was_active = False
 
         # Multi-server: prefer lmcache.mp.server_urls (list or comma-separated
         # string) over the single-server lmcache.mp.host / lmcache.mp.port.
@@ -710,15 +792,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             # Legacy single-server fallback.
             server_host = vllm_config.kv_transfer_config.get_from_extra_config(
-                "lmcache.mp.host", "tcp://localhost"
+                "lmcache.mp.host", "grpc://localhost"
             )
             server_port = vllm_config.kv_transfer_config.get_from_extra_config(
                 "lmcache.mp.port", 5555
             )
             server_urls = [f"{server_host}:{server_port}"]
 
-        # Preserve explicit transport schemes and default bare host:port
-        # endpoints to the legacy ZMQ TCP transport.
         server_urls = [_ensure_transport_scheme(u) for u in server_urls]
 
         # The server count is derived from lmcache.mp.server_urls.
@@ -774,7 +854,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     f"Got pp_size={pp_size}."
                 )
 
-        zmq_context = zmq.Context.instance()
         parallel_strategy = build_parallel_strategy_from_vllm_config(
             vllm_config, n_servers
         )
@@ -789,6 +868,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self.lazy_offload = vllm_config.kv_transfer_config.get_from_extra_config(
             "lmcache.mp.lazy_offload", False
         )
+        # With speculative decoding, vLLM hashes a block only after the next few
+        # tokens exist, and lazy offload skips blocks without a hash. So wait for
+        # those tokens before saving (older vLLM has no such field: use 0).
+        if self.lazy_offload:
+            self._num_hash_lookahead_tokens = getattr(
+                vllm_config, "num_hash_lookahead_tokens", 0
+            )
         if self.lazy_offload and self._save_unfull_chunk:
             raise ValueError(
                 "lmcache.mp.save_unfull_chunk does not support lmcache.mp.lazy_offload"
@@ -807,7 +893,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             print_banner_once(sys.stderr)
             self.scheduler_adapter = LMCacheMPSchedulerAdapter(
                 server_urls=server_urls,
-                context=zmq_context,
+                context=None,
                 model_name=cache_model_name,
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
@@ -816,17 +902,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 enable_kv_events=self._enable_kv_events,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
+            # Scheduler-thread-only references, removed on finish or shutdown.
+            # Transfer trackers do not cover requests still waiting for lookup.
+            self._observed_requests: dict[str, Request] = {}
             # Requests whose request_finished returned True, sent to the
             # workers with the next step's metadata.
             self._delay_free_req_ids: set[str] = set()
 
             # Align-mode Mamba keeps one speculative block per draft token at
             # the tail of a request's block list.
-            spec_config = getattr(vllm_config, "speculative_config", None)
             self._mamba_relocation_window = (
-                spec_config.num_speculative_tokens or 0
-                if mamba_cache_mode == "align" and spec_config is not None
-                else 0
+                self._num_speculative_tokens if mamba_cache_mode == "align" else 0
             )
 
             # GPU block pool reference
@@ -845,11 +931,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             ]
             self.worker_adapter = self.create_lmcache_mp_worker_adapter(
                 server_url=local_server_url,
-                context=zmq_context,
+                context=None,
                 model_name=cache_model_name,
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
-                extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
+                extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
@@ -898,7 +984,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 for engine_group_idx, group in enumerate(
                     kv_cache_config.kv_cache_groups
                 )
-                if is_align_mode_mamba_spec(group.kv_cache_spec)
+                if is_align_mode_mamba_group(group)
             ]
             if kv_cache_config is not None
             else []
@@ -984,50 +1070,48 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         assert self._connector_metadata is not None
         return self._connector_metadata
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        """
-        Initialize with the KV caches. Useful for pre-registering the
-        KV Caches in the KVConnector (e.g. for NIXL).
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Defer registration until readiness, or register immediately on old vLLM.
 
         Args:
-            kv_caches: dictionary of layer names, kv cache
+            kv_caches: Layer names mapped to KV tensors. With the readiness
+                hook, a later call before readiness replaces the pending mapping.
+
+        Raises:
+            RuntimeError: If deferred startup registration already completed.
+                Use unregister_kv_caches/restore_kv_caches for sleep and wake-up.
         """
-        logger.info("Registering kv caches!")
-        kv_cache_config = getattr(self, "_kv_cache_config", None)
-        # Must precede both group-info creation and transfer registration so
-        # they see the same edited views.
-        layout_hints = vllm_layout_hints(self._vllm_config)
-        kv_caches = apply_kv_cache_group_edits(
-            kv_cache_config, kv_caches, layout_hints=layout_hints
-        )
-        engine_group_infos = create_engine_group_infos_from_vllm(
-            kv_cache_config,
-            kv_caches,
-            layout_hints=layout_hints,
-            dcp_size=self._dcp_size,
-            kv_tp_size=self._kv_tp_size,
-        )
-        self.worker_adapter.register_kv_caches(
-            kv_caches,
-            engine_group_infos=engine_group_infos,
-            layout_hints=layout_hints,
-        )
-        if self._save_unfull_chunk and not isinstance(
-            self.worker_adapter.transfer_ctx, LMCacheDrivenTransferContext
-        ):
-            # The engine-driven server paths copy whole chunks only.
-            raise ValueError(
-                "lmcache.mp.save_unfull_chunk requires the lmcache_driven transfer mode"
+        if not self._defer_kv_registration:
+            self._register_kv_caches(kv_caches)
+            return
+        if self._kv_cache_ready:
+            raise RuntimeError(
+                "KV caches are already ready; use unregister_kv_caches and "
+                "restore_kv_caches to replace their backing memory."
             )
-        if self.dispatcher is not None:
-            dispatch(
-                self.dispatcher,
-                "register",
-                kv_caches=kv_caches,
-                kv_cache_config=kv_cache_config,
-                vllm_config=self._vllm_config,
-            )
-        return
+        self._pending_kv_caches = dict(kv_caches)
+
+    def on_kv_cache_ready(self) -> None:
+        """Register after warmup/final sizing, then start heartbeat before requests.
+
+        Wait for the registration ACK; errors propagate to fail startup.
+        Repeated calls after successful registration are no-ops. Sleep and
+        wake-up use unregister_kv_caches/restore_kv_caches instead.
+
+        Raises:
+            RuntimeError: If register_kv_caches has not supplied the tensors.
+            ConnectionError: If registration is not acknowledged in mq_timeout.
+            ValueError: If cache geometry or the transfer mode is invalid.
+        """
+        if self._kv_cache_ready:
+            return
+        kv_caches = self._pending_kv_caches
+        if kv_caches is None:
+            raise RuntimeError("register_kv_caches must precede on_kv_cache_ready")
+        self._register_kv_caches(kv_caches)
+        self.worker_adapter.start_heartbeat()
+        self._kv_cache_ready = True
+        self._pending_kv_caches = None
 
     def unregister_kv_caches(self) -> None:
         """Drop the LMCache server's registration of the KV caches before
@@ -1306,6 +1390,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if hasattr(self, "worker_adapter"):
             self.worker_adapter.shutdown()
         if hasattr(self, "scheduler_adapter"):
+            self._observed_requests.clear()
             if self.lazy_offload:
                 self._lazy_offload_manager.log_final_stats()
             self.scheduler_adapter.shutdown()
@@ -1524,22 +1609,29 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 need_to_load,
             )
 
-        # In full-prompt-hit case, we need to recompute the last token.
-        # Without this, num_computed_tokens would equal request.num_tokens,
-        # causing num_new_tokens to be 0 and triggering the
-        # `assert num_new_tokens > 0` in the scheduler.
+        # A full-prompt hit reports every token, unless vLLM would then not
+        # allocate or not keep a block the hit needs.
         if ret == len(request.all_token_ids):
             if self._prefix_replay_tokens > 0:
-                # SWA bounded replay floors the hit to a block boundary before
-                # allocating, so give back a whole chunk instead of one token.
+                # SWA bounded replay floors the hit to a block, so give back a chunk.
                 chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
                 aligned = max(0, (ret - 1) // chunk * chunk)
                 if aligned < ret:
                     tracker.pending_free_ranges.append((aligned, ret))
                     tracker.num_lmcache_hit_tokens = aligned
                 need_to_load = max(0, aligned - num_computed_tokens)
-            else:
-                need_to_load = max(0, need_to_load - 1)
+            elif self._full_hit_holds_back_last_token:
+                # Report P - 1, or only the full chunks when P - 1 would leave
+                # the last token's block unallocated.
+                if ret != full_chunk_tokens and self._starts_a_block(ret - 1):
+                    tracker.pending_free_ranges.append((full_chunk_tokens, ret))
+                    tracker.num_lmcache_hit_tokens = full_chunk_tokens
+                    need_to_load = max(0, full_chunk_tokens - num_computed_tokens)
+                else:
+                    need_to_load = max(0, need_to_load - 1)
+            elif need_to_load == 1:
+                # vLLM already holds P - 1 tokens and recomputes the last one.
+                need_to_load = 0
 
         logger.debug(
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
@@ -1549,11 +1641,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         """Submit an LMCache lookup when a request enters the waiting queue.
 
+        Also track the request when snapshots are enabled.
+
         Args:
             request (Request): The request object.
         """
         if self.role != KVConnectorRole.SCHEDULER:
             return
+        if self._request_snapshot_enabled:
+            self._observed_requests[request.request_id] = request
         if not self._eager_prefetch or request.resumable:
             return
 
@@ -1671,6 +1767,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         This function should NOT modify fields in the scheduler_output.
         Also, calling this function will reset the state of the connector.
+        Report request snapshots, if enabled, without waiting for a response.
+        Only submitted snapshots advance the reporting interval.
 
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
@@ -1696,6 +1794,33 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Report block allocation deltas to LMCache for observability
         self._report_block_allocation_deltas(scheduler_output)
+
+        if self._request_snapshot_enabled:
+            now = time.monotonic()
+            clears_previous = (
+                self._request_snapshot_was_active and not self._observed_requests
+            )
+            if now < self._request_snapshot_next_report_time and not clears_previous:
+                return metadata
+            # The transport may serialize later; copy while the scheduler owns
+            # these live requests so each payload describes this step only.
+            requests = tuple(
+                RequestSnapshotEntry(
+                    request_id=request.request_id,
+                    token_ids=tuple(request.all_token_ids),
+                    priority=request.priority,
+                    arrival_time=request.arrival_time,
+                    status=request.status.name,
+                )
+                for request in self._observed_requests.values()
+            )
+            if self.scheduler_adapter.report_request_snapshot(
+                requests, self._vllm_config.scheduler_config.policy
+            ):
+                self._request_snapshot_next_report_time = (
+                    now + self._request_snapshot_interval_seconds
+                )
+                self._request_snapshot_was_active = bool(requests)
 
         return metadata
 
@@ -1735,6 +1860,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         The connector may assumes responsibility for freeing the blocks
         asynchronously by returning True.
 
+        Remove completed or cancelled requests from the next snapshot.
+
         Returns:
             True if the request is being saved/sent asynchronously and blocks
             should not be freed until the request_id is returned from
@@ -1742,6 +1869,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             Optional KVTransferParams to be included in the request outputs
             returned by the engine.
         """
+
+        if self._request_snapshot_enabled:
+            self._observed_requests.pop(request.request_id, None)
 
         params: dict[str, Any] | None = getattr(request, "kv_transfer_params", None)
         return_params: dict[str, Any] | None = {} if params is not None else None
@@ -1751,9 +1881,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             and return_params is not None
             and "cached_token_stats" in params
         ):
-            request_tracker = self._get_request_tracker(request.request_id)
-            num_vllm = request_tracker.num_vllm_hit_tokens
-            num_lmcache = request_tracker.num_lmcache_hit_tokens
+            # None if the request was aborted before its first lookup.
+            request_tracker = self.request_trackers.get(request.request_id)
+            if request_tracker is None:
+                if request.status != RequestStatus.FINISHED_ABORTED:
+                    logger.warning(
+                        "No request tracker for finished request %s "
+                        "(status=%s); reporting zero cached_token_stats",
+                        request.request_id,
+                        request.status,
+                    )
+                num_vllm = num_lmcache = 0
+            else:
+                num_vllm = request_tracker.num_vllm_hit_tokens
+                num_lmcache = request_tracker.num_lmcache_hit_tokens
             return_params["cached_token_stats"] = {
                 "num_vllm_cached_tokens": num_vllm,
                 "num_lmcache_cached_tokens": num_lmcache,
@@ -1871,20 +2012,24 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """Report how the LMCache server reaches the device KV cache.
 
         Args:
-            kv_transfer_config: This connector's transfer config. Its
-                ``lmcache.mp.use_vmm_api`` and ``lmcache.mp.isolated_ipc``
-                extra-config keys decide the result.
+            kv_transfer_config: This connector's transfer config. An explicit
+                ``lmcache.mp.use_vmm_api`` value overrides automatic VMM
+                detection; ``lmcache.mp.isolated_ipc`` selects the export
+                mechanism used by VMM allocations.
 
         Returns:
-            - ``LEGACY_IPC`` without ``use_vmm_api``.
-            - ``EXPORTS_FABRIC`` with ``use_vmm_api`` and ``isolated_ipc``.
-            - ``EXPORTS_FD`` with ``use_vmm_api`` alone.
+            - ``LEGACY_IPC`` when ``use_vmm_api`` is explicitly false.
+            - ``EXPORTS_FABRIC`` in automatic or explicit VMM mode with
+              ``isolated_ipc``.
+            - ``EXPORTS_FD`` in automatic or explicit VMM mode otherwise.
             - None when vLLM has no ``KVCacheAccess``.
         """
         if KVCacheAccess is None:
             return None
         extra_config = kv_transfer_config.kv_connector_extra_config
-        if not resolve_extra_config_value(extra_config, ExtraConfigDefault.use_vmm_api):
+        if _USE_VMM_API_KEY in extra_config and not resolve_extra_config_value(
+            extra_config, ExtraConfigDefault.use_vmm_api
+        ):
             # Legacy CUDA IPC handles cannot express driver-mapped memory, so
             # the KV cache must stay a plain allocation.
             return KVCacheAccess.LEGACY_IPC
@@ -1970,6 +2115,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 new_request.num_computed_tokens, num_new_tokens
             )
 
+            if self.transfer_intermediate_tensors:
+                q_window = LMCacheMPQRequestMetadata.BuildQCaptureWindow(
+                    request_tracker,
+                    num_new_tokens,
+                    self._group_tokens_per_block,
+                )
+                if q_window is not None:
+                    metadata.add_q_capture_window(q_window)
+
             if not self._can_store:
                 continue
 
@@ -1978,6 +2132,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
+                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
             )
             if r_meta is not None:
                 # In lazy_offload mode, add to pending queue instead of immediate store
@@ -2019,6 +2174,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 cached_reqs.num_computed_tokens[idx], num_new_tokens
             )
 
+            if self.transfer_intermediate_tensors:
+                q_window = LMCacheMPQRequestMetadata.BuildQCaptureWindow(
+                    request_tracker,
+                    num_new_tokens,
+                    self._group_tokens_per_block,
+                )
+                if q_window is not None:
+                    metadata.add_q_capture_window(q_window)
+
             if not self._can_store:
                 continue
 
@@ -2027,6 +2191,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
+                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
             )
 
             if r_meta is not None:
@@ -2067,7 +2232,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 RequestAllocationRecord(
                     req_id=new_request.req_id,
                     new_block_ids=list(primary_block_ids),
-                    new_token_ids=tracker.get_token_ids_slice(0, total_tokens),
+                    new_token_ids=tracker.get_token_ids(0, total_tokens),
                 )
             )
 
@@ -2092,7 +2257,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tokens_per_block = self._group_tokens_per_block[0]
             start_token = (total_blocks - num_new_blocks) * tokens_per_block
             end_token = total_blocks * tokens_per_block
-            new_token_ids = tracker.get_token_ids_slice(start_token, end_token)
+            new_token_ids = tracker.get_token_ids(start_token, end_token)
             records.append(
                 RequestAllocationRecord(
                     req_id=request_id,
@@ -2205,6 +2370,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             request_configs["lmcache.hint.unfull_chunk_grid"] = self._unfull_chunk_grid
         return request_configs
 
+    def _starts_a_block(self, token_idx: int) -> bool:
+        """Return whether ``token_idx`` is the first token of a block in any group."""
+        return any(
+            tokens_per_block > 0 and token_idx % tokens_per_block == 0
+            for tokens_per_block in self._group_tokens_per_block
+        )
+
     def _add_unfull_chunk_stores(
         self,
         scheduler_output: SchedulerOutput,
@@ -2244,6 +2416,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._unfull_chunk_grid,
             boundary_state_blocks,
             self._boundary_state_groups,
+            num_speculative_tokens=self._num_speculative_tokens,
         ):
             if pool is not None and boundary_state_block_ids:
                 pool.touch(
@@ -2265,3 +2438,41 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if block_ids and self._gpu_block_pool is not None:
             pool = self._gpu_block_pool
             pool.free_blocks([pool.blocks[block_id] for block_id in block_ids])
+
+    def _register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Register KV tensors and dispatch their resolved cache geometry."""
+        logger.info("Registering kv caches!")
+        kv_cache_config = getattr(self, "_kv_cache_config", None)
+        # Must precede both group-info creation and transfer registration so
+        # they see the same edited views.
+        layout_hints = vllm_layout_hints(self._vllm_config)
+        kv_caches = apply_kv_cache_group_edits(
+            kv_cache_config, kv_caches, layout_hints=layout_hints
+        )
+        engine_group_infos = create_engine_group_infos_from_vllm(
+            kv_cache_config,
+            kv_caches,
+            layout_hints=layout_hints,
+            dcp_size=self._dcp_size,
+            kv_tp_size=self._kv_tp_size,
+        )
+        self.worker_adapter.register_kv_caches(
+            kv_caches,
+            engine_group_infos=engine_group_infos,
+            layout_hints=layout_hints,
+        )
+        if self._save_unfull_chunk and not isinstance(
+            self.worker_adapter.transfer_ctx, LMCacheDrivenTransferContext
+        ):
+            # The engine-driven server paths copy whole chunks only.
+            raise ValueError(
+                "lmcache.mp.save_unfull_chunk requires the lmcache_driven transfer mode"
+            )
+        if self.dispatcher is not None:
+            dispatch(
+                self.dispatcher,
+                "register",
+                kv_caches=kv_caches,
+                kv_cache_config=kv_cache_config,
+                vllm_config=self._vllm_config,
+            )

@@ -22,18 +22,18 @@ import torch
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.lmcache_native import EngineKVFormat, TransferDirection
-from lmcache.v1.platform import resolve_device_ops
-from lmcache.v1.platform.base.device_ops import DeviceOps
-from lmcache.v1.platform.base.device_spec import DeviceSpec
-from lmcache.v1.platform.devices.cpu.device_ops import CpuDeviceOps
-from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
-from lmcache.v1.platform.ops_types import (
+from lmcache.v1.common.ops_types import (
     BatchStep,
     KernelGroupSpec,
     LaunchVar,
     PageBufferShapeDesc,
     StagingCopy,
 )
+from lmcache.v1.platform import resolve_device_ops
+from lmcache.v1.platform.base.device_ops import DeviceOps
+from lmcache.v1.platform.base.device_spec import DeviceSpec
+from lmcache.v1.platform.devices.cpu.device_ops import CpuDeviceOps
+from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
 import lmcache.v1.platform as platform_pkg
 
 # Derive op names from the class body: regular instance-method functions,
@@ -89,6 +89,11 @@ def test_base_class_declares_every_op_as_instance_method() -> None:
         assert name in vars(DeviceOps), (
             f"{name} is not declared on the DeviceOps class body"
         )
+
+
+def test_preopen_ipc_mapping_defaults_to_storage_import() -> None:
+    """A backend without native preopen lets PyTorch import storage directly."""
+    assert DeviceOps().preopen_ipc_mapping(0, b"handle") is None
 
 
 def test_base_class_has_python_fallback_types() -> None:
@@ -284,8 +289,13 @@ def test_cuda_device_ops_loads_cuda_ops(
     def calculate_cdf(*_args: object) -> str:
         return "cuda-native"
 
+    def block_kernel(*_args: object) -> None:
+        raise AssertionError("block kernel must not run in this test")
+
     native = ModuleType("lmcache.cuda_ops")
     native.calculate_cdf = calculate_cdf  # type: ignore[attr-defined]
+    # Required export of every supported build.
+    native.multi_layer_block_kv_transfer = block_kernel  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", native)
     monkeypatch.setattr(lmcache, "cuda_ops", native, raising=False)
 

@@ -10,7 +10,8 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
 from lmcache.v1.memory_management import (
     AddressManager,
@@ -19,7 +20,6 @@ from lmcache.v1.memory_management import (
     MemoryObj,
 )
 from lmcache.v1.platform import current_device_spec
-from lmcache.v1.system_detection import NUMAMapping
 
 logger = init_logger(__name__)
 
