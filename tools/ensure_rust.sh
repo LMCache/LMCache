@@ -74,13 +74,17 @@ if ! lmcache_rust_supported; then
         lmcache_stable_rustc=$(rustup which --toolchain stable rustc) || return 1
         lmcache_stable_cargo=$(rustup which --toolchain stable cargo) || return 1
     fi
-    export PATH="${lmcache_stable_cargo%/*}:$PATH"
     if ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
         printf 'Cargo and rustc must share a release series and both meet the Rust minimum (%s)\n' \
             "$lmcache_rust_minimum" >&2
         return 1
     fi
 fi
+# Give setuptools-rust's rustc lookup the checked compiler directory first.
+if [ "${lmcache_cargo%/*}" != "${lmcache_rustc%/*}" ]; then
+    export PATH="${lmcache_cargo%/*}/:$PATH"
+fi
+export PATH="${lmcache_rustc%/*}/:$PATH"
 # Use the checked pair for the build, including when Cargo config sets build.rustc.
 export CARGO="$lmcache_cargo" RUSTC="$lmcache_rustc"
 unset lmcache_rust_minimum lmcache_cargo lmcache_rustc \
