@@ -778,7 +778,7 @@ class TestBigtableL2Adapter:
         adapter.close()
 
     def test_lookup_reconciles_accounting_on_cache_miss(self) -> None:
-        """Report missing rows and debit only those stored locally."""
+        """Debit locally stored rows on a miss and charge them again on rewrite."""
         cfg = create_test_config()
         cfg.exists_cache_ttl_seconds = 0
         cold, local, retained = (create_test_key(i) for i in range(3))
@@ -811,6 +811,13 @@ class TestBigtableL2Adapter:
             assert wait_until(lambda: listener.on_l2_keys_deleted.called)
             listener.on_l2_keys_deleted.assert_called_once_with([cold, local])
             assert adapter.get_usage().total_bytes_used == size
+
+            task = adapter.submit_store_task([local], [obj])
+            assert wait_for_event(adapter.get_store_event_fd())
+            result = adapter.pop_completed_store_tasks()[task]
+            assert result.is_successful()
+            assert result.bytes_transferred() == size
+            assert adapter.get_usage().total_bytes_used == 2 * size
 
     def test_unsharded_bulk_store_size_chunking(self):
         cfg = create_test_config()
