@@ -37,11 +37,12 @@ _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
 def _load_mp_health_dependencies() -> "_RequestClientFactory":
-    """Load MQ health probe dependencies when a probe is executed.
+    """Load health probe dependencies when a probe is executed.
 
-    The MQ modules may require torch through transitive imports, while most of
-    this module only parses config or builds process commands. Keeping these
-    imports lazy lets config-only callers import this launcher without torch.
+    The request client modules may require torch through transitive imports,
+    while most of this module only parses config or builds process commands.
+    Keeping these imports lazy lets config-only callers import this launcher
+    without torch.
 
     Returns:
         The transport client factory used to send a PING request.
@@ -243,7 +244,7 @@ class _RequestClient(Protocol):
         """Probe the server, optionally checking a registered instance."""
 
     def close(self) -> None:
-        """Close the MQ client."""
+        """Close the request client."""
 
 
 class _RequestClientFactory(Protocol):
@@ -251,7 +252,6 @@ class _RequestClientFactory(Protocol):
         self,
         server_url: str,
         *,
-        context: object | None,
         api_key: str | None = None,
     ) -> _RequestClient:
         """Create a transport client for the endpoint and credential."""
@@ -364,14 +364,12 @@ class MPServerLauncher:
     def start(
         self,
         server_url: str,
-        zmq_context: object | None,
         api_key: str | None = None,
     ) -> None:
         """Start the MP server if it is not already reachable.
 
         Args:
             server_url: URL used by the connector to reach the MP server.
-            zmq_context: Legacy caller context, ignored by the gRPC client.
 
         Returns:
             None.
@@ -385,7 +383,7 @@ class MPServerLauncher:
         if not self.config.enabled:
             return
 
-        if is_mp_server_healthy(server_url, zmq_context, api_key=api_key):
+        if is_mp_server_healthy(server_url, api_key=api_key):
             logger.info(
                 "LMCache MP server is already healthy at %s; skipping auto-start",
                 server_url,
@@ -407,7 +405,6 @@ class MPServerLauncher:
         try:
             self._wait_until_healthy(
                 server_url,
-                zmq_context,
                 require_owned_process=True,
                 api_key=api_key,
             )
@@ -418,14 +415,12 @@ class MPServerLauncher:
     def wait_until_healthy(
         self,
         server_url: str,
-        zmq_context: object | None,
         api_key: str | None = None,
     ) -> None:
         """Wait for the MP server to become reachable.
 
         Args:
             server_url: URL used by the connector to reach the MP server.
-            zmq_context: Legacy caller context, ignored by the gRPC client.
 
         Returns:
             None.
@@ -437,14 +432,13 @@ class MPServerLauncher:
         if not self.config.enabled:
             return
 
-        if is_mp_server_healthy(server_url, zmq_context, api_key=api_key):
+        if is_mp_server_healthy(server_url, api_key=api_key):
             logger.info("LMCache MP server is already healthy at %s", server_url)
             return
 
         logger.info("Waiting for LMCache MP server to become healthy at %s", server_url)
         self._wait_until_healthy(
             server_url,
-            zmq_context,
             require_owned_process=False,
             api_key=api_key,
         )
@@ -483,14 +477,13 @@ class MPServerLauncher:
     def _wait_until_healthy(
         self,
         server_url: str,
-        zmq_context: object | None,
         *,
         require_owned_process: bool,
         api_key: str | None = None,
     ) -> None:
         deadline = time.monotonic() + self.config.wait_timeout
         while time.monotonic() < deadline:
-            if is_mp_server_healthy(server_url, zmq_context, api_key=api_key):
+            if is_mp_server_healthy(server_url, api_key=api_key):
                 logger.info(
                     "LMCache MP server became healthy at %s",
                     server_url,
@@ -524,7 +517,6 @@ class MPServerLauncher:
 
 def is_mp_server_healthy(
     server_url: str,
-    zmq_context: object | None,
     timeout: float = _PING_TIMEOUT_SECONDS,
     api_key: str | None = None,
 ) -> bool:
@@ -532,7 +524,6 @@ def is_mp_server_healthy(
 
     Args:
         server_url: URL of the LMCache MP server (``tcp://`` or ``grpc://``).
-        zmq_context: Legacy caller context, ignored by the gRPC client.
         timeout: Maximum seconds to wait for the PING response.
         api_key: Key the probe presents. Without it the probe falls back to the
             environment, which fails when the server takes its key from a file
@@ -545,7 +536,7 @@ def is_mp_server_healthy(
     client: _RequestClient | None = None
     try:
         factory = _load_mp_health_dependencies()
-        client = factory.create(server_url, context=zmq_context, api_key=api_key)
+        client = factory.create(server_url, api_key=api_key)
         future = client.ping(None)
         return bool(future.result(timeout=timeout))
     except Exception:
@@ -563,7 +554,6 @@ def maybe_start_mp_server_from_url(
     *,
     extra_config: object | None,
     server_url: str,
-    zmq_context: object | None,
     api_key: str | None = None,
 ) -> MPServerLauncher | None:
     """Start the connector's local LMCache MP server when auto-start is enabled.
@@ -571,7 +561,6 @@ def maybe_start_mp_server_from_url(
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
         server_url: URL used by the connector to reach the MP server.
-        zmq_context: Legacy caller context, ignored by the gRPC client.
         api_key: Credential the readiness probe presents.
 
     Returns:
@@ -595,7 +584,7 @@ def maybe_start_mp_server_from_url(
         return None
 
     launcher = MPServerLauncher(config)
-    launcher.start(server_url=server_url, zmq_context=zmq_context, api_key=api_key)
+    launcher.start(server_url=server_url, api_key=api_key)
     return launcher
 
 
@@ -603,7 +592,6 @@ def wait_for_mp_server_from_url(
     *,
     extra_config: object | None,
     server_url: str,
-    zmq_context: object | None,
     api_key: str | None = None,
 ) -> None:
     """Wait for the connector's local LMCache MP server when auto-start is enabled.
@@ -611,7 +599,6 @@ def wait_for_mp_server_from_url(
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
         server_url: URL used by the connector to reach the MP server.
-        zmq_context: Legacy caller context, ignored by the gRPC client.
         api_key: Credential the readiness probe presents.
 
     Returns:
@@ -632,6 +619,5 @@ def wait_for_mp_server_from_url(
 
     MPServerLauncher(config).wait_until_healthy(
         server_url=server_url,
-        zmq_context=zmq_context,
         api_key=api_key,
     )
