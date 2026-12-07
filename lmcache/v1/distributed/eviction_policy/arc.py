@@ -230,8 +230,8 @@ class ARCEvictionPolicy(EvictionPolicy):
             selected: set[ObjectKey] = set()
             victims: list[ObjectKey] = []
             virtual_t1_size = len(self._t1)
-            t1_iter = iter(tuple(self._t1))
-            t2_iter = iter(tuple(self._t2))
+            t1_iter = iter(self._t1)
+            t2_iter = iter(self._t2)
 
             while len(victims) < target_count:
                 candidate = None

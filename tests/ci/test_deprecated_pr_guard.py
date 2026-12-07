@@ -39,9 +39,9 @@ _TEST_POLICY = guard.Policy(
     modules=(
         guard.DeprecatedModule("Kubernetes operator", ("operator",), "Use DaemonSet."),
         guard.DeprecatedModule(
-            "ZMQ request transport",
-            ("lmcache/v1/client/transport/zmq_impl",),
-            "Use the gRPC request transport.",
+            "Legacy storage backend",
+            ("lmcache/v1/legacy_backend",),
+            "Use the L2 adapters.",
         ),
     ),
 )
@@ -179,15 +179,15 @@ def test_comment_names_the_module_and_replacement() -> None:
     policy = _TEST_POLICY
     decision = guard.classify_changes(
         policy,
-        [_file("lmcache/v1/client/transport/zmq_impl/mq_client.py", 12)],
+        [_file("lmcache/v1/legacy_backend/backend.py", 12)],
     )
 
     comment = guard.render_comment(decision)
 
-    assert "ZMQ request transport" in comment
+    assert "Legacy storage backend" in comment
     assert "Changed lines: 12/12" in comment
     assert "Changed files: 1/1" in comment
-    assert "Use the gRPC request transport" in comment
+    assert "Use the L2 adapters" in comment
     assert "automatically closed" in comment
     assert "`allow-deprecated-changes` label" in comment
     assert guard.COMMENT_MARKER in comment

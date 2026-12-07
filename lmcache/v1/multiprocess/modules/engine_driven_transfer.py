@@ -2,7 +2,7 @@
 """Engine-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 import threading
@@ -93,7 +93,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "engine_driven_transfer"
-    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
+    _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
