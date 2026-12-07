@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit tests for lmcache.v1.utils.json_utils.
+Unit tests for lmcache.v1.common.json_utils.
 
 Covers make_json_safe (recursive sanitization) and safe_asdict
 (dataclass -> JSON-safe dict) across primitive, container,
@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 # First Party
-from lmcache.v1.utils.json_utils import make_json_safe, safe_asdict
+from lmcache.v1.common.json_utils import make_json_safe, safe_asdict
 
 # ---------------------------------------------------------------- #
 #  make_json_safe
