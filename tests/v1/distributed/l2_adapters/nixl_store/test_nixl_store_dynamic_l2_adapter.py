@@ -1438,3 +1438,37 @@ def test_store_uses_hashed_layout_and_loads_back():
     finally:
         adpt.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("shard_dirs", [False, True], ids=["flat", "sharded"])
+@pytest.mark.parametrize("filename_bytes", [254, 255])
+def test_store_handles_name_max_filenames(
+    tmp_path: Path, shard_dirs: bool, filename_bytes: int
+) -> None:
+    """Valid 254- and 255-byte data filenames store and load without ENAMETOOLONG."""
+    probe = create_object_key(0x12345678, model_name="m")
+    pad = filename_bytes - len(_object_key_to_filename(probe).encode("utf-8"))
+    key = create_object_key(0x12345678, model_name="m" + "a" * pad)
+    assert len(_object_key_to_filename(key).encode("utf-8")) == filename_bytes
+
+    buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8, device="cpu")
+    adpt, _, _ = create_adapter_for_path(tmp_path, buffer, shard_dirs=shard_dirs)
+    try:
+        store_obj = create_memory_obj(buffer, page_index=0, fill_value=7.5)
+        store_and_wait(adpt, [key], [store_obj])
+
+        tid = adpt.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd())
+        bitmap = adpt.query_lookup_and_lock_result(tid)
+        assert bitmap is not None and bitmap.test(0)
+
+        load_obj = create_memory_obj(buffer, page_index=1, fill_value=0.0)
+        tid = adpt.submit_load_task([key], [load_obj])
+        assert wait_for_event_fd(adpt.get_load_event_fd())
+        bitmap = adpt.query_load_result(tid)
+        assert bitmap is not None and bitmap.test(0)
+        loaded = buffer[PAGE_SIZE : 2 * PAGE_SIZE].view(torch.float32)
+        assert torch.all(loaded == 7.5)
+        adpt.submit_unlock([key])
+    finally:
+        adpt.close()
