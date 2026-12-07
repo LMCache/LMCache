@@ -468,6 +468,25 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
     assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
 
 
+def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
+    """Aborting would free slab space a write may still land in."""
+    module, context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.store(
+            SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+            1,
+            [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+            b"producer",
+        )
+    queued = [c.args[1] for c in callback.call_args_list]
+    assert "abort_write" not in queued and "finish_write" not in queued
+
+
 # ------------------------------------------------------------------ #
 #  downsample_and_stage_block_ids (DSv4 sub-chunk SWA)
 # ------------------------------------------------------------------ #

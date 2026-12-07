@@ -191,9 +191,9 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   a page, written, and checked. Nothing is in flight when the run returns.
 - **Failure.** A short transfer raises `GdsIOError` after every slot stream
   drained. If one cannot be drained, the context raises
-  `UnconfirmedDMAError` and never uses or frees its slots again; `retrieve`
-  then keeps the read locks and raises, so the engine gets no completion
-  event.
+  `UnconfirmedDMAError` and never uses or frees its slots again. `retrieve`
+  then keeps the read locks and `store` keeps the write reservations, and
+  both raise, so the engine gets no completion event.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.

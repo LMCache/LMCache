@@ -1071,6 +1071,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
 
                 store_succeeded = True
+            except UnconfirmedDMAError:
+                # A write may still land in the reserved slab space: keep the
+                # reservations rather than abort them.
+                l1_owners = {}
+                raise
             except Exception:
                 logger.exception("Cannot store keys due to exception")
             finally:
