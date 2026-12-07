@@ -26,6 +26,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 from itertools import groupby
+from queue import SimpleQueue
 from typing import Any
 import ctypes
 import select
@@ -240,8 +241,18 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Lock for all shared state above
         self._lock = threading.Lock()
 
-        # Background demux thread
         self._stop = threading.Event()
+        self._notification_queue: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self._notification_thread: threading.Thread | None = None
+        if self._drain_args:
+            self._notification_thread = threading.Thread(
+                target=self._dispatch_notifications,
+                daemon=True,
+                name="l2-adapter-notifications",
+            )
+            self._notification_thread.start()
+
+        # Background demux thread
         self._demux_thread = threading.Thread(
             target=self._demux_loop,
             daemon=True,
@@ -388,6 +399,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         done_event = threading.Event()
 
         with self._lock:
+            if self._stop.is_set():
+                return
             task_id = self._get_next_task_id()
             future_id = int(self._client.submit_batch_delete(connector_keys))
             self._pending_ops[future_id] = (
@@ -461,6 +474,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             with self._notification_lock:
                 self._replay_notifications.pop(registration, None)
 
+    def submit_touch(self, keys: list[ObjectKey]) -> None:
+        # Inventory listeners may receive the access after the caller returns.
+        super().submit_touch(list(keys) if self._drain_args else keys)
+
     def _notify_listeners(self, notify: Callable[[L2AdapterListener], None]) -> None:
         if not self._drain_args:
             return super()._notify_listeners(notify)
@@ -476,11 +493,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             listeners = tuple(self._listeners)
             for pending in self._replay_notifications.values():
                 pending.append(notify)
+            if not listeners or self._stop.is_set():
+                return
             if self._live_notifications is not None:
                 self._live_notifications.append(deliver)
-                return
-
-        deliver()
+            else:
+                self._notification_queue.put(deliver)
 
     def report_status(self) -> dict[str, Any]:
         """Return a status dict for this native-connector L2 adapter.
@@ -525,6 +543,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def close(self) -> None:
         self._stop.set()
         self._demux_thread.join(timeout=5)
+
+        if self._notification_thread is not None:
+            # A listener may be waiting for a delete as the demux stops.
+            with self._lock:
+                for event in self._pending_delete_events.values():
+                    event.set()
+                self._pending_delete_events.clear()
+            self._notification_queue.put(None)
+            if self._notification_thread is not threading.current_thread():
+                self._notification_thread.join(timeout=5)
 
         self._client.close()
 
@@ -576,6 +604,14 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._next_task_id += 1
         return task_id
 
+    def _dispatch_notifications(self) -> None:
+        """Deliver live inventory notifications in order off the demux thread."""
+        while True:
+            deliver = self._notification_queue.get()
+            if deliver is None:
+                return
+            deliver()
+
     def _demux_loop(self) -> None:
         """Background thread that polls the native
         connector's eventfd, drains completions, and
@@ -597,12 +633,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                         completions = self._client.drain_completions(*self._drain_args)
                     finally:
                         self._live_notifications = None
+                        for deliver in live_notifications:
+                            self._notification_queue.put(deliver)
             except Exception:
                 logger.exception("drain_completions failed")
                 continue
-            finally:
-                for deliver in live_notifications:
-                    deliver()
 
             if not completions:
                 continue

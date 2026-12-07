@@ -1471,10 +1471,13 @@ class _DeleteRecorder(L2AdapterListener):
 
 def test_inventory_replay_delivers_delete_after_snapshot() -> None:
     key = create_object_key(0)
+    live_key = create_object_key(1)
 
     class InventoryConnector:
         def __init__(self) -> None:
             self.notifier = create_event_notifier()
+            self.pending_store: list[ObjectKey] | None = None
+            self.pending_delete: list[ObjectKey] = []
 
         def event_fd(self) -> int:
             return self.notifier.fileno()
@@ -1488,7 +1491,15 @@ def test_inventory_replay_delivers_delete_after_snapshot() -> None:
         def report_status(self) -> dict[str, bool]:
             return {"is_healthy": True}
 
+        def submit_batch_set(
+            self, keys: list[ObjectKey], objects: list[MemoryObj]
+        ) -> int:
+            self.pending_store = keys
+            self.notifier.notify()
+            return 2
+
         def submit_batch_delete(self, keys: list[ObjectKey]) -> int:
+            self.pending_delete = keys
             self.notifier.notify()
             return 1
 
@@ -1496,9 +1507,14 @@ def test_inventory_replay_delivers_delete_after_snapshot() -> None:
             self,
             on_store: Callable[[list[ObjectKey], list[int]], None],
             on_delete: Callable[[list[ObjectKey], list[int], int | None], None],
-        ) -> list[tuple[int, bool, str, None]]:
+        ) -> list[tuple[int, bool, str, int | None]]:
             consume_fd(self.event_fd())
-            on_delete([key], [32], 96)
+            if self.pending_store is not None:
+                keys = self.pending_store
+                self.pending_store = None
+                on_store(keys, [32])
+                return [(2, True, "", 32)]
+            on_delete(self.pending_delete, [32], 96)
             return [(1, True, "", None)]
 
         def close(self) -> None:
@@ -1509,14 +1525,16 @@ def test_inventory_replay_delivers_delete_after_snapshot() -> None:
             super().__init__()
             self.adapter = adapter
             self.events: list[tuple[str, list[ObjectKey]]] = []
+            self.live_delete = threading.Event()
 
         def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
-            # Delete completes on the demux thread while replay is in progress.
             self.adapter.delete(keys)
             self.events.append(("stored", keys))
 
         def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
             self.events.append(("deleted", keys))
+            if keys == [live_key]:
+                self.live_delete.set()
 
     adapter = NativeConnectorL2Adapter(InventoryConnector(), _MEMORY_TAGS)
     try:
@@ -1527,6 +1545,17 @@ def test_inventory_replay_delivers_delete_after_snapshot() -> None:
         usage = adapter.get_usage()
         assert usage.total_bytes_used == 0
         assert usage.total_capacity_bytes == 96
+
+        obj = create_memory_obj()
+        adapter.submit_store_task([live_key], [obj])
+        assert listener.live_delete.wait(5)
+        assert listener.events == [
+            ("stored", [key]),
+            ("deleted", [key]),
+            ("stored", [live_key]),
+            ("deleted", [live_key]),
+        ]
+        assert adapter.get_usage().total_bytes_used == 0
     finally:
         adapter.close()
 
