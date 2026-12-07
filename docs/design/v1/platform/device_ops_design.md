@@ -152,9 +152,15 @@ class DeviceOps:
   addresses, chunk addresses as `list[int]` and a device block-ID tensor, at
   most four chunks per launch, with host chunks pinned. Engine-driven
   `gather_paged_kv_to_cpu` / `scatter_cpu_to_paged_kv` keep tensors and call
-  `transfer_with_address_kernel` (`platform/native_block_transfer.py`) for
+  `transfer_with_address_kernel` (`platform/device_ops_helper.py`) for
   those kernels. It builds the operands, splits the launches, pins or stages
   unpinned chunks, and synchronizes only when it had to pin or stage.
+  The LMCache-driven staged path passes its cache context's address table
+  with the staging tensors of one batch; the helper lowers only the chunks,
+  in one launch. The chunks stay tensors up to this point because an
+  address does not say which device holds it: the torch baseline rebuilds
+  `list[int]` chunks as host tensors, which crashes on device staging
+  memory (LMCache/LMCache#7189).
 
 ### 3.4 What got migrated
 
