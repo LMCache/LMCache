@@ -2,8 +2,10 @@
 """Unit tests for the MP Adaptive Replacement Cache policy."""
 
 # Standard
+from typing import cast
 import argparse
 import json
+import tracemalloc
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
@@ -80,6 +82,59 @@ class TestARCTracking:
             policy.get_eviction_actions(0.01)[0].destination
             == EvictionDestination.L2_CACHE
         )
+
+
+class TestARCVictimSelection:
+    def test_small_selection_has_bounded_temporary_memory(self) -> None:
+        """Selecting zero or one victim must not allocate a full-table snapshot."""
+        for ratio in (0.0, 1e-10):
+            policy = ARCEvictionPolicy()
+            policy.on_keys_created([_key(i) for i in range(16384)])
+
+            tracemalloc.start()
+            try:
+                actions = policy.get_eviction_actions(ratio)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            assert [key for action in actions for key in action.keys] == (
+                [_key(16383)] if ratio else []
+            )
+            # Room for the result, but not a 128 KiB tuple of every key.
+            assert peak_bytes < 32 * 1024
+
+    def test_selection_preserves_order_and_state(self) -> None:
+        """Victim order and policy state stay stable across repeated selections."""
+        for ratio in (-1.0, 0.0, 1e-10, 0.3, 1.0, 2.0):
+            for eligible_ids in (None, {0, 1, 2}, {0, 3, 6, 9}, set()):
+                policy = ARCEvictionPolicy()
+                keys = [_key(i) for i in range(10)]
+                policy.on_keys_created(keys)
+                policy.on_keys_touched([keys[9], keys[8]])
+                policy.on_keys_removed([keys[4]])
+
+                resident = policy.get_debug_state()
+                t1 = cast(list[ObjectKey], resident["t1"])
+                t2 = cast(list[ObjectKey], resident["t2"])
+                order = t1 + t2
+                eligible = (
+                    None if eligible_ids is None else {keys[i] for i in eligible_ids}
+                )
+                target = max(1, int(len(order) * min(ratio, 1.0))) if ratio > 0 else 0
+                expected = [
+                    key for key in order if eligible is None or key in eligible
+                ][:target]
+                accept = None if eligible is None else eligible.__contains__
+
+                first = policy.get_eviction_actions(ratio, key_eligible_filter=accept)
+                state = policy.get_debug_state()
+                second = policy.get_eviction_actions(ratio, key_eligible_filter=accept)
+
+                assert [key for action in first for key in action.keys] == expected
+                assert [key for action in second for key in action.keys] == expected
+                assert policy.get_debug_state() == state
+                assert policy.get_num_tracked_keys() == len(order)
 
 
 class TestARCGhostFeedback:

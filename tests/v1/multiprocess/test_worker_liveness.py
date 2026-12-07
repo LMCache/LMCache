@@ -12,8 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
+import gc
 import threading
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -391,6 +393,23 @@ def test_registration_probe_detects_reaped_context_on_live_server(
         client.close()
         server.close()
         engine.close()
+
+
+def test_liveness_target_view_does_not_retain_unowned_modules() -> None:
+    build = ModuleBuildContext(MagicMock(), MPServerConfig(), CoordinatorConfig())
+    targets = build.liveness_targets
+    removed = _FakeTarget()
+    targets.append(removed)
+    live = _FakeTarget()
+    targets.append(live)
+    assert list(targets) == [removed, live]
+
+    removed_ref = weakref.ref(removed)
+    del removed
+    gc.collect()
+
+    assert removed_ref() is None
+    assert list(targets) == [live]
 
 
 def test_worker_set_cleanup_preserves_other_registrations(

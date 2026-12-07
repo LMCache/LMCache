@@ -2,6 +2,7 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
+from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -244,7 +245,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "lmcache_driven_transfer"
-    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
+    _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -562,7 +563,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             layout_hints: See LayoutHints.  Forwarded to
                 GPUCacheContext for GPU KV format detection.
             engine_group_infos: Engine-neutral KV cache group metadata
-                (already msgspec-decoded by the message queue).
+                (already decoded by the request transport).
             event_profile: Optional native identity contract. All active
                 registrations for the same model/world must agree, including
                 whether a profile is present. This does not change event output.

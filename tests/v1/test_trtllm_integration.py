@@ -2,8 +2,8 @@
 """Unit tests for the LMCache-side TRT-LLM integration components.
 
 Covers ``EngineType.TRTLLM``, the new ``NB_NL_TWO_NH_BS_HS`` GPU KV
-format, format-aware accessors in ``common/utils.py``, and the IPC wrapper
-ext code, without requiring TensorRT-LLM to be installed.
+format and format-aware accessors in ``common/utils.py``, without requiring
+TensorRT-LLM to be installed.
 """
 
 # Third Party

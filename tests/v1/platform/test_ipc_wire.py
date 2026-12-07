@@ -25,6 +25,7 @@ from lmcache.v1.platform.devices.gcu.ipc_wire import GcuIPCData
 from lmcache.v1.platform.devices.musa.ipc_wire import MusaIPCData
 from lmcache.v1.platform.devices.npu.ipc_wire import NpuIPCData, NpuPlaneData
 from lmcache.v1.platform.devices.rocm.ipc_wire import VmmRocmIPCData
+from lmcache.v1.platform.devices.xpu.ipc_wire import XpuIPCData
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
 from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
 
@@ -85,6 +86,11 @@ DESCRIPTORS = [
         metadata=METADATA,
         handle=(0, b"h" * 64, 24, 0, b"refcounter", 0, b"e" * 64, False),
     ),
+    XpuIPCData(
+        version=1,
+        metadata=METADATA,
+        handle=(0, b"h" * 64, 24, 0, b"/refcounter", 0, b"e" * 64, False),
+    ),
 ]
 
 
@@ -107,7 +113,7 @@ class _ExecutionMarker:
 def test_pickle_rejected_before_execution(
     tmp_path: Path, decode, protocol: int
 ) -> None:
-    """The descriptor and gRPC decoders reject pickle before its callback can run."""
+    """The wrapper and gRPC codecs reject pickle before its callback can run."""
     marker = tmp_path / "executed"
     payload = pickle.dumps(_ExecutionMarker(marker), protocol=protocol)
     with pytest.raises(msgspec.DecodeError):
@@ -116,17 +122,15 @@ def test_pickle_rejected_before_execution(
 
 
 @pytest.mark.parametrize("descriptor", DESCRIPTORS)
-def test_descriptor_roundtrip_through_grpc(
-    descriptor: msgspec.Struct,
-) -> None:
-    """Concrete wrapper types and all transmitted fields survive gRPC serialization."""
+def test_descriptor_roundtrip_through_grpc(descriptor: msgspec.Struct) -> None:
+    """Concrete wrapper types and all transmitted fields survive the gRPC codec."""
     wrapper = DeviceIPCWrapper.Deserialize(msgspec.msgpack.encode(descriptor))
     message = common_pb2.DeviceIpcWrapper()
     codec = get_message_codecs()[0]
     codec.writer(message, wrapper)
-    grpc_copy = codec.reader(message)
-    assert type(grpc_copy) is type(wrapper)
-    assert grpc_copy.to_wire() == descriptor
+    restored = codec.reader(message)
+    assert type(restored) is type(wrapper)
+    assert restored.to_wire() == descriptor
 
 
 @pytest.mark.parametrize(

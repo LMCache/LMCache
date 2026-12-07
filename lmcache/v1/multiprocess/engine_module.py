@@ -5,10 +5,20 @@
 from __future__ import annotations
 
 # Standard
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeGuard, TypeVar, cast
+from itertools import chain
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Protocol,
+    TypeGuard,
+    TypeVar,
+    cast,
+)
 import abc
+import weakref
 
 if TYPE_CHECKING:
     # First Party
@@ -120,12 +130,40 @@ class InstanceLivenessTarget(Protocol):
         return
 
 
+class _LivenessTargets:
+    """Ordered, non-owning view of the modules registered during assembly.
+
+    MPCacheServer owns the modules. A transfer module holding this view must
+    not keep itself or any of its peers alive through the view.
+    """
+
+    def __init__(self) -> None:
+        self._refs: list[weakref.ReferenceType[InstanceLivenessTarget]] = []
+
+    def append(self, target: InstanceLivenessTarget) -> None:
+        self._refs.append(weakref.ref(target))
+
+    def __iter__(self) -> Iterator[InstanceLivenessTarget]:
+        for ref in self._refs:
+            if (target := ref()) is not None:
+                yield target
+
+    def __bool__(self) -> bool:
+        return next(iter(self), None) is not None
+
+
 def drop_mirrored_instance_state(
-    targets: Sequence[InstanceLivenessTarget], instance_ids: Iterable[int]
+    targets: Iterable[InstanceLivenessTarget], instance_ids: Iterable[int]
 ) -> None:
     """Notify state mirrors after a registration owner removes instances."""
-    for instance_id in instance_ids:
-        for target in targets:
+    ids = iter(instance_ids)
+    first_id = next(ids, None)
+    if first_id is None:
+        return
+
+    live_targets = tuple(targets)
+    for instance_id in chain((first_id,), ids):
+        for target in live_targets:
             target.drop_instance_state(instance_id)
 
 
@@ -143,7 +181,7 @@ class ModuleBuildContext:
         self.engine_context = engine_context
         self.mp_config = mp_config
         self.coordinator_config = coordinator_config
-        self.liveness_targets: list[InstanceLivenessTarget] = []
+        self.liveness_targets = _LivenessTargets()
         # Registration RPC names contributed by their owning transfer modules.
         self.registration_targets: dict[str, InstanceLivenessTarget] = {}
         self.experimental: list[str] = []

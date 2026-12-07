@@ -9,7 +9,21 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from tests.v1.platform.grpc_ipc import decode_wrappers, encode_wrappers
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+from lmcache.v1.transport.grpc._proto_gen import common_pb2
+from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
+
+
+def _encode(wrapper: DeviceIPCWrapper) -> bytes:
+    message = common_pb2.DeviceIpcWrapper()
+    get_message_codecs()[0].writer(message, wrapper)
+    return message.SerializeToString()
+
+
+def _decode(payload: bytes) -> DeviceIPCWrapper:
+    return get_message_codecs()[0].reader(
+        common_pb2.DeviceIpcWrapper.FromString(payload)
+    )
 
 
 def _get_cuda_ipc_wrapper():
@@ -25,7 +39,7 @@ def _get_cuda_ipc_wrapper():
     reason="requires available CUDA runtime",
 )
 def test_cudaipc_wrapper_serialization():
-    """A single CUDA IPC wrapper round-trips through gRPC."""
+    """A single CudaIPCWrapper survives the gRPC wire codec."""
     CudaIPCWrapper = _get_cuda_ipc_wrapper()
 
     # Create a sample tensor
@@ -33,10 +47,10 @@ def test_cudaipc_wrapper_serialization():
     wrapper = CudaIPCWrapper(original_tensor)
 
     # Encode the wrapper
-    encoded = encode_wrappers([wrapper])
+    encoded = _encode(wrapper)
 
     # Decode the wrapper
-    (decoded_wrapper,) = decode_wrappers(encoded)
+    decoded_wrapper = _decode(encoded)
     assert isinstance(decoded_wrapper, CudaIPCWrapper), (
         "Decoded object is not of type CudaIPCWrapper"
     )
@@ -51,7 +65,7 @@ def test_cudaipc_wrapper_serialization():
     reason="requires available CUDA runtime",
 )
 def test_cudaipc_wrapper_list_serialization():
-    """A list of CUDA IPC wrappers round-trips through gRPC."""
+    """A list of CudaIPCWrapper objects survives the gRPC wire codec."""
     CudaIPCWrapper = _get_cuda_ipc_wrapper()
     wrappers = []
     for _ in range(5):
@@ -60,10 +74,10 @@ def test_cudaipc_wrapper_list_serialization():
         wrappers.append(wrapper)
 
     # Encode the list of wrappers
-    encoded = encode_wrappers(wrappers)
+    encoded = [_encode(wrapper) for wrapper in wrappers]
 
     # Decode the list of wrappers
-    decoded_wrappers = decode_wrappers(encoded)
+    decoded_wrappers = [_decode(payload) for payload in encoded]
 
     assert len(decoded_wrappers) == len(wrappers), (
         "Decoded list length does not match original"
@@ -74,7 +88,7 @@ def test_cudaipc_wrapper_list_serialization():
 
 
 def _worker_process_deserialize_and_reconstruct(
-    encoded_data: bytes, result_queue: Queue
+    encoded_data: list[bytes], result_queue: Queue
 ):
     """
     Worker function that runs in a separate process.
@@ -83,7 +97,7 @@ def _worker_process_deserialize_and_reconstruct(
     try:
         # Decode the list of wrappers
         torch_dev.init()
-        decoded_wrappers = decode_wrappers(encoded_data)
+        decoded_wrappers = [_decode(payload) for payload in encoded_data]
 
         # Convert each wrapper back to tensor and compute checksum
         checksums = []
@@ -141,7 +155,7 @@ def test_cudaipc_wrapper_multiprocess_serialization():
         test_data.append((expected_checksum, expected_shape))
 
     # Serialize the wrappers
-    encoded_data = encode_wrappers(wrappers)
+    encoded_data = [_encode(wrapper) for wrapper in wrappers]
 
     # Create a queue for results
     result_queue = ctx.Queue()
@@ -206,10 +220,8 @@ def _worker_reconstruct_offset_tensor(encoded_data: bytes, result_queue: Queue):
     """Worker: decode a single CudaIPCWrapper and reconstruct its tensor,
     reporting the layout metadata and a checksum back to the parent."""
     try:
-        CudaIPCWrapper = _get_cuda_ipc_wrapper()
         torch_dev.init()
-        (wrapper,) = decode_wrappers(encoded_data)
-        assert isinstance(wrapper, CudaIPCWrapper)
+        wrapper = _decode(encoded_data)
         tensor = wrapper.to_tensor()
         result_queue.put(
             (
@@ -259,7 +271,7 @@ def test_cudaipc_wrapper_nonzero_storage_offset():
     assert wrapper.shape == tuple(view.shape)
     assert wrapper.stride == tuple(view.stride())
 
-    encoded = encode_wrappers([wrapper])
+    encoded = _encode(wrapper)
 
     result_queue = ctx.Queue()
     process = ctx.Process(

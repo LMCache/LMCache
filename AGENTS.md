@@ -131,7 +131,7 @@ bindings. Before running multiprocess tests in a fresh checkout, install
 `python lmcache/v1/transport/grpc/_proto_gen/_generate.py` from the repo root;
 this generates both transport and memory-orchestrator bindings in dependency
 order. For focused CPU layout and shared API checks, run
-`python -m pytest -q tests/v1/gpu_connector/ tests/v1/inprocess_contract/`
+`python -m pytest -q tests/v1/gpu_connector/ tests/v1/common/ tests/v1/inprocess_contract/`
 in the CPU-only environment. Accelerator CI also runs the hardware-gated cases.
 
 ### Test-First Workflow

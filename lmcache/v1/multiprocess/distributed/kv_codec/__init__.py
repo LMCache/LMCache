@@ -5,8 +5,7 @@ Codecs operate above the storage backends: they take K and V
 tensors plus scales and produce a self-describing byte blob that
 any backend (local disk, GDS, NIXL, Redis, etc.) can write
 opaque-by-byte. This module owns storage compression only; tier
-placement lives elsewhere. See
-``lmcache/v1/kv_codec/asym_k16_v8.py`` for the asymmetric K16/V8
+placement lives elsewhere. See ``asym_k16_v8.py`` for the asymmetric K16/V8
 codec.
 
 Design constraints:
@@ -18,13 +17,13 @@ Design constraints:
 """
 
 # First Party
-from lmcache.v1.kv_codec.asym_k16_v8 import (
+from lmcache.v1.multiprocess.distributed.kv_codec.asym_k16_v8 import (
     AsymK16V8Codec,
     compute_v_scales,
     dequantize_v_fp8,
     quantize_v_fp8,
 )
-from lmcache.v1.kv_codec.encoded_kv import (
+from lmcache.v1.multiprocess.distributed.kv_codec.encoded_kv import (
     CODEC_MAGIC,
     CodecHashes,
     CodecVersion,
@@ -33,7 +32,7 @@ from lmcache.v1.kv_codec.encoded_kv import (
     deserialize_header,
     serialize_header,
 )
-from lmcache.v1.kv_codec.errors import (
+from lmcache.v1.multiprocess.distributed.kv_codec.errors import (
     CodecError,
     CodecMismatchError,
     CorruptEncodedKVError,
