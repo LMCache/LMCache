@@ -4,7 +4,11 @@ detection, incarnation fencing, and what each of those hands to the
 registered consumers."""
 
 # Standard
+import logging
 import time
+
+# Third Party
+import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, Tier
@@ -315,6 +319,160 @@ def test_drop_unknown_instance_is_noop_for_the_cursor():
     gate.drop_instance("ghost")
 
     assert gate.stats().streams == {}
+
+
+def test_stale_incarnation_l2_batch_after_drop_is_stale():
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.ingest(_batch(incarnation=5, seq=1))
+    gate.drop_instance("node-a")
+
+    stale = _batch(incarnation=3, seq=9, tier=Tier.L2, backend="fs")
+    assert gate.ingest(stale) == IngestResult.STALE_INCARNATION
+    assert len(consumer.batches) == 1
+    assert gate.stats().streams == {}
+
+
+def test_replayed_l2_batch_after_drop_is_duplicate_and_does_not_resurrect():
+    directory = KeyDirectory()
+    gate = _gate(directory)
+    gate.ingest(
+        _batch(
+            incarnation=5,
+            seq=5,
+            event_type=CacheEventType.STORE,
+            tier=Tier.L2,
+            backend="fs",
+            keys=[_key(1)],
+        )
+    )
+    gate.ingest(
+        _batch(
+            incarnation=5,
+            seq=8,
+            event_type=CacheEventType.DELETE,
+            tier=Tier.L2,
+            backend="fs",
+            keys=[_key(1)],
+        )
+    )
+    assert directory.lookup([_key(1)]) == [[]]
+
+    gate.drop_instance("node-a")
+
+    replay_store = _batch(
+        incarnation=5,
+        seq=5,
+        event_type=CacheEventType.STORE,
+        tier=Tier.L2,
+        backend="fs",
+        keys=[_key(1)],
+    )
+    replay_equal = _batch(
+        incarnation=5,
+        seq=8,
+        event_type=CacheEventType.STORE,
+        tier=Tier.L2,
+        backend="fs",
+        keys=[_key(1)],
+    )
+    assert gate.ingest(replay_store) == IngestResult.DUPLICATE
+    assert gate.ingest(replay_equal) == IngestResult.DUPLICATE
+    assert directory.lookup([_key(1)]) == [[]]
+
+
+def test_late_l2_after_drop_keeps_streams_clean_and_allows_lower_incarnation_reconnect(
+    caplog: pytest.LogCaptureFixture,
+):
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.ingest(_batch(incarnation=5, seq=10, tier=Tier.L2, backend="fs"))
+    gate.drop_instance("node-a")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        late = _batch(incarnation=5, seq=11, tier=Tier.L2, backend="fs")
+        assert gate.ingest(late) == IngestResult.ADMITTED
+        assert gate.ingest(late) == IngestResult.DUPLICATE
+
+    assert gate.stats().streams == {}
+    assert not [r for r in caplog.records if "seq jumped" in r.getMessage()]
+
+    gate.readmit_instance("node-a")
+    assert gate.ingest(_batch(incarnation=1, seq=1)) == IngestResult.ADMITTED
+    assert gate.stats().streams["node-a"].incarnation == 1
+    assert gate.stats().streams["node-a"].last_seq == 1
+
+
+def test_late_l2_after_drop_does_not_drop_same_second_restart_batches():
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.ingest(_batch(incarnation=5, seq=10, tier=Tier.L2, backend="fs"))
+    gate.drop_instance("node-a")
+
+    late = _batch(incarnation=5, seq=11, tier=Tier.L2, backend="fs")
+    assert gate.ingest(late) == IngestResult.ADMITTED
+
+    gate.readmit_instance("node-a")
+    assert gate.ingest(_batch(incarnation=5, seq=1)) == IngestResult.ADMITTED
+    assert gate.ingest(_batch(incarnation=5, seq=2)) == IngestResult.ADMITTED
+    assert gate.stats().streams["node-a"].last_seq == 2
+
+
+def test_late_l1_after_drop_does_not_advance_departed_seq():
+    gate = _gate()
+    gate.ingest(_batch(incarnation=5, seq=5))
+    gate.drop_instance("node-a")
+
+    assert (
+        gate.ingest(_batch(incarnation=5, seq=10, tier=Tier.L1))
+        == IngestResult.STALE_INCARNATION
+    )
+    late_l2 = _batch(incarnation=5, seq=6, tier=Tier.L2, backend="fs")
+    assert gate.ingest(late_l2) == IngestResult.ADMITTED
+
+
+def test_departed_fence_roundtrips_through_checkpoint_restore():
+    live = _gate()
+    live.ingest(_batch(incarnation=5, seq=8, tier=Tier.L2, backend="fs"))
+    live.drop_instance("node-a")
+    captured = live.capture()
+
+    # Mutating the live gate after capture must not alias the captured dict.
+    live.readmit_instance("node-a")
+
+    # Simulate msgpack decoding tuples as lists on restore.
+    wire_state = {
+        "cursors": dict(captured["cursors"]),  # type: ignore[arg-type]
+        "departed": {
+            k: list(v)
+            for k, v in captured["departed"].items()  # type: ignore[union-attr]
+        },
+    }
+    restored = _gate()
+    restored.restore(wire_state)
+
+    assert restored.capture() == captured
+    assert (
+        restored.ingest(_batch(incarnation=3, seq=1, tier=Tier.L2, backend="fs"))
+        == IngestResult.STALE_INCARNATION
+    )
+    assert (
+        restored.ingest(_batch(incarnation=5, seq=8, tier=Tier.L2, backend="fs"))
+        == IngestResult.DUPLICATE
+    )
+    assert (
+        restored.ingest(_batch(incarnation=5, seq=9, tier=Tier.L1))
+        == IngestResult.STALE_INCARNATION
+    )
+    assert (
+        restored.ingest(_batch(incarnation=5, seq=9, tier=Tier.L2, backend="fs"))
+        == IngestResult.ADMITTED
+    )
+    assert restored.stats().streams == {}
+
+    with pytest.raises(ValueError, match="admitted nothing"):
+        restored.restore({"cursors": {}})
 
 
 # -- Stats -------------------------------------------------------------------
