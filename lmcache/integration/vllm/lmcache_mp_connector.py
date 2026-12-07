@@ -1923,7 +1923,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 self.scheduler_adapter.end_session(request_id)
             return False, (return_params or None)
 
-        # A request preempted after an unfull-chunk store may store nothing
+        # A request preempted after a boundary-state store may store nothing
         # after it resumes. Its boundary-state blocks stay pinned until it is
         # reported in finished_sending, so it still delays.
         delay_free = (
@@ -2104,8 +2104,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         scheduler_output: SchedulerOutput,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-
         for new_request in scheduler_output.scheduled_new_reqs:
             request_tracker = self._get_request_tracker(new_request.req_id)
 
@@ -2127,32 +2125,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-                request_tracker,
-                lmcache_tokens_per_chunk,
-                self._group_tokens_per_block,
-                save_decode_cache=self._save_decode_cache,
-                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
-            )
-            if r_meta is not None:
-                # In lazy_offload mode, add to pending queue instead of immediate store
-                if self.lazy_offload:
-                    self._lazy_offload_manager.add_store_candidate(r_meta)
-                else:
-                    metadata.add_request_metadata(r_meta)
-                    request_tracker.store_scheduled = True
-            if self._save_unfull_chunk:
-                self._add_unfull_chunk_stores(
-                    scheduler_output, request_tracker, metadata
-                )
+            self._add_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _process_cached_requests(
         self,
         scheduler_output: SchedulerOutput,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-
         cached_reqs = scheduler_output.scheduled_cached_reqs
         # vLLM MRV2 readmits resumed requests as full new requests.
         resumed_ids = getattr(cached_reqs, "resumed_req_ids", ())
@@ -2186,25 +2165,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-                request_tracker,
-                lmcache_tokens_per_chunk,
-                self._group_tokens_per_block,
-                save_decode_cache=self._save_decode_cache,
-                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
-            )
-
-            if r_meta is not None:
-                # In lazy_offload mode, add to pending queue instead of immediate store
-                if self.lazy_offload:
-                    self._lazy_offload_manager.add_store_candidate(r_meta)
-                else:
-                    metadata.add_request_metadata(r_meta)
-                    request_tracker.store_scheduled = True
-            if self._save_unfull_chunk:
-                self._add_unfull_chunk_stores(
-                    scheduler_output, request_tracker, metadata
-                )
+            self._add_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _report_block_allocation_deltas(
         self,
@@ -2377,6 +2338,60 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             for tokens_per_block in self._group_tokens_per_block
         )
 
+    def _add_chunk_stores(
+        self,
+        scheduler_output: SchedulerOutput,
+        request_tracker: LMCacheMPRequestTracker,
+        metadata: LMCacheMPConnectorMetadata,
+    ) -> None:
+        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+        r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+            request_tracker,
+            lmcache_tokens_per_chunk,
+            self._group_tokens_per_block,
+            save_decode_cache=self._save_decode_cache,
+            num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+        )
+        if r_meta is not None:
+            used_blocks: list[int] = []
+            block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+            offloads = getattr(block_state, "boundary_state_offloads", {})
+            if offloads and self._boundary_state_groups and self._gpu_block_pool:
+                # The offered checkpoint can replace a mid-block input
+                # state that still occupies the request-table slot.
+                for group, block_id, boundary in offloads.get(
+                    request_tracker.request_id, ()
+                ):
+                    if (
+                        group not in self._boundary_state_groups
+                        or not r_meta.op.start < boundary <= r_meta.op.end
+                        or boundary % lmcache_tokens_per_chunk
+                        or not block_id
+                    ):
+                        continue
+                    span = self._group_tokens_per_block[group]
+                    index = (boundary - r_meta.op.start) // span - 1
+                    if r_meta.op.block_ids[group][index] != block_id:
+                        r_meta.op.block_ids[group][index] = block_id
+                        used_blocks.append(block_id)
+            if self.lazy_offload:
+                # In lazy_offload mode, add to pending queue instead of immediate store
+                self._lazy_offload_manager.add_store_candidate(r_meta)
+            else:
+                self._pin_boundary_state_blocks(request_tracker.request_id, used_blocks)
+                metadata.add_request_metadata(r_meta)
+                request_tracker.store_scheduled = True
+
+        if self._save_unfull_chunk:
+            self._add_unfull_chunk_stores(scheduler_output, request_tracker, metadata)
+
+    def _pin_boundary_state_blocks(self, request_id: str, block_ids: list[int]) -> None:
+        if block_ids and (pool := self._gpu_block_pool) is not None:
+            pool.touch([pool.blocks[block_id] for block_id in block_ids])
+            self._pinned_boundary_state_blocks.setdefault(request_id, []).extend(
+                block_ids
+            )
+
     def _add_unfull_chunk_stores(
         self,
         scheduler_output: SchedulerOutput,
@@ -2418,18 +2433,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._boundary_state_groups,
             num_speculative_tokens=self._num_speculative_tokens,
         ):
-            if pool is not None and boundary_state_block_ids:
-                pool.touch(
-                    [pool.blocks[block_id] for block_id in boundary_state_block_ids]
-                )
-                self._pinned_boundary_state_blocks.setdefault(
-                    tracker.request_id, []
-                ).extend(boundary_state_block_ids)
+            self._pin_boundary_state_blocks(
+                tracker.request_id, boundary_state_block_ids
+            )
             metadata.add_request_metadata(r_meta)
             tracker.store_scheduled = True
 
     def _release_boundary_state_blocks(self, request_id: str) -> None:
-        """Unpin the boundary-state blocks a request's unfull-chunk stores read.
+        """Unpin the boundary-state blocks a request's stores read.
 
         Args:
             request_id: The request whose stores finished.
