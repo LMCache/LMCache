@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 from time import monotonic
-from typing import Iterator
+from typing import Callable, Iterator
 import faulthandler
 import os
 import re
@@ -39,14 +39,14 @@ def run_diagnostic(command: list[str], timeout: int = 4) -> str:
 
 
 def watch_gpu_events(
-    stop: threading.Event, events: deque[tuple[float | None, str]]
+    stop: threading.Event, record_event: Callable[[float | None, str], None]
 ) -> None:
     """Subscribe to visible-device Xids without access to the host kernel log."""
     try:
         # Third Party
         import pynvml
     except ImportError as exc:
-        events.append((None, f"NVML unavailable: {exc}"))
+        record_event(None, f"NVML unavailable: {exc}")
         return
 
     try:
@@ -59,7 +59,7 @@ def watch_gpu_events(
                     pynvml.nvmlDeviceRegisterEvents(
                         device, pynvml.nvmlEventTypeXidCriticalError, event_set
                     )
-                events.append((None, "NVML Xid subscription active"))
+                record_event(None, "NVML Xid subscription active")
                 while not stop.is_set():
                     try:
                         event = pynvml.nvmlEventSetWait(event_set, 250)
@@ -70,13 +70,14 @@ def watch_gpu_events(
                         break
                     stamp = datetime.now(timezone.utc).isoformat()
                     uuid = pynvml.nvmlDeviceGetUUID(event.device)
-                    events.append((observed, f"{stamp} {uuid} Xid {event.eventData}"))
+                    message = f"{stamp} {uuid} Xid {event.eventData}"
+                    record_event(observed, message)
             finally:
                 pynvml.nvmlEventSetFree(event_set)
         finally:
             pynvml.nvmlShutdown()
     except pynvml.NVMLError as exc:
-        events.append((None, f"NVML event collection failed: {exc}"))
+        record_event(None, f"NVML event collection failed: {exc}")
 
 
 def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
@@ -85,6 +86,19 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
     events: deque[tuple[float | None, str]] = deque(maxlen=32)
     stop_events = threading.Event()
     completed: float | None = None
+    log_path = prefix.with_suffix(".gpu.log")
+    log_lock = threading.Lock()
+    stream_events = False
+
+    def record_event(observed: float | None, message: str) -> None:
+        with log_lock:
+            if observed is not None and completed is not None and observed > completed:
+                return
+            if stream_events:
+                with log_path.open("a", buffering=1) as output:
+                    print(message, file=output, flush=True)
+            else:
+                events.append((observed, message))
 
     def read_completion() -> None:
         nonlocal completed
@@ -97,47 +111,53 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
 
     threading.Thread(target=read_completion, daemon=True).start()
     event_thread = threading.Thread(
-        target=watch_gpu_events, args=(stop_events, events), daemon=True
+        target=watch_gpu_events, args=(stop_events, record_event), daemon=True
     )
     event_thread.start()
     if stop_events.wait(timeout=max(0, deadline - monotonic())):
         if completed is None or completed <= deadline:
             return
     print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
-    with prefix.with_suffix(".gpu.log").open("w", buffering=1) as output:
-        print(datetime.now(timezone.utc).isoformat(), file=output)
-        print(
-            run_diagnostic(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=uuid,name,pci.bus_id,driver_version,memory.used,"
-                    "memory.total,utilization.gpu,temperature.gpu",
-                    "--format=csv",
-                ]
-            ),
-            file=output,
-        )
-        print("NVIDIA kernel messages from the preceding minute:", file=output)
-        kernel_log = run_diagnostic(
-            ["dmesg", "--since", "1 minute ago", "--time-format", "iso"]
-        )
-        if kernel_log.startswith(
-            ("exit=", "FileNotFoundError", "TimeoutExpired", "PermissionError")
-        ):
+    with log_lock:
+        with log_path.open("w", buffering=1) as output:
+            print(datetime.now(timezone.utc).isoformat(), file=output)
+            print("NVML events during registration:", file=output)
+            for observed, message in events:
+                if observed is None or completed is None or observed <= completed:
+                    print(message, file=output)
+        events.clear()
+        stream_events = True
+
+    gpu_status = run_diagnostic(
+        [
+            "nvidia-smi",
+            "--query-gpu=uuid,name,pci.bus_id,driver_version,memory.used,"
+            "memory.total,utilization.gpu,temperature.gpu",
+            "--format=csv",
+        ]
+    )
+    kernel_log = run_diagnostic(
+        ["dmesg", "--since", "1 minute ago", "--time-format", "iso"]
+    )
+    if not kernel_log.startswith(
+        ("exit=", "FileNotFoundError", "TimeoutExpired", "PermissionError")
+    ):
+        matching = [
+            line
+            for line in kernel_log.splitlines()
+            if re.search(r"\b(?:NVRM|Xid|SXid)\b", line, re.IGNORECASE)
+        ]
+        kernel_log = "\n".join(matching[-100:]) or "(none)"
+
+    with log_lock:
+        with log_path.open("a", buffering=1) as output:
+            print("GPU status:", file=output)
+            print(gpu_status, file=output)
+            print("NVIDIA kernel messages from the preceding minute:", file=output)
             print(kernel_log, file=output)
-        else:
-            matching = [
-                line
-                for line in kernel_log.splitlines()
-                if re.search(r"\b(?:NVRM|Xid|SXid)\b", line, re.IGNORECASE)
-            ]
-            print("\n".join(matching[-100:]) or "(none)", file=output)
-        stop_events.wait()
-        event_thread.join(timeout=0.5)
-        print("NVML events during registration:", file=output)
-        for observed, message in events.copy():
-            if observed is None or completed is None or observed <= completed:
-                print(message, file=output)
+            print("NVML events during registration (continued):", file=output)
+    stop_events.wait()
+    event_thread.join(timeout=0.5)
 
 
 def log_probe_failure(prefix: Path, phase: str, exc: Exception) -> None:
