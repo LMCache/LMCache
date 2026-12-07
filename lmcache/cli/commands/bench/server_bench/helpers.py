@@ -7,7 +7,6 @@ from __future__ import annotations
 # Standard
 from typing import Any
 import json
-import time
 import urllib.error
 import urllib.request
 
@@ -38,6 +37,18 @@ _INSTANCE_ID_BASE = 1000
 # Default RPC call timeout (seconds) for blocking request/reply
 # round-trips.
 _DEFAULT_RPC_TIMEOUT_S = 10.0
+
+# Total deadline (seconds) for one prefetch wait. A healthy L2 -> L1
+# prefetch of a few thousand chunks can take several seconds (#6743), so
+# the deadline is well above the data-path RPC budget; past it the lookup
+# reports a timeout instead of stalling the bench forever.
+_PREFETCH_WAIT_TIMEOUT_S = 30.0
+
+# One blocking WAIT_PREFETCH_STATUS call occupies a worker in the server's
+# normal handler pool (``--max-cpu-workers``, one by default) until it
+# replies. Waiting in bounded slices lets other clients' control RPCs
+# interleave while this bench waits out a long prefetch.
+_PREFETCH_WAIT_SLICE_S = 1.0
 
 # Unique sentinel returned by :func:`_call` on RPC timeout so callers
 # can disambiguate it from a legitimate ``None`` (void) reply.
@@ -123,26 +134,35 @@ def _send_lookup(
     return result is not _TIMEOUT
 
 
-def _poll_prefetch_status(
+def _wait_prefetch_status(
     client: RequestClient,
     request_id: str,
-    max_polls: int = 50,
-    poll_interval: float = 0.05,
+    timeout_s: float = _PREFETCH_WAIT_TIMEOUT_S,
 ) -> int | None:
-    """QUERY_PREFETCH_STATUS — poll until done.
+    """WAIT_PREFETCH_STATUS — block until the prefetch completes.
 
-    Returns the hit token count, or ``None`` if the polling budget
-    is exhausted. The server keys prefetch jobs by ``request_id``
-    (str), not an integer job handle.
+    Returns the hit token count, or ``None`` when the prefetch is still
+    running after ``timeout_s`` of server-side waiting or an RPC reply
+    times out. The server keys prefetch jobs by ``request_id`` (str), not
+    an integer job handle. The wait is issued in slices of
+    ``_PREFETCH_WAIT_SLICE_S``; each slice blocks server-side until the
+    prefetch completes or the slice ends, so a completion is observed
+    without polling-interval bias. Every RPC extends its slice by the
+    usual round-trip budget.
     """
-    for _ in range(max_polls):
-        result = _wait_for_result(client.query_prefetch_status(request_id))
+    remaining = timeout_s
+    while remaining > 0:
+        slice_s = min(_PREFETCH_WAIT_SLICE_S, remaining)
+        remaining -= slice_s
+        result = _wait_for_result(
+            client.wait_prefetch_status(request_id, slice_s),
+            timeout_s=slice_s + _DEFAULT_RPC_TIMEOUT_S,
+        )
         if result is _TIMEOUT:
-            # RPC timeout — treat as giving up on this poll cycle.
+            # RPC timeout — the reply round-trip itself failed.
             return None
         if result is not None:
             return result
-        time.sleep(poll_interval)
     return None
 
 
