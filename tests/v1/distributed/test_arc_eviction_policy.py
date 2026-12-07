@@ -219,6 +219,83 @@ class TestARCMPListeners:
         assert action.keys == [key2]
         assert policy.get_debug_state()["b1"] == [key2]
 
+    def test_l1_listener_promotes_b1_ghost_hit_to_t2(self) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        key1, key2 = _key(1), _key(2)
+
+        listener.on_l1_keys_reserved_write([key1, key2])
+        listener.on_l1_keys_write_finished([key1, key2])
+        listener.on_l1_keys_accessed([key1])
+
+        action = policy.get_eviction_actions(0.5)[0]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+        assert action.keys == [key2]
+        assert policy.get_debug_state()["b1"] == [key2]
+
+        listener.on_l1_keys_reserved_write([key2])
+        listener.on_l1_keys_write_finished([key2])
+
+        state = policy.get_debug_state()
+        assert state["t1"] == []
+        assert state["t2"] == [key1, key2]
+        assert state["b1"] == []
+        assert state["target_t1_size"] == 1.0
+
+    def test_l1_listener_promotes_b2_ghost_hit_to_t2_and_protects_from_t1_eviction(
+        self,
+    ) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        key1, key2, key3 = _key(1), _key(2), _key(3)
+
+        listener.on_l1_keys_reserved_write([key1, key2])
+        listener.on_l1_keys_write_finished([key1, key2])
+        listener.on_l1_keys_accessed([key1])
+        listener.on_l1_keys_accessed([key2])
+
+        action = policy.get_eviction_actions(0.5)[0]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+        assert action.keys == [key1]
+        assert policy.get_debug_state()["b2"] == [key1]
+
+        listener.on_l1_keys_reserved_write([key3])
+        listener.on_l1_keys_write_finished([key3])
+
+        listener.on_l1_keys_reserved_write([key1])
+        listener.on_l1_keys_write_finished([key1])
+
+        state = policy.get_debug_state()
+        assert state["t1"] == [key3]
+        assert state["t2"] == [key2, key1]
+        assert state["b2"] == []
+
+        evict_action = policy.get_eviction_actions(1 / 3)[0]
+        assert evict_action.keys == [key3]
+        listener.on_l1_keys_deleted_by_manager(evict_action.keys)
+        assert policy.get_debug_state()["t2"] == [key2, key1]
+
+    def test_l1_finish_write_reserve_read_new_in_t1_ghost_in_t2(self) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        key1, key2, key3 = _key(1), _key(2), _key(3)
+
+        listener.on_l1_keys_reserved_write([key1, key2])
+        listener.on_l1_keys_write_finished([key1, key2])
+        listener.on_l1_keys_accessed([key1])
+
+        action = policy.get_eviction_actions(0.5)[0]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+        assert action.keys == [key2]
+
+        listener.on_l1_keys_reserved_write([key2, key3])
+        listener.on_l1_keys_finish_write_and_reserve_read([key2, key3])
+
+        state = policy.get_debug_state()
+        assert state["t1"] == [key3]
+        assert state["t2"] == [key1, key2]
+        assert state["b1"] == []
+
     def test_l2_listener_drives_arc_lifecycle(self) -> None:
         policy = ARCEvictionPolicy()
         listener = L2EvictionPolicy(policy)
