@@ -156,7 +156,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
 
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
-        self._inflight_stores: set[ObjectKey] = set()
+        self._inflight_stores: dict[ObjectKey, asyncio.Future[None]] = {}
         self._total_bytes: int = 0
 
         # Task ID management
@@ -385,6 +385,28 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     def _signal_load_event(self) -> None:
         self._load_efd.notify()
 
+    async def _wait_for_inflight_stores(self, keys: list[ObjectKey]) -> None:
+        """Wait until no key in ``keys`` is being stored by another task."""
+        while True:
+            with self._lock:
+                pending = {
+                    self._inflight_stores[key]
+                    for key in keys
+                    if key in self._inflight_stores
+                }
+            if not pending:
+                return
+            await asyncio.wait(pending)
+
+    def _release_inflight_store_locked(self, key: ObjectKey) -> None:
+        """Remove ``key`` from the in-flight set and wake its waiters.
+
+        The caller must hold ``self._lock``.
+        """
+        waiter = self._inflight_stores.pop(key, None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
     async def _execute_store_in_the_loop(
         self,
         keys: list[ObjectKey],
@@ -402,12 +424,18 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         Per-key failure isolation: ``return_exceptions=True`` means one file's
         failure does not abort the rest of the batch; each key is committed or
         un-reserved independently based on its own coroutine result.
+
+        Before reserving, the task waits for any other task that is still
+        storing one of its keys, then re-checks. Keys that are now stored are
+        skipped and the rest are stored by this task, so it never reports
+        success for a key that was not stored.
         """
         success = True
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
         reserved_keys: list[tuple[ObjectKey, int]] = []
         try:
+            await self._wait_for_inflight_stores(keys)
             # ── Phase 1: reserve capacity and build the coroutine list ────────
             # Each entry in ``prepared`` carries everything needed to either
             # commit or roll back after the gather completes.
@@ -427,7 +455,9 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                         )
                         success = False
                         break
-                    self._inflight_stores.add(key)
+                    self._inflight_stores[key] = (
+                        asyncio.get_running_loop().create_future()
+                    )
                     self._total_bytes += mem_size
                     reserved_keys.append((key, mem_size))
 
@@ -450,7 +480,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                         )
                         # Un-reserve so capacity accounting stays correct.
                         with self._lock:
-                            self._inflight_stores.discard(key)
+                            self._release_inflight_store_locked(key)
                             self._total_bytes -= mem_size
                         success = False
                     else:
@@ -464,7 +494,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                             pin_count=1,
                         )
                         with self._lock:
-                            self._inflight_stores.discard(key)
+                            self._release_inflight_store_locked(key)
                             self._memory_objects[key] = store_obj
                             store_obj.decrease_pin_count()
                         stored_keys.append(key)
@@ -480,7 +510,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                 with self._lock:
                     for key, mem_size in reserved_keys:
                         if key in self._inflight_stores:
-                            self._inflight_stores.discard(key)
+                            self._release_inflight_store_locked(key)
                             self._total_bytes -= mem_size
 
         if stored_keys:
