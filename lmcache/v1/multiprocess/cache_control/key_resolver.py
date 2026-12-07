@@ -29,6 +29,7 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
     ObjectKeyIdentity,
+    identity_wire_tags,
     ipc_key_to_object_keys,
 )
 
@@ -99,13 +100,16 @@ def lookup_ipc_key(
     Raises:
         ValueError: A key field (e.g. ``cache_salt``) is invalid.
     """
-    matching_tags = ObjectKeyIdentity(
+    identity = ObjectKeyIdentity(
         chunk_hash=b"",
         kv_rank=0,
         model_name=model_name,
         cache_salt=cache_salt,
         tags=tags or {},
-    ).tags
+    )
+    # The identity lifts the reserved slot into engine_dtype; the request
+    # configs keep it so a server that predates the field still matches.
+    matching_tags = identity_wire_tags(identity)
     return IPCCacheServerKey.from_token_ids(
         model_name=model_name,
         world_size=world_size,
@@ -199,7 +203,7 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
             key.identity.model_name,
             ObjectKey.WorldSizeFromKVRank(key.identity.kv_rank),
             key.identity.cache_salt,
-            tuple(key.identity.tags.items()),
+            tuple(identity_wire_tags(key.identity).items()),
         )
         for key in keys
     }

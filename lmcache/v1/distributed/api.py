@@ -16,7 +16,9 @@ import enum
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.identity import ENGINE_DTYPE_TAG as ENGINE_DTYPE_TAG
 from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
+from lmcache.v1.common.identity import identity_wire_tags as identity_wire_tags
 from lmcache.v1.common.identity import validate_identity_tags as validate_identity_tags
 from lmcache.v1.common.logging import init_logger
 
@@ -280,6 +282,7 @@ class ObjectKey:
         object_group_id: int | None = None,
         cache_salt: str | None = None,
         *,
+        engine_dtype: str | None = None,
         identity: ObjectKeyIdentity | None = None,
         extra_attributes: dict[str, object] | None = None,
         tags: Mapping[str, str] | None = None,
@@ -296,6 +299,7 @@ class ObjectKey:
             kv_rank: Packed KV rank; required without ``identity``.
             object_group_id: Object group; defaults to 0 without an identity.
             cache_salt: Isolation salt; defaults to empty without an identity.
+            engine_dtype: Engine KV dtype signature; defaults to empty.
             identity: Immutable identity providing fields not supplied explicitly.
             extra_attributes: Request-scoped metadata exposed to L2 adapters,
                 shallow-copied so the key can be enriched independently.
@@ -314,6 +318,7 @@ class ObjectKey:
                 kv_rank=kv_rank,
                 object_group_id=object_group_id if object_group_id is not None else 0,
                 cache_salt=cache_salt if cache_salt is not None else "",
+                engine_dtype=engine_dtype if engine_dtype is not None else "",
                 tags=tags if tags is not None else {},
             )
         elif (
@@ -322,6 +327,7 @@ class ObjectKey:
             or kv_rank is not None
             or object_group_id is not None
             or cache_salt is not None
+            or engine_dtype is not None
             or tags is not None
         ):
             identity = replace(
@@ -341,6 +347,9 @@ class ObjectKey:
                 cache_salt=cache_salt
                 if cache_salt is not None
                 else identity.cache_salt,
+                engine_dtype=engine_dtype
+                if engine_dtype is not None
+                else identity.engine_dtype,
                 tags=tags if tags is not None else identity.tags,
             )
         object.__setattr__(self, "identity", identity)
@@ -399,6 +408,11 @@ class ObjectKey:
         return self.identity.cache_salt
 
     @property
+    def engine_dtype(self) -> str:
+        """Read the engine KV dtype signature from the identity."""
+        return self.identity.engine_dtype
+
+    @property
     def kv_rank(self) -> int:
         """Read kv_rank from the identity."""
         return self.identity.kv_rank
@@ -409,14 +423,20 @@ class ObjectKey:
         return self.identity.object_group_id
 
     def to_encoded_object_key(self) -> "EncodedObjectKey":
-        """Return the JSON-safe :class:`EncodedObjectKey` projection."""
+        """Return the JSON-safe :class:`EncodedObjectKey` projection.
+
+        The dtype is repeated in the reserved ``kv_dtype`` tag so an older
+        coordinator reader, which ignores ``engine_dtype``, still tells two
+        engines with different dtypes apart during a mixed-version rollout.
+        """
         return EncodedObjectKey(
             chunk_hash_hex=self.chunk_hash.hex(),
             model_name=self.model_name,
             kv_rank=self.kv_rank,
             object_group_id=self.object_group_id,
             cache_salt=self.cache_salt,
-            tags=self.identity.tags,
+            tags=identity_wire_tags(self.identity),
+            engine_dtype=self.identity.engine_dtype,
         )
 
     @staticmethod
@@ -513,6 +533,8 @@ class EncodedObjectKey:
     cache_salt: str = ""
     tags: Mapping[str, str] = field(default_factory=dict)
     """Canonical matching tags that participate in object identity."""
+    engine_dtype: str = ""
+    """Engine KV dtype compatibility signature (defaults to empty)."""
 
     def __post_init__(self) -> None:
         validate_identity_tags(self.tags)
@@ -531,6 +553,7 @@ class EncodedObjectKey:
             kv_rank=self.kv_rank,
             object_group_id=self.object_group_id,
             cache_salt=self.cache_salt,
+            engine_dtype=self.engine_dtype,
             tags=self.tags,
         )
 
@@ -933,6 +956,7 @@ def ipc_key_to_object_keys(
                 kv_rank=kv_rank,
                 object_group_id=object_group_id,
                 cache_salt=cache_salt,
+                engine_dtype=ipc_key.engine_dtype,
                 extra_attributes=extra_attributes,
                 tags=tags,
             )

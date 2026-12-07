@@ -235,6 +235,7 @@ def _wire_key(key: ObjectKey) -> dict:
         "kv_rank": encoded.kv_rank,
         "object_group_id": encoded.object_group_id,
         "cache_salt": encoded.cache_salt,
+        "engine_dtype": encoded.engine_dtype,
         "tags": dict(encoded.tags),
     }
 
@@ -425,6 +426,7 @@ def test_list_pins_shows_pinned_keys_with_counts():
                     "kv_rank": k.kv_rank,
                     "object_group_id": 0,
                     "cache_salt": "alice",
+                    "engine_dtype": "",
                     "tags": {},
                 },
                 "pin_count": 2,

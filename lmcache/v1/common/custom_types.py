@@ -102,10 +102,16 @@ class IPCCacheServerKey:
     # instead of token_bytes. Defaulted, so payloads without it decode to b"".
     chunk_hashes: bytes = b""
 
+    # The engine's declared KV dtype compatibility signature. Part of cache
+    # identity; empty when the engine did not report one. Kept after
+    # chunk_hashes so existing positional callers keep their old meaning.
+    engine_dtype: str = ""
+
     # Duplicated from ObjectKey — cannot import ObjectKey here due to
     # circular dependency (api.py imports IPCCacheServerKey).
     _SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
     _SALT_MAX_LEN = 128
+    _DTYPE_MAX_LEN = 256
 
     def __post_init__(self) -> None:
         if len(self.token_bytes) % TOKEN_STRIDE:
@@ -130,6 +136,16 @@ class IPCCacheServerKey:
                 f"cache_salt exceeds max length {self._SALT_MAX_LEN} "
                 f"(got {len(self.cache_salt)})"
             )
+        bad = self._SALT_FORBIDDEN_CHARS & set(self.engine_dtype)
+        if bad:
+            raise ValueError(
+                f"engine_dtype must not contain {bad!r} (got {self.engine_dtype!r})"
+            )
+        if len(self.engine_dtype) > self._DTYPE_MAX_LEN:
+            raise ValueError(
+                f"engine_dtype exceeds max length {self._DTYPE_MAX_LEN} "
+                f"(got {len(self.engine_dtype)})"
+            )
 
     @classmethod
     def from_token_ids(
@@ -142,6 +158,7 @@ class IPCCacheServerKey:
         end: int = 0,
         request_id: str = "",
         cache_salt: str = "",
+        engine_dtype: str = "",
         request_configs: dict[str, Any] | None = None,
     ) -> "IPCCacheServerKey":
         """Create a key from unpacked token ids.
@@ -158,6 +175,7 @@ class IPCCacheServerKey:
             end: End token index of the key's range (exclusive).
             request_id: Request the key belongs to.
             cache_salt: Per-user isolation salt.
+            engine_dtype: Engine KV dtype compatibility signature.
             request_configs: Optional LMCache request configs.
 
         Returns:
@@ -172,6 +190,7 @@ class IPCCacheServerKey:
             end=end,
             request_id=request_id,
             cache_salt=cache_salt,
+            engine_dtype=engine_dtype,
             request_configs=request_configs,
         )
 
@@ -186,6 +205,7 @@ class IPCCacheServerKey:
         end: int = 0,
         request_id: str = "",
         cache_salt: str = "",
+        engine_dtype: str = "",
         request_configs: dict[str, Any] | None = None,
     ) -> "IPCCacheServerKey":
         """Create a key from client-computed chunk hashes.
@@ -201,6 +221,7 @@ class IPCCacheServerKey:
             end: End token index of the key's range (exclusive).
             request_id: Request the key belongs to.
             cache_salt: Per-user isolation salt.
+            engine_dtype: Engine KV dtype compatibility signature.
             request_configs: Optional LMCache request configs.
 
         Returns:
@@ -215,6 +236,7 @@ class IPCCacheServerKey:
             end=end,
             request_id=request_id,
             cache_salt=cache_salt,
+            engine_dtype=engine_dtype,
             request_configs=request_configs,
             chunk_hashes=b"".join(chunk_hashes),
         )
@@ -274,6 +296,7 @@ class IPCCacheServerKey:
             end=self.end,
             request_id=self.request_id,
             cache_salt=self.cache_salt,
+            engine_dtype=self.engine_dtype,
             request_configs=self.request_configs,
             chunk_hashes=self.chunk_hashes,
         )
