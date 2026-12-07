@@ -137,7 +137,7 @@ func HTTPPostJSON(ctx context.Context, url string, body, out any) error {
 // elapses. Tighter than HTTPGetJSON because it tolerates transient
 // connection-refused / status-503 noise during pod startup: the LMCache
 // HTTP frontend is reachable on the readiness-probed port (TCP-readiness
-// just confirms the ZMQ socket is bound), and the FastAPI app may not
+// just confirms the gRPC port is bound), and the FastAPI app may not
 // have finished initializing yet. The poll absorbs that race so the
 // caller's assertion runs against a fully-ready server.
 func WaitHTTP200(ctx context.Context, url string, timeout time.Duration) error {
