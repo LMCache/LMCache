@@ -70,10 +70,10 @@ class FakeFuture:
         return self.result_value
 
 
-class FakeMessageQueueClient:
-    """Minimal message queue client double for health checks."""
+class FakeRequestClient:
+    """Minimal request client double for health checks."""
 
-    instances: list["FakeMessageQueueClient"] = []
+    instances: list["FakeRequestClient"] = []
     future = FakeFuture(True)
 
     def __init__(
@@ -102,9 +102,9 @@ class FakeRequestClientFactory:
     @staticmethod
     def create(
         server_url: str, *, context: object, api_key: str | None = None
-    ) -> FakeMessageQueueClient:
+    ) -> FakeRequestClient:
         """Return a recording client for the endpoint, context and credential."""
-        return FakeMessageQueueClient(server_url, context, api_key)
+        return FakeRequestClient(server_url, context, api_key)
 
 
 def fake_module(name: str, attrs: dict[str, object]) -> ModuleType:
@@ -227,7 +227,7 @@ def test_enabled_autostart_rejects_invalid_transport_url(server_url: str) -> Non
         maybe_start_mp_server_from_url(
             extra_config={"lmcache.mp.autostart": True},
             server_url=server_url,
-            zmq_context=MagicMock(),
+            zmq_context=None,
         )
 
 
@@ -253,7 +253,7 @@ def test_grpc_url_starts_a_grpc_server(monkeypatch, scheme: str) -> None:
             "lmcache.mp.autostart.server_args": "--grpc-server-mode aio",
         },
         server_url=f"{scheme}://127.0.0.1:6555",
-        zmq_context=MagicMock(),
+        zmq_context=None,
     )
 
     assert configs[0].command()[3:] == [
@@ -364,14 +364,14 @@ def test_ipv6_autostart_fails_before_probe_or_spawn(
             operation(
                 extra_config={"lmcache.mp.autostart": enabled},
                 server_url=server_url,
-                zmq_context=MagicMock(),
+                zmq_context=None,
             )
     else:
         assert (
             operation(
                 extra_config={"lmcache.mp.autostart": enabled},
                 server_url=server_url,
-                zmq_context=MagicMock(),
+                zmq_context=None,
             )
             is None
         )
@@ -522,7 +522,7 @@ def test_wait_for_mp_server_from_url_waits_when_enabled(monkeypatch) -> None:
     wait_for_mp_server_from_url(
         extra_config={"lmcache.mp.autostart": True},
         server_url="tcp://localhost:5555",
-        zmq_context=MagicMock(),
+        zmq_context=None,
     )
 
     assert len(instances) == 1
@@ -537,7 +537,7 @@ def test_maybe_start_mp_server_from_url_ignores_invalid_url_when_disabled() -> N
     launcher = maybe_start_mp_server_from_url(
         extra_config={"lmcache.mp.autostart": False},
         server_url="not a valid url",
-        zmq_context=MagicMock(),
+        zmq_context=None,
     )
 
     assert launcher is None
@@ -547,7 +547,7 @@ def test_wait_for_mp_server_from_url_ignores_invalid_url_when_disabled() -> None
     wait_for_mp_server_from_url(
         extra_config={"lmcache.mp.autostart": False},
         server_url="not a valid url",
-        zmq_context=MagicMock(),
+        zmq_context=None,
     )
 
 
@@ -574,12 +574,11 @@ def test_maybe_start_mp_server_from_url_parses_local_server_url(monkeypatch) -> 
             return None
 
     monkeypatch.setattr(launcher_mod, "MPServerLauncher", FakeLauncher)
-    zmq_context = MagicMock()
 
     launcher = maybe_start_mp_server_from_url(
         extra_config={"lmcache.mp.autostart": True},
         server_url="tcp://localhost:5555",
-        zmq_context=zmq_context,
+        zmq_context=None,
     )
 
     assert launcher is instances[0]
@@ -617,12 +616,11 @@ def test_maybe_start_mp_server_from_url_prefers_resolved_endpoint(
         "lmcache.mp.host": "192.0.2.1",
         "lmcache.mp.port": "ignored invalid port",
     }
-    zmq_context = MagicMock()
 
     launcher = maybe_start_mp_server_from_url(
         extra_config=extra_config,
         server_url="tcp://127.0.0.1:6000",
-        zmq_context=zmq_context,
+        zmq_context=None,
     )
 
     assert launcher is instances[0]
@@ -635,7 +633,7 @@ def test_maybe_start_mp_server_from_url_rejects_missing_port_when_enabled() -> N
         maybe_start_mp_server_from_url(
             extra_config={"lmcache.mp.autostart": True},
             server_url="tcp://localhost",
-            zmq_context=MagicMock(),
+            zmq_context=None,
         )
 
 
@@ -653,7 +651,7 @@ def test_launcher_skips_start_when_server_already_healthy(monkeypatch) -> None:
         server_port=5555,
     )
 
-    MPServerLauncher(config).start("tcp://localhost:5555", MagicMock())
+    MPServerLauncher(config).start("tcp://localhost:5555", None)
 
     popen_mock.assert_not_called()
 
@@ -676,7 +674,7 @@ def test_launcher_without_server_package_fails_before_spawning(monkeypatch) -> N
     )
 
     with pytest.raises(RuntimeError, match="full lmcache distribution"):
-        MPServerLauncher(config).start("grpc://localhost:5555", MagicMock())
+        MPServerLauncher(config).start("grpc://localhost:5555", None)
 
     popen_mock.assert_not_called()
 
@@ -703,7 +701,7 @@ def test_launcher_starts_command_and_waits_until_healthy(
         transport=transport,
     )
 
-    MPServerLauncher(config).start(f"{scheme}://localhost:5555", MagicMock())
+    MPServerLauncher(config).start(f"{scheme}://localhost:5555", None)
 
     popen_mock.assert_called_once()
     command = popen_mock.call_args.args[0]
@@ -746,7 +744,7 @@ def test_launcher_timeout_terminates_process(monkeypatch) -> None:
     )
 
     with pytest.raises(ConnectionError, match="did not become healthy"):
-        MPServerLauncher(config).start("tcp://localhost:5555", MagicMock())
+        MPServerLauncher(config).start("tcp://localhost:5555", None)
 
     assert process.terminate_called
     assert not process.kill_called
@@ -769,12 +767,12 @@ def test_launcher_early_exit_raises_connection_error(monkeypatch) -> None:
     )
 
     with pytest.raises(ConnectionError, match="exited before becoming healthy"):
-        MPServerLauncher(config).start("tcp://localhost:5555", MagicMock())
+        MPServerLauncher(config).start("tcp://localhost:5555", None)
 
 
 def test_health_probe_sends_ping_and_closes_client(monkeypatch) -> None:
-    FakeMessageQueueClient.instances = []
-    FakeMessageQueueClient.future = FakeFuture(True)
+    FakeRequestClient.instances = []
+    FakeRequestClient.future = FakeFuture(True)
     patch_mp_health_modules(monkeypatch)
     zmq_context = MagicMock()
 
@@ -784,12 +782,12 @@ def test_health_probe_sends_ping_and_closes_client(monkeypatch) -> None:
         timeout=0.25,
     )
 
-    client = FakeMessageQueueClient.instances[0]
+    client = FakeRequestClient.instances[0]
     assert client.server_url == "tcp://localhost:5555"
     assert client.context is zmq_context
     assert client.closed
     assert client.requests == [None]
-    assert FakeMessageQueueClient.future.timeout == 0.25
+    assert FakeRequestClient.future.timeout == 0.25
 
 
 def test_health_probe_presents_the_configured_api_key(monkeypatch) -> None:
@@ -799,30 +797,30 @@ def test_health_probe_presents_the_configured_api_key(monkeypatch) -> None:
     which is the failure this covers: the key arrives through
     ``lmcache.mp.api_key_file`` and never through the environment.
     """
-    FakeMessageQueueClient.instances = []
-    FakeMessageQueueClient.future = FakeFuture(True)
+    FakeRequestClient.instances = []
+    FakeRequestClient.future = FakeFuture(True)
     patch_mp_health_modules(monkeypatch)
 
     assert launcher_mod.is_mp_server_healthy(
         "tcp://localhost:5555",
-        MagicMock(),
+        None,
         timeout=0.25,
         api_key="server-side-key",
     )
 
-    assert FakeMessageQueueClient.instances[0].api_key == "server-side-key"
+    assert FakeRequestClient.instances[0].api_key == "server-side-key"
 
 
 def test_health_probe_returns_false_on_ping_timeout(monkeypatch) -> None:
-    FakeMessageQueueClient.instances = []
-    FakeMessageQueueClient.future = FakeFuture(error=TimeoutError())
+    FakeRequestClient.instances = []
+    FakeRequestClient.future = FakeFuture(error=TimeoutError())
     patch_mp_health_modules(monkeypatch)
 
     assert not launcher_mod.is_mp_server_healthy(
         "tcp://localhost:5555",
-        MagicMock(),
+        None,
     )
-    assert FakeMessageQueueClient.instances[0].closed
+    assert FakeRequestClient.instances[0].closed
 
 
 def test_shutdown_kills_process_after_terminate_timeout(monkeypatch) -> None:
@@ -852,7 +850,7 @@ def test_shutdown_kills_process_after_terminate_timeout(monkeypatch) -> None:
     )
     launcher = MPServerLauncher(config)
 
-    launcher.start("tcp://localhost:5555", MagicMock())
+    launcher.start("tcp://localhost:5555", None)
     launcher.shutdown()
 
     assert process.terminate_called
