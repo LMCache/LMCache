@@ -53,7 +53,7 @@ def bench(
     )
     client = ServerBenchClient(
         BenchConfig(
-            rpc_url="ipc:///tmp/bench-binding-test",
+            rpc_url="grpc+unix:///tmp/bench-binding-test",
             http_url="",
             mode="cpu",
             transfer_mode="lmcache_driven",

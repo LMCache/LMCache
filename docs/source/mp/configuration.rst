@@ -69,9 +69,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Description
    * - ``--transport``
      - ``grpc``
-     - Request transport exposed by the server. Choices: ``grpc`` or ``zmq``.
-       ``zmq`` is deprecated and will be removed in a future release; see
-       :ref:`mp-migrating-from-zmq`.
+     - Request transport exposed by the server. See
+       :doc:`request_transport`.
    * - ``--instance-id``
      - *(unset, default UUID v4)*
      - Stable identity of this MP server. Used as the coordinator
@@ -202,7 +201,7 @@ Source: ``lmcache/v1/multiprocess/config.py``
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
-       and reconnects. The scheduler receives pushes over ZMQ or gRPC and republishes
+       and reconnects. The scheduler receives pushes over gRPC and republishes
        them as KV events. ``0`` disables the channel. The channel requires
        the observability event bus, which ``--disable-observability`` turns
        off. When vLLM KV events are enabled, its scheduler subscribes to every
@@ -950,10 +949,8 @@ vLLM Client Configuration
 --------------------------
 
 On the vLLM side, specify the LMCache server host and port via the
-``kv_connector_extra_config`` parameter. The URL scheme selects the request
-transport: use ``grpc://`` for gRPC (the default) or ``tcp://`` for ZMQ,
-matching the server's ``--transport`` setting. A bare host is accepted and
-normalized to ``grpc://``; ``tcp://`` keeps working until ZMQ is removed:
+``kv_connector_extra_config`` parameter. Use a gRPC listener with a bare host
+or ``grpc://``:
 
 .. code-block:: bash
 
@@ -1154,9 +1151,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.host``
      - ``grpc://localhost``
      - Single-server deployment: request transport and host of the LMCache MP
-       server. Use ``grpc://`` for gRPC (default) or ``tcp://`` for ZMQ. A
-       bare ``localhost`` / ``127.0.0.1`` is normalized to ``grpc://`` by the
-       connector. Ignored when ``lmcache.mp.server_urls`` is set.
+       server. A bare ``localhost`` / ``127.0.0.1`` is normalized to
+       ``grpc://`` by the connector, and ``tcp://`` is accepted as an alias for
+       ``grpc://``. Ignored when ``lmcache.mp.server_urls`` is set.
    * - ``lmcache.mp.port``
      - ``5555``
      - Single-server deployment: port of the LMCache MP server. Must
@@ -1209,11 +1206,7 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - Whether vLLM worker 0 should start a local ``lmcache server`` process
        before workers connect to it. Other local workers wait for the server to
        become reachable. Only ``localhost`` and ``127.0.0.1`` are supported.
-       The URL scheme picks the server transport: ``grpc://`` or a host
-       without a scheme starts a gRPC server, and ``tcp://`` starts a
-       deprecated ZMQ server.
-       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup
-       for either transport.
+       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup.
        Auto-start supports exactly one server endpoint; configuring
        multiple ``lmcache.mp.server_urls`` raises ``ValueError`` during
        connector initialization.
@@ -1470,24 +1463,18 @@ context, layout or liveness state changes, the server validates:
   including whether a profile is present;
 * no model/world change for an existing instance when a profile is involved.
 
-A rejection raises ``MPRequestError`` with the server's reason. Its code is
-``INVALID_ARGUMENT`` on gRPC and ``invalid_argument`` on ZMQ; ZMQ details also
-include the operation name. Transport failures keep their existing behavior:
-gRPC raises ``MPServerUnavailableError``, while a ZMQ wait can expire with
-``LMCacheTimeoutError``.
+A rejection raises ``MPRequestError`` with ``INVALID_ARGUMENT`` and the
+server's reason. A transport disconnect raises ``MPServerUnavailableError``,
+and a caller wait timeout raises ``LMCacheTimeoutError``.
 
 With ``None``, gRPC's optional request field is absent and the response is
-empty, preserving both byte strings. ZMQ registration always includes one
-additional payload frame, so behavior is identical but request bytes are not.
-Its ``None`` success reply still contains no payload frame. QStore's request
-and response bytes are unchanged.
+empty, preserving both byte strings. QStore's request and response bytes are
+unchanged.
 
-* An older gRPC worker can register with a newer server: absence means ``None``.
-* A newer gRPC worker can register with an older server, but its returned
+* Over gRPC, an older worker can register with a newer server: absence means
+  ``None``.
+* Over gRPC, a newer worker can register with an older server, but its returned
   profile is absent. A future profile sender must compare the returned value.
-* An older ZMQ worker receives an explicit payload-count rejection from a
-  newer server. A newer worker calling an older server times out because that
-  server cannot answer the longer request. Upgrade ZMQ deployments together.
 
 There is no handshake or fallback. Profiles live until unregister, reap or
 shutdown. STORE bindings, the first integration sending and checking a
