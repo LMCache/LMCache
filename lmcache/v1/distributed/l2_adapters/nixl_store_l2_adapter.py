@@ -519,7 +519,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
-        self._inflight_stores: set[ObjectKey] = set()
+        self._inflight_stores: dict[ObjectKey, asyncio.Future[None]] = {}
 
         # Task ID management
         self._next_task_id: L2TaskId = 0
@@ -795,10 +795,12 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         or transfer failure, all allocated storage slots are freed and the
         task is marked as failed.
 
-        A key is added to ``_inflight_stores`` once it has been allocated
-        storage slots, and removed again when the task commits or fails. Keys
-        that are already stored or still in flight are skipped, so overlapping
-        store tasks for the same key do not allocate a second copy.
+        Before allocating slots, the task waits for any other task that is
+        still storing one of its keys. A key is added to ``_inflight_stores``
+        once it has been allocated storage slots, and removed when the task
+        commits or fails, which wakes the waiters. A waiter skips keys that
+        are now stored and stores the rest itself, so it never reports success
+        for a key that was not stored.
 
         Args:
             keys: Keys identifying each object to store.
@@ -809,6 +811,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         """
         success = True
         try:
+            await self._wait_for_inflight_stores(keys)
             # Get memory page indices and storage slot indices
             mem_indices_flat = []
             storage_indices_flat = []
@@ -834,7 +837,9 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                 storage_indices_flat.extend(storage_indices)
 
                 with self._lock:
-                    self._inflight_stores.add(key)
+                    self._inflight_stores[key] = (
+                        asyncio.get_running_loop().create_future()
+                    )
                 stored_keys.append(key)
                 storage_objs.append(
                     NixlStoreObj(
@@ -867,8 +872,8 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             with self._lock:
                 for key, storage_obj in zip(stored_keys, storage_objs, strict=False):
                     self._memory_objects[key] = storage_obj
-                    self._inflight_stores.discard(key)
                     storage_obj.decrease_pin_count()
+            self._finish_inflight_stores(stored_keys)
             if stored_keys:
                 stored_sizes = [obj.size for obj in storage_objs]
                 self._notify_keys_stored(stored_keys, stored_sizes)
@@ -882,9 +887,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             # Free storage indices after preparation or transfer failures.
             self.nixl_agent.pool.batched_free(storage_indices_flat)
 
-            with self._lock:
-                for key in stored_keys:
-                    self._inflight_stores.discard(key)
+            self._finish_inflight_stores(stored_keys)
 
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
@@ -892,6 +895,27 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             )
 
         self._signal_store_event()
+
+    async def _wait_for_inflight_stores(self, keys: list[ObjectKey]) -> None:
+        """Wait until no key in ``keys`` is being stored by another task."""
+        while True:
+            with self._lock:
+                pending = {
+                    self._inflight_stores[key]
+                    for key in keys
+                    if key in self._inflight_stores
+                }
+            if not pending:
+                return
+            await asyncio.wait(pending)
+
+    def _finish_inflight_stores(self, keys: list[ObjectKey]) -> None:
+        """Remove ``keys`` from the in-flight set and wake their waiters."""
+        with self._lock:
+            for key in keys:
+                waiter = self._inflight_stores.pop(key, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(None)
 
     def _signal_lookup_event(self) -> None:
         """Signal the lookup event fd to notify completion."""
