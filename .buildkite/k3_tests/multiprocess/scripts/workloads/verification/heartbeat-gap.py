@@ -126,18 +126,28 @@ def main() -> None:
         os.kill(vllm_pid, 0)
         if "entering degraded mode" in engine_log.read_text(errors="replace"):
             raise RuntimeError("vLLM entered degraded mode during the fast restart")
-        after = _status(port)
+        remaining = recovery_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            after = _status(port, timeout=min(remaining, 1))
+        except (urllib.error.URLError, TimeoutError):
+            time.sleep(min(0.2, max(0, recovery_deadline - time.monotonic())))
+            continue
+        observed_at = time.monotonic()
+        if observed_at >= recovery_deadline:
+            break
         if workers <= after["cache_context_meta"].keys():
             (directory / "status-after-recovery.json").write_text(
                 json.dumps(after, indent=2)
             )
             print(
                 f"Original vLLM worker re-registered after "
-                f"{time.monotonic() - ready_at:.2f}s: {sorted(workers)}",
+                f"{observed_at - ready_at:.2f}s: {sorted(workers)}",
                 flush=True,
             )
             return
-        time.sleep(0.5)
+        time.sleep(min(0.5, recovery_deadline - observed_at))
     raise RuntimeError(f"Original vLLM worker did not re-register: {sorted(workers)}")
 
 
