@@ -214,12 +214,13 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._replay_notifications: dict[
             object, list[Callable[[L2AdapterListener], None]]
         ] = {}
+        self._live_notifications: list[Callable[[], None]] | None = None
         self._drain_args: tuple[Any, ...] = ()
         if callable(getattr(type(native_client), "inventory", None)):
             self._max_capacity_bytes, keys, sizes = native_client.inventory()
             deltas = self._remember_native_store_batch(keys, sizes)
             self._record_stored_bytes(keys, deltas)
-            # Native store and delete callbacks dispatch while draining under this lock.
+            # Keep inventory changes and replay updates atomic during a drain.
             self._notification_lock = threading.RLock()
             self._prepare_request = lambda keys, objects=None: (keys, objects, None)
             self._drain_args = (
@@ -464,16 +465,22 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         if not self._drain_args:
             return super()._notify_listeners(notify)
 
+        def deliver() -> None:
+            for listener in listeners:
+                try:
+                    notify(listener)
+                except Exception:
+                    logger.exception("Live connector notification failed")
+
         with self._notification_lock:
             listeners = tuple(self._listeners)
             for pending in self._replay_notifications.values():
                 pending.append(notify)
+            if self._live_notifications is not None:
+                self._live_notifications.append(deliver)
+                return
 
-        for listener in listeners:
-            try:
-                notify(listener)
-            except Exception:
-                logger.exception("Live connector notification failed")
+        deliver()
 
     def report_status(self) -> dict[str, Any]:
         """Return a status dict for this native-connector L2 adapter.
@@ -582,12 +589,20 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             if not events:
                 continue
 
+            live_notifications: list[Callable[[], None]] = []
             try:
                 with self._notification_lock:
-                    completions = self._client.drain_completions(*self._drain_args)
+                    self._live_notifications = live_notifications
+                    try:
+                        completions = self._client.drain_completions(*self._drain_args)
+                    finally:
+                        self._live_notifications = None
             except Exception:
                 logger.exception("drain_completions failed")
                 continue
+            finally:
+                for deliver in live_notifications:
+                    deliver()
 
             if not completions:
                 continue
