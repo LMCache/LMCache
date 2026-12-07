@@ -7,6 +7,7 @@ This document describes the current test layout under `tests/` and the baseline 
 Top-level test areas:
 
 - `tests/cli/`: tests for CLI commands and user-facing CLI behavior.
+- `tests/integration/`: engine integration tests, one directory per engine, next to the production code in `lmcache/integration/<engine>/`. Tests whose main subject is another LMCache package stay with that package.
 - `tests/lmcache_frontend/`: frontend integration tests.
 - `tests/lmcache_native/`: tests for the `lmcache.lmcache_native` Python bindings. C++-only tests are in `tests/native/`.
 - `tests/native/`: native C++ tests that build without the Python extension; `tests/native/storage_backends/hf3fs/run_tests.py` runs the HF3FS connector against an SDK double.
