@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Collection
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 # Third Party
 import torch
@@ -25,6 +25,13 @@ from lmcache.v1.platform import torch_ops
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
+
+
+class IPCMapping(Protocol):
+    """A temporary reference to a process-local IPC memory mapping."""
+
+    def close(self) -> None:
+        """Release this reference after the storage importer has finished."""
 
 
 class DeviceOps:
@@ -166,6 +173,25 @@ class DeviceOps:
         return torch_ops.pinned_registration_span(size)
 
     # ── Ops: KV transfer ─────────────────────────────────────────────
+
+    def preopen_ipc_mapping(
+        self, device_index: int, handle: bytes
+    ) -> IPCMapping | None:
+        """Optionally open a mapping for reuse by the storage importer.
+
+        Args:
+            device_index: Receiver-local device ordinal.
+            handle: Opaque memory handle in the backend's byte format.
+
+        Returns:
+            A temporary reference the wrapper must close after storage import,
+            including on failure. The default returns ``None`` and lets the
+            storage importer open the mapping itself.
+
+        Raises:
+            RuntimeError: If an enabled backend cannot open the mapping.
+        """
+        return None
 
     def tensor_from_ptr(
         self,
