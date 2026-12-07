@@ -33,12 +33,12 @@ from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 
 
 @pytest.mark.parametrize("owner_count", [1, 2])
-@pytest.mark.parametrize("failure", ["none", "copy"])
+@pytest.mark.parametrize("failure", ["none", "copy", "owner_reset_after_reserve"])
 @pytest.mark.parametrize("unfull", [False, True])
 def test_store_owner_callback_round_trip(
     monkeypatch: pytest.MonkeyPatch,
     owner_count: int,
-    failure: Literal["none", "copy"],
+    failure: Literal["none", "copy", "owner_reset_after_reserve"],
     unfull: bool,
 ) -> None:
     """Real reservations survive serialization and finish only after dispatch.
@@ -122,6 +122,8 @@ def test_store_owner_callback_round_trip(
         copied.extend(args[1])
         if failure == "copy" and len(copied) == 2:
             raise RuntimeError("device copy failed")
+        if failure == "owner_reset_after_reserve" and len(copied) == 2:
+            copied[0].reset_l1_manager()
 
     monkeypatch.setattr(
         transfer,
@@ -174,7 +176,7 @@ def test_store_owner_callback_round_trip(
             [[1], [2]],
             b"producer",
         )
-        assert succeeded is (failure == "none")
+        assert succeeded is (failure != "copy")
         assert len(copied) == 2
         end_event = ctx.event_bus.publish_on_stream.call_args.args[1]
         assert end_event.event_type == EventType.MP_STORE_END
@@ -211,7 +213,7 @@ def test_store_owner_callback_round_trip(
             assert manager.report_status()["staging_object_count"] == 0
             found = manager.reserve_read(keys)
             expected = (
-                [] if failure != "none" else keys if owner_count == 1 else [keys[index]]
+                [] if not succeeded else keys if owner_count == 1 else [keys[index]]
             )
             assert [
                 key for key, (err, _) in found.items() if err == L1Error.SUCCESS
