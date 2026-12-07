@@ -51,7 +51,6 @@ lmcache_rust_supported() {
         '
 }
 
-lmcache_rust_path=$PATH
 if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && ! lmcache_rust_supported; then
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
@@ -82,14 +81,17 @@ if ! lmcache_rust_supported; then
         return 1
     fi
 fi
-# Verify the bare command that setuptools-rust will run before exporting PATH.
+lmcache_rust_path=$PATH
+# Check bare rustc and the selected Cargo under the same candidate PATH.
 lmcache_rust_probe_matches() {
     PATH="${2-$lmcache_rust_path}" sh -c '
         resolved=$(command -v rustc) &&
             [ "$resolved" -ef "$1" ] &&
+            cargo_version=$("$3" --version 2>/dev/null) &&
+            [ "$cargo_version" = "$4" ] &&
             version=$(rustc --version) &&
             [ "$version" = "$2" ]
-    ' sh "$1" "$lmcache_rustc_version"
+    ' sh "$1" "$lmcache_rustc_version" "$lmcache_cargo" "$lmcache_cargo_version"
 }
 
 if ! lmcache_rust_probe_matches "$lmcache_rustc"; then
@@ -127,7 +129,7 @@ SH
         if ! lmcache_rust_probe_matches "$lmcache_rust_probe"; then
             rm -f "$lmcache_rust_probe"
             rmdir "$lmcache_rust_shim_dir"
-            echo "Could not run the checked Rust compiler through a shim in $PWD/build" >&2
+            echo "Could not verify the checked Cargo and rustc with a shim in $PWD/build" >&2
             return 1
         fi
         lmcache_rustc="$lmcache_rust_probe"
