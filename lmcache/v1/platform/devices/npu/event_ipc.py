@@ -69,10 +69,7 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
                 environment variable or 128.
         """
         if exported_event_ring_size is None:
-            raw = os.environ.get(self._RING_SIZE_ENV)
-            exported_event_ring_size = (
-                int(raw) if raw is not None else self._DEFAULT_RING_SIZE
-            )
+            exported_event_ring_size = self._ring_size_from_env()
         super().__init__(
             event_module=(
                 event_module if event_module is not None else _torch_npu_module()
@@ -167,3 +164,28 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
                 "dropping reference anyway.",
                 exc_info=True,
             )
+
+    def _ring_size_from_env(self) -> int:
+        """Resolve the ring size from ``LMCACHE_NPU_EVENT_RING_SIZE``.
+
+        An unset or empty variable means "not configured"; a non-numeric
+        value must not take down backend construction, so it falls back to
+        the default with a warning. Values below 1 are still rejected by
+        the base class, giving the caller a clear config error.
+
+        Returns:
+            The configured ring size, or ``_DEFAULT_RING_SIZE``.
+        """
+        raw = os.environ.get(self._RING_SIZE_ENV)
+        if raw is None or not raw.strip():
+            return self._DEFAULT_RING_SIZE
+        try:
+            return int(raw)
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid %s=%r; using default %d.",
+                self._RING_SIZE_ENV,
+                raw,
+                self._DEFAULT_RING_SIZE,
+            )
+            return self._DEFAULT_RING_SIZE

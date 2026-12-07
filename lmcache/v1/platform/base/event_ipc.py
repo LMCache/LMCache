@@ -180,6 +180,8 @@ class DefaultEventIPCBackend(EventIPCBackend):
             active ``torch_dev`` module; injectable for testing.
         device_type: Device-type label used in error messages. Defaults to the
             active ``torch_device_type``.
+        exported_event_ring_size: Liveness-window size for exported interprocess
+            events. Defaults to ``_EXPORTED_EVENT_RING_SIZE``; must be >= 1.
     """
 
     def __init__(
@@ -197,6 +199,11 @@ class DefaultEventIPCBackend(EventIPCBackend):
             if exported_event_ring_size is not None
             else _EXPORTED_EVENT_RING_SIZE
         )
+        if self._exported_event_ring_size < 1:
+            raise ValueError(
+                "exported_event_ring_size must be >= 1, got "
+                f"{self._exported_event_ring_size}"
+            )
         self._exported_events: deque[object] = deque()
 
     def check_event_support(self, device: object) -> None:

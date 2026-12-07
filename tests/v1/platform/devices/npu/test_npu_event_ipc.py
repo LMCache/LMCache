@@ -340,3 +340,31 @@ def test_settle_failure_does_not_block_export() -> None:
 
     assert list(backend._exported_events) == [second]
     assert ("synchronize",) in first.calls
+
+
+def test_env_ring_size_ignores_empty_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty ``LMCACHE_NPU_EVENT_RING_SIZE`` counts as unset."""
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "")
+    backend = NpuEventIPCBackend(event_module=_FakeNpuModule())
+    assert backend._exported_event_ring_size == backend._DEFAULT_RING_SIZE
+
+
+def test_env_ring_size_falls_back_on_garbage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-numeric value must not take down backend construction."""
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "abc")
+    backend = NpuEventIPCBackend(event_module=_FakeNpuModule())
+    assert backend._exported_event_ring_size == backend._DEFAULT_RING_SIZE
+
+
+def test_env_ring_size_below_one_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero and negative values surface as a clear config error."""
+    for bad in ("0", "-5"):
+        monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", bad)
+        with pytest.raises(ValueError, match=">= 1"):
+            NpuEventIPCBackend(event_module=_FakeNpuModule())

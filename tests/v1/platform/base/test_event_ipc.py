@@ -290,3 +290,17 @@ def test_default_backend_eviction_calls_hook() -> None:
 
     assert evicted == events[:1]
     assert list(backend._exported_events) == events[1:]
+
+
+def test_default_backend_rejects_non_positive_ring_size() -> None:
+    """A zero ring size must fail construction, not pop an empty deque.
+
+    Regression guard for review feedback on #7130: the eviction loop would
+    previously raise IndexError on the first export when the window was 0.
+    """
+    with pytest.raises(ValueError, match=">= 1"):
+        DefaultEventIPCBackend(
+            event_module=_FakeEventModule(),
+            device_type="fake",
+            exported_event_ring_size=0,
+        )
