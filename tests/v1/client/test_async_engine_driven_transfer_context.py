@@ -85,7 +85,10 @@ class _FakeTorchDev:
         self._gather_gate = gather_gate
 
     def Stream(self) -> object:
-        return object()
+        return SimpleNamespace(device=0)
+
+    def set_device(self, device: int) -> None:
+        pass
 
     def stream(self, stream: object) -> object:
         return nullcontext(stream)
@@ -150,6 +153,56 @@ def test_submit_store_returns_pending_future_until_gather_and_commit(
     gather_gate.set()
     assert future.result(timeout=1) is True
     ctx.close()
+
+
+class _DeviceTrackingTorchDev(_FakeTorchDev):
+    """Fake accelerator whose current device is per thread and starts at 0."""
+
+    def __init__(self, gather_gate: threading.Event):
+        super().__init__(gather_gate)
+        self._local = threading.local()
+        self.devices_on_stream_entry: list[int] = []
+
+    def current_device(self) -> int:
+        return getattr(self._local, "device", 0)
+
+    def set_device(self, device: int) -> None:
+        self._local.device = device
+
+    def Stream(self) -> object:
+        return SimpleNamespace(device=self.current_device())
+
+    def stream(self, stream: object) -> object:
+        self.devices_on_stream_entry.append(self.current_device())
+        return nullcontext(stream)
+
+
+def test_commit_threads_start_on_the_copy_stream_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit thread enters the copy stream from the engine's device.
+
+    A new thread starts on device 0. If it enters the copy stream from there,
+    leaving the stream restores device 0 and creates a context on it."""
+    gather_gate = threading.Event()
+    gather_gate.set()
+    fake_torch_dev = _DeviceTrackingTorchDev(gather_gate)
+    fake_torch_dev.set_device(1)  # the engine thread lives on device 1
+    monkeypatch.setattr(async_engine_driven, "torch_dev", fake_torch_dev)
+    _install_fake_gather(monkeypatch)
+    ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
+    ctx._engine_driven_context = (
+        _FakeStoreContext(commit_impl=lambda _c: True)  # type: ignore[assignment]
+    )
+
+    future = ctx.submit_store(
+        "r1", object(), {"k": torch.zeros(1)}, [[0]], _FakeEvent(gather_gate), 1
+    )
+    assert future.result(timeout=1) is True
+    ctx.close()
+
+    assert fake_torch_dev.devices_on_stream_entry
+    assert set(fake_torch_dev.devices_on_stream_entry) == {1}
 
 
 def test_create_recorded_event_uses_local_device_event(

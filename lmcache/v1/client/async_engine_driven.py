@@ -93,6 +93,8 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
         self._commit_executor: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=self._commit_workers,
             thread_name_prefix="lmcache_engine_driven_commit",
+            initializer=torch_dev.set_device,
+            initargs=(self._copy_stream.device,),
         )
         self._inflight_lock = threading.Lock()
         self._inflight_gather_events: set[Any] = set()
