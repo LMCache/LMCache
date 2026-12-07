@@ -13,6 +13,8 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -21,6 +23,8 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
     PrefetchResult,
+    ShardReplicationDesc,
+    ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
@@ -93,7 +97,7 @@ def _make_controller() -> tuple[P2PController, MagicMock]:
 def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     """p2p_lookup_and_lock submits a "full" (gap-tolerant) prefetch that
     allows only the local DRAM L1 and no L2 adapter, with all keys in one
-    object-group row, and returns a fresh id."""
+    (object group, kv rank) row, and returns a fresh id."""
     controller, ctx = _make_controller()
     handle = MagicMock(total_requested_keys=2)
     ctx.storage_manager.submit_prefetch_task.return_value = handle
@@ -117,9 +121,9 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
 
 
-def test_lookup_and_lock_groups_keys_per_object_group():
-    """Keys of several object groups become one row per group (first-seen
-    order, request order within a row), each with that group's layout."""
+def test_lookup_and_lock_rows_in_first_seen_order() -> None:
+    """Rows keep first-seen order and request order within a row, each with
+    its object group's layout."""
     controller, ctx = _make_controller()
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         total_requested_keys=1
@@ -143,8 +147,47 @@ def test_lookup_and_lock_groups_keys_per_object_group():
     assert spec.fetching_policy == "full"
 
 
-def test_lookup_and_lock_uneven_object_groups_report_misses():
-    """Object groups with different key counts cannot form a request: the
+def test_lookup_and_lock_serves_mixed_replication_requester_rows() -> None:
+    """A TP 2 requester with group 0 stored per rank and group 1
+    TP-replicated sends 2N keys for group 0 and N for group 1; the peer
+    rebuilds the requester's three N-key rows."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
+        total_requested_keys=6
+    )
+    layouts = {0: _make_layout_desc(), 1: _make_layout_desc()}
+    requester_rows = ipc_key_to_grouped_object_keys(
+        IPCCacheServerKey.from_token_ids(
+            model_name="test_model",
+            world_size=2,
+            worker_id=None,
+            token_ids=(0,),
+            start=0,
+            end=0,
+            request_id="r",
+        ),
+        [b"c0", b"c1"],
+        [0, 1],
+        layouts,
+        AttnWindowDesc(num_chunks_in_sw=[-1, -1], world_size=2),
+        ShardReplicationDesc(group_tp_replicas=(1, 2), group_dcp_shards=(1, 1)),
+    )
+    keys = [key for row in requester_rows for key in row.keys]
+
+    controller.p2p_lookup_and_lock(keys, layouts)
+
+    ctx.storage_manager.submit_prefetch_task.assert_called_once()
+    (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
+    assert [row.keys for row in spec.key_groups] == [row.keys for row in requester_rows]
+    assert [row.layout_desc for row in spec.key_groups] == [
+        layouts[0],
+        layouts[0],
+        layouts[1],
+    ]
+
+
+def test_lookup_and_lock_uneven_rows_report_misses() -> None:
+    """Rows with different key counts cannot form a request: the
     storage manager is never asked and every key resolves to a miss."""
     controller, ctx = _make_controller()
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
@@ -155,6 +198,21 @@ def test_lookup_and_lock_uneven_object_groups_report_misses():
         _make_key(2, object_group_id=1),
     ]
     task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    ctx.storage_manager.submit_prefetch_task.assert_not_called()
+    assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
+
+
+def test_lookup_and_lock_uneven_kv_rank_rows_report_misses() -> None:
+    """Two kv ranks of one object group with different key counts cannot form
+    a request either: every key resolves to a miss."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
+    keys = [
+        ObjectKey(chunk_hash=b"c0", model_name="m", kv_rank=0, object_group_id=0),
+        ObjectKey(chunk_hash=b"c1", model_name="m", kv_rank=0, object_group_id=0),
+        ObjectKey(chunk_hash=b"c0", model_name="m", kv_rank=1, object_group_id=0),
+    ]
+    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
     assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
 
@@ -263,6 +321,64 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
         TransferChannelAddress(offset=100, size=10),
         TransferChannelAddress(offset=200, size=20),
         TransferChannelAddress(offset=-1, size=0),
+    ]
+
+
+def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
+    """Keys interleaved across kv ranks and object groups, with the same
+    chunk hash on several ranks, get their row's hits back at their own
+    request positions."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
+        total_requested_keys=1
+    )
+    layouts = {0: _make_layout_desc(), 1: _make_layout_desc()}
+
+    def key(chunk: bytes, kv_rank: int, object_group_id: int) -> ObjectKey:
+        return ObjectKey(
+            chunk_hash=chunk,
+            model_name="m",
+            kv_rank=kv_rank,
+            object_group_id=object_group_id,
+        )
+
+    keys = [
+        key(b"c0", 0, 0),  # row (0, 0), col 0
+        key(b"c0", 1, 0),  # row (0, 1), col 0
+        key(b"c0", 0, 1),  # row (1, 0), col 0
+        key(b"c1", 0, 0),  # row (0, 0), col 1
+        key(b"c1", 1, 0),  # row (0, 1), col 1
+        key(b"c1", 0, 1),  # row (1, 0), col 1
+    ]
+    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
+    assert [row.keys for row in spec.key_groups] == [
+        [keys[0], keys[3]],
+        [keys[1], keys[4]],
+        [keys[2], keys[5]],
+    ]
+
+    row_00 = Bitmap(2)
+    row_00.set(1)  # keys[3]
+    row_01 = Bitmap(2)
+    row_01.set(0)  # keys[1]
+    row_10 = Bitmap(2, 2)  # keys[2], keys[5]
+    ctx.storage_manager.query_prefetch_status.return_value = _result(
+        [row_00, row_01, row_10]
+    )
+    found = [keys[3], keys[1], keys[2], keys[5]]
+    objs = [MagicMock(shm_offset=100 * i, shm_byte_length=i) for i in (3, 1, 2, 5)]
+    ctx.storage_manager.unsafe_read.return_value = (found, objs)
+
+    addresses = controller.p2p_query_lookup_results(task_id)
+    ctx.storage_manager.unsafe_read.assert_called_once_with(found)
+    assert addresses == [
+        TransferChannelAddress(offset=-1, size=0),
+        TransferChannelAddress(offset=100, size=1),
+        TransferChannelAddress(offset=200, size=2),
+        TransferChannelAddress(offset=300, size=3),
+        TransferChannelAddress(offset=-1, size=0),
+        TransferChannelAddress(offset=500, size=5),
     ]
 
 

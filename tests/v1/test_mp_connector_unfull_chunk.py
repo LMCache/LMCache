@@ -471,6 +471,68 @@ def test_full_prompt_hit_keeps_the_sliding_window_vllm_recomputes_with(prompt: i
     assert meta.op.block_ids == [blocks[: -(-meta.op.end // GRID)]]
 
 
+@pytest.mark.parametrize("lazy_offload", [False, True])
+@pytest.mark.parametrize(
+    "stored_tokens, slot_block_id", [(0, MAMBA_BLOCKS[1]), (CHUNK, 0)]
+)
+def test_full_chunk_store_uses_detached_mamba_checkpoint(
+    lazy_offload: bool, stored_tokens: int, slot_block_id: int
+) -> None:
+    connector, _ = _connector(lookup_hit=0)
+    connector._can_store = True
+    connector._vllm_config = MagicMock(kv_transfer_config=None)
+    connector._save_unfull_chunk = False
+    connector._save_decode_cache = False
+    connector.lazy_offload = lazy_offload
+    connector._lazy_offload_manager = MagicMock()
+    pool = MagicMock(blocks={BOUNDARY_STATE_BLOCK: "boundary-state-block"})
+    connector._gpu_block_pool = pool
+    connector._boundary_state_groups = [1]
+    connector._pinned_boundary_state_blocks = {}
+    connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
+    tracker = _tracker()
+    tracker.allocated_block_ids[1][1] = slot_block_id
+    tracker.increase_num_stored_tokens(stored_tokens)
+    tracker.increase_num_scheduled_tokens(stored_tokens)
+    connector.request_trackers["req-0"] = tracker
+    scheduler_output = MagicMock(
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-0"], new_block_ids=[None], num_computed_tokens=[stored_tokens]
+        ),
+        num_scheduled_tokens={"req-0": PROMPT - stored_tokens},
+        kv_connector_block_state=SimpleNamespace(
+            boundary_state_offloads={
+                "req-0": [
+                    (1, MAMBA_BLOCKS[0], CHUNK),  # Already the right block.
+                    (1, BOUNDARY_STATE_BLOCK, 2 * CHUNK),
+                    (1, 902, TAIL_BOUNDARY),  # Outside the full-chunk store.
+                ]
+            }
+        ),
+    )
+    metadata = MagicMock()
+
+    connector._process_cached_requests(scheduler_output, metadata)
+
+    if lazy_offload:
+        metadata.add_request_metadata.assert_not_called()
+        (store,), _ = connector._lazy_offload_manager.add_store_candidate.call_args
+        pool.touch.assert_not_called()
+    else:
+        (store,), _ = metadata.add_request_metadata.call_args
+        pool.touch.assert_called_once_with(["boundary-state-block"])
+        assert tracker.store_scheduled
+        connector.update_connector_output(MagicMock(finished_sending={"req-0"}))
+        pool.free_blocks.assert_called_once_with(["boundary-state-block"])
+    assert (store.op.start, store.op.end) == (stored_tokens, 2 * CHUNK)
+    assert store.op.block_ids[0] == list(
+        range(stored_tokens // GRID, 2 * CHUNK // GRID)
+    )
+    expected = [MAMBA_BLOCKS[0], BOUNDARY_STATE_BLOCK]
+    assert store.op.block_ids[1] == expected[stored_tokens // CHUNK :]
+    assert tracker.allocated_block_ids[1][1] == slot_block_id
+
+
 def test_boundary_state_block_is_pinned_until_the_request_is_sent():
     connector, _ = _connector(lookup_hit=0)
     pool = MagicMock()

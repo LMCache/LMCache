@@ -584,3 +584,77 @@ class BaseCacheContext(ABC):
             "cache_size_per_token": self.cache_size_per_token(),
             "kernel_groups": group_reports,
         }
+
+
+class DeviceStagingCacheContext(BaseCacheContext):
+    """Base for IPC-backed device contexts with a stream-registered staging buffer.
+
+    Shared by backends (e.g. NPU, MUSA) that own ``stream_``, ``_temp_buffer``,
+    and ``_ipc_wrappers``, leaving ``BaseCacheContext`` and other backends
+    (CUDA, GCU, CPU) untouched.
+    """
+
+    _buffer_registration: BufferRegistration | None = None
+    _ipc_wrappers: tuple[object, ...] = ()
+    stream_: Any
+    _temp_buffer: Any
+
+    def register_staging_buffer(self, registration: BufferRegistration) -> None:
+        """Register the full staging buffer on the context's transfer stream.
+
+        Args:
+            registration: External registration, retained after success until
+                ``close``. Call once after construction and before transfers.
+
+        Raises:
+            RuntimeError: If registration fails; the adapter must roll back.
+        """
+        # First Party
+        from lmcache import torch_dev
+
+        with torch_dev.stream(self.stream_):
+            registration.register(self._temp_buffer.buffer)
+        self._buffer_registration = registration
+
+    def close(self) -> None:
+        """Synchronize transfers, drop any staging registration, and close IPC.
+
+        A failed registration is not deregistered. IPC owners are released
+        even when synchronization or deregistration fails. Attached DMA
+        contexts are closed first, including when this returns early.
+        """
+        # First Party
+        from lmcache import torch_dev
+
+        # Before the early return: a context can own DMA contexts with no
+        # wrappers and no staging registration. Constructor failures call
+        # close() before _initialize sets stream_ / _temp_buffer / kv_caches_.
+        self.close_dma_contexts()
+        stream = getattr(self, "stream_", None)
+        temp_buffer = getattr(self, "_temp_buffer", None)
+        wrappers = self._ipc_wrappers
+        if not wrappers and self._buffer_registration is None:
+            return
+        try:
+            synchronize = getattr(stream, "synchronize", None)
+            if callable(synchronize):
+                synchronize()
+            if (
+                self._buffer_registration is not None
+                and temp_buffer is not None
+                and stream is not None
+            ):
+                with torch_dev.stream(stream):
+                    self._buffer_registration.deregister(temp_buffer.buffer)
+                self._buffer_registration = None
+            kv_tensors = getattr(self, "kv_caches_", None)
+            if isinstance(kv_tensors, list):
+                kv_tensors.clear()
+        finally:
+            try:
+                for wrapper in wrappers:
+                    close = getattr(wrapper, "close", None)
+                    if callable(close):
+                        close()
+            finally:
+                self._ipc_wrappers = ()
