@@ -7,10 +7,15 @@ from __future__ import annotations
 # Standard
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 # First Party
 from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.device_spec import DeviceSpec
+
+if TYPE_CHECKING:
+    # Third Party
+    import torch
 
 
 def _get_spec(device: object) -> DeviceSpec:
@@ -42,6 +47,21 @@ class CompletionEvent:
     def is_complete(self) -> bool:
         """Return whether the event's preceding stream work has completed."""
         return self._spec.is_stream_event_complete(self._event)
+
+
+def create_stream(device: torch.device) -> Any:
+    """Acquire a stream through the registered DeviceSpec for the device.
+
+    Args:
+        device: Device on which the stream will execute.
+
+    Returns:
+        The backend's Torch stream object, ready to enqueue work.
+
+    Raises:
+        RuntimeError: If the device is unknown or stream creation fails.
+    """
+    return _get_spec(device).create_stream(device)
 
 
 def current_stream(device: object) -> object:

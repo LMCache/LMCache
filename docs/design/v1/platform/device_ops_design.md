@@ -59,6 +59,11 @@ The one-line base methods are intentional boilerplate: they keep the contract
 visible to type-checkers and IDEs, and `bind_native` shadows them at instance
 level when a native op exists.
 
+MP accelerator cache contexts acquire their transfer stream through
+`lmcache.v1.platform.stream.create_stream(device)`. `DeviceSpec.create_stream`
+defaults to the platform's Torch constructor. A backend can override it to
+release the GIL around native setup while returning its usual Torch stream.
+
 Wrappers that rebuild storage from a byte handle can use
 `DeviceOps.preopen_ipc_mapping(device_index, handle)` to hold a mapping until
 their backend-specific storage rebuild completes. The caller closes the

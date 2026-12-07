@@ -36,6 +36,9 @@ from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 
 if TYPE_CHECKING:
+    # Third Party
+    import torch
+
     # First Party
     from lmcache.v1.platform.base.cache_context import BaseCacheContext
     from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -171,6 +174,23 @@ class DeviceSpec:
         if self.is_lmcache_driven_available():
             return MPTransferMode.LMCACHE_DRIVEN
         return MPTransferMode.ENGINE_DRIVEN
+
+    def create_stream(self, device: torch.device) -> Any:
+        """Acquire a default-priority stream for the device.
+
+        Backends may override the Torch constructor to perform native setup,
+        including pool initialization, with the GIL released.
+
+        Args:
+            device: Device on which the stream will execute.
+
+        Returns:
+            The backend's Torch stream object.
+
+        Raises:
+            RuntimeError: If the Torch backend is inactive or cannot create a stream.
+        """
+        return self._get_torch_module().Stream(device=device)
 
     def current_stream(self, device: object) -> object:
         """Return the current stream for ``device`` on the active platform."""

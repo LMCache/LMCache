@@ -40,6 +40,7 @@ from lmcache.v1.common.utils import (
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.stream import create_stream
 
 logger = init_logger(__name__)
 
@@ -458,8 +459,7 @@ class GPUCacheContext(BaseCacheContext):
             full_sw_kv=full_sw_kv,
         )
 
-        # GPU streams
-        self.cuda_stream_ = torch_dev.Stream(device=self.device_)
+        self.cuda_stream_ = create_stream(self.device_)
 
         # Third Party
         import cupy

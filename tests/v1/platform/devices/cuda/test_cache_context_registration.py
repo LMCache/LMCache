@@ -4,7 +4,9 @@
 # Standard
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, cast
+import sys
 
 # Third Party
 import pytest
@@ -19,6 +21,43 @@ from lmcache.v1.platform.cache_context import create_cache_context
 from lmcache.v1.platform.devices.cpu.stub_cpu_device import StubCPUDevice, StubStream
 from lmcache.v1.platform.devices.cuda import cache_context as cuda_context
 import lmcache.lmcache_native as lmcache_native
+
+
+def test_cache_context_shares_the_transfer_stream_with_cupy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expose the platform's stream and wrap its native handle for CuPy."""
+
+    class _Wrapper:
+        def to_tensor(self) -> torch.Tensor:
+            return torch.zeros(2, 4, 16, 2, 8)
+
+        def close(self) -> None:
+            pass
+
+    def stream_from_cupy(ptr: int, device_index: int | None) -> StubStream:
+        stream = StubStream()
+        stream.ptr = ptr
+        return stream
+
+    expected = StubStream()
+    expected.cuda_stream = 17
+    spec = get_device_spec("cpu")
+    assert spec is not None
+    monkeypatch.setattr(spec, "create_stream", lambda _: expected, raising=False)
+    monkeypatch.setattr(cuda_context, "torch_dev", StubCPUDevice("cpu"))
+    monkeypatch.setitem(
+        sys.modules,
+        "cupy",
+        SimpleNamespace(cuda=SimpleNamespace(ExternalStream=stream_from_cupy)),
+    )
+
+    context = cuda_context.GPUCacheContext(cast(KVCache, [_Wrapper()]))
+    try:
+        assert context.stream is expected
+        assert context.cupy_stream.ptr == expected.cuda_stream
+    finally:
+        context.close()
 
 
 @pytest.fixture

@@ -38,6 +38,7 @@ from lmcache.v1.common.utils import (
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.stub_cpu_device import StubStream
+from lmcache.v1.platform.stream import create_stream
 
 if TYPE_CHECKING:
     # First Party
@@ -396,7 +397,7 @@ class GcuCacheContext(BaseCacheContext):
         )
 
         # GPU streams
-        self.cuda_stream_ = torch_dev.Stream(device=self.device_)
+        self.cuda_stream_ = create_stream(self.device_)
 
         # Observability stream: a cupy-free stub whose ptr is the real
         # gcuStream_t, so recorded events carry the correct handle.
