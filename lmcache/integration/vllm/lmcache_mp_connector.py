@@ -2357,8 +2357,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             block_state = getattr(scheduler_output, "kv_connector_block_state", None)
             offloads = getattr(block_state, "boundary_state_offloads", {})
             if offloads and self._boundary_state_groups and self._gpu_block_pool:
-                # vLLM can keep the state at a chunk's end in a detached
-                # checkpoint, leaving its request-table slot null.
+                # The offered checkpoint can replace a mid-block input
+                # state that still occupies the request-table slot.
                 for group, block_id, boundary in offloads.get(
                     request_tracker.request_id, ()
                 ):
@@ -2371,7 +2371,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                         continue
                     span = self._group_tokens_per_block[group]
                     index = (boundary - r_meta.op.start) // span - 1
-                    if r_meta.op.block_ids[group][index] == 0:
+                    if r_meta.op.block_ids[group][index] != block_id:
                         r_meta.op.block_ids[group][index] = block_id
                         used_blocks.append(block_id)
             if self.lazy_offload:

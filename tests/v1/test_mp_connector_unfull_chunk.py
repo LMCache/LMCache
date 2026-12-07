@@ -470,9 +470,11 @@ def test_full_prompt_hit_keeps_the_sliding_window_vllm_recomputes_with(prompt: i
 
 
 @pytest.mark.parametrize("lazy_offload", [False, True])
-@pytest.mark.parametrize("stored_tokens", [0, CHUNK])
+@pytest.mark.parametrize(
+    "stored_tokens, slot_block_id", [(0, MAMBA_BLOCKS[1]), (CHUNK, 0)]
+)
 def test_full_chunk_store_uses_detached_mamba_checkpoint(
-    lazy_offload: bool, stored_tokens: int
+    lazy_offload: bool, stored_tokens: int, slot_block_id: int
 ) -> None:
     connector, _ = _connector(lookup_hit=0)
     connector._can_store = True
@@ -487,7 +489,7 @@ def test_full_chunk_store_uses_detached_mamba_checkpoint(
     connector._pinned_boundary_state_blocks = {}
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     tracker = _tracker()
-    tracker.allocated_block_ids[1][1] = 0
+    tracker.allocated_block_ids[1][1] = slot_block_id
     tracker.increase_num_stored_tokens(stored_tokens)
     tracker.increase_num_scheduled_tokens(stored_tokens)
     connector.request_trackers["req-0"] = tracker
@@ -499,7 +501,7 @@ def test_full_chunk_store_uses_detached_mamba_checkpoint(
         kv_connector_block_state=SimpleNamespace(
             boundary_state_offloads={
                 "req-0": [
-                    (1, 901, CHUNK),  # Existing block-table state wins.
+                    (1, MAMBA_BLOCKS[0], CHUNK),  # Already the right block.
                     (1, BOUNDARY_STATE_BLOCK, 2 * CHUNK),
                     (1, 902, TAIL_BOUNDARY),  # Outside the full-chunk store.
                 ]
@@ -526,7 +528,7 @@ def test_full_chunk_store_uses_detached_mamba_checkpoint(
     )
     expected = [MAMBA_BLOCKS[0], BOUNDARY_STATE_BLOCK]
     assert store.op.block_ids[1] == expected[stored_tokens // CHUNK :]
-    assert tracker.allocated_block_ids[1][1] == 0
+    assert tracker.allocated_block_ids[1][1] == slot_block_id
 
 
 def test_boundary_state_block_is_pinned_until_the_request_is_sent():
