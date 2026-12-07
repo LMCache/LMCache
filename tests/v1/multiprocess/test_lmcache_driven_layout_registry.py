@@ -92,6 +92,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
     """Ranks share one effective size, which rejects conflicting re-registration."""
     # First Party
     from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.common.group_view import EngineGroupInfo
     from lmcache.v1.distributed.api import MemoryLayoutDesc
     from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
     from lmcache.v1.multiprocess.modules import (
@@ -139,6 +140,10 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         lmcache_driven_transfer_mod,
         "create_cache_context",
         fake_create_cache_context,
+    )
+    # The fake context stages nothing, so it needs no DMA contexts.
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod, "build_dma_contexts", lambda *args: None
     )
     monkeypatch.setattr(
         lmcache_driven_transfer_mod,
@@ -197,6 +202,20 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
             event_profile=None,
             chunk_size=768,
         )
+
+    with pytest.raises(ValueError, match="Invalid shard geometry"):
+        module.register_kv_cache(
+            3,
+            [],
+            "shared-model",
+            1,
+            EngineType.VLLM,
+            {},
+            [EngineGroupInfo(engine_group_id=0, tp_replicas=2)],
+            event_profile=None,
+            chunk_size=512,
+        )
+    assert module.get_and_touch_context_entry(3) is None
 
     module.unregister_kv_cache(1)
 
@@ -257,6 +276,30 @@ def test_registry_derives_group_layout_descs_when_not_given() -> None:
         attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 2]),
     )
     assert registry.find_group_layout_descs("m2", 1) == {0: layout, 1: layout}
+
+
+def test_registry_keeps_layout_tags_when_nothing_is_replicated() -> None:
+    """Dropping an unreplicated geometry must not drop the layout tags, or old
+    objects of those groups would match again."""
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    registry.register(
+        "m",
+        1,
+        _layout(),
+        chunk_size=256,
+        hash_algorithm="blake3",
+        shard_replication_desc=ShardReplicationDesc(
+            group_layout_tags=("blocked_scale_v1",)
+        ),
+    )
+
+    desc = registry.find_shard_replication_desc("m", 1)
+    assert desc.layout_tag(0) == "blocked_scale_v1"
+    assert desc.tp_replicas(0) == 1
 
 
 def test_registry_attn_desc_raises_when_unregistered() -> None:
@@ -381,3 +424,57 @@ def test_registry_rejects_shard_replication_not_matching_object_groups() -> None
             attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 2]),
             shard_replication_desc=ShardReplicationDesc(group_tp_replicas=(4,)),
         )
+
+
+@pytest.mark.parametrize(("world_size", "replicas", "shards"), [(6, 4, 2), (8, 8, 3)])
+def test_registry_requires_even_shard_geometry(
+    world_size: int, replicas: int, shards: int
+) -> None:
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    with pytest.raises(ValueError, match="Invalid shard geometry"):
+        registry.register(
+            "m",
+            world_size,
+            _layout(),
+            chunk_size=256,
+            hash_algorithm="blake3",
+            shard_replication_desc=ShardReplicationDesc((replicas,), (shards,)),
+        )
+    assert registry.find("m", world_size) is None
+
+
+def test_registry_keeps_shard_geometry_until_last_unregister() -> None:
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    layout = _layout()
+    registry.register("m", 4, layout, chunk_size=256, hash_algorithm="blake3")
+    registry.register(
+        "m",
+        4,
+        layout,
+        256,
+        "blake3",
+        shard_replication_desc=ShardReplicationDesc((1,), (1,)),
+    )
+
+    replicated = ShardReplicationDesc((4,), (2,))
+    with pytest.raises(ValueError, match="conflicts with the active shard geometry"):
+        registry.register(
+            "m", 4, _layout(), 256, "blake3", shard_replication_desc=replicated
+        )
+    assert registry.find("m", 4) is layout
+    assert registry.find_shard_replication_desc("m", 4) == ShardReplicationDesc()
+
+    registry.unregister("m", 4)
+    assert registry.find("m", 4) is layout
+    registry.unregister("m", 4)
+    assert registry.find("m", 4) is None
+    registry.register("m", 4, layout, 256, "blake3", shard_replication_desc=replicated)
+    assert registry.find_shard_replication_desc("m", 4) == replicated

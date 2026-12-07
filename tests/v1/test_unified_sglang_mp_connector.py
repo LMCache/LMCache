@@ -5,6 +5,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -44,6 +45,8 @@ def _store_connector(
     *,
     revision: str | None = None,
     client: Mock | None = None,
+    transfer: Mock | None = None,
+    heartbeat: Mock | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
@@ -61,10 +64,12 @@ def _store_connector(
     if client is None:
         client = Mock()
     client.get_chunk_size.return_value.result.return_value = 8
-    transfer = Mock()
+    if transfer is None:
+        transfer = Mock()
     transfer.submit_store.return_value.query.return_value = True
     transfer.submit_store.return_value.result.return_value = True
-    heartbeat = Mock(stop_requested=False)
+    if heartbeat is None:
+        heartbeat = Mock(stop_requested=False)
     with (
         patch.dict("sys.modules", {adapter_name: adapter_module}),
         patch(
@@ -134,6 +139,77 @@ def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
         heartbeat.start.assert_called_once_with()
 
     heartbeat.stop_and_wait.assert_called_once_with()
+
+
+def _run_staggered_registration(
+    rank: int,
+    rendezvous: str,
+    first_registered: Event,
+    first_heartbeat: Event,
+    peer_fails: bool,
+) -> None:
+    """Run real TP collectives while controlling the two registration RPCs."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    transfer = Mock()
+    heartbeat = Mock(stop_requested=False)
+
+    def register(*_args: object, **_kwargs: object) -> None:
+        if rank == 0:
+            first_registered.set()
+            return
+        assert first_registered.wait(timeout=5)
+        assert not first_heartbeat.wait(timeout=0.5), (
+            "the first rank started its heartbeat before its peer registered"
+        )
+        if peer_fails:
+            raise RuntimeError("registration rejected")
+
+    transfer.register.side_effect = register
+    if rank == 0:
+        heartbeat.start.side_effect = first_heartbeat.set
+    try:
+        if peer_fails:
+            error = "registration rejected" if rank == 1 else "another rank"
+            with pytest.raises(RuntimeError, match=error):
+                with _store_connector(
+                    rank, "tp", transfer=transfer, heartbeat=heartbeat
+                ):
+                    pytest.fail(
+                        "a connector started despite a peer registration failure"
+                    )
+            heartbeat.start.assert_not_called()
+            transfer.unregister.assert_called_once_with()
+            transfer.close.assert_called_once_with()
+        else:
+            with _store_connector(rank, "tp", transfer=transfer, heartbeat=heartbeat):
+                heartbeat.start.assert_called_once_with()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("peer_fails", [False, True])
+def test_startup_heartbeat_waits_for_tp_registration(
+    tmp_path: Path, peer_fails: bool
+) -> None:
+    """Both ranks start heartbeats together or abort if a rank cannot register."""
+    context = mp.get_context("spawn")
+    mp.spawn(
+        _run_staggered_registration,
+        args=(
+            (tmp_path / "rendezvous").as_uri(),
+            context.Event(),
+            context.Event(),
+            peer_fails,
+        ),
+        nprocs=2,
+    )
 
 
 def _run_staggered_recovery(rank: int, rendezvous: str, parallel_axis: str) -> None:
@@ -255,6 +331,8 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
     connector._model_revision = None
+    connector._active_sessions = set()
+    connector._control_futures = []
     connector.tp_size = 1
     connector.pp_size = 1
     connector.tp_group = None

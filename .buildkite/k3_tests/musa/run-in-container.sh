@@ -48,7 +48,7 @@ mkdir -p "${ARTIFACT_DIR}"
 command -v docker >/dev/null 2>&1 || fail "docker is required on the MUSA agent"
 
 for optional_variable in \
-    LMCACHE_DEVICE_BACKEND TEST_SELECTOR MUSA_CI_ZMQ_PORT MUSA_CI_HTTP_PORT; do
+    LMCACHE_DEVICE_BACKEND TEST_SELECTOR MUSA_CI_REQUEST_PORT MUSA_CI_HTTP_PORT; do
     if [[ -n "${!optional_variable:-}" ]]; then
         DOCKER_ENV_ARGS+=(-e "${optional_variable}=${!optional_variable}")
     fi

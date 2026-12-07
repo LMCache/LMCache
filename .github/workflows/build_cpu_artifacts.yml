@@ -2,9 +2,17 @@ name: Build CPU Artifacts
 
 # Build LMCache with NO_GPU_EXT=1 (common C++ extensions only).
 # Gates the CPU-only build path against regression.
+#
+# The Apple Silicon release wheel supports macOS 14.0+ on arm64 with CPython
+# 3.12. It is built against the torch version pinned in pyproject.toml.
 
 on:
     workflow_call:
+        inputs:
+            macos_only:
+                description: Skip the Linux CPU build and only build the Apple Silicon wheel.
+                type: boolean
+                default: false
     pull_request:
         types: [opened, synchronize, reopened, ready_for_review]
         branches:
@@ -38,7 +46,7 @@ permissions:
 
 jobs:
     build-cpu-artifacts:
-        if: github.event.pull_request.draft != true
+        if: inputs.macos_only != true && github.event.pull_request.draft != true
         name: Build CPU artifacts
         runs-on: ubuntu-24.04
         steps:
@@ -127,4 +135,122 @@ jobs:
               uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
               with:
                 name: release-cpu-artifacts
+                path: dist/
+
+    build-macos-cpu-artifacts:
+        if: github.event.pull_request.draft != true
+        name: Build Apple Silicon CPU wheel (CPython 3.12)
+        runs-on: macos-15
+        env:
+            MACOSX_DEPLOYMENT_TARGET: "14.0"
+        steps:
+            - name: "Harden Runner"
+              uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+              with:
+                egress-policy: audit
+
+            - name: Checkout code
+              uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+              with:
+                fetch-depth: 0
+
+            - name: Prepare artifact build
+              uses: ./.github/actions/build-artifacts
+              with:
+                python_version: "3.12"
+                pip_packages: build
+                requirements_file: requirements/build.txt
+
+            - name: Install the pinned torch and record wheel compatibility
+              run: |
+                set -euo pipefail
+                TORCH_SPEC="$(grep -oE 'torch==[0-9][0-9.]*' pyproject.toml | head -1)"
+                pip install "${TORCH_SPEC}"
+                {
+                  echo "### Apple Silicon CPU wheel"
+                  echo "- Python: CPython 3.12"
+                  echo "- PyTorch: ${TORCH_SPEC#torch==}"
+                  echo "- Minimum macOS: ${MACOSX_DEPLOYMENT_TARGET}"
+                  echo "- Architecture: arm64"
+                } >> "${GITHUB_STEP_SUMMARY}"
+
+            - name: Pin release version from tag (setuptools-scm)
+              if: startsWith(github.ref, 'refs/tags/v')
+              run: echo "SETUPTOOLS_SCM_PRETEND_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+            - name: Clean up release artifacts
+              run: rm -rf dist/
+
+            - name: Build Apple Silicon CPU-only wheel
+              run: |
+                # setup-python is a universal2 build. Override its initial
+                # platform and linker flags as well as the deployment target.
+                export ARCHFLAGS="-arch arm64"
+                export CFLAGS="${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                export LDFLAGS="${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                export LDSHARED="clang++ -bundle -undefined dynamic_lookup ${ARCHFLAGS} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+                export LDCXXSHARED="${LDSHARED}"
+                export _PYTHON_HOST_PLATFORM="macosx-${MACOSX_DEPLOYMENT_TARGET}-arm64"
+                test "$(python -c 'import sysconfig; print(sysconfig.get_platform())')" = "${_PYTHON_HOST_PLATFORM}"
+                NO_GPU_EXT=1 python -m build --wheel --no-isolation \
+                  --skip-dependency-check
+                test -z "$(git status --porcelain)"
+
+            - name: Verify Apple Silicon CPU wheel contents and platform tag
+              run: |
+                set -euo pipefail
+                wheels=(dist/lmcache-*-cp312-cp312-macosx_14_0_arm64.whl)
+                [[ "${#wheels[@]}" -eq 1 && -f "${wheels[0]}" ]]
+                contents="$(unzip -Z1 "${wheels[0]}")"
+                wheel_contents="$(mktemp -d "${RUNNER_TEMP}/lmcache-wheel.XXXXXX")"
+                unzip -q "${wheels[0]}" -d "${wheel_contents}"
+                for mod in lmcache_native lmcache_redis lmcache_fs; do
+                  if ! grep -qE "lmcache/${mod}\..*\.so" <<< "${contents}"; then
+                    echo "::error::missing common C++ extension: ${mod}"
+                    exit 1
+                  fi
+                  binaries=("${wheel_contents}/lmcache/${mod}".*.so)
+                  if [[ "$(lipo -archs "${binaries[0]}")" != "arm64" ]]; then
+                    echo "::error::${mod} is not an arm64-only binary"
+                    exit 1
+                  fi
+                  minos="$(otool -l "${binaries[0]}" | awk '/minos/ { print $2; exit }')"
+                  if [[ "${minos}" != "${MACOSX_DEPLOYMENT_TARGET}" ]]; then
+                    echo "::error::${mod} targets macOS ${minos}, expected ${MACOSX_DEPLOYMENT_TARGET}"
+                    exit 1
+                  fi
+                done
+                for mod in cuda_ops xpu_ops; do
+                  if grep -qE "lmcache/${mod}\..*\.so" <<< "${contents}"; then
+                    echo "::error::unexpected GPU extension in CPU wheel: ${mod}"
+                    exit 1
+                  fi
+                done
+
+            - name: Install the wheel and pinned torch in a fresh venv
+              working-directory: ${{ runner.temp }}
+              run: |
+                python -m venv venv-macos-cpu
+                TORCH_SPEC="$(grep -oE 'torch==[0-9][0-9.]*' "${GITHUB_WORKSPACE}/pyproject.toml" | head -1)"
+                venv-macos-cpu/bin/pip install "${TORCH_SPEC}"
+                venv-macos-cpu/bin/pip install "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
+
+            - name: Smoke-test the installed Apple Silicon CPU wheel
+              working-directory: ${{ runner.temp }}
+              run: |
+                venv-macos-cpu/bin/python -I -c "
+                import lmcache
+                assert lmcache.torch_device_type == 'cpu', lmcache.torch_device_type
+                assert lmcache.device_ops.device_type == 'cpu'
+                import lmcache.lmcache_native as native
+                assert hasattr(native, 'TransferDirection')
+                import lmcache.lmcache_redis
+                import lmcache.lmcache_fs
+                "
+                venv-macos-cpu/bin/lmcache server --help
+
+            - name: Upload Apple Silicon CPU release artifact to GHA
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              with:
+                name: release-cpu-artifacts-macos-arm64
                 path: dist/

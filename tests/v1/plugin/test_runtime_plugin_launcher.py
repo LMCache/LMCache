@@ -12,7 +12,9 @@ import tempfile
 import pytest
 
 # First Party
-from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
+from lmcache.v1.server_common.plugin.runtime_plugin_launcher import (
+    RuntimePluginLauncher,
+)
 
 
 class MockConfig:
@@ -60,7 +62,9 @@ def test_launch_plugins_location_does_not_exist():
     config = MockConfig(["/non/existent/path"])
     launcher = RuntimePluginLauncher(config, role=None, worker_count=1, worker_id=0)
 
-    with patch("lmcache.v1.plugin.runtime_plugin_launcher.logger") as mock_logger:
+    with patch(
+        "lmcache.v1.server_common.plugin.runtime_plugin_launcher.logger"
+    ) as mock_logger:
         launcher.launch_plugins()
 
         # Should log warning
@@ -71,8 +75,8 @@ def test_launch_plugins_location_does_not_exist():
     assert len(launcher.plugin_processes) == 0
 
 
-@patch("lmcache.v1.plugin.runtime_plugin_launcher.shutil.which")
-@patch("lmcache.v1.plugin.runtime_plugin_launcher.subprocess.Popen")
+@patch("lmcache.v1.server_common.plugin.runtime_plugin_launcher.shutil.which")
+@patch("lmcache.v1.server_common.plugin.runtime_plugin_launcher.subprocess.Popen")
 def test_launch_plugins_python_file(
     mock_popen, mock_which, temp_plugin_dir, config_with_location
 ):
@@ -123,7 +127,9 @@ def test_get_interpreter_python(temp_plugin_dir):
     config = MockConfig()
     launcher = RuntimePluginLauncher(config, role=None, worker_count=1, worker_id=0)
 
-    with patch("lmcache.v1.plugin.runtime_plugin_launcher.shutil.which") as mock_which:
+    with patch(
+        "lmcache.v1.server_common.plugin.runtime_plugin_launcher.shutil.which"
+    ) as mock_which:
         # Mock which to return the interpreter for shebang
         mock_which.return_value = "/usr/bin/python3"
         interpreter = launcher._get_interpreter(python_file)
@@ -143,7 +149,9 @@ def test_get_interpreter_bash(temp_plugin_dir):
     config = MockConfig()
     launcher = RuntimePluginLauncher(config, role=None, worker_count=1, worker_id=0)
 
-    with patch("lmcache.v1.plugin.runtime_plugin_launcher.shutil.which") as mock_which:
+    with patch(
+        "lmcache.v1.server_common.plugin.runtime_plugin_launcher.shutil.which"
+    ) as mock_which:
         # Mock which to return the interpreter for shebang
         mock_which.return_value = "/bin/bash"
         interpreter = launcher._get_interpreter(bash_file)
@@ -163,7 +171,9 @@ def test_get_interpreter_no_shebang(temp_plugin_dir):
     config = MockConfig()
     launcher = RuntimePluginLauncher(config, role=None, worker_count=1, worker_id=0)
 
-    with patch("lmcache.v1.plugin.runtime_plugin_launcher.shutil.which") as mock_which:
+    with patch(
+        "lmcache.v1.server_common.plugin.runtime_plugin_launcher.shutil.which"
+    ) as mock_which:
         # Mock which to return interpreter for python
         mock_which.side_effect = {
             "python": "/usr/bin/python",
@@ -213,7 +223,7 @@ def test_stop_plugins():
     mock_proc2.terminate.assert_not_called()
 
 
-@patch("lmcache.v1.plugin.runtime_plugin_launcher.atexit.register")
+@patch("lmcache.v1.server_common.plugin.runtime_plugin_launcher.atexit.register")
 def test_atexit_registration(mock_register):
     """Test that cleanup handler is registered at initialization."""
     config = MockConfig()

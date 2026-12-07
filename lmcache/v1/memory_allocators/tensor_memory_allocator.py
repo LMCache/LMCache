@@ -30,6 +30,7 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         tensor: torch.Tensor,
         align_bytes: int = AddressManager.ALIGN_BYTES,
         init_address_space: int | None = None,
+        segment_bytes: int | None = None,
     ) -> None:
         """
         Args:
@@ -37,6 +38,9 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
             align_bytes: The alignment requirement for allocations.
             init_address_space: Initial size of the address space. If None,
                 use the size of the provided tensor.
+            segment_bytes: If set, no object crosses a multiple of this many
+                bytes from the start of the tensor. Use it when the tensor's
+                memory is registered with the device in ranges of that length.
 
         Note:
             The `init_address_space` is used for lazy memory allocation.
@@ -49,6 +53,7 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         self.address_manager = AddressManager(
             self.buffer.numel() if init_address_space is None else init_address_space,
             align_bytes,
+            segment_bytes,
         )
 
         # For debugging purposes
