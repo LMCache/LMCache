@@ -7,8 +7,8 @@ In ``lmcache_driven`` mode the LMCache server pulls and pushes KV cache
 through device IPC handles: the engine submits a lookup/retrieve request, and
 the server performs the data movement on the engine's behalf. This mode
 supports standard GQA/MHA layouts as well as vLLM **MLA/DSA multi-plane**
-packed KV (``(latent, scale)`` layouts) and is the required mode for
-DeepSeek-V4.
+packed KV (``latent`` and ``rope`` plus optional ``dsa`` and ``scale``
+planes) and is the required mode for DeepSeek-V4.
 
 Configuration constraints
 -------------------------
@@ -43,149 +43,18 @@ This section lists the configuration constraints for each model. Refer to
   * ``--l1-size-gb`` has no fixed value. Every rank stores a full copy of the
     pool.
 
-1. Environment Preparation
---------------------------
+1. Setup
+--------
 
-.. note::
+Start the Ascend container as described in :doc:`mp_mode` and install
+LMCache and LMCache-Ascend inside it as described in :doc:`index`. This
+guide continues from a shell inside the container with both packages
+installed.
 
-   **Hardware validation scope:** this guide has been verified on Ascend 910B
-   (A2 / A3).
-
-For base environment preparation (NPU driver, CANN toolkit, container
-images), follow the official `vLLM-Ascend tutorials
-<https://docs.vllm.com.cn/projects/ascend/en/latest/tutorials/models/index.html>`_.
-
-Create the working directory on the host:
-
-.. code-block:: bash
-
-   mkdir -p /workspace
-
-.. note::
-
-   This directory is mounted into the container for storing source code,
-   configs, and logs.
-
-2. Docker Container Startup
----------------------------
-
-Launch the Ascend NPU vLLM container:
-
-.. code-block:: bash
-
-   #!/bin/bash
-   export IMAGE=quay.io/ascend/vllm-ascend:v0.23.0-a3
-   docker run \
-       --name vllm-ascend \
-       --shm-size=512g \
-       --net=host \
-       --privileged=true \
-       --device /dev/davinci0 \
-       --device /dev/davinci1 \
-       --device /dev/davinci2 \
-       --device /dev/davinci3 \
-       --device /dev/davinci4 \
-       --device /dev/davinci5 \
-       --device /dev/davinci6 \
-       --device /dev/davinci7 \
-       --device /dev/davinci_manager \
-       --device /dev/devmm_svm \
-       --device /dev/hisi_hdc \
-       -v /usr/local/dcmi:/usr/local/dcmi \
-       -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-       -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-       -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-       -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-       -v /etc/ascend_install.info:/etc/ascend_install.info \
-       -v /etc/hccn.conf:/etc/hccn.conf \
-       -v /workspace:/workspace \
-       -v /home:/home \
-       -v /root/.cache:/root/.cache \
-       -it $IMAGE bash
-
-3. Install from Source (Inside the Container)
-----------------------------------------------
-
-3.1 Install LMCache
-~~~~~~~~~~~~~~~~~~~
-
-The LMCache main branch (``dev``) provides the MP transfer architecture (the
-``lmcache server`` CLI and the ``LMCacheMPConnector``):
-
-.. code-block:: bash
-
-   cd /workspace
-   git clone https://github.com/LMCache/LMCache.git
-   cd LMCache
-   pip install -r requirements/build.txt
-   TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip install -v --no-build-isolation -e .
-   cd ..
-
-.. warning::
-
-   Do not mix this checkout with the LMCache release used by the in-process
-   mode (for example ``v0.4.x`` installed for
-   ``LMCacheAscendConnectorV1Dynamic``): both are installed editable and only
-   one can own the ``lmcache`` package in a given environment.
-
-3.2 Install LMCache-Ascend
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   cd /workspace
-   git clone --recurse-submodules https://github.com/LMCache/LMCache-Ascend.git
-   cd LMCache-Ascend
-
-.. warning::
-
-   ``third_party/hcomm`` must match the container's CANN version.
-
-1. Check the container's CANN version:
-
-   .. code-block:: bash
-
-      ls /usr/local/Ascend
-
-   For example, ``8.5.0`` (or ``0.8.5``) means CANN 8.5; ``9.0.0`` (or
-   ``0.9.0``) means CANN 9.0.
-
-2. List available hcomm tags from the `hcomm repository
-   <https://gitcode.com/cann/hcomm>`_ and check out the tag that matches the
-   CANN version **before** running ``pip install``:
-
-   .. code-block:: bash
-
-      cd third_party/hcomm
-      git fetch --tags
-      git checkout v8.5.0   # CANN 8.5.x; use the matching tag
-      cd ../..
-
-3. If you switch (or roll back) the submodule, always rebuild:
-
-   .. code-block:: bash
-
-      pip install -v --no-build-isolation -e .
-
-Install the package:
-
-.. code-block:: bash
-
-   pip install -v --no-build-isolation -e .
-
-3.3 Verify the Installation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   pip show lmcache lmcache-ascend                       # both installed editable
-   python3 -c "import lmcache_ascend"                    # imports cleanly on the NPU host
-   lmcache server --help | grep supported-transfer-mode  # lmcache_driven / engine_driven / auto
-
-4. Service Startup
+2. Service Startup
 ------------------
 
-4.1 Start the LMCache Server
+2.1 Start the LMCache Server
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: bash
@@ -199,7 +68,7 @@ Wait for readiness before starting vLLM:
 
 .. code-block:: text
 
-   LMCache INFO: LMCache grpc cache server is running on localhost:5555
+   LMCache INFO: LMCache gRPC cache server is running on localhost:5555
    INFO:     Uvicorn running on http://127.0.0.1:8080
 
 Notes:
@@ -218,7 +87,7 @@ Notes:
   the engines together, and never restart the server while requests are in
   flight.
 
-4.2 Start vLLM
+2.2 Start vLLM
 ~~~~~~~~~~~~~~
 
 Example: DeepSeek-V4-Flash, TP8/EP on 8 NPUs.
@@ -274,7 +143,7 @@ connector start shows this line for every worker:
 
    LMCache INFO: Creating transfer context (device_type=npu, mode=lmcache_driven)
 
-5. Verification
+3. Verification
 ---------------
 
 Send the same long prompt twice with ``temperature: 0``. The first request
@@ -297,7 +166,7 @@ Expected evidence:
   the warm continuation may drift by a few tokens from the cold one, which is
   expected.
 
-6. Tips
+4. Tips
 -------
 
 * ``--no-enable-prefix-caching`` is used in the reference command so that
