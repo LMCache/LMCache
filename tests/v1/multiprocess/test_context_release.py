@@ -9,14 +9,13 @@ device wait for it.
 """
 
 # Standard
-from typing import Any, Literal, cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 import threading
 import time
 
 # Third Party
 import pytest
-import zmq
 
 # First Party
 from lmcache.v1.common.custom_types import EngineType
@@ -81,7 +80,7 @@ def contexts(monkeypatch) -> _Contexts:
 
 def _module() -> LMCacheDrivenTransferModule:
     ctx = MagicMock(name="ctx")
-    ctx.chunk_size = 256
+    ctx.default_chunk_size = 256
     ctx.finalize_chunk_size.return_value = 256
     return LMCacheDrivenTransferModule(ctx)
 
@@ -223,17 +222,14 @@ def test_close_does_not_wait_forever_for_a_blocked_release(
         gate.set()
 
 
-@pytest.mark.parametrize("transport", ["zmq", "grpc"])
-def test_blocked_release_does_not_stall_the_message_loop(
-    contexts, transport: Literal["zmq", "grpc"]
-) -> None:
+def test_blocked_release_does_not_stall_the_message_loop(contexts) -> None:
     """The report on LMCache#4676: with one engine's close() blocked, an
     UNREGISTER from it left another engine without an answer on PING,
     GET_CHUNK_SIZE and REGISTER_KV_CACHE."""
     module = _module()
     management = ManagementModule(module.context, liveness_targets=[module])
     config = MPServerConfig(
-        transport=transport,
+        transport="grpc",
         host="127.0.0.1",
         port=0,
         max_cpu_workers=2,
@@ -241,13 +237,10 @@ def test_blocked_release_does_not_stall_the_message_loop(
         grpc_server_workers=4,
     )
     server: Any = create_request_server([module, management], config)
-    if transport == "grpc":
-        url = f"grpc://127.0.0.1:{server.bound_port}"
-    else:
-        url = server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
+    url = f"grpc://127.0.0.1:{server.bound_port}"
     server.start()
-    stuck = RequestClientFactory.create(url, context=zmq.Context.instance())
-    healthy = RequestClientFactory.create(url, context=zmq.Context.instance())
+    stuck = RequestClientFactory.create(url)
+    healthy = RequestClientFactory.create(url)
     gate = _block(contexts, 1)
 
     def register(client: Any, instance_id: int) -> None:

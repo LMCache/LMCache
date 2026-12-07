@@ -66,9 +66,12 @@ StoreController / PrefetchController
 
 This split lets LMCache reuse the same on-device metadata and recovery model in
 both non-MP and MP mode without duplicating the raw-block implementation. During
-restart recovery, the shared `RawBlockCore` validates POSIX per-slot headers with
-an internal pool of 8 reader threads. Both regular `io_uring` and `io_uring_cmd`
-batch header reads up to `iouring_queue_depth`.
+restart recovery, the shared `RawBlockCore` dispatches slot-header reads on the
+engine's `max_batch_size`. Blocking engines (`max_batch_size == 1`, such as
+posix) validate per-slot headers with an internal pool of 8 reader threads,
+while batching engines (`max_batch_size > 1`, such as io_uring including
+`io_uring_cmd`) read the same headers through the shared batched path in
+`max_batch_size`-sized chunks.
 
 ## Zero-Copy Data Path
 

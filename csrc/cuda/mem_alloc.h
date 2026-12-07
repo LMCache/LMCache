@@ -25,3 +25,8 @@ uintptr_t alloc_hugepage_pinned_numa_ptr(size_t size, int node);
 
 void free_hugepage_pinned_ptr(uintptr_t ptr, size_t size);
 void free_hugepage_pinned_numa_ptr(uintptr_t ptr, size_t size);
+
+// A pinned pool of `size` bytes is registered with the device in consecutive
+// ranges of this many bytes, counted from its base. A host<->device transfer
+// must stay inside one range. Equals `size` for a pool registered as a whole.
+size_t pinned_registration_span(size_t size);
