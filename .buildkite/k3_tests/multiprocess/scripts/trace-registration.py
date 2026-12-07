@@ -18,7 +18,7 @@ import threading
 
 THRESHOLD_SECONDS = 8
 REQUESTS = count(1)
-PENDING_STACKS: dict[Path, tuple[float, float, TextIO]] = {}
+PENDING_STACKS: dict[Path, tuple[float, float, TextIO, threading.Timer | None]] = {}
 
 
 def run_diagnostic(command: list[str], timeout: int = 4) -> str:
@@ -68,7 +68,10 @@ def watch_gpu_events(
                         continue
                     observed = monotonic()
                     stamp = datetime.now(timezone.utc).isoformat()
-                    uuid = pynvml.nvmlDeviceGetUUID(event.device)
+                    try:
+                        uuid = pynvml.nvmlDeviceGetUUID(event.device)
+                    except pynvml.NVMLError:
+                        uuid = "unknown GPU"
                     message = f"{stamp} {uuid} Xid {event.eventData}"
                     record_event(observed, message)
             finally:
@@ -169,7 +172,8 @@ def log_probe_failure(prefix: Path, phase: str, exc: Exception) -> None:
 def arm_stack_timer(deadline: float, seconds: float, stack_log: TextIO) -> None:
     remaining = deadline - monotonic()
     if remaining <= 0:
-        faulthandler.dump_traceback(file=stack_log)
+        if os.fstat(stack_log.fileno()).st_size == 0:
+            faulthandler.dump_traceback(file=stack_log)
         remaining = seconds
     if remaining > 0:
         faulthandler.dump_traceback_later(
@@ -177,13 +181,27 @@ def arm_stack_timer(deadline: float, seconds: float, stack_log: TextIO) -> None:
         )
 
 
-def finish_stack_trace(prefix: Path) -> None:
+def finish_stack_trace(prefix: Path, completed: float) -> None:
     was_oldest = next(iter(PENDING_STACKS)) == prefix
-    del PENDING_STACKS[prefix]
+    deadline, _, stack_log, timer = PENDING_STACKS.pop(prefix)
     if was_oldest:
         faulthandler.cancel_dump_traceback_later()
-        if PENDING_STACKS:
-            arm_stack_timer(*next(iter(PENDING_STACKS.values())))
+    elif timer is not None:
+        timer.cancel()
+        timer.join()
+
+    try:
+        if completed > deadline and os.fstat(stack_log.fileno()).st_size == 0:
+            faulthandler.dump_traceback(file=stack_log)
+    finally:
+        if was_oldest and PENDING_STACKS:
+            next_deadline, seconds, next_log, next_timer = next(
+                iter(PENDING_STACKS.values())
+            )
+            if next_timer is not None:
+                next_timer.cancel()
+                next_timer.join()
+            arm_stack_timer(next_deadline, seconds, next_log)
 
 
 @contextmanager
@@ -212,11 +230,20 @@ def trace_registration(
         if watchdog.stdin is not None:
             completion_pipe = resources.enter_context(watchdog.stdin)
         threading.Thread(target=watchdog.wait, daemon=True).start()
-        # faulthandler has one timer per process. Track registrations in
-        # dispatch order and give the oldest pending registration the timer.
-        PENDING_STACKS[prefix] = (deadline, seconds, stack_log)
-        resources.callback(finish_stack_trace, prefix)
-        if len(PENDING_STACKS) == 1:
+        # Keep the native watchdog on the oldest registration. Give each
+        # overlapping registration a timer for its own deadline.
+        timer = None
+        if PENDING_STACKS:
+            timer = threading.Timer(
+                max(0, deadline - monotonic()),
+                faulthandler.dump_traceback,
+                kwargs={"file": stack_log},
+            )
+            timer.daemon = True
+            timer.start()
+        PENDING_STACKS[prefix] = (deadline, seconds, stack_log, timer)
+        resources.callback(lambda: finish_stack_trace(prefix, completed))
+        if timer is None:
             arm_stack_timer(deadline, seconds, stack_log)
     except Exception as exc:
         log_probe_failure(prefix, "setup", exc)
