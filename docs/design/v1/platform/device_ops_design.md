@@ -63,6 +63,8 @@ MP accelerator cache contexts acquire their transfer stream through
 `lmcache.v1.platform.stream.create_stream(device)`. `DeviceSpec.create_stream`
 defaults to the platform's Torch constructor. A backend can override it to
 release the GIL around native setup while returning its usual Torch stream.
+The CUDA adapter acquires a pool stream in the native extension and wraps the
+same stream in Python.
 
 Wrappers that rebuild storage from a byte handle can use
 `DeviceOps.preopen_ipc_mapping(device_index, handle)` to hold a mapping until

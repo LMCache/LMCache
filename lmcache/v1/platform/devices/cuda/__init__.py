@@ -14,6 +14,9 @@ from lmcache.v1.platform.devices.cuda.pin_memory import CudaPinMemoryBackend
 from lmcache.v1.platform.ipc_policy import get_ipc_policy
 
 if TYPE_CHECKING:
+    # Third Party
+    import torch
+
     # First Party
     from lmcache.v1.platform.base.cache_context import BaseCacheContext
     from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -109,6 +112,20 @@ class CudaDeviceSpec(DeviceSpec):
     @property
     def torch_module_name(self) -> str:
         return "cuda"
+
+    def create_stream(self, device: torch.device) -> Any:
+        """Acquire a CUDA stream, releasing the GIL for native pool setup."""
+        get_pool_stream = getattr(self.get_ops(), "get_cuda_stream_from_pool", None)
+        device_index = device.index
+        if get_pool_stream is None or device_index is None:
+            return super().create_stream(device)
+
+        stream_id, stream_device_index, device_type = get_pool_stream(device_index)
+        return self._get_torch_module().Stream(
+            stream_id=stream_id,
+            device_index=stream_device_index,
+            device_type=device_type,
+        )
 
     def get_stream_handle(self, stream: object) -> int:
         """Return CUDA's native handle for ``stream``."""

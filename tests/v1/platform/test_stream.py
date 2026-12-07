@@ -8,9 +8,10 @@ from unittest.mock import Mock, call
 
 # Third Party
 import pytest
+import torch
 
 # First Party
-from lmcache.v1.platform import stream
+from lmcache.v1.platform import _device_detect, stream
 from lmcache.v1.platform.devices.cuda import CudaDeviceSpec
 from lmcache.v1.platform.devices.musa import MusaDeviceSpec
 
@@ -142,3 +143,31 @@ def test_accelerator_specs_own_native_stream_handle_layouts() -> None:
     """The generic stream facade does not need accelerator-specific fields."""
     assert CudaDeviceSpec().get_stream_handle(SimpleNamespace(cuda_stream=17)) == 17
     assert MusaDeviceSpec().get_stream_handle(SimpleNamespace(musa_stream=23)) == 23
+
+
+@pytest.mark.parametrize("native_pool", [True, False])
+def test_cuda_stream_creation_preserves_the_requested_device(
+    monkeypatch: pytest.MonkeyPatch, native_pool: bool
+) -> None:
+    """A native pool stream is wrapped on its own device; Torch is the fallback."""
+    device = torch.device("cuda:3")
+    spec = CudaDeviceSpec()
+    ops = SimpleNamespace()
+    if native_pool:
+        ops.get_cuda_stream_from_pool = lambda index: (17, index, 1)
+    monkeypatch.setattr(spec, "get_ops", lambda: ops)
+    monkeypatch.setattr(stream, "get_device_spec", lambda _: spec)
+
+    def stream_factory(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(**kwargs)
+
+    torch_module = SimpleNamespace(Stream=stream_factory)
+    monkeypatch.setattr(
+        _device_detect, "get_torch_device", lambda: (torch_module, "cuda")
+    )
+
+    result = stream.create_stream(device)
+    if native_pool:
+        assert vars(result) == {"stream_id": 17, "device_index": 3, "device_type": 1}
+    else:
+        assert vars(result) == {"device": device}
