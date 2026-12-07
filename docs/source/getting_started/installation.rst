@@ -231,6 +231,11 @@ runtime, see :doc:`compatibility` before installing.
                             versions, build from source as described in
                             :doc:`/platform/devices/rbln/index`.
 
+                    .. tab-item:: Ascend NPU
+
+                        No prebuilt wheel is published. Install from source
+                        as shown in the **From Source** tab.
+
             .. tab-item:: Nightly
 
                 Nightly wheels are built from the latest ``dev`` branch each day at 07:30 UTC
@@ -409,6 +414,24 @@ runtime, see :doc:`compatibility` before installing.
                             BASE_VERSION=$(python -m setuptools_scm)
                             SETUPTOOLS_SCM_PRETEND_VERSION="${BASE_VERSION}+maca${MACA_AI_VERSION:-0.0.0.0}" \
                             BUILD_WITH_MACA=1 pip install --no-deps --no-build-isolation -e .
+
+                    .. tab-item:: Ascend NPU
+
+                        .. code-block:: bash
+
+                            git clone https://github.com/LMCache/LMCache.git
+                            cd LMCache
+
+                            pip install -r requirements/build.txt
+                            TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip install -v --no-build-isolation -e .
+                            cd ..
+
+                            git clone --recurse-submodules https://github.com/LMCache/LMCache-Ascend.git
+                            cd LMCache-Ascend
+                            pip install -v --no-build-isolation -e .
+
+                        See :doc:`/platform/devices/npu/index` for the
+                        prerequisites and build notes.
 
 
     .. tab-item:: Docker
