@@ -11,7 +11,10 @@ plans through the exported executor and compares the bytes with
 from pathlib import Path
 import ctypes
 import importlib.util
+import os
 import re
+import subprocess
+import sys
 
 # Third Party
 import pytest
@@ -227,3 +230,27 @@ def test_probe_extension_matches_core_executor(probe):
     torch_dev.synchronize(device)
     for got, want in zip(restored, paged, strict=True):
         assert torch.equal(got[:, block_ids], want[:, block_ids])
+
+
+_IMPORT_PROBE_FIRST = """
+import importlib.util, sys
+import lmcache
+assert "lmcache.cuda_ops" not in sys.modules, "lmcache already loaded cuda_ops"
+spec = importlib.util.spec_from_file_location(sys.argv[1], sys.argv[2])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)  # pybind11 3 runs the module body here
+assert "lmcache.cuda_ops" in sys.modules
+"""
+
+
+@pytest.mark.cuda
+def test_probe_imports_cuda_ops_itself(probe):
+    # With no visible GPU, importing lmcache does not load lmcache.cuda_ops,
+    # so the probe's import_api() has to import it.
+    result = subprocess.run(
+        [sys.executable, "-c", _IMPORT_PROBE_FIRST, probe.__name__, probe.__file__],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

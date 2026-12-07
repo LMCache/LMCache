@@ -27,7 +27,8 @@
 #include "transfer_plan_types.cuh"   // BatchStep, LaunchVar
 
 #define LMCACHE_EXT_API_VERSION 1
-#define LMCACHE_EXT_API_CAPSULE_NAME "lmcache.cuda_ops._ext_api"
+#define LMCACHE_EXT_API_MODULE_NAME "lmcache.cuda_ops"
+#define LMCACHE_EXT_API_CAPSULE_NAME LMCACHE_EXT_API_MODULE_NAME "._ext_api"
 
 namespace lmcache_ext {
 
@@ -67,6 +68,14 @@ struct Api {
 // held, e.g. from PYBIND11_MODULE. On failure returns nullptr with a Python
 // exception set.
 inline const Api* import_api() {
+  // PyCapsule_Import imports only the top-level package and reaches the rest
+  // by attribute lookup, so load the submodule first. sys.modules keeps it,
+  // and the capsule, alive after the reference is dropped.
+  PyObject* module = PyImport_ImportModule(LMCACHE_EXT_API_MODULE_NAME);
+  if (module == nullptr) {
+    return nullptr;
+  }
+  Py_DECREF(module);
   const auto* api = static_cast<const Api*>(
       PyCapsule_Import(LMCACHE_EXT_API_CAPSULE_NAME, 0));
   if (api == nullptr) {
