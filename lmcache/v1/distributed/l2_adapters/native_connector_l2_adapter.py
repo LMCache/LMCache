@@ -202,8 +202,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Delete capability detection
         self._has_delete = callable(getattr(native_client, "submit_batch_delete", None))
 
-        # Pending delete events for synchronous delete() calls
-        self._pending_delete_events: dict[L2TaskId, threading.Event] = {}
+        # Pending deletes hold the caller's event and whether to wait for delivery.
+        self._pending_delete_events: dict[L2TaskId, tuple[threading.Event, bool]] = {}
 
         # Legacy connectors use these sizes for delete accounting.
         self._key_sizes: dict[ObjectKey, int] = {}
@@ -384,10 +384,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete a batch of keys from the remote backend.
 
-        Submits a batch delete to the native connector and blocks
-        until the demux thread signals completion (up to 30s timeout).
-        Fires ``_notify_keys_deleted`` on success so eviction policy
-        tracking stays in sync.
+        Submits a batch delete to the native connector and waits up to
+        30s for completion and live listener delivery. A call from the
+        notification worker waits only for the native completion so the
+        worker can deliver the queued notifications after it returns.
 
         No-op if the connector does not expose ``submit_batch_delete``
         or if the key list is empty.
@@ -397,6 +397,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
         connector_keys, _, tracked = self._prepare_request(keys)
         done_event = threading.Event()
+        wait_for_delivery = (
+            self._notification_thread is not None
+            and self._notification_thread is not threading.current_thread()
+        )
 
         with self._lock:
             if self._stop.is_set():
@@ -409,9 +413,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 len(keys),
                 tracked,
             )
-            self._pending_delete_events[task_id] = done_event
+            self._pending_delete_events[task_id] = (done_event, wait_for_delivery)
 
-        # Block until demux thread signals completion
         if not done_event.wait(timeout=30.0):
             with self._lock:
                 self._pending_delete_events.pop(task_id, None)
@@ -547,7 +550,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         if self._notification_thread is not None:
             # A listener may be waiting for a delete as the demux stops.
             with self._lock:
-                for event in self._pending_delete_events.values():
+                for event, _ in self._pending_delete_events.values():
                     event.set()
                 self._pending_delete_events.clear()
             self._notification_queue.put(None)
@@ -650,11 +653,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             access_batches: list[list[ObjectKey]] = []
             keys_deleted: list[ObjectKey] = []
             sizes_deleted: list[int] = []
-            # Events for synchronous ``delete()`` callers. We set these
-            # AFTER firing ``_notify_keys_deleted`` below so that when
-            # the caller unblocks and calls ``get_usage()``, the base
-            # class's byte counters already reflect the deletion.
-            delete_done_events: list[threading.Event] = []
+            delete_done_events: list[tuple[threading.Event, bool]] = []
 
             with self._lock:
                 for (
@@ -769,10 +768,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                     logger.exception("L2 access notification failed")
             if keys_deleted:
                 self._notify_keys_deleted(keys_deleted, sizes_deleted)
-            # Unblock any synchronous ``delete()`` callers only AFTER
-            # ``_notify_keys_deleted`` has updated the base class byte
-            # accounting, so ``get_usage()`` never briefly reports stale
-            # (too-high) usage in the window between ``delete()``
-            # returning and the notify running.
-            for evt in delete_done_events:
-                evt.set()
+            # Byte accounting is complete and native listener callbacks
+            # from this drain are already in the queue.
+            for event, wait_for_delivery in delete_done_events:
+                if wait_for_delivery:
+                    self._notification_queue.put(event.set)
+                else:
+                    event.set()
