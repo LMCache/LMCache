@@ -152,6 +152,7 @@ class ExtraConfigDefault(enum.Enum):
     # VMM IPC instead of legacy CUDA IPC handles; see
     # lmcache.v1.platform.ipc_policy.
     use_vmm_api = False
+    rebuild_sliding_window = False
 
 
 # Backward-compatible aliases for callers that still pass these as
