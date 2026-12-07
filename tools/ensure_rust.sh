@@ -83,7 +83,7 @@ if ! lmcache_rust_supported; then
 fi
 # Verify the bare command that setuptools-rust will run before exporting PATH.
 lmcache_rust_probe_matches() {
-    PATH="$lmcache_rust_path" sh -c '
+    PATH="${2-$lmcache_rust_path}" sh -c '
         resolved=$(command -v rustc) &&
             [ "$resolved" -ef "$1" ] &&
             version=$(rustc --version) &&
@@ -92,26 +92,28 @@ lmcache_rust_probe_matches() {
 }
 
 if ! lmcache_rust_probe_matches "$lmcache_rustc"; then
-    # Invoke the checked compiler by its original path so wrappers can use $0.
-    lmcache_rustc_quoted=$(printf '%s\n' "$lmcache_rustc" | sed "s/'/'\\\\''/g") || return 1
-    lmcache_rust_shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/lmcache-rustc.XXXXXX") || return 1
-    case "$lmcache_rust_shim_dir" in
-        /*) ;;
-        *) lmcache_rust_shim_dir="$PWD/$lmcache_rust_shim_dir" ;;
-    esac
-    lmcache_rust_probe="$lmcache_rust_shim_dir/rustc"
-    if ! printf '#!/bin/sh\nexec \047%s\047 "$@"\n' "$lmcache_rustc_quoted" > "$lmcache_rust_probe" ||
-        ! chmod u+x "$lmcache_rust_probe"; then
-        rm -f "$lmcache_rust_probe"
-        rmdir "$lmcache_rust_shim_dir"
-        return 1
-    fi
-    lmcache_rust_path="$lmcache_rust_shim_dir:$lmcache_rust_path"
-    if ! lmcache_rust_probe_matches "$lmcache_rust_probe"; then
-        rm -f "$lmcache_rust_probe"
-        rmdir "$lmcache_rust_shim_dir"
-        echo "Could not run the checked Rust compiler as rustc on PATH" >&2
-        return 1
+    lmcache_rust_bin_path="${lmcache_rustc%/*}/:$lmcache_rust_path"
+    if lmcache_rust_probe_matches "$lmcache_rustc" "$lmcache_rust_bin_path"; then
+        lmcache_rust_path="$lmcache_rust_bin_path"
+    else
+        # Invoke the checked compiler by its original path so wrappers can use $0.
+        lmcache_rustc_quoted=$(printf '%s\n' "$lmcache_rustc" | sed "s/'/'\\\\''/g") || return 1
+        mkdir -p "$PWD/build" || return 1
+        lmcache_rust_shim_dir=$(mktemp -d "$PWD/build/lmcache-rustc.XXXXXX") || return 1
+        lmcache_rust_probe="$lmcache_rust_shim_dir/rustc"
+        if ! printf '#!/bin/sh\nexec \047%s\047 "$@"\n' "$lmcache_rustc_quoted" > "$lmcache_rust_probe" ||
+            ! chmod u+x "$lmcache_rust_probe"; then
+            rm -f "$lmcache_rust_probe"
+            rmdir "$lmcache_rust_shim_dir"
+            return 1
+        fi
+        lmcache_rust_path="$lmcache_rust_shim_dir:$lmcache_rust_path"
+        if ! lmcache_rust_probe_matches "$lmcache_rust_probe"; then
+            rm -f "$lmcache_rust_probe"
+            rmdir "$lmcache_rust_shim_dir"
+            echo "Could not run the checked Rust compiler through a shim in $PWD/build" >&2
+            return 1
+        fi
     fi
 fi
 export PATH="$lmcache_rust_path"
@@ -119,5 +121,5 @@ export PATH="$lmcache_rust_path"
 export CARGO="$lmcache_cargo" RUSTC="$lmcache_rustc"
 unset lmcache_rust_minimum lmcache_cargo lmcache_rustc \
     lmcache_cargo_version lmcache_rustc_version lmcache_stable_rustc lmcache_stable_cargo \
-    lmcache_rust_path lmcache_rust_probe lmcache_rust_shim_dir lmcache_rustc_quoted
+    lmcache_rust_path lmcache_rust_bin_path lmcache_rust_probe lmcache_rust_shim_dir lmcache_rustc_quoted
 unset -f lmcache_rust_supported lmcache_rust_probe_matches
