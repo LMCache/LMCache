@@ -17,9 +17,35 @@ from vllm.config import KVTransferConfig, VllmConfig  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
     KVConnectorRole,
 )
-from vllm.v1 import kv_cache_interface  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
+
+try:
+    # Third Party
+    from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind  # noqa: F401
+except ImportError:  # vLLM with vllm-project/vllm#61452
+    # Third Party
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[attr-defined]
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (  # type: ignore[attr-defined]
+        KVCacheGroup,
+        ManagerConfig,
+    )
+
+    # Groups name their manager; LMCache reads a layer's kind from it.
+    GROUPS_HAVE_MANAGER_CONFIG = True
+    # vllm-project/vllm#63830 removed mamba_cache_mode: Mamba prefix caching
+    # is align mode only.
+    HAS_ALL_MODE_MAMBA = "mamba_cache_mode" in MambaManager.Params.__dataclass_fields__
+else:
+    GROUPS_HAVE_MANAGER_CONFIG = False
+    HAS_ALL_MODE_MAMBA = True
+
+needs_all_mode_mamba = pytest.mark.skipif(
+    not HAS_ALL_MODE_MAMBA, reason="vLLM after vllm-project/vllm#63830 has no all mode"
+)
 
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
@@ -139,6 +165,7 @@ def test_speculative_decoding_does_not_block_unfull_chunks(
     _construct_scheduler(monkeypatch, num_speculative_tokens=2)
 
 
+@needs_all_mode_mamba
 def test_unfull_chunk_rejects_draft_tokens_for_all_mode_mamba(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -150,6 +177,7 @@ def test_unfull_chunk_rejects_draft_tokens_for_all_mode_mamba(
         )
 
 
+@needs_all_mode_mamba
 def test_unfull_chunk_accepts_all_mode_mamba_without_draft_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -550,35 +578,6 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption():
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
-def _kv_cache_group(layer_name: str, spec: AttentionSpec | MambaSpec) -> Any:
-    """Build one cache group using the vLLM API exposed by the test engine."""
-    if not hasattr(kv_cache_interface, "KVCacheGroup"):
-        return SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)
-
-    # Third Party
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        MambaManager,
-    )
-
-    if isinstance(spec, MambaSpec):
-        manager_cls = MambaManager
-        if "mamba_cache_mode" in MambaManager.Params.__dataclass_fields__:
-            params = MambaManager.Params(mamba_cache_mode=spec.mamba_cache_mode)
-        else:
-            params = MambaManager.Params(
-                enable_prefix_caching=spec.mamba_cache_mode != "none"
-            )
-    else:
-        manager_cls = FullAttentionManager
-        params = FullAttentionManager.Params()
-    return kv_cache_interface.KVCacheGroup(
-        kv_cache_specs={layer_name: spec},
-        manager_config=kv_cache_interface.ManagerConfig(manager_cls, params),
-        block_size=spec.block_size,
-    )
-
-
 def _construct_scheduler(
     monkeypatch: pytest.MonkeyPatch,
     num_speculative_tokens: int,
@@ -600,16 +599,31 @@ def _construct_scheduler(
     kv_cache_config = None
     if mamba_cache_mode is not None:
         cache_config.mamba_cache_mode = mamba_cache_mode
-        kv_cache_config = SimpleNamespace(
-            has_mamba_layers=True,
-            kv_cache_groups=[
-                _kv_cache_group("attn", FullAttentionSpec(block_size=GRID)),
-                _kv_cache_group(
-                    "mamba",
-                    MambaSpec(block_size=CHUNK, mamba_cache_mode=mamba_cache_mode),
+        attn_spec: Any = FullAttentionSpec(block_size=GRID)
+        mamba_spec: Any = MambaSpec(block_size=CHUNK, mamba_cache_mode=mamba_cache_mode)
+        groups: list[Any]
+        if GROUPS_HAVE_MANAGER_CONFIG:
+            groups = [
+                KVCacheGroup(
+                    {"attn": attn_spec},
+                    ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+                    GRID,
                 ),
-            ],
-        )
+                KVCacheGroup(
+                    {"mamba": mamba_spec},
+                    ManagerConfig(
+                        MambaManager,
+                        MambaManager.Params(mamba_cache_mode=mamba_cache_mode),
+                    ),
+                    CHUNK,
+                ),
+            ]
+        else:
+            groups = [
+                SimpleNamespace(layer_names=["attn"], kv_cache_spec=attn_spec),
+                SimpleNamespace(layer_names=["mamba"], kv_cache_spec=mamba_spec),
+            ]
+        kv_cache_config = SimpleNamespace(has_mamba_layers=True, kv_cache_groups=groups)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model="test-model", use_mla=False),
         parallel_config=SimpleNamespace(

@@ -214,7 +214,7 @@ def run_bench(
         messages: list[str] = []
         client = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-receiver-checksums",
+                rpc_url="grpc+unix:///tmp/test-receiver-checksums",
                 http_url=http_url,
                 mode="cpu",
                 transfer_mode=mode,
