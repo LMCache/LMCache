@@ -825,3 +825,48 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    @pytest.mark.parametrize("close_raises", [False, True])
+    def test_get_table_closes_client_on_get_table_failure(
+        self, close_raises: bool
+    ) -> None:
+        closed_clients: list[object] = []
+
+        class FailingGetTableClient:
+            def __init__(self, project: str, credentials=None):
+                self.project = project
+                self.credentials = credentials
+
+            def get_table(self, instance_id: str, table_name: str):
+                raise RuntimeError("table lookup failed")
+
+            async def close(self) -> None:
+                closed_clients.append(self)
+                if close_raises:
+                    raise RuntimeError("close failed")
+
+        adapter = BigtableL2Adapter(create_test_config())
+        try:
+            with (
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "BigtableDataClientAsync",
+                    FailingGetTableClient,
+                ),
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "logger.warning"
+                ) as mock_warn,
+            ):
+                future = asyncio.run_coroutine_threadsafe(
+                    adapter._get_table(), adapter._loop
+                )
+                with pytest.raises(RuntimeError, match="table lookup failed"):
+                    future.result(timeout=5.0)
+
+            assert len(closed_clients) == 1
+            assert adapter._client is None
+            assert adapter._table is None
+            assert mock_warn.call_count == (1 if close_raises else 0)
+        finally:
+            adapter.close()

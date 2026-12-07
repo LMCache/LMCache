@@ -374,7 +374,7 @@ class BigtableL2Adapter(L2AdapterInterface):
     # Lazy client initialization
     # ------------------------------------------------------------------
 
-    async def _get_table(self):
+    async def _get_table(self) -> Any:
         """Lazily build and return TableAsync instance."""
         if self._table is not None:
             return self._table
@@ -391,13 +391,24 @@ class BigtableL2Adapter(L2AdapterInterface):
             credentials, _ = google.auth.default()
 
         # Build client & get table reference
-        self._client = BigtableDataClientAsync(
+        client = BigtableDataClientAsync(
             project=self._config.project_id,
             credentials=credentials,
         )
-        self._table = self._client.get_table(
-            self._config.instance_id, self._config.table_name
-        )
+        try:
+            table = client.get_table(self._config.instance_id, self._config.table_name)
+        except Exception:
+            try:
+                await client.close()
+            except Exception:
+                logger.warning(
+                    "Failed to close Bigtable client after initialization error",
+                    exc_info=True,
+                )
+            raise
+
+        self._client = client
+        self._table = table
         return self._table
 
     # ------------------------------------------------------------------
