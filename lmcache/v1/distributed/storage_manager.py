@@ -851,6 +851,23 @@ class StorageManager:
         """
         return list(self._l1_managers)
 
+    def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
+        """Return the memory tags of the L1 manager with the given id.
+
+        Args:
+            l1_manager_id: The owner id on a memory object
+                (``MemoryObj.get_l1_manager``).
+
+        Returns:
+            The L1 manager's memory tags.
+
+        Raises:
+            LookupError: No L1 manager of this storage manager has that id.
+        """
+        if l1_manager_id not in self._l1_managers_by_id:
+            raise LookupError(f"No L1 manager has id {l1_manager_id}")
+        return self._l1_managers_by_id[l1_manager_id].get_memory_tags()
+
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.
 

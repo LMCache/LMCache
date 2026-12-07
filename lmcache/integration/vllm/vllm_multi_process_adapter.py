@@ -14,7 +14,6 @@ import uuid
 # Third Party
 from prometheus_client import Counter, Gauge
 import torch
-import zmq
 
 # First Party
 from lmcache import torch_dev
@@ -45,6 +44,8 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventRecord,
+    RequestSnapshot,
+    RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
@@ -597,7 +598,7 @@ class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
         server_urls: list[str],
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -612,7 +613,7 @@ class LMCacheMPSchedulerAdapter:
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
-            context: The ZMQ context
+            context: Optional transport context passed to the request client factory.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
@@ -675,6 +676,8 @@ class LMCacheMPSchedulerAdapter:
 
         self.model_name = model_name
         self.parallel_strategy = parallel_strategy
+        self._snapshot_scheduler_id = uuid.uuid4().hex
+        self._snapshot_sequence = 0
 
         # Read chunk size from lmcache
         chunk_sizes: dict[str, int] = {}
@@ -1134,6 +1137,35 @@ class LMCacheMPSchedulerAdapter:
                 os.getpid(), self.model_name, records
             )
 
+    def report_request_snapshot(
+        self,
+        requests: tuple[RequestSnapshotEntry, ...],
+        scheduling_policy: str,
+    ) -> bool:
+        """Submit a snapshot to every backing server without waiting for replies.
+
+        Args:
+            requests: Copied request records; their order is not scheduling order.
+            scheduling_policy: vLLM scheduling policy name, such as ``fcfs``.
+
+        Returns:
+            True if submitted, False if skipped because the adapter is unhealthy.
+        """
+        if not self.is_healthy:
+            return False
+
+        self._snapshot_sequence += 1
+        snapshot = RequestSnapshot(
+            scheduler_id=self._snapshot_scheduler_id,
+            sequence=self._snapshot_sequence,
+            model_name=self.model_name,
+            scheduling_policy=scheduling_policy,
+            requests=requests,
+        )
+        for client in self.req_clients.values():
+            client.report_request_snapshot(snapshot)
+        return True
+
     # Helper functions
     def _buffer_kv_events(self, events: Sequence[CacheEvent]) -> None:
         """Append events to the buffer vLLM drains and update its metrics."""
@@ -1304,7 +1336,7 @@ class LMCacheMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -1319,7 +1351,7 @@ class LMCacheMPWorkerAdapter:
 
         Args:
             server_url: LMCache multiprocess request server URL.
-            context: The ZMQ context.
+            context: Optional transport context passed to the request client factory.
             model_name: The model name used for LMCache keys.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
@@ -1353,6 +1385,10 @@ class LMCacheMPWorkerAdapter:
             legacy_block_size,
             mq_timeout,
         )
+        worker_set_id = (extra_config or {}).get("lmcache.mp.worker_set_id")
+        if worker_set_id is not None and not isinstance(worker_set_id, str):
+            raise ValueError("lmcache.mp.worker_set_id must be a string")
+        self._worker_set_id = worker_set_id
         self._mp_server_launcher = None
         client_minimum_chunk_size: int | None = None
         if extra_config is not None:
@@ -1689,6 +1725,7 @@ class LMCacheMPWorkerAdapter:
             req_client=self.req_client,
             mode=self._mp_transfer_mode,
             fd_channel_path=fd_channel_path_for_url(self._server_url),
+            worker_set_id=self._worker_set_id,
         )
 
     def _send_register_kv_caches_request(
