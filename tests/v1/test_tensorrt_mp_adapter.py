@@ -77,8 +77,8 @@ def test_failed_retrieve_waits_for_device_result_and_fails_closed(
     event.ipc_handle.return_value = b"producer-event"
     event_backend = MagicMock(name="event_backend")
     event_backend.create_event.return_value = event
-    event_backend.export_event.side_effect = (
-        lambda exported_event, device: exported_event.ipc_handle()
+    event_backend.export_event.side_effect = lambda exported_event, device: (
+        exported_event.ipc_handle()
     )
     worker._event_backend = event_backend
 
@@ -148,8 +148,8 @@ def test_store_wait_retains_event_on_raw_future(
     event.ipc_handle.return_value = b"producer-event"
     event_backend = MagicMock(name="event_backend")
     event_backend.create_event.return_value = event
-    event_backend.export_event.side_effect = (
-        lambda exported_event, device: exported_event.ipc_handle()
+    event_backend.export_event.side_effect = lambda exported_event, device: (
+        exported_event.ipc_handle()
     )
     worker._event_backend = event_backend
 
@@ -239,7 +239,6 @@ def test_retrieve_covers_only_the_locked_range(
     client = MagicMock(spec=module.RequestClient)
     client.get_chunk_size.return_value.result.return_value = 16
     client.query_prefetch_status.return_value.result.return_value = cached
-    monkeypatch.setattr(module.zmq, "Context", MagicMock())
     monkeypatch.setattr(
         module.RequestClientFactory, "create", MagicMock(return_value=client)
     )
