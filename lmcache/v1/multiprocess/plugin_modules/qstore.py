@@ -479,7 +479,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             layout_hints: See LayoutHints.  Forwarded to
                 GPUCacheContext for GPU KV format detection.
             engine_group_infos: Engine-neutral KV cache group metadata
-                (already msgspec-decoded by the message queue).
+                (already decoded by the request transport).
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
 
