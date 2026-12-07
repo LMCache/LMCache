@@ -230,12 +230,11 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
     the consumer reads at that offset from the opened base.
 
     Sharing the ``DeviceIPCWrapper`` base (rather than introducing a
-    parallel class with its own msgspec ext code) is load-bearing —
-    msgspec does not support unions of custom ext-encoded types. With a
-    common base, ``KVCache = list[DeviceIPCWrapper]`` type-checks, the
-    single ext code 1 round-trips every wrapper, and a data-only tag preserves
-    the concrete subclass identity through the wire so ``to_tensor``
-    dispatches correctly.
+    parallel class with its own wire type) is load-bearing. With a common
+    base, ``KVCache = list[DeviceIPCWrapper]`` type-checks, the single
+    ``DeviceIPCWrapper`` message codec round-trips every wrapper, and a
+    data-only tag preserves the concrete subclass identity through the wire
+    so ``to_tensor`` dispatches correctly.
     """
 
     #: Same ``torch.device.type`` as ``CudaIPCWrapper``; exposed on

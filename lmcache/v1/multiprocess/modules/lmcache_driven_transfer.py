@@ -562,7 +562,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             layout_hints: See LayoutHints.  Forwarded to
                 GPUCacheContext for GPU KV format detection.
             engine_group_infos: Engine-neutral KV cache group metadata
-                (already msgspec-decoded by the message queue).
+                (already decoded by the request transport).
             event_profile: Optional native identity contract. All active
                 registrations for the same model/world must agree, including
                 whether a profile is present. This does not change event output.

@@ -371,7 +371,7 @@ class MPServerLauncher:
 
         Args:
             server_url: URL used by the connector to reach the MP server.
-            zmq_context: Optional transport context used for health probing.
+            zmq_context: Legacy caller context, ignored by the gRPC client.
 
         Returns:
             None.
@@ -425,7 +425,7 @@ class MPServerLauncher:
 
         Args:
             server_url: URL used by the connector to reach the MP server.
-            zmq_context: Optional transport context used for health probing.
+            zmq_context: Legacy caller context, ignored by the gRPC client.
 
         Returns:
             None.
@@ -532,7 +532,7 @@ def is_mp_server_healthy(
 
     Args:
         server_url: URL of the LMCache MP server (``tcp://`` or ``grpc://``).
-        zmq_context: Optional transport context passed to the client factory.
+        zmq_context: Legacy caller context, ignored by the gRPC client.
         timeout: Maximum seconds to wait for the PING response.
         api_key: Key the probe presents. Without it the probe falls back to the
             environment, which fails when the server takes its key from a file
@@ -571,7 +571,7 @@ def maybe_start_mp_server_from_url(
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
         server_url: URL used by the connector to reach the MP server.
-        zmq_context: Optional transport context used for health probing.
+        zmq_context: Legacy caller context, ignored by the gRPC client.
         api_key: Credential the readiness probe presents.
 
     Returns:
@@ -611,7 +611,7 @@ def wait_for_mp_server_from_url(
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
         server_url: URL used by the connector to reach the MP server.
-        zmq_context: Optional transport context used for health probing.
+        zmq_context: Legacy caller context, ignored by the gRPC client.
         api_key: Credential the readiness probe presents.
 
     Returns:
