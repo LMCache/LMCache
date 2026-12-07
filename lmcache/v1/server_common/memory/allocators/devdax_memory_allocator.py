@@ -15,8 +15,6 @@ import torch
 # First Party
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate, get_size_bytes
 from lmcache.v1.distributed.utils import check_dax_range, get_device_identity
-from lmcache.v1.memory_allocators.buffer_allocator import BufferAllocator
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
 from lmcache.v1.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
@@ -24,6 +22,10 @@ from lmcache.v1.memory_management import (
     MemoryObj,
     TensorMemoryObj,
     logger,
+)
+from lmcache.v1.server_common.memory.allocators.buffer_allocator import BufferAllocator
+from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+    TensorMemoryAllocator,
 )
 import lmcache.v1.memory_management as memory_management
 

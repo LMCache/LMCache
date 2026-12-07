@@ -48,13 +48,15 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.memory_allocators.ad_hoc_memory_allocator import AdHocMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
 from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.platform import consume_fd
+from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
+    AdHocMemoryAllocator,
+)
 
 # Test helpers
 from tests.v1.distributed.utils import single_row_spec

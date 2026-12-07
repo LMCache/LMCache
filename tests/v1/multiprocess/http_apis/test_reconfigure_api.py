@@ -17,13 +17,13 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaState,
-    DevDaxArenaStatus,
-)
 from lmcache.v1.mp_coordinator.registrar import keep_registered
 from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router as l1_router
 from lmcache.v1.multiprocess.http_apis.reconfigure_api import router
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaState,
+    DevDaxArenaStatus,
+)
 
 _DAX_OPS = ["status", "add", "remove", "resize"]
 
