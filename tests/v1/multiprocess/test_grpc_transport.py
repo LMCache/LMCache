@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 import importlib
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.client.heartbeat import send_ping
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
@@ -40,6 +42,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
 )
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.multiprocess.config import MPServerConfig
@@ -784,6 +787,104 @@ def test_generated_grpc_server_module_call_round_trips(
         payload=b"grpc:hello",
         error="",
     )
+
+
+def test_cancel_queued_grpc_rpc_after_wait_timeout() -> None:
+    """Explicit cancellation ends a queued unary RPC while the endpoint is down."""
+    with socket.socket() as endpoint:
+        endpoint.bind(("127.0.0.1", 0))
+        url = f"grpc://127.0.0.1:{endpoint.getsockname()[1]}"
+        with closing(RequestClientFactory.create(url)) as client:
+            probe = client.ping(None)
+            with pytest.raises(LMCacheTimeoutError):
+                probe.result(timeout=0.05)
+            assert probe.cancel()
+            assert probe.wait(timeout=1)
+            with pytest.raises(MPServerUnavailableError) as info:
+                probe.result()
+            assert info.value.code == "CANCELLED"
+
+
+def test_recovered_server_only_receives_fresh_heartbeat() -> None:
+    """The heartbeat abandons queued probes before the server becomes ready."""
+    seen: list[int | None] = []
+
+    class Module:
+        @request_handler(HandlerType.BLOCKING)
+        def ping(self, instance_id: int | None) -> bool:
+            seen.append(instance_id)
+            return True
+
+    with closing(GrpcMultiprocessServer("grpc://127.0.0.1:0", 1, 1, 1)) as server:
+        server.add_modules([Module()])
+        url = f"grpc://127.0.0.1:{server.bound_port}"
+        with closing(RequestClientFactory.create(url)) as client:
+            for instance_id in range(1, 4):
+                assert not send_ping(client, 0.05, instance_id)
+            server.start()
+            assert send_ping(client, 5, 4)
+            assert seen == [4]
+
+
+def test_cancel_in_flight_grpc_probe() -> None:
+    """A blocked server handler does not keep a cancelled client future open."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Module:
+        @request_handler(HandlerType.BLOCKING)
+        def ping(self, instance_id: int | None) -> bool:
+            if instance_id == 1:
+                entered.set()
+                release.wait(5)
+            return True
+
+    with closing(GrpcMultiprocessServer("grpc://127.0.0.1:0", 1, 1, 1)) as server:
+        server.add_modules([Module()])
+        server.start()
+        url = f"grpc://127.0.0.1:{server.bound_port}"
+        with closing(RequestClientFactory.create(url)) as client:
+            probe = client.ping(1)
+            try:
+                assert entered.wait(5)
+                with pytest.raises(LMCacheTimeoutError):
+                    probe.result(timeout=0)
+                assert probe.cancel()
+                assert probe.wait(timeout=1)
+                with pytest.raises(MPServerUnavailableError) as info:
+                    probe.result()
+                assert info.value.code == "CANCELLED"
+            finally:
+                release.set()
+            assert client.ping(2).result(timeout=5) is True
+
+
+def test_wait_timeout_leaves_ordinary_rpc_pending() -> None:
+    """A caller can retrieve the result of an ordinary RPC after a short wait."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Module:
+        @request_handler(HandlerType.BLOCKING)
+        def noop(self) -> str:
+            entered.set()
+            release.wait(5)
+            return "ready"
+
+    server = GrpcMultiprocessServer("grpc://127.0.0.1:0", 1, 1, 1)
+    with closing(server):
+        server.add_modules([Module()])
+        server.start()
+        url = f"grpc://127.0.0.1:{server.bound_port}"
+        with closing(RequestClientFactory.create(url)) as client:
+            future = client.noop()
+            try:
+                assert entered.wait(5)
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=0)
+            finally:
+                release.set()
+            assert future.result(timeout=5) == "ready"
 
 
 @pytest.mark.parametrize("grpc_server_mode", _GRPC_SERVER_MODES)

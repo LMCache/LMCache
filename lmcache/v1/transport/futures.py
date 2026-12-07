@@ -59,13 +59,20 @@ class MessagingStream(Iterator[T]):
 
 
 class MessagingFuture(Generic[T]):
-    def __init__(self) -> None:
+    def __init__(self, *, cancel: Callable[[], bool] | None = None) -> None:
+        """Create a future completed by the transport.
+
+        Args:
+            cancel: Optional transport callback that requests cancellation and
+                returns whether the transport accepted it.
+        """
         self.is_done_ = threading.Event()
         self.result_: T | None = None
         self.exception_: BaseException | None = None
         self._retained_references: list[object] = []
         self._callback_lock = threading.Lock()
         self._callbacks: list[Callable[["MessagingFuture[T]"], None]] = []
+        self._cancel = cancel
 
     def add_done_callback(self, fn: Callable[["MessagingFuture[T]"], None]) -> None:
         """Run ``fn(self)`` once the future completes.
@@ -87,6 +94,20 @@ class MessagingFuture(Generic[T]):
                 self._callbacks.append(fn)
                 return
         self._run_callback(fn)
+
+    def cancel(self) -> bool:
+        """Request cancellation without waiting for transport completion.
+
+        Returns:
+            True if the transport accepts the cancellation, otherwise False.
+            Repeated attempts and attempts on completed futures return False.
+            The transport reports completion separately.
+        """
+        with self._callback_lock:
+            if self.is_done_.is_set():
+                return False
+            cancel, self._cancel = self._cancel, None
+        return cancel() if cancel is not None else False
 
     def query(self) -> bool:
         """
@@ -164,6 +185,7 @@ class MessagingFuture(Generic[T]):
         """
         with self._callback_lock:
             self.result_ = result
+            self._cancel = None
             self.is_done_.set()
         self._run_callbacks()
 
@@ -179,6 +201,7 @@ class MessagingFuture(Generic[T]):
         """
         with self._callback_lock:
             self.exception_ = exception
+            self._cancel = None
             self.is_done_.set()
         self._run_callbacks()
 
@@ -428,6 +451,10 @@ class DeviceMessagingFuture(MessagingFuture[T]):
                 return True
             return self._event_backend.query_event(self.event_)
 
+        return False
+
+    def cancel(self) -> bool:
+        """Return False because device transfer completion follows its IPC event."""
         return False
 
     def set_result(self, result: T) -> None:

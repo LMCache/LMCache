@@ -9,7 +9,19 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
+from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.request_client import RequestClient
+
+
+def test_send_ping_cancels_timed_out_probe() -> None:
+    """An unanswered heartbeat releases its transport request."""
+    cancel = MagicMock(return_value=True)
+    client = MagicMock(spec=RequestClient)
+    client.ping.return_value = MessagingFuture[bool](cancel=cancel)
+
+    assert not send_ping(client, timeout=0)
+    cancel.assert_called_once_with()
 
 
 @pytest.mark.parametrize("first_recovery", [True, False])

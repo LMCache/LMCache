@@ -22,7 +22,7 @@ def send_ping(
     timeout: float,
     instance_id: int | None = None,
 ) -> bool:
-    """Send one MP server health probe.
+    """Send one MP server health probe and cancel it if the wait expires.
 
     Args:
         req_client: Request client used to send the probe.
@@ -33,9 +33,13 @@ def send_ping(
     Returns:
         ``True`` when the server responds healthy, otherwise ``False``.
     """
+    future = None
     try:
-        return req_client.ping(instance_id).result(timeout=timeout)
+        future = req_client.ping(instance_id)
+        return future.result(timeout=timeout)
     except TimeoutError:
+        if future is not None:
+            future.cancel()
         return False
     except Exception:
         logger.debug("LMCache heartbeat ping failed", exc_info=True)
