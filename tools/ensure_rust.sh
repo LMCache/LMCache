@@ -101,8 +101,23 @@ if ! lmcache_rust_probe_matches "$lmcache_rustc"; then
         mkdir -p "$PWD/build" || return 1
         lmcache_rust_shim_dir=$(mktemp -d "$PWD/build/lmcache-rustc.XXXXXX") || return 1
         lmcache_rust_probe="$lmcache_rust_shim_dir/rustc"
-        if ! printf '#!/bin/sh\nexec \047%s\047 "$@"\n' "$lmcache_rustc_quoted" > "$lmcache_rust_probe" ||
-            ! chmod u+x "$lmcache_rust_probe"; then
+        if ! {
+            cat <<'SH' &&
+#!/bin/sh
+# A compiler wrapper may look up rustc on PATH. Remove this shim first.
+shim_dir=${0%/*}
+path=:$PATH:
+while :; do
+    case "$path" in
+        *":$shim_dir:"*) path=${path%%":$shim_dir:"*}:${path#*":$shim_dir:"} ;;
+        *) break ;;
+    esac
+done
+path=${path#:}
+export PATH="${path%:}"
+SH
+            printf 'exec \047%s\047 "$@"\n' "$lmcache_rustc_quoted"
+        } > "$lmcache_rust_probe" || ! chmod u+x "$lmcache_rust_probe"; then
             rm -f "$lmcache_rust_probe"
             rmdir "$lmcache_rust_shim_dir"
             return 1
@@ -114,6 +129,7 @@ if ! lmcache_rust_probe_matches "$lmcache_rustc"; then
             echo "Could not run the checked Rust compiler through a shim in $PWD/build" >&2
             return 1
         fi
+        lmcache_rustc="$lmcache_rust_probe"
     fi
 fi
 export PATH="$lmcache_rust_path"
