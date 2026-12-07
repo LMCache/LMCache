@@ -91,6 +91,11 @@ def test_base_class_declares_every_op_as_instance_method() -> None:
         )
 
 
+def test_preopen_ipc_mapping_defaults_to_storage_import() -> None:
+    """A backend without native preopen lets PyTorch import storage directly."""
+    assert DeviceOps().preopen_ipc_mapping(0, b"handle") is None
+
+
 def test_base_class_has_python_fallback_types() -> None:
     """DeviceOps exposes the shared/native types it owns."""
     assert DeviceOps.PageBufferShapeDesc is PageBufferShapeDesc
