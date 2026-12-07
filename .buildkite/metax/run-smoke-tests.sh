@@ -17,8 +17,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/common-setup.sh"
 LMCACHE_TRACK_USAGE="false" \
 pytest --maxfail=1 \
     tests/v1/platform \
-    tests/v1/lmcache_native \
+    tests/lmcache_native \
     tests/v1/gpu_connector \
+    tests/v1/common/kv_format \
+    tests/v1/common/test_concrete_shape.py \
+    tests/v1/common/test_normalize_per_layer_formats.py \
+    tests/v1/common/test_utils_shape_desc.py \
     tests/v1/plugin \
     tests/cli/commands/query/test_query_coordinator.py \
     --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper.py \
