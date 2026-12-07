@@ -339,9 +339,9 @@ class BigtableL2Adapter(L2AdapterInterface):
             ttl_seconds=config.exists_cache_ttl_seconds,
         )
 
-        # Store logical sizes of keys
-        self._key_sizes: dict[ObjectKey, int] = {}
-        self._object_size_cache: dict[str, int] = {}
+        # Bytes charged by this adapter. A cold read records None so a later
+        # miss can notify listeners without debiting local usage.
+        self._key_sizes: dict[ObjectKey, int | None] = {}
 
         # Circuit breaker
         self._connection_failures = 0
@@ -877,13 +877,11 @@ class BigtableL2Adapter(L2AdapterInterface):
                         )
                     else:
                         with self._lock:
-                            is_new = key not in self._key_sizes
-                            self._key_sizes[key] = size
-                            self._object_size_cache[key_str] = size
+                            if self._key_sizes.get(key) is None:
+                                self._key_sizes[key] = size
+                                newly_stored_keys.append(key)
+                                newly_stored_sizes.append(size)
                             self._exists_cache.put(key_str, True)
-                        if is_new:
-                            newly_stored_keys.append(key)
-                            newly_stored_sizes.append(size)
 
                 bytes_transferred = sum(newly_stored_sizes)
 
@@ -902,6 +900,13 @@ class BigtableL2Adapter(L2AdapterInterface):
         if newly_stored_keys:
             self._notify_keys_stored(newly_stored_keys, newly_stored_sizes)
         self._store_efd.notify()
+
+    def _forget_key(self, key: ObjectKey) -> int | None:
+        """Forget the row and return its local charge, or None if unknown."""
+        with self._lock:
+            if key not in self._key_sizes:
+                return None
+            return self._key_sizes.pop(key) or 0
 
     async def _execute_lookup(
         self,
@@ -977,9 +982,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                             locked_by_me.append(key)
                     else:
                         self._exists_cache.put(key_str, False)
-                        with self._lock:
-                            size = self._key_sizes.pop(key, None)
-                            self._object_size_cache.pop(key_str, None)
+                        size = self._forget_key(key)
                         if size is not None:
                             ghost_keys.append(key)
                             ghost_sizes.append(size)
@@ -1071,9 +1074,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                         continue
 
                     if result is None:
-                        with self._lock:
-                            size = self._key_sizes.pop(key, None)
-                            self._object_size_cache.pop(key_str, None)
+                        size = self._forget_key(key)
                         if size is not None:
                             ghost_keys.append(key)
                             ghost_sizes.append(size)
@@ -1094,9 +1095,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                                 key_str,
                                 e,
                             )
-                            with self._lock:
-                                size = self._key_sizes.pop(key, None)
-                                self._object_size_cache.pop(key_str, None)
+                            size = self._forget_key(key)
                             if size is not None:
                                 ghost_keys.append(key)
                                 ghost_sizes.append(size)
@@ -1110,9 +1109,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                             self._config.column_name,
                             key_str,
                         )
-                        with self._lock:
-                            size = self._key_sizes.pop(key, None)
-                            self._object_size_cache.pop(key_str, None)
+                        size = self._forget_key(key)
                         if size is not None:
                             ghost_keys.append(key)
                             ghost_sizes.append(size)
@@ -1130,9 +1127,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                             expected,
                             num_read,
                         )
-                        with self._lock:
-                            size = self._key_sizes.pop(key, None)
-                            self._object_size_cache.pop(key_str, None)
+                        size = self._forget_key(key)
                         if size is not None:
                             ghost_keys.append(key)
                             ghost_sizes.append(size)
@@ -1143,10 +1138,8 @@ class BigtableL2Adapter(L2AdapterInterface):
                     bitmap.set(idx)
                     any_success = True
 
-                    # Update size tracking
                     with self._lock:
-                        self._key_sizes[key] = num_read
-                        self._object_size_cache[key_str] = num_read
+                        self._key_sizes.setdefault(key, None)
 
                 if last_error is None:
                     self._record_connection_outcome(None)
@@ -1208,7 +1201,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                     else:
                         with self._lock:
                             sz = self._key_sizes.pop(key, None)
-                            self._object_size_cache.pop(key_str, None)
                             self._exists_cache.invalidate(key_str)
                         deleted_keys.append(key)
                         deleted_sizes.append(sz if sz is not None else 0)
