@@ -273,17 +273,29 @@ def attention_layer_names_from_vllm(
         return list(kv_caches.keys())
 
     # Third Party
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1 import kv_cache_interface
+
+    attention_spec_cls = getattr(
+        kv_cache_interface, "FullAttentionSpec", kv_cache_interface.AttentionSpec
+    )
 
     full_attention_groups = []
     for group in vllm_groups:
+        manager_config = getattr(group, "manager_config", None)
+        if manager_config is not None:
+            if (
+                getattr(manager_config.manager_cls, "__name__", None)
+                == "FullAttentionManager"
+            ):
+                full_attention_groups.append(group)
+            continue
         # vLLM with vllm-project/vllm#61452 keeps per-layer specs on the group.
         specs = getattr(group, "kv_cache_specs", None)
         group_specs = (
             specs.values() if isinstance(specs, dict) else [group.kv_cache_spec]
         )
         if any(
-            isinstance(spec, FullAttentionSpec)
+            isinstance(spec, attention_spec_cls)
             and type(spec).__name__ != "HiddenStateCacheSpec"
             and getattr(spec, "sliding_window", None) is None
             and getattr(spec, "attention_chunk_size", None) is None

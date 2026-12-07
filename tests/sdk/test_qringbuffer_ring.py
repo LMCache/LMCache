@@ -159,9 +159,8 @@ def test_get_tensor_prefers_the_first_matching_name() -> None:
 def _attention_spec() -> object:
     """Build an attention spec for layer selection across vLLM versions."""
     kv_iface = pytest.importorskip("vllm.v1.kv_cache_interface")
-    return kv_iface.FullAttentionSpec(
-        block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16
-    )
+    spec_cls = getattr(kv_iface, "FullAttentionSpec", kv_iface.AttentionSpec)
+    return spec_cls(block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
 
 
 def _caches(*names: str) -> dict[str, torch.Tensor]:
