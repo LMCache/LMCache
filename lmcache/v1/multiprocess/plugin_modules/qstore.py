@@ -12,6 +12,7 @@ when the server is started with
 """
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 import math
@@ -47,6 +48,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
@@ -477,7 +479,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             layout_hints: See LayoutHints.  Forwarded to
                 GPUCacheContext for GPU KV format detection.
             engine_group_infos: Engine-neutral KV cache group metadata
-                (already msgspec-decoded by the message queue).
+                (already decoded by the request transport).
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
 
@@ -486,7 +488,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 existing model layout, or the instance is already registered
                 with different metadata.
         """
-        chunk_size = self._ctx.chunk_size if chunk_size is None else chunk_size
+        chunk_size = self._ctx.default_chunk_size if chunk_size is None else chunk_size
         self._ctx.validate_chunk_size(chunk_size)
         now = time.monotonic()
         # NOOP-register: an already-registered instance (e.g. a recovering
@@ -527,6 +529,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             object_group_transfer=transfer_kv_per_object_group,
             buffer_registration=GDSBufferRegistration(),
         )
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
+            build_dma_contexts(
+                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+            )
+            rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
         event_backend = get_event_ipc_backend(cache_context.device)
         event_backend.check_event_support(cache_context.device)
@@ -976,8 +984,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
     ) -> list[_SDKObjects]:
         """Return the objects a SDK transfer moves, in transfer order.
 
-        Every chunk of each object group, read or written whole. Only
-        full-attention groups (no sliding window) are transferred.
+        Every chunk of the key's range in each object group, read or written
+        whole, of any kind (attention, recurrent or aux); for a
+        windowed group (the query ring's, or a hybrid model's recurrent
+        state), the caller sends just the window's trailing chunks, which are
+        the ones its lookup locked.
 
         Args:
             kv_context: The KV registration's cache context.
@@ -990,21 +1001,14 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             One entry per object group, in ascending group order.
 
         Raises:
-            ValueError: If a group is unknown, not full attention, or has a
-                sliding window.
+            ValueError: If a group is unknown.
         """
         manager = kv_context.kv_layer_groups_manager
         num_object_groups = manager.num_object_groups
-        attn_desc = manager.get_attn_desc()
-        kinds = attn_desc.group_kinds or ("attention",) * num_object_groups
         keys_per_group = self._ctx.resolve_obj_keys(key, list(range(num_object_groups)))
         plan: list[_SDKObjects] = []
         for group_id in sorted(set(object_group_ids)):
-            if (
-                not 0 <= group_id < num_object_groups
-                or kinds[group_id] != "attention"
-                or attn_desc.num_chunks_in_sw[group_id] >= 0
-            ):
+            if not 0 <= group_id < num_object_groups:
                 raise ValueError(f"object group {group_id} cannot be transferred")
             keys = list(keys_per_group[group_id])
             layout = get_layout_desc(kv_context, chunk_size, object_group_id=group_id)

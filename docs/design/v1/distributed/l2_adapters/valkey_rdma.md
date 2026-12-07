@@ -259,13 +259,13 @@ JSON schema (CLI `--l2-adapter`); every `valkey` field is accepted, plus:
 
 ## Testing
 
-- `tests/v1/distributed/test_valkey_l2_adapter_rdma.py` — unit tests
+- `tests/v1/distributed/l2_adapters/valkey/test_valkey_l2_adapter_rdma.py` — unit tests
   against an in-process fake of glide's RDMA API. The fake records every
   registration and every transfer window, so the tests assert that each
   worker registers the whole arena, that each window is the object's own
   offset and size, and that bytes land in and are read from the arena
   tensor directly.
-- `tests/v1/distributed/test_valkey_l2_adapter_rdma_integration.py` —
+- `tests/v1/distributed/l2_adapters/valkey/test_valkey_l2_adapter_rdma_integration.py` —
   real transfers against a valkey-server running the module with the
   `Emulated` fabric provider and `valkey-glide-sync` built with RDMA, using
   the `tcp` provider. Skipped unless `LMCACHE_VALKEY_RDMA_SERVER` names a

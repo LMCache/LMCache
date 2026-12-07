@@ -51,7 +51,7 @@ class FakeProcess:
 
 
 class FakeFuture:
-    """Minimal future double for ZMQ health checks."""
+    """Minimal future double for health checks."""
 
     def __init__(
         self,
@@ -231,9 +231,9 @@ def test_enabled_autostart_rejects_invalid_transport_url(server_url: str) -> Non
         )
 
 
-def test_grpc_url_starts_a_grpc_server(monkeypatch) -> None:
-    """A grpc:// endpoint starts a gRPC server, so its PING and the connector
-    reach the server over the transport the URL names."""
+@pytest.mark.parametrize("scheme", ["grpc", "tcp"])
+def test_grpc_url_starts_a_grpc_server(monkeypatch, scheme: str) -> None:
+    """Both grpc:// and legacy tcp:// endpoints start a gRPC server."""
     configs = []
 
     class FakeLauncher:
@@ -252,7 +252,7 @@ def test_grpc_url_starts_a_grpc_server(monkeypatch) -> None:
             "lmcache.mp.autostart": True,
             "lmcache.mp.autostart.server_args": "--grpc-server-mode aio",
         },
-        server_url="grpc://127.0.0.1:6555",
+        server_url=f"{scheme}://127.0.0.1:6555",
         zmq_context=MagicMock(),
     )
 
@@ -304,7 +304,7 @@ def test_config_import_works_without_torch() -> None:
         "--http-host=0.0.0.0",
         "--http-ho=0.0.0.0",
         "--transport grpc",
-        "--transport=zmq",
+        "--transport=grpc",
     ],
 )
 def test_config_rejects_endpoint_server_args(server_args: str) -> None:
@@ -330,7 +330,7 @@ def test_config_rejects_endpoint_server_args(server_args: str) -> None:
     ],
 )
 def test_config_rejects_ipv6_hosts(server_host: str) -> None:
-    """Accepting an IPv6 host must not imply unsupported ZMQ IPv6 transport."""
+    """Autostart rejects IPv6 hosts before launching a server."""
     with pytest.raises(ValueError, match="IPv6 is not supported"):
         MPServerAutostartConfig.from_extra_config(
             extra_config={"lmcache.mp.autostart": True},
@@ -658,7 +658,30 @@ def test_launcher_skips_start_when_server_already_healthy(monkeypatch) -> None:
     popen_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("transport", ["grpc", "zmq"])
+def test_launcher_without_server_package_fails_before_spawning(monkeypatch) -> None:
+    """With no server to start, the error names the full distribution."""
+    popen_mock = MagicMock()
+    monkeypatch.setattr(
+        launcher_mod,
+        "is_mp_server_healthy",
+        lambda server_url, zmq_context, **_: False,
+    )
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", popen_mock)
+    # As under lmcache-client, which has no lmcache.v1.multiprocess.
+    monkeypatch.setitem(sys.modules, "lmcache.v1.multiprocess", None)
+    config = MPServerAutostartConfig.from_extra_config(
+        extra_config={"lmcache.mp.autostart": True},
+        server_host="grpc://localhost",
+        server_port=5555,
+    )
+
+    with pytest.raises(RuntimeError, match="full lmcache distribution"):
+        MPServerLauncher(config).start("grpc://localhost:5555", MagicMock())
+
+    popen_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["grpc"])
 def test_launcher_starts_command_and_waits_until_healthy(
     monkeypatch, transport: str
 ) -> None:
@@ -672,7 +695,7 @@ def test_launcher_starts_command_and_waits_until_healthy(
         lambda server_url, zmq_context, **_: next(health_results),
     )
     monkeypatch.setattr(launcher_mod.subprocess, "Popen", popen_mock)
-    scheme = "grpc" if transport == "grpc" else "tcp"
+    scheme = "grpc"
     config = MPServerAutostartConfig.from_extra_config(
         extra_config={"lmcache.mp.autostart": True},
         server_host=f"{scheme}://localhost",
@@ -749,7 +772,7 @@ def test_launcher_early_exit_raises_connection_error(monkeypatch) -> None:
         MPServerLauncher(config).start("tcp://localhost:5555", MagicMock())
 
 
-def test_health_probe_sends_zmq_ping_and_closes_client(monkeypatch) -> None:
+def test_health_probe_sends_ping_and_closes_client(monkeypatch) -> None:
     FakeMessageQueueClient.instances = []
     FakeMessageQueueClient.future = FakeFuture(True)
     patch_mp_health_modules(monkeypatch)
@@ -790,7 +813,7 @@ def test_health_probe_presents_the_configured_api_key(monkeypatch) -> None:
     assert FakeMessageQueueClient.instances[0].api_key == "server-side-key"
 
 
-def test_health_probe_returns_false_on_zmq_ping_timeout(monkeypatch) -> None:
+def test_health_probe_returns_false_on_ping_timeout(monkeypatch) -> None:
     FakeMessageQueueClient.instances = []
     FakeMessageQueueClient.future = FakeFuture(error=TimeoutError())
     patch_mp_health_modules(monkeypatch)
