@@ -407,11 +407,7 @@ def test_subpaged_edit_rejects_permuted_split_registration(edits):
     """A permuted rank-5 tensor must fail loudly rather than be re-viewed.
 
     vLLM <= 0.25.x under HND registers rank 5 with stride order
-    ``(0, 1, 3, 2, 4)``. Re-viewing it in memory order would succeed and then
-    be misread downstream -- the edited view is NHD-shaped, so the HND
-    detector branch reads its block size from the synthetic ``num_heads`` axis
-    and resolves 1. This rule's whole purpose is to prevent a silently wrong
-    block size, so it must not introduce one.
+    ``(0, 1, 3, 2, 4)``. Rank 5 keeps a strict contiguity guard for it.
     """
     physical = torch.zeros(
         NUM_KERNEL_PAGES,
@@ -427,6 +423,52 @@ def test_subpaged_edit_rejects_permuted_split_registration(edits):
     assert registered.shape[2] == KERNEL_BLOCK_SIZE
     with pytest.raises(ValueError, match="must be contiguous"):
         _edit_attention(edits, registered)
+
+
+@pytest.mark.parametrize(
+    ("kv_layout", "fmt"),
+    [
+        ("NHD", "NL_X_NB_TWO_BS_NH_HS"),
+        ("BLNHC", "NL_X_NB_TWO_BS_NH_HS"),
+        ("HND", "NL_X_NB_TWO_NH_BS_HS"),
+        ("BLHNC", "NL_X_NB_TWO_NH_BS_HS"),
+    ],
+)
+@pytest.mark.parametrize("make_cache", [_fused_kv_cache, _split_kv_cache, None])
+def test_edited_view_detects_under_layout_hint(edits, make_cache, kv_layout, fmt):
+    """Edited views must detect at the logical block size under every hint.
+
+    FlashInfer defaults to HND on Blackwell. An NHD-only view made the
+    detector read block_size (576 for Qwen3.5-0.8B) as the head count.
+    None runs the Mamba page view.
+    """
+    # First Party
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.common.utils import (
+        get_block_size,
+        get_num_heads,
+        normalize_kv_and_discover_format,
+    )
+
+    hints = {"kv_layout": kv_layout}
+    if make_cache is None:
+        caches, page_bytes, physical = _mamba_kv_cache()
+        viewed = edits._MambaPageViewEdit().apply(
+            _mamba_spec(page_bytes), caches, hints
+        )
+    else:
+        physical = make_cache()
+        config, kv_caches = _hybrid_config(physical)
+        viewed = edits.apply_kv_cache_group_edits(config, kv_caches, hints)["attn.0"]
+
+    found, normalized = normalize_kv_and_discover_format(
+        [viewed], EngineType.VLLM, hints
+    )
+    assert found.name == fmt
+    assert get_block_size(normalized, found) == LOGICAL_BLOCK_SIZE
+    assert get_num_heads(normalized, found) == 1
+    assert normalized[0].data_ptr() == physical.data_ptr()
+    torch.testing.assert_close(normalized[0].reshape(-1), physical.reshape(-1))
 
 
 def test_subpaged_edit_rejects_untiled_page(edits):
