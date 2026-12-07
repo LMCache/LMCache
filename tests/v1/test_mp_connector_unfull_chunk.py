@@ -2,7 +2,9 @@
 """The MP connector stores, finds and retrieves the unfull chunk."""
 
 # Standard
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 # Third Party
@@ -11,10 +13,42 @@ import pytest
 pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 
 # Third Party
+from vllm.config import KVTransferConfig, VllmConfig  # noqa: E402
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
+    KVConnectorRole,
+)
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
+try:
+    # Third Party
+    from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind  # noqa: F401
+except ImportError:  # vLLM with vllm-project/vllm#61452
+    # Third Party
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[attr-defined]
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (  # type: ignore[attr-defined]
+        KVCacheGroup,
+        ManagerConfig,
+    )
+
+    # Groups name their manager; LMCache reads a layer's kind from it.
+    GROUPS_HAVE_MANAGER_CONFIG = True
+    # vllm-project/vllm#63830 removed mamba_cache_mode: Mamba prefix caching
+    # is align mode only.
+    HAS_ALL_MODE_MAMBA = "mamba_cache_mode" in MambaManager.Params.__dataclass_fields__
+else:
+    GROUPS_HAVE_MANAGER_CONFIG = False
+    HAS_ALL_MODE_MAMBA = True
+
+needs_all_mode_mamba = pytest.mark.skipif(
+    not HAS_ALL_MODE_MAMBA, reason="vLLM after vllm-project/vllm#63830 has no all mode"
+)
+
 # First Party
+from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
 from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
     LMCacheMPConnector,
 )
@@ -35,6 +69,26 @@ TAIL_BOUNDARY = (PROMPT - 1) // GRID * GRID
 GROUP_TOKENS_PER_BLOCK = [16, CHUNK]
 MAMBA_BLOCKS = [500, 501, 502]
 BOUNDARY_STATE_BLOCK = 900
+
+
+# Doubles for vLLM KV cache specs, which LMCache detects by class name; they
+# keep the hybrid constructor tests independent of vLLM's spec API.
+
+
+@dataclass(frozen=True)
+class AttentionSpec:
+    block_size: int
+
+
+@dataclass(frozen=True)
+class FullAttentionSpec(AttentionSpec):
+    pass
+
+
+@dataclass(frozen=True)
+class MambaSpec:
+    block_size: int
+    mamba_cache_mode: str
 
 
 def test_mamba_tail_boundary_is_where_vllm_offered_a_boundary_state():
@@ -72,6 +126,60 @@ def test_prompt_ending_request_also_stores_its_exact_tail():
         # The running Mamba block holds the state at P: nothing runs after.
         (PROMPT, MAMBA_BLOCKS[2:]),
     ]
+
+
+def test_mamba_exact_tail_is_not_stored_under_speculative_decoding():
+    """With speculative decoding, an align-mode Mamba model saves only the grid
+    tail: draft tokens advance its running state block past the prompt end."""
+    tracker = _tracker(max_tokens=1)
+    tracker.increase_num_scheduled_tokens(PROMPT)
+
+    metas = _store_tails(
+        tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}}, num_speculative_tokens=2
+    )
+
+    assert [(meta.op.end, meta.op.block_ids[1]) for meta in metas] == [
+        (TAIL_BOUNDARY, [BOUNDARY_STATE_BLOCK]),
+    ]
+
+
+def test_attention_tails_are_stored_under_speculative_decoding():
+    """An attention-only model saves both tails: draft tokens are written
+    after the prompt, so the saved rows never change."""
+    tracker = _tracker(max_tokens=1)
+    tracker.increase_num_scheduled_tokens(PROMPT)
+
+    metas = _store_tails(
+        tracker, {}, boundary_state_groups=(), num_speculative_tokens=2
+    )
+
+    assert [meta.op.end for meta in metas] == [TAIL_BOUNDARY, PROMPT]
+
+
+def test_speculative_decoding_does_not_block_unfull_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unfull chunks can be turned on together with speculative decoding."""
+    _construct_scheduler(monkeypatch, num_speculative_tokens=2)
+
+
+@needs_all_mode_mamba
+def test_unfull_chunk_rejects_draft_tokens_for_all_mode_mamba(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outside align mode vLLM offers no boundary-state snapshot, so a tail
+    would read the running Mamba block that draft tokens advance."""
+    with pytest.raises(ValueError, match="align-mode Mamba"):
+        _construct_scheduler(
+            monkeypatch, num_speculative_tokens=2, mamba_cache_mode="all"
+        )
+
+
+@needs_all_mode_mamba
+def test_unfull_chunk_accepts_all_mode_mamba_without_draft_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _construct_scheduler(monkeypatch, num_speculative_tokens=0, mamba_cache_mode="all")
 
 
 def test_exact_tail_waits_for_the_whole_prompt():
@@ -396,6 +504,33 @@ def test_boundary_state_block_is_pinned_until_the_request_is_sent():
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
+def test_connector_skips_the_mamba_exact_tail_under_speculative_decoding():
+    connector, _ = _connector(lookup_hit=0)
+    pool = MagicMock()
+    pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
+    connector._gpu_block_pool = pool
+    connector._boundary_state_groups = [1]
+    connector._pinned_boundary_state_blocks = {}
+    connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
+    connector._num_speculative_tokens = 2
+    tracker = _tracker(max_tokens=1)
+    tracker.increase_num_scheduled_tokens(PROMPT)
+    scheduler_output = SimpleNamespace(
+        kv_connector_block_state=SimpleNamespace(
+            boundary_state_offloads={
+                "req-0": [(1, BOUNDARY_STATE_BLOCK, TAIL_BOUNDARY)]
+            }
+        )
+    )
+    metadata = MagicMock()
+
+    connector._add_unfull_chunk_stores(scheduler_output, tracker, metadata)
+
+    assert [
+        call.args[0].op.end for call in metadata.add_request_metadata.call_args_list
+    ] == [TAIL_BOUNDARY]
+
+
 def test_pinned_boundary_state_block_is_released_after_a_preemption():
     """A request stores its tail, is preempted, then hits the whole tail and
     stores nothing more. It still delays its free, so the block it pinned
@@ -439,6 +574,73 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption():
         )
     )
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
+
+
+def _construct_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+    num_speculative_tokens: int,
+    mamba_cache_mode: str | None = None,
+) -> LMCacheMPConnector:
+    """Build a scheduler connector with ``save_unfull_chunk`` through
+    ``__init__``; with ``mamba_cache_mode``, the model is an attention + Mamba
+    hybrid in that mode."""
+    monkeypatch.setattr(
+        connector_mod,
+        "LMCacheMPSchedulerAdapter",
+        lambda **kwargs: MagicMock(lmcache_tokens_per_chunk=CHUNK),
+    )
+    monkeypatch.setattr(connector_mod, "print_banner_once", MagicMock())
+    monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda config: {})
+    cache_config = SimpleNamespace(block_size=GRID, enable_prefix_caching=True)
+    kv_cache_config = None
+    if mamba_cache_mode is not None:
+        cache_config.mamba_cache_mode = mamba_cache_mode
+        attn_spec: Any = FullAttentionSpec(block_size=GRID)
+        mamba_spec: Any = MambaSpec(block_size=CHUNK, mamba_cache_mode=mamba_cache_mode)
+        groups: list[Any]
+        if GROUPS_HAVE_MANAGER_CONFIG:
+            groups = [
+                KVCacheGroup(
+                    {"attn": attn_spec},
+                    ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+                    GRID,
+                ),
+                KVCacheGroup(
+                    {"mamba": mamba_spec},
+                    ManagerConfig(
+                        MambaManager,
+                        MambaManager.Params(mamba_cache_mode=mamba_cache_mode),
+                    ),
+                    CHUNK,
+                ),
+            ]
+        else:
+            groups = [
+                SimpleNamespace(layer_names=["attn"], kv_cache_spec=attn_spec),
+                SimpleNamespace(layer_names=["mamba"], kv_cache_spec=mamba_spec),
+            ]
+        kv_cache_config = SimpleNamespace(has_mamba_layers=True, kv_cache_groups=groups)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(model="test-model", use_mla=False),
+        parallel_config=SimpleNamespace(
+            world_size=1, rank=0, tensor_parallel_size=1, pipeline_parallel_size=1
+        ),
+        cache_config=cache_config,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.save_unfull_chunk": True},
+        ),
+    )
+    return LMCacheMPConnector(
+        cast(VllmConfig, vllm_config),
+        KVConnectorRole.SCHEDULER,
+        kv_cache_config,  # type: ignore[arg-type]
+    )
 
 
 def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
@@ -501,6 +703,7 @@ def _store_tails(
     tracker: LMCacheMPRequestTracker,
     boundary_state_blocks: dict[int, dict[int, int]],
     boundary_state_groups: tuple[int, ...] = (1,),
+    num_speculative_tokens: int = 0,
 ) -> list[LMCacheMPRequestMetadata]:
     stores = LMCacheMPRequestMetadata.GetUnfullChunkStoreMetadata(
         tracker,
@@ -509,5 +712,6 @@ def _store_tails(
         GRID,
         boundary_state_blocks,
         boundary_state_groups,
+        num_speculative_tokens=num_speculative_tokens,
     )
     return [meta for meta, _block_ids in stores]

@@ -3,8 +3,9 @@
 
 :class:`DeviceIPCWrapper` is the abstract base for KV-cache IPC wrapper
 implementations. Every concrete wrapper subclasses it so they share the
-single msgspec ext code (1). A data-only descriptor selects the concrete
-implementation among the wrappers that registered device specs declare.
+single ``DeviceIpcWrapper`` gRPC message. A data-only descriptor selects the
+concrete implementation among the wrappers that registered device specs
+declare.
 """
 
 # Future
@@ -77,8 +78,8 @@ class DeviceIPCWrapper:
     abstraction, equality, and data-only (de)serialization.
 
     Every wire-level wrapper subclasses this so they share the single
-    msgspec ext code (1) registered for ``DeviceIPCWrapper``. Explicit
-    descriptor tags preserve concrete wrapper identity without unpickling.
+    message codec registered for ``DeviceIPCWrapper``. Explicit descriptor
+    tags preserve concrete wrapper identity without unpickling.
 
     Subclasses implement ``__init__`` (populate the interface fields from a
     tensor) and ``to_tensor`` (reconstruct the tensor from the handle).

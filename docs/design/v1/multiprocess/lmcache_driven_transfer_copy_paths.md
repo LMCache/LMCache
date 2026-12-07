@@ -391,17 +391,17 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   MLA stride, and pin-boundary splitting; single-head HND layouts (including
   DeepSeek-V4.1's packed sliding-window block); rejection of multi-head HND
   layouts and out-of-range ids.
-- `tests/v1/multiprocess/test_direct_transfer_dispatch.py`: eligibility and
-  dispatch (CPU only).
-- `tests/v1/multiprocess/test_transfer_engines.py`: memory tags to engine,
-  the split into runs (including missing entries), the routing of each
-  run with its chunk range, the unimplemented NIC engine, and `run_step`:
-  an on-stream step is staged then launched, an off-stream step reaches
-  its context at the flush, and `flush` reports each case (CPU only).
-- `tests/v1/multiprocess/test_staged_loop.py`: the per-batch loop's chunk
-  range, block-id slices, skipped chunks, missing objects and the order of
-  staging and kernels (CPU only, fakes).
-- `tests/v1/multiprocess/test_direct_copy_planner_gpu.py`: a group split
-  across engines gives the same bytes as one engine moving it whole, with
-  the skipped prefix in a direct or a staged run and host runs on the
-  direct copy or the native plan.
+- `tests/v1/multiprocess/object_group_transfer/test_direct_transfer_dispatch.py`:
+  eligibility and dispatch (CPU only).
+- `tests/v1/multiprocess/object_group_transfer/test_transfer_engines.py`: memory
+  tags to engine, the split into runs (including missing entries), the routing
+  of each run with its chunk range, the unimplemented NIC engine, and
+  `run_step`: an on-stream step is staged then launched, an off-stream step
+  reaches its context at the flush, and `flush` reports each case (CPU only).
+- `tests/v1/multiprocess/object_group_transfer/test_staged_loop.py`: the
+  per-batch loop's chunk range, block-id slices, skipped chunks, missing objects
+  and the order of staging and kernels (CPU only, fakes).
+- `tests/v1/multiprocess/object_group_transfer/test_direct_copy_planner_gpu.py`:
+  a group split across engines gives the same bytes as one engine moving it
+  whole, with the skipped prefix in a direct or a staged run and host runs on
+  the direct copy or the native plan.

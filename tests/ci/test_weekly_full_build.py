@@ -57,7 +57,7 @@ def _label_for(pattern: str) -> str:
         return label
     if pattern.startswith("^") and pattern.endswith("$"):
         return re.sub(r"\\([()+])", r"\1", label)
-    return f":compression: vllm{label}zmq"
+    return f":compression: vllm{label}grpc"
 
 
 def _passing_builds(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -140,7 +140,7 @@ def test_unsupported_workload_skip_fails_unless_expected(
             {
                 "context": "weekly-skip-123",
                 "body_html": "<p>Skipped as unsupported: "
-                "<code>:compression: sglang / sleep_mode / zmq</code></p>",
+                "<code>:compression: sglang / sleep_mode / grpc</code></p>",
             }
         ]
     }
@@ -180,7 +180,7 @@ def test_manifest_allows_expected_sglang_unsupported_skips(
 @pytest.mark.parametrize(
     "label",
     [
-        ":test_tube: Verify SGLang nightly / zmq",
+        ":test_tube: Verify SGLang nightly / grpc",
         ":pushpin: Pin verified vLLM nightly",
         ":fast_forward: Skip expensive multiprocess CI",
     ],
