@@ -728,7 +728,7 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
 
 @dataclass
 class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
-    """Worker -> Scheduler metadata for completed store events.
+    """Worker -> Scheduler metadata for completed stores and resident KV lengths.
 
     Attributes:
         completed_store_requests: Newly completed stores of this worker, as
@@ -743,10 +743,13 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             breaks the request's stored-prefix chain so later chunks are not
             stored unreachable. ``aggregate()`` unions the sets: one rank's
             failure breaks the chain even when the other ranks succeeded.
+        resident_kv_updates: Request ID to absolute resident KV length after
+            synchronized compaction.
     """
 
     completed_store_requests: dict[str, int]
     failed_store_requests: set[str] = field(default_factory=set)
+    resident_kv_updates: dict[str, int] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -758,15 +761,28 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
 
         Returns:
             A new metadata whose completion counts are summed per request,
-            and whose failed-request sets are unioned.
+            whose failed-request sets are unioned, and whose resident updates
+            are merged without modifying the input reports.
+
+        Raises:
+            ValueError: Conflicting resident lengths for the same request.
         """
         assert isinstance(other, LMCacheMPWorkerMetadata)
         merged = dict(self.completed_store_requests)
         for k, v in other.completed_store_requests.items():
             merged[k] = merged.get(k, 0) + v
+        resident_updates = dict(self.resident_kv_updates)
+        for request_id, update in other.resident_kv_updates.items():
+            if (
+                request_id in resident_updates
+                and resident_updates[request_id] != update
+            ):
+                raise ValueError("Conflicting token-drop resident updates")
+            resident_updates[request_id] = update
         return LMCacheMPWorkerMetadata(
             completed_store_requests=merged,
             failed_store_requests=(
                 self.failed_store_requests | other.failed_store_requests
             ),
+            resident_kv_updates=resident_updates,
         )
