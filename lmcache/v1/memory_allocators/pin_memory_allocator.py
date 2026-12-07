@@ -9,7 +9,7 @@ import threading
 import torch
 
 # First Party
-from lmcache.utils import _lmcache_nvtx_annotate
+from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
 )
@@ -30,6 +30,14 @@ class PinMemoryAllocator(MemoryAllocatorInterface):
         :param int size: The size of the pinned memory in bytes.
         """
         self.size = size
+        segment_bytes = memory_management.pinned_pool_segment_bytes(size)
+        if use_paging and segment_bytes is not None:
+            # Pages are laid out back to back, so one could lie across a
+            # boundary between two host registrations.
+            raise ValueError(
+                "Paged allocation is not supported for a pinned pool that is "
+                "registered in more than one range"
+            )
         self.buffer = memory_management._allocate_cpu_memory(size)
         self._unregistered = False
 
@@ -49,7 +57,9 @@ class PinMemoryAllocator(MemoryAllocatorInterface):
                 fmt=kwargs["fmt"],
             )
         else:
-            self.allocator = TensorMemoryAllocator(self.buffer)
+            self.allocator = TensorMemoryAllocator(
+                self.buffer, segment_bytes=segment_bytes
+            )
 
         self.host_mem_lock = threading.Lock() if not use_paging else nullcontext()
 
