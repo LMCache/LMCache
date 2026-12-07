@@ -51,35 +51,47 @@ lmcache_rust_supported() {
         '
 }
 
-if [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && ! lmcache_rust_supported; then
-    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-fi
 if ! lmcache_rust_supported; then
-    if ! command -v rustup >/dev/null 2>&1 &&
-        [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]; then
-        if ! command -v curl >/dev/null 2>&1; then
-            echo "Install curl or provide a supported Rust toolchain to build LMCache" >&2
-            return 1
-        fi
-        (
-            installer=$(curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs) &&
-                printf '%s\n' "$installer" | sh -s -- -y --quiet --profile minimal --no-modify-path --default-toolchain none
-        ) || return 1
-    fi
-    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=stable
-    if ! lmcache_stable_rustc=$(rustup which --toolchain stable rustc 2>/dev/null) ||
-        ! lmcache_stable_cargo=$(rustup which --toolchain stable cargo 2>/dev/null) || \
-        ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
-        rustup toolchain install stable --profile minimal || return 1
-        lmcache_stable_rustc=$(rustup which --toolchain stable rustc) || return 1
-        lmcache_stable_cargo=$(rustup which --toolchain stable cargo) || return 1
-    fi
-    if ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
-        printf 'Cargo and rustc must share a release series and both meet the Rust minimum (%s)\n' \
-            "$lmcache_rust_minimum" >&2
+    if [ -n "${CARGO_HOME:-}" ]; then
+        lmcache_rust_cargo_home=$CARGO_HOME
+    elif [ -n "${HOME:-}" ]; then
+        lmcache_rust_cargo_home=$HOME/.cargo
+    else
+        echo "Set CARGO_HOME or HOME, or provide a supported Rust toolchain to build LMCache" >&2
         return 1
     fi
+
+    if [ -x "$lmcache_rust_cargo_home/bin/cargo" ]; then
+        export PATH="$lmcache_rust_cargo_home/bin:$PATH"
+    fi
+    if ! lmcache_rust_supported; then
+        if ! command -v rustup >/dev/null 2>&1 &&
+            [ ! -x "$lmcache_rust_cargo_home/bin/rustup" ]; then
+            if ! command -v curl >/dev/null 2>&1; then
+                echo "Install curl or provide a supported Rust toolchain to build LMCache" >&2
+                return 1
+            fi
+            (
+                installer=$(curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs) &&
+                    printf '%s\n' "$installer" | sh -s -- -y --quiet --profile minimal --no-modify-path --default-toolchain none
+            ) || return 1
+        fi
+        export PATH="$lmcache_rust_cargo_home/bin:$PATH"
+        export RUSTUP_TOOLCHAIN=stable
+        if ! lmcache_stable_rustc=$(rustup which --toolchain stable rustc 2>/dev/null) ||
+            ! lmcache_stable_cargo=$(rustup which --toolchain stable cargo 2>/dev/null) || \
+            ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
+            rustup toolchain install stable --profile minimal || return 1
+            lmcache_stable_rustc=$(rustup which --toolchain stable rustc) || return 1
+            lmcache_stable_cargo=$(rustup which --toolchain stable cargo) || return 1
+        fi
+        if ! lmcache_rust_supported "$lmcache_stable_cargo" "$lmcache_stable_rustc"; then
+            printf 'Cargo and rustc must share a release series and both meet the Rust minimum (%s)\n' \
+                "$lmcache_rust_minimum" >&2
+            return 1
+        fi
+    fi
+    unset lmcache_rust_cargo_home
 fi
 lmcache_rust_path=$PATH
 # Check bare rustc and the selected Cargo under the same candidate PATH.
