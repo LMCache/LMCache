@@ -4,6 +4,8 @@ detection, incarnation fencing, and what each of those hands to the
 registered consumers."""
 
 # Standard
+from collections.abc import Mapping
+from pathlib import Path
 import logging
 import time
 
@@ -22,7 +24,13 @@ from lmcache.v1.mp_coordinator.ingest.event_gate import (
     EventGate,
     IngestResult,
 )
+from lmcache.v1.mp_coordinator.persistence.checkpoint import (
+    load_checkpoint,
+    save_checkpoint,
+)
+from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
 from lmcache.v1.mp_coordinator.persistence.quiesce import QuiesceLock
+from lmcache.v1.mp_coordinator.persistence.store import LocalArtifactStore
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 
 
@@ -473,6 +481,95 @@ def test_departed_fence_roundtrips_through_checkpoint_restore():
 
     with pytest.raises(ValueError, match="admitted nothing"):
         restored.restore({"cursors": {}})
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_exc"),
+    [
+        (
+            {"cursors": {"node-a": [5, 10, False, 0]}, "departed": {"node-b": [5]}},
+            ValueError,
+        ),
+        (
+            {"cursors": {"node-a": [5, 10, False, 0]}, "departed": None},
+            TypeError,
+        ),
+        (
+            {
+                "cursors": {"node-a": [5, 10, False, 0]},
+                "departed": {"node-b": ["x", 1]},
+            },
+            TypeError,
+        ),
+        (
+            {
+                "cursors": {"node-a": [5, 10, False, 0]},
+                "departed": {"node-b": [True, 1]},
+            },
+            TypeError,
+        ),
+        (
+            {"cursors": {"node-a": [5, 10, False, 0]}, "departed": {"node-b": "ab"}},
+            TypeError,
+        ),
+        (
+            {"cursors": {"node-a": [6, 1, False, 0]}, "departed": {"node-a": [5, 10]}},
+            ValueError,
+        ),
+        (
+            {"cursors": None},
+            TypeError,
+        ),
+    ],
+)
+def test_restore_rejects_malformed_state_atomically(
+    payload: Mapping[str, object], expected_exc: type[Exception]
+):
+    gate = _gate()
+    with pytest.raises(expected_exc):
+        gate.restore(payload)
+
+    assert gate.capture() == {"cursors": {}, "departed": {}}
+    assert gate.stats().streams == {}
+    # Gate remains empty and usable for a valid restore afterwards.
+    gate.restore({"cursors": {"node-ok": (1, 1, False, 0)}})
+    assert set(gate.stats().streams) == {"node-ok"}
+
+
+class _RawStreamCursorsSection:
+    name = "stream_cursors"
+    persistence_type = PersistenceType.CHECKPOINT
+
+    def __init__(self, payload: Mapping[str, object]) -> None:
+        self._payload = payload
+
+    def capture(self) -> Mapping[str, object]:
+        return self._payload
+
+    def restore(self, state: Mapping[str, object]) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"cursors": {"node-a": [5, 10, False, 0]}, "departed": {"node-b": [5]}},
+        {"cursors": {"node-a": [5, 10, False, 0]}, "departed": None},
+        {"cursors": {"node-a": [5, 10, False, 0]}, "departed": {"node-b": ["bad", 10]}},
+        {"cursors": {"node-a": [6, 1, False, 0]}, "departed": {"node-a": [5, 10]}},
+    ],
+)
+def test_load_checkpoint_ignores_malformed_departed_without_partial_state(
+    tmp_path: Path, payload: Mapping[str, object]
+):
+    store = LocalArtifactStore(tmp_path / "checkpoint")
+    write = save_checkpoint(store, QuiesceLock(), [_RawStreamCursorsSection(payload)])
+    assert write.result == "ok"
+
+    gate = _gate()
+    assert load_checkpoint(store, [gate]) == "restored"
+    assert gate.capture() == {"cursors": {}, "departed": {}}
+    assert gate.stats().streams == {}
 
 
 # -- Stats -------------------------------------------------------------------

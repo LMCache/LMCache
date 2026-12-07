@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import cast
 import threading
 import time
 
@@ -138,6 +137,22 @@ class _StreamCursor:
     events_dropped: int = 0
     last_admitted_monotonic: float = field(default_factory=time.monotonic)
     event_delivery_delay_seconds: float | None = None
+
+
+def _require_int(value: object, label: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{label} must be int, got {type(value).__name__}")
+    return value
+
+
+def _require_seq(
+    value: object, lengths: tuple[int, ...], label: str
+) -> Sequence[object]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"{label} must be a sequence")
+    if len(value) not in lengths:
+        raise ValueError(f"{label} has unexpected length {len(value)}")
+    return value
 
 
 class EventGate:
@@ -297,18 +312,57 @@ class EventGate:
                 ``departed`` existed omit that key and restore with none.
 
         Raises:
-            ValueError: If the gate already holds cursors or departed
-                fences -- a batch was admitted before the restore and would
-                be overwritten.
+            TypeError: If ``cursors``, ``departed``, or their fields have
+                unexpected types.
+            ValueError: If an entry has the wrong shape, an instance appears
+                in both ``cursors`` and ``departed``, or the gate already
+                holds cursors or departed fences.
         """
-        cursors = cast(
-            "Mapping[str, tuple[int, int, bool] | tuple[int, int, bool, int | None]]",
-            state["cursors"],
-        )
-        departed = cast(
-            "Mapping[str, Sequence[int]]",
-            state.get("departed", {}),
-        )
+        raw_cursors = state["cursors"]
+        raw_departed = state.get("departed", {})
+        if not isinstance(raw_cursors, Mapping) or not isinstance(
+            raw_departed, Mapping
+        ):
+            raise TypeError("cursors and departed must be mappings")
+
+        restored_cursors: dict[str, _StreamCursor] = {}
+        for instance_id, raw_fields in raw_cursors.items():
+            if not isinstance(instance_id, str):
+                raise TypeError(f"cursor key must be str, got {instance_id!r}")
+            fields = _require_seq(raw_fields, (3, 4), f"cursor for {instance_id!r}")
+            incarnation, last_seq, gap_detected = fields[:3]
+            last_dropped = fields[3] if len(fields) == 4 else None
+            if not isinstance(gap_detected, bool):
+                raise TypeError(f"gap_detected for {instance_id!r} must be bool")
+            restored_cursors[instance_id] = _StreamCursor(
+                incarnation=_require_int(incarnation, "incarnation"),
+                last_seq=_require_int(last_seq, "last_seq"),
+                gap_detected=gap_detected,
+                last_dropped_events=(
+                    None
+                    if last_dropped is None
+                    else _require_int(last_dropped, "last_dropped_events")
+                ),
+            )
+
+        restored_departed: dict[str, tuple[int, int]] = {}
+        for instance_id, raw_fields in raw_departed.items():
+            if not isinstance(instance_id, str):
+                raise TypeError(f"departed key must be str, got {instance_id!r}")
+            fields = _require_seq(
+                raw_fields, (2,), f"departed entry for {instance_id!r}"
+            )
+            restored_departed[instance_id] = (
+                _require_int(fields[0], "departed incarnation"),
+                _require_int(fields[1], "departed last_seq"),
+            )
+
+        overlap = restored_cursors.keys() & restored_departed.keys()
+        if overlap:
+            raise ValueError(
+                f"instances cannot be both active and departed: {sorted(overlap)}"
+            )
+
         with self._lock:
             if self._cursors or self._departed:
                 raise ValueError(
@@ -316,17 +370,8 @@ class EventGate:
                     f"(holds {len(self._cursors)} cursors, "
                     f"{len(self._departed)} departed)"
                 )
-            for instance_id, fields in cursors.items():
-                incarnation, last_seq, gap_detected = fields[:3]
-                self._cursors[instance_id] = _StreamCursor(
-                    incarnation=incarnation,
-                    last_seq=last_seq,
-                    gap_detected=gap_detected,
-                    last_dropped_events=fields[3] if len(fields) > 3 else None,
-                )
-            for instance_id, departed_fields in departed.items():
-                incarnation, last_seq = departed_fields
-                self._departed[instance_id] = (incarnation, last_seq)
+            self._cursors.update(restored_cursors)
+            self._departed.update(restored_departed)
 
     def stats(self) -> EventGateStats:
         """Return a snapshot of the totals and every emitter's cursor."""
