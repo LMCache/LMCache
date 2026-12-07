@@ -603,6 +603,29 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     assert unfull_transfers[0][1:] == ([[5, 5], [6, 6], [7, 7]], [1, 1, 1])
 
 
+def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
+    monkeypatch,
+):
+    """Under the ``skip_l1`` store policy nothing would free a tail from L1, so
+    the tail is not written; the full chunks of the same store still are."""
+    module, reserved, unfull_transfers = _make_unfull_store_module(
+        monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]]
+    )
+    module.context.stores_unfull_chunks = False
+
+    _handle, ok, mask = module.store_with_chunk_mask(
+        _unfull_key(request_configs=None),
+        1,
+        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        b"producer",
+    )
+
+    assert ok and mask == [True, False]
+    assert (["g0c0"], False) in reserved
+    assert all(keys not in (["g0u"], ["g1u"]) for keys, _ in reserved)
+    assert unfull_transfers == []
+
+
 def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     module, read_calls, transfer_calls = _make_module(
         monkeypatch,

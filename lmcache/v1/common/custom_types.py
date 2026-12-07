@@ -51,7 +51,7 @@ class KVEventProfile:
 class IPCCacheServerKey:
     """Cache key for the IPC (multiprocess) protocol.
 
-    This key type is sent by the client over ZMQ (serialized via msgspec).
+    The request client sends this key when accessing cached KV data.
 
     The client sends token_bytes, start, end, and request_id (all required).
     The server computes chunk hashes via TokenHasher and converts to
@@ -359,6 +359,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         chunk_size: Effective logical tokens per LMCache chunk.
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
+        worker_set_id: Optional opaque lifecycle identity shared by workers.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
@@ -376,6 +377,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     chunk_size: int
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
+    worker_set_id: str | None = None
 
 
 @dataclass
@@ -417,6 +419,48 @@ class BlockAllocationRecord:
     req_id: str
     new_block_ids: list[int]
     new_token_ids: list[int]
+
+
+@dataclass(frozen=True)
+class RequestSnapshotEntry:
+    """Copied scheduler observations for one active request.
+
+    Attributes:
+        request_id: Request identifier within the scheduler.
+        token_ids: Raw observed tokens, including generated tokens when present.
+            These are observations, not a resolved LMCache cache key.
+        priority: Scheduler priority; smaller values have higher priority in vLLM.
+        arrival_time: Request arrival time used by vLLM.
+        status: Name of the observed scheduler request status.
+    """
+
+    request_id: str
+    token_ids: tuple[int, ...]
+    priority: int
+    arrival_time: float
+    status: str
+
+
+@dataclass(frozen=True)
+class RequestSnapshot:
+    """Immutable, best-effort snapshot of requests observed by one scheduler.
+
+    A snapshot is not the complete scheduler queue and its entries do not
+    guarantee execution order. Receivers may observe loss or reordering.
+
+    Attributes:
+        scheduler_id: Unique identifier for one scheduler adapter lifetime.
+        sequence: Increasing snapshot number within that scheduler lifetime.
+        model_name: Model served by the scheduler.
+        scheduling_policy: Scheduler policy name, such as ``fcfs`` or ``priority``.
+        requests: Active request observations; empty means none remain.
+    """
+
+    scheduler_id: str
+    sequence: int
+    model_name: str
+    scheduling_policy: str
+    requests: tuple[RequestSnapshotEntry, ...]
 
 
 @dataclass

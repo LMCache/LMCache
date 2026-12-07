@@ -116,11 +116,21 @@ def test_a_prefetch_warms_every_object_group():
     assert reply["chunks"] == CHUNKS
     assert reply["status"] == "submitted"
     assert [row.object_group_id for row in storage.rows] == [0, 0, 1, 1, 2, 2]
+    assert [row.sliding_window_size for row in storage.rows] == [-1, -1, 3, 3, 1, 1]
     for row in storage.rows:
         assert row.layout_desc == layouts[row.object_group_id]
         assert len(row.keys) == CHUNKS
+        assert {key.object_group_id for key in row.keys} == {row.object_group_id}
     total = sum(len(row.keys) for row in storage.rows)
     assert total == CHUNKS * 2 * len(layouts)  # chunks * ranks * groups
+
+
+def test_a_registered_group_without_a_layout_is_a_bad_request():
+    windows = AttnWindowDesc(num_chunks_in_sw=[-1, 3], world_size=2)
+    service, _ = _service(_Registry({0: _layout(8)}, windows))
+
+    with pytest.raises(InvalidRequest):
+        _submit(service)
 
 
 def test_a_model_without_separate_groups_still_warms_its_one_group():
@@ -164,11 +174,12 @@ def test_a_sequence_past_the_token_cap_is_still_a_bad_request(monkeypatch):
 def _chunk_keys(chunk: int, world_size: int = 2, salt: str = "alice") -> list:
     """Every rank's group-0 key for one chunk of ``TOKENS``, as a caller
     holding keys (from the directory, say) would name it."""
-    keys, _ = key_resolver.resolve_object_keys(
-        TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3"),
+    keys, _ = key_resolver.resolve_chunk_object_keys(
+        key_resolver.hash_token_ids(
+            TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3"), TOKENS
+        ),
         "m",
         world_size,
-        TOKENS,
         salt,
     )
     return keys[chunk * world_size : (chunk + 1) * world_size]

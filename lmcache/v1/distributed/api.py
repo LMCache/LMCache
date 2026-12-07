@@ -15,8 +15,8 @@ import enum
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.frozen_dict import freeze_dict
 
 if TYPE_CHECKING:
     # First Party
@@ -299,6 +299,23 @@ class ObjectKeyIdentity:
         set_attr(new, "cache_salt", self.cache_salt)
         set_attr(new, "tags", self.tags)
         return new
+
+
+L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
+"""``extra_attributes`` flag on a key whose object is read from L1 only, so
+the store controller never sends it to an L2 adapter."""
+
+
+def is_l1_only(key: "ObjectKey") -> bool:
+    """Return whether ``key``'s object must never be stored to L2.
+
+    Args:
+        key: The object key to check.
+
+    Returns:
+        True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
+    """
+    return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
 
 
 @dataclass(frozen=True, init=False)
@@ -798,6 +815,9 @@ class PrefetchTaskSpec:
             load from. ``None`` allows every L2 adapter; an empty set allows
             none.
         priority: See :class:`PrefetchPriority`.
+        held_bytes: L1 bytes the caller's lookup already holds read-locked
+            from an earlier leg. They are not counted against this request,
+            since they stay locked until it has run.
 
     Note:
         Every key group holds the same number of keys (``group_size``). The
@@ -815,6 +835,7 @@ class PrefetchTaskSpec:
     allowed_l1_memory_tags: frozenset[MemoryTags] | None = None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     priority: PrefetchPriority = PrefetchPriority.NORMAL
+    held_bytes: int = 0
 
     def __post_init__(self) -> None:
         if not self.key_groups:

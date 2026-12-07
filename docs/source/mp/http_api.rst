@@ -2,8 +2,8 @@ HTTP API
 ========
 
 When the MP server is started via ``lmcache server`` (the recommended entry
-point), a FastAPI-based HTTP frontend is exposed alongside the selected ZMQ or
-gRPC request endpoint used by vLLM. This HTTP API is intended for operators,
+point), a FastAPI-based HTTP frontend is exposed alongside the gRPC request
+endpoint used by vLLM. This HTTP API is intended for operators,
 orchestrators (e.g. Kubernetes), and debugging tools — it is **not** on the
 inference data path.
 
@@ -53,6 +53,12 @@ Server Configuration
    * - ``--http-port``
      - ``8080``
      - Port to bind the HTTP server.
+   * - ``--http-log-level``
+     - ``info``
+     - Log level of the HTTP server (uvicorn), including its access log.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - on
+     - Log one line per HTTP request, e.g. every ``/metrics`` scrape.
    * - ``--api-key-file``
      - unset
      - Read a bearer API key from a file. Repeat the option to accept multiple
@@ -761,6 +767,10 @@ in-flight store/load tasks so an active transfer is never corrupted; L1 deletes
 skip read/write-locked keys unless ``force`` is set. Blocking adapter I/O is run
 off the event loop. When the tier includes L2 the primary (or selected) L2
 adapter must be configured, else ``503``; a pure ``l1`` delete needs no adapter.
+
+Deletion is best effort. It does not wait for or cancel store or write-back
+tasks already in flight for these keys, so such a task can make a key resident
+again after the call returns. This also holds for ``tier=all`` and ``force``.
 
 Per-key successful L2 deletions fire ``on_l2_keys_deleted`` on the
 adapter's listeners — when the coordinator is wired (see

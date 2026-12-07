@@ -69,9 +69,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Description
    * - ``--transport``
      - ``grpc``
-     - Request transport exposed by the server. Choices: ``grpc`` or ``zmq``.
-       ``zmq`` is deprecated and will be removed in a future release; see
-       :ref:`mp-migrating-from-zmq`.
+     - Request transport exposed by the server. See
+       :doc:`request_transport`.
    * - ``--instance-id``
      - *(unset, default UUID v4)*
      - Stable identity of this MP server. Used as the coordinator
@@ -88,9 +87,9 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Port to bind the selected request server.
    * - ``--chunk-size``
      - ``256``
-     - Minimum chunk size for KV cache operations (in tokens). The vLLM MP
-       connector may resolve a larger model-specific effective size to satisfy
-       the model's KV geometry; see :doc:`chunk_size_negotiation`.
+     - Server minimum chunk size in tokens. MP connectors can resolve a larger
+       size per model and world size. CacheBlend and Coordinator require an
+       exact match with the configured value. See :doc:`chunk_size_negotiation`.
    * - ``--null-block-id``
      - ``0``
      - Engine block ID that denotes absent KV data. Keep the default for
@@ -202,7 +201,7 @@ Source: ``lmcache/v1/multiprocess/config.py``
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
-       and reconnects. The scheduler receives pushes over ZMQ or gRPC and republishes
+       and reconnects. The scheduler receives pushes over gRPC and republishes
        them as KV events. ``0`` disables the channel. The channel requires
        the observability event bus, which ``--disable-observability`` turns
        off. When vLLM KV events are enabled, its scheduler subscribes to every
@@ -329,7 +328,10 @@ by chunk. A client may instead send the hashes itself
 chunk in ``[0, end)``, computed with the server's own ``TokenHasher`` so the
 keys are byte-identical. The server then neither decodes nor hashes tokens.
 The ATOM adapters send them when built with ``client_chunk_hashes=True``;
-other clients keep sending tokens. This key form has these requirements:
+other clients keep sending tokens. Use the adapter's
+``lmcache_tokens_per_chunk`` when computing hashes for ATOM. See
+:doc:`chunk_size_negotiation` for how the adapter resolves this value.
+This key form has these requirements:
 
 - **blake3 only.** Client hashes are blake3. A server started with another
   ``--hash-algorithm`` rejects such keys.
@@ -376,6 +378,16 @@ The HTTP frontend is included when running ``lmcache server``.
    * - ``--http-port``
      - ``8080``
      - Port to bind the HTTP server.
+   * - ``--http-log-level``
+     - ``info``
+     - Log level of the HTTP server (uvicorn), including its access log:
+       ``critical``, ``error``, ``warning``, ``info``, ``debug`` or
+       ``trace``. ``LMCACHE_LOG_LEVEL`` does not affect these loggers.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - on
+     - Log one line per HTTP request. Turn it off when ``/metrics`` scrapes
+       and health probes bury the rest of the log; failed requests are then
+       not logged either.
    * - ``--api-key-file``
      - unset
      - Read a bearer API key from a file. Repeat the option to accept multiple
@@ -507,8 +519,8 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        ``--l1-manager`` key: ``offset_gb``.
    * - ``--l1-mlock``
      - ``False``
-     - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate
-       it. See *Locked L1 on ROCm* below. ``--l1-manager`` key: ``mlock``.
+     - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
+       migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
 
 .. _mp-devdax-l1:
 
@@ -582,14 +594,24 @@ SHM transfer channel is disabled; GDS L1 and ``--l1-mlock`` cannot be
 combined with it. For a persistent Device-DAX tier use the L2 adapter in
 :doc:`l2_storage/dax`.
 
-Locked L1 on ROCm
------------------
+Locked L1 on ROCm and XPU
+-------------------------
 
 On ROCm, ``hipHostRegister`` does not page-lock memory: when the kernel
 migrates a registered L1 page (memory compaction), the driver evicts all GPU
 queues of the server until the mapping is restored, which stalls transfers for
-seconds. ``--l1-mlock`` keeps the L1 as ordinary anonymous memory (O_DIRECT,
-RDMA registration and memory-cgroup accounting are unchanged) and locks it.
+seconds.
+
+On XPU with the Linux ``xe`` driver, registered host memory is a userptr whose
+pages also stay movable. In the engine-driven SHM transfer mode every vLLM
+worker registers the whole SHM L1 pool. When compaction migrates one of its
+pages, ``xe`` has to re-map the whole registration; for a large L1 more pages
+move before that finishes, the driver gives up (``VM worker error: -16`` in
+``dmesg``) and the worker fails with ``UR_RESULT_ERROR_DEVICE_LOST``. Locking
+the pool in the server also protects these worker registrations, because the
+pages themselves are locked. ``--l1-mlock`` keeps the existing L1 backing
+(anonymous memory, or POSIX shared memory in SHM mode) and only locks it;
+O_DIRECT, RDMA registration and memory-cgroup accounting are unchanged.
 Requirements, checked at startup:
 
 - the node sets ``sysctl -w vm.compact_unevictable_allowed=0``; otherwise
@@ -599,8 +621,9 @@ Requirements, checked at startup:
 
 Not covered: explicit page migration (``move_pages``, ``migrate_pages``,
 NUMA balancing), khugepaged when transparent huge pages are ``always``
-(use ``madvise`` or ``never``), and host memory registered by other
-processes such as vLLM. Device-DAX L1 is rejected.
+(use ``madvise`` or ``never``), and other host memory that processes such
+as vLLM register themselves (their registrations of the locked L1 pool are
+covered). Device-DAX L1 is rejected.
 
 GDS L1 Tier
 -----------
@@ -926,10 +949,8 @@ vLLM Client Configuration
 --------------------------
 
 On the vLLM side, specify the LMCache server host and port via the
-``kv_connector_extra_config`` parameter. The URL scheme selects the request
-transport: use ``grpc://`` for gRPC (the default) or ``tcp://`` for ZMQ,
-matching the server's ``--transport`` setting. A bare host is accepted and
-normalized to ``grpc://``; ``tcp://`` keeps working until ZMQ is removed:
+``kv_connector_extra_config`` parameter. Use a gRPC listener with a bare host
+or ``grpc://``:
 
 .. code-block:: bash
 
@@ -1085,6 +1106,11 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - Key
      - Default
      - Description
+   * - ``lmcache.mp.chunk_size``
+     - *(unset)*
+     - Optional positive client minimum in tokens. The connector takes the
+       larger of this value and the server minimum, then rounds it up to the
+       model's alignment. See :doc:`chunk_size_negotiation` for an example.
    * - ``lmcache.mp.save_decode_cache``
      - ``false``
      - Cache generated tokens in addition to prompt tokens.
@@ -1103,10 +1129,14 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
        then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
        (e.g. ``32``; it must divide every KV cache group's block size).
-       Served from L1 only. Requires the ``lmcache_driven``
-       transfer mode; not supported with speculative decoding,
-       ``lmcache.mp.lazy_offload``, or compressed-attention models with a
-       per-request ring (DeepSeek-V4.1, GLM-5.3, Qwen3.8-Flash-Next) yet.
+       Served from L1 only, never offloaded to L2; a server whose store
+       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
+       transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
+       compressed-attention models with a per-request ring (DeepSeek-V4.1,
+       GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /
+       MTP), attention models store both tails, align-mode Mamba hybrids
+       store only the grid tail (no exact prompt-end tail), and Mamba
+       hybrids in ``mamba_cache_mode="all"`` are rejected at startup.
    * - ``lmcache.mp.server_urls``
      - *(unset)*
      - Multi-server deployment: list (or comma-separated string) of
@@ -1121,9 +1151,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.host``
      - ``grpc://localhost``
      - Single-server deployment: request transport and host of the LMCache MP
-       server. Use ``grpc://`` for gRPC (default) or ``tcp://`` for ZMQ. A
-       bare ``localhost`` / ``127.0.0.1`` is normalized to ``grpc://`` by the
-       connector. Ignored when ``lmcache.mp.server_urls`` is set.
+       server. A bare ``localhost`` / ``127.0.0.1`` is normalized to
+       ``grpc://`` by the connector, and ``tcp://`` is accepted as an alias for
+       ``grpc://``. Ignored when ``lmcache.mp.server_urls`` is set.
    * - ``lmcache.mp.port``
      - ``5555``
      - Single-server deployment: port of the LMCache MP server. Must
@@ -1146,7 +1176,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.heartbeat_interval``
      - ``10.0``
      - Interval (seconds) between periodic heartbeat pings sent from the
-       connector to the server.
+       connector to the server. The vLLM worker also checks that its KV
+       registration still exists on servers that support ``ping_registered``.
+       With older servers that support ordinary PING, the worker falls back
+       to that probe. After detecting a missing registration, cache operations
+       degrade until re-registration succeeds.
+       Sleep-released KV caches are not re-registered until wake-up.
    * - ``lmcache.mp.nonblocking_lookup_status``
      - ``true``
      - Poll lookup-status replies without blocking the scheduler by default.
@@ -1160,16 +1195,18 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        allowing L2-to-L1 KV staging to overlap with scheduler queue wait.
        Resumable requests are skipped because their token IDs may be incomplete
        at enqueue time.
+   * - ``lmcache.mp.request_snapshot``
+     - ``false``
+     - Publish request snapshots. See :ref:`mp-request-snapshot`.
+   * - ``lmcache.mp.request_snapshot_interval_ms``
+     - ``0``
+     - Minimum interval in ms (nonnegative integer); ``0`` reports every step.
    * - ``lmcache.mp.autostart``
      - ``false``
      - Whether vLLM worker 0 should start a local ``lmcache server`` process
        before workers connect to it. Other local workers wait for the server to
        become reachable. Only ``localhost`` and ``127.0.0.1`` are supported.
-       The URL scheme picks the server transport: ``grpc://`` or a host
-       without a scheme starts a gRPC server, and ``tcp://`` starts a
-       deprecated ZMQ server.
-       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup
-       for either transport.
+       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup.
        Auto-start supports exactly one server endpoint; configuring
        multiple ``lmcache.mp.server_urls`` raises ``ValueError`` during
        connector initialization.
@@ -1317,6 +1354,35 @@ auto-start disabled in vLLM:
             }
         }'
 
+.. _mp-request-snapshot:
+
+Request snapshots
+~~~~~~~~~~~~~~~~~
+
+Snapshots are disabled by default. Enable them with a 100 ms reporting interval:
+
+.. code-block:: bash
+
+    vllm serve meta-llama/Llama-3.1-8B-Instruct \
+        --kv-transfer-config \
+        '{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"lmcache.mp.request_snapshot": true, "lmcache.mp.request_snapshot_interval_ms": 100}}'
+
+Each snapshot reports request IDs, tokens, priority, arrival time, and status.
+Reporting is independent of eager prefetch and does not change scheduling or
+start cache transfers.
+
+Each scheduler step checks the interval before copying tokens. The first report
+and a transition to empty bypass the interval.
+
+Subscribe to ``EventType.MP_REQUEST_SNAPSHOT`` and read
+``event.metadata["snapshot"]`` with server observability enabled
+(omit ``--disable-observability``). Consumers must handle missed or stale
+snapshots; the server does not retain them.
+
+Reporting requires vLLM's ``on_new_request`` callback and a server supporting
+this RPC.
+See ``docs/design/integration/vllm/request_snapshot.md`` for the contract.
+
 Environment Variables
 ---------------------
 
@@ -1329,6 +1395,8 @@ Environment Variables
    * - ``LMCACHE_LOG_LEVEL``
      - Log level for LMCache (``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``).
        Set to ``DEBUG`` to see L2 store activity, prefetch results, etc.
+       Does not change the HTTP server's own log lines; use
+       ``--http-log-level`` and ``--no-http-access-log`` for those.
    * - ``PYTHONHASHSEED``
      - Set to a fixed value for reproducible hashing across processes
        (relevant when using ``--hash-algorithm builtin``).
@@ -1389,30 +1457,24 @@ configuration knob for enabling a native profile in this PR.
 nonempty opaque identity and a positive engine event block size. Before any
 context, layout or liveness state changes, the server validates:
 
-* positive world size and a block size that divides the server chunk size;
+* positive world size and a block size that divides the effective chunk size;
 * one full-attention engine block address space with the declared block size;
 * agreement across active registrations for the same model and world size,
   including whether a profile is present;
 * no model/world change for an existing instance when a profile is involved.
 
-A rejection raises ``MPRequestError`` with the server's reason. Its code is
-``INVALID_ARGUMENT`` on gRPC and ``invalid_argument`` on ZMQ; ZMQ details also
-include the operation name. Transport failures keep their existing behavior:
-gRPC raises ``MPServerUnavailableError``, while a ZMQ wait can expire with
-``LMCacheTimeoutError``.
+A rejection raises ``MPRequestError`` with ``INVALID_ARGUMENT`` and the
+server's reason. A transport disconnect raises ``MPServerUnavailableError``,
+and a caller wait timeout raises ``LMCacheTimeoutError``.
 
 With ``None``, gRPC's optional request field is absent and the response is
-empty, preserving both byte strings. ZMQ registration always includes one
-additional payload frame, so behavior is identical but request bytes are not.
-Its ``None`` success reply still contains no payload frame. QStore's request
-and response bytes are unchanged.
+empty, preserving both byte strings. QStore's request and response bytes are
+unchanged.
 
-* An older gRPC worker can register with a newer server: absence means ``None``.
-* A newer gRPC worker can register with an older server, but its returned
+* Over gRPC, an older worker can register with a newer server: absence means
+  ``None``.
+* Over gRPC, a newer worker can register with an older server, but its returned
   profile is absent. A future profile sender must compare the returned value.
-* An older ZMQ worker receives an explicit payload-count rejection from a
-  newer server. A newer worker calling an older server times out because that
-  server cannot answer the longer request. Upgrade ZMQ deployments together.
 
 There is no handshake or fallback. Profiles live until unregister, reap or
 shutdown. STORE bindings, the first integration sending and checking a
