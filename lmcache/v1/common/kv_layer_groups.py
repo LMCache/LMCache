@@ -314,11 +314,9 @@ class ObjectGroupInfo:
 class PerRequestRingGroup:
     """Layers of one engine group that hold a per-request ring block each.
 
-    A ring block (vLLM ``CircularBufferSpec``) holds the raw rows of the
-    compression group a request has not closed yet, at ``position % capacity``.
-    It forms no kernel group: an unfull chunk copies the request's block of
-    every layer element by element (``page_bytes`` each, padding excluded), so
-    a request resuming at the chunk's end finds the open group's rows.
+    A ring block (e.g. vLLM ``CircularBufferSpec``) holds the raw rows of the
+    request's open compression group. It forms no kernel group; an unfull
+    chunk copies the block whole, so a resume at the chunk's end finds them.
     """
 
     engine_group_idx: int
@@ -385,8 +383,7 @@ class KVLayerGroupsManager:
                 into one object group per sliding-window size; when False, all
                 kernel groups share a single full-attention object group.
             per_request_ring_hints: Engine groups of per-request ring layers
-                (see :class:`PerRequestRingGroup`); their layers belong to no
-                kernel group.
+                (see :class:`PerRequestRingGroup`).
 
         Raises:
             ValueError: If the engine group infos do not match the kernel

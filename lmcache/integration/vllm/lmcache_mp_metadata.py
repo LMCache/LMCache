@@ -526,9 +526,8 @@ class LMCacheMPRequestMetadata:
                 ``{boundary token: {engine group: block id}}``.
             boundary_state_groups: Engine groups whose state at a grid
                 boundary must come from ``boundary_state_blocks``.
-            ring_group_ids: Engine groups that are per-request rings; a tail
-                ending off ``tail_grid_tokens`` carries their blocks (on the
-                grid every compression group is closed).
+            ring_group_ids: Per-request ring groups; a tail ending off
+                ``tail_grid_tokens`` carries their blocks.
             num_speculative_tokens: Draft tokens per step; 0 when speculative
                 decoding is off.
 
@@ -634,8 +633,8 @@ class LMCacheMPRequestMetadata:
                 KV cache spec ``block_size``. Must each divide
                 ``lmcache_tokens_per_chunk`` (hybrid models can mix different
                 values); ``0`` marks a scratch group that is never retrieved.
-            ring_group_ids: Engine groups that are per-request rings; a hit
-                ending off ``tail_grid_tokens`` carries their blocks.
+            ring_group_ids: Per-request ring groups; a hit ending off
+                ``tail_grid_tokens`` carries their blocks.
             tail_grid_tokens: The engine's prefix-cache hit granularity.
 
         Note:

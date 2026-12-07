@@ -61,23 +61,18 @@ def get_unfull_chunk_layout_desc(
     Args:
         cache_context: The cache context containing the KV cache information.
         object_group_id: Index of the object group whose layout to build.
-        carries_rings: Whether the tail carries the per-request rings (a
-            tail ending off the prefix-cache grid).
+        carries_rings: Whether the tail carries the per-request rings.
 
     Returns:
-        The object group's full-chunk layout followed by one single-block
-        entry per kernel group with a lead block (see
-        :func:`has_unfull_chunk_lead_block`), then one byte entry per
-        per-request ring group the object group carries (see
-        :func:`_unfull_chunk_ring_groups`); the full-chunk layout itself
-        when there is neither.
+        The full-chunk layout, then one single-block entry per kernel group
+        with a lead block (see :func:`has_unfull_chunk_lead_block`), then one
+        ``(1, layers, 1, page_bytes)`` byte entry per ring group carried.
 
     Notes:
         Assumes the ``2LTD`` object layout: the token (slot) dimension is the
         second to last of every shape, so a one-block entry replaces it with
-        the block's slots, and a ring entry is ``(1, layers, 1, page_bytes)``
-        bytes. Entries are appended, so every regular region keeps its
-        full-chunk offset.
+        the block's slots. Entries are appended, so every regular region keeps
+        its full-chunk offset.
     """
     kv_groups_manager = cache_context.kv_layer_groups_manager
     kernel_group_ids = kv_groups_manager.object_groups[
@@ -198,10 +193,9 @@ def get_unfull_chunk_staging_buffer(
         carries_rings: Whether the tail carries the per-request rings.
 
     Returns:
-        The object group's first (batch, object-group) slot when no kernel
-        group has a lead block and the object carries no ring. Otherwise the
-        start of the staging buffer, sized to the object; None when the
-        object does not fit there.
+        The object group's first (batch, object-group) slot when the object
+        has no lead-block or ring region. Otherwise the start of the staging
+        buffer, sized to the object; None when the object does not fit there.
 
     Notes:
         An object with lead-block or ring regions is larger than one slot, so it
@@ -255,15 +249,14 @@ def transfer_unfull_chunk(
             :func:`get_unfull_chunk_staging_buffer`.
         direction: H2D (retrieve) or D2H (store).
         ring_block_ids: The request's ring block (a one-element list) per
-            per-request ring group, in registration order, for a tail that
-            carries rings; empty otherwise.
+            ring group if the tail carries rings; empty otherwise.
 
     Raises:
         NotImplementedError: If an object is owned by a peer.
 
     Notes:
         Always staged, by the engine ``memory_obj`` selects. Ring blocks are
-        copied packed, on the current stream, ordered with the staging copies.
+        copied on the current stream, after the staging copies.
     """
     engine = select_engine(cache_context, memory_obj)
 
@@ -314,8 +307,7 @@ def _launch_unfull_chunk_kernels(
     staging: StagingBuffer,
     ring_block_ids: Sequence[Sequence[int]],
 ) -> None:
-    """Launch the unfull chunk's kernels, then copy its ring blocks, for an
-    object in staging."""
+    """Launch the unfull chunk's kernels and ring copies for a staged object."""
     kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[
         object_group_id
     ].kernel_group_indices
@@ -423,17 +415,15 @@ def split_unfull_chunk_block_ids(
     every kernel group.
 
     Args:
-        block_ids: Block IDs per kernel group for the whole transfer. A
-            transfer ending with an unfull chunk may append the request's
-            ring block per per-request ring group.
+        block_ids: Block IDs per kernel group for the whole transfer, then
+            any ring blocks of its unfull chunk.
         blocks_per_chunk: Blocks in one full chunk per kernel group.
         num_chunks: Number of full chunks in the transfer.
         has_unfull_chunk: Whether the transfer ends with an unfull chunk.
 
     Returns:
-        ``(full_chunk_block_ids, unfull_chunk_block_ids)``: the first per
-        kernel group; the second per kernel group followed by the ring
-        blocks, or empty when ``has_unfull_chunk`` is False.
+        ``(full_chunk_block_ids, unfull_chunk_block_ids)``; the second keeps
+        the ring blocks and is empty when ``has_unfull_chunk`` is False.
     """
     if not has_unfull_chunk:
         return block_ids, []
@@ -450,21 +440,11 @@ def split_unfull_chunk_block_ids(
 def _unfull_chunk_ring_groups(
     cache_context: BaseCacheContext, object_group_id: int, carries_rings: bool
 ) -> list[PerRequestRingGroup]:
-    """Return the per-request ring groups an object group's unfull chunk carries.
+    """Return the ring groups an object group's unfull chunk carries.
 
-    Args:
-        cache_context: The cache context containing the KV cache information.
-        object_group_id: Index of the object group.
-        carries_rings: Whether the tail carries the per-request rings.
-
-    Returns:
-        Every ring group for object group 0 of a tail that carries rings,
-        none otherwise.
-
-    Notes:
-        The scheduler decides which tails carry the rings from the tail's
-        token count, which the tail key hashes, so a key always has one
-        layout. One object group carries the rings, so a tail adds them once.
+    Only object group 0 carries them, so a tail stores each ring once.
+    Whether a tail carries them follows from its token count, which its key
+    hashes, so a key has one layout.
     """
     if object_group_id != 0 or not carries_rings:
         return []

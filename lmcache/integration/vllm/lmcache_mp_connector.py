@@ -624,10 +624,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       its boundary (token count) on vLLM's prefix-cache grid below the
       prompt's last token, and let a lookup hit stop mid-chunk. Defaults to
       False. A request whose ``kv_transfer_params`` set
-      ``lmcache.temporary_unfull_chunk`` stores it read-once. A model with
-      per-request ring state (``CircularBufferSpec``) also stores its ring
-      blocks with an unfull chunk ending off the prefix-cache grid; not yet
-      supported with prefill-context parallelism. See
+      ``lmcache.temporary_unfull_chunk`` stores it read-once. A ring model
+      (``CircularBufferSpec``) also stores its ring with a tail off the
+      prefix-cache grid; not yet with prefill-context parallelism. See
       ``docs/design/v1/multiprocess/unfull_chunk.md``.
     """
 

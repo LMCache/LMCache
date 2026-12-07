@@ -244,9 +244,9 @@ def slice_block_ids_per_group(
         include_unfull_chunk: The range ends with an unfull chunk, so
             ``end_token_idx`` need not align: each group covers it with the
             block holding its last token.
-        ring_group_ids: Scratch groups that are per-request rings. With
-            ``include_unfull_chunk``, each slices to all of its blocks (the
-            request's one ring block) instead of an empty list.
+        ring_group_ids: Per-request ring groups. With
+            ``include_unfull_chunk`` each keeps its ring block instead of
+            slicing to empty.
 
     Returns:
         One block-ID list per engine group, in engine-group order.

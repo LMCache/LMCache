@@ -1578,8 +1578,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             cache_context: The worker's cache context.
             key: The store key; it addresses the unfull chunk.
             obj_keys: The unfull chunk's object key per object group.
-            block_ids: The unfull chunk's block IDs per kernel group, then the
-                request's ring block per per-request ring group.
+            block_ids: The unfull chunk's block IDs per kernel group, then
+                its ring blocks.
             l1_owners: Transaction owners, captured before each copy for abort
                 after the stream drains. Uncaptured reservations retain write TTL.
             chunk_size: Effective logical tokens per registered chunk.
@@ -1679,8 +1679,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             obj_keys: The unfull chunk's object keys, one per entry of
                 ``obj_group_ids``.
             obj_group_ids: The object groups to retrieve.
-            block_ids: The unfull chunk's block IDs per kernel group, then the
-                request's ring block per per-request ring group.
+            block_ids: The unfull chunk's block IDs per kernel group, then
+                its ring blocks.
             skip_first_n_tokens: Leading tokens of the unfull chunk not to
                 write: the engine's prefix cache holds them in shared blocks.
             chunk_size: Effective logical tokens per registered chunk.
