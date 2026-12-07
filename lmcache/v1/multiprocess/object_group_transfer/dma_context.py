@@ -31,6 +31,11 @@ if TYPE_CHECKING:
     )
 
 
+class UnconfirmedDMAError(RuntimeError):
+    """A DMA may still be running. The caller must not report the transfer
+    finished, and must keep the locks and blocks the DMA uses."""
+
+
 class DMAContext(ABC):
     """One engine's side of a cache context, having the same lifecycle as
     the owning cache context.
