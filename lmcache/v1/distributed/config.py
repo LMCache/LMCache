@@ -175,6 +175,10 @@ HUGEPAGE_SIZE_BYTES = 2 * 1024 * 1024
 # unless this sysctl is 0.
 _COMPACT_UNEVICTABLE_ALLOWED = "/proc/sys/vm/compact_unevictable_allowed"
 
+# Backends whose host registration keeps pages movable (KFD / xe userptr), so a
+# migrated L1 page stalls the GPU (ROCm) or makes it drop the mapping (XPU).
+_MLOCK_BACKENDS = ("rocm", "xpu")
+
 
 _SINGLE_REGION_L2_ADAPTERS = {
     "nixl_store",
@@ -287,7 +291,7 @@ class L1MemoryManagerConfig:
     starts. Lets several servers share one device with disjoint ranges. """
 
     mlock: bool = False
-    """ mlock the L1 buffer so compaction cannot migrate it (ROCm only). """
+    """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -326,8 +330,11 @@ class L1MemoryManagerConfig:
                 "--no-l1-use-lazy when enabling hugepages."
             )
         if self.mlock:
-            if current_device_spec.backend_name != "rocm":
-                raise ValueError("l1-mlock is only supported on ROCm.")
+            if current_device_spec.backend_name not in _MLOCK_BACKENDS:
+                supported = ", ".join(_MLOCK_BACKENDS)
+                raise ValueError(
+                    f"l1-mlock is only supported on these backends: {supported}."
+                )
             if self.devdax_path:
                 raise ValueError("l1-mlock cannot be used with l1-devdax-path.")
             with open(_COMPACT_UNEVICTABLE_ALLOWED) as f:
@@ -353,15 +360,16 @@ class GdsL1Config:
 
     When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
     slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
-    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile and
-    hipFile use a filesystem slab; uGDS uses a raw device. Phoenix uses a
-    filesystem slab on any VFS-mounted storage: local NVMe for the DMA fast
-    path, NFS / NVMe-oF mounts with degraded (non-DMA) performance. Carries
-    the slab location, capacity, backend, and DMA mode.
+    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile,
+    hipFile, phx, and NDS use a filesystem slab; uGDS uses a raw device.
+    Phoenix uses a filesystem slab on any VFS-mounted storage: local NVMe
+    for the DMA fast path, NFS / NVMe-oF mounts with degraded (non-DMA)
+    performance. NDS requires the slab directory on a local block device.
+    Carries the slab location, capacity, backend, and DMA mode.
     """
 
     file_location: str
-    """Directory for a cuFile/hipFile/phx slab, or an ``ugds_drv``
+    """Directory for a cuFile/hipFile/phx/nds slab, or an ``ugds_drv``
     character-device path for uGDS."""
 
     size_in_bytes: int
@@ -370,14 +378,15 @@ class GdsL1Config:
     must not exceed its reported namespace capacity."""
 
     use_direct_io: bool = True
-    """Use ``O_DIRECT`` for cuFile/hipFile. Ignored by uGDS."""
+    """Use ``O_DIRECT`` for cuFile/hipFile/phx/nds. Ignored by uGDS."""
 
     backend: str = "auto"
-    """GPU storage backend. ``auto`` selects cuFile on CUDA and hipFile on
-    ROCm; ``ugds`` can be used on either platform with a matching
+    """GPU storage backend. ``auto`` selects cuFile on CUDA, hipFile on
+    ROCm, muFile on MUSA, and NDS on Ascend when no earlier backend is the
+    default. ``ugds`` can be used on CUDA or ROCm with a matching
     ``libugds.so`` and treats ``file_location`` as a character-device path;
     ``phx`` uses the Phoenix phxfs DMA path with a filesystem slab and a
-    matching ``libphoenix.so``."""
+    matching ``libphoenix.so``; ``nds`` uses openEuler ``libnds.so``."""
 
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
@@ -1005,8 +1014,8 @@ def add_storage_manager_args(
         "--l1-mlock",
         action="store_true",
         help=(
-            "ROCm only: mlock the L1 buffer so memory compaction cannot migrate "
-            "it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
+            "ROCm and XPU only: mlock the L1 buffer so memory compaction cannot "
+            "migrate it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
             "unlimited memlock ulimit (or CAP_IPC_LOCK)."
         ),
     )
@@ -1016,15 +1025,15 @@ def add_storage_manager_args(
         "GDS L1 tier",
         "Configuration for the GDS L1 tier. Setting --gds-l1-path makes the "
         "L1 medium an NVMe slab accessed via GPUDirect Storage DMA instead of "
-        "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, and "
-        "phx use a slab file, while uGDS uses a dedicated raw device. "
+        "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, phx, "
+        "and NDS use a slab file, while uGDS uses a dedicated raw device. "
         "Disable byte-array L2 adapters when this is on.",
     )
     gds_group.add_argument(
         "--gds-l1-path",
         type=str,
         default=None,
-        help="NVMe directory for cuFile/hipFile/phx, or /dev/ugds_drvX for "
+        help="NVMe directory for cuFile/hipFile/phx/nds, or /dev/ugds_drvX for "
         "uGDS. Setting this enables GDS L1.",
     )
     gds_group.add_argument(

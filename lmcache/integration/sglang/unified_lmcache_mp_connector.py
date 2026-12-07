@@ -11,6 +11,7 @@ by SGLang; the selected transfer context moves their KV data.
 from __future__ import annotations
 
 # Standard
+from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
 import logging
@@ -29,6 +30,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 
 if TYPE_CHECKING:
     # First Party
@@ -241,8 +243,12 @@ class UnifiedLMCacheMPConnector:
         self._mp_transfer_mode = config.get_extra_config_value(
             "lmcache.mp.mp_transfer_mode", None
         )
+        self._client_minimum_chunk_size: int | None = config.get_extra_config_value(
+            "lmcache.mp.chunk_size", None
+        )
 
         self.model_name = model_config.model_path
+        self._model_revision: str | None = model_config.revision
         (
             self.tp_size,
             self.tp_rank,
@@ -389,7 +395,27 @@ class UnifiedLMCacheMPConnector:
         return specs, tuple(spec["engine_group_id"] for spec in specs)
 
     def _get_chunk_size(self) -> int:
-        return int(self._req_client.get_chunk_size().result(timeout=self._mq_timeout))
+        server_minimum = self._req_client.get_chunk_size().result(
+            timeout=self._mq_timeout
+        )
+        if server_minimum <= 0:
+            raise ValueError(
+                "LMCache server minimum chunk size must be positive, got "
+                f"{server_minimum}"
+            )
+        client_minimum = self._client_minimum_chunk_size
+        if client_minimum is not None and client_minimum <= 0:
+            raise ValueError(
+                "LMCache client minimum chunk size must be positive, got "
+                f"{client_minimum}"
+            )
+        alignment = lcm(*(group.tokens_per_block for group in self._kv_groups))
+        base = (
+            server_minimum
+            if client_minimum is None
+            else max(server_minimum, client_minimum)
+        )
+        return ((base + alignment - 1) // alignment) * alignment
 
     @property
     def is_lookup_leader(self) -> bool:
@@ -495,12 +521,38 @@ class UnifiedLMCacheMPConnector:
             dist.all_reduce(tensor, op=op, group=self.pp_group)
 
     def register_kv_cache(self) -> None:
-        """Register SGLang KV tensors with the selected transfer context."""
+        """Register SGLang KV tensors on every rank before starting heartbeats.
+
+        Initial registration synchronizes over the scheduler's TP and PP groups.
+        The process groups' timeouts bound the wait for a missing rank.
+
+        Raises:
+            RuntimeError: A rank failed to register, synchronization failed, or
+                this connector was already registered or closed.
+        """
         if self._registered:
             raise RuntimeError("LMCache KV tensors are already registered")
-        if not self._register_transfer_context():
-            raise RuntimeError("LMCache connector closed during KV registration")
-        self._registered = True
+
+        registration_error: Exception | None = None
+        try:
+            if not self._register_transfer_context():
+                raise RuntimeError("LMCache connector closed during KV registration")
+            self._registered = True
+        except Exception as exc:
+            registration_error = exc
+
+        try:
+            # An IPC import on a peer can hold the LMCache server's GIL long
+            # enough to starve heartbeats during startup.
+            if not self._sync_success(registration_error is None):
+                if registration_error is not None:
+                    raise registration_error
+                raise RuntimeError("LMCache KV registration failed on another rank")
+        except Exception:
+            self.close()
+            raise
+
+        self._ensure_heartbeat_started()
 
     def _register_transfer_context(self) -> bool:
         """Build, register, and publish a replacement transfer context."""
@@ -568,7 +620,7 @@ class UnifiedLMCacheMPConnector:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Lazily start health checks on the first cache operation."""
+        """Start health checks once after registration or on cache I/O."""
         if self._heartbeat is not None:
             return
 
@@ -632,10 +684,12 @@ class UnifiedLMCacheMPConnector:
         end: int,
         worker_id: Optional[int],
         request_configs: Optional[dict[str, Any]] = None,
-    ) -> Any:
-        # First Party
-        from lmcache.v1.common.custom_types import IPCCacheServerKey
-
+    ) -> IPCCacheServerKey:
+        if self._model_revision:
+            request_configs = {
+                **(request_configs or {}),
+                "lmcache.tag.revision": self._model_revision,
+            }
         return IPCCacheServerKey.from_token_ids(
             model_name=self.model_name,
             world_size=self.kv_world_size,

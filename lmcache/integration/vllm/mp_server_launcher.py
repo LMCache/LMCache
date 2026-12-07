@@ -9,14 +9,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol, cast
 from urllib.parse import urlparse
+import importlib.util
 import math
 import shlex
 import subprocess
 import sys
 import time
-
-# Third Party
-import zmq
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -27,10 +25,11 @@ _AUTOSTART_KEY = "lmcache.mp.autostart"
 _SERVER_ARGS_KEY = "lmcache.mp.autostart.server_args"
 _WAIT_TIMEOUT_KEY = "lmcache.mp.autostart.wait_timeout"
 
+_SERVER_PACKAGE = "lmcache.v1.multiprocess"
 _DEFAULT_WAIT_TIMEOUT = 90.0
 _LOCAL_HOSTS = {"localhost", "127.0.0.1"}
 # The URL scheme picks the server transport, so server_args cannot override it.
-_TRANSPORT_BY_SCHEME = {"tcp": "zmq", "grpc": "grpc"}
+_SUPPORTED_SCHEMES = {"tcp", "grpc"}
 _DISALLOWED_SERVER_ARGS = {"--host", "--port", "--http-host", "--transport"}
 _PING_TIMEOUT_SECONDS = 1.0
 _POLL_INTERVAL_SECONDS = 0.5
@@ -62,8 +61,9 @@ def _build_autostart_config_from_url(
 
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
-        server_url: ``grpc://`` or ``tcp://`` (deprecated ZMQ) URL used by the
-            connector to reach the MP server. A bare ``host:port`` is gRPC.
+        server_url: ``grpc://`` or ``tcp://`` URL used by the connector to
+            reach the MP server. A bare ``host:port`` uses the default
+            transport.
 
     Returns:
         Parsed ``MPServerAutostartConfig``.
@@ -87,7 +87,7 @@ def _build_autostart_config_from_url(
             )
         server_host, server_port = parsed.hostname, parsed.port
         if (
-            parsed.scheme not in _TRANSPORT_BY_SCHEME
+            parsed.scheme not in _SUPPORTED_SCHEMES
             or server_host is None
             or server_port is None
             or parsed.username is not None
@@ -105,7 +105,6 @@ def _build_autostart_config_from_url(
         extra_config=extra_config,
         server_host=server_host,
         server_port=server_port,
-        transport=_TRANSPORT_BY_SCHEME[parsed.scheme],
     )
 
 
@@ -252,7 +251,7 @@ class _RequestClientFactory(Protocol):
         self,
         server_url: str,
         *,
-        context: zmq.Context,
+        context: object | None,
         api_key: str | None = None,
     ) -> _RequestClient:
         """Create a transport client for the endpoint and credential."""
@@ -285,8 +284,8 @@ class MPServerAutostartConfig:
                 prefixed with grpc:// or tcp://, from the resolved connector
                 endpoint.
             server_port: Port from the connector's resolved server endpoint.
-            transport: Server transport for the connector's endpoint, ``grpc``
-                for ``grpc://`` or ``zmq`` for ``tcp://``.
+            transport: Server transport for the connector's endpoint
+                (defaults to ``grpc``).
 
         Returns:
             Parsed ``MPServerAutostartConfig``.
@@ -337,7 +336,7 @@ class MPServerAutostartConfig:
         return [
             sys.executable,
             "-m",
-            "lmcache.v1.multiprocess.http_server",
+            f"{_SERVER_PACKAGE}.http_server",
             "--host",
             self.host,
             "--port",
@@ -365,19 +364,21 @@ class MPServerLauncher:
     def start(
         self,
         server_url: str,
-        zmq_context: zmq.Context,
+        zmq_context: object | None,
         api_key: str | None = None,
     ) -> None:
         """Start the MP server if it is not already reachable.
 
         Args:
             server_url: URL used by the connector to reach the MP server.
-            zmq_context: ZMQ context used for health probing.
+            zmq_context: Legacy caller context, ignored by the gRPC client.
 
         Returns:
             None.
 
         Raises:
+            RuntimeError: If no server is reachable and this environment has no
+                server to start, as with only ``lmcache-client`` installed.
             ConnectionError: If the server process exits early or does not become
                 healthy before the configured timeout.
         """
@@ -390,6 +391,15 @@ class MPServerLauncher:
                 server_url,
             )
             return
+
+        if importlib.util.find_spec(_SERVER_PACKAGE) is None:
+            raise RuntimeError(
+                f"No LMCache MP server is reachable at {server_url}, and "
+                "lmcache.mp.autostart cannot start one here: starting a server "
+                f"needs the full lmcache distribution, and {_SERVER_PACKAGE} is "
+                "not installed (lmcache-client has no server). Install lmcache, "
+                "or start the server separately and connect to it."
+            )
 
         command = self.config.command()
         logger.info("Auto-starting LMCache MP server with command: %s", command)
@@ -408,14 +418,14 @@ class MPServerLauncher:
     def wait_until_healthy(
         self,
         server_url: str,
-        zmq_context: zmq.Context,
+        zmq_context: object | None,
         api_key: str | None = None,
     ) -> None:
         """Wait for the MP server to become reachable.
 
         Args:
             server_url: URL used by the connector to reach the MP server.
-            zmq_context: ZMQ context used for health probing.
+            zmq_context: Legacy caller context, ignored by the gRPC client.
 
         Returns:
             None.
@@ -473,7 +483,7 @@ class MPServerLauncher:
     def _wait_until_healthy(
         self,
         server_url: str,
-        zmq_context: zmq.Context,
+        zmq_context: object | None,
         *,
         require_owned_process: bool,
         api_key: str | None = None,
@@ -514,7 +524,7 @@ class MPServerLauncher:
 
 def is_mp_server_healthy(
     server_url: str,
-    zmq_context: zmq.Context,
+    zmq_context: object | None,
     timeout: float = _PING_TIMEOUT_SECONDS,
     api_key: str | None = None,
 ) -> bool:
@@ -522,7 +532,7 @@ def is_mp_server_healthy(
 
     Args:
         server_url: URL of the LMCache MP server (``tcp://`` or ``grpc://``).
-        zmq_context: ZMQ context passed to the client factory.
+        zmq_context: Legacy caller context, ignored by the gRPC client.
         timeout: Maximum seconds to wait for the PING response.
         api_key: Key the probe presents. Without it the probe falls back to the
             environment, which fails when the server takes its key from a file
@@ -553,7 +563,7 @@ def maybe_start_mp_server_from_url(
     *,
     extra_config: object | None,
     server_url: str,
-    zmq_context: zmq.Context,
+    zmq_context: object | None,
     api_key: str | None = None,
 ) -> MPServerLauncher | None:
     """Start the connector's local LMCache MP server when auto-start is enabled.
@@ -561,7 +571,7 @@ def maybe_start_mp_server_from_url(
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
         server_url: URL used by the connector to reach the MP server.
-        zmq_context: ZMQ context used for health probing.
+        zmq_context: Legacy caller context, ignored by the gRPC client.
         api_key: Credential the readiness probe presents.
 
     Returns:
@@ -572,6 +582,8 @@ def maybe_start_mp_server_from_url(
     Raises:
         ValueError: If an auto-start configuration value or server URL is
             invalid.
+        RuntimeError: If no server is reachable and this environment has no
+            server to start, as with only ``lmcache-client`` installed.
         ConnectionError: If auto-start is enabled and the server does not
             become reachable before the configured timeout.
     """
@@ -591,7 +603,7 @@ def wait_for_mp_server_from_url(
     *,
     extra_config: object | None,
     server_url: str,
-    zmq_context: zmq.Context,
+    zmq_context: object | None,
     api_key: str | None = None,
 ) -> None:
     """Wait for the connector's local LMCache MP server when auto-start is enabled.
@@ -599,7 +611,7 @@ def wait_for_mp_server_from_url(
     Args:
         extra_config: vLLM ``kv_connector_extra_config`` mapping.
         server_url: URL used by the connector to reach the MP server.
-        zmq_context: ZMQ context used for health probing.
+        zmq_context: Legacy caller context, ignored by the gRPC client.
         api_key: Credential the readiness probe presents.
 
     Returns:

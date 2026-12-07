@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Abstract base class for platform cache contexts.
 
-Defines the common interface shared by :class:`GPUCacheContext` and
-:class:`CPUCacheContext`.  Concrete subclasses provide
-device-specific implementations of stream / buffer / copy primitives
-while the base class owns layout-agnostic helpers (shape calculation,
-status reporting, block-ID staging).
+Defines the common interface every device cache context implements.
+Concrete subclasses provide device-specific implementations of stream /
+buffer / copy primitives while the base class owns layout-agnostic helpers
+(shape calculation, status reporting, block-ID staging).
 """
 
 # Future
@@ -13,7 +12,9 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar
+from contextlib import ExitStack
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 import array
 import threading
 
@@ -26,11 +27,12 @@ from lmcache.v1.common.utils import (
     get_concrete_engine_kv_shape_from_shape_desc,
     get_engine_kv_shape_description,
 )
+from lmcache.v1.platform.base.dma_resources import SlotStaging
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # Standard
-    from collections.abc import Sequence
+    from collections.abc import Hashable, Mapping, Sequence
 
     # First Party
     from lmcache.v1.common.buffer_registration import BufferRegistration
@@ -40,8 +42,16 @@ if TYPE_CHECKING:
     from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 
+class AttachedDMA(Protocol):
+    """A DMA's state, held by a cache context until it closes."""
+
+    def close(self) -> None:
+        """Release what the DMA holds."""
+        ...
+
+
 class BaseCacheContext(ABC):
-    """Abstract base for GPU and CPU cache contexts.
+    """Abstract base for device cache contexts.
 
     Subclasses call :meth:`__init__` after computing the common
     layout parameters and before setting up device-specific state.
@@ -51,15 +61,18 @@ class BaseCacheContext(ABC):
     do not need it.
 
     Concrete subclasses MUST set :attr:`device_type` to the
-    ``torch.device.type`` string they handle (``"cuda"``, ``"cpu"``,
-    ...). The platform-agnostic :func:`create_cache_context` factory
-    uses this attribute (via the platform registry) to pick the right
-    subclass without any ``isinstance`` / ``if-elif`` chain.
+    ``torch.device.type`` string they handle. The platform-agnostic
+    :func:`create_cache_context` factory uses this attribute (via the
+    platform registry) to pick the right subclass without any
+    ``isinstance`` / ``if-elif`` chain.
     """
 
     #: ``torch.device.type`` string the subclass handles. Concrete
     #: subclasses MUST override this.
     device_type: ClassVar[str] = ""
+
+    # A class default, so close works after a failed constructor.
+    _dma_contexts: Mapping[Hashable, AttachedDMA] = MappingProxyType({})
 
     def __init__(
         self,
@@ -200,6 +213,67 @@ class BaseCacheContext(ABC):
         Overrides retain successful registrations until close drains the stream.
         """
         return None
+
+    def allocate_dma_staging(self, slots: int, alignment: int = 1) -> SlotStaging:
+        """Allocate staging slots for a DMA that does not share the context's.
+
+        Args:
+            slots: Number of slots; each holds one chunk, laid out like the
+                context's own slots.
+            alignment: Each slot starts on a multiple of this many bytes.
+
+        Returns:
+            The slots, in one allocation the DMA may register with its driver.
+        """
+        manager = self.kv_layer_groups_manager
+        return SlotStaging(
+            [
+                self.get_kernel_group_shape_dtype(self.lmcache_tokens_per_chunk, idx)
+                for idx in range(manager.num_kernel_groups)
+            ],
+            [group.kernel_group_indices for group in manager.object_groups],
+            self.device,
+            slots,
+            alignment,
+        )
+
+    def create_dma_stream(self) -> Any:
+        """Return a stream for a DMA to own; by default the context's stream.
+
+        The DMA orders it against the context's stream and drains it before
+        the context closes.
+        """
+        return self.stream
+
+    def attach_dma_contexts(self, contexts: Mapping[Hashable, AttachedDMA]) -> None:
+        """Hold the DMA contexts until the context closes.
+
+        Args:
+            contexts: One per DMA, keyed by kind.
+
+        Raises:
+            RuntimeError: If DMA contexts are attached already.
+        """
+        if self._dma_contexts:
+            raise RuntimeError("DMA contexts are already attached")
+        self._dma_contexts = dict(contexts)
+
+    def dma_context(self, kind: Hashable) -> AttachedDMA:
+        """Return the attached context of one DMA.
+
+        Raises:
+            LookupError: If no DMA of that kind is attached.
+        """
+        if kind not in self._dma_contexts:
+            raise LookupError(f"No DMA context of kind {kind}: none was built")
+        return self._dma_contexts[kind]
+
+    def close_dma_contexts(self) -> None:
+        """Close every attached DMA; call before releasing KV mappings."""
+        contexts, self._dma_contexts = self._dma_contexts, MappingProxyType({})
+        with ExitStack() as closing:
+            for context in contexts.values():
+                closing.callback(context.close)
 
     @property
     def device(self) -> torch.device:
@@ -510,3 +584,77 @@ class BaseCacheContext(ABC):
             "cache_size_per_token": self.cache_size_per_token(),
             "kernel_groups": group_reports,
         }
+
+
+class DeviceStagingCacheContext(BaseCacheContext):
+    """Base for IPC-backed device contexts with a stream-registered staging buffer.
+
+    Shared by backends (e.g. NPU, MUSA) that own ``stream_``, ``_temp_buffer``,
+    and ``_ipc_wrappers``, leaving ``BaseCacheContext`` and other backends
+    (CUDA, GCU, CPU) untouched.
+    """
+
+    _buffer_registration: BufferRegistration | None = None
+    _ipc_wrappers: tuple[object, ...] = ()
+    stream_: Any
+    _temp_buffer: Any
+
+    def register_staging_buffer(self, registration: BufferRegistration) -> None:
+        """Register the full staging buffer on the context's transfer stream.
+
+        Args:
+            registration: External registration, retained after success until
+                ``close``. Call once after construction and before transfers.
+
+        Raises:
+            RuntimeError: If registration fails; the adapter must roll back.
+        """
+        # First Party
+        from lmcache import torch_dev
+
+        with torch_dev.stream(self.stream_):
+            registration.register(self._temp_buffer.buffer)
+        self._buffer_registration = registration
+
+    def close(self) -> None:
+        """Synchronize transfers, drop any staging registration, and close IPC.
+
+        A failed registration is not deregistered. IPC owners are released
+        even when synchronization or deregistration fails. Attached DMA
+        contexts are closed first, including when this returns early.
+        """
+        # First Party
+        from lmcache import torch_dev
+
+        # Before the early return: a context can own DMA contexts with no
+        # wrappers and no staging registration. Constructor failures call
+        # close() before _initialize sets stream_ / _temp_buffer / kv_caches_.
+        self.close_dma_contexts()
+        stream = getattr(self, "stream_", None)
+        temp_buffer = getattr(self, "_temp_buffer", None)
+        wrappers = self._ipc_wrappers
+        if not wrappers and self._buffer_registration is None:
+            return
+        try:
+            synchronize = getattr(stream, "synchronize", None)
+            if callable(synchronize):
+                synchronize()
+            if (
+                self._buffer_registration is not None
+                and temp_buffer is not None
+                and stream is not None
+            ):
+                with torch_dev.stream(stream):
+                    self._buffer_registration.deregister(temp_buffer.buffer)
+                self._buffer_registration = None
+            kv_tensors = getattr(self, "kv_caches_", None)
+            if isinstance(kv_tensors, list):
+                kv_tensors.clear()
+        finally:
+            try:
+                for wrapper in wrappers:
+                    close = getattr(wrapper, "close", None)
+                    if callable(close):
+                        close()
+            finally:
+                self._ipc_wrappers = ()

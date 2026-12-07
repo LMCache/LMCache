@@ -3,7 +3,9 @@
 # Usage: run-single-test.sh <test_name>
 #   test_name: lm_eval | lm_eval_preemption | hma_lm_eval_gemma4 | vllm_bench
 #              | long_doc_qa | long_doc_qa_l2 | fault_tolerance | deadlock
-#              | restart_recovery | lazy_offload | sleep_mode | gds_smoke
+#              | restart_recovery | multi_chunk_size
+#              | lazy_offload | sleep_mode
+#              | gds_smoke
 #              | eviction_aware_lazy_offload
 #
 # Each invocation is self-contained: launches servers, runs one test, cleans up.
@@ -55,11 +57,10 @@ export LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}"
 engine_configure_defaults
 
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-    zmq) export LMCACHE_REQUEST_SCHEME="tcp" ;;
     grpc) export LMCACHE_REQUEST_SCHEME="grpc" ;;
     *)
         echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'"
-        echo "Valid values: zmq, grpc"
+        echo "Valid values: grpc"
         exit 1
         ;;
 esac
@@ -122,6 +123,25 @@ elif [ "$TEST_NAME" = "deadlock" ]; then
     export CHUNK_SIZE=256
     export CPU_BUFFER_SIZE=50
     export MAX_WORKERS=2
+elif [ "$TEST_NAME" = "vllm_bench" ]; then
+    export MODEL="${MODEL:-$DEFAULT_MODEL}"
+    # Match baseline and connector block geometry for the throughput check.
+    export VLLM_BLOCK_SIZE="${VLLM_BLOCK_SIZE:-64}"
+elif [ "$TEST_NAME" = "multi_chunk_size" ]; then
+    # Register two distinct model layouts on one MP server. Both engines stay
+    # live while the workload verifies their independent chunk profiles.
+    export CHUNK_SIZE="${CHUNK_SIZE:-256}"
+    export CLIENT_CHUNK_SIZE="${CLIENT_CHUNK_SIZE:-512}"
+    export SECOND_CLIENT_CHUNK_SIZE="${SECOND_CLIENT_CHUNK_SIZE:-768}"
+    export MODEL="${MODEL:-Qwen/Qwen3-0.6B}"
+    export SECOND_ENGINE_MODEL="${SECOND_ENGINE_MODEL:-Qwen/Qwen3-1.7B}"
+    export SECOND_ENGINE_PORT="${SECOND_ENGINE_PORT:-8001}"
+    export SECOND_ENGINE_LOG_FILE="${SECOND_ENGINE_LOG_FILE:-/tmp/build_${BUILD_ID}_${INFERENCE_ENGINE}_second.log}"
+    export GPU_FOR_SECOND_ENGINE="${GPU_FOR_SECOND_ENGINE:-1}"
+    export MAX_MODEL_LEN="${MAX_MODEL_LEN:-2048}"
+    export LAUNCH_SECOND_ENGINE=true
+    export LAUNCH_BASELINE=false
+    export ENGINE_USE_ALL_DEVICES=true
 elif [ "$TEST_NAME" = "eviction_aware_lazy_offload" ]; then
     export LMCACHE_MP_LAZY_OFFLOAD=true
     export LMCACHE_MP_LAZY_OFFLOAD_POLICY=EVICTION_AWARE
@@ -144,7 +164,7 @@ elif [ "$TEST_NAME" = "lazy_offload" ]; then
     # kv-transfer configuration only for this integration test.
     export LMCACHE_MP_LAZY_OFFLOAD=true
     # Keep both sides aligned: this test counts stored chunks, while LMCache's
-    # chunk-size negotiation cannot change vLLM's paged-cache block size.
+    # chunk-size resolution cannot change vLLM's paged-cache block size.
     export CHUNK_SIZE="${CHUNK_SIZE:-16}"
     export VLLM_BLOCK_SIZE="${VLLM_BLOCK_SIZE:-$CHUNK_SIZE}"
     export MODEL="${MODEL:-$DEFAULT_MODEL}"
@@ -185,11 +205,10 @@ echo "Results dir: $RESULTS_DIR"
 echo ""
 
 # Tests that still handle their own server lifecycle.
-SELF_CONTAINED_TESTS=" mp_autostart_tp2 p2p p2p_write kimi_linear_tp dsv4_flash_tp "
+SELF_CONTAINED_TESTS=" mp_autostart_tp2 client_wheel p2p p2p_write kimi_linear_tp dsv4_flash_tp "
 
 # Tests that compare against a baseline engine (no LMCache) on a second GPU.
-# Only these need the baseline server (and thus a 2-GPU pod); everything
-# else runs on GPU 0 alone, so launch-processes.sh skips the baseline.
+# Other tests skip the baseline by default.
 # Respect an explicit environment override from a device-specific wrapper
 # before applying the default baseline heuristic below.
 BASELINE_TESTS=" vllm_bench long_doc_qa long_doc_qa_l2 preemption_correctness "
@@ -228,9 +247,12 @@ echo "============================================"
 echo "=== Running test: ${TEST_NAME} ==="
 echo "============================================"
 
-if ! "$exec_script"; then
-    echo "${TEST_NAME} test failed"
-    exit 1
+# Keep the workload's status: a step can soft-fail on one code (client_wheel: 42).
+"$exec_script"
+status=$?
+if [[ "$status" -ne 0 ]]; then
+    echo "${TEST_NAME} test failed (exit ${status})"
+    exit "$status"
 fi
 
 echo ""
