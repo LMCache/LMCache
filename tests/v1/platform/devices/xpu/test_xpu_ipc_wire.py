@@ -19,10 +19,8 @@ from lmcache.v1.platform.devices.xpu.ipc_wrapper import (
     ENV_XPU_HANDLE_TRANSFER,
     XpuIPCWrapper,
 )
-from lmcache.v1.transport.zmq.codec import (
-    get_customized_decoder,
-    get_customized_encoder,
-)
+from lmcache.v1.transport.grpc._proto_gen import common_pb2
+from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
 
 METADATA = TensorMetadata("float32", (2, 3), (3, 1), 0, "device-uuid")
 HANDLE = (0, b"h" * 64, 24, 0, b"/refcounter", 0, b"e" * 64, False)
@@ -37,11 +35,13 @@ def _descriptor(**overrides: object) -> dict:
     return descriptor
 
 
-def test_descriptor_round_trips_through_zmq_codec() -> None:
+def test_descriptor_round_trips_through_grpc_codec() -> None:
     wrapper = DeviceIPCWrapper.Deserialize(msgspec.msgpack.encode(_descriptor()))
     assert type(wrapper) is XpuIPCWrapper
-    encoded = get_customized_encoder(list[DeviceIPCWrapper]).encode([wrapper])
-    restored = get_customized_decoder(list[DeviceIPCWrapper]).decode(encoded)[0]
+    message = common_pb2.DeviceIpcWrapper()
+    codec = get_message_codecs()[0]
+    codec.writer(message, wrapper)
+    restored = codec.reader(message)
     assert type(restored) is XpuIPCWrapper
     assert restored.to_wire() == XpuIPCData(version=1, metadata=METADATA, handle=HANDLE)
 
