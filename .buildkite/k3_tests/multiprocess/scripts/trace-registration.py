@@ -3,7 +3,7 @@
 
 # Standard
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
@@ -76,8 +76,8 @@ def watch_gpu_events(stop: threading.Event, events: deque[str]) -> None:
 
 
 def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
-    # The parent closes this pipe on RPC completion or exit. The separate
-    # process can still collect GPU data when the server is stuck with the GIL.
+    # The parent sends its monotonic completion time on this pipe. If it
+    # exits before sending a timestamp, the helper sees EOF.
     events: deque[str] = deque(maxlen=32)
     stop_events = threading.Event()
     event_thread = threading.Thread(
@@ -86,8 +86,10 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
     event_thread.start()
     ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - monotonic()))
     if ready:
-        stop_events.set()
-        return
+        completion = sys.stdin.readline()
+        if not completion or float(completion) <= deadline:
+            stop_events.set()
+            return
     print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
     with prefix.with_suffix(".gpu.log").open("w", buffering=1) as output:
         print(datetime.now(timezone.utc).isoformat(), file=output)
@@ -117,11 +119,25 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
                 if re.search(r"\b(?:NVRM|Xid|SXid)\b", line, re.IGNORECASE)
             ]
             print("\n".join(matching[-100:]) or "(none)", file=output)
+        if not ready:
+            # Keep collecting events until completion or EOF from the parent.
+            sys.stdin.readline()
         stop_events.set()
         event_thread.join(timeout=0.5)
         print("NVML events during registration:", file=output)
         for event in events.copy():
             print(event, file=output)
+
+
+def log_probe_failure(prefix: Path, phase: str, exc: Exception) -> None:
+    try:
+        print(
+            f"REGISTRATION_PROBE {prefix.name} {phase} failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except (OSError, ValueError):
+        pass
 
 
 @contextmanager
@@ -130,7 +146,11 @@ def trace_registration(
 ) -> Iterator[None]:
     stack_path = prefix.with_suffix(".stack.log")
     started = monotonic()
-    with stack_path.open("w") as stack_log:
+    resources = ExitStack()
+    stack_log = None
+    completion_pipe = None
+    try:
+        stack_log = resources.enter_context(stack_path.open("w"))
         watchdog = subprocess.Popen(
             [
                 sys.executable,
@@ -140,21 +160,38 @@ def trace_registration(
                 str(started + seconds),
             ],
             stdin=subprocess.PIPE,
+            bufsize=0,
         )
+        if watchdog.stdin is not None:
+            completion_pipe = resources.enter_context(watchdog.stdin)
         threading.Thread(target=watchdog.wait, daemon=True).start()
         faulthandler.dump_traceback_later(seconds, repeat=True, file=stack_log)
+        resources.callback(faulthandler.cancel_dump_traceback_later)
+    except Exception as exc:
+        log_probe_failure(prefix, "setup", exc)
+
+    try:
+        yield
+    finally:
+        completed = monotonic()
         try:
-            yield
-        finally:
-            faulthandler.cancel_dump_traceback_later()
-            if watchdog.stdin is not None:
-                watchdog.stdin.close()
-            if stack_path.stat().st_size == 0:
+            if completion_pipe is not None:
+                completion_pipe.write(f"{completed}\n".encode("ascii"))
+        except Exception as exc:
+            log_probe_failure(prefix, "completion notification", exc)
+        try:
+            resources.close()
+            if stack_log is not None and stack_path.stat().st_size == 0:
                 stack_path.unlink()
-            elapsed = monotonic() - started
+        except Exception as exc:
+            log_probe_failure(prefix, "cleanup", exc)
+        try:
+            elapsed = completed - started
             timing = f"REGISTRATION_PROBE {prefix.name} dispatch_seconds={elapsed:.3f}"
             print(timing, flush=True)
             prefix.with_suffix(".timing.log").write_text(f"{timing}\n")
+        except Exception as exc:
+            log_probe_failure(prefix, "timing output", exc)
 
 
 def main() -> None:
