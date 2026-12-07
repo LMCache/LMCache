@@ -15,7 +15,7 @@ import zlib
 import torch
 
 # First Party
-from lmcache.v1.kv_codec.errors import (
+from lmcache.v1.multiprocess.distributed.kv_codec.errors import (
     CorruptEncodedKVError,
     UnsupportedConfigError,
 )

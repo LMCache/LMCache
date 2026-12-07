@@ -22,14 +22,14 @@ from typing import Optional, Tuple
 import torch
 
 # First Party
-from lmcache.v1.kv_codec.encoded_kv import (
+from lmcache.v1.multiprocess.distributed.kv_codec.encoded_kv import (
     CodecHashes,
     EncodedKV,
     ScaleScope,
     deserialize_header,
     serialize_header,
 )
-from lmcache.v1.kv_codec.errors import (
+from lmcache.v1.multiprocess.distributed.kv_codec.errors import (
     CodecMismatchError,
     UnsupportedConfigError,
 )
