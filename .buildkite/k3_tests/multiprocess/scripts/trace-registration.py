@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 from time import monotonic
-from typing import Callable, Iterator
+from typing import Callable, Iterator, TextIO
 import faulthandler
 import os
 import re
@@ -18,6 +18,7 @@ import threading
 
 THRESHOLD_SECONDS = 8
 REQUESTS = count(1)
+PENDING_STACKS: dict[Path, tuple[float, float, TextIO]] = {}
 
 
 def run_diagnostic(command: list[str], timeout: int = 4) -> str:
@@ -66,8 +67,6 @@ def watch_gpu_events(
                     except pynvml.NVMLError_Timeout:
                         continue
                     observed = monotonic()
-                    if stop.is_set():
-                        break
                     stamp = datetime.now(timezone.utc).isoformat()
                     uuid = pynvml.nvmlDeviceGetUUID(event.device)
                     message = f"{stamp} {uuid} Xid {event.eventData}"
@@ -88,17 +87,10 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
     completed: float | None = None
     log_path = prefix.with_suffix(".gpu.log")
     log_lock = threading.Lock()
-    stream_events = False
 
     def record_event(observed: float | None, message: str) -> None:
         with log_lock:
-            if observed is not None and completed is not None and observed > completed:
-                return
-            if stream_events:
-                with log_path.open("a", buffering=1) as output:
-                    print(message, file=output, flush=True)
-            else:
-                events.append((observed, message))
+            events.append((observed, message))
 
     def read_completion() -> None:
         nonlocal completed
@@ -119,14 +111,10 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
             return
     print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
     with log_lock:
-        with log_path.open("w", buffering=1) as output:
-            print(datetime.now(timezone.utc).isoformat(), file=output)
-            print("NVML events during registration:", file=output)
-            for observed, message in events:
-                if observed is None or completed is None or observed <= completed:
-                    print(message, file=output)
-        events.clear()
-        stream_events = True
+        # Keep collecting after the threshold until the completion time arrives.
+        events = deque(events)
+    with log_path.open("w", buffering=1) as output:
+        print(datetime.now(timezone.utc).isoformat(), file=output)
 
     gpu_status = run_diagnostic(
         [
@@ -149,15 +137,22 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
         ]
         kernel_log = "\n".join(matching[-100:]) or "(none)"
 
-    with log_lock:
-        with log_path.open("a", buffering=1) as output:
-            print("GPU status:", file=output)
-            print(gpu_status, file=output)
-            print("NVIDIA kernel messages from the preceding minute:", file=output)
-            print(kernel_log, file=output)
-            print("NVML events during registration (continued):", file=output)
+    with log_path.open("a", buffering=1) as output:
+        print("GPU status:", file=output)
+        print(gpu_status, file=output)
+        print("NVIDIA kernel messages from the preceding minute:", file=output)
+        print(kernel_log, file=output)
+
     stop_events.wait()
     event_thread.join(timeout=0.5)
+    with log_lock, log_path.open("a", buffering=1) as output:
+        if completed is None:
+            print("NVML events observed before probe shutdown:", file=output)
+        else:
+            print("NVML events during registration:", file=output)
+        for observed, message in events:
+            if observed is None or completed is None or observed <= completed:
+                print(message, file=output)
 
 
 def log_probe_failure(prefix: Path, phase: str, exc: Exception) -> None:
@@ -169,6 +164,26 @@ def log_probe_failure(prefix: Path, phase: str, exc: Exception) -> None:
         )
     except (OSError, ValueError):
         pass
+
+
+def arm_stack_timer(deadline: float, seconds: float, stack_log: TextIO) -> None:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        faulthandler.dump_traceback(file=stack_log)
+        remaining = seconds
+    if remaining > 0:
+        faulthandler.dump_traceback_later(
+            remaining, repeat=remaining >= 1, file=stack_log
+        )
+
+
+def finish_stack_trace(prefix: Path) -> None:
+    was_oldest = next(iter(PENDING_STACKS)) == prefix
+    del PENDING_STACKS[prefix]
+    if was_oldest:
+        faulthandler.cancel_dump_traceback_later()
+        if PENDING_STACKS:
+            arm_stack_timer(*next(iter(PENDING_STACKS.values())))
 
 
 @contextmanager
@@ -197,15 +212,12 @@ def trace_registration(
         if watchdog.stdin is not None:
             completion_pipe = resources.enter_context(watchdog.stdin)
         threading.Thread(target=watchdog.wait, daemon=True).start()
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            faulthandler.dump_traceback(file=stack_log)
-            remaining = seconds
-        if remaining > 0:
-            faulthandler.dump_traceback_later(
-                remaining, repeat=remaining >= 1, file=stack_log
-            )
-            resources.callback(faulthandler.cancel_dump_traceback_later)
+        # faulthandler has one timer per process. Track registrations in
+        # dispatch order and give the oldest pending registration the timer.
+        PENDING_STACKS[prefix] = (deadline, seconds, stack_log)
+        resources.callback(finish_stack_trace, prefix)
+        if len(PENDING_STACKS) == 1:
+            arm_stack_timer(deadline, seconds, stack_log)
     except Exception as exc:
         log_probe_failure(prefix, "setup", exc)
 
@@ -245,21 +257,13 @@ def main() -> None:
     )
 
     dispatch = GrpcAioMultiprocessServer.dispatch
-    active = False
 
     async def traced_dispatch(server, registered, request, context):
-        nonlocal active
-        # faulthandler has one timer per process. This workload has one vLLM
-        # worker. In case of overlap, monitor the oldest registration.
-        if registered.operation != "register_kv_cache" or active:
+        if registered.operation != "register_kv_cache":
             return await dispatch(server, registered, request, context)
-        active = True
         prefix = Path(f"registration-probe-{os.getpid()}-{next(REQUESTS)}")
-        try:
-            with trace_registration(prefix):
-                return await dispatch(server, registered, request, context)
-        finally:
-            active = False
+        with trace_registration(prefix):
+            return await dispatch(server, registered, request, context)
 
     GrpcAioMultiprocessServer.dispatch = traced_dispatch  # type: ignore[method-assign]
     print(
