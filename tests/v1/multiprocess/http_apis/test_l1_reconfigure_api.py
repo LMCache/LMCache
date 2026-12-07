@@ -10,12 +10,12 @@ from fastapi.testclient import TestClient
 
 # First Party
 from lmcache.v1.distributed.error import L1ReconfigureError
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxArenaStatus,
     DevDaxRemoveMode,
 )
-from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
 
 _PRIMARY = "/dev/dax0.0"
 _EXTRA = "/dev/dax0.1"

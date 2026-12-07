@@ -54,7 +54,7 @@ def test_store_owner_callback_round_trip(
         "lmcache.v1.memory_management._free_cpu_memory", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
-        "lmcache.v1.memory_allocators.mixed_memory_allocator.torch_dev",
+        "lmcache.v1.server_common.memory.allocators.mixed_memory_allocator.torch_dev",
         SimpleNamespace(is_available=lambda: False),
     )
     config = L1ManagerConfig(
