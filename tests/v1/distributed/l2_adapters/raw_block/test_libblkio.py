@@ -30,7 +30,7 @@ from __future__ import annotations
 # Standard
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import os
 import subprocess
 import sys
@@ -150,7 +150,7 @@ class _LoopDevice:
             pass
 
 
-def _resolve_odirect_device() -> tuple[str, callable] | None:
+def _resolve_odirect_device() -> tuple[str, Callable[[], None]] | None:
     """Try to get a device that supports O_DIRECT.
 
     Returns:

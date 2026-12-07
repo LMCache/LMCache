@@ -780,8 +780,7 @@ fn nvme_uring_cmd_prep(
     let lba_size = 1usize << lba_shift;
 
     // Validate offset alignment
-    #[allow(clippy::manual_is_multiple_of)]
-    if (offset as usize) % lba_size != 0 {
+    if !(offset as usize).is_multiple_of(lba_size) {
         return Err(PyValueError::new_err(format!(
             "offset must be aligned to LBA size ({} bytes), got offset={}",
             lba_size, offset
@@ -789,8 +788,7 @@ fn nvme_uring_cmd_prep(
     }
 
     // Validate length alignment
-    #[allow(clippy::manual_is_multiple_of)]
-    if len % lba_size != 0 {
+    if !len.is_multiple_of(lba_size) {
         return Err(PyValueError::new_err(format!(
             "length must be aligned to LBA size ({} bytes), got len={}",
             lba_size, len
@@ -858,7 +856,7 @@ struct NvmeCmdData {
 /// Aligned buffer for O_DIRECT I/O.
 /// Allocated with posix_memalign so the pointer satisfies alignment requirements.
 /// Automatically freed on drop.
-pub(crate) struct AlignedBuf {
+struct AlignedBuf {
     ptr: *mut u8,
     #[allow(dead_code)]
     len: usize,
@@ -871,7 +869,7 @@ unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
     // Allocate an aligned buffer suitable for O_DIRECT.
-    pub(crate) fn new(len: usize, align: usize) -> Result<Self, PyErr> {
+    fn new(len: usize, align: usize) -> Result<Self, PyErr> {
         let mut p: *mut libc::c_void = std::ptr::null_mut();
         // SAFETY: posix_memalign writes to p.
         let rc = unsafe { libc::posix_memalign(&mut p as *mut *mut libc::c_void, align, len) };
@@ -891,12 +889,12 @@ impl AlignedBuf {
     }
 
     // Mutable pointer for read/write syscalls.
-    pub(crate) fn as_mut_ptr(&self) -> *mut u8 {
+    fn as_mut_ptr(&self) -> *mut u8 {
         self.ptr
     }
 
     // Const pointer for write syscalls.
-    pub(crate) fn as_ptr(&self) -> *const u8 {
+    fn as_ptr(&self) -> *const u8 {
         self.ptr as *const u8
     }
 }
@@ -1003,7 +1001,7 @@ fn prepare_iouring_write_buffer(
 }
 
 // Acquire a Python buffer view with the requested mutability.
-pub(crate) fn get_pybuffer<'py>(
+fn get_pybuffer<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     writable: bool,
@@ -1027,7 +1025,7 @@ pub(crate) fn get_pybuffer<'py>(
 }
 
 // Release a buffer view previously acquired by get_pybuffer.
-pub(crate) fn release_pybuffer(mut view: pyo3::ffi::Py_buffer) {
+fn release_pybuffer(mut view: pyo3::ffi::Py_buffer) {
     // SAFETY: view was created by PyObject_GetBuffer.
     unsafe {
         pyo3::ffi::PyBuffer_Release(&mut view);
@@ -3447,9 +3445,8 @@ impl RawBlockDevice {
         }
 
         // Check if the buffer is aligned for O_DIRECT
-        #[allow(clippy::manual_is_multiple_of)]
         let ptr_aligned = if self.use_odirect {
-            (ptr as usize) % align == 0
+            (ptr as usize).is_multiple_of(align)
         } else {
             true
         };
@@ -3861,7 +3858,7 @@ impl RawBlockDevice {
         let bstate = self.blkio_state();
         let res = py.allow_threads(move || {
             let src = ptr_usize as *const u8;
-            let src_aligned = (src as usize) % align == 0;
+            let src_aligned = (src as usize).is_multiple_of(align);
             if total_len == payload_len && !self.use_odirect {
                 // direct write without padding
                 return do_block_write(fd, bstate, offset, src, payload_len);
@@ -4002,7 +3999,7 @@ impl RawBlockDevice {
         let bstate = self.blkio_state();
         let res = py.allow_threads(move || {
             let dst = dst_usize as *mut u8;
-            let dst_aligned = (dst as usize) % align == 0;
+            let dst_aligned = (dst as usize).is_multiple_of(align);
             if total_len == payload_len && !self.use_odirect {
                 return do_block_read(fd, bstate, offset, dst, payload_len);
             }
