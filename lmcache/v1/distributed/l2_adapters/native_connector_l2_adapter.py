@@ -217,8 +217,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._drain_args: tuple[Any, ...] = ()
         if callable(getattr(type(native_client), "inventory", None)):
             self._max_capacity_bytes, keys, sizes = native_client.inventory()
-            self._remember_native_store_batch(keys, sizes)
-            self._record_stored_bytes(keys, sizes)
+            deltas = self._remember_native_store_batch(keys, sizes)
+            self._record_stored_bytes(keys, deltas)
             # Native store and delete callbacks dispatch while draining under this lock.
             self._notification_lock = threading.RLock()
             self._prepare_request = lambda keys, objects=None: (keys, objects, None)
@@ -531,16 +531,21 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
     def _remember_native_store_batch(
         self, keys: list[ObjectKey], sizes: list[int]
-    ) -> None:
+    ) -> list[int]:
+        """Update the replay inventory and return each key's usage delta."""
         batch = object()
+        deltas: list[int] = []
         for key, size in zip(keys, sizes, strict=True):
-            self._native_inventory.pop(key, None)
+            previous_size, _ = self._native_inventory.pop(key, (0, batch))
             self._native_inventory[key] = (size, batch)
+            deltas.append(size - previous_size)
+        return deltas
 
     # Native callbacks run under _notification_lock, which also guards replay.
     def _on_native_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
-        self._remember_native_store_batch(keys, sizes)
-        self._notify_keys_stored(keys, sizes)
+        deltas = self._remember_native_store_batch(keys, sizes)
+        self._record_stored_bytes(keys, deltas)
+        self._publish_keys_stored(keys, sizes)
 
     def _on_native_keys_deleted(
         self, keys: list[ObjectKey], sizes: list[int], capacity_bytes: int | None = None

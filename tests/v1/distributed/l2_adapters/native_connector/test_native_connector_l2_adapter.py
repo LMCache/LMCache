@@ -1531,6 +1531,53 @@ def test_inventory_replay_delivers_delete_after_snapshot() -> None:
         adapter.close()
 
 
+def test_native_inventory_replacement_updates_usage() -> None:
+    key = create_object_key(0)
+
+    class InventoryConnector:
+        def __init__(self) -> None:
+            self.notifier = create_event_notifier()
+
+        def event_fd(self) -> int:
+            return self.notifier.fileno()
+
+        def inventory(self) -> tuple[int, list[ObjectKey], list[int]]:
+            return 128, [key], [32]
+
+        def submit_unlock(self, keys: list[ObjectKey]) -> None:
+            pass
+
+        def report_status(self) -> dict[str, bool]:
+            return {"is_healthy": True}
+
+        def submit_batch_delete(self, keys: list[ObjectKey]) -> int:
+            self.notifier.notify()
+            return 1
+
+        def drain_completions(
+            self,
+            on_store: Callable[[list[ObjectKey], list[int]], None],
+            on_delete: Callable[[list[ObjectKey], list[int], int | None], None],
+        ) -> list[tuple[int, bool, str, None]]:
+            consume_fd(self.event_fd())
+            on_store([key], [16])
+            on_delete([key], [16], None)
+            return [(1, True, "", None)]
+
+        def close(self) -> None:
+            self.notifier.close()
+
+    adapter = NativeConnectorL2Adapter(InventoryConnector(), _MEMORY_TAGS)
+    try:
+        assert adapter.get_usage().total_bytes_used == 32
+        adapter.delete([key])
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 0
+        assert not usage.bytes_by_cache_salt
+    finally:
+        adapter.close()
+
+
 def test_batched_load_completions_preserve_lru_request_order() -> None:
     class BatchedLoadConnector(MockNativeConnector):
         def _push_completion(
