@@ -546,6 +546,39 @@ class TestStoreInterface:
         status = adpt.report_status()
         assert status["pool_free_slots"] == status["pool_size"]
 
+    def test_waiting_store_retries_after_inflight_store_fails(
+        self, adapter: tuple[NixlStoreL2Adapter, torch.Tensor]
+    ) -> None:
+        """A store that overlaps a failed in-flight store stores the key itself."""
+        adpt, buf = adapter
+        key = create_object_key(1)
+        obj = create_memory_obj(buf, page_index=0)
+        agent = adpt.nixl_agent
+        real_post = agent.post_non_blocking
+        calls = 0
+
+        async def first_transfer_fails(handle):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            if calls == 1:
+                raise RuntimeError("injected transfer failure")
+            await real_post(handle)
+
+        with patch.object(agent, "post_non_blocking", side_effect=first_transfer_fails):
+            task_a = adpt.submit_store_task([key], [obj])
+            task_b = adpt.submit_store_task([key], [obj])
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            while len(completed) < 2:
+                assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5.0)
+                completed.update(adpt.pop_completed_store_tasks())
+
+        assert not completed[task_a].is_successful()
+        assert completed[task_b].is_successful()
+        assert completed[task_b].bytes_transferred() == PAGE_SIZE
+        status = adpt.report_status()
+        assert status["pool_size"] - status["pool_free_slots"] == 1
+
 
 # =============================================================================
 # Lookup and Lock Interface Tests
