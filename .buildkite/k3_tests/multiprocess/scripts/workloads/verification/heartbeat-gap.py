@@ -12,6 +12,9 @@ import time
 import urllib.error
 import urllib.request
 
+# Third Party
+import grpc
+
 
 class _ServerStatus(TypedDict):
     """Registration map exposed by the LMCache-driven server's status endpoint."""
@@ -93,27 +96,39 @@ def main() -> None:
     pids[0] = str(server.pid)
     pid_file.write_text("\n".join(pids) + "\n")
 
-    while (remaining := deadline - time.monotonic()) > 0:
-        if server.poll() is not None:
-            raise RuntimeError(
-                "Restarted LMCache server exited; see server-restart.log"
-            )
-        try:
-            restarted = _status(port, timeout=min(remaining, 1))
-        except (urllib.error.URLError, TimeoutError):
-            time.sleep(0.2)
-            continue
-        ready_at = time.monotonic()
-        if ready_at < deadline:
-            break
-    else:
-        raise RuntimeError("LMCache did not restart before the heartbeat deadline")
+    request_endpoint = f"localhost:{os.environ['LMCACHE_PORT']}"
+    with grpc.insecure_channel(request_endpoint) as channel:
+        request_ready = grpc.channel_ready_future(channel)
+        while (remaining := deadline - time.monotonic()) > 0:
+            if server.poll() is not None:
+                raise RuntimeError(
+                    "Restarted LMCache server exited; see server-restart.log"
+                )
+            try:
+                request_ready.result(timeout=min(remaining, 1))
+            except grpc.FutureTimeoutError:
+                continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            try:
+                restarted = _status(port, timeout=min(remaining, 1))
+            except (urllib.error.URLError, TimeoutError):
+                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                continue
+            observed_at = time.monotonic()
+            if observed_at < deadline:
+                break
+        else:
+            raise RuntimeError("LMCache did not restart before the heartbeat deadline")
 
     (directory / "status-after-restart.json").write_text(
         json.dumps(restarted, indent=2)
     )
     if restarted["cache_context_meta"]:
         raise RuntimeError("Restarted LMCache already has worker registrations")
+    ready_at = observed_at
     print(
         f"Server restarted in {ready_at - started_at:.2f}s with "
         f"{deadline - ready_at:.2f}s before the earliest next heartbeat",
