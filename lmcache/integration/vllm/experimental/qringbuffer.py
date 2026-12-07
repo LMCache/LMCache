@@ -272,13 +272,7 @@ def attention_layer_names_from_vllm(
     if not vllm_groups:
         return list(kv_caches.keys())
 
-    # Third Party
-    from vllm.v1 import kv_cache_interface
-
-    attention_spec_cls = getattr(
-        kv_cache_interface, "FullAttentionSpec", kv_cache_interface.AttentionSpec
-    )
-
+    attention_spec_cls: type[Any] | None = None
     full_attention_groups = []
     for group in vllm_groups:
         if not getattr(group, "layer_names", None):
@@ -291,6 +285,15 @@ def attention_layer_names_from_vllm(
             ):
                 full_attention_groups.append(group)
             continue
+        if attention_spec_cls is None:
+            # Third Party
+            from vllm.v1 import kv_cache_interface
+
+            attention_spec_cls = getattr(
+                kv_cache_interface,
+                "FullAttentionSpec",
+                kv_cache_interface.AttentionSpec,
+            )
         # vLLM with vllm-project/vllm#61452 keeps per-layer specs on the group.
         specs = getattr(group, "kv_cache_specs", None)
         group_specs = (
