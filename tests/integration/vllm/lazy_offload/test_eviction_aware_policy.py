@@ -30,7 +30,7 @@ from lmcache.integration.vllm.lazy_offload_policy.eviction_aware import (
     EvictionAwareStoreQueue,
     LazyOffloadCounters,
 )
-from tests.v1.lazy_offload.block_pool_fake import FakeBlockPool
+from tests.integration.vllm.lazy_offload.block_pool_fake import FakeBlockPool
 
 if TYPE_CHECKING:
     # First Party
