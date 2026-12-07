@@ -70,6 +70,9 @@ model name is suffixed `##query`):
 4. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
    handles (`RingMapping`).
 
+Both HTTP requests use Bearer authentication when an SDK client key is configured.
+They use the same client key sources as the gRPC request client.
+
 ## Flows
 
 **retrieve**:

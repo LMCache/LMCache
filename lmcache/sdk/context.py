@@ -27,6 +27,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.auth import request_client_auth_headers
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -145,7 +146,10 @@ class LMCacheSDKContext:
         timeout: float = 60.0,
     ) -> None:
         """
-        Initialize the SDK context.
+        Initialize the SDK context and fetch the server configuration and status.
+
+        The HTTP requests use the client key configured through
+        ``LMCACHE_API_KEY`` or ``LMCACHE_API_KEY_FILE``.
 
         Args:
             url: Multiprocess request endpoint. The URL scheme selects the
@@ -159,7 +163,9 @@ class LMCacheSDKContext:
             LMCacheSDKContext instance.
 
         Raises:
-            LMCacheSDKError: If the server cannot be reached.
+            LMCacheSDKError: If fetching the server configuration or status fails.
+            OSError: If the configured client key file cannot be read.
+            ValueError: If the request URL or client key configuration is invalid.
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
@@ -169,9 +175,12 @@ class LMCacheSDKContext:
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._http_url = http_url
 
+        auth_headers = request_client_auth_headers()
         mp_conf = {}
         try:
-            response = requests.get(f"{self._http_url}/config", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/config", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             mp_conf = response.json()["mp"]
         except (requests.RequestException, KeyError, ValueError) as err:
@@ -190,7 +199,9 @@ class LMCacheSDKContext:
         # L1 read-lock TTL in seconds, from /status (the server default if absent).
         self._read_ttl = 300
         try:
-            response = requests.get(f"{self._http_url}/status", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/status", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             status = response.json()
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
