@@ -281,6 +281,8 @@ def attention_layer_names_from_vllm(
 
     full_attention_groups = []
     for group in vllm_groups:
+        if not getattr(group, "layer_names", None):
+            continue
         manager_config = getattr(group, "manager_config", None)
         if manager_config is not None:
             if (
@@ -365,7 +367,12 @@ class QRingBufferCapture:
         for idx, group in enumerate(groups):
             if attn_layer_names[0] in group.layer_names:
                 self.q_engine_group_idx = idx
-                block_size = group.kv_cache_spec.block_size
+                group_block_size = getattr(group, "block_size", None)
+                block_size = (
+                    group_block_size
+                    if group_block_size is not None
+                    else group.kv_cache_spec.block_size
+                )
                 break
 
         self.q_layer_index = {}
