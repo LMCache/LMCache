@@ -77,7 +77,7 @@ Matches the `ping {kvcache,engine}` pattern in [commands.md](../commands.md).
 ### 2. Both targets use HTTP
 
 Both `ping kvcache` and `ping engine` use a simple HTTP GET to the respective
-server's health endpoint. No ZMQ client is needed.
+server's health endpoint. No request client is needed.
 
 | Target | Server process | Endpoint | Healthy | Unhealthy |
 |--------|---------------|----------|---------|-----------|
@@ -202,7 +202,7 @@ ALL_COMMANDS: list[BaseCommand] = [
 
 ## Verification
 
-1. **Unit tests** (`tests/cli/test_ping.py`):
+1. **Unit tests** (`tests/cli/commands/test_ping.py`):
    - Test `ping()` helper with a real local `HTTPServer` returning 200 and 503.
    - Test connection refused (unreachable port) returns `"FAIL"`.
    - Test `PingCommand.execute()` end-to-end with mocked `ping()` for both
