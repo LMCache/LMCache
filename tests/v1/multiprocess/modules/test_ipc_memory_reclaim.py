@@ -139,6 +139,7 @@ def test_unregister_worker_set_reclaims_only_matching_contexts(monkeypatch) -> N
     assert module.context_entries_snapshot()[3].worker_set_id is None
 
     module.unregister_kv_cache(worker_set_id="p1")
+    assert module.wait_for_releases(timeout=5)
 
     first.close.assert_called_once()
     second.close.assert_called_once()
