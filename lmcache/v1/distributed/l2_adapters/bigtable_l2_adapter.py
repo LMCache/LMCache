@@ -339,8 +339,8 @@ class BigtableL2Adapter(L2AdapterInterface):
             ttl_seconds=config.exists_cache_ttl_seconds,
         )
 
-        # Bytes charged by this adapter. A cold read records None so a later
-        # miss can notify listeners without debiting local usage.
+        # A size is a local charge. Cold-read keys (None) outlive the existence
+        # cache so a later miss can notify listeners without deducting bytes.
         self._key_sizes: dict[ObjectKey, int | None] = {}
 
         # Circuit breaker
@@ -629,7 +629,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         logger.info("BigtableL2Adapter closed")
 
     # ------------------------------------------------------------------
-    # Internal: Event Loop
+    # Internal Helpers
     # ------------------------------------------------------------------
 
     def _run_event_loop(self) -> None:
@@ -659,6 +659,13 @@ class BigtableL2Adapter(L2AdapterInterface):
                     "BigtableL2Adapter disabled after %d consecutive failures",
                     self.max_connection_failures,
                 )
+
+    def _forget_key(self, key: ObjectKey) -> int | None:
+        """Forget the row and return its local charge, or None if unknown."""
+        with self._lock:
+            if key not in self._key_sizes:
+                return None
+            return self._key_sizes.pop(key) or 0
 
     # ------------------------------------------------------------------
     # Internal Coroutines
@@ -900,13 +907,6 @@ class BigtableL2Adapter(L2AdapterInterface):
         if newly_stored_keys:
             self._notify_keys_stored(newly_stored_keys, newly_stored_sizes)
         self._store_efd.notify()
-
-    def _forget_key(self, key: ObjectKey) -> int | None:
-        """Forget the row and return its local charge, or None if unknown."""
-        with self._lock:
-            if key not in self._key_sizes:
-                return None
-            return self._key_sizes.pop(key) or 0
 
     async def _execute_lookup(
         self,

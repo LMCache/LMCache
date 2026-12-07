@@ -778,10 +778,10 @@ class TestBigtableL2Adapter:
         adapter.close()
 
     def test_lookup_reconciles_accounting_on_cache_miss(self) -> None:
-        """Debit locally stored rows on a miss and charge them again on rewrite."""
+        """Report only known missing rows and charge a local row again on rewrite."""
         cfg = create_test_config()
         cfg.exists_cache_ttl_seconds = 0
-        cold, local, retained = (create_test_key(i) for i in range(3))
+        cold, local, retained, unknown = (create_test_key(i) for i in range(4))
         size = 256
         obj = create_test_memory_obj(42, size)
         with (
@@ -802,11 +802,11 @@ class TestBigtableL2Adapter:
             adapter.register_listener(listener)
             peer.delete([cold, local])
             task = adapter.submit_lookup_and_lock_task(
-                [cold, local], {0: _EMPTY_LAYOUT}
+                [cold, local, unknown], {0: _EMPTY_LAYOUT}
             )
             assert wait_for_event(adapter.get_lookup_and_lock_event_fd())
             hits = adapter.query_lookup_and_lock_result(task)
-            assert hits is not None and not hits.test(0) and not hits.test(1)
+            assert hits is not None and hits.popcount() == 0
 
             assert wait_until(lambda: listener.on_l2_keys_deleted.called)
             listener.on_l2_keys_deleted.assert_called_once_with([cold, local])
