@@ -12,11 +12,13 @@ from typing import Callable, Iterator, TextIO
 import faulthandler
 import os
 import re
+import select
 import subprocess
 import sys
 import threading
 
 THRESHOLD_SECONDS = 8
+NVML_READY_TIMEOUT_SECONDS = 1
 REQUESTS = count(1)
 PENDING_STACKS: dict[Path, tuple[float, float, TextIO, threading.Timer | None]] = {}
 
@@ -82,18 +84,28 @@ def watch_gpu_events(
         record_event(None, f"NVML event collection failed: {exc}")
 
 
-def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
-    # The parent sends its monotonic completion time on this pipe. If it
-    # exits before sending a timestamp, the helper sees EOF.
+def capture_gpu_after_deadline(prefix: Path) -> None:
+    # The parent sends the monotonic deadline and then the completion time.
+    # If the parent exits before sending either timestamp, the helper sees EOF.
     events: deque[tuple[float | None, str]] = deque(maxlen=32)
     stop_events = threading.Event()
     completed: float | None = None
     log_path = prefix.with_suffix(".gpu.log")
     log_lock = threading.Lock()
+    setup_reported = False
 
     def record_event(observed: float | None, message: str) -> None:
+        nonlocal setup_reported
         with log_lock:
             events.append((observed, message))
+        # The first status message reports subscription success or failure.
+        if observed is None and not setup_reported:
+            setup_reported = True
+            try:
+                os.write(sys.stdout.fileno(), b"\n")
+            except BrokenPipeError:
+                # The parent already continued after the readiness timeout.
+                pass
 
     def read_completion() -> None:
         nonlocal completed
@@ -104,15 +116,24 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
         finally:
             stop_events.set()
 
-    threading.Thread(target=read_completion, daemon=True).start()
     event_thread = threading.Thread(
         target=watch_gpu_events, args=(stop_events, record_event), daemon=True
     )
     event_thread.start()
+    deadline_line = sys.stdin.readline()
+    if not deadline_line:
+        stop_events.set()
+        return
+    deadline = float(deadline_line)
+    threading.Thread(target=read_completion, daemon=True).start()
     if stop_events.wait(timeout=max(0, deadline - monotonic())):
         if completed is None or completed <= deadline:
             return
-    print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
+    print(
+        f"REGISTRATION_PROBE threshold exceeded: {prefix.name}",
+        file=sys.stderr,
+        flush=True,
+    )
     with log_lock:
         # Keep collecting after the threshold until the completion time arrives.
         events = deque(events)
@@ -222,14 +243,27 @@ def trace_registration(
                 __file__,
                 "--capture-gpu",
                 str(prefix),
-                str(deadline),
             ],
             stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
             bufsize=0,
         )
         if watchdog.stdin is not None:
             completion_pipe = resources.enter_context(watchdog.stdin)
         threading.Thread(target=watchdog.wait, daemon=True).start()
+        if watchdog.stdout is not None:
+            with watchdog.stdout as ready_pipe:
+                readable, _, _ = select.select(
+                    [ready_pipe], [], [], NVML_READY_TIMEOUT_SECONDS
+                )
+                if not readable or ready_pipe.read(1) != b"\n":
+                    print(
+                        f"REGISTRATION_PROBE {prefix.name} NVML setup unconfirmed",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        started = monotonic()
+        deadline = started + seconds
         # Keep the native watchdog on the oldest registration. Give each
         # overlapping registration a timer for its own deadline.
         timer = None
@@ -245,6 +279,8 @@ def trace_registration(
         resources.callback(lambda: finish_stack_trace(prefix, completed))
         if timer is None:
             arm_stack_timer(deadline, seconds, stack_log)
+        if completion_pipe is not None:
+            completion_pipe.write(f"{deadline}\n".encode("ascii"))
     except Exception as exc:
         log_probe_failure(prefix, "setup", exc)
 
@@ -273,8 +309,8 @@ def trace_registration(
 
 
 def main() -> None:
-    if len(sys.argv) == 4 and sys.argv[1] == "--capture-gpu":
-        capture_gpu_after_deadline(Path(sys.argv[2]), float(sys.argv[3]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--capture-gpu":
+        capture_gpu_after_deadline(Path(sys.argv[2]))
         return
 
     # First Party
