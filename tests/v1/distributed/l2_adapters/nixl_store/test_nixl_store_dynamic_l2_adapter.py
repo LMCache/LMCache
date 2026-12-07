@@ -8,6 +8,8 @@ persist, secondary lookup, and capacity management.
 
 # Standard
 from pathlib import Path
+from unittest.mock import patch
+import asyncio
 import inspect
 import os
 import select
@@ -27,7 +29,9 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey  # noqa: E402
 from lmcache.v1.distributed.internal_api import (  # noqa: E402
     L1MemoryDesc,
     L2AdapterListener,
+    L2StoreResult,
 )
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId  # noqa: E402
 from lmcache.v1.distributed.l2_adapters.config import PersistConfig  # noqa: E402
 from lmcache.v1.distributed.l2_adapters.nixl_store_agents.dynamic_nixl_store_agent import (  # noqa: E402, E501
     DynamicNixlStorageAgent,
@@ -446,6 +450,36 @@ class TestStoreInterface:
         task_id1 = adpt.submit_store_task([key1], [obj1])
         task_id2 = adpt.submit_store_task([key2], [obj2])
         assert task_id1 != task_id2
+
+    def test_waiting_store_retries_after_inflight_store_fails(self, adapter):
+        """A store that overlaps a failed in-flight store stores the key itself."""
+        adpt, buf, _ = adapter
+        key = create_object_key(1)
+        obj = create_memory_obj(buf, page_index=0)
+        agent = adpt.nixl_agent
+        real_store = agent.dynamic_store
+        calls = 0
+
+        async def first_store_fails(mem_indices, store_key):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            if calls == 1:
+                raise RuntimeError("injected store failure")
+            await real_store(mem_indices, store_key)
+
+        with patch.object(agent, "dynamic_store", side_effect=first_store_fails):
+            task_a = adpt.submit_store_task([key], [obj])
+            task_b = adpt.submit_store_task([key], [obj])
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            while len(completed) < 2:
+                assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5.0)
+                completed.update(adpt.pop_completed_store_tasks())
+
+        assert not completed[task_a].is_successful()
+        assert completed[task_b].is_successful()
+        assert completed[task_b].bytes_transferred() == PAGE_SIZE
+        assert adpt.get_usage().total_bytes_used == PAGE_SIZE
 
 
 # =============================================================================
