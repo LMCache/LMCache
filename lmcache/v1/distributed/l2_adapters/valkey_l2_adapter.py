@@ -30,6 +30,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import CancelledError, Future
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
 import functools
@@ -1267,7 +1268,7 @@ class ValkeyL2Adapter(L2AdapterInterface):
         """Return the DEL or EXISTS reply, or None if the outcome is unknown."""
         try:
             error = future.exception(timeout=self._config.request_timeout)
-        except (CancelledError, TimeoutError):
+        except (CancelledError, FuturesTimeoutError):
             logger.exception("Valkey eviction request did not complete")
             return None
         if error is not None:

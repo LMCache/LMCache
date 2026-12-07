@@ -669,6 +669,45 @@ class TestDelete:
         assert usage.bytes_by_cache_salt == {}
         assert listener.deleted == [[key]]
 
+    def test_delete_with_pending_reply_retains_charge_until_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A timed-out wait preserves usage until a retry confirms absence."""
+        key = create_object_key(1, cache_salt="alice")
+        obj = create_memory_obj(size=4)
+        listener = _RecordingListener()
+        deleted = threading.Event()
+        release_reply = threading.Event()
+        server_delete = _FakeGlideClient.delete
+
+        def delay_reply(client: _FakeGlideClient, keys: list[bytes]) -> int:
+            removed = server_delete(client, keys)
+            deleted.set()
+            release_reply.wait(timeout=5)
+            return removed
+
+        monkeypatch.setattr(_FakeGlideClient, "delete", delay_reply)
+        with closing(ValkeyL2Adapter(_make_config(request_timeout=0.2))) as adapter:
+            adapter.register_listener(listener)
+            task = adapter.submit_store_task([key], [obj])
+            assert _wait_for_store(adapter, task).is_successful()
+
+            try:
+                adapter.delete([key])
+                assert deleted.wait(timeout=5)
+                usage = adapter.get_usage()
+                assert usage.total_bytes_used == obj.get_size()
+                assert usage.bytes_by_cache_salt == {"alice": obj.get_size()}
+                assert listener.deleted == []
+            finally:
+                release_reply.set()
+
+            adapter.delete([key])
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == 0
+            assert usage.bytes_by_cache_salt == {}
+            assert listener.deleted == [[key]]
+
     @pytest.mark.parametrize(
         ("peer_removed", "rewrite_first"),
         [(True, False), (False, False), (False, True)],
