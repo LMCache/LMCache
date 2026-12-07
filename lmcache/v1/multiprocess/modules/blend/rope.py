@@ -25,14 +25,12 @@ _FP8_FLAVOR_TO_AT_SCALAR = {
     "fp8_e5m2": 23,  # at::ScalarType::Float8_e5m2
 }
 
-# at::ScalarType -> item size, for the float view a uint8 row is rotated
-# through (DeepSeek-V4: a bf16 rope tail inside the packed 584-byte record).
+# at::ScalarType -> item size of the float view a uint8 row is rotated through.
 _AT_SCALAR_ITEMSIZE = {5: 2, 6: 4, 15: 2}
 
 
 class RopeWindowDoesNotFit(RuntimeError):
-    """A declared rope window ends past the kernel group's row: a side plane sharing
-    the engine group (indexer K next to the main KV), skipped instead of declining."""
+    """A rope window ends past a viewed uint8 row: a side plane, skipped."""
 
 
 @dataclass
@@ -48,8 +46,8 @@ class _CBRopeState:
     is_neox_style: bool  # NeoX = contiguous halves; else GPT-J.
     cos_sin_caches: list[torch.Tensor]
     group_to_cache: list[int]  # engine group idx -> cache idx; empty = cache 0
-    # Per-group window (offset, width[, view_at_scalar]); None = skip, [] = legacy.
-    # The 3-tuple rotates a uint8 row through a float view (offset/width in view elems).
+    # Per group (offset, width[, view_at_scalar]); None = skip, [] = legacy. The
+    # third element rotates a uint8 row through a float view.
     group_rot: "list[tuple[int, ...] | None]" = field(default_factory=list)
     group_head_size: list[int] = field(default_factory=list)
     # fp8 flavor of the paged KV ("fp8_e4m3"/"fp8_e5m2"); "" = unquantized.
@@ -110,8 +108,7 @@ class _CBRopeState:
         return (entry[0], entry[1])
 
     def view_scalar_for_group(self, engine_group_idx: int) -> "int | None":
-        """The ``at::ScalarType`` a uint8 group's rows are rotated through,
-        or ``None`` when the window declares no view."""
+        """The float view (``at::ScalarType``) for a uint8 group, or ``None``."""
         if not self.group_rot or not (0 <= engine_group_idx < len(self.group_rot)):
             return None
         entry = self.group_rot[engine_group_idx]
@@ -162,8 +159,8 @@ def _cb_group_rope_geometry(
     doubled head dim, detected so only the K half is re-RoPE'd in place.
     ``rot`` with offset > 0 means MLA (rope dims trail the row); MLA groups
     must arrive with ``rot`` set, or the latent would pass the head-inference
-    checks below and its content dims get rotated. ``row_elems``: row width in elements
-    of a declared float view of a uint8 row; the window then only has to fit the row.
+    checks below and its content dims get rotated. ``row_elems``: the row width in
+    view elements for a viewed uint8 row.
 
     Returns:
         ``(fused_packed, per_head, n_heads, rot_offset)`` — per-head width is
@@ -186,8 +183,8 @@ def _cb_group_rope_geometry(
             )
         row = hidden_dim if row_elems is None else row_elems
         if rot_offset + rot_width > row:
-            # Only a viewed uint8 row can be a side plane (indexer K next to the
-            # packed main KV). On a float row this is a misdeclared window.
+            # Only a viewed uint8 row can be a side plane; on a float row the
+            # window is misdeclared.
             error = RuntimeError if row_elems is None else RopeWindowDoesNotFit
             raise error(
                 f"CB: group {group_idx} rope window {rot} ends past the row "

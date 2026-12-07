@@ -59,12 +59,8 @@ logger = init_logger(__name__)
 
 
 def _without_stored_layout(identity: ObjectKeyIdentity) -> ObjectKeyIdentity:
-    """``identity`` minus the internal stored-layout tag.
-
-    Token-addressed requests resolve keys without a KV registration, so they
-    cannot know a group's layout tag; matching a chunk's stored keys ignores
-    it, as it ignores the object group.
-    """
+    """``identity`` without the stored-layout tag, which token-resolved keys
+    cannot know; chunk matching ignores it like the object group."""
     if STORED_LAYOUT_TAG not in identity.tags:
         return identity
     return replace(
@@ -434,7 +430,7 @@ class KeyDirectory(View):
 
     def _get_stored_keys_in_other_groups(self, key: ObjectKey) -> list[ObjectKey]:
         """Return the stored keys that differ from ``key`` only in object group
-        (and the internal stored-layout tag).
+        and layout tag.
 
         Call under the directory lock.
         """
@@ -453,19 +449,14 @@ class KeyDirectory(View):
         ]
 
     def with_stored_layouts(self, keys: list[ObjectKey]) -> list[ObjectKey]:
-        """Replace each key that is not stored by its stored copies that differ
-        from it only in the internal stored-layout tag.
-
-        Keys resolved from tokens carry no layout tag; a group whose layout
-        changed stores tagged keys, and this maps the resolved key to them.
+        """Map each unstored key to its stored copies that differ only in the
+        layout tag; stored keys, and keys with no such copy, stay as they are.
 
         Args:
-            keys: Resolved keys.
+            keys: Keys resolved from tokens.
 
         Returns:
-            Each stored key as is; each unstored key replaced by its tagged
-            stored copies on the same object group and kv rank, or kept when
-            there are none.
+            The keys, with untagged ones replaced by their tagged stored copies.
         """
         with self._lock:
             resolved: list[ObjectKey] = []

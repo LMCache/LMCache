@@ -153,9 +153,7 @@ __global__ void rotary_embedding_kernel_fused_ramp_multi(
                                                 // 2]
     const int rot_dim, const int64_t key_stride, const int num_kv_heads,
     const int head_size, const int64_t head_stride, const int64_t pos_stride) {
-  // One thread block per token of one chunk; slot j sits at position
-  // st + j * pos_stride (> 1 for compressed caches, one slot per pos_stride
-  // tokens).
+  // One thread block per slot; slot j is at st + j * pos_stride.
   const int token_idx = blockIdx.x;
   const FusedRopeChunk<scalar_t>& chunk = pack.chunks[blockIdx.y];
   const int64_t ramp = (token_idx % slots) * pos_stride;

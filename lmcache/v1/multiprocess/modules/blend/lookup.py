@@ -133,8 +133,8 @@ class LookupMixin:
         )
 
     def _cb_shift_align(self, key: IPCCacheServerKey) -> int:
-        """Shift grid for ``key``'s model: the largest tokens-per-slot ratio over its
-        registered kernel groups (a pooled state cannot straddle a shift); 1 if none."""
+        """Shift grid for ``key``'s model: its largest tokens-per-slot ratio; 1 if
+        none."""
         align = 1
         for entry in self._transfer_module.context_entries_snapshot().values():
             if entry.model_name != key.model_name or entry.world_size != key.world_size:
@@ -652,8 +652,7 @@ class LookupMixin:
                 candidates = self._poll_coordinator_match(job, rid)
                 if candidates is None:
                     return None  # coordinator still in flight (bounded by deadline)
-                # Coordinator matches did not pass through the local matcher,
-                # which already enforces the shift grid on ``job.matches``.
+                # Local matches are already on the grid; coordinator ones are not.
                 align = self._cb_shift_align(key)
                 if align > 1:
                     candidates = [

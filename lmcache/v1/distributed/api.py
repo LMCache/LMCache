@@ -30,9 +30,7 @@ _OBJECT_KEY_HASH_ATTR = "_hash_value"
 
 CHUNK_SIZE_TAG = "chunk_size"
 STORED_LAYOUT_TAG = "stored_layout"
-"""Internal identity tag naming an object group's stored byte layout. Set only
-where the layout differs from what older LMCache versions stored for the same
-cache, so their objects can never match (see ``ShardReplicationDesc``)."""
+"""Internal tag on keys whose stored layout changed, so older objects never match."""
 _RESERVED_TAGS = (CHUNK_SIZE_TAG, STORED_LAYOUT_TAG)
 """Identity tag containing an object's effective full chunk size."""
 
@@ -246,7 +244,7 @@ def _get_object_identity_tags(
 
 
 def _with_layout_tag(tags: Mapping[str, str], layout_tag: str) -> Mapping[str, str]:
-    """Return ``tags`` plus the internal layout tag, unchanged when it is empty."""
+    """``tags`` plus the layout tag, if any."""
     if not layout_tag:
         return tags
     return freeze_dict({**tags, STORED_LAYOUT_TAG: layout_tag}, sort_keys=True)
@@ -645,9 +643,8 @@ class ShardReplicationDesc:
     group_tp_replicas: tuple[int, ...] = ()
     group_dcp_shards: tuple[int, ...] = ()
     group_layout_tags: tuple[str, ...] = ()
-    """Per object group, the internal ``STORED_LAYOUT_TAG`` its keys carry; ``""``
-    (or an empty tuple) for the layout every LMCache version stores. Lives here
-    because this descriptor already reaches every place a key is built."""
+    """Per object group, its ``STORED_LAYOUT_TAG`` value; ``""`` for none. Kept
+    here because this descriptor reaches every key builder."""
 
     def __post_init__(self) -> None:
         if self.group_dcp_shards and len(self.group_dcp_shards) != len(
@@ -689,7 +686,7 @@ class ShardReplicationDesc:
         return self.group_dcp_shards[object_group_idx]
 
     def layout_tag(self, object_group_idx: int) -> str:
-        """The group's internal layout tag; ``""`` for the default layout."""
+        """The group's layout tag; ``""`` for none."""
         if object_group_idx < len(self.group_layout_tags):
             return self.group_layout_tags[object_group_idx]
         return ""

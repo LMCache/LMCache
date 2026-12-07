@@ -54,8 +54,7 @@ class LayoutHints(TypedDict, total=False):
 
 
 def blocked_scale_geometry(row_bytes: int) -> tuple[int, int]:
-    """``(value_bytes, scale_bytes)`` of one blocked-scale record
-    (``NL_X_NB_BSV_BSS``). The scale is one transfer word (8 B if the row divides
-    by 8, else 4): never assume 4 bytes."""
+    """``(value_bytes, scale_bytes)`` of a blocked-scale record; the scale is 8 B
+    if the row divides by 8, else 4."""
     scale_bytes = 8 if row_bytes % 8 == 0 else 4
     return row_bytes - scale_bytes, scale_bytes

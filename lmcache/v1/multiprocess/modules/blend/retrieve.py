@@ -228,8 +228,7 @@ class RetrieveMixin:
             slots_per_block = group.slots_per_block
             if slots_per_block <= 0 or tokens_per_block % slots_per_block:
                 return None
-            # Compressed groups hold one slot per `pos_stride` tokens; the
-            # scatter addresses slots, the rope kernel steps positions.
+            # Compressed groups: one slot per `pos_stride` tokens.
             pos_stride = tokens_per_block // slots_per_block
             spec_common = dict(
                 paged_kv_ptrs=gpu_context.get_kernel_group_kv_pointers(
@@ -255,8 +254,8 @@ class RetrieveMixin:
                 is_neox=rope_state.is_neox_style,
                 pos_stride=pos_stride,
             )
-            # Skipped group ([], quantized, NoPE, or a side plane the window does not
-            # fit): staging + scatter only; cos_sin_cache == 0 disables native rope.
+            # Skipped group ([], quantized, NoPE or side plane): no rope
+            # (cos_sin_cache == 0).
             skipped_spec = cb_group_spec(
                 cos_sin_cache=0,
                 rot_dim=0,
@@ -276,8 +275,8 @@ class RetrieveMixin:
             )
             row_elems: "int | None" = None
             if view_scalar is not None:
-                # Packed uint8 record rotated through a declared float view (DeepSeek-
-                # V4: bf16 rope tail at byte 448 of 584); offsets in view elements.
+                # uint8 record rotated through its declared float view; offsets in
+                # view elements.
                 rope_itemsize = _AT_SCALAR_ITEMSIZE[view_scalar]
                 row_bytes = hidden_dim * buf0.element_size()
                 if row_bytes % rope_itemsize:
@@ -286,8 +285,8 @@ class RetrieveMixin:
                 row_elems = row_bytes // rope_itemsize
                 at_scalar = view_scalar
             else:
-                # uint8 K planes are otherwise rope-able only with a declared fp8 flavor
-                # (dequant-rotate-requant; rotation commutes with the per-tensor scale).
+                # Otherwise uint8 K is rope-able only as declared fp8
+                # (dequant-rotate-requant).
                 rope_itemsize = buf0.element_size()
                 maybe_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype) or (
                     _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
@@ -310,7 +309,7 @@ class RetrieveMixin:
                     row_elems=row_elems,
                 )
             except RopeWindowDoesNotFit:
-                # Side plane sharing the engine group (indexer K): copied verbatim.
+                # Side plane (indexer K): copied as is.
                 group_specs.append(skipped_spec)
                 continue
             except RuntimeError:
@@ -451,8 +450,7 @@ class RetrieveMixin:
         prev_ev = self._cb_plan_done_events.pop(gpu_context, None)
         if prev_ev is not None:
             prev_ev.synchronize()
-        # Per group: s = token // ratio (tokens per slot; 1 if uncompressed), then
-        # slot = block_ids[s // slots_per_block] * slots_per_block + s % slots_per_block
+        # s = token // ratio; slot = block_ids[s // spb] * spb + s % spb
         pos_by_ratio: "dict[int, np.ndarray]" = {}
         div_mod: "dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]" = {}
         strides: list[int] = []
@@ -462,8 +460,7 @@ class RetrieveMixin:
             block_ids_np, tokens_per_block, slots_per_block = table
             ratio = tokens_per_block // slots_per_block
             if any(s % ratio or e % ratio for s, e in run_bounds):
-                # A match off the compression grid cannot be placed slot-wise
-                # (the lookup's shift-alignment filter keeps these out).
+                # Off the compression grid: cannot be placed by slot.
                 return None
             pos_np = pos_by_ratio.get(ratio)
             if pos_np is None:
@@ -523,8 +520,7 @@ class RetrieveMixin:
         n_steps = len(step_lens)
 
         n_tok = cur_ed - cur_st
-        # Scatter counts/offsets are in each group's SLOTS: n_tok // ratio per chunk
-        # (exact: every bound is a multiple of the ratio, checked above).
+        # Scatter counts and offsets are in each group's slots (n_tok // ratio).
         stride_arr = np.asarray(strides, dtype=np.int64)
         n_slot_g = n_tok[:, None] // stride_arr[None, :]  # [n, G]
         slot_off_g = tok_off[:, None] // stride_arr[None, :]
@@ -874,8 +870,7 @@ class RetrieveMixin:
 
         logger.debug("CB retrieving object keys: %s", all_obj_keys)
 
-        # Every staged kernel group's paged chunk must tile the LMCache chunk
-        # (compressed groups too: tokens_per_block is in tokens, like the chunk).
+        # Each staged group's paged chunk must tile the LMCache chunk (in tokens).
         for _ki in staged_kernel:
             _tpb = gpu_context.kv_layer_groups_manager.kernel_groups[
                 _ki

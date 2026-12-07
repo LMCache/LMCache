@@ -9,6 +9,7 @@ import torch
 # First Party
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import (
+    BLOCKED_SCALE_LAYOUT_TAG,
     KernelGroupIdentity,
     KernelGroupInfo,
     KVLayerGroupInfo,
@@ -21,7 +22,6 @@ from lmcache.v1.common.kv_layer_groups import (
 )
 from lmcache.v1.distributed.api import ShardReplicationDesc
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
-    BLOCKED_SCALE_LAYOUT_TAG,
     _fold_shard_replication_desc,
 )
 import lmcache.lmcache_native as lmcache_native
@@ -909,37 +909,34 @@ def _layout_group(fmt, row_bytes: int):
 
 
 def test_only_groups_with_changed_blocked_scale_rows_are_layout_tagged():
-    """584- and 68-byte blocked-scale rows used to be stored as plain rows, so
-    their object group is tagged; the 132-byte indexer row and every other
-    format keep their keys."""
+    """584- and 68-byte blocked-scale rows get the tag; the 132-byte indexer row
+    and other formats do not."""
     # Standard
     from types import SimpleNamespace
 
     bss = lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS
     mla = lmcache_native.EngineKVFormat.NL_X_NB_BS_HS
-    kernel_groups = [
-        _layout_group(mla, 1152),
-        _layout_group(bss, 584),
-        _layout_group(bss, 132),
-        _layout_group(bss, 68),
-    ]
-    object_groups = [
-        SimpleNamespace(kernel_group_indices=[0, 1]),
-        SimpleNamespace(kernel_group_indices=[0, 2]),
-        SimpleNamespace(kernel_group_indices=[3]),
-    ]
+    manager = SimpleNamespace(
+        kernel_groups=[
+            _layout_group(mla, 1152),
+            _layout_group(bss, 584),
+            _layout_group(bss, 132),
+            _layout_group(bss, 68),
+        ],
+        object_groups=[
+            SimpleNamespace(kernel_group_indices=[0, 1]),
+            SimpleNamespace(kernel_group_indices=[0, 2]),
+            SimpleNamespace(kernel_group_indices=[3]),
+        ],
+    )
 
-    desc = _fold_shard_replication_desc(object_groups, [], kernel_groups)
-
-    assert desc.group_layout_tags == (
+    assert KVLayerGroupsManager.stored_layout_tags(manager) == (
         BLOCKED_SCALE_LAYOUT_TAG,
         "",
         BLOCKED_SCALE_LAYOUT_TAG,
     )
-    assert [desc.layout_tag(g) for g in range(3)] == list(desc.group_layout_tags)
-    assert desc.tp_replicas(0) == 1
-    untouched = _fold_shard_replication_desc(object_groups[1:2], [], kernel_groups)
-    assert untouched == ShardReplicationDesc()
+    manager.object_groups = manager.object_groups[1:2]
+    assert KVLayerGroupsManager.stored_layout_tags(manager) == ()
 
 
 if __name__ == "__main__":

@@ -32,10 +32,9 @@ class _FakeKVLayerGroupsManager:
         """Nothing replicated: no object groups to fold."""
         return []
 
-    @property
-    def kernel_groups(self) -> list[Any]:
-        """No kernel groups: nothing to layout-tag."""
-        return []
+    def stored_layout_tags(self) -> tuple[str, ...]:
+        """No group is layout-tagged."""
+        return ()
 
 
 class _FakeGPUContext:

@@ -3,14 +3,10 @@
 
 Logically identical to the per-layer MLA layout (one plane, ``num_heads ==
 1``), which is what vLLM's ``get_kv_cache_shape`` reports and how the tensor
-registers. The PHYSICAL page layout differs: per block, all tokens' values
-first, then all tokens' scales — ``[BS x values][BS x scale]``. Records in
-use: the DSA indexer k-cache (132-byte row: 128 fp8 values + a 4-byte fp32
-scale; 68-byte for MXFP4) and the DeepSeek-V4 packed main KV (584-byte row:
-576 value bytes + 8 scale bytes). The split comes from
-``blocked_scale_geometry``. Only the transfer kernels care (they address
-values and scales separately); every geometry accessor here matches the MLA
-spec.
+registers. The physical page differs: per block, all values, then all
+scales. Rows: 132 (indexer, 128 + 4), 68 (MXFP4 indexer) and 584 (DeepSeek-V4
+main KV, 576 + 8); see ``blocked_scale_geometry``. Only the transfer kernels
+care; every geometry accessor matches the MLA spec.
 """
 
 # First Party

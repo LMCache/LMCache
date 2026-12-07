@@ -38,9 +38,8 @@ def resolve_vllm_kv_layout(layout_hints: LayoutHints) -> str:
     return kv_layout
 
 
-# uint8 rows vLLM pages as [BS x values][BS x scales] (NL_X_NB_BSV_BSS): the fp8 /
-# MXFP4 DSA indexer K (132 / 68 B) and the DeepSeek-V4 SM90 main KV (584 B). vLLM
-# does not declare this layout, so its detector recognizes the row widths.
+# vLLM uint8 row widths paged as values then scales (NL_X_NB_BSV_BSS): DSA indexer
+# K (132 fp8, 68 MXFP4) and the DeepSeek-V4 main KV (584). vLLM does not declare it.
 _VLLM_BLOCKED_SCALE_ROWS = frozenset({132, 68, 584})
 
 
@@ -74,8 +73,7 @@ class VLLM_Detector(EngineDetector):
             and isinstance(kv_caches[0], torch.Tensor)
             and kv_caches[0].dim() == 4
         ):
-            # MLA planes (DSA indexer K, DeepSeek-V4 packed KV) are [B, H=1, N, C]
-            # under either layout hint: squeeze that axis so the page gets its format.
+            # Single-head planes are [B, H=1, N, C] under either hint: squeeze H.
             shape = kv_caches[0].shape
             head_axis = 1 if int(shape[1]) == 1 else 2
             if int(shape[head_axis]) == 1 and _is_blocked_scale_plane(kv_caches[0]):

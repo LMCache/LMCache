@@ -133,8 +133,8 @@ class RegistrationMixin:
                 f"{sorted(_FP8_FLAVOR_TO_AT_SCALAR)} or ''."
             )
 
-        # Normalize rope windows (wire turns tuples into lists) and validate them now. A
-        # third element is the at::ScalarType view a uint8 row is rotated through.
+        # Normalize and validate rope windows; a third element is the float view
+        # (at::ScalarType) a uint8 row is rotated through.
         norm_rot: "list[tuple[int, ...] | None]" = []
         for eg_idx, rot_entry in enumerate(group_rot or []):
             if rot_entry is None or len(rot_entry) == 0:
