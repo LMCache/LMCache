@@ -33,13 +33,14 @@ lmcache_rust_supported() {
                     if (actual[i]+0 != required[i]+0)
                         return actual[i]+0 > required[i]+0
                 }
-                return 1
+                # The patch field retains the suffix. A prerelease sorts below the same stable version.
+                return actual[3] !~ /^[0-9]+-/
             }
             NR == 1 && $1 == "cargo" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+/ {
-                split($2, cargo, /[.-]/)
+                split($2, cargo, ".")
             }
             NR == 2 && $1 == "rustc" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+/ {
-                split($2, rustc, /[.-]/)
+                split($2, rustc, ".")
             }
             END {
                 split(minimum, required, ".")
