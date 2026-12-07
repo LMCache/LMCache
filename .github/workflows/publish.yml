@@ -106,6 +106,8 @@ jobs:
         if: needs.changes.outputs.lmcache == 'true'
         name: Build CPU
         uses: ./.github/workflows/build_cpu_artifacts.yml
+        with:
+            macos_only: true
 
     build-cli:
         needs: changes

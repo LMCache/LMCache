@@ -8,6 +8,11 @@ name: Build CPU Artifacts
 
 on:
     workflow_call:
+        inputs:
+            macos_only:
+                description: Skip the Linux CPU build and only build the Apple Silicon wheel.
+                type: boolean
+                default: false
     pull_request:
         types: [opened, synchronize, reopened, ready_for_review]
         branches:
@@ -41,7 +46,7 @@ permissions:
 
 jobs:
     build-cpu-artifacts:
-        if: github.event.pull_request.draft != true
+        if: inputs.macos_only != true && github.event.pull_request.draft != true
         name: Build CPU artifacts
         runs-on: ubuntu-24.04
         steps:
