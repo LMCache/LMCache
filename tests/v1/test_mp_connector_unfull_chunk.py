@@ -4,7 +4,7 @@
 # Standard
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 # Third Party
@@ -17,6 +17,7 @@ from vllm.config import KVTransferConfig, VllmConfig  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
     KVConnectorRole,
 )
+from vllm.v1 import kv_cache_interface  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
@@ -48,20 +49,22 @@ BOUNDARY_STATE_BLOCK = 900
 # keep the hybrid constructor tests independent of vLLM's spec API.
 
 
-@dataclass
+@dataclass(frozen=True)
 class AttentionSpec:
     block_size: int
+    tokens_per_state: int = 1
 
 
-@dataclass
+@dataclass(frozen=True)
 class FullAttentionSpec(AttentionSpec):
     pass
 
 
-@dataclass
+@dataclass(frozen=True)
 class MambaSpec:
     block_size: int
     mamba_cache_mode: str
+    tokens_per_state: int = 1
 
 
 def test_mamba_tail_boundary_is_where_vllm_offered_a_boundary_state():
@@ -547,6 +550,35 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption():
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
+def _kv_cache_group(layer_name: str, spec: AttentionSpec | MambaSpec) -> Any:
+    """Build one cache group using the vLLM API exposed by the test engine."""
+    if not hasattr(kv_cache_interface, "KVCacheGroup"):
+        return SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)
+
+    # Third Party
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+
+    if isinstance(spec, MambaSpec):
+        manager_cls = MambaManager
+        if "mamba_cache_mode" in MambaManager.Params.__dataclass_fields__:
+            params = MambaManager.Params(mamba_cache_mode=spec.mamba_cache_mode)
+        else:
+            params = MambaManager.Params(
+                enable_prefix_caching=spec.mamba_cache_mode != "none"
+            )
+    else:
+        manager_cls = FullAttentionManager
+        params = FullAttentionManager.Params()
+    return kv_cache_interface.KVCacheGroup(
+        kv_cache_specs={layer_name: spec},
+        manager_config=kv_cache_interface.ManagerConfig(manager_cls, params),
+        block_size=spec.block_size,
+    )
+
+
 def _construct_scheduler(
     monkeypatch: pytest.MonkeyPatch,
     num_speculative_tokens: int,
@@ -562,29 +594,30 @@ def _construct_scheduler(
     )
     monkeypatch.setattr(connector_mod, "print_banner_once", MagicMock())
     monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda config: {})
-    cache_config = SimpleNamespace(block_size=GRID, enable_prefix_caching=True)
+    cache_config = SimpleNamespace(
+        block_size=GRID, enable_prefix_caching=True, prefix_match_unit=None
+    )
     kv_cache_config = None
     if mamba_cache_mode is not None:
         cache_config.mamba_cache_mode = mamba_cache_mode
         kv_cache_config = SimpleNamespace(
             has_mamba_layers=True,
             kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=["attn"],
-                    kv_cache_spec=FullAttentionSpec(block_size=GRID),
-                ),
-                SimpleNamespace(
-                    layer_names=["mamba"],
-                    kv_cache_spec=MambaSpec(
-                        block_size=CHUNK, mamba_cache_mode=mamba_cache_mode
-                    ),
+                _kv_cache_group("attn", FullAttentionSpec(block_size=GRID)),
+                _kv_cache_group(
+                    "mamba",
+                    MambaSpec(block_size=CHUNK, mamba_cache_mode=mamba_cache_mode),
                 ),
             ],
         )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model="test-model", use_mla=False),
         parallel_config=SimpleNamespace(
-            world_size=1, rank=0, tensor_parallel_size=1, pipeline_parallel_size=1
+            world_size=1,
+            rank=0,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
         ),
         cache_config=cache_config,
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
