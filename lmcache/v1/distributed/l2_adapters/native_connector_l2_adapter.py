@@ -443,10 +443,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 for key, (size, _) in entries:
                     keys.append(key)
                     sizes.append(size)
-                try:
-                    listener.on_l2_keys_stored(keys, sizes)
-                except Exception:
-                    logger.exception("Connector inventory replay failed")
+                listener.on_l2_keys_stored(keys, sizes)
 
             while True:
                 with self._notification_lock:
@@ -458,10 +455,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                     pending.clear()
 
                 for notify in batch:
-                    try:
-                        notify(listener)
-                    except Exception:
-                        logger.exception("Connector notification during replay failed")
+                    notify(listener)
         finally:
             with self._notification_lock:
                 self._replay_notifications.pop(registration, None)
