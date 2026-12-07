@@ -12,7 +12,6 @@ from typing import Iterator
 import faulthandler
 import os
 import re
-import select
 import subprocess
 import sys
 import threading
@@ -39,13 +38,15 @@ def run_diagnostic(command: list[str], timeout: int = 4) -> str:
     return result.stdout
 
 
-def watch_gpu_events(stop: threading.Event, events: deque[str]) -> None:
+def watch_gpu_events(
+    stop: threading.Event, events: deque[tuple[float | None, str]]
+) -> None:
     """Subscribe to visible-device Xids without access to the host kernel log."""
     try:
         # Third Party
         import pynvml
     except ImportError as exc:
-        events.append(f"NVML unavailable: {exc}")
+        events.append((None, f"NVML unavailable: {exc}"))
         return
 
     try:
@@ -58,37 +59,49 @@ def watch_gpu_events(stop: threading.Event, events: deque[str]) -> None:
                     pynvml.nvmlDeviceRegisterEvents(
                         device, pynvml.nvmlEventTypeXidCriticalError, event_set
                     )
-                events.append("NVML Xid subscription active")
+                events.append((None, "NVML Xid subscription active"))
                 while not stop.is_set():
                     try:
                         event = pynvml.nvmlEventSetWait(event_set, 250)
                     except pynvml.NVMLError_Timeout:
                         continue
-                    uuid = pynvml.nvmlDeviceGetUUID(event.device)
+                    observed = monotonic()
+                    if stop.is_set():
+                        break
                     stamp = datetime.now(timezone.utc).isoformat()
-                    events.append(f"{stamp} {uuid} Xid {event.eventData}")
+                    uuid = pynvml.nvmlDeviceGetUUID(event.device)
+                    events.append((observed, f"{stamp} {uuid} Xid {event.eventData}"))
             finally:
                 pynvml.nvmlEventSetFree(event_set)
         finally:
             pynvml.nvmlShutdown()
     except pynvml.NVMLError as exc:
-        events.append(f"NVML event collection failed: {exc}")
+        events.append((None, f"NVML event collection failed: {exc}"))
 
 
 def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
     # The parent sends its monotonic completion time on this pipe. If it
     # exits before sending a timestamp, the helper sees EOF.
-    events: deque[str] = deque(maxlen=32)
+    events: deque[tuple[float | None, str]] = deque(maxlen=32)
     stop_events = threading.Event()
+    completed: float | None = None
+
+    def read_completion() -> None:
+        nonlocal completed
+        try:
+            completion = sys.stdin.readline()
+            if completion:
+                completed = float(completion)
+        finally:
+            stop_events.set()
+
+    threading.Thread(target=read_completion, daemon=True).start()
     event_thread = threading.Thread(
         target=watch_gpu_events, args=(stop_events, events), daemon=True
     )
     event_thread.start()
-    ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - monotonic()))
-    if ready:
-        completion = sys.stdin.readline()
-        if not completion or float(completion) <= deadline:
-            stop_events.set()
+    if stop_events.wait(timeout=max(0, deadline - monotonic())):
+        if completed is None or completed <= deadline:
             return
     print(f"REGISTRATION_PROBE threshold exceeded: {prefix.name}", flush=True)
     with prefix.with_suffix(".gpu.log").open("w", buffering=1) as output:
@@ -119,14 +132,12 @@ def capture_gpu_after_deadline(prefix: Path, deadline: float) -> None:
                 if re.search(r"\b(?:NVRM|Xid|SXid)\b", line, re.IGNORECASE)
             ]
             print("\n".join(matching[-100:]) or "(none)", file=output)
-        if not ready:
-            # Keep collecting events until completion or EOF from the parent.
-            sys.stdin.readline()
-        stop_events.set()
+        stop_events.wait()
         event_thread.join(timeout=0.5)
         print("NVML events during registration:", file=output)
-        for event in events.copy():
-            print(event, file=output)
+        for observed, message in events.copy():
+            if observed is None or completed is None or observed <= completed:
+                print(message, file=output)
 
 
 def log_probe_failure(prefix: Path, phase: str, exc: Exception) -> None:
@@ -146,6 +157,7 @@ def trace_registration(
 ) -> Iterator[None]:
     stack_path = prefix.with_suffix(".stack.log")
     started = monotonic()
+    deadline = started + seconds
     resources = ExitStack()
     stack_log = None
     completion_pipe = None
@@ -157,7 +169,7 @@ def trace_registration(
                 __file__,
                 "--capture-gpu",
                 str(prefix),
-                str(started + seconds),
+                str(deadline),
             ],
             stdin=subprocess.PIPE,
             bufsize=0,
@@ -165,8 +177,15 @@ def trace_registration(
         if watchdog.stdin is not None:
             completion_pipe = resources.enter_context(watchdog.stdin)
         threading.Thread(target=watchdog.wait, daemon=True).start()
-        faulthandler.dump_traceback_later(seconds, repeat=True, file=stack_log)
-        resources.callback(faulthandler.cancel_dump_traceback_later)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            faulthandler.dump_traceback(file=stack_log)
+            remaining = seconds
+        if remaining > 0:
+            faulthandler.dump_traceback_later(
+                remaining, repeat=remaining >= 1, file=stack_log
+            )
+            resources.callback(faulthandler.cancel_dump_traceback_later)
     except Exception as exc:
         log_probe_failure(prefix, "setup", exc)
 
