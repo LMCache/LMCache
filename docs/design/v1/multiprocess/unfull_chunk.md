@@ -46,7 +46,9 @@ repeated prompt hits 4,896 tokens instead of 4,160.
 Requirements, checked at startup:
 
 - LMCache-driven transfer mode (the CUDA default).
-- No speculative decoding, no `lmcache.mp.lazy_offload`.
+- No `lmcache.mp.lazy_offload`.
+- Speculative decoding (EAGLE / MTP) only for attention models and
+  align-mode Mamba hybrids; see [Speculative decoding](#speculative-decoding).
 - No prefill-context parallelism for a model with a per-request ring (see
   [Per-request ring](#per-request-ring)).
 - For Mamba hybrids, a vLLM whose `SchedulerOutput` has
@@ -115,11 +117,13 @@ Server:
 
 | Interface | Change |
 |---|---|
-| `MPCacheServerContext` | New `resolve_unfull_chunk_obj_keys(key, object_group_ids)`: the tail's object key per group. `resolve_obj_keys` is unchanged (it floors `end`). |
+| `MPCacheServerContext` | New `resolve_unfull_chunk_obj_keys(key, object_group_ids)`: the tail's object key per group, with `extra_attributes[L1_ONLY_ATTRIBUTE]` (`"_lmcache_internal.l1_only"`) set to `True`, so the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` is unchanged (it floors `end`). |
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |
 | `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. |
+| `MPCacheServerContext` | New `stores_unfull_chunks`: `False` under the `skip_l1` store policy, where `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
+| `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
 | `common.group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). New keyword `ring_group_ids`: with `include_unfull_chunk`, those scratch groups keep all their blocks (a ring's one block); other scratch groups stay empty. |
 | `KVLayerGroupsManager` | New argument `per_request_ring_hints` and property `per_request_ring_groups` (`PerRequestRingGroup`: engine group, layer tensors, `page_bytes`). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
@@ -200,7 +204,8 @@ STORE [kC, B)                         blocks: ceil(B / T)        one object per 
   computes it is scheduled. Blocks come from the block table.
 - **Requests that end at the prompt**: also store the exact tail `[kC, P)`
   once the prompt is computed, all blocks from the block table. Skipped when
-  `P` is a multiple of `C`.
+  `P` is a multiple of `C`, and for align-mode Mamba hybrids under
+  speculative decoding (below).
 - A tail is a store of its own, with no full chunk in it. vLLM hands over the
   Mamba state one step after computing `B`, usually after the full chunks
   were stored. So one request can send two stores in one step. The worker
@@ -215,6 +220,60 @@ STORE [kC, B)                         blocks: ceil(B / T)        one object per 
 - Blocks below `B` must not change after the store is sent. Attention rows
   below `B` are never rewritten, and the Mamba block is a copy, so this
   holds.
+
+### Speculative decoding
+
+With EAGLE / MTP, the model also runs on draft tokens placed after the prompt.
+The question is whether that work can change what a tail reads. Example with
+`C = 32`, `g = 16`, `P = 50` and two draft tokens per step:
+
+```text
+tokens   0               32       48  50
+         |   full chunk   |  tail  |  ..|  new and draft tokens ->
+                                   ^   ^
+                        grid tail end  P
+
+grid tail  [32, 48)   stored for every request
+exact tail [32, 50)   stored only for a request that ends at its prompt
+```
+
+| Model | Grid tail | Exact tail |
+|---|---|---|
+| Attention | stored | stored |
+| Align-mode Mamba hybrid | stored | not stored |
+| Mamba hybrid in `mamba_cache_mode="all"` | rejected at startup | rejected at startup |
+
+**Attention.** Attention keeps one KV row per token. Decode and draft tokens
+write rows 50 and up; the tails read rows 32-47 and 32-49. They never
+overlap, so both tails are stored.
+
+**Per-request ring.** Ring rows wrap (`pos % capacity`), so draft tokens
+would overwrite the open group's rows. Only an exact tail off the grid carries
+the ring, and only a request that ends at its prompt stores one: it samples
+one token and runs no draft step, so the ring still holds the prompt's rows.
+
+**Align-mode Mamba.** Mamba keeps one running state that every token updates,
+not one row per token.
+
+- Grid tail: for the state at 48, vLLM makes a separate snapshot copy (the
+  boundary-state block) and hands it to the connector. Drafts never touch the
+  copy: vLLM offers only blocks it has hashed, and relocates only unhashed
+  speculative blocks (`MambaManager._relocate_speculative_block` asserts
+  this). The grid tail is stored.
+- Exact tail: there is no snapshot at 50. LMCache would read the live state
+  block, which the drafts may already have advanced past 50, and which
+  vLLM may have moved to another block. It could save the wrong state under
+  the key for 50, so the exact tail is skipped. A later decode hits the grid
+  tail `[32, 48)` instead and recomputes tokens 48-49 (fewer than `g`).
+
+**Mamba in `mamba_cache_mode="all"`.** vLLM makes no snapshot copies in this
+mode, so both tails would read the live state block, which drafts can
+advance. LMCache refuses to start with `save_unfull_chunk` and a draft model.
+(`"none"` is rejected for every Mamba hybrid, with or without a draft.)
+
+One side effect is shared with every full chunk: the draft model's KV at a
+tail's last position was computed from the token after the tail. A later hit
+can lower draft acceptance a little but never changes the output.
 
 ### Lookup
 
@@ -456,9 +515,16 @@ r = 2, exact tail B = P = 301
 
 - **A per-request ring model with prefill-context parallelism** is rejected
   at startup until a PCP run validates the ring on every rank.
-- Tails are served from L1 only. A persistent tail copied to L2 is not looked
-  up there, and tails are not shared over P2P L1. P2P lookup of tails is a
-  follow-up for LMCache-native PD.
+- Tails are served from L1 only, so they are never offloaded to L2: their
+  keys are marked `L1_ONLY_ATTRIBUTE` and the store controller never queues an
+  L1-only key for an adapter (#6747). Under `default` and `p2p`, a tail stays
+  in L1 until eviction removes it like any other object. Under `skip_l1`, L1
+  is only a write buffer that the L2 store empties, so nothing would free a
+  tail: the server does not write tails at all, and tail lookups miss. Tails
+  are not shared over P2P L1 either. Tails an older version already copied to
+  L2 are not read by the tail lookup; only L2 eviction, where configured,
+  removes them. Looking tails up in L2 (which would let `skip_l1` store them
+  again), and P2P lookup of tails for LMCache-native PD, are follow-ups.
 - A lookup tries up to `C / g` tail lengths, one L1-only prefetch (and one
   hash) each. The count is in `MP_LOOKUP_PREFETCH_END` (`unfull_chunk_probes`).
 - Requests with `max_tokens == 1` always store an exact tail. Without PD

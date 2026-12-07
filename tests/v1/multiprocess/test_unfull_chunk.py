@@ -11,19 +11,23 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
+import time
 
 # Third Party
+import msgspec
 import pytest
 import torch
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.kv_layer_groups import PerRequestRingGroup
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     CHUNK_SIZE_TAG,
     DEFAULT_SHARD_REPLICATION_DESC,
+    L1_ONLY_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ipc_key_to_object_keys,
@@ -34,9 +38,13 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
+    MockL2Adapter,
+    MockL2AdapterConfig,
+)
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.common.kv_layer_groups import PerRequestRingGroup
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import object_group_transfer
 from lmcache.v1.multiprocess.engine_context import (
@@ -54,6 +62,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
 CHUNK_SIZE = 16
@@ -148,9 +157,9 @@ def test_unfull_chunk_key_is_namespaced_by_registered_chunk_size():
         )
 
 
-def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
-    """A STORE or RETRIEVE key ending inside a chunk resolves to the full
-    chunks below its end, plus the tail's key on its own."""
+def _resolving_context() -> MPCacheServerContext:
+    """A server context that resolves keys of ``MODEL``; its storage manager
+    is a mock."""
     with (
         mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
         mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
@@ -163,9 +172,31 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
         chunk_size=CHUNK_SIZE,
         hash_algorithm=ctx.hash_algorithm_name,
     )
-    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
-    tokens = list(range(2 * CHUNK_SIZE + 5))
-    key = IPCCacheServerKey(
+    return ctx
+
+
+@pytest.mark.parametrize(
+    ("store_policy", "stores"),
+    [("default", True), ("p2p", True), ("skip_l1", False)],
+)
+def test_server_stores_unfull_chunks_unless_l1_is_only_a_write_buffer(
+    store_policy: str, stores: bool
+):
+    """Under ``skip_l1`` a tail would neither reach L2 nor be freed from L1, so
+    the server does not store tails at all."""
+    with (
+        mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
+        mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
+    ):
+        ctx = MPCacheServerContext(
+            mock.MagicMock(store_policy=store_policy), chunk_size=CHUNK_SIZE
+        )
+
+    assert ctx.stores_unfull_chunks is stores
+
+
+def _store_key(tokens: list[int]) -> IPCCacheServerKey:
+    return IPCCacheServerKey(
         model_name=MODEL,
         world_size=1,
         worker_id=0,
@@ -175,10 +206,74 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
         request_id="store",
     )
 
-    assert ctx.resolve_obj_keys(key, [0]) == [_chunk_keys(hasher, tokens, 2)]
-    assert ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE) == _unfull_keys(
-        hasher, tokens, len(tokens)
+
+def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
+    """A STORE or RETRIEVE key ending inside a chunk resolves to the full
+    chunks below its end, plus the tail's key on its own. Only the tail's key
+    carries the unfull-chunk mark, which leaves its identity unchanged."""
+    ctx = _resolving_context()
+    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
+    tokens = list(range(2 * CHUNK_SIZE + 5))
+    key = _store_key(tokens)
+
+    full_keys = ctx.resolve_obj_keys(key, [0])
+    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
+    assert full_keys == [_chunk_keys(hasher, tokens, 2)]
+    assert unfull_keys == _unfull_keys(hasher, tokens, len(tokens))
+    assert all(k.extra_attributes[L1_ONLY_ATTRIBUTE] is True for k in unfull_keys)
+    assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys[0])
+
+
+def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2():
+    """#6747: the tail mark survives the store's commit (the keys go through
+    the host-func dispatcher's msgpack round-trip, L1's finish_write and the
+    StoreListener) and the store controller keeps the tail out of L2."""
+    ctx = _resolving_context()
+    key = _store_key(list(range(2 * CHUNK_SIZE + 5)))
+    full_keys = ctx.resolve_obj_keys(key, [0])[0]
+    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
+    assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys)
+    manager = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=16 * 1024 * 1024,
+                    use_lazy=False,
+                ),
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
+            ),
+        )
     )
+    try:
+        reserved = manager.reserve_write(full_keys + unfull_keys, LAYOUT)
+        assert set(reserved) == set(full_keys + unfull_keys)
+        # As LMCacheDrivenTransferModule._finish_write receives them.
+        l1_owners = msgspec.msgpack.Decoder(type=dict[ObjectKey, int]).decode(
+            msgspec.msgpack.encode(l1_owners_of(reserved))
+        )
+        manager.finish_write(list(l1_owners), l1_owners=l1_owners)
+
+        ((_, adapter),) = manager.l2_adapters()
+        mock_adapter = cast(MockL2Adapter, adapter)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not all(
+            mock_adapter.debug_has_key(k) for k in full_keys
+        ):
+            time.sleep(0.05)
+        time.sleep(0.3)
+        assert all(mock_adapter.debug_has_key(k) for k in full_keys)
+        assert not any(mock_adapter.debug_has_key(k) for k in unfull_keys)
+        assert mock_adapter.debug_get_stored_object_count() == len(full_keys)
+        # The tail is still resident in L1.
+        (l1_manager,) = manager.l1_managers()
+        read = l1_manager.reserve_read(unfull_keys)
+        assert all(read[k][0] is L1Error.SUCCESS for k in unfull_keys)
+        l1_manager.finish_read(unfull_keys)
+    finally:
+        manager.close()
 
 
 def test_split_unfull_chunk_block_ids():
@@ -349,7 +444,9 @@ def test_unfull_chunk_round_trip_carries_the_window_lead_block(
             multi_layer_block_kv_transfer=torch_ops.multi_layer_block_kv_transfer
         ),
     )
-    stub = _StubCacheContext(windows=(CHUNK_SIZE, 8))
+    stub = attach_dma_contexts(
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+    )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
     key = _unfull_keys(TokenHasher(chunk_size=CHUNK_SIZE), list(range(9)), 9)[0]
@@ -459,7 +556,9 @@ def test_unfull_chunk_round_trip_carries_the_ring_block(
             multi_layer_block_kv_transfer=torch_ops.multi_layer_block_kv_transfer
         ),
     )
-    stub = _StubCacheContext(windows=(CHUNK_SIZE,))
+    stub = attach_dma_contexts(
+        _StubCacheContext(windows=(CHUNK_SIZE,)), storage_manager.get_l1_memory_tags
+    )
     context = cast(BaseCacheContext, stub)
     prefill_ring, decode_ring = _ring_group(torch.randn), _ring_group(torch.zeros)
     manager = stub.kv_layer_groups_manager
@@ -530,7 +629,10 @@ def test_unfull_chunk_of_another_object_group_leaves_the_ring_alone(
     ring = _ring_group(torch.randn)
     before = [layer.clone() for layer in ring.layers]
     # Group 1's narrow window keeps its copy on the staging path.
-    stub = _StubCacheContext(windows=(CHUNK_SIZE, 8), ring_groups=(ring,))
+    stub = attach_dma_contexts(
+        _StubCacheContext(windows=(CHUNK_SIZE, 8), ring_groups=(ring,)),
+        storage_manager.get_l1_memory_tags,
+    )
     stub.kv_layer_groups_manager.object_groups = [
         SimpleNamespace(kernel_group_indices=(0,)),
         SimpleNamespace(kernel_group_indices=(1,)),
@@ -1042,6 +1144,8 @@ class _StubCacheContext:
 
     lmcache_tokens_per_chunk = CHUNK_SIZE
     device = torch.device("cpu")
+    stream = object()
+    max_batch_size = 1
 
     def __init__(
         self,

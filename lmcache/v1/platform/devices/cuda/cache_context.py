@@ -529,6 +529,7 @@ class GPUCacheContext(BaseCacheContext):
         right after this call.
         """
         self.cuda_stream_.synchronize()
+        self.close_dma_contexts()
         if self._buffer_registration is not None:
             with torch_dev.stream(self.cuda_stream_):
                 self._buffer_registration.deregister(self._temp_buffer.buffer)
@@ -655,3 +656,7 @@ class GPUCacheContext(BaseCacheContext):
         from integer division is acceptable.
         """
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)
