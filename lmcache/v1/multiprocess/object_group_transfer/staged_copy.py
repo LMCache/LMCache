@@ -15,11 +15,6 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.gpu_connector.gpu_ops import build_staging_copies
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import (
-    get_event_bus,
-    is_observability_enabled,
-)
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     StagingBuffer,
     StepTransfer,
@@ -27,6 +22,11 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
+)
+from lmcache.v1.multiprocess.observability.event import EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
+    get_event_bus,
+    is_observability_enabled,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native

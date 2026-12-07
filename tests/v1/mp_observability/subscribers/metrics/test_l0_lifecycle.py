@@ -17,9 +17,9 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.metrics.l0_lifecycle import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.metrics.l0_lifecycle import (
     L0LifecycleSubscriber,
     _BlockStatus,
 )

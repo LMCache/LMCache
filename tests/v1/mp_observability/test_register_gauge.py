@@ -6,7 +6,7 @@
 from unittest.mock import MagicMock, patch
 
 # First Party
-from lmcache.v1.mp_observability.otel_init import register_gauge
+from lmcache.v1.server_common.observability.otel_init import register_gauge
 
 
 class TestRegisterGauge:

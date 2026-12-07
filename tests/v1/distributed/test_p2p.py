@@ -28,7 +28,6 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.p2p import P2PClient
-from lmcache.v1.mp_observability.config import ObservabilityConfig
 from lmcache.v1.multiprocess import server as server_module
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
@@ -39,6 +38,7 @@ from lmcache.v1.multiprocess.config import (
 )
 from lmcache.v1.multiprocess.engine_module import modules_for_service
 from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
+from lmcache.v1.multiprocess.observability.config import ObservabilityConfig
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.server import MPCacheServer
 from lmcache.v1.multiprocess.transport.grpc_impl import server_builder

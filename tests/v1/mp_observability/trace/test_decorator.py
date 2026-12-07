@@ -9,8 +9,8 @@ from unittest.mock import patch
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.trace.decorator import (
+from lmcache.v1.multiprocess.observability.event import EventType
+from lmcache.v1.multiprocess.observability.trace.decorator import (
     enable_tracing,
     is_tracing_enabled,
     publish_call_event,
@@ -46,7 +46,7 @@ class TestDisabledOverhead:
             return x + y
 
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             assert f(1, 2) == 3
             fake_bus.assert_not_called()
@@ -78,7 +78,7 @@ class TestEntryPublish:
 
         set_tracing_enabled(True)
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             fake_bus.return_value.publish = lambda ev: seen.append(ev)
             assert method("self_obj", 10) == 12
@@ -111,7 +111,7 @@ class TestEntryPublish:
 
         set_tracing_enabled(True)
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             fake_bus.return_value.publish = lambda ev: seen.append(ev)
             f(1, 2, 3)
@@ -126,7 +126,7 @@ class TestEntryPublish:
 
         set_tracing_enabled(True)
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             fake_bus.return_value.publish = lambda ev: seen.append(ev)
             login("alice", "hunter2")
@@ -143,7 +143,7 @@ class TestEntryPublish:
 
         set_tracing_enabled(True)
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             fake_bus.return_value.publish = lambda ev: seen.append(ev)
             with pytest.raises(RuntimeError):
@@ -155,7 +155,7 @@ class TestEntryPublish:
 class TestPublishCallEvent:
     def test_no_publish_when_disabled(self):
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             publish_call_event("a.b", {"x": 1})
             fake_bus.assert_not_called()
@@ -164,7 +164,7 @@ class TestPublishCallEvent:
         seen = []
         set_tracing_enabled(True)
         with patch(
-            "lmcache.v1.mp_observability.trace.decorator.get_event_bus"
+            "lmcache.v1.multiprocess.observability.trace.decorator.get_event_bus"
         ) as fake_bus:
             fake_bus.return_value.publish = lambda ev: seen.append(ev)
             publish_call_event("a.b", {"x": 1})

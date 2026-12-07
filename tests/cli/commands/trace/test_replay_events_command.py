@@ -31,8 +31,8 @@ from lmcache.v1.mp_coordinator.cache_events import (
 )
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
-from lmcache.v1.mp_observability.trace.recorder import (
+from lmcache.v1.multiprocess.observability.trace.decorator import set_tracing_enabled
+from lmcache.v1.multiprocess.observability.trace.recorder import (
     EventsTraceRecorder,
     StorageTraceRecorder,
 )

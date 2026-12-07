@@ -1331,7 +1331,7 @@ def scenario_record_drain_event(ops: Any, device: str) -> dict[str, torch.Tensor
     # before this low-level test so it cannot consume a callback between the
     # stream synchronization and the assertions below.
     # First Party
-    from lmcache.v1.mp_observability.event_bus import (
+    from lmcache.v1.multiprocess.observability.event_bus import (
         EventBusConfig,
         get_event_bus,
         init_event_bus,

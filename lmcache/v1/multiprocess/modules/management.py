@@ -14,7 +14,6 @@ from lmcache.v1.common.periodic_thread import (
     ThreadRunSummary,
     create_periodic_thread,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -23,6 +22,7 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
     drop_mirrored_instance_state,
 )
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 logger = init_logger(__name__)

@@ -70,7 +70,7 @@ contracts see [EVENTS.md](EVENTS.md).
 ```
 
 Three pieces, each in its own module under
-`lmcache/v1/mp_observability/trace/`:
+`lmcache/v1/multiprocess/observability/trace/`:
 
 | Module | Responsibility |
 |--------|----------------|

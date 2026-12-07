@@ -49,9 +49,9 @@ from lmcache.v1.distributed.l2_adapters.config import (
     L2AdaptersConfig,
     get_type_name_for_config,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.config import MPServerConfig
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
 
 
 class RecordingSender(UsageMessageSender):

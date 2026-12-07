@@ -21,7 +21,6 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchResult,
 )
-from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
     MPServerConfig,
@@ -30,6 +29,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_module import ModuleBuildContext
 from lmcache.v1.multiprocess.kv_load_policy import KVLoadContext, KVLoadPolicy
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.observability.event import EventType
 
 CHUNK_SIZE = 256
 CHUNK_HASHES = [b"h0", b"h1", b"h2"]

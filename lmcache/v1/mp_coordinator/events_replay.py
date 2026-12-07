@@ -40,9 +40,9 @@ from lmcache.v1.mp_coordinator.cache_events import (
 )
 from lmcache.v1.mp_coordinator.registrar import register
 from lmcache.v1.mp_coordinator.schemas import CacheEventsResponse
-from lmcache.v1.mp_observability.trace.format import Record
-from lmcache.v1.mp_observability.trace.lifecycle import EVENTS_LEVEL
-from lmcache.v1.mp_observability.trace.reader import TraceReader
+from lmcache.v1.multiprocess.observability.trace.format import Record
+from lmcache.v1.multiprocess.observability.trace.lifecycle import EVENTS_LEVEL
+from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
 
 logger = init_logger(__name__)
 

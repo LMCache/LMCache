@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 
 if TYPE_CHECKING:
     # Standard

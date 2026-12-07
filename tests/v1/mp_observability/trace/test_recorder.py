@@ -18,23 +18,23 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.trace.decorator import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.trace.decorator import (
     is_tracing_enabled,
     publish_call_event,
     set_tracing_enabled,
 )
-from lmcache.v1.mp_observability.trace.format import (
+from lmcache.v1.multiprocess.observability.trace.format import (
     FORMAT_VERSION,
     MAGIC,
     TRACE_SCHEMA_VERSION,
     Header,
     encode_header,
 )
-from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
-import lmcache.v1.mp_observability.event_bus as _bus_module
+from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
+from lmcache.v1.multiprocess.observability.trace.recorder import StorageTraceRecorder
+import lmcache.v1.multiprocess.observability.event_bus as _bus_module
 
 
 @pytest.fixture(autouse=True)
@@ -175,7 +175,7 @@ class TestRecordRoundtrip:
         """End-to-end: a publish carrying a MemoryLayoutDesc round-trips
         through codec encode → file → reader → codec decode."""
         # First Party
-        from lmcache.v1.mp_observability.trace import codecs
+        from lmcache.v1.multiprocess.observability.trace import codecs
 
         bus = EventBus(EventBusConfig(enabled=True))
         _bus_module._global_bus = bus
@@ -231,7 +231,7 @@ class TestReaderRobustness:
         # so the reader's magic check (rather than msgspec's schema
         # check) fires.
         # First Party
-        from lmcache.v1.mp_observability.trace.format import (
+        from lmcache.v1.multiprocess.observability.trace.format import (
             FORMAT_VERSION,
             Header,
             encode_header,

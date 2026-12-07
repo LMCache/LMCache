@@ -28,7 +28,7 @@ beyond the class swap.
   type, so `except asyncio.TimeoutError` catches it too; on 3.10 it does not —
   do not rely on the async alias for catching these raises.)
 - **Emits on construction, not on raise.** Once `init_event_bus()` has
-  registered `publish_timeout` from `mp_observability/errors.py`, `__init__`
+  registered `publish_timeout` from `multiprocess/observability/errors.py`, `__init__`
   publishes one `EventType.TIMEOUT_RAISED` event (see [EVENTS.md](EVENTS.md))
   to the global EventBus via `get_event_bus()`.
 - **Zero-cost when observability is off.** The emit path is guarded by

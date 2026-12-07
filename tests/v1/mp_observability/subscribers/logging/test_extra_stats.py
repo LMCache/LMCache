@@ -12,15 +12,15 @@ import pytest
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.logging.extra_stats import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.logging.extra_stats import (
     ExtraStatsLoggingSubscriber,
 )
 
 # Time for the drain thread to process queued events.
 _DRAIN_WAIT = 0.15
-_LOGGER_NAME = "lmcache.v1.mp_observability.subscribers.logging.extra_stats"
+_LOGGER_NAME = "lmcache.v1.multiprocess.observability.subscribers.logging.extra_stats"
 _INTERVAL = 0.05
 _WAIT = 0.06
 

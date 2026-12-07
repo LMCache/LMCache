@@ -35,15 +35,15 @@ from lmcache.v1.mp_coordinator.cache_events import (
     TraceLifecyclePhase,
 )
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.mp_observability.config import ObservabilityConfig
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.trace import lifecycle
-from lmcache.v1.mp_observability.trace.decorator import (
+from lmcache.v1.multiprocess.observability.config import ObservabilityConfig
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.trace import lifecycle
+from lmcache.v1.multiprocess.observability.trace.decorator import (
     is_tracing_enabled,
     set_tracing_enabled,
 )
-from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import (
+from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
+from lmcache.v1.multiprocess.observability.trace.recorder import (
     EventsTraceRecorder,
     StorageTraceRecorder,
 )

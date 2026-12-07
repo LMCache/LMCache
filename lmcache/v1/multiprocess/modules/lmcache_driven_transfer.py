@@ -28,7 +28,6 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
 from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     validate_shard_geometry,
@@ -53,6 +52,11 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
     trim_and_stage_unfull_chunk_block_ids,
+)
+from lmcache.v1.multiprocess.observability.event import (
+    Event,
+    EventType,
+    next_transfer_key,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext

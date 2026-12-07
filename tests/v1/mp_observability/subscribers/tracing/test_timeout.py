@@ -15,13 +15,17 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.tracing.span_registry import SpanRegistry
-from lmcache.v1.mp_observability.subscribers.tracing.timeout import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.tracing import (
+    timeout as timeout_module,
+)
+from lmcache.v1.multiprocess.observability.subscribers.tracing.span_registry import (
+    SpanRegistry,
+)
+from lmcache.v1.multiprocess.observability.subscribers.tracing.timeout import (
     TimeoutTracingSubscriber,
 )
-import lmcache.v1.mp_observability.subscribers.tracing.timeout as timeout_module
 
 # Time for the drain thread to process queued events.
 _DRAIN_WAIT = 0.15

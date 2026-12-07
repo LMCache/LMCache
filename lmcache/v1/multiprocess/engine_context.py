@@ -20,8 +20,8 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.config import StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
+from lmcache.v1.multiprocess.observability.event import EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
 

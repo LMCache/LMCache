@@ -110,7 +110,7 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
 ## Event flow (the observability bus)
 
 The storage layer already publishes key-level events to the
-observability `EventBus` (`mp_observability/event_bus.py`);
+observability `EventBus` (`multiprocess/observability/event_bus.py`);
 cache-event emission rides the same bus instead of adding parallel
 listener plumbing or a dedicated flush task:
 

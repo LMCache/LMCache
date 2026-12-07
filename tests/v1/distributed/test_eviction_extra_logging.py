@@ -24,7 +24,7 @@ from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L1EvictionController,
 )
-from lmcache.v1.mp_observability.config import add_observability_args
+from lmcache.v1.multiprocess.observability.config import add_observability_args
 
 _EVICTION_LOGGER = "lmcache.v1.distributed.storage_controllers.eviction_controller"
 

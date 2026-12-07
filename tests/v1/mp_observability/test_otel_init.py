@@ -14,13 +14,16 @@ import grpc
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability import otel_init
-from lmcache.v1.mp_observability.config import (
+from lmcache.v1.multiprocess.observability.config import (
     ObservabilityConfig,
     init_observability,
 )
-from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
-from lmcache.v1.mp_observability.otel_init import (
+from lmcache.v1.multiprocess.observability.event_bus import (
+    EventBusConfig,
+    init_event_bus,
+)
+from lmcache.v1.server_common.observability import otel_init
+from lmcache.v1.server_common.observability.otel_init import (
     init_grpc_otel_metrics,
     init_otel_metrics,
 )
@@ -52,9 +55,7 @@ def _matching_grpcio_observability(monkeypatch):
 def test_init_otel_metrics_starts_http_server_by_default():
     with (
         patch("prometheus_client.start_http_server") as mock_start,
-        patch(
-            "lmcache.v1.mp_observability.otel_init.init_grpc_otel_metrics"
-        ) as mock_grpc,
+        patch.object(otel_init, "init_grpc_otel_metrics") as mock_grpc,
     ):
         init_otel_metrics(prometheus_port=19090)
     mock_start.assert_called_once_with(19090)
@@ -64,9 +65,7 @@ def test_init_otel_metrics_starts_http_server_by_default():
 def test_init_otel_metrics_skips_http_server_when_disabled():
     with (
         patch("prometheus_client.start_http_server") as mock_start,
-        patch(
-            "lmcache.v1.mp_observability.otel_init.init_grpc_otel_metrics"
-        ) as mock_grpc,
+        patch.object(otel_init, "init_grpc_otel_metrics") as mock_grpc,
     ):
         init_otel_metrics(prometheus_port=19091, start_http_server=False)
     mock_start.assert_not_called()
@@ -76,9 +75,7 @@ def test_init_otel_metrics_skips_http_server_when_disabled():
 def test_init_otel_metrics_registers_grpc_metrics_when_enabled():
     with (
         patch("prometheus_client.start_http_server"),
-        patch(
-            "lmcache.v1.mp_observability.otel_init.init_grpc_otel_metrics"
-        ) as mock_grpc,
+        patch.object(otel_init, "init_grpc_otel_metrics") as mock_grpc,
     ):
         init_otel_metrics(enable_grpc_metrics=True)
     mock_grpc.assert_called_once()
@@ -87,9 +84,7 @@ def test_init_otel_metrics_registers_grpc_metrics_when_enabled():
 def test_init_otel_metrics_can_disable_grpc_metrics():
     with (
         patch("prometheus_client.start_http_server"),
-        patch(
-            "lmcache.v1.mp_observability.otel_init.init_grpc_otel_metrics"
-        ) as mock_grpc,
+        patch.object(otel_init, "init_grpc_otel_metrics") as mock_grpc,
     ):
         init_otel_metrics(enable_grpc_metrics=False)
     mock_grpc.assert_not_called()
@@ -103,9 +98,7 @@ def test_init_otel_metrics_otlp_mode_never_starts_prom_server():
             "opentelemetry.exporter.otlp.proto.grpc.metric_exporter.OTLPMetricExporter"
         ),
         patch("prometheus_client.start_http_server") as mock_start,
-        patch(
-            "lmcache.v1.mp_observability.otel_init.init_grpc_otel_metrics"
-        ) as mock_grpc,
+        patch.object(otel_init, "init_grpc_otel_metrics") as mock_grpc,
     ):
         init_otel_metrics(
             otlp_endpoint="http://localhost:4317",
@@ -186,7 +179,7 @@ def test_init_grpc_otel_metrics_skips_unverified_plugin(monkeypatch, plugin_vers
         otel_init, "_grpc_observability_version", lambda: plugin_version
     )
 
-    with patch("lmcache.v1.mp_observability.otel_init.logger.warning") as mock_warning:
+    with patch.object(otel_init.logger, "warning") as mock_warning:
         init_grpc_otel_metrics(object())
 
     plugin_cls.assert_not_called()
@@ -231,8 +224,8 @@ def test_init_grpc_otel_metrics_skips_non_linux_without_warning(monkeypatch):
     monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", None)
 
     with (
-        patch("lmcache.v1.mp_observability.otel_init.logger.info") as mock_info,
-        patch("lmcache.v1.mp_observability.otel_init.logger.warning") as mock_warning,
+        patch.object(otel_init.logger, "info") as mock_info,
+        patch.object(otel_init.logger, "warning") as mock_warning,
     ):
         init_grpc_otel_metrics(object())
 
@@ -249,16 +242,18 @@ def _stub_metrics_subscriber_modules(monkeypatch):
             pass
 
     sampler_module = ModuleType(
-        "lmcache.v1.mp_observability.subscribers.transfer_phase_sampler"
+        "lmcache.v1.multiprocess.observability.subscribers.transfer_phase_sampler"
     )
     sampler_module.TransferPhaseSampler = _Subscriber
     monkeypatch.setitem(
         sys.modules,
-        "lmcache.v1.mp_observability.subscribers.transfer_phase_sampler",
+        "lmcache.v1.multiprocess.observability.subscribers.transfer_phase_sampler",
         sampler_module,
     )
 
-    metrics_module = ModuleType("lmcache.v1.mp_observability.subscribers.metrics")
+    metrics_module = ModuleType(
+        "lmcache.v1.multiprocess.observability.subscribers.metrics"
+    )
     for name in [
         "BlendMetricsSubscriber",
         "EngineMetricsSubscriber",
@@ -281,7 +276,7 @@ def _stub_metrics_subscriber_modules(monkeypatch):
         setattr(metrics_module, name, _Subscriber)
     monkeypatch.setitem(
         sys.modules,
-        "lmcache.v1.mp_observability.subscribers.metrics",
+        "lmcache.v1.multiprocess.observability.subscribers.metrics",
         metrics_module,
     )
 
@@ -317,7 +312,7 @@ def test_init_observability_propagates_flag_false(monkeypatch, owned_observabili
     ``init_otel_metrics``."""
     _stub_metrics_subscriber_modules(monkeypatch)
     cfg = ObservabilityConfig(enabled=True, metrics_enabled=True, logging_enabled=False)
-    with patch("lmcache.v1.mp_observability.otel_init.init_otel_metrics") as mock_init:
+    with patch.object(otel_init, "init_otel_metrics") as mock_init:
         owned_observability(cfg, start_prometheus_http_server=False)
     mock_init.assert_called_once()
     assert mock_init.call_args.kwargs["start_http_server"] is False
@@ -329,7 +324,7 @@ def test_init_observability_propagates_flag_true_by_default(
 ):
     _stub_metrics_subscriber_modules(monkeypatch)
     cfg = ObservabilityConfig(enabled=True, metrics_enabled=True, logging_enabled=False)
-    with patch("lmcache.v1.mp_observability.otel_init.init_otel_metrics") as mock_init:
+    with patch.object(otel_init, "init_otel_metrics") as mock_init:
         owned_observability(cfg)
     mock_init.assert_called_once()
     assert mock_init.call_args.kwargs["start_http_server"] is True
@@ -346,7 +341,7 @@ def test_init_observability_propagates_grpc_metrics_flag(
         grpc_metrics_enabled=False,
         logging_enabled=False,
     )
-    with patch("lmcache.v1.mp_observability.otel_init.init_otel_metrics") as mock_init:
+    with patch.object(otel_init, "init_otel_metrics") as mock_init:
         owned_observability(cfg)
     mock_init.assert_called_once()
     assert mock_init.call_args.kwargs["enable_grpc_metrics"] is False
@@ -362,7 +357,7 @@ def test_init_observability_propagates_grpc_metrics_enabled(
         grpc_metrics_enabled=True,
         logging_enabled=False,
     )
-    with patch("lmcache.v1.mp_observability.otel_init.init_otel_metrics") as mock_init:
+    with patch.object(otel_init, "init_otel_metrics") as mock_init:
         owned_observability(cfg)
     mock_init.assert_called_once()
     assert mock_init.call_args.kwargs["enable_grpc_metrics"] is True

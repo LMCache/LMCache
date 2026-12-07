@@ -6,9 +6,11 @@ phase-timing recorder onto the event bus when a transfer ends."""
 from unittest.mock import MagicMock
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.subscribers import transfer_phase_sampler as mod
-from lmcache.v1.mp_observability.subscribers.transfer_phase_sampler import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.subscribers import (
+    transfer_phase_sampler as mod,
+)
+from lmcache.v1.multiprocess.observability.subscribers.transfer_phase_sampler import (
     TransferPhaseSampler,
 )
 

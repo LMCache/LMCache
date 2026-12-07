@@ -36,16 +36,21 @@ from lmcache.v1.mp_coordinator.api import (
     CacheEventType,
 )
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventCallback, EventSubscriber
-from lmcache.v1.mp_observability.trace.lifecycle import get_active_trace_recorder
-from lmcache.v1.mp_observability.trace.recorder import EventsTraceRecorder
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
     HTTPFrontendConfig,
     KafkaCacheEventSinkConfig,
     MPServerConfig,
 )
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
+    EventCallback,
+    EventSubscriber,
+)
+from lmcache.v1.multiprocess.observability.trace.lifecycle import (
+    get_active_trace_recorder,
+)
+from lmcache.v1.multiprocess.observability.trace.recorder import EventsTraceRecorder
 
 if TYPE_CHECKING:
     # Third Party

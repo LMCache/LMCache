@@ -40,7 +40,6 @@ from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.storage_manager import PrefetchHandle
 from lmcache.v1.mp_coordinator.api import BlendNamespace
 from lmcache.v1.mp_coordinator.blend_client import PENDING
-from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.matcher import (
     _unique_token_coverage,
@@ -50,6 +49,7 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
     _classify_cb_read_groups,
 )
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 logger = init_logger(__name__)

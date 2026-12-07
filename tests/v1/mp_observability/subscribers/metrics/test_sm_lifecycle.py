@@ -23,9 +23,9 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.metrics.sm_lifecycle import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.metrics.sm_lifecycle import (
     SMLifecycleSubscriber,
 )
 from tests.v1.mp_observability.subscribers.metrics.otel_setup import reader as _reader
@@ -349,7 +349,9 @@ class TestBounds:
     def test_track_dict_bounded_by_cap(self, bus, subscriber, monkeypatch):
         """Random eviction on overflow: dict size never exceeds cap."""
         # First Party
-        from lmcache.v1.mp_observability.subscribers.metrics import sm_lifecycle as smlc
+        from lmcache.v1.multiprocess.observability.subscribers.metrics import (
+            sm_lifecycle as smlc,
+        )
 
         monkeypatch.setattr(smlc, "_REUSE_TRACK_CAP", 8)
 

@@ -19,7 +19,7 @@ from lmcache.v1.distributed.api import (
     PrefetchLockMode,
     PrefetchTaskSpec,
 )
-from lmcache.v1.mp_observability.trace import codecs
+from lmcache.v1.multiprocess.observability.trace import codecs
 
 
 def _roundtrip(v):

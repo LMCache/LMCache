@@ -31,7 +31,7 @@ class InfoCommand(BaseCommand):
 
     def execute(self, args: argparse.Namespace) -> None:
         # First Party
-        from lmcache.v1.mp_observability.trace.reader import TraceReader
+        from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
 
         events = _EventsSummary()
         with TraceReader(args.trace_path) as r:

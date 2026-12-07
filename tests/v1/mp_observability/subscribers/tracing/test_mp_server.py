@@ -15,16 +15,18 @@ import pytest
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.tracing import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.tracing import (
     MPServerTracingSubscriber,
 )
-from lmcache.v1.mp_observability.subscribers.tracing.span_registry import (
+from lmcache.v1.multiprocess.observability.subscribers.tracing import (
+    mp_server as mp_server_module,
+)
+from lmcache.v1.multiprocess.observability.subscribers.tracing.span_registry import (
     SpanRegistry,
 )
 from tests.v1.distributed.utils import wait_until
-import lmcache.v1.mp_observability.subscribers.tracing.mp_server as mp_server_module
 
 
 @pytest.fixture

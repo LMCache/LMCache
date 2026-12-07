@@ -67,7 +67,7 @@ ENGINE_METRIC_NAMES: tuple[str, ...] = (
 
 
 # Lookup counters exported by the MP server's metrics subscriber
-# (``lmcache/v1/mp_observability/subscribers/metrics/lookup.py``), named by
+# (``lmcache/v1/multiprocess/observability/subscribers/metrics/lookup.py``), named by
 # Prometheus family as they appear on ``GET /metrics``.
 LOOKUP_REQUESTED_TOKENS = "lmcache_mp_lookup_requested_tokens"
 LOOKUP_HIT_TOKENS = "lmcache_mp_lookup_hit_tokens"

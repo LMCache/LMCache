@@ -16,11 +16,11 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.mp_observability import event_bus
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
     submit_callback_to_stream,
 )
+from lmcache.v1.multiprocess.observability import event_bus
 from lmcache.v1.platform.devices.xpu.cache_context import _XpuHostCallbackStream
 from lmcache.v1.platform.devices.xpu.device_ops import XpuDeviceOps
 

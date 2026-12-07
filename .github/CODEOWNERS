@@ -8,7 +8,8 @@
 /lmcache/v1/multiprocess/protocols/observability.py  @royyhuang @ApostaC
 /lmcache/v1/multiprocess/http_server.py              @royyhuang @ApostaC @Oasis-git
 /lmcache/v1/mp_coordinator/              @ruizhang0101
-/lmcache/v1/mp_observability/            @yoo-kumaneko @royyhuang @ApostaC @Oasis-git @sammshen @ruizhang0101
+/lmcache/v1/multiprocess/observability/ @yoo-kumaneko @royyhuang @ApostaC @Oasis-git @sammshen @ruizhang0101
+/lmcache/v1/server_common/observability/ @yoo-kumaneko @royyhuang @ApostaC @Oasis-git @sammshen @ruizhang0101
 
 # Distributed / L2
 /lmcache/v1/distributed/               @ApostaC @maobaolong @chunxiaozheng @DongDongJu

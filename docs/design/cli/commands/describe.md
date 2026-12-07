@@ -298,7 +298,7 @@ when several L1s are configured.
 #### Cache hits from `/metrics`
 
 `/status` has no hit counts, but the server's lookup metrics subscriber
-(`lmcache/v1/mp_observability/subscribers/metrics/lookup.py`) already exports
+(`lmcache/v1/multiprocess/observability/subscribers/metrics/lookup.py`) already exports
 them as Prometheus counters on `GET /metrics`, on the same HTTP port. The CLI
 reads that page and adds a `cache_hits` section, so answering "is LMCache
 hitting?" needs no new server field and no second source of truth

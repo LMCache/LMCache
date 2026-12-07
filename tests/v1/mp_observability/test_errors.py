@@ -20,9 +20,9 @@ import pytest
 # First Party
 from lmcache.v1.common import errors as common_errors
 from lmcache.v1.common.errors import LMCacheTimeoutError
-from lmcache.v1.mp_observability import errors as observability_errors
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import (
+from lmcache.v1.multiprocess.observability import errors as observability_errors
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
     EventBusConfig,
     init_event_bus,
 )
@@ -130,7 +130,7 @@ prefixes = (
     "lmcache.v1.client",
     "lmcache.v1.distributed",
     "lmcache.v1.multiprocess",
-    "lmcache.v1.mp_observability",
+    "lmcache.v1.multiprocess.observability",
 )
 loaded = sorted(m for m in sys.modules if m.startswith(prefixes))
 assert loaded == [], loaded

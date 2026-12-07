@@ -348,7 +348,7 @@ def test_producer_declaration_yields_real_ratios_over_real_http(coordinator) -> 
         CacheEventSink,
         CacheEventSubscriber,
     )
-    from lmcache.v1.mp_observability.event import Event, EventType
+    from lmcache.v1.multiprocess.observability.event import Event, EventType
 
     # Shape _build_capacities() returns for a hybrid Device-DAX server.
     produced = (

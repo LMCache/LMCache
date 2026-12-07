@@ -44,13 +44,13 @@ from lmcache.v1.mp_coordinator.events_replay import (
 )
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
-from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
-from lmcache.v1.mp_observability.trace.format import (
+from lmcache.v1.multiprocess.observability.trace.decorator import set_tracing_enabled
+from lmcache.v1.multiprocess.observability.trace.format import (
     TRACE_SCHEMA_VERSION,
     decode_header,
     encode_header,
 )
-from lmcache.v1.mp_observability.trace.recorder import (
+from lmcache.v1.multiprocess.observability.trace.recorder import (
     EventsTraceRecorder,
     StorageTraceRecorder,
 )

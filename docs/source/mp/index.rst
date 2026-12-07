@@ -304,7 +304,7 @@ Each config module exposes a composable triple:
                                       #  --runtime-plugin-config)
     add_storage_manager_args(parser)  # from distributed/config.py
       # which internally calls add_l2_adapters_args(parser)
-    add_observability_args(parser)    # from mp_observability/config.py
+    add_observability_args(parser)    # from multiprocess/observability/config.py
 
 ``http_server.py`` reuses this pattern, adding
 ``add_http_frontend_args()`` and ``add_coordinator_args()`` for the
@@ -476,14 +476,14 @@ RETRIEVE Flow
 Observability Internals
 -----------------------
 
-**EventBus** (``lmcache/v1/mp_observability/event_bus.py``) is a global
+**EventBus** (``lmcache/v1/multiprocess/observability/event_bus.py``) is a global
 singleton initialized at server startup by ``init_observability()``.
 Producers (BaseL1Manager, StorageManager, MPCacheServer) publish ``Event``
 objects to a bounded queue (``--event-bus-queue-size``, default 10000,
 tail-drop on overflow).  A background drain thread dispatches each
 event to all registered subscribers.
 
-**Subscribers** live under ``lmcache/v1/mp_observability/subscribers/``
+**Subscribers** live under ``lmcache/v1/multiprocess/observability/subscribers/``
 and are grouped by concern: ``metrics/`` (OTel counters and lifecycle
 histograms), ``logging/`` (Python logging handlers, lookup-hash JSONL),
 and ``tracing/`` (OTel spans built from START/END event pairs).
@@ -528,7 +528,7 @@ Adding an observability subscriber
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 1. Create a subscriber class subclassing ``EventSubscriber`` (defined
-   in ``lmcache/v1/mp_observability/event_bus.py``): implement
+   in ``lmcache/v1/multiprocess/observability/event_bus.py``): implement
    ``get_subscriptions()`` to return an ``{EventType: callback}``
    mapping; optionally override ``shutdown()`` for cleanup.
 2. Place the class under the appropriate concern group
@@ -536,7 +536,7 @@ Adding an observability subscriber
    ``subscribers/tracing/``) and export it from that package's
    ``__init__.py``.
 3. Register the subscriber in ``init_observability()``
-   (``lmcache/v1/mp_observability/config.py``) via
+   (``lmcache/v1/multiprocess/observability/config.py``) via
    ``bus.register_subscriber(...)`` inside the branch matching its
    concern (metrics / logging / tracing), gated on the corresponding
    CLI flag if needed.
@@ -615,15 +615,15 @@ Key Source Files
      - EvictionController (watermark-triggered)
    * - ``lmcache/v1/distributed/storage_controllers/prefetch_controller.py``
      - PrefetchController (L2->L1 on miss)
-   * - ``lmcache/v1/mp_observability/config.py``
+   * - ``lmcache/v1/multiprocess/observability/config.py``
      - ObservabilityConfig + ``init_observability()`` entry point
-   * - ``lmcache/v1/mp_observability/event_bus.py``
+   * - ``lmcache/v1/multiprocess/observability/event_bus.py``
      - EventBus singleton and ``EventSubscriber`` base class
-   * - ``lmcache/v1/mp_observability/event.py``
+   * - ``lmcache/v1/multiprocess/observability/event.py``
      - ``Event`` / ``EventType`` definitions
-   * - ``lmcache/v1/mp_observability/otel_init.py``
+   * - ``lmcache/v1/server_common/observability/otel_init.py``
      - OTel metrics / tracing provider setup
-   * - ``lmcache/v1/mp_observability/subscribers/``
+   * - ``lmcache/v1/multiprocess/observability/subscribers/``
      - Metrics, logging, and tracing subscribers
-   * - ``lmcache/v1/mp_observability/trace/``
+   * - ``lmcache/v1/multiprocess/observability/trace/``
      - Trace recording (``--trace-level storage``) capture stack

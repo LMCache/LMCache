@@ -83,15 +83,15 @@ from lmcache.v1.memory_allocators.devdax_memory_allocator import (
     DevDaxRemoveMode,
 )
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import get_event_bus
-from lmcache.v1.mp_observability.otel_init import register_gauge
-from lmcache.v1.mp_observability.trace.decorator import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import get_event_bus
+from lmcache.v1.multiprocess.observability.trace.decorator import (
     enable_tracing,
     is_tracing_enabled,
     publish_call_event,
 )
 from lmcache.v1.platform import HAS_EVENTFD
+from lmcache.v1.server_common.observability.otel_init import register_gauge
 
 logger = init_logger(__name__)
 

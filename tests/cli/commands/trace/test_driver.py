@@ -40,15 +40,18 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
-from lmcache.v1.mp_observability.trace.format import encode_header, encode_record
-from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.trace.decorator import set_tracing_enabled
+from lmcache.v1.multiprocess.observability.trace.format import (
+    encode_header,
+    encode_record,
+)
+from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
+from lmcache.v1.multiprocess.observability.trace.recorder import StorageTraceRecorder
 
 # Test helpers
 from tests.v1.distributed.utils import single_row_spec
-import lmcache.v1.mp_observability.event_bus as _bus_module
+import lmcache.v1.multiprocess.observability.event_bus as _bus_module
 
 # ---------------------------------------------------------------------------
 # Fixtures

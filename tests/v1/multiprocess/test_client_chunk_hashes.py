@@ -20,7 +20,6 @@ from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, AttnWindowDesc
-from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     check_chunk_hash_key,
@@ -29,6 +28,7 @@ from lmcache.v1.multiprocess.modules.lookup import (
     LookupModule,
     resolve_prefetched_obj_keys,
 )
+from lmcache.v1.multiprocess.observability.event import EventType
 from lmcache.v1.multiprocess.session import Session
 from lmcache.v1.transport.futures import MessagingFuture
 

@@ -32,11 +32,11 @@ from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.trace import codecs
-from lmcache.v1.mp_observability.trace import decorator as trace_decorator
-from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.trace import codecs
+from lmcache.v1.multiprocess.observability.trace import decorator as trace_decorator
+from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
+from lmcache.v1.multiprocess.observability.trace.recorder import StorageTraceRecorder
 from tests.v1.distributed.utils import (
     ROUND_ROBIN_WRITE_POLICY,
     SCRIPTED_WRITE_POLICY,

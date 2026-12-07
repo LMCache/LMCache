@@ -10,8 +10,8 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
     EventBus,
     EventBusConfig,
     EventCallback,
@@ -19,7 +19,7 @@ from lmcache.v1.mp_observability.event_bus import (
     get_event_bus,
     init_event_bus,
 )
-import lmcache.v1.mp_observability.event_bus as _bus_module
+import lmcache.v1.multiprocess.observability.event_bus as _bus_module
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -579,7 +579,7 @@ class TestBlockAllocationEvent:
         assert len(sub.events) == 0
 
 
-_REGISTER_GAUGE = "lmcache.v1.mp_observability.event_bus.register_gauge"
+_REGISTER_GAUGE = "lmcache.v1.multiprocess.observability.event_bus.register_gauge"
 
 
 class TestSelfMonitoringGauges:

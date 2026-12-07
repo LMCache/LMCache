@@ -30,8 +30,11 @@ from lmcache.v1.distributed.l2_adapters.config import (
     L2AdaptersConfig,
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
+    EventBusConfig,
+    init_event_bus,
+)
 from tests.v1.distributed.utils import (
     should_use_lazy_alloc,
     single_row_spec,

@@ -25,14 +25,6 @@ from lmcache.v1.mp_coordinator.cache_events import (
     maybe_create_cache_event_subscriber,
 )
 from lmcache.v1.mp_coordinator.registrar import keep_registered
-from lmcache.v1.mp_observability.config import (
-    ObservabilityConfig,
-    add_observability_args,
-    parse_args_to_observability_config,
-)
-from lmcache.v1.mp_observability.event_bus import get_event_bus
-from lmcache.v1.mp_observability.otel_init import shutdown_grpc_otel_metrics
-from lmcache.v1.mp_observability.trace.lifecycle import EVENTS_LEVEL
 from lmcache.v1.multiprocess.config import (
     DEFAULT_COORDINATOR_CONFIG,
     CoordinatorConfig,
@@ -60,7 +52,15 @@ from lmcache.v1.multiprocess.http_reconfigure import ReconfigureInstanceMiddlewa
 from lmcache.v1.multiprocess.mp_runtime_plugin_launcher import (
     MPRuntimePluginLauncher,
 )
+from lmcache.v1.multiprocess.observability.config import (
+    ObservabilityConfig,
+    add_observability_args,
+    parse_args_to_observability_config,
+)
+from lmcache.v1.multiprocess.observability.event_bus import get_event_bus
+from lmcache.v1.multiprocess.observability.trace.lifecycle import EVENTS_LEVEL
 from lmcache.v1.multiprocess.server import run_cache_server
+from lmcache.v1.server_common.observability.otel_init import shutdown_grpc_otel_metrics
 
 logger = init_logger(__name__)
 

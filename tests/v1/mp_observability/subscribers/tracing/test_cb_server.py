@@ -13,16 +13,18 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.tracing.cb_server import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.tracing import (
+    cb_server as cb_server_module,
+)
+from lmcache.v1.multiprocess.observability.subscribers.tracing.cb_server import (
     BlendTracingSubscriber,
 )
-from lmcache.v1.mp_observability.subscribers.tracing.span_registry import (
+from lmcache.v1.multiprocess.observability.subscribers.tracing.span_registry import (
     SpanRegistry,
 )
 from tests.v1.distributed.utils import wait_until
-import lmcache.v1.mp_observability.subscribers.tracing.cb_server as cb_server_module
 
 
 @pytest.fixture

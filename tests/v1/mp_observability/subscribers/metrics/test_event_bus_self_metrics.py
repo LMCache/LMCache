@@ -7,17 +7,19 @@ from unittest.mock import MagicMock, patch
 import time
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
     EventBus,
     EventBusConfig,
     EventSubscriber,
 )
-from lmcache.v1.mp_observability.subscribers.metrics.event_bus import (
+from lmcache.v1.multiprocess.observability.subscribers.metrics.event_bus import (
     EventBusSelfMetricsSubscriber,
 )
 
-_PATCH_TARGET = "lmcache.v1.mp_observability.subscribers.metrics.event_bus.metrics"
+_PATCH_TARGET = (
+    "lmcache.v1.multiprocess.observability.subscribers.metrics.event_bus.metrics"
+)
 
 
 def _make_mock_metrics() -> tuple[MagicMock, MagicMock]:

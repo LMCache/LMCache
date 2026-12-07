@@ -10,15 +10,15 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.logging.timeout import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.logging.timeout import (
     TimeoutLoggingSubscriber,
 )
 
 # Time for the drain thread to process queued events.
 _DRAIN_WAIT = 0.15
-_LOGGER_NAME = "lmcache.v1.mp_observability.subscribers.logging.timeout"
+_LOGGER_NAME = "lmcache.v1.multiprocess.observability.subscribers.logging.timeout"
 
 
 @pytest.fixture

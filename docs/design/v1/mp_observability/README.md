@@ -130,8 +130,8 @@ class EventType(Enum):
 In your component (e.g., a manager class), publish to the EventBus:
 
 ```python
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import get_event_bus
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import get_event_bus
 
 class MyComponent:
     def __init__(self):
@@ -158,8 +158,8 @@ Example metrics subscriber (`subscribers/metrics/my_component.py`):
 
 ```python
 from opentelemetry import metrics
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventCallback, EventSubscriber
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventCallback, EventSubscriber
 
 
 class MyComponentMetricsSubscriber(EventSubscriber):
@@ -186,7 +186,7 @@ imported from the package:
 
 ```python
 # subscribers/metrics/__init__.py
-from lmcache.v1.mp_observability.subscribers.metrics.my_component import (
+from lmcache.v1.multiprocess.observability.subscribers.metrics.my_component import (
     MyComponentMetricsSubscriber,
 )
 ```
@@ -198,7 +198,7 @@ register conditionally based on `ObservabilityConfig`:
 
 ```python
 if obs_config.metrics_enabled:
-    from lmcache.v1.mp_observability.subscribers.metrics import (
+    from lmcache.v1.multiprocess.observability.subscribers.metrics import (
         MyComponentMetricsSubscriber,
     )
     bus.register_subscriber(MyComponentMetricsSubscriber())

@@ -24,8 +24,8 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchResult,
 )
-from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.observability.event import EventType
 
 CHUNK_SIZE = 256
 

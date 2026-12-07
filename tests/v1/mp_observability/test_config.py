@@ -12,17 +12,20 @@ import pytest
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.v1.mp_observability.config import (
+from lmcache.v1.multiprocess.observability.config import (
     ObservabilityConfig,
     add_observability_args,
     init_observability,
     parse_args_to_observability_config,
     resolve_grpc_metrics_enabled,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
+    EventBusConfig,
+    init_event_bus,
+)
 
-_EXTRA_LOGGER = "lmcache.v1.mp_observability.subscribers.logging.extra_stats"
+_EXTRA_LOGGER = "lmcache.v1.multiprocess.observability.subscribers.logging.extra_stats"
 
 
 def _parse(argv: list[str]) -> ObservabilityConfig:
@@ -74,7 +77,7 @@ class TestExtraLoggingRegistration:
         # Ensure the module-level logger is initialised before attaching the
         # capture handler; init_logger clears pre-existing handlers.
         # First Party
-        import lmcache.v1.mp_observability.subscribers.logging.extra_stats  # noqa: F401
+        import lmcache.v1.multiprocess.observability.subscribers.logging.extra_stats  # noqa: F401
 
         handler = _CaptureHandler()
         lg = logging.getLogger(_EXTRA_LOGGER)

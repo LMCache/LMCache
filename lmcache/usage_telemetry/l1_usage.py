@@ -9,7 +9,7 @@ drives its shutdown and final flush, like the other MP reporters.
 
 This module is not re-exported from the package root so that importing
 :mod:`lmcache.usage_telemetry` (done by the single-process engine path)
-never pulls in :mod:`lmcache.v1.mp_observability`.
+never pulls in :mod:`lmcache.v1.multiprocess.observability`.
 """
 
 # Future
@@ -35,8 +35,8 @@ from lmcache.usage_telemetry.transport import (
     usage_server_url,
 )
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import (
+from lmcache.v1.multiprocess.observability.event import EventType
+from lmcache.v1.multiprocess.observability.event_bus import (
     EventBus,
     EventCallback,
     EventSubscriber,

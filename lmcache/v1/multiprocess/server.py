@@ -27,20 +27,6 @@ from lmcache.v1.distributed.config import (
     parse_args_to_config,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
-from lmcache.v1.mp_observability.config import (
-    ObservabilityConfig,
-    add_observability_args,
-    init_observability,
-    parse_args_to_observability_config,
-    resolve_grpc_metrics_enabled,
-)
-from lmcache.v1.mp_observability.event_bus import EventBus
-from lmcache.v1.mp_observability.gc_monitor import (
-    init_gc_monitor,
-    shutdown_gc_monitor,
-)
-from lmcache.v1.mp_observability.otel_init import shutdown_grpc_otel_metrics
-from lmcache.v1.mp_observability.trace import maybe_initialize_trace_recorder
 from lmcache.v1.multiprocess.config import (
     DEFAULT_COORDINATOR_CONFIG,
     CoordinatorConfig,
@@ -67,10 +53,24 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
+from lmcache.v1.multiprocess.observability.config import (
+    ObservabilityConfig,
+    add_observability_args,
+    init_observability,
+    parse_args_to_observability_config,
+    resolve_grpc_metrics_enabled,
+)
+from lmcache.v1.multiprocess.observability.event_bus import EventBus
+from lmcache.v1.multiprocess.observability.gc_monitor import (
+    init_gc_monitor,
+    shutdown_gc_monitor,
+)
+from lmcache.v1.multiprocess.observability.trace import maybe_initialize_trace_recorder
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.ipc_policy import set_isolated_ipc
+from lmcache.v1.server_common.observability.otel_init import shutdown_grpc_otel_metrics
 
 if TYPE_CHECKING:
     # First Party

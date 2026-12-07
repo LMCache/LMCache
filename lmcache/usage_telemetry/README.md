@@ -2,7 +2,7 @@
 
 Phone-home usage statistics: what LMCache deployments look like and how much
 caching they do. This is **not** operator observability — Prometheus/OTel
-metrics for operators live in `lmcache/v1/mp_observability/` (MP mode) and in
+metrics for operators live in `lmcache/v1/multiprocess/observability/` (MP mode) and in
 the external `LMCache_inprocess` package (single-process mode). The two systems share event
 sources in places but have different consumers (LMCache maintainers vs.
 deployment operators), different transports, and independent opt-outs.

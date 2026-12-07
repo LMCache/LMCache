@@ -18,9 +18,9 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.metrics.l2 import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.metrics.l2 import (
     L2MetricsSubscriber,
 )
 from tests.v1.mp_observability.subscribers.metrics.otel_setup import reader as _reader

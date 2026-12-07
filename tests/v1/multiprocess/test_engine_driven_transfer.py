@@ -31,8 +31,8 @@ from lmcache.v1.common.custom_types import (
 )
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc
-from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.modules.management import ManagementModule
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 from lmcache.v1.platform.posix_shm import (
     shm_create_readwrite,
     shm_munmap,

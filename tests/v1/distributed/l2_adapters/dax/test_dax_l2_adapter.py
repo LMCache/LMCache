@@ -53,7 +53,7 @@ from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
 )
-from lmcache.v1.mp_observability.event_bus import EventBus
+from lmcache.v1.multiprocess.observability.event_bus import EventBus
 from lmcache.v1.platform import consume_fd
 
 # Test helpers

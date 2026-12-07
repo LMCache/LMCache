@@ -8,7 +8,7 @@ is the registry of metrics sent today; adding a metric means adding a
 spec here and its field to the message schema in ``messages.py``.
 
 Like :mod:`.mp_continuous`, this module is not re-exported from the
-package root: it imports :mod:`lmcache.v1.mp_observability`, which the
+package root: it imports :mod:`lmcache.v1.multiprocess.observability`, which the
 single-process engine path must not pull in.
 """
 
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Callable, Sequence
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 
 
 @dataclass(frozen=True)

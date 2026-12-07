@@ -25,7 +25,6 @@ from lmcache.v1.mp_coordinator import cache_events as cache_events_module
 from lmcache.v1.mp_coordinator.cache_events import (
     CacheEventSink,
 )
-from lmcache.v1.mp_observability.config import ObservabilityConfig
 from lmcache.v1.multiprocess import http_server as http_server_module
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
@@ -36,6 +35,7 @@ from lmcache.v1.multiprocess.config import (
 )
 from lmcache.v1.multiprocess.http_apis.dependencies import build_context
 from lmcache.v1.multiprocess.http_server import app
+from lmcache.v1.multiprocess.observability.config import ObservabilityConfig
 import lmcache.lmcache_native as lmcache_native
 
 

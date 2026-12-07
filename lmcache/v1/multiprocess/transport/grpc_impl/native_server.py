@@ -18,10 +18,6 @@ import grpc
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import APIKeyVerifier
-from lmcache.v1.mp_observability.otel_init import (
-    grpc_metrics_enabled,
-    register_metrics_source,
-)
 from lmcache.v1.multiprocess.request_handler import HandlerType
 from lmcache.v1.multiprocess.transport.grpc_impl.auth import AUTHENTICATION_ERROR
 from lmcache.v1.multiprocess.transport.grpc_impl.native_metrics import (
@@ -33,6 +29,10 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (
 from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
     GRPC_SERVER_OPTIONS,
     GrpcRequestHandler,
+)
+from lmcache.v1.server_common.observability.otel_init import (
+    grpc_metrics_enabled,
+    register_metrics_source,
 )
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream

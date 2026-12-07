@@ -50,7 +50,7 @@ from lmcache.v1.mp_coordinator.views.key_directory import (
     LookupStats,
 )
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
-from lmcache.v1.mp_observability.otel_init import init_otel_metrics
+from lmcache.v1.server_common.observability.otel_init import init_otel_metrics
 
 if TYPE_CHECKING:
     # Third Party

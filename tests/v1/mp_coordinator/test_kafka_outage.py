@@ -28,8 +28,8 @@ from lmcache.v1.mp_coordinator.config import (
     MPCoordinatorConfig,
 )
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.config import KafkaCacheEventSinkConfig
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 
 # Local
 from .fake_kafka import (

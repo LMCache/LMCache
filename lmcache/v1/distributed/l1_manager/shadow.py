@@ -30,7 +30,7 @@ from lmcache.v1.distributed.l1_manager.base import (
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
 
 # The L1 medium a borrowed segment is reported as; other segments cannot be
 # borrowed.

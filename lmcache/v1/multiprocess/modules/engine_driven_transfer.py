@@ -29,7 +29,6 @@ from lmcache.v1.common.periodic_thread import (
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
-from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext, ShmPoolInfo
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -37,6 +36,11 @@ from lmcache.v1.multiprocess.engine_module import (
     InstanceLivenessTarget,
     ModuleBuildContext,
     drop_mirrored_instance_state,
+)
+from lmcache.v1.multiprocess.observability.event import (
+    Event,
+    EventType,
+    next_transfer_key,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.transport.errors import InvalidRequestError

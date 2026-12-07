@@ -13,7 +13,6 @@ import os
 import torch
 
 # First Party
-from lmcache.connections import global_http_connection
 from lmcache.usage_telemetry.identity import UsageIdentity
 from lmcache.usage_telemetry.messages import (
     USAGE_SCHEMA_VERSION,
@@ -21,6 +20,7 @@ from lmcache.usage_telemetry.messages import (
     UsageMessage,
 )
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.server_common.http.connections import global_http_connection
 
 logger = init_logger(__name__)
 

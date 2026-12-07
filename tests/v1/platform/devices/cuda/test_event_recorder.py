@@ -24,8 +24,8 @@ if not hasattr(cuda_ops, "record_event_on_stream"):
 cupy = pytest.importorskip("cupy", reason="cupy required")  # noqa: E402
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType  # noqa: E402
-from lmcache.v1.mp_observability.event_bus import (  # noqa: E402
+from lmcache.v1.multiprocess.observability.event import Event, EventType  # noqa: E402
+from lmcache.v1.multiprocess.observability.event_bus import (  # noqa: E402
     EventBus,
     EventBusConfig,
 )

@@ -43,15 +43,15 @@ from lmcache.v1.mp_coordinator.cache_events import (
 )
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.trace.reader import TraceReader
-from lmcache.v1.mp_observability.trace.recorder import EventsTraceRecorder
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
     HTTPFrontendConfig,
     MPServerConfig,
 )
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.trace.reader import TraceReader
+from lmcache.v1.multiprocess.observability.trace.recorder import EventsTraceRecorder
 import lmcache.v1.mp_coordinator.cache_events as cache_events
 
 

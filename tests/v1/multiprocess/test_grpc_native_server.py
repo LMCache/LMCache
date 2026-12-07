@@ -799,7 +799,7 @@ def test_start_after_close_is_rejected() -> None:
 
 def test_exports_grpc_server_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
     # First Party
-    from lmcache.v1.mp_observability import otel_init
+    from lmcache.v1.server_common.observability import otel_init
 
     pygrpc_native = pytest.importorskip("pygrpc_native")
     if not hasattr(pygrpc_native.NativeGrpcFront, "metrics"):

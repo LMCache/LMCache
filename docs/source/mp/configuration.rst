@@ -283,7 +283,7 @@ Source: ``lmcache/v1/multiprocess/config.py``
 Lookup Hash Logging
 -------------------
 
-Source: ``lmcache/v1/mp_observability/subscribers/logging/lookup_hash.py``
+Source: ``lmcache/v1/multiprocess/observability/subscribers/logging/lookup_hash.py``
 
 When enabled, the server publishes chunk hashes computed during ``lookup()``
 as ``MP_LOOKUP`` events on the EventBus.  The
@@ -899,7 +899,7 @@ Pass ``--l2-adapter`` multiple times.  Adapters are used in the order given:
 Observability
 -------------
 
-Source: ``lmcache/v1/mp_observability/config.py``
+Source: ``lmcache/v1/multiprocess/observability/config.py``
 
 See :doc:`observability/index` for full details on the three modes (metrics,
 logging, tracing).

@@ -150,7 +150,7 @@ needed when that happens.
 ## Timeout Events
 
 Cross-component health event. Published by `publish_timeout`
-(`lmcache/v1/mp_observability/errors.py`), which `init_event_bus()` registers
+(`lmcache/v1/multiprocess/observability/errors.py`), which `init_event_bus()` registers
 as the `LMCacheTimeoutError` observer, every time the exception is
 constructed, gated by `is_observability_enabled()` so it is a no-op outside
 the MP server process. The `session_id` on the `Event` dataclass correlates
@@ -331,7 +331,7 @@ inside `metadata` discriminates ops.
 
 | EventType | Metadata keys | Types |
 |---|---|---|
-| `TRACE_CALL` | `qualname`, `args` | `str`, `dict[str, Any]` (codec-encoded; see `lmcache.v1.mp_observability.trace.codecs`) |
+| `TRACE_CALL` | `qualname`, `args` | `str`, `dict[str, Any]` (codec-encoded; see `lmcache.v1.multiprocess.observability.trace.codecs`) |
 
 ---
 

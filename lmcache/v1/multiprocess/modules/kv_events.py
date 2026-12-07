@@ -17,8 +17,6 @@ from lmcache.v1.common.custom_types import (
     KVEventRecord,
 )
 from lmcache.v1.distributed.api import ObjectKey, get_kv_worker_ids
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import (
     LayoutDescRegistry,
@@ -36,7 +34,9 @@ from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
+from lmcache.v1.multiprocess.observability.event import Event, EventType
 from lmcache.v1.multiprocess.request_handler import request_handler
+from lmcache.v1.server_common.observability.otel_init import register_gauge
 from lmcache.v1.transport.futures import MessagingStream
 
 _KIND_LOST = "lost"

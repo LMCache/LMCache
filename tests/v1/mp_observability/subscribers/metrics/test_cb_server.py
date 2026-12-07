@@ -9,9 +9,9 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.metrics.cb_server import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.metrics.cb_server import (
     BlendMetricsSubscriber,
 )
 from tests.v1.mp_observability.subscribers.metrics.otel_setup import (
@@ -507,20 +507,18 @@ class TestBlendPhaseDurations:
         """Abandoned lookups leave unmatched STARTs; the oldest are evicted, so
         an evicted START records nothing while a retained one still pairs."""
         # First Party
-        from lmcache.v1.mp_observability.subscribers.metrics.cb_server import (
-            _MAX_PENDING_PHASES,
-        )
+        from lmcache.v1.multiprocess.observability.subscribers.metrics import cb_server
 
         name = "lmcache_blend.scatter_duration"
         now = time.time()
-        for i in range(_MAX_PENDING_PHASES + 100):
+        for i in range(cb_server._MAX_PENDING_PHASES + 100):
             _dispatch(subscriber, EventType.CB_SCATTER_START, f"leak-{i}", now)
 
         before = histogram_count(name)
         _dispatch(subscriber, EventType.CB_SCATTER_END, "leak-0", now + 0.001)
         assert histogram_count(name) == before
 
-        newest = f"leak-{_MAX_PENDING_PHASES + 99}"
+        newest = f"leak-{cb_server._MAX_PENDING_PHASES + 99}"
         _dispatch(subscriber, EventType.CB_SCATTER_END, newest, now + 0.001)
         assert histogram_count(name) == before + 1
 
@@ -528,7 +526,7 @@ class TestBlendPhaseDurations:
         """Evicting an unmatched START is a leak signal: warn on the first one,
         then stay quiet -- a flood would hide everything else."""
         # First Party
-        from lmcache.v1.mp_observability.subscribers.metrics import cb_server
+        from lmcache.v1.multiprocess.observability.subscribers.metrics import cb_server
 
         # The module logger does not propagate (see ``lmcache.v1.common.logging``), so
         # spy on it instead of relying on caplog's root-handler capture.

@@ -14,19 +14,21 @@ import pytest
 # First Party
 from lmcache.lmcache_native import TransferDirection
 from lmcache.v1.common.ops_types import TransferPhase
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.subscribers.tracing import (
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.observability.subscribers.tracing import (
     mp_server as mp_server_module,
 )
-from lmcache.v1.mp_observability.subscribers.tracing import (
+from lmcache.v1.multiprocess.observability.subscribers.tracing import (
     transfer_phase as transfer_phase_module,
 )
-from lmcache.v1.mp_observability.subscribers.tracing.mp_server import (
+from lmcache.v1.multiprocess.observability.subscribers.tracing.mp_server import (
     MPServerTracingSubscriber,
 )
-from lmcache.v1.mp_observability.subscribers.tracing.span_registry import SpanRegistry
-from lmcache.v1.mp_observability.subscribers.tracing.transfer_phase import (
+from lmcache.v1.multiprocess.observability.subscribers.tracing.span_registry import (
+    SpanRegistry,
+)
+from lmcache.v1.multiprocess.observability.subscribers.tracing.transfer_phase import (
     TransferPhaseTracingSubscriber,
 )
 

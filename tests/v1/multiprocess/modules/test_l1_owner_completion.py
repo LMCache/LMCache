@@ -26,9 +26,9 @@ from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
+from lmcache.v1.multiprocess.observability.event import EventType
 from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 
 

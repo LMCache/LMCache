@@ -48,8 +48,8 @@ from lmcache.v1.memory_allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxArenaStatus,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import EventBus
+from lmcache.v1.multiprocess.observability.event import Event, EventType
+from lmcache.v1.multiprocess.observability.event_bus import EventBus
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import block_first_unmap
 
 GIB = 1 << 30

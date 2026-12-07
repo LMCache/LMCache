@@ -217,7 +217,7 @@ out-of-tree services in `native` mode. For everything else the native front
 keeps its own totals (pygrpc-native 0.3.0 or later), and
 `grpc_impl/native_metrics.py` exports them as `grpc.server.call.started` and
 `grpc.server.call.duration` with the plugin's names and labels, through
-`register_metrics_source` in `mp_observability/otel_init.py`. The two
+`register_metrics_source` in `server_common/observability/otel_init.py`. The two
 sources share one metric family. The duration buckets are gRFC A66's, and
 the message size metrics aren't reported. LMCache's own request metrics are
 unaffected.

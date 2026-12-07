@@ -23,8 +23,8 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     ShardReplicationDesc,
 )
-from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
+from lmcache.v1.multiprocess.observability.event import EventType
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.transport.rpc import get_rpc_spec
 
