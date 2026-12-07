@@ -65,11 +65,13 @@ call back into the gate.
 `drop_instance(id)` is the same fence without a batch — for
 deregistration, heartbeat-timeout eviction, and instances restored from a
 checkpoint that do not re-register within `instance_timeout`. It forgets
-the cursor but remembers the dropped incarnation: a late L1 batch from it
-is dropped as `STALE_INCARNATION`, while a higher incarnation or a
-re-registration (`readmit_instance`) starts a fresh cursor at any
-incarnation. L2 batches are still admitted, since L2 bytes outlive the
-process.
+the cursor and records the dropped `(incarnation, last_seq)`: stale-incarnation
+batches and late L1 batches are dropped as `STALE_INCARNATION`, replayed L2
+batches (`seq <= last_seq`) are dropped as `DUPLICATE`, and strictly newer L2
+batches from the departed incarnation (`seq > last_seq`) are admitted without
+re-creating a cursor, since L2 bytes outlive the process. A higher incarnation
+or a re-registration (`readmit_instance`) clears the departed fence and starts
+a fresh cursor.
 
 ## Sources
 
