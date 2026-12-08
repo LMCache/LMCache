@@ -69,28 +69,16 @@ class _ImmediateFuture:
         del value
 
 
-#: The identity field has a 256-character limit in every reader. A long
-#: per-tensor list (for example SGLang's 36-layer Qwen3, 72 tensors) is folded
-#: into a digest instead of being truncated, so the last layer still changes
-#: the identity.
+#: Identity tags are capped at 256 characters; a longer list is digested.
 _MAX_DTYPE_TAG_LEN = 256
 _DTYPE_TAG_DIGEST_PREFIX = "sha256:"
 
 
 def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
-    """Return a per-group dtype signature for the identity tag.
+    """Return the per-group dtype signature for the identity tag.
 
-    SGLang registers several component groups, and they can differ: an MLA
-    latent in fp8 next to a bf16 indexer, or a recurrent state in fp32. The
-    tag lists every tensor's dtype in registration order, groups separated by
-    ``;`` and tensors by ``,``, so two engines that agree on the first group
-    but differ later cannot share keys, and neither can two that register the
-    same dtypes at different positions.
-
-    A signature longer than :data:`_MAX_DTYPE_TAG_LEN` is represented by a
-    SHA-256 digest of its exact, length-preserving JSON form. The digest is
-    fixed at 71 characters and keeps the same distinctions; truncating the
-    list would let a different last layer collide.
+    Groups are separated by ``;`` and tensors by ``,`` in registration order.
+    A signature over ``_MAX_DTYPE_TAG_LEN`` becomes its SHA-256 digest.
     """
     group_codes: list[list[str]] = [
         [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
@@ -322,10 +310,7 @@ class UnifiedLMCacheMPConnector:
         self.device = kv_tensors[0].device
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._kv_caches = {f"kv_{i}": tensor for i, tensor in enumerate(kv_tensors)}
-        # Part of the object identity: two engines can serve the same model
-        # with different KV cache dtypes and the server cannot see which one
-        # sent a request. Groups can differ from each other, so the tag keeps
-        # one entry per registered group instead of the first tensor's dtype.
+        # One entry per registered group: groups can disagree on dtype.
         self._kv_dtype_tag = _groups_kv_dtype_tag(wire_groups)
         self._kv_groups = tuple(wire_groups)
         (

@@ -160,13 +160,9 @@ _KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
 
 
 def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
-    """Return the KV cache dtype this engine must tag its objects with.
+    """Return the KV dtype signature this engine tags its objects with.
 
-    The declared ``cache_dtype`` is authoritative when it is not ``auto``: two
-    vLLM runs can store the same model's KV cache as ``fp8_per_token_head`` and
-    ``int8_per_token_head``, which share a page size but not a byte layout, so
-    the engine's string has to reach the key. With ``auto`` the model dtype is
-    what the cache is allocated as.
+    ``cache_dtype`` wins when it is set; ``auto`` means the model dtype.
     """
     cache_config = getattr(vllm_config, "cache_config", None)
     cache_dtype = getattr(cache_config, "cache_dtype", None)
@@ -178,17 +174,11 @@ def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
     parts = [code]
     skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
     if cache_dtype not in (None, "", "auto") and skip_layers:
-        # vLLM keeps the skipped layers in the model dtype, so two engines with
-        # the same fp8 cache_dtype but different skip lists write different
-        # bytes. The list is a set of layer indices plus the ``sliding_window``
-        # token, so sort it to make the tag canonical.
+        # Skipped layers stay in the model dtype, so the set changes the bytes.
         skip_spec = ",".join(sorted({str(item).strip() for item in skip_layers}))
         auto_code = kv_dtype_tag_code(model_dtype)
         parts.append(f"skip:{skip_spec}|auto:{auto_code}")
-    # Hybrid mamba/attention models have cache groups whose bytes are not
-    # described by cache_dtype at all. An explicit mamba dtype (or an explicit
-    # SSM override) must fork the identity; "auto" is inferred from the model
-    # config, which the model name already separates.
+    # Mamba groups are not described by an explicit cache_dtype.
     mamba_dtype = getattr(cache_config, "mamba_cache_dtype", None)
     if mamba_dtype not in (None, "", "auto"):
         parts.append(f"mamba:{kv_dtype_tag_code(mamba_dtype)}")
@@ -2366,17 +2356,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         tracker.request_configs = configs
 
     def _apply_kv_dtype_tag(self, tracker: LMCacheMPRequestTracker) -> None:
-        """Carry the engine's KV cache dtype as an ``lmcache.tag.kv_dtype`` tag.
+        """Send the engine's KV cache dtype as an ``lmcache.tag.kv_dtype`` tag.
 
-        Two live engines can serve the same model with different KV cache
-        dtypes. Their objects have the same size but not the same bytes, so the
-        dtype has to be part of the identity and the server cannot derive it
-        from the registration: the latest registration would speak for both.
-        Sending it with the request keeps each engine's keys its own.
-
-        A request that already sets the tag to another value would store
-        objects under a dtype that is not the one serving it, so the engine
-        value wins and the conflict is logged.
+        The engine value wins over a caller-supplied one, so a request cannot
+        store objects under a dtype the engine does not write.
         """
         dtype_tag = getattr(self, "_kv_dtype_tag", "")
         if not dtype_tag:

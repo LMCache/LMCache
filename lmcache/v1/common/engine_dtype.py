@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Name the KV cache dtype that goes into an object identity.
 
-Two live engines can serve one model with different KV cache dtypes. Their
-pages have the same size but not the same bytes, so the dtype has to be part of
-the identity. The server cannot see it — a registration is geometry, and the
-latest one would speak for every engine — so each integration reports the dtype
-it actually writes through the request tags.
+The server cannot derive it from a registration, so each integration reports
+the dtype it actually writes through the request tags.
 """
 
 # Standard
@@ -15,9 +12,7 @@ from typing import Any
 #: object name, so the value stays short.
 KV_DTYPE_TAG_NAME = "lmcache.tag.kv_dtype"
 
-#: Engine-declared modes whose own names do not fit an object name. With a
-#: 105-character model path and a 64-character salt, ``int8_per_token_head``
-#: reached the 255-byte NAME_MAX exactly, so the tag has to be shorter.
+#: Per-token-head modes have long names, so they get short codes.
 _ENGINE_DTYPE_CODES = {
     "fp8_per_token_head": "f8pth",
     "int8_per_token_head": "i8pth",
@@ -39,11 +34,7 @@ _MODEL_DTYPE_CODES = {
 def kv_dtype_tag_code(dtype: Any) -> str:
     """Return the tag value for a torch dtype, dtype name, or engine string.
 
-    A torch dtype or its name becomes the short code used in object names. The
-    per-token-head modes have their own short codes: they share a page size but
-    not a layout, and their full names overflow the object-name limit next to a
-    long model path and salt. Any other engine string is kept verbatim so two
-    unknown modes cannot collide.
+    Unknown engine strings are kept verbatim so two modes cannot collide.
     """
     if dtype is None:
         return ""
