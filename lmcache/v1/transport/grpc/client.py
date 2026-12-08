@@ -439,6 +439,7 @@ class RequestClient:
         group_to_cache: list[int],
         group_rot: list[list[int]],
         group_head_size: list[int],
+        kv_quant: str = "",
     ) -> MessagingFuture[None]:
         return self.cb_register_rope(
             instance_id,
@@ -448,6 +449,7 @@ class RequestClient:
             group_to_cache,
             group_rot,
             group_head_size,
+            kv_quant,
         )
 
     def cb_unregister_rope_v3(self, instance_id: int) -> MessagingFuture[None]:
