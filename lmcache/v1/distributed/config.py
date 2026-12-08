@@ -166,6 +166,58 @@ def _parse_l1_common(
     )
 
 
+def _unfull_chunk_l1_size_in_bytes(args: argparse.Namespace) -> int:
+    """Return ``--unfull-chunk-l1-size-gb`` in bytes (0 when absent).
+
+    Raises:
+        ValueError: If the size is negative or not finite.
+    """
+    size_gb = getattr(args, "unfull_chunk_l1_size_gb", 0.0) or 0.0
+    if not math.isfinite(size_gb) or size_gb < 0:
+        raise ValueError(f"--unfull-chunk-l1-size-gb must be >= 0, got {size_gb}")
+    return int(size_gb * (1 << 30))
+
+
+def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig":
+    """Build the configuration of the unfull-chunk L1.
+
+    A DRAM pool of its own with the first L1's lock TTLs and allocation
+    settings, no shared memory, no hugepages and no Device-DAX. Its eviction
+    is fixed: FIFO (a read does not refresh a tail; the request reading one
+    replaces it with a newer tail soon after) with a high watermark and a
+    small ratio, since a tail store that finds no room only skips that tail.
+
+    Args:
+        config: The storage manager configuration, with
+            ``unfull_chunk_l1_size_in_bytes`` above 0.
+
+    Returns:
+        The unfull-chunk L1's configuration.
+    """
+    first = config.l1_manager_config
+    memory = first.memory_config
+    defaults = config.eviction_config
+    return L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
+            use_lazy=True,
+            init_size_in_bytes=memory.init_size_in_bytes,
+            align_bytes=memory.align_bytes,
+            shm_name="",
+        ),
+        write_ttl_seconds=first.write_ttl_seconds,
+        read_ttl_seconds=first.read_ttl_seconds,
+        tag=UNFULL_CHUNK_L1_TAG,
+        eviction=EvictionConfig(
+            eviction_policy="FIFO",
+            trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
+            eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
+            extra_logging_enabled=defaults.extra_logging_enabled,
+            extra_logging_interval=defaults.extra_logging_interval,
+        ),
+    )
+
+
 # 2 MiB hugepage size (MAP_HUGE_2MB). MP-mode L1 memory is shared across
 # processes, so when hugepages are requested the bytes must come from the
 # pre-allocated 2 MiB pool rather than regular 4 KiB pinned memory.
@@ -770,46 +822,6 @@ UNFULL_CHUNK_L1_TRIGGER_WATERMARK = 0.95
 
 UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
 """Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
-
-
-def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> L1ManagerConfig:
-    """Build the configuration of the unfull-chunk L1.
-
-    A DRAM pool of its own with the first L1's lock TTLs and allocation
-    settings, no shared memory, no hugepages and no Device-DAX. Its eviction
-    is fixed: FIFO (a read does not refresh a tail; the request reading one
-    replaces it with a newer tail soon after) with a high watermark and a
-    small ratio, since a tail store that finds no room only skips that tail.
-
-    Args:
-        config: The storage manager configuration, with
-            ``unfull_chunk_l1_size_in_bytes`` above 0.
-
-    Returns:
-        The unfull-chunk L1's configuration.
-    """
-    first = config.l1_manager_config
-    memory = first.memory_config
-    defaults = config.eviction_config
-    return L1ManagerConfig(
-        memory_config=L1MemoryManagerConfig(
-            size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
-            use_lazy=True,
-            init_size_in_bytes=memory.init_size_in_bytes,
-            align_bytes=memory.align_bytes,
-            shm_name="",
-        ),
-        write_ttl_seconds=first.write_ttl_seconds,
-        read_ttl_seconds=first.read_ttl_seconds,
-        tag=UNFULL_CHUNK_L1_TAG,
-        eviction=EvictionConfig(
-            eviction_policy="FIFO",
-            trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
-            eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
-            extra_logging_enabled=defaults.extra_logging_enabled,
-            extra_logging_interval=defaults.extra_logging_interval,
-        ),
-    )
 
 
 @dataclass
@@ -1458,18 +1470,6 @@ def parse_args_to_config(
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
     )
     return config
-
-
-def _unfull_chunk_l1_size_in_bytes(args: argparse.Namespace) -> int:
-    """Return ``--unfull-chunk-l1-size-gb`` in bytes (0 when absent).
-
-    Raises:
-        ValueError: If the size is negative or not finite.
-    """
-    size_gb = getattr(args, "unfull_chunk_l1_size_gb", 0.0) or 0.0
-    if not math.isfinite(size_gb) or size_gb < 0:
-        raise ValueError(f"--unfull-chunk-l1-size-gb must be >= 0, got {size_gb}")
-    return int(size_gb * (1 << 30))
 
 
 def parse_args(args: list[str] | None = None) -> StorageManagerConfig:
