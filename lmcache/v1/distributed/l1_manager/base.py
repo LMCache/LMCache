@@ -103,6 +103,11 @@ class L1ObjectState:
     between (``MemoryObj.set_used_size`` after serialization) does not
     leave phantom staging bytes behind. """
 
+    write_back_hold: TTLLock | None = None
+    """ Taken at admission once per ``holds_written_keys`` listener, released
+    by ``release_write_back_holds``; while held the object is not evictable.
+    Explicit deletes ignore it. """
+
 
 def l1_mgr_synchronized(func):
     """
@@ -301,6 +306,19 @@ class BaseL1Manager(L1ManagerInterface):
         with self._lock:
             if listener in self._registered_listeners:
                 self._registered_listeners.remove(listener)
+
+    @l1_mgr_synchronized
+    def release_write_back_holds(self, keys: list[ObjectKey]) -> None:
+        """Release one write-back hold of each resident key. Publishes no
+        events; a key without a hold is skipped.
+
+        Args:
+            keys: Keys a ``holds_written_keys`` listener has taken.
+        """
+        for key in keys:
+            entry = self._objects.get(key, None)
+            if entry is not None and entry.write_back_hold is not None:
+                entry.write_back_hold.unlock()
 
     @l1_mgr_synchronized
     def reserve_read(
@@ -644,6 +662,9 @@ class BaseL1Manager(L1ManagerInterface):
         notification_keys: list[ObjectKey] = []
         notification_keys_meta: list[L1ObjectMeta] = []
         discarded: list[MemoryObj] = []
+        holds = sum(
+            listener.holds_written_keys for listener in self._registered_listeners
+        )
 
         for key in keys:
             err, entry = self._take_staging(key, tag, "finish write")
@@ -659,10 +680,17 @@ class BaseL1Manager(L1ManagerInterface):
                 )
                 discarded.append(entry.memory_obj)
                 continue
-            self._objects[key] = entry
             if not entry.is_temporary:
+                if holds:
+                    hold = TTLLock(self._read_ttl_seconds)
+                    for _ in range(holds):
+                        hold.lock()
+                    # Before the entry is published: is_key_evictable takes
+                    # no lock.
+                    entry.write_back_hold = hold
                 notification_keys.append(key)
                 notification_keys_meta.append(self._object_meta(entry.memory_obj))
+            self._objects[key] = entry
 
         self._memory_manager.free(discarded)
 
@@ -993,12 +1021,19 @@ class BaseL1Manager(L1ManagerInterface):
             key: The object key to check.
 
         Returns:
-            True if the key has a resident object that is not read-locked,
-            or a staging object whose write lock expired; False otherwise.
+            True if the key has a resident object that is neither read-locked
+            nor write-back held, or a staging object whose write lock
+            expired; False otherwise.
         """
         entry = self._objects.get(key, None)
-        if entry is not None and not entry.read_lock.is_locked():
-            return True
+        if entry is not None:
+            hold = entry.write_back_hold
+            if hold is not None and hold.is_locked():
+                # Not through the staging fallback either: the eviction
+                # delete would take the resident object with it.
+                return False
+            if not entry.read_lock.is_locked():
+                return True
         per_tag = self._staging.get(key, None)
         if per_tag is None:
             return False
