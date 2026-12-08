@@ -205,6 +205,39 @@ def test_commit_threads_start_on_the_copy_stream_device(
     assert set(fake_torch_dev.devices_on_stream_entry) == {1}
 
 
+class _SetDeviceFailsTorchDev(_FakeTorchDev):
+    """Fake accelerator whose ``set_device`` always raises."""
+
+    def set_device(self, device: int) -> None:
+        raise RuntimeError("set_device failed")
+
+
+def test_store_resolves_when_commit_thread_set_device_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing set_device() in a commit thread does not hang the store.
+
+    An exception in a thread-pool initializer breaks the pool and drops the
+    queued task, so flush_inflight_stores() would wait forever."""
+    gather_gate = threading.Event()
+    gather_gate.set()
+    monkeypatch.setattr(
+        async_engine_driven, "torch_dev", _SetDeviceFailsTorchDev(gather_gate)
+    )
+    _install_fake_gather(monkeypatch)
+    ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
+    ctx._engine_driven_context = (
+        _FakeStoreContext(commit_impl=lambda _c: True)  # type: ignore[assignment]
+    )
+
+    future = ctx.submit_store(
+        "r1", object(), {"k": torch.zeros(1)}, [[0]], _FakeEvent(gather_gate), 1
+    )
+    assert future.result(timeout=1) is True
+    ctx.flush_inflight_stores()
+    ctx.close()
+
+
 def test_create_recorded_event_uses_local_device_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
