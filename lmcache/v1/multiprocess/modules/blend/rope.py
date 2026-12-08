@@ -76,18 +76,11 @@ class _CBRopeState:
 
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
-        a uint8 fp8 index cache), and an index cache is never rotated. The
-        exception is a per-tensor fp8 MLA latent: with a declared ``kv_quant``
-        flavor the latent itself is uint8, and it is told apart from the index
-        cache by its row -- the declared window ends a ``hidden_dim``-wide
-        latent row and does not fit an index row. Legacy registrations (empty
+        a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
+        rows. The exception is a per-tensor fp8 MLA latent (uint8 under a
+        declared fp8 ``kv_quant``): its ``hidden_dim``-wide row is the one the
+        window ends, which an index row is not. Legacy registrations (empty
         ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
-
-        Args:
-            engine_group_idx: The kernel group's engine group index.
-            dtype: The kernel group's buffer dtype, when known.
-            hidden_dim: The kernel group's row width in elements, when known;
-                needed to recognize a quantized latent.
 
         Returns:
             ``(offset_elems, width_elems)``, or ``None`` when the group's
@@ -105,46 +98,22 @@ class _CBRopeState:
         if not self.group_rot:
             return (0, self.head_size)
         if dtype is not None and not dtype.is_floating_point:
-            return self._quantized_latent_rot(engine_group_idx, dtype, hidden_dim)
+            rot = None
+            if (
+                dtype == torch.uint8
+                and self.kv_quant in _FP8_FLAVOR_TO_AT_SCALAR
+                and engine_group_idx < len(self.group_rot)
+            ):
+                rot = self.group_rot[engine_group_idx]
+            if rot is None or rot[0] <= 0 or rot[0] + rot[1] != hidden_dim:
+                return None
+            return rot
         if engine_group_idx >= len(self.group_rot):
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "
                 f"geometry (map covers {len(self.group_rot)} groups)."
             )
         return self.group_rot[engine_group_idx]
-
-    def _quantized_latent_rot(
-        self,
-        engine_group_idx: int,
-        dtype: torch.dtype,
-        hidden_dim: "int | None",
-    ) -> "tuple[int, int] | None":
-        """The declared window of a per-tensor fp8 MLA latent, else ``None``.
-
-        Skipping such a latent leaves reused chunks rotated for their stored
-        positions: nothing fails, the blend is just wrong.
-
-        Args:
-            engine_group_idx: The kernel group's engine group index.
-            dtype: The kernel group's (non-float) buffer dtype.
-            hidden_dim: The kernel group's row width in elements, when known.
-
-        Returns:
-            ``(offset_elems, width_elems)`` when the group is a uint8 latent
-            under a declared fp8 flavor whose row the MLA window ends;
-            ``None`` for every other quantized group.
-        """
-        if (
-            dtype != torch.uint8
-            or self.kv_quant not in _FP8_FLAVOR_TO_AT_SCALAR
-            or hidden_dim is None
-            or not 0 <= engine_group_idx < len(self.group_rot)
-        ):
-            return None
-        rot = self.group_rot[engine_group_idx]
-        if rot is None or rot[0] <= 0 or rot[0] + rot[1] != hidden_dim:
-            return None
-        return rot
 
     def cache_for_group(self, engine_group_idx: int) -> "torch.Tensor | None":
         """The cos/sin cache for one engine group.
