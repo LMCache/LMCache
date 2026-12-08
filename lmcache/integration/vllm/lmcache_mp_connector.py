@@ -1076,22 +1076,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         """Bind the step's metadata and record the step's load event.
 
-        A load is ordered after the engine's own writes into the blocks it
-        fills by an event on the engine's stream. vLLM queues those writes
-        (zeroing of new blocks, block copies) before it binds the step's
-        metadata, and it may call :meth:`start_load_kv` only after it has
-        launched the step's forward pass. An event recorded there would make
-        the load wait for the whole forward, which it does not depend on. So
-        the event is recorded here, and :meth:`start_load_kv` submits with it.
+        Customize this function to record the event before LLM forward so
+        that the load can happen before that.
 
         Args:
             connector_metadata: The step's metadata from the scheduler.
-
-        Notes:
-            An event is recorded only when the step holds a retrieve. One that
-            no load takes is dropped at the next bind or when the metadata is
-            cleared; it is never used for a later step. See
-            docs/design/integration/vllm/mp_load_event.md.
         """
         super().bind_connector_metadata(connector_metadata)
         self._bound_load_event = None
@@ -1191,11 +1180,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         Note:
             The number of elements in kv_caches and layer_names should be
             the same.
-
-            The load is ordered by the event :meth:`bind_connector_metadata`
-            recorded for this step. Without one (none could be created at the
-            bind, or this is a second call in the step) an event is recorded
-            here.
 
         """
         metadata = self._get_connector_metadata()
