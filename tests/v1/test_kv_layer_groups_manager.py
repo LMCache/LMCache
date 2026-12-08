@@ -8,8 +8,8 @@ import torch
 
 # First Party
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.kv_format.types import BLOCKED_SCALE_LAYOUT_TAG
 from lmcache.v1.common.kv_layer_groups import (
-    BLOCKED_SCALE_LAYOUT_TAG,
     KernelGroupIdentity,
     KernelGroupInfo,
     KVLayerGroupInfo,

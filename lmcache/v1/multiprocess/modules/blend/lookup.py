@@ -4,6 +4,7 @@
 # Standard
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+import math
 import threading
 import time
 
@@ -133,14 +134,22 @@ class LookupMixin:
         )
 
     def _cb_shift_align(self, key: IPCCacheServerKey) -> int:
-        """Shift grid for ``key``'s model: its largest tokens-per-slot ratio; 1 if
-        none."""
+        """Shift grid for ``key``'s model: a shift must be a multiple of every
+        kernel group's tokens-per-slot ratio.
+
+        Args:
+            key: The request key; its model and world size pick the contexts.
+
+        Returns:
+            The lcm of the registered ratios; 1 if none.
+        """
         align = 1
         for entry in self._transfer_module.context_entries_snapshot().values():
             if entry.model_name != key.model_name or entry.world_size != key.world_size:
                 continue
             for kg in entry.cache_context.kv_layer_groups_manager.kernel_groups:
-                align = max(align, kg.tokens_per_block // kg.slots_per_block)
+                if kg.slots_per_block > 0:
+                    align = math.lcm(align, kg.tokens_per_block // kg.slots_per_block)
         return align
 
     @staticmethod

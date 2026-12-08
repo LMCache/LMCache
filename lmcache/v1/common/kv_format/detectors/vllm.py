@@ -73,7 +73,8 @@ class VLLM_Detector(EngineDetector):
             and isinstance(kv_caches[0], torch.Tensor)
             and kv_caches[0].dim() == 4
         ):
-            # Single-head planes are [B, H=1, N, C] under either hint: squeeze H.
+            # A single-head plane has H=1 at axis 1 or 2 whatever the hint
+            # says (vLLM allocates these through the MLA spec): squeeze it.
             shape = kv_caches[0].shape
             head_axis = 1 if int(shape[1]) == 1 else 2
             if int(shape[head_axis]) == 1 and _is_blocked_scale_plane(kv_caches[0]):

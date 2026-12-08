@@ -29,9 +29,6 @@ logger = init_logger(__name__)
 #  Constants                                                           #
 # ------------------------------------------------------------------ #
 
-#: Layout tag for object groups whose blocked-scale rows are not 132 B.
-BLOCKED_SCALE_LAYOUT_TAG = "blocked_scale_v1"
-
 DEFAULT_LAYER_NAME_PREFIX = "model.layers."
 
 # ------------------------------------------------------------------ #
@@ -523,23 +520,29 @@ class KVLayerGroupsManager:
         return len(self._object_groups)
 
     def stored_layout_tags(self) -> tuple[str, ...]:
-        """Per object group, its ``STORED_LAYOUT_TAG``: set when a kernel group is
-        a blocked-scale page with rows other than 132 B (older LMCache stored
-        those in engine block order). ``()`` when none is set."""
+        """Per object group, its ``STORED_LAYOUT_TAG`` value.
+
+        Returns:
+            One tag per object group, set when one of its kernel groups is a
+            blocked-scale page whose row layout changed (see
+            ``blocked_scale_layout_tag``); ``()`` when no group is tagged.
+        """
         # Lazy: the specs package resolves ``lmcache.device_ops`` on import.
         # First Party
         from lmcache.v1.common.kv_format.specs.registry import get_spec_class
+        from lmcache.v1.common.kv_format.types import blocked_scale_layout_tag
 
-        def changed(group: KernelGroupInfo) -> bool:
+        def tag(group: KernelGroupInfo) -> str:
             fmt = group.engine_kv_format
             if fmt is None or not get_spec_class(fmt).requires_blocked_scale_repacking:
-                return False
-            return group.shape_desc.hs * group.shape_desc.element_size != 132
+                return ""
+            sd = group.shape_desc
+            return blocked_scale_layout_tag(sd.hs * sd.element_size)
 
         tags = tuple(
-            BLOCKED_SCALE_LAYOUT_TAG
-            if any(changed(self.kernel_groups[i]) for i in g.kernel_group_indices)
-            else ""
+            max(
+                (tag(self.kernel_groups[i]) for i in g.kernel_group_indices), default=""
+            )
             for g in self.object_groups
         )
         return tags if any(tags) else ()

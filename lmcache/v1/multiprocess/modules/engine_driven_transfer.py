@@ -20,6 +20,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
 )
+from lmcache.v1.common.kv_format.types import blocked_scale_layout_tag
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
     ThreadLevel,
@@ -28,7 +29,12 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
+    ObjectKey,
+    ShardReplicationDesc,
+    get_request_tags,
+)
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext, ShmPoolInfo
 from lmcache.v1.multiprocess.engine_module import (
@@ -470,6 +476,16 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 group_layouts.append(
                     MemoryLayoutDesc(shapes=[g_shape], dtypes=[g_dtype])
                 )
+        # Worker-side single-plane uint8 rows of these widths are blocked-scale.
+        layout_tags = tuple(
+            blocked_scale_layout_tag(int(gl.shapes[0][-1]))
+            if gl.dtypes[0] == torch.uint8 and len(gl.shapes[0]) == 3
+            else ""
+            for gl in (group_layouts or [layout_desc])
+        )
+        shard_replication_desc = ShardReplicationDesc(
+            group_layout_tags=layout_tags if any(layout_tags) else ()
+        )
         group_windows: list[int] | None = None
         if payload.group_layouts:
             group_windows = []
@@ -538,6 +554,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
+                shard_replication_desc=shard_replication_desc,
             )
         else:
             self._ctx.layout_desc_registry.register(
@@ -546,6 +563,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 layout_desc,
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
+                shard_replication_desc=shard_replication_desc,
             )
         with self._lock:
             self._engine_driven_contexts[payload.instance_id] = entry

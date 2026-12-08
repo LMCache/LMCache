@@ -147,13 +147,17 @@ class RegistrationMixin:
                 or int(rot_entry[0]) < 0
                 or int(rot_entry[1]) <= 0
                 or (
-                    len(rot_entry) == 3 and int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE
+                    len(rot_entry) == 3
+                    and (
+                        int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE
+                        or int(rot_entry[0]) == 0
+                    )
                 )
             ):
                 raise ValueError(
                     f"group_rot[{eg_idx}] = {rot_entry!r}: expected (offset >= 0, "
-                    f"width > 0[, view scalar in {sorted(_AT_SCALAR_ITEMSIZE)}]) "
-                    "or None."
+                    f"width > 0) or (offset > 0, width > 0, view scalar in "
+                    f"{sorted(_AT_SCALAR_ITEMSIZE)}), or None."
                 )
             norm_rot.append(tuple(int(v) for v in rot_entry))
 

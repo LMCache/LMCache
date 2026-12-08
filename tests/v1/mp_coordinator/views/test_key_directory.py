@@ -1107,3 +1107,11 @@ def test_group_expansion_and_chunk_copies_ignore_the_layout_tag():
         _layout_key(1, 0),
         _grouped_key(1, 1),
     ]
+
+
+def test_blend_namespace_ignores_the_stored_layout_tag():
+    """Requesters build namespaces from request tags, which never hold the
+    internal layout tag, so a tagged key must land in the same namespace."""
+    assert BlendNamespace.from_object_key(
+        _layout_key(1, 0)
+    ) == BlendNamespace.from_object_key(_grouped_key(1, 0))

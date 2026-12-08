@@ -54,7 +54,34 @@ class LayoutHints(TypedDict, total=False):
 
 
 def blocked_scale_geometry(row_bytes: int) -> tuple[int, int]:
-    """``(value_bytes, scale_bytes)`` of a blocked-scale record; the scale is 8 B
-    if the row divides by 8, else 4."""
+    """Split a blocked-scale record into values and scale.
+
+    Args:
+        row_bytes: Bytes of one token's record.
+
+    Returns:
+        ``(value_bytes, scale_bytes)``; the scale is 8 B if the row divides by
+        8, else 4.
+    """
     scale_bytes = 8 if row_bytes % 8 == 0 else 4
     return row_bytes - scale_bytes, scale_bytes
+
+
+#: ``STORED_LAYOUT_TAG`` value for blocked-scale rows older LMCache stored in
+#: engine block order (68 B MXFP4 indexer, 584 B DeepSeek-V4 main KV). The
+#: 132 B indexer row was always blocked-scale and stays untagged.
+BLOCKED_SCALE_LAYOUT_TAG = "blocked_scale_v1"
+_RELAID_BLOCKED_SCALE_ROWS = frozenset({68, 584})
+
+
+def blocked_scale_layout_tag(row_bytes: int) -> str:
+    """The ``STORED_LAYOUT_TAG`` value for a blocked-scale row.
+
+    Args:
+        row_bytes: Bytes of one token's record.
+
+    Returns:
+        ``BLOCKED_SCALE_LAYOUT_TAG`` for rows whose stored layout changed, else
+        ``""``.
+    """
+    return BLOCKED_SCALE_LAYOUT_TAG if row_bytes in _RELAID_BLOCKED_SCALE_ROWS else ""

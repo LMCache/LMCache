@@ -28,7 +28,7 @@ from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheS
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ObjectKey, ShardReplicationDesc
 from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
@@ -548,6 +548,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 chunk_size,
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
+                shard_replication_desc=ShardReplicationDesc(
+                    group_layout_tags=kv_groups_manager.stored_layout_tags()
+                ),
             )
         except ValueError:
             cache_context.close()

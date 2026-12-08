@@ -64,7 +64,8 @@ Consequences of being event-fed rather than blend-published:
 
 Entries are keyed by **content**, but each chunk under that content
 records the namespaces that stored it — `(model_name, cache_salt,
-world_size, tags)`, the same matching fields `ipc_key_to_object_keys` reads. The
+world_size, tags)`, the same matching fields `ipc_key_to_object_keys` reads,
+minus the internal `stored_layout` tag that requesters cannot know. The
 lookup query carries the requester's, and matches are restricted to
 chunks some instance stored in it, so every match expands into
 `ObjectKey`s that exist. Tenant isolation holds with **one index for the

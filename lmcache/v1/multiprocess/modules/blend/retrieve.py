@@ -309,7 +309,13 @@ class RetrieveMixin:
                     row_elems=row_elems,
                 )
             except RopeWindowDoesNotFit:
-                # Side plane (indexer K): copied as is.
+                # Side plane (indexer K): copied as is, so its rope keeps the
+                # stored positions.
+                logger.info(
+                    "CB re-RoPE: kernel group %d is a side plane; copied without "
+                    "rotation",
+                    group_idx,
+                )
                 group_specs.append(skipped_spec)
                 continue
             except RuntimeError:
@@ -438,6 +444,12 @@ class RetrieveMixin:
         run_bounds = [
             (int(run[0][0].cur_st), int(run[-1][0].cur_ed)) for run in run_iter
         ]
+        # Off the compression grid cannot be placed by slot: decline before the
+        # barrier and buffer setup.
+        for _, tokens_per_block, slots_per_block in cpu_block_tables:
+            ratio = tokens_per_block // slots_per_block
+            if any(s % ratio or e % ratio for s, e in run_bounds):
+                return None
         n_pos_tok = sum(e - s for s, e in run_bounds)
         pinned, pinned_np, dev_buf = self._cb_slot_buffers(
             gpu_context, num_groups, n_pos_tok
@@ -459,9 +471,6 @@ class RetrieveMixin:
         ):
             block_ids_np, tokens_per_block, slots_per_block = table
             ratio = tokens_per_block // slots_per_block
-            if any(s % ratio or e % ratio for s, e in run_bounds):
-                # Off the compression grid: cannot be placed by slot.
-                return None
             pos_np = pos_by_ratio.get(ratio)
             if pos_np is None:
                 pos_np = np.concatenate(

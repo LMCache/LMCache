@@ -1137,3 +1137,25 @@ def test_sparse_classify_repeated_missing_chunk_takes_one_strike():
     )
 
     assert eng._stale_strike == {b"gone": 1}
+
+
+def test_shift_align_is_the_lcm_of_the_ratios():
+    """Retrieve needs a shift every group's ratio divides: ratios 4 and 6 give
+    12, not 6. A group with no slots is ignored."""
+    eng = MagicMock()
+    eng._cb_shift_align = BlendModule._cb_shift_align.__get__(eng)
+    groups = [
+        SimpleNamespace(tokens_per_block=64, slots_per_block=16),
+        SimpleNamespace(tokens_per_block=96, slots_per_block=16),
+        SimpleNamespace(tokens_per_block=64, slots_per_block=0),
+    ]
+    eng._transfer_module.context_entries_snapshot.return_value = {
+        0: SimpleNamespace(
+            model_name="m",
+            world_size=1,
+            cache_context=SimpleNamespace(
+                kv_layer_groups_manager=SimpleNamespace(kernel_groups=groups)
+            ),
+        )
+    }
+    assert eng._cb_shift_align(SimpleNamespace(model_name="m", world_size=1)) == 12

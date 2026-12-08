@@ -29,10 +29,12 @@ _OBJECT_KEY_HASH_ATTR = "_hash_value"
 """Instance attribute holding an ``ObjectKey``'s hash once computed."""
 
 CHUNK_SIZE_TAG = "chunk_size"
+"""Identity tag containing an object's effective full chunk size."""
+
 STORED_LAYOUT_TAG = "stored_layout"
 """Internal tag on keys whose stored layout changed, so older objects never match."""
+
 _RESERVED_TAGS = (CHUNK_SIZE_TAG, STORED_LAYOUT_TAG)
-"""Identity tag containing an object's effective full chunk size."""
 
 FetchingPolicy = Literal["prefix", "full", "whole_chunk"]
 """Which found objects a prefetch loads and reports.
@@ -693,7 +695,14 @@ class ShardReplicationDesc:
         return self.group_dcp_shards[object_group_idx]
 
     def layout_tag(self, object_group_idx: int) -> str:
-        """The group's layout tag; ``""`` for none."""
+        """The object group's ``STORED_LAYOUT_TAG`` value.
+
+        Args:
+            object_group_idx: The object group.
+
+        Returns:
+            The tag, or ``""`` when the group has none.
+        """
         if object_group_idx < len(self.group_layout_tags):
             return self.group_layout_tags[object_group_idx]
         return ""

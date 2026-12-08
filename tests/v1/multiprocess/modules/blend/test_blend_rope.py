@@ -633,3 +633,15 @@ def test_register_rope_accepts_view_windows():
             group_to_cache=[0],
             group_rot=[[224, 64, 99]],
         )
+    # A view window must name its offset: offset 0 would take the head path.
+    with pytest.raises(ValueError, match="offset > 0"):
+        _engine().cb_register_rope(
+            instance_id=9,
+            cos_sin_caches_ipc=[cache],
+            head_size=584,
+            is_neox_style=False,
+            group_to_cache=[0],
+            group_rot=[[0, 64, 15]],
+        )
+    # A uint8 group past the declared map is skipped, as before views.
+    assert state.rot_for_group(5, torch.uint8) is None

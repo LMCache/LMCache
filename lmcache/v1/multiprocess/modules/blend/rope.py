@@ -96,6 +96,8 @@ class _CBRopeState:
         if not self.group_rot:
             return (0, self.head_size)
         if engine_group_idx >= len(self.group_rot):
+            if dtype is not None and not dtype.is_floating_point:
+                return None
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "
                 f"geometry (map covers {len(self.group_rot)} groups)."
