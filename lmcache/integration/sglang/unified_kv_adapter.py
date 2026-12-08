@@ -83,10 +83,12 @@ class SGLangUnifiedKVAdapter:
                 tensors, tensor_rows_per_block = self._resolve_pool_tensors(
                     component_pool
                 )
-                dsa_tensors = self._resolve_dsa_indexer_tensors(component_pool)
+                dsa_tensors, dsa_rows_per_block = self._resolve_dsa_indexer_tensors(
+                    component_pool
+                )
                 if dsa_tensors:
                     tensors = (*tensors, *dsa_tensors)
-                    tensor_rows_per_block += (1,) * len(dsa_tensors)
+                    tensor_rows_per_block += dsa_rows_per_block
                 qsa_tensors, qsa_rows_per_block = self._resolve_qsa_indexer_tensors(
                     kv_pool,
                     expected_token_rows=tensors[0].shape[0],
@@ -441,10 +443,12 @@ class SGLangUnifiedKVAdapter:
             )
         return tensors, (rows_per_block,) * len(tensors)
 
-    def _resolve_dsa_indexer_tensors(self, kv_pool) -> tuple[torch.Tensor, ...]:
+    def _resolve_dsa_indexer_tensors(
+        self, kv_pool: Any
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[int, ...]]:
         """Return page-native DSA indexers that share FULL block IDs."""
         if not getattr(kv_pool, "use_dsa", False):
-            return ()
+            return (), ()
         buffers = getattr(kv_pool, "index_k_with_scale_buffer", None)
         if buffers is None:
             raise NotImplementedError(
@@ -458,7 +462,7 @@ class SGLangUnifiedKVAdapter:
             raise NotImplementedError(
                 f"LMCache MP expects page-native 2-D DSA indexer buffers, got {shapes}"
             )
-        return tensors
+        return tensors, (1,) * len(tensors)
 
     def _validate_page_native_tensors(
         self, pool_name: str, tensors: tuple[torch.Tensor, ...]
