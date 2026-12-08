@@ -64,22 +64,25 @@ def test_cpu_only_host_raises_actionable_engine_driven_error(
     assert "LMCache server" not in message
 
 
-def test_unknown_uuid_on_capable_host_raises_generic_error(
+def test_unknown_uuid_reports_host_and_visibility_requirements(
     monkeypatch: pytest.MonkeyPatch,
     restore_device_mapping: None,
 ) -> None:
-    """On a device-capable host, an unknown UUID keeps the original error."""
+    """A visible device does not imply the peer device is on this host."""
     monkeypatch.setattr(ipc_wrapper.torch_dev, "is_available", lambda: True)
     monkeypatch.setattr(
         DeviceIPCWrapper, "_discover_devices", classmethod(lambda cls: None)
     )
-    DeviceIPCWrapper._discovered_device_mapping = {}
+    DeviceIPCWrapper._discovered_device_mapping = {"local-uuid": 0}
 
     with pytest.raises(RuntimeError) as excinfo:
         DeviceIPCWrapper._get_device_index_from_uuid("missing-uuid")
 
     message = str(excinfo.value)
-    assert "not found in the discovered" in message
+    assert "Device UUID missing-uuid not found in the discovered" in message
+    assert "same host" in message
+    assert "visible" in message
+    # A missing UUID alone cannot distinguish a remote peer from a masked device.
     assert "engine_driven" not in message
 
 

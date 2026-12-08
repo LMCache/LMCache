@@ -60,6 +60,17 @@ orchestrators), use the HTTP server entry point:
 Isolated IPC (running without ``--ipc host``)
 ---------------------------------------------
 
+If registration fails with ``Device UUID ... not found in the discovered
+devices``, check that the worker and server run on the same host and that
+the server can see the worker's GPU. Isolated IPC removes the shared
+namespace requirement, but CUDA IPC handles are still host-local.
+
+For workers on other hosts, configure ``lmcache.mp.mp_transfer_mode`` as
+``engine_driven`` and start the server with ``--supported-transfer-mode
+engine_driven`` or ``auto``. This avoids importing remote CUDA handles.
+A POSIX shared-memory pool is also host-local. See the typed inline
+transport and its performance limits under **Transfer Mode** below.
+
 CUDA IPC in MP mode has two legs, and by default both depend on a shared
 ``/dev/shm`` tmpfs -- which is what ``--ipc host`` / ``hostIPC: true``
 really provides:
