@@ -572,6 +572,19 @@ class UnifiedLMCacheMPConnector:
         ]
         self._is_kv_writer = is_kv_writer(engine_group_infos, self.kv_worker_id)
         try:
+            capacity = self._sglang_kv_adapter.engine_kv_capacity_bytes()
+        except (
+            ImportError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            IndexError,
+        ):
+            # Optional owner introspection must tolerate other SGLang versions.
+            logger.debug("SGLang KV backing capacity unavailable", exc_info=True)
+            capacity = None
+        try:
             transfer_ctx.register(
                 self._kv_caches,
                 self.model_name,
@@ -581,6 +594,7 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
+                engine_kv_capacity_bytes=capacity,
             )
         except Exception:
             try:

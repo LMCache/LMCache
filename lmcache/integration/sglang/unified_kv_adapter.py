@@ -136,6 +136,63 @@ class SGLangUnifiedKVAdapter:
                 raise AssertionError(f"Unexpected LMCache component {component_type}")
         return groups
 
+    def engine_kv_capacity_bytes(self) -> int | None:
+        """Return distinct owner storage bytes for a fixed, unquantized full MHA pool.
+
+        Post-capture pools can expose unbacked virtual addresses, and memory
+        saver can release backing while registrations remain live. Other pool
+        types may own additional buffers outside the registered component.
+        """
+        # Third Party
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if (
+            type(pool) is not MHATokenToKVPool
+            or tuple(self.tree_components) != (ComponentType.FULL,)
+            or getattr(pool, "post_capture_active", True)
+            or getattr(pool, "enable_custom_mem_pool", True)
+            or getattr(self.req_to_token_pool, "mamba_pool", None) is not None
+            or pool.memory_saver_adapter.enabled
+            or getattr(pool, "is_quantized_kv_cache", True)
+        ):
+            return None
+
+        buffers = (*pool.k_buffer, *pool.v_buffer)
+        if sum(t.nbytes for t in buffers) != sum(pool.get_kv_size_bytes()):
+            return None
+
+        # SGLang may allocate K and V as two contiguous halves of a per-layer
+        # storage. Their union must cover it completely; an unseen portion
+        # could belong to unrelated data. Identical aliases count once.
+        device = buffers[0].device
+        if device.type != "cuda":
+            return None
+        views: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        for tensor in buffers:
+            if tensor.device != device or not tensor.is_contiguous():
+                return None
+            storage = tensor.untyped_storage()
+            start = storage.data_ptr()
+            backing = (start, start + storage.nbytes())
+            offset = tensor.data_ptr()
+            views.setdefault(backing, set()).add((offset, offset + tensor.nbytes))
+
+        total = previous_end = 0
+        for start, end in sorted(views):
+            if start < previous_end:
+                return None
+            cursor = start
+            for left, right in sorted(views[start, end]):
+                if left != cursor:
+                    return None
+                cursor = right
+            if cursor != end:
+                return None
+            total += end - start
+            previous_end = end
+        return total
+
     def aligned_swa_window_size(self) -> int:
         assert self.sliding_window_size is not None
         return (

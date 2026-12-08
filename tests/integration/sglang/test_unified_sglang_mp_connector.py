@@ -55,6 +55,7 @@ def _store_connector(
             "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
         )
     ]
+    adapter.engine_kv_capacity_bytes.return_value = 768
     adapter.is_mla_enabled.return_value = False
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
@@ -131,6 +132,7 @@ def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
     """An idle registered connector stays live without waiting for cache I/O."""
     with _store_connector() as (connector, transfer, heartbeat):
         transfer.register.assert_called_once()
+        assert transfer.register.call_args.kwargs["engine_kv_capacity_bytes"] == 768
         heartbeat.start.assert_called_once_with()
         transfer.submit_store.assert_not_called()
 
@@ -323,6 +325,8 @@ class _TransferContext:
 def _new_connector() -> UnifiedLMCacheMPConnector:
     """Create a healthy connector shell for server-free unit tests."""
     connector = object.__new__(UnifiedLMCacheMPConnector)
+    connector._sglang_kv_adapter = Mock()
+    connector._sglang_kv_adapter.engine_kv_capacity_bytes.return_value = None
     connector._health_event = threading.Event()
     connector._health_event.set()
     connector._heartbeat = Mock(stop_requested=False)
@@ -663,10 +667,17 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector._mp_transfer_mode = "engine_driven"
         transfer_ctx = Mock()
 
-        with patch(
-            "lmcache.v1.client.worker_transfer.create_transfer_context",
-            return_value=transfer_ctx,
-        ) as create_context:
+        with (
+            patch.object(
+                connector._sglang_kv_adapter,
+                "engine_kv_capacity_bytes",
+                side_effect=AttributeError("version mismatch"),
+            ),
+            patch(
+                "lmcache.v1.client.worker_transfer.create_transfer_context",
+                return_value=transfer_ctx,
+            ) as create_context,
+        ):
             connector.register_kv_cache()
 
         create_context.assert_called_once_with(
@@ -684,6 +695,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             engine_group_infos=[],
             engine_type=EngineType.SGLANG,
             lmcache_chunk_tokens=256,
+            engine_kv_capacity_bytes=None,
         )
         self.assertIs(connector._transfer_ctx, transfer_ctx)
         self.assertTrue(connector._registered)

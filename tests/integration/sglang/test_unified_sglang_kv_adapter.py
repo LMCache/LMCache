@@ -48,6 +48,21 @@ class _DeepSeekV4TokenToKVPool:
     indexer_compress_state_pools: tuple[Any, ...]
 
 
+class _MHATokenToKVPool:
+    """Release-like standard MHA owner with separately allocated K and V."""
+
+    def __init__(self) -> None:
+        self.k_buffer = [torch.ones(8)]
+        self.v_buffer = [torch.ones(8)]
+        self.enable_custom_mem_pool = False
+        self.post_capture_active = False
+        self.memory_saver_adapter = SimpleNamespace(enabled=False)
+        self.is_quantized_kv_cache = False
+
+    def get_kv_size_bytes(self) -> tuple[int, int]:
+        return self.k_buffer[0].nbytes, self.v_buffer[0].nbytes
+
+
 class _IndexerPool:
     """Expose page-native indexer buffers like SGLang's index pools."""
 
@@ -94,6 +109,9 @@ def _fake_sglang_modules() -> dict[str, ModuleType]:
         _DeepSeekV4TokenToKVPool
     )
     modules[dsv4_pool.__name__] = dsv4_pool
+    memory_pool = ModuleType("sglang.srt.mem_cache.memory_pool")
+    memory_pool.MHATokenToKVPool = _MHATokenToKVPool  # type: ignore[attr-defined]
+    modules[memory_pool.__name__] = memory_pool
     return modules
 
 
@@ -157,6 +175,31 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
             page_size=page_size,
             sliding_window_size=sliding_window_size,
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA storage")
+    def test_owner_capacity_requires_dedicated_mha_storage(self) -> None:
+        pool = _MHATokenToKVPool()
+        adapter = self._make_adapter(
+            kv_pool=pool, tree_components=(_ComponentType.FULL,)
+        )
+        self.assertIsNone(adapter.engine_kv_capacity_bytes())
+        pool.k_buffer = [torch.ones(8, device="cuda")]
+        pool.v_buffer = [torch.ones(8, device="cuda")]
+        self.assertEqual(adapter.engine_kv_capacity_bytes(), 64)
+        fused = torch.ones(2, 8, device="cuda")
+        pool.k_buffer, pool.v_buffer = [fused[0]], [fused[1]]
+        self.assertEqual(adapter.engine_kv_capacity_bytes(), 64)
+        pool.k_buffer = [torch.ones(8, device="cuda")]
+        pool.v_buffer = pool.k_buffer
+        self.assertEqual(adapter.engine_kv_capacity_bytes(), 32)
+        pool.v_buffer = [torch.ones(16, device="cuda")[:8]]
+        self.assertIsNone(adapter.engine_kv_capacity_bytes())
+        pool.v_buffer = [torch.ones(8, device="cuda")]
+        pool.post_capture_active = True
+        self.assertIsNone(adapter.engine_kv_capacity_bytes())
+        pool.post_capture_active = False
+        pool.memory_saver_adapter.enabled = True
+        self.assertIsNone(adapter.engine_kv_capacity_bytes())
 
     def test_constructor_rejects_unsupported_component_sequences(self) -> None:
         """Component groups must be nonempty, FULL-first, and exclude C128."""
