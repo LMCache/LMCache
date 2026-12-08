@@ -22,9 +22,11 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
+    PrefetchTaskSpec,
     ShardReplicationDesc,
 )
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
@@ -83,6 +85,12 @@ logger = init_logger(__name__)
 
 # How often closing a cache context logs while retrieve handlers still run.
 _CLOSE_WAIT_LOG_S = 30.0
+
+# How long a retrieve waits to reload keys that left L1 from L2. It blocks only
+# this instance's affinity worker. Not tied to --l1-read-ttl-seconds: the
+# reload takes fresh read locks, and a load still running past this timeout
+# leaves locks that expire with that TTL.
+_L2_RELOAD_TIMEOUT_S = 30.0
 
 
 def get_layout_desc(
@@ -1458,6 +1466,10 @@ class LMCacheDrivenTransferModule(
             ``skip_first_n_tokens`` counts from ``key.start``, so it reaches
             the unfull chunk only when the range has no full chunk (the
             engine's prefix cache already holds part of the unfull chunk).
+
+            Full-chunk keys that left L1 after the lookup (their read lock
+            expired) are reloaded from L2 before the copy; the retrieve fails
+            only if L2 cannot serve them either.
         """
         st = time.perf_counter()
 
@@ -1620,6 +1632,10 @@ class LMCacheDrivenTransferModule(
             )
             total_bytes = 0
             handler_outcome = DMAFlushResult.OK
+            # Keys the lookup locked but L1 no longer holds (their read lock
+            # expired and eviction removed them): there is nothing to release.
+            evicted_keys: set[ObjectKey] = set()
+            reload_completion: L1WriteCompletion = []
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1632,10 +1648,41 @@ class LMCacheDrivenTransferModule(
                     found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
                         in_window_keys, l1_owners=read_owners
                     )
-                    if not window_objs or found_keys != in_window_keys:
+                    if not in_window_keys:
                         logger.error("Some keys not found during retrieve!")
                         handler_outcome = DMAFlushResult.FAILED
                         break
+                    if found_keys != in_window_keys:
+                        found = set(found_keys)
+                        missing = [k for k in in_window_keys if k not in found]
+                        evicted_keys.update(missing)
+                        reloaded = self._reload_from_l2(
+                            key,
+                            missing,
+                            obj_group_id,
+                            get_layout_desc(cache_context, chunk_size, obj_group_id),
+                            self._ctx.layout_desc_registry.find_shard_replication_desc(
+                                model_name, entry.world_size, entry.engine_id
+                            ).num_kv_readers(obj_group_id),
+                        )
+                        if reloaded is None:
+                            logger.error(
+                                "Some keys not found in L1 or L2 during retrieve!"
+                            )
+                            handler_outcome = DMAFlushResult.FAILED
+                            break
+                        reloaded_objs, reload_locks = reloaded
+                        reload_completion.extend(reload_locks)
+                        objs_by_key = dict(zip(found_keys, window_objs, strict=True))
+                        objs_by_key.update(zip(missing, reloaded_objs, strict=True))
+                        window_objs = [objs_by_key[k] for k in in_window_keys]
+                        logger.warning(
+                            "Reloaded %d of %d keys from L2 for request %s: "
+                            "they left L1 after the lookup",
+                            len(missing),
+                            len(in_window_keys),
+                            key.request_id,
+                        )
 
                     total_bytes += sum(mo.get_size() for mo in window_objs)
                     # None-pad the skipped prefix so block-id slicing is unchanged.
@@ -1684,6 +1731,12 @@ class LMCacheDrivenTransferModule(
                 logger.exception("Cannot retrieve keys due to exception")
                 handler_outcome = DMAFlushResult.FAILED
             finally:
+                if evicted_keys:
+                    read_completion = [
+                        (owner, kept)
+                        for owner, keys in read_completion
+                        if (kept := [k for k in keys if k not in evicted_keys])
+                    ] + reload_completion
                 completion = _RetrieveCompletion(
                     cache_context=cache_context,
                     event_backend=event_backend,
@@ -1723,6 +1776,75 @@ class LMCacheDrivenTransferModule(
         if not completion.response.query() and dma_contexts.requests_may_overlap():
             completion.response.allow_overlap()
         return completion.response
+
+    def _reload_from_l2(
+        self,
+        key: IPCCacheServerKey,
+        missing: list[ObjectKey],
+        obj_group_id: int,
+        layout_desc: MemoryLayoutDesc,
+        num_kv_readers: int,
+    ) -> tuple[list[MemoryObj], L1WriteCompletion] | None:
+        """Load keys that left L1 after the lookup back from L2, read-locked.
+
+        Each key is read-locked once per KV reader of its object group, like
+        the lookup, so every reader's retrieve can release one lock.
+
+        Args:
+            key: The retrieve's IPC key: its request id.
+            missing: Keys of one object group absent from L1, in chunk order.
+            obj_group_id: The object group of ``missing``.
+            layout_desc: The memory layout of that object group's objects.
+            num_kv_readers: Workers that retrieve one object of the group
+                (``ShardReplicationDesc.num_kv_readers``).
+
+        Returns:
+            The objects of ``missing`` in order and the read completion that
+            releases their locks after the copy, or ``None`` when any key is
+            not loaded in time. On ``None`` this reader releases its lock on
+            the keys a partial reload loaded; the other readers' locks on
+            them, and the locks of a load still running past the timeout,
+            expire with the read TTL.
+        """
+        storage_manager = self._ctx.storage_manager
+        finished = threading.Event()
+        handle = storage_manager.submit_prefetch_task(
+            PrefetchTaskSpec(
+                key_groups=[
+                    GroupedObjectKeys(
+                        keys=missing,
+                        object_group_id=obj_group_id,
+                        layout_desc=layout_desc,
+                        num_kv_readers=num_kv_readers,
+                    )
+                ],
+                fetching_policy="full",
+                on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
+            ),
+            external_request_id=key.request_id,
+        )
+        result = (
+            storage_manager.query_prefetch_status(handle)
+            if finished.wait(_L2_RELOAD_TIMEOUT_S)
+            else None
+        )
+        if result is None:
+            logger.warning(
+                "Reloading %d keys from L2 for request %s timed out after %.0fs",
+                len(missing),
+                key.request_id,
+                _L2_RELOAD_TIMEOUT_S,
+            )
+            return None
+        owners = result.l1_owners
+        loaded = result.hit_cells[0].gather(missing)
+        if len(loaded) == len(missing):
+            found_keys, objs = storage_manager.unsafe_read(missing, l1_owners=owners)
+            if found_keys == missing:
+                return objs, storage_manager.prepare_read_completion(missing, owners)
+        if loaded:
+            storage_manager.finish_read(loaded, l1_owners=owners)
+        return None
 
     def _publish_token_bindings(
         self,
