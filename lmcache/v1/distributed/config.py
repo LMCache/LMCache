@@ -882,11 +882,10 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
             if (device_range.device_path, device_range.offset_bytes) in l1_devices:
                 adapter_type = get_type_name_for_config(device_config)
                 raise ValueError(
-                    f"Device-DAX range {device_range.device_path}"
+                    f"Device range {device_range.device_path}"
                     f"@{device_range.offset_bytes} is both an L1 and a "
-                    f"{adapter_type} L2 adapter device. Hybrid DRAM + "
-                    "Device-DAX overflow is gone: give the DAX L1 its own "
-                    "--l1-manager entry and keep the adapter on another range."
+                    f"{adapter_type} L2 adapter device. Configure the adapter "
+                    "to use a different device range."
                 )
 
 
