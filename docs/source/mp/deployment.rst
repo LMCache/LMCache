@@ -313,9 +313,11 @@ thread; with fewer threads, connections share a thread in FIFO order.  Use
 ``--max-cpu-workers`` to override the CPU pool for lookup and other non-GPU
 operations.
 
-**ROCm:** a STORE or RETRIEVE first waits on the host until the engine's
-producer event completes, which takes up to one engine step (and is given up
-after 150 seconds).  That wait blocks its GPU worker thread, so on ROCm a
+**ROCm:** with ``LMCACHE_ROCM_HOST_EVENT_WAIT=1`` in the cache server's
+environment (needed before ROCm 7.14 when the engine runs kernels that occupy
+every compute unit), a STORE or RETRIEVE first waits on the host until the
+engine's producer event completes, which takes up to one engine step (and is
+given up after 150 seconds, or once the engine is no longer registered).  That wait blocks its GPU worker thread, so on ROCm a
 shared thread makes every connection on it wait for the others' events.  Set
 ``--max-gpu-workers`` to at least the number of worker processes as above, and
 keep the connector's ``lmcache.mp.mq_timeout`` (default 300 seconds) above 150
