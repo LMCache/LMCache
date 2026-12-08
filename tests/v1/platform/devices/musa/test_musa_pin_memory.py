@@ -12,11 +12,11 @@ import torch
 # First Party
 from lmcache.v1.distributed import config as distributed_config
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
-from lmcache.v1.memory_allocators import lazy_memory_allocator
 from lmcache.v1.platform.base.device_spec import DeviceSpec
 from lmcache.v1.platform.devices.musa import MusaDeviceSpec
 from lmcache.v1.platform.devices.musa import pin_memory as pin_memory_module
 from lmcache.v1.platform.devices.musa.pin_memory import MusaPinMemoryBackend
+from lmcache.v1.server_common.memory.allocators import lazy_memory_allocator
 
 
 class _FakeMusart:

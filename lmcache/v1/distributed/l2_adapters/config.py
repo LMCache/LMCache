@@ -373,6 +373,10 @@ class L2AdapterConfigBase(ABC):
         """
         ...
 
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether this configuration requires L1 to have one memory region."""
+        return False
+
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
         """
         Return the L1 memory tags this adapter can use for its buffers.

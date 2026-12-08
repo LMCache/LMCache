@@ -239,7 +239,6 @@ def test_retrieve_covers_only_the_locked_range(
     client = MagicMock(spec=module.RequestClient)
     client.get_chunk_size.return_value.result.return_value = 16
     client.query_prefetch_status.return_value.result.return_value = cached
-    monkeypatch.setattr(module.zmq, "Context", MagicMock())
     monkeypatch.setattr(
         module.RequestClientFactory, "create", MagicMock(return_value=client)
     )
