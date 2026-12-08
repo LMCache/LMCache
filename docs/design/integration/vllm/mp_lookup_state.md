@@ -13,64 +13,48 @@ server acks, not one scheduler step later.
 | Adapter call | `LookupState` call |
 |---|---|
 | `maybe_submit_lookup_request` | create, `submit()` (sends LOOKUP to every server) |
-| `check_lookup_result` | `on_scheduler_check()`, then `get_result()`; an unresolved empty-range lookup answers `start` |
-| `cleanup_lookup_result` | `close()` and forget the object; an unresolved empty-range lookup is retired instead |
-| `end_session` | `drain()` before END_SESSION; for a retired lookup, END_SESSION is deferred until it has a result |
+| `check_lookup_result` | `on_scheduler_check()`, then `get_result()`; an unresolved empty-range lookup answers 0 |
+| `cleanup_lookup_result` | `close()` and forget the object; an empty-range lookup is retired instead |
+| `end_session` | `drain()` before END_SESSION; for a retired lookup, END_SESSION is deferred until its sent RPCs complete |
 
 `on_scheduler_check()` returns the servers whose RPC passed its deadline; the
-adapter marks them unhealthy. Health events and the per-request dicts
-(`_lookups`, `_retiring_lookups`) are
-touched only on the scheduler thread.
+adapter marks them unhealthy. The scheduler thread updates the
+per-request lookup and end-session state.
 
 ## Empty-range lookups
 
-A lookup whose `[start, end)` holds no chunk has nothing to load: vLLM's
-prefix cache covers every whole chunk (the APC-covered lookup of
-`docs/design/v1/multiprocess/modules/apc_covered_lookup.md` with `c0 == end`),
-or the prompt is shorter than one chunk. With `lmcache.mp.save_unfull_chunk`
-the lookup also covers the prompt's unfull tail, which may be loadable, so
-`[start, end)` is empty only when the prompt ends on a chunk boundary that the
-prefix cache covers. A serving server reports
-`start` for it (the connector never sends `start > end`), so
-`check_lookup_result` returns that at once
-instead of None. Waiting would hold the request back a scheduler step (one
-empty step on an idle engine, a whole forward pass under load) for a reply
-that cannot change what the request loads. A declining server (KV load
-policy, or no registered layout) replies 0; nothing is loaded either way, but
-a check that already returned `c0` let the connector count `[0, c0)` as
-stored, as it does for every served APC-covered lookup.
+A lookup whose `[start, end)` holds no chunk has nothing to load. vLLM's
+prefix cache covers every whole chunk (`c0 == end`) or the prompt is shorter
+than one chunk. With `lmcache.mp.save_unfull_chunk`, the lookup also covers
+the prompt's tail if it could be loaded.
 
-The LOOKUP is still sent: it refreshes the covered prefix's recency, emits the
-lookup events, and records the lookup key that `end_session` uses to touch the
-request's whole range (without it the server logs "Session ... not found" at
-every END_SESSION; a prompt shorter than one chunk records no lookup key
-either way, and the server logs "has no lookup ipc key" instead). Its server prefetch job is removed only by the
-QUERY_PREFETCH_STATUS sent when the server acks the LOOKUP; the connector sends
-no FREE for this range. A `close()` before that ack would suppress the query
-and leave the job behind, which the early answer makes likely: the request is
-admitted, and may finish, before the ack.
+The scheduler adapter returns 0 for an empty-range lookup whose server reply
+is still pending, admitting the request without counting unconfirmed LMCache
+tokens. A completed lookup returns its actual server result. A serving server
+reports `start`, while a server that declines the lookup reports 0. This
+distinction also controls later stores. If the status was pending when the
+request was admitted, the connector considers the APC-covered prefix for
+store, so it may submit more KV than when a confirmed hit has already arrived.
+An empty-range lookup never waits for status, even with blocking status
+enabled for non-empty lookups.
 
-So `cleanup_lookup_result` retires an unresolved empty-range lookup instead of
-closing it. A retired lookup keeps running on its callbacks; it holds no lock,
-and nothing waits for it. Each later `maybe_submit_lookup_request` and
-`end_session` call gives every retired lookup an `on_scheduler_check()`, so a
-failed status query is re-sent and a missed RPC deadline marks the server
-unhealthy, as for any lookup. While it has no result, `maybe_submit_lookup_request`
-sends no new LOOKUP under its request id, because the old status query could
-consume the new lookup's job; the request then reads a miss (0) and computes
-the prompt itself. That happens only when a request is looked up again
-within about one round trip of its early answer: a preemption right after
-admission, or an APC shrink after a failed allocation. A
-retired lookup is dropped once it has a result, or after the MQ timeout
-without one (then closed, as `cleanup_lookup_result` closes other lookups).
+The LOOKUP still runs to touch cache entries, emit lookup events, and record
+the session's lookup key. The status query consumes the server prefetch job.
+The connector sends no FREE for the empty range because it acquired no locks.
 
-`end_session` for a request whose retired lookup has no result yet sends no
-END_SESSION: that lookup's LOOKUP or status query, handled after END_SESSION,
-would recreate the session until the session TTL. The END_SESSION is sent by
-the call that drops the retired lookup. With a local server the lookup
-normally has its result by the time the request finishes: the request runs at
-least one forward pass after admission, far longer than a round trip. The
-deferral matters for a slow or remote server.
+`cleanup_lookup_result` retires empty-range lookups. Later scheduler calls
+advance them until they resolve or exhaust the retirement budget. At expiry
+the adapter closes the lookup before polling it again, stopping retries and
+reply callbacks from sending more RPCs. It still tracks already-sent RPCs,
+including those that have passed their own deadline. It marks an overdue
+server unhealthy and observes transport completion without blocking.
+
+While a retired RPC is pending, the adapter defers END_SESSION and rejects
+another LOOKUP with the same request ID. The server's status query identifies
+its prefetch job by that ID, so reuse before completion could consume a new
+job. When the adapter sends the deferred END_SESSION, it holds the ID until
+that RPC completes too. For a preempted request whose ID is still held, the
+scheduler reads a miss and recomputes the needed tokens.
 
 ## Per-server state machine
 
@@ -169,13 +153,7 @@ The scheduler thread calls everything else.
   unless they are older than the read-lock TTL. A lookup whose result was
   queried is not covered: if the request is aborted before its retrieve or
   FREE_LOOKUP_LOCKS, its locks still expire with the TTL.
-- A request id reused while the old state still has a QUERY_PREFETCH_STATUS
-  in flight can let that query consume the new lookup's job. Connector paths
-  reuse an id only after the old lookup resolved, or, for a retired
-  empty-range lookup, after it has a result or timed out, so this does not
-  occur today.
-- Retired lookups advance only when the scheduler calls
+- Retired lookups advance when the scheduler calls
   `maybe_submit_lookup_request` or `end_session`. On an idle engine a
-  deferred END_SESSION waits for the next such call. With
-  `lmcache.mp.nonblocking_lookup_status` set to False, that check also waits
-  for a retired lookup's status reply in flight, as it does for any lookup.
+  deferred END_SESSION waits for the next such call. An outstanding transport
+  future can keep its request ID reserved beyond the retirement budget.

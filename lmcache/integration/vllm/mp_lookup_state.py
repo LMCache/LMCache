@@ -51,8 +51,8 @@ class _Server:
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
     future: _RpcFuture | None = None
-    """The RPC in flight, set only in LOOKUP_IN_FLIGHT and
-    QUERY_PREFETCH_STATUS_IN_FLIGHT."""
+    """The last in-flight RPC, retained after a deadline so callers can
+    still observe its completion."""
 
     deadline: float = 0.0
     """``time.monotonic()`` deadline of the RPC in flight, counted from when it
@@ -181,6 +181,22 @@ class LookupState:
                 return url
         return None
 
+    def poll_pending_rpcs(self) -> tuple[bool, list[str]]:
+        """Check transport completion after the lookup result is final.
+
+        Returns:
+            Whether any sent RPC is still pending, and the servers whose RPC
+            deadline expired for the first time. A deadline does not cancel
+            the underlying transport future.
+        """
+        with self._lock:
+            expired_urls = self._mark_expired_rpcs(time.monotonic())
+            pending = any(
+                server.future is not None and not server.future.query()
+                for server in self._servers.values()
+            )
+            return pending, expired_urls
+
     def on_lookup_finished(self, url: str, future: MessagingFuture[None]) -> None:
         """Handle a completed LOOKUP by querying that server's prefetch status.
 
@@ -276,10 +292,7 @@ class LookupState:
 
             sent_queries = self._handle_completed_rpcs()
 
-            expired_urls = self._get_expired_servers(time.monotonic())
-            for url in expired_urls:
-                self._servers[url].phase = _Phase.TIMED_OUT
-                self._servers[url].future = None
+            expired_urls = self._mark_expired_rpcs(time.monotonic())
             if expired_urls:
                 self._result = 0
 
@@ -377,7 +390,9 @@ class LookupState:
 
         hit_tokens = {url: server.hit_tokens for url, server in self._servers.items()}
         common_tokens = min(hit_tokens.values())
-        if common_tokens != max(hit_tokens.values()):
+        if self._key.start < self._key.end and common_tokens != max(
+            hit_tokens.values()
+        ):
             # Servers that hit different unfull chunks share only the full
             # chunks below them.
             common_tokens -= common_tokens % self._tokens_per_chunk
@@ -405,16 +420,19 @@ class LookupState:
 
         self._result = common_tokens
 
-    def _get_expired_servers(self, now: float) -> list[str]:
-        """Return the servers whose LOOKUP or QUERY_PREFETCH_STATUS is still
-        unanswered at its deadline; caller holds the lock."""
-        return [
-            url
-            for url, server in self._servers.items()
-            if server.future is not None
-            and not server.future.query()
-            and now >= server.deadline
-        ]
+    def _mark_expired_rpcs(self, now: float) -> list[str]:
+        """Report each unanswered RPC deadline once; caller holds the lock."""
+        expired_urls = []
+        for url, server in self._servers.items():
+            if (
+                server.phase is not _Phase.TIMED_OUT
+                and server.future is not None
+                and not server.future.query()
+                and now >= server.deadline
+            ):
+                server.phase = _Phase.TIMED_OUT
+                expired_urls.append(url)
+        return expired_urls
 
     def _add_query_prefetch_status_callbacks(
         self, sent_queries: list[tuple[str, _QueryPrefetchStatusFuture]]

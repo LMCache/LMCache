@@ -330,6 +330,9 @@ def test_all_covered_request_is_scheduled_in_its_first_poll(
     client.lookup.assert_called_once()
     key = client.lookup.call_args.args[0]
     assert key.start == key.end == 8 * CHUNK_SIZE
+    tracker = connector.request_trackers[request.request_id]
+    assert tracker.num_stored_tokens == 0
+    assert tracker.num_lmcache_hit_tokens == 0
 
     connector.update_state_after_alloc(cast(Any, request), _no_new_blocks(), 0)
     client.free_lookup_locks.assert_not_called()

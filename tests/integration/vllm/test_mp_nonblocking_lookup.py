@@ -578,19 +578,19 @@ def test_servers_hitting_different_unfull_chunks_keep_their_full_chunks(
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "start", "expected"),
-    [(256, 256, 256), (40, 0, 0)],
+    ("num_tokens", "start"),
+    [(256, 256), (40, 0)],
     ids=["engine-covered", "shorter-than-a-chunk"],
 )
 def test_empty_range_lookup_is_answered_before_its_reply(
-    make_adapter: AdapterFactory, num_tokens: int, start: int, expected: int
+    make_adapter: AdapterFactory, num_tokens: int, start: int
 ) -> None:
     """A lookup of no chunks has nothing to wait for: nothing can be loaded."""
     adapter, _ = make_adapter()
     adapter.maybe_submit_lookup_request(
         "r", pack_token_ids(range(num_tokens)), start=start
     )
-    assert adapter.check_lookup_result("r") == expected
+    assert adapter.check_lookup_result("r") == 0
 
 
 def test_non_empty_lookup_still_waits_for_its_reply(
@@ -623,7 +623,7 @@ def test_early_answered_lookup_still_settles_with_the_server(
     """The status query still goes out, and later checks return its reply."""
     adapter, (client,) = make_adapter()
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)), start=256)
-    assert adapter.check_lookup_result("r") == 256
+    assert adapter.check_lookup_result("r") == 0
 
     client.ack.set_result(None)
     assert client.queries == ["r"]
@@ -638,7 +638,7 @@ def test_cleanup_before_the_ack_still_retires_the_server_job(
     """Only the status query removes the server's job for an empty lookup."""
     adapter, (client,) = make_adapter()
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)), start=256)
-    assert adapter.check_lookup_result("r") == 256
+    assert adapter.check_lookup_result("r") == 0
     adapter.cleanup_lookup_result("r")
 
     client.ack.set_result(None)
@@ -674,7 +674,7 @@ def test_no_new_lookup_while_the_previous_one_retires(
 def test_an_unanswered_retiring_lookup_times_out_like_any_lookup(
     make_adapter: AdapterFactory,
 ) -> None:
-    """Its unanswered LOOKUP marks the server unhealthy and frees the request id."""
+    """A timeout marks the server unhealthy while its RPC still owns the ID."""
     adapter, (client,) = make_adapter(timeout=0.05)
     tokens = pack_token_ids(range(256))
     adapter.maybe_submit_lookup_request("r", tokens, start=256)
@@ -685,6 +685,9 @@ def test_an_unanswered_retiring_lookup_times_out_like_any_lookup(
     assert not adapter.maybe_submit_lookup_request("r", tokens)
     assert not adapter.is_healthy
     HEARTBEATS[0].health_event.set()
+    assert not adapter.maybe_submit_lookup_request("r", tokens)
+    client.ack.set_result(None)
+    client.ack = CheckedFuture()
     assert adapter.maybe_submit_lookup_request("r", tokens)
     assert len(client.lookups) == 2
 
@@ -699,7 +702,7 @@ def test_end_session_waits_for_a_retired_lookup(
     """
     adapter, (client,) = make_adapter()
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)), start=256)
-    assert adapter.check_lookup_result("r") == 256
+    assert adapter.check_lookup_result("r") == 0
     adapter.cleanup_lookup_result("r")
 
     adapter.end_session("r")
@@ -731,3 +734,103 @@ def test_a_retired_lookup_re_sends_a_failed_status_query(
     retry.set_result(4)
     client.replies.append(CheckedFuture())
     assert adapter.maybe_submit_lookup_request("r", tokens)
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["pending-result", "rpc-error"])
+def test_expired_retired_lookup_does_not_requery(
+    make_adapter: AdapterFactory, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    """An expired retry must not race with the deferred session end."""
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    adapter, (client,) = make_adapter(timeout=5)
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)), start=256)
+    adapter.cleanup_lookup_result("r")
+    adapter.end_session("r")
+
+    now += 1
+    client.ack.set_result(None)
+    if failed:
+        client.status.set_exception(RuntimeError("status RPC failed"))
+    else:
+        client.status.set_result(None)
+    client.replies.append(CheckedFuture())
+
+    now += 5
+    adapter.end_session("other")
+    assert client.queries == ["r"]
+    assert client.ends == ["r", "other"]
+
+
+@pytest.mark.parametrize("end_requested", [False, True])
+def test_expired_retirement_drains_a_status_rpc_before_reusing_the_id(
+    make_adapter: AdapterFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    end_requested: bool,
+) -> None:
+    """The status deadline is independent of retirement, even after timeout."""
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    adapter, (client,) = make_adapter(timeout=5)
+    tokens = pack_token_ids(range(256))
+    adapter.maybe_submit_lookup_request("r", tokens, start=256)
+    adapter.cleanup_lookup_result("r")
+    if end_requested:
+        adapter.end_session("r")
+
+    now += 4
+    client.ack.set_result(None)
+    now += 2
+    client.ack = CheckedFuture()
+    assert not adapter.maybe_submit_lookup_request("r", tokens)
+    assert adapter.is_healthy
+    assert not client.ends
+
+    now += 4
+    assert not adapter.maybe_submit_lookup_request("r", tokens)
+    assert not adapter.is_healthy
+    HEARTBEATS[0].health_event.set()
+    assert not adapter.maybe_submit_lookup_request("r", tokens)
+
+    client.status.set_result(256)
+    if end_requested:
+        assert not adapter.maybe_submit_lookup_request("r", tokens)
+        assert client.ends == ["r"]
+        client.end_ack.set_result(None)
+    assert adapter.maybe_submit_lookup_request("r", tokens)
+    assert len(client.lookups) == 2
+
+
+def test_empty_lookup_reports_no_unconfirmed_hits_or_status_waits(
+    make_adapter: AdapterFactory,
+) -> None:
+    """An early answer admits the request without claiming a cache hit."""
+
+    class NonblockingStatus(CheckedFuture):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout == 0, "an empty-range lookup waited for status"
+            return super().wait(timeout)
+
+    adapter, (client,) = make_adapter(nonblocking=False)
+    status = NonblockingStatus()
+    client.replies = deque([status])
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)), start=256)
+    client.ack.set_result(None)
+    assert adapter.check_lookup_result("r") == 0
+    status.set_result(256)
+    assert adapter.check_lookup_result("r") == 256
+
+
+def test_empty_lookup_with_mixed_server_results_has_no_tail_to_free(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (served, declined) = make_adapter(count=2)
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)), start=256)
+    served.ack.set_result(None)
+    declined.ack.set_result(None)
+    served.status.set_result(256)
+    declined.status.set_result(0)
+
+    assert adapter.check_lookup_result("r") == 0
+    assert not served.frees
+    assert not declined.frees

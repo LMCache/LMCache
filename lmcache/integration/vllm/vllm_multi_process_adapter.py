@@ -680,6 +680,9 @@ class LMCacheMPSchedulerAdapter:
         # Requests whose END_SESSION waits for their retiring lookup: its
         # LOOKUP or status query would otherwise recreate the session.
         self._deferred_end_sessions: set[str] = set()
+        self._retired_end_sessions_in_flight: dict[
+            str, tuple[MessagingFuture[None], ...]
+        ] = {}
 
         self.model_name = model_name
         self.parallel_strategy = parallel_strategy
@@ -894,7 +897,10 @@ class LMCacheMPSchedulerAdapter:
         # Status queries name only the request id, so a retiring lookup's
         # query could consume this lookup's prefetch job. The caller then
         # reads a miss and computes the prompt itself.
-        if request_id in self._retiring_lookups:
+        if (
+            request_id in self._retiring_lookups
+            or request_id in self._retired_end_sessions_in_flight
+        ):
             return False
 
         lookup_tokens = max(
@@ -922,7 +928,7 @@ class LMCacheMPSchedulerAdapter:
             tp_size=self.tp_size,
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
-            blocking_lookup=not self._nonblocking_lookup_status,
+            blocking_lookup=not self._nonblocking_lookup_status and start < end,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -937,19 +943,17 @@ class LMCacheMPSchedulerAdapter:
         out once that server has acked, and is re-sent while the server
         answers that the prefetch is still running. By default this call does
         not wait for status replies either; setting
-        ``lmcache.mp.nonblocking_lookup_status`` to False makes it wait for the
-        replies in flight. Returns the matched token count once every server
-        has reported, or None while the prefetch is in progress.
+        ``lmcache.mp.nonblocking_lookup_status`` to False makes a non-empty
+        lookup wait for status replies in flight. Returns the matched token
+        count once every server has reported, or None while a non-empty
+        prefetch is in progress.
 
         A lookup whose ``[start, end)`` range holds no chunk (vLLM's prefix
         cache covers every whole chunk, or the prompt is shorter than one;
-        with ``include_unfull_chunk`` the range also holds the unfull tail) is
-        answered before its replies with ``start``, the hit a
-        server reports when it serves the lookup. Nothing is left to load
-        either way, so waiting would only hold the request back a scheduler
-        step. A server that declines the lookup (KV load policy, or no
-        registered layout) reports 0 instead; a check made after that reply
-        returns 0.
+        with ``include_unfull_chunk`` the range also holds the unfull tail) can
+        proceed immediately. Before the server replies, return 0 so the
+        connector does not count an unconfirmed LMCache hit or skip storing
+        those chunks. Once resolved, return the servers' actual result.
 
         A LOOKUP or status RPC that is not answered within ``mq_timeout``
         marks that server unhealthy and makes this return 0 from then on,
@@ -973,8 +977,8 @@ class LMCacheMPSchedulerAdapter:
         for url in lookup.on_scheduler_check():
             self._mark_lookup_timed_out(url)
         result = lookup.get_result()
-        if result is None and lookup.key.start >= lookup.key.end:
-            return lookup.key.start
+        if result is None and lookup.key.start == lookup.key.end:
+            return 0
         return result
 
     def num_blocks_per_chunk(self) -> int:
@@ -989,14 +993,11 @@ class LMCacheMPSchedulerAdapter:
         Clean up lookup state for a finished request to prevent memory leak.
 
         The request's lookup stops sending RPCs, and replies still in flight
-        are ignored. An unresolved empty-range lookup (one that
-        ``check_lookup_result`` may have answered early) is retired instead:
-        it holds no locks, and only its QUERY_PREFETCH_STATUS, sent when the
-        server acks the LOOKUP, removes the server's prefetch job. Later
-        ``maybe_submit_lookup_request`` and ``end_session`` calls advance it
-        like a scheduler check; until it has a result, or the MQ timeout has
-        passed, no new LOOKUP goes out for the request and its END_SESSION
-        is deferred.
+        are ignored. An empty-range lookup is retired so its status query can
+        consume the server's prefetch job. Later scheduler calls advance it
+        until it resolves or reaches its retirement deadline, then wait for
+        sent RPCs to complete without blocking the scheduler. The request ID
+        stays reserved through any deferred END_SESSION.
 
         Args:
             request_id: The ID of the finished request.
@@ -1004,7 +1005,7 @@ class LMCacheMPSchedulerAdapter:
         lookup = self._lookups.pop(request_id, None)
         if lookup is None:
             return
-        if lookup.get_result() is None and lookup.key.start >= lookup.key.end:
+        if lookup.key.start == lookup.key.end:
             self._retiring_lookups[request_id] = (lookup, time.monotonic())
         else:
             lookup.close()
@@ -1137,18 +1138,17 @@ class LMCacheMPSchedulerAdapter:
         this function blocks until its LOOKUP and status RPCs already in
         flight complete, so their handlers cannot recreate the session after
         END_SESSION. If the request's lookup was retired unanswered (see
-        ``cleanup_lookup_result``), END_SESSION is sent once that lookup has
-        a result instead, without blocking.
+        ``cleanup_lookup_result``), END_SESSION waits for its sent RPCs to
+        complete, without blocking.
 
         Args:
             request_id: The ID of the finished request.
         """
-        if not self.is_healthy:
-            return
-
         self._advance_retiring_lookups()
         if request_id in self._retiring_lookups:
             self._deferred_end_sessions.add(request_id)
+            return
+        if not self.is_healthy or request_id in self._retired_end_sessions_in_flight:
             return
 
         lookup = self._lookups.get(request_id)
@@ -1377,23 +1377,35 @@ class LMCacheMPSchedulerAdapter:
         self._health_events[url].clear()
 
     def _advance_retiring_lookups(self) -> None:
-        """Run a scheduler check on each retired lookup, forget those that
-        have a result or ran out of time, and send their deferred END_SESSION.
-        """
+        """Stop expired retries, then drain sent RPCs before freeing an ID."""
         deadline = time.monotonic() - self._mq_timeout
         for request_id, (lookup, retired_at) in list(self._retiring_lookups.items()):
-            for url in lookup.on_scheduler_check():
-                self._mark_lookup_timed_out(url)
-            if lookup.get_result() is None:
-                if retired_at >= deadline:
-                    continue
+            if retired_at <= deadline:
                 lookup.close()
+            else:
+                for url in lookup.on_scheduler_check():
+                    self._mark_lookup_timed_out(url)
+            if lookup.get_result() is None:
+                continue
+
+            pending, timed_out_urls = lookup.poll_pending_rpcs()
+            for url in timed_out_urls:
+                self._mark_lookup_timed_out(url)
+            if pending:
+                continue
+
             del self._retiring_lookups[request_id]
             if request_id in self._deferred_end_sessions:
-                self._deferred_end_sessions.discard(request_id)
+                self._deferred_end_sessions.remove(request_id)
                 if self.is_healthy:
-                    for url in self._server_urls:
+                    self._retired_end_sessions_in_flight[request_id] = tuple(
                         self.req_clients[url].end_session(request_id)
+                        for url in self._server_urls
+                    )
+
+        for request_id, futures in list(self._retired_end_sessions_in_flight.items()):
+            if all(future.query() for future in futures):
+                del self._retired_end_sessions_in_flight[request_id]
 
 
 class LMCacheMPWorkerAdapter:
