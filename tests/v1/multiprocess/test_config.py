@@ -22,6 +22,7 @@ from lmcache.v1.multiprocess.config import (
     HttpCacheEventSinkConfig,
     KafkaCacheEventSinkConfig,
     MPServerConfig,
+    P2PConfig,
     add_coordinator_args,
     add_mp_server_args,
     parse_args_to_coordinator_config,
@@ -440,3 +441,11 @@ def test_kv_load_policy_default_and_flag():
         _parse_mp(["--kv-load-policy", "my_pkg.policies:Custom"]).kv_load_policy
         == "my_pkg.policies:Custom"
     )
+
+
+def test_gdr_is_refused_with_the_sync_grpc_server():
+    """A pending GDR retrieve would block a sync gRPC worker thread."""
+    gdr = P2PConfig(load_mode="gdr")
+    with pytest.raises(ValueError, match="sync"):
+        MPServerConfig(grpc_server_mode="sync", p2p_config=gdr)
+    assert MPServerConfig(grpc_server_mode="aio", p2p_config=gdr).p2p_config is gdr

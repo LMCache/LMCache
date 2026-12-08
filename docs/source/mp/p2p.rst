@@ -92,6 +92,10 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
+   * - ``--p2p-load-mode MODE``
+     - ``l1`` (default) copies a peer's KV into the local L1 at lookup;
+       ``gdr`` reads it straight into GPU memory at retrieve. See
+       :ref:`p2p-gpu-direct-borrowing`.
    * - ``--enable-p2p-write``
      - Also store objects into peers' memory once the local L1 fills up, and
        drop the local copy. Off by default. See :doc:`p2p_deployment`.
@@ -114,6 +118,43 @@ heartbeat interval doubles as the peer-discovery poll interval. See
    alignment lets the transfer channel issue bigger, better-aligned RDMA reads
    and noticeably improves transfer performance. The default (4 KB) is fine for
    non-P2P deployments.
+
+.. _p2p-gpu-direct-borrowing:
+
+GPU-direct borrowing
+--------------------
+
+With ``--p2p-load-mode gdr`` a server borrows a peer's KV instead of copying
+it. The lookup leaves the bytes on the owner, which keeps its read lock; at
+retrieve the borrower reads them over the transfer channel straight into a
+GPU staging buffer and scatters them into the KV cache. Nothing is staged in
+the borrower's DRAM L1.
+
+.. code-block:: text
+
+   l1  (default):  lookup:   owner DRAM --RDMA--> local L1
+                   retrieve: local L1 --PCIe--> GPU
+   gdr:            lookup:   owner locks the KV; the borrower indexes it
+                   retrieve: owner DRAM --RDMA--> GPU
+
+Use it when the borrower's L1 is small compared to what it reads from peers,
+or to save the copy through host memory. Requirements and limits:
+
+* ``--p2p-transfer-engine nixl`` and a network where GPUDirect RDMA works
+  (the NIC must be able to write into GPU memory).
+* ``--enable-p2p-write`` is refused: a borrowing server does not store into
+  peers.
+* ``--grpc-server-mode sync`` is refused: each retrieve waiting for its peer
+  reads would hold one of its worker threads. The default server is fine.
+* ``--l1-read-ttl-seconds`` must be more than 1 s above
+  ``--p2p-load-timeout``; the server refuses to start otherwise.
+* Every server must use the same ``--l1-read-ttl-seconds``. Nothing checks
+  this: the borrower trusts its own TTL for how long a borrowed chunk stays
+  valid, so a peer with a shorter TTL could reuse the bytes too early.
+* When an engine connects, the borrower allocates a GPU staging buffer for
+  its KV cache and registers it with the transfer channel: at least 512 MiB,
+  more when two batches of chunks need more. If that fails, the engine's
+  registration is refused.
 
 Transfer engine backends
 ------------------------

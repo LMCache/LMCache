@@ -4,7 +4,8 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from unittest.mock import MagicMock
+from typing import Literal
+from unittest.mock import MagicMock, patch
 
 # Third Party
 import httpx
@@ -27,6 +28,9 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
+    GdrPeerL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
@@ -39,6 +43,9 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
 )
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
+_READ_TTL = 300
+# Runtime id of the local DRAM L1, the L1 peers are served from.
+_L1_ID = 4
 
 
 def _result(rows: list[Bitmap]) -> PrefetchResult:
@@ -85,6 +92,11 @@ def test_transfer_channel_address_validity():
 def _make_controller() -> tuple[P2PController, MagicMock]:
     """Build a P2P-disabled controller (no thread / transfer channel)."""
     ctx = MagicMock()
+    # The local DRAM L1's read-lock TTL bounds a borrowing peer adapter's leases.
+    ctx.storage_manager.get_l1_manager_by_tags.return_value.config.read_ttl_seconds = (
+        _READ_TTL
+    )
+    ctx.storage_manager.get_l1_manager_by_tags.return_value.l1_manager_id = _L1_ID
     controller = P2PController(
         ctx,
         P2PConfig(),
@@ -282,7 +294,9 @@ def test_query_lookup_results_builds_addresses_for_sparse_hits():
     ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[2]], [obj0, obj2])
 
     addresses = controller.p2p_query_lookup_results(task_id)
-    ctx.storage_manager.unsafe_read.assert_called_once_with([keys[0], keys[2]])
+    ctx.storage_manager.unsafe_read.assert_called_once_with(
+        [keys[0], keys[2]], l1_owners=dict.fromkeys([keys[0], keys[2]], _L1_ID)
+    )
     assert addresses == [
         TransferChannelAddress(offset=100, size=10),
         TransferChannelAddress(offset=-1, size=0),
@@ -315,7 +329,9 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
     ctx.storage_manager.unsafe_read.return_value = ([keys[2], keys[1]], [obj2, obj1])
 
     addresses = controller.p2p_query_lookup_results(task_id)
-    ctx.storage_manager.unsafe_read.assert_called_once_with([keys[2], keys[1]])
+    ctx.storage_manager.unsafe_read.assert_called_once_with(
+        [keys[2], keys[1]], l1_owners=dict.fromkeys([keys[2], keys[1]], _L1_ID)
+    )
     assert addresses == [
         TransferChannelAddress(offset=-1, size=0),
         TransferChannelAddress(offset=100, size=10),
@@ -371,7 +387,9 @@ def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
     ctx.storage_manager.unsafe_read.return_value = (found, objs)
 
     addresses = controller.p2p_query_lookup_results(task_id)
-    ctx.storage_manager.unsafe_read.assert_called_once_with(found)
+    ctx.storage_manager.unsafe_read.assert_called_once_with(
+        found, l1_owners=dict.fromkeys(found, _L1_ID)
+    )
     assert addresses == [
         TransferChannelAddress(offset=-1, size=0),
         TransferChannelAddress(offset=100, size=1),
@@ -494,11 +512,13 @@ def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_unlock_objects_calls_finish_read_prefetched():
-    """p2p_unlock_objects forwards the keys to finish_read_prefetched."""
+    """p2p_unlock_objects releases the keys in the local DRAM L1 by id."""
     controller, ctx = _make_controller()
     keys = [_make_key(0), _make_key(1)]
     controller.p2p_unlock_objects(keys)
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(keys)
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        keys, l1_owners=dict.fromkeys(keys, _L1_ID)
+    )
 
 
 def test_unlock_objects_empty_is_noop():
@@ -622,18 +642,30 @@ def _peer(
     )
 
 
-def test_reconcile_adds_new_peer() -> None:
-    """A newly discovered peer gets one P2P L2 adapter with the right urls."""
+@pytest.mark.parametrize(
+    "load_mode, config_type",
+    [("l1", P2PL2AdapterConfig), ("gdr", GdrPeerL2AdapterConfig)],
+)
+def test_reconcile_adds_new_peer(
+    load_mode: Literal["l1", "gdr"], config_type: type
+) -> None:
+    """A newly discovered peer gets one adapter of the load mode's type, with
+    the right urls, deadlines and read TTL."""
     controller, ctx = _make_controller()
+    controller._p2p_config = P2PConfig(
+        advertise_url="me:1", load_mode=load_mode, lookup_timeout=7.0, load_timeout=3.0
+    )
     ctx.storage_manager.add_l2_adapter.return_value = 7
 
     controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
 
     ctx.storage_manager.add_l2_adapter.assert_called_once()
-    config = ctx.storage_manager.add_l2_adapter.call_args.args[0]
-    assert isinstance(config, P2PL2AdapterConfig)
+    config: P2PL2AdapterConfig = ctx.storage_manager.add_l2_adapter.call_args.args[0]
+    assert type(config) is config_type
     assert config.peer_mq_server_url == "grpc://10.0.0.2:5555"
     assert config.peer_transfer_channel_server_url == "tc-host:9"
+    assert config.read_ttl_s == _READ_TTL
+    assert (config.lookup_timeout_s, config.load_timeout_s) == (7.0, 3.0)
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 
@@ -677,6 +709,14 @@ def test_p2p_config_rejects_invalid_write_settings(
 ):
     with pytest.raises(ValueError):
         P2PConfig(store_timeout=store_timeout, write_l1_usage_threshold=threshold)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"enable_write": True}, {"transfer_engine": "mooncake_te"}]
+)
+def test_gdr_load_mode_rejects_writes_and_other_engines(kwargs: dict) -> None:
+    with pytest.raises(ValueError, match="gdr"):
+        P2PConfig(load_mode="gdr", **kwargs)
 
 
 def test_reconcile_no_op_when_peer_unchanged():
@@ -746,6 +786,23 @@ def test_reconcile_retries_a_removal_the_storage_manager_refused():
     assert ctx.storage_manager.delete_l2_adapter.call_count == 3
     assert ctx.storage_manager.add_l2_adapter.call_count == 2
     assert controller.report_status()["p2p_peers"] == ["peerA"]
+
+
+def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
+    """A lease must leave time for one read: the controller closes the
+    transfer channel it opened and raises."""
+    ctx = MagicMock()
+    l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    l1_manager.config.read_ttl_seconds = 10.0
+    config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
+    with (
+        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
+        pytest.raises(ValueError, match="l1-read-ttl-seconds"),
+    ):
+        P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
+    init.assert_called_once()
+    delete.assert_called_once()
 
 
 def test_reconcile_readds_on_url_change():

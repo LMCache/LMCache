@@ -269,10 +269,9 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
             operation([key(1)], l1_owners={})
     assert store.l1_managers() == list(managers)
     # The owner id on an object leads to its L1's memory tags.
-    for manager in managers:
-        assert store.get_l1_memory_tags(manager.l1_manager_id) == DRAM_LOCAL
-    with pytest.raises(LookupError):
-        store.get_l1_memory_tags(2**62)
+    assert store.l1_memory_tags() == {
+        manager.l1_manager_id: DRAM_LOCAL for manager in managers
+    }
     # Two DRAM L1s are ambiguous for a tag lookup; no L1 is CXL.
     with pytest.raises(ValueError, match="found 2"):
         store.get_l1_manager_by_tags(DRAM_LOCAL)
