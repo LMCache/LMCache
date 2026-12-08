@@ -3,8 +3,9 @@
 
 # Standard
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
+import importlib.util
 import threading
 
 # Third Party
@@ -12,8 +13,9 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.memory_management import TensorMemoryObj
-from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer_mod
 from lmcache.v1.multiprocess.object_group_transfer import (
     DeferredBlockIds,
@@ -32,12 +34,9 @@ from lmcache.v1.multiprocess.request_handler import (
     get_request_handler_options,
     request_handler,
 )
-from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
-    client_affinity_key,
-)
+from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
-from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -48,9 +47,13 @@ class _StubStream:
         self.name = name
         self.ptr = id(self)
         self.sync_count = 0
+        self.waited_on: list[Any] = []
 
     def synchronize(self) -> None:
         self.sync_count += 1
+
+    def wait_stream(self, other: Any) -> None:
+        self.waited_on.append(other)
 
 
 class _DualStreamCPUContext(CPUCacheContext):
@@ -381,47 +384,136 @@ def test_lmcache_driven_transfer_store_and_retrieve_use_distinct_lanes() -> None
     assert ret_opts.affinity_lane == "retrieve"
 
 
-def test_client_affinity_key_separates_lanes_for_same_client() -> None:
-    """Same client ID produces distinct affinity keys across distinct lanes."""
-    ctx = SimpleNamespace(
-        invocation_metadata=lambda: [(CLIENT_ID_METADATA_KEY, "worker-0")],
-        peer=lambda: "ipv4:127.0.0.1:50000",
+_GRPC_MODES: list[Literal["sync", "aio", "native"]] = ["sync", "aio"]
+if importlib.util.find_spec("pygrpc_native") is not None:
+    _GRPC_MODES.append("native")
+
+
+class _DualLaneTestModule:
+    """Minimal server module exposing default-lane and retrieve-lane RPCs."""
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        self._barrier = barrier
+        self.retrieve_gate: threading.Event | None = None
+        self.retrieve_entered = threading.Event()
+
+    @property
+    def context(self) -> Any:
+        return None
+
+    def report_status(self) -> dict[str, Any]:
+        return {}
+
+    def close(self) -> None:
+        if self.retrieve_gate is not None:
+            self.retrieve_gate.set()
+
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
+    def noop(self) -> str:
+        self._barrier.wait()
+        return threading.current_thread().name
+
+    @request_handler(
+        HandlerType.BLOCKING,
+        requires_client_affinity=True,
+        affinity_lane="retrieve",
     )
-    default_key = client_affinity_key(ctx)
-    store_key = client_affinity_key(ctx, lane=None)
-    retrieve_key = client_affinity_key(ctx, lane="retrieve")
+    def list_worker_sets(self) -> list[str]:
+        if self.retrieve_gate is not None:
+            self.retrieve_entered.set()
+            assert self.retrieve_gate.wait(timeout=5.0)
+        else:
+            self._barrier.wait()
+        return [threading.current_thread().name]
 
-    assert default_key == store_key
-    assert retrieve_key != default_key
-    assert retrieve_key == client_affinity_key(ctx, lane="retrieve")
 
-
-def test_affinity_pool_runs_store_and_retrieve_lanes_concurrently() -> None:
-    """With >=2 workers, store and retrieve for the same client run in parallel
-    while same-lane calls remain strictly FIFO serialized."""
-    ctx = SimpleNamespace(
-        invocation_metadata=lambda: [(CLIENT_ID_METADATA_KEY, "worker-0")],
-        peer=lambda: "ipv4:127.0.0.1:50000",
+@pytest.mark.parametrize("grpc_mode", _GRPC_MODES)
+def test_grpc_server_isolates_lanes_with_single_gpu_worker(
+    grpc_mode: Literal["sync", "aio", "native"],
+) -> None:
+    """Even with default max_gpu_workers=1, default and retrieve lanes get
+    independent pools and run concurrently for the same client."""
+    barrier = threading.Barrier(2, timeout=3.0)
+    module = _DualLaneTestModule(barrier)
+    config = MPServerConfig(
+        transport="grpc",
+        host="127.0.0.1",
+        port=0,
+        max_cpu_workers=1,
+        max_gpu_workers=1,
+        grpc_server_workers=4,
+        grpc_server_mode=grpc_mode,
     )
-    store_key = client_affinity_key(ctx, lane=None)
-    ret_key = client_affinity_key(ctx, lane="retrieve")
-
-    pool = AffinityThreadPool(max_workers=2, thread_name_prefix="dual-lane")
+    server: Any = create_request_server([module], config)
+    url = f"grpc://127.0.0.1:{server.bound_port}"
+    server.start()
+    client = RequestClientFactory.create(url)
     try:
-        barrier = threading.Barrier(2, timeout=3.0)
-
-        def run_both() -> str:
-            barrier.wait()
-            return threading.current_thread().name
-
-        f_store = pool.submit(run_both, affinity_key=store_key)
-        f_ret = pool.submit(run_both, affinity_key=ret_key)
+        f_store = client.noop()
+        f_ret = client.list_worker_sets()
 
         t_store = f_store.result(timeout=5.0)
-        t_ret = f_ret.result(timeout=5.0)
+        (t_ret,) = f_ret.result(timeout=5.0)
         assert t_store != t_ret
+        assert "retrieve" not in t_store
+        assert "retrieve" in t_ret
     finally:
-        pool.shutdown()
+        client.close()
+        server.close(wait=True)
+
+
+@pytest.mark.parametrize("grpc_mode", _GRPC_MODES)
+def test_grpc_server_tp_clients_do_not_collide_across_lanes(
+    grpc_mode: Literal["sync", "aio", "native"],
+) -> None:
+    """With max_gpu_workers=2 and 2 clients (TP=2), both clients run default
+    and retrieve lanes concurrently without wrapping onto shared threads,
+    while same-client calls within the retrieve lane remain serialized."""
+    barrier = threading.Barrier(4, timeout=3.0)
+    module = _DualLaneTestModule(barrier)
+    config = MPServerConfig(
+        transport="grpc",
+        host="127.0.0.1",
+        port=0,
+        max_cpu_workers=1,
+        max_gpu_workers=2,
+        grpc_server_workers=8,
+        grpc_server_mode=grpc_mode,
+    )
+    server: Any = create_request_server([module], config)
+    url = f"grpc://127.0.0.1:{server.bound_port}"
+    server.start()
+    client_a = RequestClientFactory.create(url)
+    client_b = RequestClientFactory.create(url)
+    try:
+        # All 4 calls (2 clients x 2 lanes) must overlap simultaneously.
+        fa_store = client_a.noop()
+        fb_store = client_b.noop()
+        fa_ret = client_a.list_worker_sets()
+        fb_ret = client_b.list_worker_sets()
+
+        ta_store = fa_store.result(timeout=5.0)
+        tb_store = fb_store.result(timeout=5.0)
+        (ta_ret,) = fa_ret.result(timeout=5.0)
+        (tb_ret,) = fb_ret.result(timeout=5.0)
+
+        assert len({ta_store, tb_store, ta_ret, tb_ret}) == 4
+
+        # Same-client calls on the retrieve lane stay serialized on one thread.
+        module.retrieve_gate = threading.Event()
+        first = client_a.list_worker_sets()
+        assert module.retrieve_entered.wait(timeout=5.0)
+        second = client_a.list_worker_sets()
+        assert not second.wait(timeout=0.15)
+        module.retrieve_gate.set()
+        assert first.result(timeout=5.0) == [ta_ret]
+        assert second.result(timeout=5.0) == [ta_ret]
+    finally:
+        if module.retrieve_gate is not None:
+            module.retrieve_gate.set()
+        client_a.close()
+        client_b.close()
+        server.close(wait=True)
 
 
 # ----------------------------------------------------------------------
@@ -578,3 +670,45 @@ def test_retrieve_routes_events_and_callbacks_to_retrieve_stream(
         (ret_cupy, "release_imported_event"),
         (ret_cupy, "finish_read_by_owner"),
     ]
+
+
+def test_nvme_dma_context_orders_cross_stream_steps() -> None:
+    """NvmeDmaContext inserts wait_stream handoffs when D2H and H2D alternate
+    across separate store and retrieve streams."""
+    # First Party
+    from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
+    from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
+        NvmeDmaContext,
+    )
+
+    store_stream = _StubStream("store-stream")
+    ret_stream = _StubStream("retrieve-stream")
+    ctx = SimpleNamespace(
+        stream=store_stream,
+        retrieve_stream=ret_stream,
+        has_separate_retrieve_stream=True,
+    )
+    engine = SimpleNamespace(stage=lambda *a, **k: None)
+    nvme_ctx = NvmeDmaContext(
+        engine,  # type: ignore[arg-type]
+        ctx,  # type: ignore[arg-type]
+    )
+
+    def _step(direction: Any) -> StepTransfer:
+        return StepTransfer(
+            memory_objs=[],
+            block_ids=[],
+            staging_regions=lambda _s: [],
+            launch_kernels=lambda _s, _b: None,
+            direction=direction,
+        )
+
+    nvme_ctx.run_step(_step(lmcache_native.TransferDirection.D2H))
+    assert store_stream.waited_on == []
+    assert ret_stream.waited_on == []
+
+    nvme_ctx.run_step(_step(lmcache_native.TransferDirection.H2D))
+    assert ret_stream.waited_on == [store_stream]
+
+    nvme_ctx.run_step(_step(lmcache_native.TransferDirection.D2H))
+    assert store_stream.waited_on == [ret_stream]

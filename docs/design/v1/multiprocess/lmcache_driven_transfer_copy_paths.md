@@ -394,6 +394,38 @@ Packed layouts above the floor still take the 2-D path; the copy engine
 moves strided 2-D rows more slowly than 1-D entries of the same size
 (42.5 vs 50.6 GB/s at 131 KB rows), so they can lose to the kernel path.
 
+## Separate store and retrieve streams
+
+To overlap concurrent D2H `store` and H2D `retrieve` work on full-duplex PCIe
+hardware without head-of-line blocking, `GPUCacheContext` allocates a second
+non-blocking `_OwnedCUDAStream` (`retrieve_stream` / `retrieve_cupy_stream`)
+and advertises `has_separate_retrieve_stream = True`. Non-CUDA cache contexts
+inherit `has_separate_retrieve_stream = False` and fall back to a single stream
+with no extra allocation.
+
+When `has_separate_retrieve_stream` is `True`, all resources touched by a
+concurrent retrieve are isolated or synchronized per direction:
+
+- **Stream and callbacks:** `LMCacheDrivenTransferModule.retrieve` runs under
+  `retrieve_stream` and binds its producer-event wait, completion-event record,
+  observability markers, `release_imported_event`, and `finish_read_by_owner`
+  callbacks to `retrieve_stream` / `retrieve_cupy_stream`. `GPUCacheContext.close()`
+  synchronizes both streams before tearing down IPC resources.
+- **Block-ID staging:** `BaseCacheContext.stage_block_ids(..., for_retrieve=True)`
+  writes into a lazily allocated `_retrieve_block_ids_buffer`, isolated from
+  store's `_block_ids_buffer`.
+- **GPU DMA staging:** `GpuDmaContext` allocates no extra VRAM on the direct
+  copy path. On staged H2D paths (native plan, staged loop, unfull chunk), it
+  lazily allocates a dedicated `SlotStaging` buffer for retrieve so store and
+  retrieve kernels never share staging slots.
+- **NVMe GDS slots:** `NvmeDmaContext` shares one registered GDS `SlotStaging`
+  across directions; `_io_lock` and cross-stream `wait_stream(_last_stream)`
+  handoffs serialize slot reuse when D2H and H2D alternate.
+- **Server dispatch:** `retrieve` runs on `affinity_lane="retrieve"` (see
+  [Affinity lanes](transport/request_transport.md#affinity-lanes)), allowing
+  CPU batch-table preparation in `execute_direct_copy_transfer` to overlap with
+  concurrent stores.
+
 ## Testing
 
 - `tests/v1/platform/devices/cuda/test_direct_copy_transfer_gpu.py`: bit-exact

@@ -122,6 +122,23 @@ which need not be the order the client sent them. A handler needing a specific
 execution order should get it from an explicit request/response dependency,
 not from "ordered RPC" machinery.
 
+### Affinity lanes
+
+`@request_handler(..., requires_client_affinity=True, affinity_lane="<name>")`
+places handlers with disjoint device buffers in an independent per-lane
+`AffinityThreadPool` sized to `max_gpu_workers` (owned by
+`GrpcMultiprocessServerBase`). The default lane (`affinity_lane=None`) keeps
+the primary pool (`grpc-affinity`); each named lane gets its own pool
+(`grpc-affinity-<name>`) keyed by the same pure client ID.
+
+`LMCacheDrivenTransferModule.retrieve` uses `affinity_lane="retrieve"` while
+`store` and other affinity handlers stay on the default lane. Because each lane
+has its own `max_gpu_workers`-sized pool, concurrent `store` (D2H) and
+`retrieve` (H2D) calls from the same client overlap even at the default
+`max_gpu_workers=1`, and `TP=N` deployments sized with `max_gpu_workers=N`
+never wrap distinct ranks onto a shared thread across lanes. Within a lane, a
+client's calls remain mutually exclusive.
+
 ## Transport implementations
 
 `RequestClientFactory` selects an implementation by endpoint scheme:

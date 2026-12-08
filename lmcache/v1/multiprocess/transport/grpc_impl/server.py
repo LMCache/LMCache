@@ -37,14 +37,14 @@ class _GeneratedServicer:
         binding: ServiceBinding,
         handlers: dict[str, GrpcRequestHandler],
         normal_slots: threading.BoundedSemaphore,
-        affinity_pool: AffinityThreadPool,
+        affinity_pool_for_lane: Callable[[str | None], AffinityThreadPool],
         affinity_submit_lock: threading.Lock,
         serialized_handler_lock: threading.Lock,
     ) -> None:
         self._binding = binding
         self._handlers = handlers
         self._normal_slots = normal_slots
-        self._affinity_pool = affinity_pool
+        self._affinity_pool_for_lane = affinity_pool_for_lane
         self._affinity_submit_lock = affinity_submit_lock
         self._serialized_handler_lock = serialized_handler_lock
 
@@ -115,11 +115,10 @@ class _GeneratedServicer:
             elif registered.handler_type is HandlerType.BLOCKING and (
                 registered.requires_client_affinity
             ):
-                affinity_key = client_affinity_key(
-                    context, lane=registered.affinity_lane
-                )
+                affinity_key = client_affinity_key(context)
+                affinity_pool = self._affinity_pool_for_lane(registered.affinity_lane)
                 with self._affinity_submit_lock:
-                    future = self._affinity_pool.submit(
+                    future = affinity_pool.submit(
                         registered.handler,
                         *payloads,
                         affinity_key=affinity_key,
@@ -202,7 +201,7 @@ class GrpcMultiprocessServer(GrpcMultiprocessServerBase):
             binding,
             handlers,
             self._normal_slots,
-            self._affinity_pool,
+            self._affinity_pool_for_lane,
             self._affinity_submit_lock,
             self._serialized_handler_lock,
         )
