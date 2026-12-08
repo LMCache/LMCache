@@ -17,6 +17,13 @@ from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.request_tags import CHUNK_SIZE_TAG as CHUNK_SIZE_TAG
+from lmcache.v1.common.request_tags import (
+    extract_request_tags,
+)
+from lmcache.v1.common.request_tags import (
+    validate_identity_tags as validate_identity_tags,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -27,9 +34,6 @@ logger = init_logger(__name__)
 
 _OBJECT_KEY_HASH_ATTR = "_hash_value"
 """Instance attribute holding an ``ObjectKey``'s hash once computed."""
-
-CHUNK_SIZE_TAG = "chunk_size"
-"""Identity tag containing an object's effective full chunk size."""
 
 FetchingPolicy = Literal["prefix", "full", "whole_chunk"]
 """Which found objects a prefetch loads and reports.
@@ -192,13 +196,6 @@ class MemoryTags:
     """Where the bytes reside relative to this host."""
 
 
-def validate_identity_tags(tags: Mapping[str, str]) -> None:
-    """Validate identity tag names and values."""
-    for name, value in tags.items():
-        if not isinstance(name, str) or not name or not isinstance(value, str):
-            raise ValueError("tags require non-empty string names and string values")
-
-
 def get_request_tags(
     request_configs: Mapping[str, object] | None,
 ) -> Mapping[str, str]:
@@ -215,20 +212,7 @@ def get_request_tags(
         ValueError: A matching tag name is empty, reserved for internal use,
             or its value is not a string.
     """
-    tags: dict[str, str] = {}
-    for name, value in (request_configs or {}).items():
-        if not name.startswith("lmcache.tag."):
-            continue
-        if not isinstance(value, str):
-            raise ValueError("tags require non-empty string names and string values")
-        tag_name = name.removeprefix("lmcache.tag.")
-        if tag_name == CHUNK_SIZE_TAG:
-            raise ValueError(
-                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
-            )
-        tags[tag_name] = value
-    validate_identity_tags(tags)
-    return freeze_dict(tags, sort_keys=True)
+    return freeze_dict(extract_request_tags(request_configs), sort_keys=True)
 
 
 def _get_object_identity_tags(

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 import math
 import sys
@@ -95,6 +96,7 @@ from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.custom_types import RequestSnapshotEntry
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
+from lmcache.v1.common.request_tags import extract_request_tags
 from lmcache.v1.common.utils import CacheRemoveEvent
 
 try:
@@ -153,6 +155,16 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 _REVISION_TAG_KEY = "lmcache.tag.revision"
 _MAX_LCM_EXPANSION_FACTOR = 4
 _USE_VMM_API_KEY = "lmcache.mp.use_vmm_api"
+
+
+_PrefixKey = tuple[int, BlockHash, str, tuple[tuple[str, str], ...]]
+
+
+@dataclass
+class _PrefixRestore:
+    key: _PrefixKey
+    owner: str
+    deadline: float
 
 
 def _worker_extra_config(vllm_config: "VllmConfig") -> dict[str, Any]:
@@ -637,6 +649,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     _num_hash_lookahead_tokens: int = 0
     # Draft tokens per step; 0 when speculative decoding is off.
     _num_speculative_tokens: int = 0
+    _shared_prefix_wait_s: float = 0.0
 
     def __init__(
         self,
@@ -754,6 +767,25 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "lmcache.mp.eager_prefetch", False
             )
         )
+
+        wait_ms = vllm_config.kv_transfer_config.get_from_extra_config(
+            "lmcache.mp.shared_prefix_wait_ms", 0
+        )
+        if type(wait_ms) is not int or wait_ms < 0:
+            raise ValueError(
+                "lmcache.mp.shared_prefix_wait_ms must be a nonnegative int"
+            )
+        self._prefix_hash_tokens = getattr(kv_cache_config, "hash_block_size", None)
+        if (
+            wait_ms
+            and role == KVConnectorRole.SCHEDULER
+            and not self._eager_prefetch
+            and vllm_config.cache_config.enable_prefix_caching
+            and self._prefix_hash_tokens
+        ):
+            self._shared_prefix_wait_s = wait_ms / 1000
+            self._prefix_restores: dict[_PrefixKey, _PrefixRestore] = {}
+            self._request_restores: dict[str, _PrefixRestore] = {}
         self._request_snapshot_enabled: bool = (
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "lmcache.mp.request_snapshot", False
@@ -1490,6 +1522,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "the prompt will be recomputed locally.",
                 request.request_id,
             )
+            if self._shared_prefix_wait_s:
+                self._forget_prefix_restore(request.request_id)
             self.scheduler_adapter.cleanup_lookup_result(request.request_id)
             tracker.allocated_block_ids.clear()
             tracker.num_stored_tokens = 0
@@ -1498,6 +1532,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tracker.apc_covered_tokens = 0
             tracker.state = LMCacheMPRequestState.BYPASS_LMCACHE
             return 0, False
+
+        if self._shared_prefix_wait_s and self._wait_before_lookup(
+            request, tracker, num_computed_tokens
+        ):
+            return None, False
 
         # APC-covered lookup start (0 = none; stays 0 after a shrink):
         # the vLLM hit floored to every group's paged-chunk boundary and the
@@ -1540,6 +1579,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             time.monotonic() - tracker.lookup_started_at
         )
         tracker.lookup_started_at = None
+
+        if self._shared_prefix_wait_s:
+            flight = self._request_restores.get(request.request_id)
+            if flight is not None and (
+                ret < flight.key[0] or ret <= num_computed_tokens
+            ):
+                self._forget_prefix_restore(request.request_id)
 
         # Save the vLLM hit count even when LMCache misses. It is rounded
         # down to a boundary aligned for every engine group (a full-prompt
@@ -1714,6 +1760,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         condition = num_external_tokens > 0 and tracker.needs_retrieve()
+        if self._shared_prefix_wait_s:
+            flight = self._request_restores.get(request.request_id)
+            if not condition:
+                self._forget_prefix_restore(request.request_id)
+            elif (
+                flight is not None
+                and flight.owner == request.request_id
+                and tracker.num_lmcache_hit_tokens >= flight.key[0]
+            ):
+                # Concurrent lookups may resolve out of order. The first full
+                # restore with GPU blocks is the one later requests can wait on.
+                self._prefix_restores.setdefault(flight.key, flight)
         if tracker.state == LMCacheMPRequestState.PREFETCHING:
             # If need to retrieve, change to WAITING_FOR_LOAD
             # Otherwise, change to READY
@@ -2253,6 +2311,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # will only do the remove if the tracker is not in the "fresh"
             # state, i.e., PREFETCHING
             if tracker.state != LMCacheMPRequestState.PREFETCHING:
+                if self._shared_prefix_wait_s:
+                    self._forget_prefix_restore(request_id)
                 self.request_trackers.pop(request_id)
                 if self.lazy_offload:
                     # The recreated tracker restarts at token zero, so its
@@ -2296,12 +2356,67 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         configs[_REVISION_TAG_KEY] = revision_tag
         tracker.request_configs = configs
 
+    def _wait_before_lookup(
+        self, request: "Request", tracker: LMCacheMPRequestTracker, computed: int
+    ) -> bool:
+        if (
+            request.resumable
+            or request.status != RequestStatus.WAITING
+            or tracker.lookup_started_at is not None
+            or tracker.need_full_lookup
+            or tracker.num_lmcache_hit_tokens
+        ):
+            return False
+        rid = request.request_id
+        flight = self._request_restores.get(rid)
+        if flight is None:
+            chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+            end = (request.num_prompt_tokens - 1) // chunk * chunk
+            stride = self._prefix_hash_tokens
+            if (
+                not stride
+                or end <= computed
+                or end % stride
+                or end // stride > len(request.block_hashes)
+            ):
+                return False
+            key = (
+                end,
+                request.block_hashes[end // stride - 1],
+                tracker.cache_salt,
+                tuple(sorted(extract_request_tags(tracker.request_configs).items())),
+            )
+            flight = self._prefix_restores.get(key)
+            if flight is None:
+                flight = _PrefixRestore(
+                    key, rid, time.monotonic() + self._shared_prefix_wait_s
+                )
+            self._request_restores[rid] = flight
+        # Keep the original deadline even if a later request starts another restore.
+        return (
+            flight.owner != rid
+            and computed < flight.key[0]
+            and self._prefix_restores.get(flight.key) is flight
+            and time.monotonic() < flight.deadline
+        )
+
+    def _forget_prefix_restore(self, request_id: str) -> None:
+        flight = self._request_restores.pop(request_id, None)
+        if (
+            flight is not None
+            and flight.owner == request_id
+            and self._prefix_restores.get(flight.key) is flight
+        ):
+            del self._prefix_restores[flight.key]
+
     def _cleanup_request_tracker(self, request_id: str) -> None:
         """
         Clean up request tracker and associated lookup future for a request.
         This should be called when a request is finished to prevent memory leak.
         """
         # Clean up request tracker
+        if self._shared_prefix_wait_s:
+            self._forget_prefix_restore(request_id)
         if self.request_trackers.pop(request_id, None):
             logger.debug(
                 "[KVConnector] Cleaned up request_tracker for request %s",
