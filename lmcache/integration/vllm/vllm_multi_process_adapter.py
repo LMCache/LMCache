@@ -1959,7 +1959,9 @@ class LMCacheMPWorkerAdapter:
         Returns:
             A recorded event for contexts that need stream ordering, or
             ``None`` for synchronous engine-driven transfer or while the
-            adapter is unhealthy and requests will be dropped.
+            adapter is unhealthy. The server can recover before the requests
+            are submitted; the first request submitted then records one from
+            the context it uses, and the rest of the batch reuses it.
 
         Raises:
             RuntimeError: If called before ``register_kv_caches()`` or while
@@ -1979,7 +1981,7 @@ class LMCacheMPWorkerAdapter:
         event: _IpcEvent | None,
         cache_salt: str = "",
         request_configs: dict[str, Any] | None = None,
-    ):
+    ) -> _IpcEvent | None:
         """
         Submit a KV cache store request to LMCache
 
@@ -1993,10 +1995,17 @@ class LMCacheMPWorkerAdapter:
             request_id: The ID of the request
             op: The LoadStoreOp describing the store operation.
             event: The device event recorded after the current model inference
-                step, or ``None`` for synchronous engine-driven transfer.
+                step, or ``None`` for synchronous engine-driven transfer or
+                when :meth:`create_recorded_event` ran while unhealthy.
             cache_salt: Per-user isolation salt.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+
+        Returns:
+            The event the store was submitted with, or ``event`` unchanged if
+            nothing was submitted. :meth:`batched_submit_store_requests` passes
+            it on, so the batch shares one event even when this call recorded
+            it.
 
         Raises:
             RuntimeError: If the store reaches the server while the KV caches
@@ -2009,7 +2018,7 @@ class LMCacheMPWorkerAdapter:
             # server's TP ranks; the server would reserve nothing for this STORE.
             if self.lazy_offload:
                 self._completed_store_requests[request_id] = 1
-            return
+            return event
 
         if not self.is_healthy:
             if self.lazy_offload:
@@ -2021,7 +2030,7 @@ class LMCacheMPWorkerAdapter:
                 )
                 self._completed_store_requests[request_id] = 1
                 self._failed_store_requests.add(request_id)
-            return
+            return event
 
         key = self._create_key(
             op.token_bytes,
@@ -2032,6 +2041,9 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting store requests")
+        if event is None:
+            # None may predate a recovery; the context records one if it needs one.
+            event = transfer_ctx.create_recorded_event()
         future = transfer_ctx.submit_store(
             request_id,
             key,
@@ -2043,6 +2055,7 @@ class LMCacheMPWorkerAdapter:
         self.store_futures[request_id] = future
         if event is not None:
             self.store_events[request_id] = event
+        return event
 
     @_lmcache_nvtx_annotate
     def submit_retrieve_request(
@@ -2052,7 +2065,7 @@ class LMCacheMPWorkerAdapter:
         event: _IpcEvent | None,
         cache_salt: str = "",
         request_configs: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> _IpcEvent | None:
         """
         Submit a KV cache retrieve request to LMCache
 
@@ -2063,11 +2076,19 @@ class LMCacheMPWorkerAdapter:
         Args:
             request_id: The ID of the request
             op: The LoadStoreOp describing the retrieve operation.
-            event: The device event recorded after the current model inference
-                step, or ``None`` for synchronous engine-driven transfer.
+            event: The device event that orders the retrieve after earlier
+                work on the current stream, or ``None`` for synchronous
+                engine-driven transfer or when :meth:`create_recorded_event`
+                ran while unhealthy.
             cache_salt: Per-user isolation salt.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+
+        Returns:
+            The event the retrieve was submitted with, or ``event`` unchanged
+            if nothing was submitted. :meth:`batched_submit_retrieve_requests`
+            passes it on, so the batch shares one event even when this call
+            recorded it.
 
         Raises:
             RuntimeError: If the retrieve reaches the server while the KV
@@ -2079,7 +2100,7 @@ class LMCacheMPWorkerAdapter:
             self.error_block_ids.update(op.flat_block_ids)
             self._failed_request_ids.add(request_id)
             self._dropped_retrieves.add(request_id)
-            return
+            return event
 
         key = self._create_key(
             op.token_bytes,
@@ -2090,6 +2111,9 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting retrieve requests")
+        if event is None:
+            # None may predate a recovery; the context records one if it needs one.
+            event = transfer_ctx.create_recorded_event()
         future = transfer_ctx.submit_retrieve(
             request_id,
             key,
@@ -2102,6 +2126,7 @@ class LMCacheMPWorkerAdapter:
         self.retrieve_futures[request_id] = (future, op.flat_block_ids)
         if event is not None:
             self.retrieve_events[request_id] = event
+        return event
 
     @_lmcache_nvtx_annotate
     def batched_submit_store_requests(
@@ -2120,7 +2145,10 @@ class LMCacheMPWorkerAdapter:
             ops: The LoadStoreOps describing the store operations. Should have
                 the same length as request_ids
             event: The device event recorded after the current model inference
-                step, or ``None`` for synchronous engine-driven transfer.
+                step, or ``None`` for synchronous engine-driven transfer or
+                when :meth:`create_recorded_event` ran while unhealthy. If the
+                server has recovered since, the first store submitted records
+                one and the rest of the batch reuses it.
             cache_salts: Per-user isolation salts, one per request. If None,
                 all requests use cache_salt="". The list length should be the same as
                 request_ids.
@@ -2144,7 +2172,7 @@ class LMCacheMPWorkerAdapter:
         for request_id, op, salt, request_configs in zip(
             request_ids, ops, cache_salts, request_configs_list, strict=True
         ):
-            self.submit_store_request(
+            event = self.submit_store_request(
                 request_id,
                 op,
                 event,
@@ -2168,8 +2196,12 @@ class LMCacheMPWorkerAdapter:
             request_ids: The IDs of the requests
             ops: The LoadStoreOps describing the retrieve operations. Should have
                 the same length as request_ids
-            event: The device event recorded after the current model inference
-                step, or ``None`` for synchronous engine-driven transfer.
+            event: The device event that orders the retrieves after earlier
+                work on the current stream, or ``None`` for synchronous
+                engine-driven transfer or when :meth:`create_recorded_event`
+                ran while unhealthy. If the server has recovered since, the
+                first retrieve submitted records one and the rest of the batch
+                reuses it.
             cache_salts: Per-user isolation salts, one per request. If None,
                 all requests use cache_salt="". The list length should be same as
                 request_ids.
@@ -2193,7 +2225,7 @@ class LMCacheMPWorkerAdapter:
         for request_id, op, salt, request_configs in zip(
             request_ids, ops, cache_salts, request_configs_list, strict=True
         ):
-            self.submit_retrieve_request(
+            event = self.submit_retrieve_request(
                 request_id,
                 op,
                 event,
