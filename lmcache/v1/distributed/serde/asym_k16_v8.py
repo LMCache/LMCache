@@ -293,15 +293,7 @@ class AsymK16V8MultiDeserializer(MultiDeserializer):
             k_tensor.copy_(k_flat.reshape(target_shape))
 
         if v_tensor is not None:
-            target_shape = v_tensor.shape
-            if v_dq.numel() != v_tensor.numel():
-                raise ValueError(
-                    f"AsymK16V8MultiDeserializer: decoded V has "
-                    f"{v_dq.numel()} elements, dst V shape "
-                    f"{tuple(target_shape)} expects "
-                    f"{v_tensor.numel()}"
-                )
-            v_tensor.copy_(v_dq.reshape(target_shape))
+            v_tensor.copy_(v_dq)
 
 
 class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
