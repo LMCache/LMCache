@@ -7,6 +7,8 @@ Mooncake Store native L2 adapter config and factory.
 from __future__ import annotations
 
 # Standard
+from importlib import import_module
+from types import ModuleType
 from typing import (
     TYPE_CHECKING,
     cast,
@@ -14,6 +16,7 @@ from typing import (
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.lmcache_mooncake import L1Requirements
     from lmcache.v1.distributed.internal_api import (
         L1MemoryDesc,
     )
@@ -42,6 +45,18 @@ _LMCACHE_ONLY_KEYS = {
     "serde",
     "per_op_workers",
 }
+
+
+def _load_mooncake_extension() -> ModuleType:
+    try:
+        return import_module("lmcache.lmcache_mooncake")
+    except ImportError as e:
+        raise RuntimeError(
+            "Mooncake Store L2 adapter requires the "
+            "C++ Mooncake extension. Build with: "
+            "MOONCAKE_INCLUDE_DIR=/path/to/mooncake-"
+            "store/include pip install -e ."
+        ) from e
 
 
 class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
@@ -74,18 +89,19 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             per_op_workers
         )
         self.setup_config: dict[str, str] = dict(setup_config)
-        self.has_nof_replicas = int(self.setup_config.get("nof_replica_num", "0")) > 0
-        protocol = self.setup_config.get("protocol", "tcp")
-        if self.has_nof_replicas and protocol not in ("tcp", "rdma"):
-            raise ValueError("Mooncake NoF replicas require protocol=tcp or rdma")
-        self.requires_l1_registration = protocol == "rdma" or self.has_nof_replicas
-        self._ssd_only = (
-            self.has_nof_replicas and int(setup_config.get("replica_num", "1")) == 0
-        )
+
+    @property
+    def l1_requirements(self) -> L1Requirements:
+        """Resolve the L1 requirements before allocating the pool."""
+        return _load_mooncake_extension().get_l1_requirements(self.setup_config)
+
+    @property
+    def requires_l1_registration(self) -> bool:
+        return self.l1_requirements.requires_registration
 
     def validate_l1_hugepages(self, use_hugepages: bool) -> None:
         """Raise ValueError if SSD-only placement lacks a hugepage-enabled L1."""
-        if self._ssd_only and not use_hugepages:
+        if self.l1_requirements.requires_hugepages and not use_hugepages:
             raise ValueError("Mooncake SSD-only placement requires --l1-use-hugepages")
 
     @classmethod
@@ -103,8 +119,7 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             A validated ``MooncakeStoreL2AdapterConfig``.
 
         Raises:
-            ValueError: If worker settings are invalid or NoF replicas are
-                requested with an unsupported transport.
+            ValueError: If worker settings are invalid.
         """
         num_workers = cast(int, d.get("num_workers", 4))  # validated in __init__
 
@@ -163,20 +178,6 @@ def _create_mooncake_store_l2_adapter(
             ``l1_memory_desc`` is missing or invalid, or SSD-only placement
             is requested without a hugepage-enabled L1.
     """
-    try:
-        # First Party
-        from lmcache.lmcache_mooncake import (
-            L1RegistrationConfig,
-            LMCacheMooncakeClient,
-        )
-    except ImportError as e:
-        raise RuntimeError(
-            "Mooncake Store L2 adapter requires the "
-            "C++ Mooncake extension. Build with: "
-            "MOONCAKE_INCLUDE_DIR=/path/to/mooncake-"
-            "store/include pip install -e ."
-        ) from e
-
     # First Party
     from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (  # noqa: E501
         NativeConnectorL2Adapter,
@@ -184,8 +185,10 @@ def _create_mooncake_store_l2_adapter(
 
     if not isinstance(config, MooncakeStoreL2AdapterConfig):
         raise ValueError(f"Expected MooncakeStoreL2AdapterConfig, got {type(config)}")
-    l1_registration = L1RegistrationConfig()
-    if config.requires_l1_registration:
+    extension = _load_mooncake_extension()
+    l1_registration = extension.L1RegistrationConfig()
+    requirements = config.l1_requirements
+    if requirements.requires_registration:
         if l1_memory_desc is None:
             raise ValueError(
                 "Mooncake requires L1 registration, but no L1 memory descriptor "
@@ -203,7 +206,7 @@ def _create_mooncake_store_l2_adapter(
             l1_registration.base = l1_memory_desc.ptr
             l1_registration.size = l1_memory_desc.size
 
-    native_client = LMCacheMooncakeClient(
+    native_client = extension.LMCacheMooncakeClient(
         config=config.setup_config,
         num_workers=config.num_workers,
         l1_registration=l1_registration,
@@ -217,8 +220,8 @@ def _create_mooncake_store_l2_adapter(
         l1_registration.enabled and l1_registration.size > 0,
     )
     tags = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
-    if config.has_nof_replicas:
-        alignment = getattr(native_client, "nof_alignment", 0)
+    if requirements.pad_buffers_to_alignment:
+        alignment = native_client.nof_alignment
         if not alignment:
             logger.warning(
                 "NoF namespace sector sizes unavailable; using full L1 slots. "

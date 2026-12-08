@@ -31,6 +31,15 @@ struct WorkerMooncakeConn {
   mooncake::RealClient* client{nullptr};
 };
 
+// L1 requirements that can be checked before allocating memory or connecting.
+struct L1Requirements {
+  bool requires_registration;
+  bool requires_hugepages;
+  bool pad_buffers_to_alignment;
+};
+
+L1Requirements get_l1_requirements(ConfigDict config);
+
 struct L1RegistrationConfig {
   bool enabled{false};
   std::uintptr_t base{0};

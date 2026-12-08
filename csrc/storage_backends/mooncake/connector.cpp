@@ -45,6 +45,33 @@ size_t take_replica_count(mooncake::ConfigDict& config, const char* key,
   return count;
 }
 
+size_t parse_write_config(mooncake::ConfigDict& config,
+                          mooncake::ReplicateConfig& write_config) {
+  write_config.replica_num =
+      take_replica_count(config, "replica_num", write_config.replica_num);
+#ifdef USE_NOF
+  const auto nof = take_replica_count(config, "nof_replica_num",
+                                      write_config.nof_replica_num);
+  write_config.nof_replica_num = nof;
+#else
+  const auto nof = take_replica_count(config, "nof_replica_num", 0);
+  if (nof > 0) {
+    throw std::invalid_argument(
+        "nof_replica_num > 0 requires a NoF-enabled build");
+  }
+#endif
+  if (write_config.replica_num == 0 && nof == 0) {
+    throw std::invalid_argument("Mooncake writes require at least one replica");
+  }
+  const auto protocol = config.find("protocol");
+  if (nof > 0 && protocol != config.end() && protocol->second != "tcp" &&
+      protocol->second != "rdma") {
+    throw std::invalid_argument(
+        "Mooncake NoF replicas require protocol=tcp or rdma");
+  }
+  return nof;
+}
+
 #ifdef USE_NOF
 // Placement is chosen inside batch_put_from. A single submitted buffer must
 // therefore satisfy every namespace to which the master can assign a replica.
@@ -96,6 +123,16 @@ void ensure_batch_result_size(const std::vector<T>& results, size_t expected,
 
 }  // namespace
 
+L1Requirements get_l1_requirements(ConfigDict config) {
+  mooncake::ReplicateConfig write_config;
+  const auto nof = parse_write_config(config, write_config);
+  const auto protocol = config.find("protocol");
+  const bool rdma = protocol != config.end() && protocol->second == "rdma";
+  return {.requires_registration = rdma || nof > 0,
+          .requires_hugepages = nof > 0 && write_config.replica_num == 0,
+          .pad_buffers_to_alignment = nof > 0};
+}
+
 MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
                                      L1RegistrationConfig l1_registration,
                                      WorkerPoolConfig worker_pool_config)
@@ -103,22 +140,7 @@ MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
       config_(std::move(config)),
       l1_registration_(l1_registration) {
   mooncake::ConfigDict mc_config(config_.begin(), config_.end());
-  write_config_.replica_num =
-      take_replica_count(mc_config, "replica_num", write_config_.replica_num);
-#ifdef USE_NOF
-  const auto nof = take_replica_count(mc_config, "nof_replica_num",
-                                      write_config_.nof_replica_num);
-  write_config_.nof_replica_num = nof;
-#else
-  const auto nof = take_replica_count(mc_config, "nof_replica_num", 0);
-  if (nof > 0) {
-    throw std::invalid_argument(
-        "nof_replica_num > 0 requires a NoF-enabled build");
-  }
-#endif
-  if (write_config_.replica_num == 0 && nof == 0) {
-    throw std::invalid_argument("Mooncake writes require at least one replica");
-  }
+  const auto nof = parse_write_config(mc_config, write_config_);
   if (nof > 0 && !l1_registration.is_valid()) {
     throw std::invalid_argument("NoF replicas require a valid L1 registration");
   }

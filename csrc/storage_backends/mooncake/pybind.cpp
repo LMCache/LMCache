@@ -11,6 +11,17 @@
 namespace py = pybind11;
 
 PYBIND11_MODULE(lmcache_mooncake, m) {
+  using lmcache::connector::L1Requirements;
+  py::class_<L1Requirements>(m, "L1Requirements")
+      .def_readonly("requires_registration",
+                    &L1Requirements::requires_registration)
+      .def_readonly("requires_hugepages", &L1Requirements::requires_hugepages)
+      .def_readonly("pad_buffers_to_alignment",
+                    &L1Requirements::pad_buffers_to_alignment);
+  m.def("get_l1_requirements", &lmcache::connector::get_l1_requirements,
+        py::arg("config"),
+        "Return L1 requirements without connecting to Mooncake.");
+
   py::class_<lmcache::connector::L1RegistrationConfig>(m,
                                                        "L1RegistrationConfig")
       .def(py::init<>())

@@ -141,10 +141,11 @@ def wait_for_event_fd(event_fd: int, timeout: float = 10.0) -> bool:
 class TestMooncakeStoreL2AdapterConfig:
     """Unit tests for MooncakeStoreL2AdapterConfig."""
 
-    def test_ssd_only_rejects_default_l1_at_config_time(self):
+    def test_ssd_only_rejects_default_l1_at_config_time(self, monkeypatch):
         # First Party
         from lmcache.v1.distributed.config import parse_args
 
+        _install_fake_mooncake_extension(monkeypatch, object, requires_hugepages=True)
         adapter = '{"type": "mooncake_store", "replica_num": 0, "nof_replica_num": 1}'
         with pytest.raises(ValueError, match="requires --l1-use-hugepages"):
             parse_args(
@@ -379,6 +380,10 @@ class TestMooncakeStoreRegistration:
 def _install_fake_mooncake_extension(
     monkeypatch: pytest.MonkeyPatch,
     client_cls: type,
+    *,
+    requires_registration: bool = False,
+    requires_hugepages: bool = False,
+    pad_buffers_to_alignment: bool = False,
 ) -> None:
     """Install a fake lmcache_mooncake module for factory unit tests."""
 
@@ -390,6 +395,11 @@ def _install_fake_mooncake_extension(
 
     fake_module = types.ModuleType("lmcache.lmcache_mooncake")
     fake_module_any = cast(Any, fake_module)
+    fake_module_any.get_l1_requirements = lambda config: types.SimpleNamespace(
+        requires_registration=requires_registration,
+        requires_hugepages=requires_hugepages,
+        pad_buffers_to_alignment=pad_buffers_to_alignment,
+    )
     fake_module_any.L1RegistrationConfig = FakeL1RegistrationConfig
     fake_module_any.LMCacheMooncakeClient = client_cls
     monkeypatch.setitem(sys.modules, "lmcache.lmcache_mooncake", fake_module)
@@ -457,16 +467,19 @@ class TestMooncakeStoreL1RegistrationFactory:
         assert registration.size == 0
 
     @pytest.mark.parametrize(
-        "settings",
+        ("settings", "pad_buffers"),
         [
-            {"protocol": "rdma"},
-            {"protocol": "tcp", "replica_num": 0, "nof_replica_num": 1},
-            {"replica_num": 0, "nof_replica_num": 1},
+            ({"protocol": "rdma"}, False),
+            ({"protocol": "tcp", "replica_num": 0, "nof_replica_num": 1}, True),
+            ({"replica_num": 0, "nof_replica_num": 1}, True),
         ],
         ids=["rdma", "tcp-nof", "default-protocol-nof"],
     )
     def test_factory_enables_required_l1_registration(
-        self, monkeypatch: pytest.MonkeyPatch, settings: dict[str, object]
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        settings: dict[str, object],
+        pad_buffers: bool,
     ):
         # First Party
         from lmcache.v1.distributed.l2_adapters import native_connector_l2_adapter
@@ -488,7 +501,12 @@ class TestMooncakeStoreL1RegistrationFactory:
                 captured["l1_registration"] = l1_registration
                 captured["per_op_workers"] = per_op_workers
 
-        _install_fake_mooncake_extension(monkeypatch, FakeClient)
+        _install_fake_mooncake_extension(
+            monkeypatch,
+            FakeClient,
+            requires_registration=True,
+            pad_buffers_to_alignment=pad_buffers,
+        )
         monkeypatch.setattr(
             native_connector_l2_adapter,
             "NativeConnectorL2Adapter",
@@ -514,11 +532,9 @@ class TestMooncakeStoreL1RegistrationFactory:
         )
         wrapped_adapter: Any = adapter
 
-        assert wrapped_adapter[1].get("pad_buffers_to_alignment", False) is (
-            "nof_replica_num" in settings
-        )
+        assert wrapped_adapter[1].get("pad_buffers_to_alignment", False) is pad_buffers
         assert wrapped_adapter[1].get("store_alignment") == (
-            512 if "nof_replica_num" in settings else None
+            512 if pad_buffers else None
         )
         assert captured["config"] == config.setup_config
         assert captured["num_workers"] == 2
@@ -528,7 +544,9 @@ class TestMooncakeStoreL1RegistrationFactory:
         assert registration.size == l1_desc.size
 
     def test_ssd_only_requires_hugepage_l1(self, monkeypatch: pytest.MonkeyPatch):
-        _install_fake_mooncake_extension(monkeypatch, object)
+        _install_fake_mooncake_extension(
+            monkeypatch, object, requires_registration=True, requires_hugepages=True
+        )
         config = MooncakeStoreL2AdapterConfig.from_dict(
             {"protocol": "rdma", "replica_num": 0, "nof_replica_num": 1}
         )
@@ -593,7 +611,9 @@ class TestMooncakeStoreL1RegistrationFactory:
         class FakeClient:
             pass
 
-        _install_fake_mooncake_extension(monkeypatch, FakeClient)
+        _install_fake_mooncake_extension(
+            monkeypatch, FakeClient, requires_registration=True
+        )
         config = MooncakeStoreL2AdapterConfig.from_dict(
             {
                 "type": "mooncake_store",
@@ -611,7 +631,9 @@ class TestMooncakeStoreL1RegistrationFactory:
         class FakeClient:
             pass
 
-        _install_fake_mooncake_extension(monkeypatch, FakeClient)
+        _install_fake_mooncake_extension(
+            monkeypatch, FakeClient, requires_registration=True
+        )
         config = MooncakeStoreL2AdapterConfig.from_dict(
             {
                 "type": "mooncake_store",
@@ -638,6 +660,32 @@ class TestMooncakeStoreNativeConnector:
     """Validate native connector arguments before connecting to Mooncake Store."""
 
     @pytest.mark.parametrize(
+        ("settings", "expected"),
+        [
+            ({}, (False, False, False)),
+            ({"protocol": "rdma"}, (True, False, False)),
+            ({"replica_num": "0", "nof_replica_num": "1"}, (True, True, True)),
+            ({"protocol": "tcp", "nof_replica_num": "1"}, (True, False, True)),
+        ],
+        ids=["default", "rdma-memory", "ssd-only", "mixed"],
+    )
+    def test_l1_requirements(
+        self, settings: dict[str, str], expected: tuple[bool, bool, bool]
+    ) -> None:
+        config = MooncakeStoreL2AdapterConfig(setup_config=settings)
+        try:
+            requirements = config.l1_requirements
+        except ValueError as error:
+            if expected[2] and "requires a NoF-enabled build" in str(error):
+                pytest.skip("extension built without NoF")
+            raise
+        assert (
+            requirements.requires_registration,
+            requirements.requires_hugepages,
+            requirements.pad_buffers_to_alignment,
+        ) == expected
+
+    @pytest.mark.parametrize(
         ("counts", "error"),
         [
             ({"replica_num": "-1"}, "replica_num"),
@@ -656,6 +704,16 @@ class TestMooncakeStoreNativeConnector:
 
         with pytest.raises(ValueError, match=error):
             LMCacheMooncakeClient({k: str(v) for k, v in counts.items()}, 1)
+
+    def test_nof_rejects_unsupported_protocol_before_connecting(self) -> None:
+        config = MooncakeStoreL2AdapterConfig(
+            setup_config={"protocol": "cxl", "nof_replica_num": "1"}
+        )
+        with pytest.raises(ValueError) as error:
+            config.validate_l1_hugepages(False)
+        if "requires a NoF-enabled build" in str(error.value):
+            pytest.skip("extension built without NoF")
+        assert "protocol=tcp or rdma" in str(error.value)
 
     def test_nof_requires_registration_before_connecting(self) -> None:
         # First Party
