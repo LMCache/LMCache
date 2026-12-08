@@ -16,6 +16,7 @@ import torch
 from lmcache.integration.vllm.experimental.qringbuffer import (
     QRingBuffer,
     QRingBufferAdapter,
+    QRingBufferCapture,
     attention_layer_names_from_vllm,
     get_tensor,
 )
@@ -159,9 +160,8 @@ def test_get_tensor_prefers_the_first_matching_name() -> None:
 def _attention_spec() -> object:
     """Build an attention spec for layer selection across vLLM versions."""
     kv_iface = pytest.importorskip("vllm.v1.kv_cache_interface")
-    return kv_iface.FullAttentionSpec(
-        block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16
-    )
+    spec_cls = getattr(kv_iface, "FullAttentionSpec", kv_iface.AttentionSpec)
+    return spec_cls(block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
 
 
 def _caches(*names: str) -> dict[str, torch.Tensor]:
@@ -205,6 +205,102 @@ def test_only_the_first_full_attention_group_is_selected() -> None:
 
     config.kv_cache_groups.pop()
     assert attention_layer_names_from_vllm(config, caches) == []
+
+
+def test_manager_config_selection_skips_empty_and_non_full_attention_groups() -> None:
+    """Post-#61452 KVCacheGroup selection reads ManagerConfig and skips empty
+    pipeline-projected groups as well as non-full-attention managers."""
+
+    class FullAttentionManager:
+        pass
+
+    class SlidingWindowManager:
+        pass
+
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=[],
+                kv_cache_specs={},
+                block_size=16,
+                manager_config=SimpleNamespace(manager_cls=FullAttentionManager),
+            ),
+            SimpleNamespace(
+                layer_names=["layer.3"],
+                kv_cache_specs={"layer.3": object()},
+                block_size=16,
+                manager_config=SimpleNamespace(manager_cls=SlidingWindowManager),
+            ),
+            SimpleNamespace(
+                layer_names=["layer.2", "layer.0"],
+                kv_cache_specs={"layer.2": object(), "layer.0": object()},
+                block_size=32,
+                manager_config=SimpleNamespace(manager_cls=FullAttentionManager),
+            ),
+        ]
+    )
+    caches = _caches("layer.0", "layer.2", "layer.3")
+
+    assert attention_layer_names_from_vllm(config, caches) == ["layer.0", "layer.2"]
+
+
+def test_setup_q_ring_reads_block_size_from_modern_kv_cache_group() -> None:
+    """setup_q_ring reads group.block_size on post-#61452 KVCacheGroup objects
+    that no longer carry kv_cache_spec."""
+
+    class FullAttentionManager:
+        pass
+
+    class SlidingWindowManager:
+        pass
+
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=["layer.0"],
+                kv_cache_specs={"layer.0": object()},
+                block_size=16,
+                manager_config=SimpleNamespace(manager_cls=SlidingWindowManager),
+            ),
+            SimpleNamespace(
+                layer_names=["layer.1"],
+                kv_cache_specs={"layer.1": object()},
+                block_size=32,
+                manager_config=SimpleNamespace(manager_cls=FullAttentionManager),
+            ),
+        ]
+    )
+    extra_config = {"lmcache.mp.q.ring_depth": 2}
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16),
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda parallel: 4,
+            get_head_size=lambda: 64,
+            dtype=torch.bfloat16,
+        ),
+        parallel_config=SimpleNamespace(),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+        kv_transfer_config=SimpleNamespace(
+            get_from_extra_config=lambda key, default=None: extra_config.get(
+                key, default
+            )
+        ),
+    )
+    q_ring_adapter = MagicMock()
+    capture = QRingBufferCapture(MagicMock(), q_ring_adapter)
+
+    capture.setup_q_ring(
+        _caches("layer.0", "layer.1"),
+        kv_cache_config,  # type: ignore[arg-type]
+        vllm_config,  # type: ignore[arg-type]
+    )
+
+    assert capture.q_engine_group_idx == 1
+    assert capture.q_layer_index == {"layer.1": 0}
+    q_ring_adapter.register_q_ring.assert_called_once()
+    kwargs = q_ring_adapter.register_q_ring.call_args.kwargs
+    assert kwargs["block_size"] == 32
+    assert kwargs["num_ring_blocks"] == 4
 
 
 # Ring-state reports

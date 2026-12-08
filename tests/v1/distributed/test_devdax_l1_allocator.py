@@ -58,13 +58,13 @@ from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.multiprocess.config import add_mp_server_args
+from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
-from lmcache.v1.multiprocess.config import add_mp_server_args
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
