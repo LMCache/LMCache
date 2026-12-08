@@ -653,6 +653,10 @@ class DynamicNixlStoreL2AdapterConfig(L2AdapterConfigBase):
         self.backend = backend
         self.backend_params = backend_params
 
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether the adapter registers a single L1 memory region."""
+        return True
+
     @classmethod
     def from_dict(cls, d: dict) -> DynamicNixlStoreL2AdapterConfig:
         backend = d.get("backend")
