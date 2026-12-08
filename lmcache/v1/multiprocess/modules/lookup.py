@@ -996,16 +996,13 @@ class LookupModule(DiscoverableModule):
         # hit prefix, sliding-window groups only its in-window suffix).
         # The unfull chunk's owners join the full chunks', so a retrieve and
         # free_lookup_locks release it on the L1 that holds its locks.
-        if job.early_exit_reason == "no_gpu_context":
-            # No model was registered at lookup time, so avoid creating a new
-            # session pinned to the server default hasher.
-            session = self._ctx.session_manager.get(job.request_id)
-        elif job.token_hasher is not None:
-            session = self._ctx.session_manager.get_or_create(
+        session = (
+            self._ctx.session_manager.get(job.request_id)
+            if job.early_exit_reason == "no_gpu_context"
+            else self._ctx.session_manager.get_or_create(
                 job.request_id, job.token_hasher
             )
-        else:
-            session = self._ctx.session_manager.get_or_create(job.request_id)
+        )
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
             self._lock_unfull_chunk(
                 job.unfull_chunk_lookup_key, found_count, job.attn_desc
