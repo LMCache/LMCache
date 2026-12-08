@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Tuple
 import functools
 import hashlib
+import os
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -126,7 +127,10 @@ def _query_vllm_layout_hints(vllm_config: "VllmConfig | None") -> "LayoutHints":
     # returned from CacheConfig above, so normalize only this legacy fallback.
     # vllm-neuron and vllm-mlu likewise allocate [2, NB, NH, BS, HS].
     if torch_device_type in ("cpu", "neuron", "mlu") and kv_layout == "NHD":
-        return {"kv_layout": "HND", "kv_layout_is_fallback": True}
+        hints: LayoutHints = {"kv_layout": "HND", "kv_layout_is_fallback": True}
+        if os.environ.get("VLLM_KV_CACHE_LAYOUT") == "NHD":
+            hints["split_kv_layout"] = "NHD"
+        return hints
     return {"kv_layout": kv_layout}
 
 

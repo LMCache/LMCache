@@ -139,7 +139,7 @@ class VLLM_Detector(EngineDetector):
                     kv_caches,
                 )
             if len(layer0_planes) == 2:
-                if is_hnd:
+                if is_hnd and layout_hints.get("split_kv_layout") != "NHD":
                     if layout_hints.get("kv_layout_is_fallback"):
                         raise ValueError(
                             "Separate 4-D K/V tensors require an explicit KV layout; "
