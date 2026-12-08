@@ -40,6 +40,8 @@ class LayoutHints(TypedDict, total=False):
             ``"HND"`` -- heads before block-size (``VLLM_KV_CACHE_LAYOUT=HND``).
             ``"BLHNC"`` / ``"BLNHC"`` -- blocks outermost, all layers
             packed per block (vLLM standardized layouts).
+        kv_layout_is_fallback: Whether a legacy device default supplied the
+            layout. It cannot disambiguate split 4-D K/V tensors.
         num_kv_heads: Number of KV heads per layer. Used by TRT-LLM to
             reshape its 4-D pool tensor into the canonical 6-D form.
         tokens_per_block: Tokens per paged block. Used by TRT-LLM to reshape
@@ -48,6 +50,7 @@ class LayoutHints(TypedDict, total=False):
     """
 
     kv_layout: KVLayoutName
+    kv_layout_is_fallback: bool
     num_kv_heads: int
     tokens_per_block: int
     head_dim: int

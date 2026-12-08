@@ -92,7 +92,9 @@ class TestTryGetVllmKVCacheLayout:
         )
         config = SimpleNamespace(cache_config=LegacyCacheConfig())
         assert try_get_vllm_kv_cache_layout(config) == "HND"
-        assert vllm_layout_hints(config) == {"kv_layout": "HND"}
+        hints = vllm_layout_hints(config)
+        assert hints["kv_layout"] == "HND"
+        assert hints.get("kv_layout_is_fallback", False) == (reported_layout == "NHD")
 
     @pytest.mark.parametrize("resolved_layout", ("NHD", "HND", "BLNHC", "BLHNC"))
     def test_mlu_preserves_resolved_layout(
@@ -174,11 +176,14 @@ class TestVllmLayoutHints:
             get_kv_cache_layout=lambda: "NHD",
         )
         config = SimpleNamespace(cache_config=LegacyCacheConfig())
-        assert vllm_layout_hints(config) == {"kv_layout": "HND"}
+        assert vllm_layout_hints(config) == {
+            "kv_layout": "HND",
+            "kv_layout_is_fallback": True,
+        }
 
     @pytest.mark.parametrize(
         ("device_type", "expected"),
-        [("cpu", {"kv_layout": "HND"}), ("cuda", {})],
+        [("cpu", {"kv_layout": "HND", "kv_layout_is_fallback": True}), ("cuda", {})],
     )
     def test_unknown_layout_falls_back_by_device(
         self, monkeypatch, device_type, expected

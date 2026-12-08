@@ -3,7 +3,7 @@
 
 # mypy: disable-error-code="union-attr"
 # Standard
-from typing import Optional
+from typing import Optional, cast
 
 # Third Party
 import torch
@@ -139,6 +139,26 @@ class VLLM_Detector(EngineDetector):
                     kv_caches,
                 )
             if len(layer0_planes) == 2:
+                if is_hnd:
+                    if layout_hints.get("kv_layout_is_fallback"):
+                        raise ValueError(
+                            "Separate 4-D K/V tensors require an explicit KV layout; "
+                            "the legacy HND default is ambiguous."
+                        )
+                    for pair in cast(list[list[torch.Tensor]], kv_caches):
+                        if len(pair) != 2 or any(t.ndim != 4 for t in pair):
+                            raise ValueError("Expected two 4-D HND tensors per layer")
+                        k, v = pair
+                        if (k.shape, k.dtype, k.device) != (v.shape, v.dtype, v.device):
+                            raise ValueError(
+                                "HND K and V must have the same shape, dtype and device"
+                            )
+                        if not (k.is_contiguous() and v.is_contiguous()):
+                            raise ValueError("Separate HND K and V must be contiguous")
+                    return (
+                        lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_NH_BS_HS,
+                        kv_caches,
+                    )
                 return (
                     lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS,
                     kv_caches,
