@@ -94,6 +94,11 @@ class L1ObjectState:
     is_temporary: bool
     """ Whether the object is temporary (need to be deleted after read). """
 
+    write_back_hold: TTLLock | None = None
+    """ Held from admission until each write-back listener has taken the key
+    (see ``register_write_back_listener``); while held the object is not
+    evictable. Explicit deletes ignore it. """
+
     staging_charge: int = 0
     """ Bytes added to the staging counter while the object is staged.
 
@@ -243,6 +248,9 @@ class BaseL1Manager(L1ManagerInterface):
         self._read_ttl_seconds = config.read_ttl_seconds
 
         self._registered_listeners: list[L1ManagerListener] = []
+        # Subset of ``_registered_listeners`` whose written keys carry a
+        # write-back hold until the listener releases them.
+        self._write_back_listeners: list[L1ManagerListener] = []
 
         self._event_bus = get_event_bus()
 
@@ -314,6 +322,38 @@ class BaseL1Manager(L1ManagerInterface):
         """
         with self._lock:
             self._registered_listeners.append(listener)
+
+    def register_write_back_listener(self, listener: L1ManagerListener) -> None:
+        """Register a listener that must see every written key while resident.
+
+        Like :meth:`register_listener`, and every key reported to
+        ``listener.on_l1_keys_write_finished`` carries one write-back hold,
+        taken in the admission critical section. While a hold is outstanding
+        :meth:`is_key_evictable` is False, so eviction skips the key until
+        the listener calls :meth:`release_write_back_holds`. Explicit
+        :meth:`delete` calls ignore holds. Holds are TTL locks (read TTL), so
+        a hold that is never released expires.
+
+        Args:
+            listener: The listener to register.
+        """
+        with self._lock:
+            self._registered_listeners.append(listener)
+            self._write_back_listeners.append(listener)
+
+    @l1_mgr_synchronized
+    def release_write_back_holds(self, keys: list[ObjectKey]) -> None:
+        """Release one write-back hold per key. Keys that are gone or hold
+        nothing are skipped. Publishes no events.
+
+        Args:
+            keys: Keys previously reported to a write-back listener.
+        """
+        for key in keys:
+            entry = self._objects.get(key, None)
+            hold = None if entry is None else entry.write_back_hold
+            if hold is not None and hold.is_locked():
+                hold.unlock()
 
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         """Wait for any active callback and remove the listener if registered."""
@@ -680,6 +720,10 @@ class BaseL1Manager(L1ManagerInterface):
                 continue
             self._objects[key] = entry
             if not entry.is_temporary:
+                if self._write_back_listeners:
+                    entry.write_back_hold = TTLLock(self._read_ttl_seconds)
+                    for _ in self._write_back_listeners:
+                        entry.write_back_hold.lock()
                 notification_keys.append(key)
                 notification_keys_meta.append(self._object_meta(entry.memory_obj))
 
@@ -1007,11 +1051,16 @@ class BaseL1Manager(L1ManagerInterface):
             key: The object key to check.
 
         Returns:
-            True if the key has a resident object that is not read-locked,
-            or a staging object whose write lock expired; False otherwise.
+            True if the key has a resident object that is not read-locked
+            and holds no write-back hold, or a staging object whose write
+            lock expired; False otherwise.
         """
         entry = self._objects.get(key, None)
-        if entry is not None and not entry.read_lock.is_locked():
+        if (
+            entry is not None
+            and not entry.read_lock.is_locked()
+            and (entry.write_back_hold is None or not entry.write_back_hold.is_locked())
+        ):
             return True
         per_tag = self._staging.get(key, None)
         if per_tag is None:

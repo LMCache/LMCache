@@ -284,6 +284,15 @@ class L1ManagerInterface(Protocol):
         """Remove a listener before its resources are closed."""
         ...
 
+    def register_write_back_listener(self, listener: L1ManagerListener) -> None:
+        """Register a listener whose written keys stay unevictable until it
+        calls ``release_write_back_holds`` on them."""
+        ...
+
+    def release_write_back_holds(self, keys: list[ObjectKey]) -> None:
+        """Release one write-back hold per key (missing keys are skipped)."""
+        ...
+
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:

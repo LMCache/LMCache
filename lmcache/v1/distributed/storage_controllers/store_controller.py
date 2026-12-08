@@ -274,7 +274,10 @@ class StoreController(StorageControllerInterface):
         self._adapter_ctrl_efd = create_event_notifier()
 
         self._listener = StoreListener()
-        self._l1_manager.register_listener(self._listener)
+        # Written keys arrive with a write-back hold (not evictable) and the
+        # loop releases it once it has submitted or deferred the key, so a
+        # key cannot be evicted before the store loop has even seen it.
+        self._l1_manager.register_write_back_listener(self._listener)
         self._event_bus = get_event_bus()
 
         # (adapter_index, task_id) -> InFlightStoreTask
@@ -358,6 +361,9 @@ class StoreController(StorageControllerInterface):
         self._listener.notify()
         self._thread.join()
         self._cleanup_in_flight_tasks()
+        written, _ = self._listener.pop_pending_changes()
+        if written:  # never processed: release their holds
+            self._l1_manager.release_write_back_holds(written)
         self._listener.close()
         self._adapter_ctrl_efd.close()
         if StoreController._gauge_targets.get(self._l1_manager.config.tag) is self:
@@ -653,13 +659,20 @@ class StoreController(StorageControllerInterface):
 
         # A rewritten key is deleted again once its own store finishes.
         self._deferred_l1_deletions.difference_update(keys)
-        # Lookups read unfull-chunk tails from L1 only, so an L2 copy would
-        # never be read (#6747).
-        keys = [key for key in keys if not is_l1_only(key)]
-        for group in _group_keys_by_shape(keys).values():
-            self._queued.append(group)
-            self._queued_keys.update(group)
-        self._submit_queued()
+        held = keys
+        try:
+            # Lookups read unfull-chunk tails from L1 only, so an L2 copy
+            # would never be read (#6747).
+            keys = [key for key in keys if not is_l1_only(key)]
+            for group in _group_keys_by_shape(keys).values():
+                self._queued.append(group)
+                self._queued_keys.update(group)
+            self._submit_queued()
+        finally:
+            # Submitted keys are read-locked by now; keys still queued wait
+            # for the budget and stay evictable meanwhile (#5863), so the
+            # hold ends here either way.
+            self._l1_manager.release_write_back_holds(held)
 
     def _submit_queued(self) -> None:
         """Submit queued groups, oldest first, while under the budget. Keys
