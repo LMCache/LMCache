@@ -418,6 +418,21 @@ builds it by extracting an ABI-matched ``lmcache`` from an lmcache image (the
       -t <registry>/lmcache-payload:latest .
     docker push <registry>/lmcache-payload:latest
 
+For a vLLM or SGLang image without ``lmcache``, ``docker/Dockerfile.payload.client``
+builds a smaller payload from the ``lmcache-client`` wheel instead, which holds
+only the engine-side connector code. It also ships ``grpcio``, which stock
+engine images may lack. The wheel is built for one Python minor and the torch
+version LMCache pins, so pick a payload that matches your engine image. Nightly
+builds for Python 3.12 (``linux/amd64`` and ``linux/arm64``) are published as
+``lmcache/lmcache-client-payload:latest-nightly-py3.12``:
+
+.. code-block:: bash
+
+    docker build -f docker/Dockerfile.payload.client \
+      --build-arg PYTHON_VERSION=3.12 \
+      --build-arg LMCACHE_CLIENT=lmcache-client==<version> \
+      -t <registry>/lmcache-client-payload:<version>-py3.12 .
+
 **2. Point the engine at it.** ``payloadImage.repository`` has no valid default
 (the inherited image default is not a payload), so set it explicitly; leaving
 ``injection`` unset keeps connection-only wiring.
