@@ -54,6 +54,9 @@ class _LayoutDescEntry:
     shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
+    total_num_kv_heads: int | None = None
+    """KV heads of the whole model, or ``None`` when the engine did not
+    report it (MLA, or engines without the hint)."""
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -173,6 +176,7 @@ class LayoutDescRegistry:
         group_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC,
+        total_num_kv_heads: int | None = None,
     ) -> None:
         """Register a layout descriptor for a (model_name, world_size) pair.
 
@@ -197,6 +201,8 @@ class LayoutDescRegistry:
             shard_replication_desc: How each object group is spread over the kv ranks.
                 Empty (the default) stores every group per rank; otherwise it
                 describes every object group of ``attn_desc``.
+            total_num_kv_heads: KV heads of the whole model, used to map
+                heads across TP sizes; ``None`` if unknown.
 
         Raises:
             ValueError: If the chunk size, hash algorithm, or shard geometry
@@ -242,6 +248,7 @@ class LayoutDescRegistry:
                     group_layout_descs=group_layout_descs,
                     group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
                     shard_replication_desc=shard_replication_desc,
+                    total_num_kv_heads=total_num_kv_heads,
                 )
                 return
 
@@ -267,6 +274,11 @@ class LayoutDescRegistry:
             entry.attn_desc = attn_desc
             entry.group_layout_descs = group_layout_descs
             entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
+            # Kept only while every registration agrees: one that did not
+            # report it (engine-driven, PP, rows not split by head) must not
+            # be read as plain-TP heads.
+            if entry.total_num_kv_heads != total_num_kv_heads:
+                entry.total_num_kv_heads = None
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:
@@ -386,6 +398,24 @@ class LayoutDescRegistry:
             if entry is None:
                 return None
             return entry.group_unfull_chunk_layout_descs or entry.group_layout_descs
+
+    def find_total_num_kv_heads(self, model_name: str, world_size: int) -> int | None:
+        """Look up the model-wide KV head count registered for a pair.
+
+        Args:
+            model_name: The model name.
+            world_size: The world size.
+
+        Returns:
+            The head count, or ``None`` if the pair is unregistered, or any
+            registration since it was first registered did not report the
+            same count.
+        """
+        with self._lock:
+            entry = self._registry.get((model_name, world_size))
+            if entry is None:
+                return None
+            return entry.total_num_kv_heads
 
     def find_attn_desc(self, model_name: str, world_size: int) -> AttnWindowDesc:
         """Look up the attention-window descriptor for a pair.
