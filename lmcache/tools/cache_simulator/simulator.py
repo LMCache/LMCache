@@ -185,8 +185,8 @@ def simulate(
 ) -> dict[str, Any]:
     """
     Replay lookup events through an LRU cache and compute token hit-rate
-    statistics. Touch the hit prefix and then insert the missing suffix.
-    Visit each batch backwards so earlier chunks stay more recent.
+    statistics. Touch the hit prefix, insert the missing suffix, then refresh
+    the request's surviving chunks. Visit each batch in reverse chunk order.
 
     Parameters
     ----------
@@ -299,6 +299,11 @@ def simulate(
             cache.access(h)
         for h in reversed(hashes[hit_prefix:]):
             cache.insert(h)
+
+        # MP refreshes the surviving chunks at session end.
+        for h in reversed(hashes):
+            if cache.contains(h):
+                cache.access(h)
 
         if not fast:
             global_chunk_index += len(hashes)

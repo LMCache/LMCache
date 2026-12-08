@@ -24,9 +24,9 @@ cache-simulator
 ---------------
 
 Replay LMCache lookup-hash JSONL logs to measure the KV-cache token hit
-rate. The simulator uses a fixed-capacity LRU cache. Within each batch of
-hits or inserts, earlier chunks stay more recent so they survive eviction
-longer. Capacity is enforced on each insert.
+rate. The simulator uses a fixed-capacity LRU cache. At the end of each
+request it refreshes the chunks still cached from that request, leaving
+the earliest chunks most recent. Capacity is enforced on each insert.
 
 The tool has three actions:
 
