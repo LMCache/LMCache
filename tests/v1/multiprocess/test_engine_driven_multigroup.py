@@ -5,6 +5,8 @@ Tests for engine-driven multi-group (uniform coverage) transfers.
 
 # Standard
 from contextlib import contextmanager
+from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -42,6 +44,11 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.l2_adapters import raw_block_l2_adapter
+from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
+    RawBlockL2AdapterConfig,
+)
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
@@ -57,6 +64,11 @@ from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     encode_grouped_tensors,
     encode_tensors,
+)
+from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
+    RAW_BLOCK_CI_META_TOTAL_BYTES,
+    RAW_BLOCK_CI_SLOT_BYTES,
+    make_raw_block_file,
 )
 
 
@@ -1459,3 +1471,69 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
     else:
         assert response.context["group_ids"] == [0, 0, 0, 1]
         assert response.context["chunk_indices"] == [0, 1, 2, 2]
+
+
+@pytest.mark.skipif(
+    find_spec("lmcache_rust_raw_block_io") is None,
+    reason="lmcache_rust_raw_block_io is not installed",
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_engine_registration_reports_oversized_raw_block_group(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    """Warn about the offending group before any store, while accepting registration."""
+    # LMCache loggers do not propagate, so caplog's handler is attached directly.
+    adapter_logger = raw_block_l2_adapter.logger
+    monkeypatch.setattr(
+        adapter_logger, "handlers", [*adapter_logger.handlers, caplog.handler]
+    )
+    slot_bytes = RAW_BLOCK_CI_SLOT_BYTES
+    meta_bytes = RAW_BLOCK_CI_META_TOTAL_BYTES
+    path = make_raw_block_file(tmp_path, meta_bytes + 2 * slot_bytes)
+    raw_block = RawBlockL2AdapterConfig(
+        device_path=str(path),
+        slot_bytes=slot_bytes,
+        meta_total_bytes=meta_bytes,
+        use_odirect=False,
+        meta_enable_periodic=False,
+        slot_size_classes_enabled=enabled,
+    )
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=8 * 1024 * 1024, use_lazy=False
+            )
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        l2_adapter_config=L2AdaptersConfig([raw_block]),
+    )
+    context = MPCacheServerContext(config, chunk_size=256)
+    module = EngineDrivenTransferModule(context)
+    try:
+        payload = RegisterEngineDrivenContextPayload(
+            instance_id=1,
+            model_name="mixed-model",
+            world_size=1,
+            block_size=16,
+            num_layers=1,
+            hidden_dim_size=16,
+            dtype_str="float32",
+            use_mla=False,
+            chunk_size=256,
+            num_physical_slots=256,
+            group_layouts=[
+                GroupLayout(1, 16, "float32", 16, 256, kv_size=1),
+                GroupLayout(1, 64, "float32", 16, 256, kv_size=1),
+            ],
+        )
+        module.register_kv_cache_engine_driven_context(payload)
+        assert context.layout_desc_registry.find("mixed-model", 1) is not None
+        assert ("mixed-model object group 1" in caplog.text) is enabled
+        assert (f"at least {slot_bytes + 4096}" in caplog.text) is enabled
+        assert "mixed-model object group 0" not in caplog.text
+    finally:
+        module.close()
+        context.close()

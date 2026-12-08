@@ -40,6 +40,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
     L2TaskId,
+    ObjectLayout,
 )
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -407,6 +408,19 @@ class FaultInjectL2Adapter(L2AdapterInterface):
     def supports_global_eviction(self) -> bool:
         """Whether the inner adapter supports aggregate usage-based eviction."""
         return self._inner.supports_global_eviction
+
+    @property
+    def checks_object_layouts(self) -> bool:
+        """Whether the inner adapter checks registered object layouts."""
+        return self._inner.checks_object_layouts
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        """Forward registered object layouts to the inner adapter unchanged.
+
+        Args:
+            layouts: Registered object layouts.
+        """
+        self._inner.check_object_layouts(layouts)
 
     def report_status(self) -> dict:
         """Return the inner adapter's status, annotated with the fault config.
