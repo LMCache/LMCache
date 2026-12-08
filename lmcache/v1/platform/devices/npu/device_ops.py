@@ -124,7 +124,14 @@ class NpuDeviceOps(DeviceOps):
                 "rebuild LMCache with BUILD_WITH_ASCEND=1 (CANN + torch_npu)."
             ) from exc
         self._block_transfer_kernel = native.multi_layer_block_kv_transfer
-        self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
+        self.bind_native(
+            native,
+            skip={
+                "multi_layer_block_kv_transfer",
+                "alloc_pinned_ptr",
+                "free_pinned_ptr",
+            },
+        )
         self._native_bound = True
 
     def multi_layer_block_kv_transfer(

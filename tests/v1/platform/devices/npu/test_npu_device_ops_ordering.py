@@ -100,7 +100,7 @@ def test_sync_helper_raises_on_acl_error(
 def test_ensure_native_binds_native_ops_and_types(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Native symbols take the place of the torch-baseline members."""
+    """Bind native ops while preserving Python-owned Host allocation methods."""
 
     def _native_recorder(stream_ptr: int, kind: str, payload: bytes) -> None:
         pass
@@ -112,12 +112,18 @@ def test_ensure_native_binds_native_ops_and_types(
         monkeypatch,
         record_completion_on_stream=_native_recorder,
         BatchStep=_NativeBatchStep,
+        alloc_pinned_ptr=Mock(name="legacy_alloc_pinned_ptr"),
+        free_pinned_ptr=Mock(name="legacy_free_pinned_ptr"),
     )
 
     ops = NpuDeviceOps()
+    alloc_host = ops.alloc_pinned_ptr
+    free_host = ops.free_pinned_ptr
     ops.ensure_native()
     assert ops.record_completion_on_stream is _native_recorder
     assert ops.BatchStep is _NativeBatchStep
+    assert ops.alloc_pinned_ptr == alloc_host
+    assert ops.free_pinned_ptr == free_host
 
 
 def test_ensure_native_raises_without_npu_ops(
