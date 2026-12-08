@@ -1353,13 +1353,15 @@ class EngineDrivenTransferContext(TransferContext):
         return picked, [chunk_indices[i] for i in idxs]
 
     def _null_chunk_indices(self, block_ids: list[list[int]]) -> list[list[int]]:
-        """Per group, the chunks whose engine blocks are all the null block.
+        """Per group, the chunks whose copied blocks are all the null block.
 
         Sliding-window groups lose their out-of-window blocks and align-mode
         recurrent (Mamba/linear-attention) groups keep only the block holding
-        the last state, so their earlier chunks are entirely the null block.
-        Those chunks carry no valid KV and must never be stored: object keys
-        are prefix hashes, so a later shorter-prefix hit would restore them.
+        the last state, so a chunk is null when its kept window -- the trailing
+        ``blocks_per_window`` blocks -- is entirely the null block, even if an
+        earlier block of the chunk is real. Those chunks carry no valid KV and
+        must never be stored: object keys are prefix hashes, so a later
+        shorter-prefix hit would restore them.
         Mirrors ``all_null_chunk_masks`` on the lmcache-driven path.
         """
         null_id = self._null_block_id
@@ -1371,7 +1373,12 @@ class EngineDrivenTransferContext(TransferContext):
                 [
                     c
                     for c in range(len(ids) // bpc)
-                    if all(b == null_id for b in ids[c * bpc : (c + 1) * bpc])
+                    if all(
+                        b == null_id
+                        for b in ids[c * bpc : (c + 1) * bpc][
+                            -state.blocks_per_window :
+                        ]
+                    )
                 ]
             )
         return skipped

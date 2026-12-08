@@ -52,6 +52,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
+    kept_blocks_per_chunk,
     retrieve_dma_contexts,
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
@@ -119,15 +120,20 @@ def all_null_chunk_masks(
     blocks_per_chunk: Sequence[int],
     num_chunks: int,
     null_block_id: int = 0,
+    *,
+    kept_blocks_per_chunk: Sequence[int] | None = None,
 ) -> list[list[bool]]:
-    """Mark, per object group, the chunks whose engine block ids are all null.
+    """Mark, per object group, the chunks whose copied block ids are all null.
 
-    A chunk is null for an object group when every block ID of every kernel
-    group equals the server's null marker. Align-mode Mamba/linear
-    layers produce such chunks: only the block holding the last recurrent state
-    is real, so every earlier chunk is null. These chunks must not be stored --
-    the null block carries no valid KV, and object keys are content hashes, so
-    committing them would serve garbage to a later prefix hit.
+    A chunk is null for an object group when every block ID that would be copied
+    from it -- the trailing ``kept_blocks_per_chunk[kg]`` blocks of every kernel
+    group ``kg`` of the object group, or the whole chunk when ``kept_blocks_per_chunk``
+    is None -- equals the server's null marker. Align-mode Mamba/linear layers
+    produce such chunks: only the block holding the last recurrent state is
+    real, so a chunk whose copied window does not reach a real state block is
+    null. These chunks must not be stored -- the null block carries no valid KV,
+    and object keys are content hashes, so committing them would serve garbage
+    to a later prefix hit.
 
     Args:
         block_ids: Raw per-kernel-group engine block ids (before any downsample),
@@ -138,6 +144,8 @@ def all_null_chunk_masks(
         num_chunks: Number of chunks in the request.
         null_block_id: Server-wide block ID denoting absent data. Defaults to
             the historical vLLM null block zero.
+        kept_blocks_per_chunk: Blocks at the end of a chunk that the copy paths
+            actually move, per kernel group. None means the whole chunk is moved.
 
     Returns:
         ``mask[g][i]`` is True iff chunk ``i`` is all-null for object group ``g``.
@@ -149,9 +157,12 @@ def all_null_chunk_masks(
             is_null = True
             for kg in group.kernel_group_indices:
                 bpc = blocks_per_chunk[kg]
+                first = i * bpc
+                if kept_blocks_per_chunk is not None:
+                    first += bpc - kept_blocks_per_chunk[kg]
                 if any(
                     block != null_block_id
-                    for block in block_ids[kg][i * bpc : (i + 1) * bpc]
+                    for block in block_ids[kg][first : (i + 1) * bpc]
                 ):
                     is_null = False
                     break
@@ -1120,10 +1131,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     [],
                 )
 
-            # Chunks whose block ids are all the null block (e.g. align-mode
-            # Mamba chunks holding no real state) carry no valid KV and must not
-            # be committed. Computed on the raw block ids before downsampling
-            # mutates them.
+            # Chunks whose copied blocks are all the null block (e.g. align-mode
+            # Mamba chunks whose kept state window holds no real state) carry no
+            # valid KV and must not be committed. Computed on the raw block ids
+            # before downsampling mutates them; only the trailing blocks that the
+            # downsampler keeps are examined, so the check cannot disagree with
+            # what is copied.
             null_block_id = self._ctx.null_block_id
             skipped_chunks = all_null_chunk_masks(
                 gpu_block_ids,
@@ -1131,6 +1144,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 blocks_per_chunk,
                 num_chunks,
                 null_block_id,
+                kept_blocks_per_chunk=[
+                    kept_blocks_per_chunk(cache_context, group_idx)
+                    for group_idx in range(
+                        cache_context.kv_layer_groups_manager.num_kernel_groups
+                    )
+                ],
             )
 
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
