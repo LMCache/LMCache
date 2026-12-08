@@ -6,13 +6,15 @@ see ``test_quota_api.py``.
 """
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 
 # Third Party
 from fastapi.testclient import TestClient
 import httpx
+import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, Tier
@@ -23,10 +25,16 @@ from lmcache.v1.mp_coordinator.api import (
 )
 from lmcache.v1.mp_coordinator.app import create_app
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
+from lmcache.v1.mp_coordinator.controllers import eviction_http_api
 from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
     FleetEvictionController,
 )
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.mp_coordinator.controllers.prefetch_manager import PrefetchManager
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    MAX_KEYS_PER_REQUEST,
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 
 
 def _client() -> TestClient:
@@ -37,21 +45,26 @@ def _client() -> TestClient:
 # -- Prefetch dispatch -------------------------------------------------------
 
 
-def _prefetch_body(instance_id: str, salt: str = "alice") -> dict:
+def _prefetch_body(
+    instance_id: str, salt: str = "alice", tags: dict[str, str] | None = None
+) -> dict:
     return {
         "instance_id": instance_id,
         "model_name": "m",
         "world_size": 1,
         "token_ids": [1, 2, 3, 4],
         "cache_salt": salt,
+        "tags": tags or {},
     }
 
 
-def _mock_mp_server() -> httpx.AsyncClient:
+def _mock_mp_server(expected_tags: dict[str, str] | None = None) -> httpx.AsyncClient:
     """An outbound client that emulates the target MP server's prefetch API."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/cache/prefetches":
+            if expected_tags is not None:
+                assert json.loads(request.content)["tags"] == expected_tags
             return httpx.Response(
                 202, json={"request_id": "abc", "chunks": 2, "status": "submitted"}
             )
@@ -69,6 +82,8 @@ def test_prefetch_unknown_instance_returns_404():
     with _client() as client:
         resp = client.post("/cache/prefetches", json=_prefetch_body("does-not-exist"))
         assert resp.status_code == 404
+        prefetch = client.app.state.ctx.controllers.get(PrefetchManager)
+        assert prefetch.stats().requests_submitted["unknown_server"] == 1
 
 
 def test_prefetch_submit_then_status_proxy():
@@ -80,9 +95,10 @@ def test_prefetch_submit_then_status_proxy():
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         # Replace the lifespan's real outbound client with a mock MP server.
-        client.app.state.outbound_client = _mock_mp_server()
+        tags = {"adapter": "A"}
+        client.app.state.outbound_client = _mock_mp_server(tags)
 
-        resp = client.post("/cache/prefetches", json=_prefetch_body("mp-1"))
+        resp = client.post("/cache/prefetches", json=_prefetch_body("mp-1", tags=tags))
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
             "instance_id": "mp-1",
@@ -98,6 +114,74 @@ def test_prefetch_submit_then_status_proxy():
             "found_keys": 2,
             "total_keys": 2,
         }
+
+
+def test_prefetch_by_keys_forwards_only_the_keys():
+    """The keys form reaches the server as keys alone: forwarding the empty
+    token fields too would let a server without the keys form read the
+    request as a sub-chunk sequence and answer noop."""
+    forwarded: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(
+            202, json={"request_id": "abc", "chunks": 1, "status": "submitted"}
+        )
+
+    with _pin_client() as client:
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        key = _wire_key(_resolve(client.app.state.ctx)[1])
+
+        resp = client.post(
+            "/cache/prefetches", json={"instance_id": "mp-1", "keys": [key]}
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {
+            "instance_id": "mp-1",
+            "request_id": "abc",
+            "chunks": 1,
+            "status": "submitted",
+        }
+        assert forwarded == [{"keys": [key]}]
+
+
+@pytest.mark.parametrize(
+    "second_key",
+    [
+        pytest.param("other-world-size", id="keys-of-two-setups"),
+        pytest.param("no-world-size", id="kv-rank-without-world-size"),
+    ],
+)
+def test_prefetch_by_keys_rejects_keys_no_single_setup_holds(second_key: str):
+    """One prefetch warms one model's layout, so its keys must share model,
+    world size, salt and tags, and their kv_rank must pack a world size.
+    That is the caller's error, a 422 here, not a 502 relayed from the node."""
+    with _pin_client() as client:
+        ctx = client.app.state.ctx
+        first = _resolve(ctx)[0]
+        if second_key == "other-world-size":
+            second = resolve_chunk_object_keys(
+                hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+            )[0][0]
+        else:
+            second = replace(first, identity=replace(first.identity, kv_rank=0))
+
+        resp = client.post(
+            "/cache/prefetches",
+            json={
+                "instance_id": "mp-1",
+                "keys": [_wire_key(first), _wire_key(second)],
+            },
+        )
+
+        assert resp.status_code == 422, resp.text
 
 
 def test_prefetch_status_unknown_instance_returns_404():
@@ -118,21 +202,41 @@ def _pin_client() -> TestClient:
     return TestClient(create_app(config))
 
 
-def _pin_body(salt: str = "alice") -> dict:
+def _pin_body(salt: str = "alice", tags: dict[str, str] | None = None) -> dict:
     return {
         "model_name": "m",
         "world_size": 1,
         "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
         "cache_salt": salt,
+        "tags": tags or {},
     }
 
 
-def _resolve(ctx, salt: str = "alice") -> list[ObjectKey]:
+def _resolve(
+    ctx, salt: str = "alice", tags: dict[str, str] | None = None
+) -> list[ObjectKey]:
     """Resolve the pin body's keys the same way the handler will."""
-    keys, _ = resolve_object_keys(
-        ctx.token_hasher, "m", 1, [1, 2, 3, 4, 5, 6, 7, 8], salt
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, [1, 2, 3, 4, 5, 6, 7, 8]),
+        "m",
+        1,
+        salt,
+        tags=tags,
     )
     return keys
+
+
+def _wire_key(key: ObjectKey) -> dict:
+    """A key's JSON wire form, as the pin listing returns it."""
+    encoded = key.to_encoded_object_key()
+    return {
+        "chunk_hash_hex": encoded.chunk_hash_hex,
+        "model_name": encoded.model_name,
+        "kv_rank": encoded.kv_rank,
+        "object_group_id": encoded.object_group_id,
+        "cache_salt": encoded.cache_salt,
+        "tags": dict(encoded.tags),
+    }
 
 
 def test_pin_then_unpin_tracks_l2_eviction():
@@ -208,6 +312,90 @@ def test_pin_invalid_cache_salt_returns_400():
         assert resp.status_code == 400
 
 
+def test_pin_and_unpin_select_only_the_requested_tags():
+    tags_a = {"adapter": "A"}
+    tags_b = {"adapter": "B"}
+    with _pin_client() as client:
+        assert (
+            client.post("/cache/pins", json=_pin_body(tags=tags_a)).status_code == 200
+        )
+        pins = client.get("/cache/pins").json()["pins"]
+        assert len(pins) == 2
+        listed_tags = {tuple(sorted(pin["key"]["tags"].items())) for pin in pins}
+        assert listed_tags == {tuple(sorted(tags_a.items()))}
+
+        response = client.request("DELETE", "/cache/pins", json=_pin_body(tags=tags_b))
+        assert response.json()["affected"] == 2
+        assert client.get("/cache/pins").json()["total"] == 2
+
+        response = client.request("DELETE", "/cache/pins", json=_pin_body(tags=tags_a))
+        assert response.json()["affected"] == 2
+        assert client.get("/cache/pins").json()["total"] == 0
+
+
+def test_pin_by_keys_pins_only_the_named_mid_prompt_chunk():
+    """The keys form pins exactly the keys given -- here the second chunk of
+    a prompt without its prefix chunk -- and unpin by keys releases them."""
+    with _pin_client() as client:
+        ctx = client.app.state.ctx
+        second_chunk = _resolve(ctx)[1]
+        body = {"keys": [_wire_key(second_chunk)]}
+
+        resp = client.post("/cache/pins", json=body)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"requested": 1, "affected": 1, "status": "pinned"}
+        pins = client.get("/cache/pins").json()["pins"]
+        assert [p["key"]["chunk_hash_hex"] for p in pins] == [
+            second_chunk.chunk_hash.hex()
+        ]
+
+        resp = client.request("DELETE", "/cache/pins", json=body)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"requested": 1, "affected": 1, "status": "unpinned"}
+        assert client.get("/cache/pins").json() == {"total": 0, "pins": []}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"model_name": "m", "world_size": 1}, id="neither-form"),
+        pytest.param({"token_ids": [1, 2, 3, 4]}, id="tokens-without-model"),
+        pytest.param(
+            {"model_name": "m", "token_ids": [1, 2, 3, 4]},
+            id="tokens-without-world-size",
+        ),
+        pytest.param("both-forms", id="both-forms"),
+        pytest.param("too-many-keys", id="too-many-keys"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("POST", "/cache/pins"),
+        ("DELETE", "/cache/pins"),
+        ("POST", "/cache/delete"),
+        ("POST", "/cache/prefetches"),
+    ],
+)
+def test_key_controls_reject_request_without_exactly_one_form(
+    method: str, path: str, body: dict | str
+):
+    """Pin, delete and prefetch bodies carry exactly one of keys / token_ids;
+    the tokens form needs model_name and world_size -- a defaulted world size
+    would resolve another parallel setup's keys and report success -- and
+    the keys form is capped at MAX_KEYS_PER_REQUEST. Anything else is a
+    422."""
+    with _pin_client() as client:
+        key = _wire_key(_resolve(client.app.state.ctx)[0])
+        if body == "both-forms":
+            body = {**_pin_body(), "keys": [key]}
+        elif body == "too-many-keys":
+            body = {"keys": [key] * (MAX_KEYS_PER_REQUEST + 1)}
+        assert isinstance(body, dict)
+        request_body = {**body, "instance_id": "mp-1"}
+        assert client.request(method, path, json=request_body).status_code == 422
+
+
 def test_list_pins_empty_table():
     """No pins yet: an empty page with total 0, not a 404."""
     with _pin_client() as client:
@@ -237,6 +425,7 @@ def test_list_pins_shows_pinned_keys_with_counts():
                     "kv_rank": k.kv_rank,
                     "object_group_id": 0,
                     "cache_salt": "alice",
+                    "tags": {},
                 },
                 "pin_count": 2,
             }
@@ -295,16 +484,23 @@ def test_list_pins_pages_and_validates_bounds():
 # -- Delete dispatch (coordinator resolves; key-addressed L1 + L2 to the node) --
 
 
-def _delete_client() -> TestClient:
+def _delete_client(extra_config: Mapping[str, object] | None = None) -> TestClient:
     """A coordinator with a small chunk_size so short token sequences resolve."""
     config = MPCoordinatorConfig(
-        health_check_interval=0.0, eviction_check_interval=0.0, chunk_size=4
+        health_check_interval=0.0,
+        eviction_check_interval=0.0,
+        chunk_size=4,
+        extra_config=extra_config or {},
     )
     return TestClient(create_app(config))
 
 
 def _delete_body(
-    instance_id: str, salt: str = "alice", tier: str = "all", force: bool = False
+    instance_id: str,
+    salt: str = "alice",
+    tier: str = "all",
+    force: bool = False,
+    tags: dict[str, str] | None = None,
 ) -> dict:
     return {
         "instance_id": instance_id,
@@ -312,15 +508,22 @@ def _delete_body(
         "world_size": 1,
         "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
         "cache_salt": salt,
+        "tags": tags or {},
         "tier": tier,
         "force": force,
     }
 
 
-def _resolve_delete(ctx, salt: str = "alice") -> list[ObjectKey]:
+def _resolve_delete(
+    ctx, salt: str = "alice", tags: dict[str, str] | None = None
+) -> list[ObjectKey]:
     """Resolve the delete body's keys the same way the handler will."""
-    keys, _ = resolve_object_keys(
-        ctx.token_hasher, "m", 1, [1, 2, 3, 4, 5, 6, 7, 8], salt
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, [1, 2, 3, 4, 5, 6, 7, 8]),
+        "m",
+        1,
+        salt,
+        tags=tags,
     )
     return keys
 
@@ -417,6 +620,40 @@ def test_delete_all_tier_single_call_both_tiers():
         assert len(deletes[0]["keys"]) == n
 
 
+def test_delete_dispatch_preserves_matching_tags():
+    deletes: list = []
+    tags = {"adapter": "A"}
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["adapter"]}
+    ) as client:
+        ctx = client.app.state.ctx
+        _store(ctx, _resolve_delete(ctx, tags={"adapter": "B"}))
+
+        response = client.post(
+            "/cache/delete", json=_delete_body("mp-1", tier="l2", tags=tags)
+        )
+
+        assert response.status_code == 200, response.text
+        assert {tuple(sorted(key["tags"].items())) for key in deletes[0]["keys"]} == {
+            tuple(sorted(tags.items()))
+        }
+
+
+@pytest.mark.parametrize("tags", [{"": "bad"}, {"adapter": 1}, {"adapter": None}])
+@pytest.mark.parametrize(
+    "path", ["/directory/lookup", "/cache/pins", "/cache/delete", "/cache/prefetches"]
+)
+def test_token_controls_reject_invalid_matching_tags(path: str, tags: dict) -> None:
+    body = {
+        **_pin_body(),
+        "instance_id": "mp-1",
+        "tags": tags,
+    }
+    with _pin_client() as client:
+        response = client.post(path, json=body)
+        assert response.status_code == 422, response.text
+
+
 def test_delete_non_force_holds_back_l2_pinned_key():
     """Non-force delete drops an L2-pinned key from the (single) delete set."""
     deletes: list = []
@@ -464,6 +701,38 @@ def test_delete_force_removes_and_drops_l2_pin():
         assert resp.json()["skipped"] == 0
         # ...and the coordinator dropped the L2 pin.
         assert eviction.filter_unpinned([keys[0]]) == [keys[0]]
+
+
+def test_delete_force_keeps_the_pin_when_its_removal_cannot_be_saved(tmp_path):
+    """The server's delete cannot be undone, so a forced delete whose pin
+    removal fails to save keeps the pin, and says both things in its 503."""
+    deletes: list = []
+    (tmp_path / "blocker").write_text("")  # metadata cannot be written under it
+    config = MPCoordinatorConfig(
+        health_check_interval=0.0,
+        eviction_check_interval=0.0,
+        chunk_size=4,
+        metadata_path=str(tmp_path / "blocker" / "metadata.json"),
+    )
+    with TestClient(create_app(config)) as client:
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        ctx = client.app.state.ctx
+        eviction = ctx.controllers.get(FleetEvictionController)
+        client.app.state.outbound_client = _mock_delete_server(deletes)
+        keys = _resolve_delete(ctx)
+        eviction.pin([keys[0]])
+
+        resp = client.post("/cache/delete", json=_delete_body("mp-1", force=True))
+
+        assert resp.status_code == 503
+        assert "deleted on 'mp-1'" in resp.json()["detail"]
+        # The delete itself went out...
+        assert len(deletes) == 1
+        # ...but the pin stays, matching the document on disk.
+        assert eviction.filter_unpinned([keys[0]]) == []
 
 
 def test_delete_l1_tier_ignores_l2_pins():
@@ -522,7 +791,9 @@ OTHER = [11, 12, 13, 14, 15, 16, 17, 18]
 
 def _keys_in_groups(ctx, tokens=TOKENS, salt="alice", groups=GROUPS):
     """The keys a fleet with separate object groups stores for ``tokens``."""
-    keys, _ = resolve_object_keys(ctx.token_hasher, "m", 1, tokens, salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, tokens), "m", 1, salt
+    )
     return [replace(key, object_group_id=g) for g in groups for key in keys]
 
 
@@ -613,14 +884,72 @@ def test_a_model_without_separate_groups_pins_exactly_as_before():
 
 
 @contextmanager
-def _registered_delete_client(deletes: list) -> Iterator[TestClient]:
-    with _delete_client() as client:
+def _registered_delete_client(
+    deletes: list, extra_config: Mapping[str, object] | None = None
+) -> Iterator[TestClient]:
+    with _delete_client(extra_config) as client:
         client.post(
             "/instances",
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         client.app.state.outbound_client = _mock_delete_server(deletes)
         yield client
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [(None, {"base", "variant"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
+)
+def test_token_delete_optional_tag_overrides(
+    override: list[str] | None, expected: set[str]
+) -> None:
+    deletes: list[dict[str, object]] = []
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
+        ctx = client.app.state.ctx
+        tags = {"revision": "r1"}
+        variants = {
+            "base": _resolve_delete(ctx, tags=tags)[0],
+            "variant": _resolve_delete(ctx, tags={**tags, "variant": "a"})[0],
+            "encoded": _resolve_delete(ctx, tags={**tags, "encoding": "packed"})[0],
+        }
+        other_salt = _resolve_delete(ctx, salt="bob", tags={**tags, "variant": "a"})[0]
+        _store(ctx, [*variants.values(), other_salt])
+        body = _delete_body("mp-1", tier="l2", tags=tags)
+        body["token_ids"] = TOKENS[:4]
+        if override is not None:
+            body["optional_tags"] = override
+
+        response = client.post("/cache/delete", json=body)
+
+    assert response.status_code == 200, response.text
+    [call] = deletes
+    assert call["keys"] == [_wire_key(variants[name]) for name in sorted(expected)]
+
+
+@pytest.mark.parametrize("keys_form", [False, True])
+def test_delete_rejects_invalid_optional_tags(keys_form: bool) -> None:
+    deletes: list[dict[str, object]] = []
+    with _registered_delete_client(deletes) as client:
+        if keys_form:
+            key = _resolve_delete(client.app.state.ctx)[0]
+            body = {
+                "instance_id": "mp-1",
+                "keys": [_wire_key(key)],
+                "optional_tags": [],
+            }
+        else:
+            body = {**_delete_body("mp-1"), "optional_tags": [""]}
+        response = client.post("/cache/delete", json=body)
+    assert response.status_code == 422
+    assert "optional_tags" in response.text
+    assert not deletes
+
+
+def test_invalid_token_delete_default() -> None:
+    with pytest.raises(ValueError, match="token_delete_optional_tags"):
+        _delete_client({"token_delete_optional_tags": "variant"})
 
 
 def test_a_delete_reaches_every_object_group():
@@ -636,6 +965,155 @@ def test_a_delete_reaches_every_object_group():
         [call] = deletes
         assert {k["object_group_id"] for k in call["keys"]} == set(GROUPS)
         assert len(call["keys"]) == len(keys)
+
+
+def test_a_delete_by_key_removes_only_that_chunk_in_every_group():
+    """The keys form names one mid-prompt chunk; the delete reaches it in
+    every object group it is stored in, once per key even when the caller
+    passes the chunk's key in several groups (as the directory lists it),
+    and leaves the prefix chunk alone."""
+    deletes: list = []
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
+        ctx = client.app.state.ctx
+        second_chunk = _resolve(ctx)[1]
+        tagged = ObjectKey(
+            identity=replace(second_chunk.identity, tags={"variant": "a"})
+        )
+        _store(ctx, [*_keys_in_groups(ctx), tagged])
+        keys_in_two_groups = [replace(second_chunk, object_group_id=g) for g in (0, 1)]
+
+        resp = client.post(
+            "/cache/delete",
+            json={
+                "instance_id": "mp-1",
+                "keys": [_wire_key(k) for k in keys_in_two_groups],
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["requested"] == 1  # one chunk, named twice
+        [call] = deletes
+        assert {k["chunk_hash_hex"] for k in call["keys"]} == {
+            second_chunk.chunk_hash.hex()
+        }
+        assert sorted(k["object_group_id"] for k in call["keys"]) == list(GROUPS)
+        assert all(not key["tags"] for key in call["keys"])
+
+
+def test_a_delete_by_key_reaches_every_rank_of_the_chunk():
+    """With TP=2 the directory lists one key per rank; deleting the one a
+    lookup returned must remove the chunk on both ranks, or it stays
+    half-present and unusable. Another parallel setup's copy is left."""
+    deletes: list = []
+    with _registered_delete_client(deletes) as client:
+        ctx = client.app.state.ctx
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
+        tp1 = _resolve(ctx)
+        _store(ctx, tp2 + tp1)
+        second_chunk_rank0 = tp2[2]
+
+        resp = client.post(
+            "/cache/delete",
+            json={"instance_id": "mp-1", "keys": [_wire_key(second_chunk_rank0)]},
+        )
+
+        assert resp.status_code == 200, resp.text
+        [call] = deletes
+        assert sorted(k["kv_rank"] for k in call["keys"]) == sorted(
+            key.kv_rank for key in tp2[2:]
+        )
+        assert {k["chunk_hash_hex"] for k in call["keys"]} == {
+            second_chunk_rank0.chunk_hash.hex()
+        }
+
+
+def test_a_pin_by_key_holds_back_every_rank_from_a_delete_by_key():
+    """At TP=2, pinning a chunk's rank-0 key covers both ranks, so a non-force
+    delete by the same key sends nothing rather than deleting rank 1 and
+    leaving a pinned, unusable chunk. Unpinning by the other rank's key
+    releases it."""
+    deletes: list = []
+    with _registered_delete_client(deletes) as client:
+        ctx = client.app.state.ctx
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
+        _store(ctx, tp2)
+        rank0, rank1 = _wire_key(tp2[2]), _wire_key(tp2[3])
+        delete_body = {"instance_id": "mp-1", "keys": [rank0]}
+        assert client.post("/cache/pins", json={"keys": [rank0]}).status_code == 200
+
+        resp = client.post("/cache/delete", json=delete_body)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {
+            "instance_id": "mp-1",
+            "requested": 1,
+            "affected": 0,
+            "skipped": 2,
+            "status": "deleted",
+        }
+        assert deletes == []
+
+        unpin = client.request("DELETE", "/cache/pins", json={"keys": [rank1]})
+        assert unpin.status_code == 200, unpin.text
+        assert client.post("/cache/delete", json=delete_body).status_code == 200
+        [call] = deletes
+        assert sorted(k["kv_rank"] for k in call["keys"]) == sorted(
+            key.kv_rank for key in tp2[2:]
+        )
+
+
+def test_an_expanded_delete_is_sent_in_node_sized_batches(monkeypatch):
+    """Expansion across groups and ranks can outgrow the node's per-request
+    limit, so the delete goes out in batches of at most MAX_DELETE_BATCH keys
+    and the reply adds the batches up."""
+    monkeypatch.setattr(eviction_http_api, "MAX_DELETE_BATCH", 4)
+    deletes: list = []
+    with _registered_delete_client(deletes) as client:
+        ctx = client.app.state.ctx
+        keys = _keys_in_groups(ctx)
+        _store(ctx, keys)
+
+        resp = client.post("/cache/delete", json=_delete_body("mp-1", tier="l2"))
+
+        assert resp.status_code == 200, resp.text
+        assert [len(call["keys"]) for call in deletes] == [4, 2]
+        assert resp.json()["affected"] == len(keys)
+
+
+def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
+    """Earlier batches cannot be undone, so a node failure on a later one is
+    a 502 that says how many keys were already removed."""
+    monkeypatch.setattr(eviction_http_api, "MAX_DELETE_BATCH", 4)
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = json.loads(request.content)["keys"]
+        calls.append(len(keys))
+        if len(calls) > 1:
+            return httpx.Response(500, json={"detail": "boom"})
+        return httpx.Response(200, json={"deleted": len(keys), "skipped": 0})
+
+    with _delete_client() as client:
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        _store(client.app.state.ctx, _keys_in_groups(client.app.state.ctx))
+
+        resp = client.post("/cache/delete", json=_delete_body("mp-1", tier="l2"))
+
+        assert resp.status_code == 502
+        assert "after 4 keys were deleted" in resp.json()["detail"]
+        assert calls == [4, 2]
 
 
 def test_a_delete_sends_only_the_groups_the_chunk_is_stored_in():

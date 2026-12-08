@@ -33,16 +33,21 @@ import argparse
 import html
 import json
 import logging
+import struct
 
 # First Party
-from lmcache.cli.metrics import Metrics
+from lmcache.cli.commands.base import positive_int
 from lmcache.tools.cache_simulator.lru_cache import LRUCacheFast
-from lmcache.v1.multiprocess.custom_types import CBMatchResult
+from lmcache.v1.common.custom_types import CBMatchResult
+from lmcache.v1.common.metrics import Metrics
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.multiprocess.modules.blend.matcher import BlendTokenRangeMatcher
-from lmcache.v1.multiprocess.token_hasher import TokenHasher
 
 #: Name of the span the tracing subscriber emits per traced request.
 TRACE_SPAN_NAME = "mp.request.trace"
+
+#: Instrumentation scope of the Dynamo frontend's request-trace ``otel`` sink.
+DYNAMO_TRACE_SCOPE = "dynamo.request_trace"
 
 _SIZE_SUFFIXES: dict[str, int] = {"k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
 _DEFAULT_CAPACITY_START = 4096
@@ -231,6 +236,56 @@ def _lmcache_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
         )
 
 
+def _chat_text(request: dict[str, Any]) -> str:
+    """A chat request's text in prompt order: tools, then each message.
+
+    Chat templates render the tools ahead of the conversation. Each message
+    adds its role and its text (the ``text`` parts of a list content).
+    """
+    parts: list[str] = []
+    if request.get("tools"):
+        parts.append(json.dumps(request["tools"], ensure_ascii=False, sort_keys=True))
+    for message in request["messages"]:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content)
+        parts.append(f"{message['role']}\n{content or ''}")
+    return "\n".join(parts)
+
+
+def _dynamo_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
+    """Records in one line of the ``dynamo`` trace format.
+
+    A line is an OTLP JSON logs batch from the Dynamo frontend's request
+    trace sink. A ``request_payload`` record holds the chat request as text,
+    so its ids are that text packed four UTF-8 bytes per integer (about one
+    per token) and results are an estimate. Other records, and the marker
+    Dynamo sends without the request when a record is over its size limit,
+    are skipped.
+    """
+    for resource_logs in line.get("resourceLogs", []):
+        for scope_logs in resource_logs.get("scopeLogs", []):
+            if scope_logs.get("scope", {}).get("name") != DYNAMO_TRACE_SCOPE:
+                continue
+            for log in scope_logs.get("logRecords", []):
+                attrs = {
+                    a["key"]: _attribute_value(a["value"]) for a in log["attributes"]
+                }
+                if attrs["event_type"] != "request_payload":
+                    continue
+                request = json.loads(attrs["payload"])["payload"].get("request")
+                if request is None:
+                    continue
+                data = _chat_text(request).encode("utf-8")
+                data += b"\0" * (-len(data) % 4)
+                yield TraceRecord(
+                    timestamp_ns=int(log["timeUnixNano"]),
+                    model=attrs["model"],
+                    input_ids=list(struct.unpack(f">{len(data) // 4}I", data)),
+                    request_id=attrs["rid"],
+                )
+
+
 @dataclass(frozen=True)
 class TraceFormat:
     """A producer format: how to read it and what it expects to find.
@@ -253,6 +308,14 @@ TRACE_FORMATS: dict[str, TraceFormat] = {
         expects=(
             f"{TRACE_SPAN_NAME} spans with lmcache.input_ids, which the MP "
             "server emits under --enable-token-trace and the collector's file "
+            "exporter writes"
+        ),
+    ),
+    "dynamo": TraceFormat(
+        read=_dynamo_records,
+        expects=(
+            f"{DYNAMO_TRACE_SCOPE} request_payload log records, which the Dynamo "
+            "frontend's request trace otel sink sends and the collector's file "
             "exporter writes"
         ),
     ),
@@ -380,22 +443,25 @@ def replay(
     For each request, in order: the leading run of cached chunk hashes is
     the prefix hit; the matcher is probed with the full prompt and its
     matches are reconciled with :func:`select_non_prefix_segments`; the
-    request's chunks are then registered with the matcher and inserted in
-    the LRU (prefix hits are touched, not re-inserted), and every chunk the
-    LRU evicts is removed from the matcher so later probes cannot match it.
+    request's chunks are then inserted in the LRU (prefix hits are touched,
+    not re-inserted), and every chunk the LRU evicts is removed from the
+    matcher. The request's retained suffix is registered after all insertions
+    so chunks evicted and reinserted within the request remain matchable,
+    while chunks outside the final cache cannot match later probes.
 
     Args:
         records: Requests in replay order.
         hashes: Chunk hashes per request, as from :func:`hash_records`.
         chunk_size: Tokens per chunk the hashes were computed with.
-        capacity_tokens: Cache capacity in tokens.
+        capacity_tokens: Cache capacity in tokens. Only whole chunks fit;
+            smaller budgets yield zero prefix and non-prefix hits.
 
     Returns:
         Aggregate and per-request hit accounting.
     """
-    capacity_chunks = max(1, capacity_tokens // chunk_size)
+    capacity_chunks = capacity_tokens // chunk_size
     cache = LRUCacheFast(capacity_chunks)
-    matcher = BlendTokenRangeMatcher(chunk_size)
+    matcher = BlendTokenRangeMatcher(chunk_size) if capacity_chunks else None
 
     total_tokens = 0
     prefix_total = 0
@@ -412,7 +478,7 @@ def replay(
         prefix_tokens = hit_prefix * chunk_size
 
         non_prefix_tokens = 0
-        if chunk_hashes:
+        if matcher is not None and chunk_hashes:
             segments = select_non_prefix_segments(
                 matcher.match_sub_sequence(record.input_ids), prefix_tokens
             )
@@ -420,7 +486,6 @@ def replay(
             # token coverage.
             non_prefix_tokens = sum(s.cur_ed - s.cur_st for s in segments)
 
-            matcher.on_new_token_hashes(record.input_ids, chunk_hashes)
             for i, h in enumerate(chunk_hashes):
                 if i < hit_prefix:
                     cache.access(h)
@@ -428,6 +493,17 @@ def replay(
                 evicted = cache.insert(h)
                 if evicted is not None:
                     matcher.remove_chunks([evicted])
+
+            # Chained hashes are distinct within a request, so touching or
+            # inserting each once in order retains its capacity-sized suffix.
+            # Register after eviction so a reinserted chunk keeps its fingerprint.
+            retained_start = max(0, len(chunk_hashes) - capacity_chunks)
+            token_offset = retained_start * chunk_size
+            matcher.on_new_token_hashes(
+                record.input_ids[token_offset:],
+                chunk_hashes[retained_start:],
+                position_offset=token_offset,
+            )
 
         total_tokens += len(record.input_ids)
         prefix_total += prefix_tokens
@@ -724,7 +800,7 @@ def add_trace_analyze_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--chunk-size",
         nargs="+",
-        type=int,
+        type=positive_int,
         default=[256],
         metavar="TOKENS",
         help="Chunk size(s) to simulate (default: 256)",
@@ -771,7 +847,7 @@ def run_trace_analyze(args: argparse.Namespace, metrics: Metrics) -> None:
     # summary; only problems are worth printing here.
     for name in (
         "lmcache.v1.multiprocess.modules.blend.matcher",
-        "lmcache.v1.multiprocess.token_hasher",
+        "lmcache.v1.common.token_hasher",
     ):
         logging.getLogger(name).setLevel(logging.WARNING)
 

@@ -2,31 +2,35 @@
 """Mooncake Transfer Engine implementation of the transfer channel abstraction."""
 
 # Standard
-from typing import Union
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Union
 import os
 import threading
 
 # Third Party
-from mooncake.engine import TransferEngine
 import msgspec
 import zmq
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.transfer_channel.api import (
+    TransferChannelAddress,
+    TransferChannelTransferResult,
+)
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.transfer_channel.abstract import (
     TransferChannelClient,
     TransferChannelContext,
     TransferChannelServer,
 )
-from lmcache.v1.distributed.transfer_channel.api import (
-    TransferChannelAddress,
-    TransferChannelReadResult,
-)
 from lmcache.v1.distributed.transfer_channel.factory import (
     register_transfer_channel_factory,
 )
-from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
+
+if TYPE_CHECKING:
+    # Third Party
+    from mooncake.engine import TransferEngine
 
 logger = init_logger(__name__)
 
@@ -59,6 +63,48 @@ def collect_env_var() -> tuple[str, str]:
     mc_te_protocol = os.getenv("MC_TE_PROTOCOL", "tcp")
     mc_te_device_id = os.getenv("MC_TE_DEVICE", "")
     return mc_te_protocol, mc_te_device_id
+
+
+def _supports_whole_batch_status_check(engine: "TransferEngine") -> bool:
+    """Return whether ``engine`` provides non-blocking whole-batch status checks.
+
+    Mooncake introduced ``batch_transfer_check_status(batch_ids)`` alongside the
+    whole-batch ``transfer_check_status`` fix. Older bindings only check task 0
+    in ``transfer_check_status`` and do not expose ``batch_transfer_check_status``.
+    """
+    return callable(getattr(engine, "batch_transfer_check_status", None))
+
+
+def _best_effort_free_batches(engine: "TransferEngine", batch_ids: list[int]) -> None:
+    """Release ``batch_ids`` without blocking when ``free_batch_id`` is available."""
+    free_batch_id = getattr(engine, "free_batch_id", None)
+    if not callable(free_batch_id):
+        return
+    for batch_id in batch_ids:
+        try:
+            free_batch_id(batch_id)
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            logger.warning(
+                "Failed to free Mooncake batch_id %s during cleanup",
+                batch_id,
+                exc_info=True,
+            )
+
+
+@dataclass
+class _PendingTransferTask:
+    """In-flight Mooncake batch handle(s) for a single transfer task.
+
+    When the engine supports whole-batch status checks, one batch covers all
+    objects (``pending_batches`` maps ``batch_id -> None``). On legacy engines
+    where ``transfer_check_status`` inspects only task 0, multi-buffer transfers
+    are split into single-buffer batches (``batch_id -> object_index``).
+    """
+
+    object_count: int
+    pending_batches: dict[int, int | None]
+    succeeded_mask: list[bool]
+    undrained_mask: list[bool]
 
 
 ############################################################
@@ -98,23 +144,190 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         self._remote_buffer_ptr = remote_buffer_ptr
 
         self._task_counter = 0
-        # task_id -> (xfer_handle, remote_addresses)
-        self._tasks: dict[int, tuple] = {}
+        self._tasks: dict[int, _PendingTransferTask] = {}
         self._lock = threading.Lock()
+        self._warned_legacy_split = False
 
     def submit_read(
         self,
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
+        local_region: int | None = None,
     ) -> int:
         """Submit a read transfer from the remote addresses to the local addresses.
 
         Args:
             local_addresses: The local addresses to read into.
             remote_addresses: The remote addresses to read from.
+            local_region: Must be None (L1).
 
         Returns:
             A unique task ID for this transfer.
+        """
+        if local_region is not None:
+            raise ValueError("mooncake_te only reads into the L1 buffer")
+        return self._submit_transfer("READ", local_addresses, remote_addresses)
+
+    def submit_write(
+        self,
+        local_addresses: list[TransferChannelAddress],
+        remote_addresses: list[TransferChannelAddress],
+    ) -> int:
+        """Submit a write transfer from the local addresses to the remote addresses.
+
+        Args:
+            local_addresses: The local addresses to send from.
+            remote_addresses: The remote addresses to write into.
+
+        Returns:
+            A unique task ID for this transfer.
+        """
+        return self._submit_transfer("WRITE", local_addresses, remote_addresses)
+
+    def _apply_polled_statuses(
+        self,
+        task: _PendingTransferTask,
+        polled: list[tuple[int, int]],
+    ) -> int | None:
+        """Record terminal batch statuses on ``task``; return unexpected code if any.
+
+        Must be called while holding ``self._lock``.
+        """
+        unexpected_status: int | None = None
+        for batch_id, status in polled:
+            if batch_id not in task.pending_batches:
+                continue
+            if status == 0:
+                continue
+            obj_idx = task.pending_batches.pop(batch_id)
+            if status == 1:
+                if obj_idx is None:
+                    task.succeeded_mask = [True] * task.object_count
+                else:
+                    task.succeeded_mask[obj_idx] = True
+            elif status == -1:
+                logger.error(
+                    "Transfer failed %s batch_id %s",
+                    self._remote_session_id,
+                    batch_id,
+                )
+            elif status == -2:
+                if obj_idx is None:
+                    task.undrained_mask = [True] * task.object_count
+                else:
+                    task.undrained_mask[obj_idx] = True
+                logger.error(
+                    "Transfer timed out or left sibling DMA in flight %s batch_id %s",
+                    self._remote_session_id,
+                    batch_id,
+                )
+            elif unexpected_status is None:
+                unexpected_status = status
+        return unexpected_status
+
+    def query_status(self, task_id: int) -> TransferChannelTransferResult:
+        """Query the status of a previously submitted read or write.
+
+        Args:
+            task_id: The ID of the transfer task to query.
+
+        Returns:
+            A TransferChannelTransferResult indicating whether the transfer is
+            finished and which objects succeeded (if finished).
+
+        Raises:
+            KeyError: ``task_id`` is unknown or was already reported finished.
+            RuntimeError: The engine reported an unknown status code.
+        """
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise KeyError(f"Unknown transfer task id: {task_id}")
+            if not task.pending_batches:
+                self._tasks.pop(task_id, None)
+                return TransferChannelTransferResult(
+                    finished=True,
+                    succeeded_mask=list(task.succeeded_mask),
+                    undrained_mask=list(task.undrained_mask),
+                )
+            pending_ids = list(task.pending_batches.keys())
+
+        engine = self._ctx.mooncake_te_engine
+        polled: list[tuple[int, int]] = []
+        try:
+            for batch_id in pending_ids:
+                polled.append((batch_id, engine.transfer_check_status(batch_id)))
+        except Exception:
+            # Never re-poll batch handles that already returned a terminal
+            # status (Mooncake frees handles immediately on terminal check).
+            if polled:
+                with self._lock:
+                    if self._tasks.get(task_id) is task:
+                        self._apply_polled_statuses(task, polled)
+            raise
+
+        with self._lock:
+            if self._tasks.get(task_id) is not task:
+                raise KeyError(f"Unknown transfer task id: {task_id}")
+            unexpected_status = self._apply_polled_statuses(task, polled)
+            if unexpected_status is not None:
+                self._tasks.pop(task_id, None)
+                raise RuntimeError(
+                    f"unexpected mooncake transfer engine status: {unexpected_status}"
+                )
+            if task.pending_batches:
+                return TransferChannelTransferResult(finished=False, succeeded_mask=[])
+            self._tasks.pop(task_id, None)
+            return TransferChannelTransferResult(
+                finished=True,
+                succeeded_mask=list(task.succeeded_mask),
+                undrained_mask=list(task.undrained_mask),
+            )
+
+    def close(self) -> None:
+        """
+        Close the transfer channel, releasing any pending tasks and the remote handle.
+        """
+        with self._lock:
+            tasks = list(self._tasks.values())
+            self._tasks.clear()
+        batch_ids = [
+            batch_id for task in tasks for batch_id in task.pending_batches.keys()
+        ]
+        if batch_ids:
+            _best_effort_free_batches(self._ctx.mooncake_te_engine, batch_ids)
+
+    def _validate_batch_id(self, batch_id: int, operation: str) -> None:
+        if batch_id == 0 or batch_id == INVALID_BATCH_ID:
+            raise RuntimeError(
+                f"Failed to submit async {operation.lower()}. "
+                f"Peer {self._remote_session_id} is probably not running, "
+                "not reachable, or the remote metadata is invalid."
+            )
+        if batch_id < 0 or batch_id >= (1 << 63):
+            raise RuntimeError(f"Invalid batch ID returned: {batch_id}")
+
+    def _submit_transfer(
+        self,
+        operation: str,
+        local_addresses: list[TransferChannelAddress],
+        remote_addresses: list[TransferChannelAddress],
+    ) -> int:
+        """Submit one batched transfer and return its task id.
+
+        Args:
+            operation: ``"READ"`` (remote to local) or ``"WRITE"`` (local to
+                remote).
+            local_addresses: The local addresses of the transfer.
+            remote_addresses: The remote addresses of the transfer.
+
+        Raises:
+            ValueError: The two address lists differ in length, or an object
+                has different sizes on the two sides.
+            RuntimeError: The engine refused the first batch, so nothing is in
+                flight. If a later per-buffer batch is refused, the task is
+                still returned and reports the unsubmitted buffers as failed
+                once the submitted ones finish.
         """
         if len(local_addresses) != len(remote_addresses):
             raise ValueError(
@@ -130,86 +343,91 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             if a[0].size != a[1].size:
                 raise ValueError("local and remote sizes must match")
             data_lengths.append(a[0].size)
-        batch_id = self._ctx.mooncake_te_engine.batch_transfer_async_read(
-            self._remote_session_id,
-            local_ptrs,
-            remote_ptrs,
-            data_lengths,
+
+        object_count = len(remote_addresses)
+        if object_count == 0:
+            task = _PendingTransferTask(
+                object_count=0,
+                pending_batches={},
+                succeeded_mask=[],
+                undrained_mask=[],
+            )
+            with self._lock:
+                task_id = self._task_counter
+                self._task_counter += 1
+                self._tasks[task_id] = task
+            return task_id
+
+        engine = self._ctx.mooncake_te_engine
+        submit = (
+            engine.batch_transfer_async_write
+            if operation == "WRITE"
+            else engine.batch_transfer_async_read
         )
 
-        if batch_id == 0 or batch_id == INVALID_BATCH_ID:
-            raise RuntimeError(
-                "Failed to submit async read. "
-                f"Peer {self._remote_session_id} is probably not running, "
-                "not reachable, or the remote metadata is invalid."
+        pending_batches: dict[int, int | None] = {}
+        if _supports_whole_batch_status_check(engine) or object_count == 1:
+            batch_id = submit(
+                self._remote_session_id,
+                local_ptrs,
+                remote_ptrs,
+                data_lengths,
             )
+            self._validate_batch_id(batch_id, operation)
+            pending_batches[batch_id] = None
+        else:
+            # Legacy Mooncake TE bindings check only task index 0 in
+            # transfer_check_status(batch_id). Split multi-buffer transfers into
+            # one single-buffer batch per object so completion polling tracks
+            # every buffer non-blockingly.
+            if not self._warned_legacy_split:
+                self._warned_legacy_split = True
+                logger.warning(
+                    "Mooncake TransferEngine lacks batch_transfer_check_status; "
+                    "splitting multi-buffer transfers into per-buffer batches "
+                    "to ensure whole-transfer completion for peer %s",
+                    self._remote_session_id,
+                )
+            for idx, (local_ptr, remote_ptr, length) in enumerate(
+                zip(local_ptrs, remote_ptrs, data_lengths, strict=True)
+            ):
+                try:
+                    batch_id = submit(
+                        self._remote_session_id,
+                        [local_ptr],
+                        [remote_ptr],
+                        [length],
+                    )
+                    self._validate_batch_id(batch_id, operation)
+                    if batch_id in pending_batches:
+                        raise RuntimeError(f"Duplicate batch ID returned: {batch_id}")
+                except Exception:
+                    if not pending_batches:
+                        raise
+                    # Batches already submitted cannot be cancelled and keep
+                    # accessing the caller's buffers, so the task must stay in
+                    # flight until they drain; unsubmitted buffers are failed.
+                    logger.exception(
+                        "Submitted %d of %d buffers to peer %s; "
+                        "reporting the rest as failed",
+                        len(pending_batches),
+                        object_count,
+                        self._remote_session_id,
+                    )
+                    break
+                pending_batches[batch_id] = idx
 
-        if batch_id < 0 or batch_id >= (1 << 63):
-            raise RuntimeError(f"Invalid batch ID returned: {batch_id}")
-
+        task = _PendingTransferTask(
+            object_count=object_count,
+            pending_batches=pending_batches,
+            succeeded_mask=[False] * object_count,
+            undrained_mask=[False] * object_count,
+        )
         with self._lock:
             task_id = self._task_counter
             self._task_counter += 1
-            self._tasks[task_id] = (batch_id, list(remote_addresses))
+            self._tasks[task_id] = task
         return task_id
-
-    def query_read_status(self, task_id: int) -> TransferChannelReadResult:
-        """
-        Query the status of a previously submitted read transfer.
-
-        Args:
-            task_id: The ID of the transfer task to query.
-
-        Returns:
-            A TransferChannelReadResult indicating whether the transfer is finished
-            and which objects succeeded (if finished).
-        """
-        with self._lock:
-            if task_id not in self._tasks:
-                raise KeyError(f"Unknown read task id: {task_id}")
-            batch_id, remote_addresses = self._tasks[task_id]
-
-        status = self._ctx.mooncake_te_engine.transfer_check_status(batch_id)
-        if status == 0:
-            return TransferChannelReadResult(finished=False, succeeded_mask=[])
-
-        # Transfer still in progress, continue polling
-        with self._lock:
-            self._tasks.pop(task_id, None)
-        if status == 1:
-            return TransferChannelReadResult(
-                finished=True, succeeded_mask=[True] * len(remote_addresses)
-            )
-        elif status == -1:
-            logger.error(
-                "Transfer failed %s batch_id %s",
-                self._remote_session_id,
-                batch_id,
-            )
-            return TransferChannelReadResult(
-                finished=True, succeeded_mask=[False] * len(remote_addresses)
-            )
-        elif status == -2:
-            logger.error(
-                "Transfer timed out %s batch_id %s",
-                self._remote_session_id,
-                batch_id,
-            )
-            return TransferChannelReadResult(
-                finished=True, succeeded_mask=[False] * len(remote_addresses)
-            )
-
-        raise RuntimeError(f"unexpected mooncake transfer engine status: {status}")
-
-    def close(self) -> None:
-        """
-        Close the transfer channel, releasing any pending tasks and the remote handle.
-
-        Note:
-            Mooncake Transfer Engine does not need anything when we close the client
-            because reads do not create a remote handle that needs to be released.
-        """
-        pass
 
 
 ############################################################
@@ -219,9 +437,9 @@ class MooncakeTeTransferChannelServer(TransferChannelServer):
     """
     Note:
         The server uses a ZMQ REP socket for the metadata handshake.
-        It's not using LMCache MQ because we think that's an overkill
+        It's not using the LMCache request transport because we think that's an overkill
         and we don't want to register the transfer-channel specific
-        functions into the global LMCache MQ.
+        functions into the global LMCache request transport.
     """
 
     def __init__(
@@ -316,11 +534,21 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         """
         Creates the transfer channel context using mooncake_te.
 
+        Import the optional SDK only when creating this context, so discovering
+        transfer-channel factories does not load Mooncake's native libraries.
+
         Args:
             l1_memory_desc: The description of the local L1 memory buffer to register.
             listen_url: The URL to listen on for incoming connections.
             advertise_url: The URL to advertise to peers for them to connect to us.
+
+        Raises:
+            ImportError: If the Mooncake SDK or one of its dependencies cannot
+                be imported.
         """
+        # Third Party
+        from mooncake.engine import TransferEngine
+
         self._l1_memory_desc = l1_memory_desc
         self.listen_url = listen_url
         self.advertise_url = advertise_url
@@ -377,7 +605,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         return self._l1_memory_desc
 
     @property
-    def mooncake_te_engine(self) -> TransferEngine:
+    def mooncake_te_engine(self) -> "TransferEngine":
         """Return the Mooncake Transfer Engine owned by this context."""
         return self._mooncake_te_engine
 
@@ -392,6 +620,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
     def get_transfer_channel_address(
         self,
         lmcache_addresses: list[tuple[int, int]],
+        region: int | None = None,
     ) -> list[TransferChannelAddress]:
         """
         Validate the given LMCache addresses (offset, size) against the
@@ -400,11 +629,14 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         Args:
             lmcache_addresses: List of (offset, size) tuples representing the LMCache
                 addresses.
+            region: Must be None (L1).
 
         Returns:
             A list of TransferChannelAddress corresponding to the given LMCache
             addresses.
         """
+        if region is not None:
+            raise ValueError("mooncake_te only reads into the L1 buffer")
         size = self._l1_memory_desc.size
         out = []
         for offset, obj_size in lmcache_addresses:

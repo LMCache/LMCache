@@ -10,6 +10,11 @@ FROM vllm/vllm-openai-rocm:latest
 ARG PYTORCH_ROCM_ARCH="gfx942,gfx950"
 ENV PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH}
 
+RUN if ! command -v curl >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # Build LMCache from source with HIP extensions.
 # PyPI lmcache>=0.4 ships only binary wheels (no sdist), so `--no-binary`
 # cannot force a source build.  Cloning the repo ensures HIP extensions
@@ -21,6 +26,7 @@ ENV MAX_JOBS=${max_jobs}
 ARG LMCACHE_VERSION=dev
 RUN git clone --depth 1 -b ${LMCACHE_VERSION} https://github.com/LMCache/LMCache.git /tmp/lmcache && \
     cd /tmp/lmcache && \
+    { [ ! -f tools/ensure_rust.sh ] || . tools/ensure_rust.sh; } && \
     uv pip install --system --no-cache -r requirements/build.txt && \
     BUILD_WITH_HIP=1 CXX=hipcc \
     uv pip install --system --no-cache --no-build-isolation . && \
@@ -30,14 +36,4 @@ RUN git clone --depth 1 -b ${LMCACHE_VERSION} https://github.com/LMCache/LMCache
 # Build (no repo context needed — everything is cloned from git):
 # docker build -f docker/Dockerfile.rocm-lightweight -t 'lmcache/vllm-openai-rocm:light' docker/
 
-# Run:
-# export HF_TOKEN=<your_huggingface_token>
-# docker run --device /dev/kfd --device /dev/dri --group-add video \
-#    -v ~/.cache/huggingface:/root/.cache/huggingface \
-#    --env "HF_TOKEN=$HF_TOKEN" \
-#    -p 8000:8000 \
-#    --ipc=host \
-#    lmcache/vllm-openai-rocm:light \
-#    --model Qwen/Qwen3-0.6B \
-#    --kv-transfer-config \
-#    '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}'
+# Run this image as the vLLM side of an LMCache MP deployment. See docker/README.md.

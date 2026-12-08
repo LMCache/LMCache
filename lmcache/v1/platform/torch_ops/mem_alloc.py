@@ -10,7 +10,7 @@ import warnings
 import torch
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform._device_detect import (
     current_device_spec,
     get_torch_device,
@@ -118,6 +118,19 @@ def free_pinned_ptr(ptr: int) -> None:
 
     # Release the tensor object for that pointer reference
     _tensor_registry.pop(ptr, None)
+
+
+def pinned_registration_span(size: int) -> int:
+    """Non-CUDA equivalent of the native registration-span query.
+
+    Args:
+        size: Size in bytes of a pinned pool.
+
+    Returns:
+        ``size``: these pools are never registered in pieces, so a transfer
+        anywhere inside one is valid.
+    """
+    return size
 
 
 def batched_memcpy(src_ptrs: list[int], dst_ptrs: list[int], sizes: list[int]) -> None:

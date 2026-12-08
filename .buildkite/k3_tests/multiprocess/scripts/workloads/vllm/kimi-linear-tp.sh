@@ -20,17 +20,11 @@
 #
 # Flow (2 GPUs, TP=2):
 #   1. Launch the LMCache server (kept alive for the whole test) + vLLM.
-#   2. vLLM run: send one long deterministic (greedy) completion request; vLLM
-#      computes it from scratch and populates LMCache. Capture output A.
-#   3. Reset vLLM's local prefix cache, keeping the LMCache server running, so
-#      the request's prefix KV -- including the per-rank linear-attention state
-#      -- must be served by LMCache.
-#   4. LMCache retrieve run: send the identical request. Capture output B.
-#   5. Assert A == B. A broken cross-rank restore hands the non-zero ranks the
-#      wrong state shard, which diverges the greedy decode -- so the outputs
-#      differ. The stored state is byte-reloaded (not recomputed), so a correct
-#      run is deterministic and the two outputs match exactly.
-#   6. Assert LMCache actually served retrieves in run 2 (non-vacuous).
+#   2. Fill both caches with a cold request.
+#   3. Replay the request with vLLM's local APC as the numerical reference.
+#   4. Clear only local APC and replay again using LMCache.
+#   5. Require the same cached prefix on both paths, an LMCache retrieve on
+#      each TP rank, and identical generated token IDs for the two replays.
 set -e
 set -o pipefail
 
@@ -43,16 +37,18 @@ source "${SCRIPT_DIR}/../verification/l1-round-trip-verification.sh"
 
 # ── Configuration ───────────────────────────────────────────
 LMCACHE_PORT="${LMCACHE_PORT:-6555}"
+LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
 VLLM_PORT="${VLLM_PORT:-8000}"
-ENGINE_PORT="$VLLM_PORT"
 BUILD_ID="${BUILD_ID:-local_$$}"
 PID_FILE="/tmp/lmcache_mp_pids_${BUILD_ID}"
 LMCACHE_LOG="/tmp/build_${BUILD_ID}_lmcache.log"
 
+# At TP=2, an MLA page needs about 944 tokens to cover a KDA state page.
+# Use 960 to fit that state and satisfy vLLM's 64-token checkpoint alignment.
 # vLLM block size == LMCache chunk size for this model. 'align' requires
 # block_size <= max_num_batched_tokens < 2*block_size so every prefill step
 # advances exactly one block (one reusable linear-attention snapshot per chunk).
-CHUNK_SIZE="${CHUNK_SIZE:-944}"
+CHUNK_SIZE="${CHUNK_SIZE:-960}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1500}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.8}"
 # Readiness timeout for the vLLM launch. This is owned by the test (a 48B TP-shard
@@ -68,9 +64,7 @@ if [ "$SEPARATE_OBJECT_GROUPS" = "1" ] || [ "$SEPARATE_OBJECT_GROUPS" = "true" ]
     SEPARATE_OBJECT_GROUPS_ARG="--separate-object-groups"
 fi
 
-# Tokens to generate per request. Greedy (temperature 0); a divergence in the
-# resumed state shows up within the first few tokens, but a longer generation
-# makes an accidental match astronomically unlikely.
+# Maximum number of tokens to generate in each greedy completion.
 MAX_TOKENS="${MAX_TOKENS:-128}"
 # Seconds to let async LMCache stores drain before clearing vLLM's local cache.
 STORE_DRAIN_SECONDS="${STORE_DRAIN_SECONDS:-20}"
@@ -79,8 +73,6 @@ RESULTS_DIR="${RESULTS_DIR:-/tmp/lmcache_ci_results_${BUILD_ID}}"
 TP_DIR="$RESULTS_DIR/kimi_linear_tp"
 mkdir -p "$TP_DIR"
 PROMPT_FILE="$TP_DIR/prompt.txt"
-OUT_A="$TP_DIR/output_vllm_run.txt"
-OUT_B="$TP_DIR/output_retrieve_run.txt"
 
 VLLM_PID=""
 
@@ -97,12 +89,20 @@ echo ""
 # Sets the global VLLM_PID and appends it to PID_FILE for cleanup.
 launch_vllm() {
     local log_file="$1"
+    local vmm_config=""
+    if [[ "${VLLM_TARGET_DEVICE:-}" == "xpu" ]]; then
+        vmm_config=', "lmcache.mp.use_vmm_api": false'
+    fi
     echo "=== Launching vLLM (Kimi-Linear, TP=2, port $VLLM_PORT) ==="
     echo "Log: $log_file"
     # Save and unset VLLM_PORT: vLLM's internal get_open_port() would otherwise
     # collide with the serving port for torch.distributed.
     local saved_port="$VLLM_PORT"
     unset VLLM_PORT
+    local -a mamba_args=()
+    if vllm_supports_mamba_cache_mode; then
+        mamba_args=(--mamba-cache-mode align)
+    fi
 
     VLLM_SERVER_DEV_MODE=1 vllm serve "$MODEL" \
         --tensor-parallel-size 2 \
@@ -111,13 +111,13 @@ launch_vllm() {
         --no-enable-flashinfer-autotune \
         --enable-prefix-caching \
         --moe-backend triton \
-        --mamba-cache-mode align \
+        "${mamba_args[@]}" \
         --max-model-len auto \
         --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --port "$saved_port" \
         --block-size "$CHUNK_SIZE" \
-        --kv-transfer-config "{\"kv_connector\":\"LMCacheMPConnector\", \"kv_role\":\"kv_both\", \"kv_load_failure_policy\": \"recompute\", \"kv_connector_extra_config\": {\"lmcache.mp.host\": \"$LMCACHE_REQUEST_SCHEME://localhost\", \"lmcache.mp.port\": $LMCACHE_PORT, \"lmcache.mp.mq_timeout\": 120}}" \
+        --kv-transfer-config "{\"kv_connector\":\"LMCacheMPConnector\", \"kv_role\":\"kv_both\", \"kv_load_failure_policy\": \"recompute\", \"kv_connector_extra_config\": {\"lmcache.mp.host\": \"$LMCACHE_REQUEST_SCHEME://localhost\", \"lmcache.mp.port\": $LMCACHE_PORT, \"lmcache.mp.mq_timeout\": 120${vmm_config}}}" \
         > "$log_file" 2>&1 &
     VLLM_PID=$!
     echo "$VLLM_PID" >> "$PID_FILE"
@@ -137,6 +137,7 @@ lmcache server \
     --transport "$LMCACHE_REQUEST_TRANSPORT" \
     --host localhost \
     --port "$LMCACHE_PORT" \
+    --http-port "$LMCACHE_HTTP_PORT" \
     --chunk-size "$CHUNK_SIZE" \
     --l1-size-gb 80 \
     --eviction-policy LRU \
@@ -155,8 +156,11 @@ l1_round_trip_build_prompt \
     "$PROMPT_FILE" \
     $'\n\nSummarize the manual page text above:'
 
-# ── 3. vLLM run: compute from scratch, populating LMCache ───
+# ── 3. Start vLLM and compare the two cached replays ─────────
 launch_vllm "/tmp/build_${BUILD_ID}_vllm.log"
 
-# ── 4-6. Clear local APC, retrieve from LMCache, and verify ──
-l1_round_trip_run "Kimi-Linear cross-TP-rank KV"
+MODEL="$MODEL" CHUNK_SIZE="$CHUNK_SIZE" MAX_TOKENS="$MAX_TOKENS" \
+    VLLM_PORT="$VLLM_PORT" \
+    LMCACHE_LOG="$LMCACHE_LOG" LMCACHE_HTTP_PORT="$LMCACHE_HTTP_PORT" \
+    PROMPT_FILE="$PROMPT_FILE" STORE_DRAIN_SECONDS="$STORE_DRAIN_SECONDS" \
+    python3 "${SCRIPT_DIR}/kimi_linear_tp_verify.py"

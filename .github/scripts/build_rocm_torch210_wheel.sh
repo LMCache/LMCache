@@ -48,6 +48,7 @@ find csrc -name '*.hip' -delete 2>/dev/null || true
 export BUILD_WITH_HIP=1
 export CXX=hipcc
 export PYTORCH_ROCM_ARCH
+. tools/ensure_rust.sh
 "${PY}" setup.py bdist_wheel --dist-dir=dist_rocm_torch210_raw
 
 raw_wheels=(dist_rocm_torch210_raw/*.whl)
@@ -72,7 +73,7 @@ if Path("lmcache/integration/atom").is_dir():
     atom_paths = (
         "lmcache/integration/atom/__init__.py",
         "lmcache/integration/atom/multi_process_adapter.py",
-        "lmcache/v1/gpu_connector/kv_format/detectors/atom.py",
+        "lmcache/v1/common/kv_format/detectors/atom.py",
     )
     for path in atom_paths:
         assert path in names, f"ROCm torch 2.10 wheel is missing {path}"

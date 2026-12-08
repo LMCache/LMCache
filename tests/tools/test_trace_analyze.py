@@ -4,6 +4,7 @@
 # Standard
 from pathlib import Path
 import json
+import struct
 
 # Third Party
 import pytest
@@ -99,6 +100,28 @@ class TestLoadTraceRecords:
         (rec,) = load_trace_records([path])
         assert rec == TraceRecord(5, "m", [7], "x")
 
+    def test_dynamo_format(self) -> None:
+        records = load_trace_records(
+            [FIXTURE.with_name("dynamo.jsonl")], trace_format="dynamo"
+        )
+
+        # The size-limit marker, the request_end record and the LMCache span
+        # are skipped; dyn-c's response was dropped but its request counts.
+        assert [r.request_id for r in records] == ["dyn-a", "dyn-c", "dyn-b"]
+        assert records[0].timestamp_ns == 1_792_617_070_080_000_000
+        assert records[1].model == "Qwen/Qwen3-1.7B"
+        texts = [
+            struct.pack(f">{len(r.input_ids)}I", *r.input_ids).rstrip(b"\0").decode()
+            for r in records
+        ]
+        assert texts[0] == (
+            "system\nYou are the support assistant for an LLM serving team. "
+            "Answer briefly, quote exact flag names, and say when something is "
+            "not supported.\nuser\nHow do I turn on the token trace?"
+        )
+        # Tools come first, as chat templates render them.
+        assert texts[2].startswith('[{"function": {"description": "Get the current')
+
 
 # ---------------------------------------------------------------------------
 # Prefix replay
@@ -138,6 +161,22 @@ class TestPrefixReplay:
         (res,) = analyze([_record(1, [1, 2, 3]), _record(2, [1, 2, 3])], [4], [64])
         assert res.total_tokens == 6
         assert res.prefix_hit_tokens == 0
+
+    def test_budget_smaller_than_one_chunk(self) -> None:
+        records = [
+            _record(1, [1, 2, 3, 4]),
+            _record(2, [1, 2, 3, 4]),
+            _record(3, [9, 1, 2, 3, 4]),
+        ]
+        too_small, exact = analyze(records, [4], [3, 4])
+
+        assert too_small.capacity_chunks == 0
+        assert too_small.per_request_prefix_hit_tokens == [0, 0, 0]
+        assert too_small.per_request_non_prefix_hit_tokens == [0, 0, 0]
+        assert too_small.eviction_count == 0
+        assert too_small.total_tokens == 13
+        assert exact.per_request_prefix_hit_tokens == [0, 4, 0]
+        assert exact.per_request_non_prefix_hit_tokens == [0, 0, 4]
 
     def test_grid_order_and_hash_sharing(self) -> None:
         results = analyze(self.RECORDS, [4, 8], [8, 16])
@@ -193,6 +232,30 @@ class TestBlendReplay:
         # request then evicts the filler.
         assert res.eviction_count == 6
         assert res.per_request_non_prefix_hit_tokens == [0, 0, 0]
+
+    @pytest.mark.parametrize("capacity_chunks", [1, 2])
+    @pytest.mark.parametrize(
+        ("query_tokens", "expected_hit_tokens"),
+        [([99, 9, 10, 11, 12], 4), ([99, 1, 2, 3, 4], 0)],
+        ids=["resident-suffix", "evicted-prefix"],
+    )
+    def test_oversize_replay_matches_only_resident_chunks(
+        self,
+        capacity_chunks: int,
+        query_tokens: list[int],
+        expected_hit_tokens: int,
+    ) -> None:
+        """Replaying more chunks than fit retains only the suffix in both indexes."""
+        repeat = _record(2, self.STORED.input_ids)
+        shifted = _record(3, query_tokens)
+        (res,) = analyze([self.STORED, repeat, shifted], [4], [capacity_chunks * 4])
+
+        assert res.per_request_prefix_hit_tokens == [0, 0, 0]
+        assert res.per_request_non_prefix_hit_tokens == [
+            0,
+            capacity_chunks * 4,
+            expected_hit_tokens,
+        ]
 
 
 # ---------------------------------------------------------------------------

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
-from pathlib import Path
 import subprocess
 import sys
 import textwrap
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+# First Party
+from tests.import_utils import lmcache_path, lmcache_subprocess_env
 
 
 def _run_import_script(script: str) -> None:
@@ -20,7 +20,8 @@ def _run_import_script(script: str) -> None:
     """
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(script)],
-        cwd=_REPO_ROOT,
+        cwd=lmcache_path().parent,
+        env=lmcache_subprocess_env(),
         text=True,
         capture_output=True,
         check=False,
@@ -38,12 +39,12 @@ def test_memory_allocators_package_has_no_allocator_exports() -> None:
         """
         import sys
 
-        import lmcache.v1.memory_allocators as allocators
+        import lmcache.v1.server_common.memory.allocators as allocators
 
         loaded = sorted(
             name
             for name in sys.modules
-            if name.startswith("lmcache.v1.memory_allocators.")
+            if name.startswith("lmcache.v1.server_common.memory.allocators.")
         )
         assert loaded == [], loaded
         assert not hasattr(allocators, "__all__")
@@ -57,11 +58,10 @@ def test_allocator_submodule_first_import_keeps_core_surface() -> None:
     """Importing concrete allocator modules first does not create a cycle."""
     _run_import_script(
         """
-        from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-            PagedAddressManager,
-            PagedTensorMemoryAllocator,
+        from lmcache.v1.server_common.memory.allocators import (
+            paged_tensor_memory_allocator as paged,
         )
-        from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+        from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
             TensorMemoryAllocator,
         )
         from lmcache.v1.memory_management import (
@@ -69,8 +69,8 @@ def test_allocator_submodule_first_import_keeps_core_surface() -> None:
             MemoryFormat,
         )
 
-        assert PagedAddressManager.__name__ == "PagedAddressManager"
-        assert PagedTensorMemoryAllocator.__name__ == "PagedTensorMemoryAllocator"
+        assert paged.PagedAddressManager.__name__ == "PagedAddressManager"
+        assert paged.PagedTensorMemoryAllocator.__name__ == "PagedTensorMemoryAllocator"
         assert TensorMemoryAllocator.__name__ == "TensorMemoryAllocator"
         assert MemoryAllocatorInterface.__name__ == "MemoryAllocatorInterface"
         assert MemoryFormat.KV_2LTD.name == "KV_2LTD"
@@ -82,10 +82,10 @@ def test_multiple_allocator_submodule_imports_keep_core_surface() -> None:
     """Concrete allocator imports do not disturb core memory_management imports."""
     _run_import_script(
         """
-        from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+        from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
             DevDaxMemoryAllocator,
         )
-        from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+        from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
             TensorMemoryAllocator,
         )
         from lmcache.v1.memory_management import (
