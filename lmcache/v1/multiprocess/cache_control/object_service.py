@@ -71,8 +71,8 @@ class ObjectService:
         """Return the live L2 adapter inventory.
 
         Returns:
-            ``{"adapters": [{index, type_name, tier, primary, reconfigurable},
-            ...]}`` (empty list when no backends are configured).
+            A dict with an ``adapters`` list. Each entry includes ``index``,
+            ``type_name``, ``tier``, ``primary``, ``reconfigurable`` and ``read_order``.
             ``reconfigurable`` is ``True`` for adapters that accept runtime
             ``/reconfigure`` operations; the ``{backend}`` path parameter for
             those routes is the adapter's ``type_name``. This is the single live
@@ -86,6 +86,7 @@ class ObjectService:
                 {
                     "index": i,
                     "type_name": desc.type_name,
+                    "read_order": None if desc.read_order == -1 else desc.read_order,
                     "tier": _SUPPORTED_TIER.value,
                     "primary": i == 0,
                     "reconfigurable": desc.type_name in reconfigurable,

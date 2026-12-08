@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 # First Party
 from lmcache.v1.common.json_utils import make_json_safe, safe_asdict
+from lmcache.v1.distributed.config import StorageManagerConfig
+from lmcache.v1.distributed.l2_adapters.config import get_type_name_for_config
 from lmcache.v1.multiprocess.http_apis.dependencies import get_context
 
 router = APIRouter()
@@ -55,6 +57,19 @@ async def config(request: Request) -> Any:
     for name, cfg in configs.items():
         if is_dataclass(cfg) and not isinstance(cfg, type):
             result[name] = safe_asdict(cfg)
+            if isinstance(cfg, StorageManagerConfig):
+                entries = result[name]["l2_adapter_config"]["adapters"]
+                for index, adapter in enumerate(cfg.l2_adapter_config.adapters):
+                    # Preserve structured fields supplied by dataclass plugins.
+                    entry = entries[index] if isinstance(entries[index], dict) else {}
+                    entry.update(
+                        index=index,
+                        type_name=get_type_name_for_config(adapter),
+                        read_order=None
+                        if adapter.read_order == -1
+                        else adapter.read_order,
+                    )
+                    entries[index] = entry
         else:
             result[name] = make_json_safe(cfg)
     return _IndentedJSONResponse(content=result)
@@ -77,7 +92,7 @@ async def list_adapters(request: Request) -> dict[str, object]:
 
     Returns:
         dict[str, object]: ``{"adapters": [{"index", "type_name", "tier",
-        "primary", "reconfigurable"}, ...]}``. Pass a ``reconfigurable``
+        "primary", "reconfigurable", "read_order"}, ...]}``. Pass a ``reconfigurable``
         adapter's ``type_name`` as the ``{backend}`` path parameter to
         ``GET /reconfigure/{backend}/l2/status`` and the reconfigure operations.
 

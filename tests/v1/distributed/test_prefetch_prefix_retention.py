@@ -3,9 +3,10 @@
 
 # Standard
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
+from unittest.mock import patch
 
 # Third Party
 import pytest
@@ -26,6 +27,10 @@ from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.eviction import L1EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
+    FaultInjectL2Adapter,
+    FaultInjectL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -315,3 +320,48 @@ def test_empty_hits_leave_eviction_state_empty() -> None:
         assert [row.get_indices_list() for row in result.hit_cells] == [[], []]
         assert cache.policies[0].get_num_tracked_keys() == 0
         assert cache.managers[0].get_staging_memory_usage() == 0
+
+
+def test_failed_preferred_load_leaves_the_other_replica_for_a_later_request() -> None:
+    """Both lookups hit. A failed load releases both locks and leaves L1 empty."""
+    inner_config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10)
+    config = FaultInjectL2AdapterConfig(inner_config, rate=1, seed=0, gap_indices=())
+    config.read_order = 1
+    inner = MockL2Adapter(inner_config)
+    groups = make_groups((0,))
+    keys = groups[0].keys
+    spec = PrefetchTaskSpec(key_groups=groups, lock_mode=PrefetchLockMode.NO_LOCK)
+    with (
+        closing(FaultInjectL2Adapter(inner, rate=1, seed=0, gap_indices=())) as failing,
+        cache_context() as cache,
+    ):
+        seed_l2(inner, keys)
+        seed_l2(cache.adapter, keys)
+        cache.controller.add_adapter(1, failing, L2AdapterDescriptor(1, config))
+
+        with (
+            patch.object(
+                failing, "submit_load_task", wraps=failing.submit_load_task
+            ) as preferred,
+            patch.object(
+                cache.adapter, "submit_load_task", wraps=cache.adapter.submit_load_task
+            ) as backup,
+        ):
+            first = prefetch(cache.controller, spec)
+            assert preferred.called
+            backup.assert_not_called()
+        assert first.hit_cells[0].popcount() == 0
+        assert resident_keys(cache.managers[0], keys) == set()
+        deadline = monotonic() + 5
+        while (
+            inner.debug_get_locked_key_count()
+            or cache.adapter.debug_get_locked_key_count()
+        ):
+            assert monotonic() < deadline, (
+                "L2 read locks remained after the failed load"
+            )
+            sleep(0.01)
+
+        assert cache.controller.request_remove_adapter(1).wait(timeout=5)
+        second = prefetch(cache.controller, spec)
+        assert second.l2_hit_cells[0].get_indices_list() == list(range(len(keys)))

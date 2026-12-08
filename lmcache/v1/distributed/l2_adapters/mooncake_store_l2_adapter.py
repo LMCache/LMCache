@@ -40,6 +40,7 @@ _LMCACHE_ONLY_KEYS = {
     "num_workers",
     "eviction",
     "per_op_workers",
+    "read_order",
 }
 
 
@@ -88,7 +89,7 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
         """Construct a config from a raw configuration dict.
 
         LMCache-only keys (``type``, ``num_workers``, ``eviction``,
-        ``per_op_workers``) are consumed locally.  All other keys are
+        ``per_op_workers``, ``read_order``) are consumed locally. All other keys are
         forwarded to mooncake as string values.
 
         Args:
@@ -98,7 +99,7 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             A validated ``MooncakeStoreL2AdapterConfig``.
 
         Raises:
-            ValueError: If ``num_workers`` or ``per_op_workers`` values
+            ValueError: If ``read_order``, ``num_workers`` or ``per_op_workers`` values
                 are invalid.
         """
         num_workers = cast(int, d.get("num_workers", 4))  # validated in __init__
@@ -113,11 +114,14 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             if v is not None:
                 setup[k] = str(v)
 
-        return cls(
+        config = cls(
             setup_config=setup,
             num_workers=num_workers,
             per_op_workers=per_op_workers,
         )
+        if "read_order" in d:
+            config.read_order = d["read_order"]
+        return config
 
     @classmethod
     def help(cls) -> str:

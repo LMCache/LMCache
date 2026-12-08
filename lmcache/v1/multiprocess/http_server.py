@@ -339,7 +339,9 @@ def run_http_server(
             "the observability event bus: remove --disable-observability."
         )
     _configs["mp"] = mp_config
-    _configs["storage_manager"] = storage_manager_config
+    _configs["storage_manager"] = storage_manager_config.snapshot_read_orders(
+        mp_config.p2p_config.read_order
+    )
     _configs["observability"] = obs_config
     _configs["http"] = http_config
     _configs["coordinator"] = coordinator_config

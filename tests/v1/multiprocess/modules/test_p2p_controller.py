@@ -4,7 +4,9 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from unittest.mock import MagicMock
+from contextlib import closing
+from dataclasses import replace
+from unittest.mock import MagicMock, patch
 
 # Third Party
 import httpx
@@ -26,8 +28,11 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
 )
+from lmcache.v1.distributed.config import parse_args
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.modules import p2p_controller
@@ -635,6 +640,45 @@ def test_reconcile_adds_new_peer() -> None:
     assert config.peer_mq_server_url == "grpc://10.0.0.2:5555"
     assert config.peer_transfer_channel_server_url == "tc-host:9"
     assert controller.report_status()["p2p_peers"] == ["peerA"]
+
+
+@pytest.mark.parametrize("order", [None, 3])
+def test_discovered_peers_inherit_read_order(order: int | None) -> None:
+    """One coordinator poll installs both peers with the same effective order."""
+    storage = parse_args(
+        ["--l1-size-gb", "0.01", "--no-l1-use-lazy", "--eviction-policy", "noop"]
+    )
+    ctx = MagicMock()
+    with (
+        closing(StorageManager(replace(storage, p2p_read_order=order))) as manager,
+        patch.object(p2p_controller, "initialize_transfer_channel_context"),
+        patch.object(p2p_controller, "delete_transfer_channel_context"),
+        patch.object(p2p_l2_adapter, "get_transfer_channel_context"),
+        patch.object(p2p_l2_adapter, "P2PClient"),
+        patch.object(httpx, "Client") as http_client,
+        patch.object(p2p_controller, "create_periodic_thread") as schedule,
+    ):
+        ctx.storage_manager = manager
+        http_client.return_value.get.return_value = _instances_response(
+            [_entry("self", "me:1"), _entry("peer-a", "a:2"), _entry("peer-b", "b:3")]
+        )
+        with closing(
+            P2PController(
+                ctx,
+                P2PConfig(advertise_url="me:1", read_order=order),
+                CoordinatorConfig(),
+                instance_id="self",
+            )
+        ) as controller:
+            schedule.return_value.start.assert_called_once()
+            schedule.call_args.kwargs["execute_fn"]()
+            assert controller.report_status()["p2p_peers"] == ["peer-a", "peer-b"]
+            expected = -1 if order is None else order
+            assert [d.read_order for d, _ in manager.l2_adapters()] == [
+                expected,
+                expected,
+            ]
+        assert manager.l2_adapters() == []
 
 
 def test_new_peer_adapter_follows_the_p2p_write_settings():

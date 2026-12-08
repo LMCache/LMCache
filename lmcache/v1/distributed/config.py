@@ -5,6 +5,7 @@ Configuration for distributed storage manager
 """
 
 # Standard
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypeVar, cast
 import argparse
@@ -22,6 +23,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
     add_l2_adapters_args,
     get_type_name_for_config,
     parse_args_to_l2_adapters_config,
+    validate_read_order,
 )
 from lmcache.v1.platform import current_device_spec
 
@@ -785,6 +787,9 @@ class StorageManagerConfig:
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
 
+    p2p_read_order: int | None = None
+    """Read order reserved for the local server's discovered peers."""
+
     def __post_init__(self) -> None:
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
@@ -831,6 +836,50 @@ class StorageManagerConfig:
                 self.prefetch_policy,
             )
 
+    def snapshot_read_orders(
+        self, peer_order: int | None = None
+    ) -> "StorageManagerConfig":
+        """Capture and validate the adapter orders used at startup.
+
+        Args:
+            peer_order: MP peer group order, if provided by the server.
+
+        Returns:
+            A storage configuration with private copies of the adapter configs.
+            Other settings, including L1 managers, retain their original values.
+
+        Raises:
+            ValueError: If the effective orders conflict or the policy is unsupported.
+        """
+        return replace(
+            self,
+            l2_adapter_config=replace(
+                self.l2_adapter_config,
+                adapters=[copy(adapter) for adapter in self.l2_adapter_config.adapters],
+            ),
+            p2p_read_order=self.p2p_read_order if peer_order is None else peer_order,
+        )
+
+    def validate_read_orders(self) -> None:
+        """Validate explicit L2 orders and the reserved peer order before use.
+
+        Raises:
+            ValueError: If an order is invalid, duplicated or unsupported by the policy.
+        """
+        assigned: set[int] = set()
+        if self.p2p_read_order is not None:
+            assigned.add(validate_read_order(self.p2p_read_order))
+        for adapter in self.l2_adapter_config.adapters:
+            if adapter.read_order != -1:
+                assigned.add(validate_read_order(adapter.read_order, assigned))
+        if assigned:
+            # First Party
+            from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+                validate_read_order_policy,
+            )
+
+            validate_read_order_policy(self.prefetch_policy)
+
 
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     """Validate storage manager configuration.
@@ -845,8 +894,10 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         ValueError: If mutually exclusive L1 tiers are both configured, DRAM
             managers share a shared-memory name, a ``dax`` L2 adapter maps
             the device range of a Device-DAX L1, or more than one shared
-            Device-DAX L1 or an unsupported one is configured.
+            Device-DAX L1 or an unsupported one is configured, or an explicit
+            L2 read order is invalid.
     """
+    config.validate_read_orders()
     by_tag = {c.tag: c for c in config.l1_manager_configs}
     shared = [
         c
@@ -1138,9 +1189,8 @@ def add_storage_manager_args(
         default="default",
         help="L2 prefetch policy. Determines which adapter loads each key "
         "when multiple adapters have it, and whether loaded keys stay in L1. "
-        "Default is 'default' (pick the first adapter by index, keep loaded "
-        "keys in L1). 'skip_l1' deletes them after the read. 'retain' is a "
-        "deprecated alias of 'default'.",
+        "The 'default' policy keeps loaded keys in L1. 'skip_l1' deletes them "
+        "after the read. 'retain' is a deprecated alias of 'default'.",
     )
     policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",

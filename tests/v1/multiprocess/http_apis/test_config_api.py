@@ -125,9 +125,10 @@ def test_arbitrary_config_keys_round_trip(configs, expected_key):
 
 @dataclass
 class _FakeDescriptor:
-    """Minimal adapter descriptor -- only ``type_name`` is read."""
+    """Adapter fields used by the live inventory."""
 
     type_name: str = "s3"
+    read_order: int = -1
 
 
 @dataclass
@@ -182,6 +183,7 @@ class TestConfigAdaptersEndpoint:
                 {
                     "index": 0,
                     "type_name": "s3",
+                    "read_order": None,
                     "tier": "l2",
                     "primary": True,
                     "reconfigurable": False,
@@ -189,6 +191,7 @@ class TestConfigAdaptersEndpoint:
                 {
                     "index": 1,
                     "type_name": "dax",
+                    "read_order": None,
                     "tier": "l2",
                     "primary": False,
                     "reconfigurable": True,
