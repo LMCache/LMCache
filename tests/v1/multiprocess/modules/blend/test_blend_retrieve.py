@@ -1130,11 +1130,12 @@ class _GpuContext:
 def test_retrieve_fails_when_the_engine_is_gone_during_the_fence_wait(monkeypatch):
     """On a host-ready backend the CacheBlend retrieve polls the producer fence
     instead of queueing a GPU wait. When the engine is no longer registered it
-    gives up: no stream wait, no read, the retrieve span closes as failed, and
-    a fresh completion event is returned with False."""
+    gives up: no stream wait, the prefetched read locks are released, the
+    retrieve span closes as failed, and a fresh completion event is returned
+    with False."""
     # Standard
     from collections import OrderedDict
-    from contextlib import nullcontext
+    from contextlib import contextmanager, nullcontext
 
     # First Party
     from lmcache.v1.common.custom_types import CBMatchResult
@@ -1155,6 +1156,18 @@ def test_retrieve_fails_when_the_engine_is_gone_during_the_fence_wait(monkeypatc
     eng._ctx = MagicMock()
     eng._ctx.default_chunk_size = 256
     eng._ctx.session_manager.get.return_value = None
+    released: list[object] = []
+
+    @contextmanager
+    def read_prefetched_results(keys, l1_owners=None):
+        # Like StorageManager: an exception in the block releases the locks.
+        try:
+            yield [object() for _ in keys]
+        except Exception:
+            released.extend(keys)
+            raise
+
+    eng._ctx.storage_manager.read_prefetched_results = read_prefetched_results
     eng._transfer_module = MagicMock()
     eng._transfer_module.get_and_touch_context_entry.return_value = SimpleNamespace(
         cache_context=gpu_context, event_backend=backend
@@ -1178,7 +1191,7 @@ def test_retrieve_fails_when_the_engine_is_gone_during_the_fence_wait(monkeypatc
     eng._transfer_module.is_current_entry.assert_called_with(
         1, eng._transfer_module.get_and_touch_context_entry.return_value
     )
-    eng._ctx.storage_manager.read_prefetched_results.assert_not_called()
+    assert released == ["chunk-0"]
     ends = [
         c.args[1].metadata
         for c in eng._event_bus.publish_on_stream.call_args_list

@@ -208,6 +208,8 @@ class _FakeEvent:
 
 
 class _FakeEventBackend:
+    host_ready_before_imported_wait = False
+
     def __init__(self) -> None:
         self.created: list[_FakeEvent] = []
 
@@ -787,7 +789,7 @@ def _abandon_fences(backend: _FakeEventBackend, on_first_query) -> list:
             on_first_query()
         return False
 
-    backend.host_ready_before_imported_wait = True  # type: ignore[attr-defined]
+    backend.host_ready_before_imported_wait = True
     backend.query_event = query_event  # type: ignore[attr-defined]
     backend.wait_event = lambda event, stream=None: waits.append(event)  # type: ignore[method-assign]
     return waits

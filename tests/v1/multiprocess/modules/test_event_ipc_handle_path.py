@@ -22,6 +22,7 @@ class _FakeEventBackend:
     """Record event backend calls while returning opaque fake events."""
 
     device_type = "fake"
+    host_ready_before_imported_wait = False
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []

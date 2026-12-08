@@ -231,6 +231,7 @@ class TimelineSemaphoreEventIPCBackend:
 
     def __init__(self) -> None:
         self.device_type: str = "cuda"
+        self.host_ready_before_imported_wait: bool = False
         self._lock = threading.Lock()
         self._buffers: dict[int, _TimelineSemaphoreBuffer] = {}
         self._probed_devices: set[int] = set()

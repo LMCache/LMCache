@@ -920,18 +920,6 @@ class RetrieveMixin:
             # cb.scatter opens mid-try; track it so a failure closes the span.
             scatter_open = False
             try:
-                # Inside the try: a fence given up on (ProducerEventWaitError)
-                # fails the retrieve through the epilogue below.
-                wait_producer_event(
-                    event_backend,
-                    vllm_event,
-                    retrieve_stream,
-                    is_alive=lambda: self._transfer_module.is_current_entry(
-                        instance_id, entry
-                    ),
-                )
-                _stage_ms["wait"] = (time.perf_counter() - _stage_t) * 1000
-                _stage_t = time.perf_counter()
                 # Repeated chunks share keys: read each once, expand per match.
                 unique_keys = list(dict.fromkeys(all_obj_keys))
                 with self._ctx.storage_manager.read_prefetched_results(
@@ -967,6 +955,19 @@ class RetrieveMixin:
                             False,
                         )
 
+                    # Inside the read context: a fence given up on
+                    # (ProducerEventWaitError) releases these read locks and
+                    # fails the retrieve through the epilogue below.
+                    _stage_t = time.perf_counter()
+                    wait_producer_event(
+                        event_backend,
+                        vllm_event,
+                        retrieve_stream,
+                        is_alive=lambda: self._transfer_module.is_current_entry(
+                            instance_id, entry
+                        ),
+                    )
+                    _stage_ms["wait"] = (time.perf_counter() - _stage_t) * 1000
                     obj_of = dict(zip(unique_keys, memory_objs, strict=True))
                     memory_objs = [obj_of[k] for k in all_obj_keys]
                     # Per-token scatter handles any cur_st. Each match owns n_read

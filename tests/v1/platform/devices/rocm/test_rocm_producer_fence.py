@@ -51,6 +51,10 @@ class _Clock:
         self.now += seconds
 
 
+def _alive() -> bool:
+    return True
+
+
 def _backend() -> RocmHostWaitEventIPCBackend:
     # The backend's own clock never advances: its stream-wait fallback must
     # never be reached from wait_producer_event.
@@ -66,7 +70,9 @@ def test_host_wait_backend_is_polled_by_wait_producer_event() -> None:
     assert RocmHostWaitEventIPCBackend.host_ready_before_imported_wait
     clock = _Clock()
     event = _Event(pending=3)
-    wait_producer_event(_backend(), event, "stream", clock=clock, pause=clock.pause)
+    wait_producer_event(
+        _backend(), event, "stream", is_alive=_alive, clock=clock, pause=clock.pause
+    )
     # Polled to completion on the host; no stream wait is ever queued.
     assert event.log == [("query",)] * 5
     assert len(clock.pauses) == 3
@@ -75,7 +81,9 @@ def test_host_wait_backend_is_polled_by_wait_producer_event() -> None:
 def test_completed_fence_is_not_delayed() -> None:
     clock = _Clock()
     event = _Event()
-    wait_producer_event(_backend(), event, "stream", clock=clock, pause=clock.pause)
+    wait_producer_event(
+        _backend(), event, "stream", is_alive=_alive, clock=clock, pause=clock.pause
+    )
     assert ("wait", "stream") not in event.log
     assert clock.pauses == []
 
@@ -103,7 +111,9 @@ def test_poll_slows_down_and_warns_before_the_deadline(monkeypatch) -> None:
     # Pending for longer than the first warning (10 s at 2 ms polls) and than
     # the backend's own 10 s timeout: still no stream wait.
     event = _Event(pending=6000)
-    wait_producer_event(_backend(), event, "stream", clock=clock, pause=clock.pause)
+    wait_producer_event(
+        _backend(), event, "stream", is_alive=_alive, clock=clock, pause=clock.pause
+    )
     assert ("wait", "stream") not in event.log
     assert clock.pauses[0] == pytest.approx(0.0005)
     assert clock.pauses[-1] == pytest.approx(0.002)
@@ -119,6 +129,7 @@ def test_stuck_fence_fails_the_transfer_instead_of_a_stream_wait() -> None:
             _backend(),
             event,
             "stream",
+            is_alive=_alive,
             timeout_s=30.0,
             clock=clock,
             pause=clock.pause,
@@ -165,5 +176,7 @@ def test_poll_propagates_query_errors() -> None:
     clock = _Clock()
     event = _Broken()
     with pytest.raises(RuntimeError, match="hipEventQuery failed"):
-        wait_producer_event(_backend(), event, "stream", clock=clock, pause=clock.pause)
+        wait_producer_event(
+            _backend(), event, "stream", is_alive=_alive, clock=clock, pause=clock.pause
+        )
     assert ("wait", "stream") not in event.log

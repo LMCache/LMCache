@@ -104,13 +104,14 @@ def wait_producer_event(
 ```
 
 On most backends this is `backend.wait_event(event, stream)`. A backend whose
-GPU wait on an *imported* event occupies a compute unit while it waits sets the
-class attribute `host_ready_before_imported_wait = True`. There the host polls
-`query_event` (0.5 ms, then 2 ms after the first 100 ms) until the fence has
-completed, and only then queues `wait_event`, which returns at once.
+`wait_event` waits on the host sets `host_ready_before_imported_wait = True`
+(declared on `EventIPCBackend`; today only the opt-in ROCm host-wait backend).
+There `wait_producer_event` polls `query_event` itself (0.5 ms, then 2 ms after
+the first 100 ms) until the fence has completed, and only then calls
+`wait_event`, which returns at once and queues nothing.
 
-Why: on ROCm, a stream wait on an imported IPC event is not a command-processor
-barrier. HIP launches a one-work-item kernel that spins on a CU until the
+Why: on ROCm before 7.14, a stream wait on an imported IPC event is not a
+command-processor barrier. HIP launches a one-work-item kernel that spins on a CU until the
 event's signal is written. If the producer queued a persistent kernel that
 needs every CU resident at once ahead of its fence, the spinner takes a CU that
 kernel needs, the kernel never finishes, and the fence never signals.
@@ -126,15 +127,20 @@ The poll gives up, without queueing the wait, and raises
   before it reuses that store's KV blocks.
 
 The caller must then fail the transfer without touching the engine's buffers:
-a store reserves and commits nothing, and a retrieve reads nothing but still
-releases its read locks. The deadline matters because the poll blocks the
-server's GPU affinity worker, which clients share in FIFO order when there are
-fewer workers than client connections (`--max-gpu-workers` defaults to 1).
+a store reserves and commits nothing, and a retrieve copies nothing but still
+releases its read locks.
 
-The server does not learn a client's `mq_timeout`. The ordering above, where the
-server gives up on a stuck fence before an engine gives up on a store queued
-behind it, holds only while every client keeps `mq_timeout` above the 150 s
-deadline.
+The deadline is per fence. The poll blocks the server's GPU affinity worker,
+which connections share in FIFO order when there are fewer workers than
+connections (`--max-gpu-workers` defaults to 1). One stuck fence gives the
+worker back before an engine gives up (300 s) on a store queued behind it, but
+several stuck fences in a row on a shared worker can exceed that, and a store
+that starts after its engine gave up copies from reused blocks. Where engines
+may stall, give each connection its own worker. The server does not learn a
+client's `mq_timeout`; one below 150 s breaks the single-fence ordering too.
+Without the poll (the host-wait backend's own fallback after 10 s), a fence
+that never completes leaves a stream wait that blocks that GPU's transfer
+stream for good.
 
 The lookup entry point is:
 

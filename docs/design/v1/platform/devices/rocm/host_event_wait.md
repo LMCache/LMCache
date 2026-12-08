@@ -62,11 +62,14 @@ From ROCm 7.14 on the stream wait is a barrier in the command processor
 of a kernel, so the fallback does not block such a kernel.
 
 The server's waits on engine producer fences (lmcache_driven STORE and
-RETRIEVE, the CacheBlend retrieve, the Q store) do not reach this fallback.
-The backend sets `host_ready_before_imported_wait`, so they go through
-`wait_producer_event` (`../../base/event_ipc_abstraction.md`), which polls with
-its own bounds and fails that transfer, without queueing a stream wait, when
-the engine is no longer registered or the fence is still pending after 150 s.
+RETRIEVE, the CacheBlend retrieve, the Q store and its SDK transfers) do not
+reach this fallback. The backend sets `host_ready_before_imported_wait`, so
+they go through `wait_producer_event` (`../../base/event_ipc_abstraction.md`),
+which polls at its own cadence (0.5 ms, then 2 ms) and fails that transfer,
+without queueing a stream wait, when the engine is no longer registered or the
+fence is still pending after 150 s. Its `wait_event` then finds the fence
+complete and returns at once. The backend's own poll and fallback above remain
+the behaviour of any direct `wait_event` call.
 
 ## Selection
 
@@ -107,4 +110,5 @@ can wait behind another client's pending event. Neither was measured.
 
 Delete `devices/rocm/event_ipc.py`, the `event_ipc_backend` override in
 `devices/rocm/__init__.py`, and this document once a ROCm release no longer
-slows the producer while a peer process waits on its pending event.
+slows the producer while a peer process waits on its pending event. Without a backend that sets `host_ready_before_imported_wait`,
+`wait_producer_event` reduces to `wait_event`; its poll branch can go too.
