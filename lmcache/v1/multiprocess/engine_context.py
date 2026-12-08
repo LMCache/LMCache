@@ -13,6 +13,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
@@ -23,7 +24,7 @@ from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerCon
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
-from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.multiprocess.session import Session, SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
 
 logger = init_logger(__name__)
@@ -674,6 +675,10 @@ class MPCacheServerContext:
             key is tagged with the registration's effective full chunk size
             and marked ``UNFULL_CHUNK_ATTRIBUTE``: the write policy places it in
             the unfull-chunk L1, and it is never stored to L2.
+            When this unfull chunk replaces an older one that the request's
+            own lookup locked, each key also carries that one's hash in
+            ``REPLACES_UNFULL_CHUNK_ATTRIBUTE``, so the unfull-chunk L1
+            evicts it first once this one is written.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -696,10 +701,79 @@ class MPCacheServerContext:
                 token_hasher.chunk_size,
             )
         ]
+        replaced_hash = self._replaced_unfull_chunk_hash(
+            key, session, unfull_hash, token_hasher.chunk_size
+        )
         # Each key owns its extra_attributes copy.
         for unfull_key in unfull_keys:
             unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
+            if replaced_hash is not None:
+                unfull_key.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = (
+                    replaced_hash
+                )
         return unfull_keys
+
+    @staticmethod
+    def _replaced_unfull_chunk_hash(
+        key: IPCCacheServerKey,
+        session: Session,
+        unfull_hash: bytes,
+        chunk_size: int,
+    ) -> bytes | None:
+        """Find the older unfull chunk that the one ending ``key`` replaces.
+
+        The request's lookup locked an unfull chunk; once the request has a
+        longer one that a longer prompt's lookup finds, no lookup of its
+        conversation asks for the old one again. The old one lies in the
+        chunk after the lookup's full-chunk hit, at one of the boundaries
+        that lookup probed: its own end or a point of
+        ``lmcache.hint.unfull_chunk_grid`` below it. The grid is the lookup
+        key's: the connector sends the hint with lookups, not with stores.
+
+        Args:
+            key: The key whose unfull chunk is being resolved.
+            session: The request's session, as its lookup left it, with its
+                tokens set from ``key``.
+            unfull_hash: The hash of the unfull chunk ending ``key``.
+            chunk_size: Effective full chunk size of the registered context.
+
+        Returns:
+            The old unfull chunk's hash, or None when ``key.end`` is off the
+            grid (a longer prompt's lookup never probes it), the request's
+            lookup locked no unfull chunk below ``key.end``, or the unfull
+            chunk ending ``key`` is the one it locked (a retrieve, or a
+            store of the same tokens).
+        """
+        lookup_key = session.lookup_ipc_key
+        if lookup_key is None or session.prefetch_hit_chunks < 0:
+            return None
+        grid = int(
+            (lookup_key.request_configs or {}).get("lmcache.hint.unfull_chunk_grid", 0)
+        )
+        if not grid or key.end % grid:
+            return None
+        locked = {obj_key.chunk_hash for obj_key in session.get_prefetch_owners()}
+        if unfull_hash in locked:
+            return None
+        hit_tokens = session.prefetch_hit_chunks * chunk_size
+        last_boundary = min(lookup_key.end, hit_tokens + chunk_size - 1, key.end - 1)
+        # The lookup's candidates, as it ordered them: its exact end, then
+        # its grid points, longest first.
+        candidates = (
+            [lookup_key.end] if hit_tokens < lookup_key.end <= last_boundary else []
+        )
+        candidates.extend(
+            boundary
+            for boundary in range(last_boundary // grid * grid, hit_tokens, -grid)
+            if boundary != lookup_key.end
+        )
+        for boundary in candidates:
+            candidate = TokenHasher.hash_to_bytes(
+                session.get_unfull_chunk_hash(boundary)
+            )
+            if candidate in locked:
+                return candidate
+        return None
 
     @staticmethod
     def _compute_shm_pool_info(
