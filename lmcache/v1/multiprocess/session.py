@@ -23,9 +23,35 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ObjectKey, ReadPlan
 
 logger = init_logger(__name__)
+
+# Lock sets of replaced lookups a session keeps for the free of their ranges.
+# A free that names them follows within a few re-lookups (an APC shrink, see
+# apc_covered_lookup.md); a request that re-looks up without such a free
+# (blend, preemption) must not grow the list. An older range is not released
+# (see Session.lookup_locks_for).
+_MAX_REPLACED_LOOKUPS = 4
+
+
+@dataclass(frozen=True)
+class LookupLocks:
+    """The read locks one lookup took, as needed to release them.
+
+    Attributes:
+        start: Token the lookup started at; it locked nothing below.
+        hit_chunks: Chunks the lookup hit.
+        locked_gids: Object groups it locked; empty means every group.
+        l1_owners: L1 manager holding each locked key.
+        read_plan: Hit keys it read, and locked, through other objects.
+    """
+
+    start: int
+    hit_chunks: int
+    locked_gids: tuple[int, ...]
+    l1_owners: dict[ObjectKey, int]
+    read_plan: ReadPlan
 
 
 @dataclass
@@ -54,6 +80,10 @@ class Session:
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    _read_plan: ReadPlan = field(default_factory=dict, repr=False)
+    # Lock sets of earlier lookups a re-lookup replaced since the last free,
+    # oldest first; each is used at most once, by the free of its range.
+    _replaced_lookups: list[LookupLocks] = field(default_factory=list, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -227,29 +257,116 @@ class Session:
             self.num_chunks_processed += 1
 
     def begin_lookup(self, key: IPCCacheServerKey) -> None:
-        """Record a new lookup and reset the previous lookup's result."""
+        """Record a new lookup and reset the previous lookup's result.
+
+        A previous lookup that hit keeps its lock set for the free of its
+        range (see :meth:`lookup_locks_for`), even if a retrieve or a free
+        released part of it; only the newest few are kept.
+        """
         with self._lock:
+            if self.prefetch_hit_chunks > 0:
+                self._replaced_lookups.append(
+                    LookupLocks(
+                        self._lookup_start(),
+                        self.prefetch_hit_chunks,
+                        self.prefetch_locked_gids,
+                        self._prefetch_owners.copy(),
+                        self._read_plan,
+                    )
+                )
+                del self._replaced_lookups[:-_MAX_REPLACED_LOOKUPS]
             self.lookup_ipc_key = key
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self._prefetch_owners.clear()
+            self._read_plan = {}
 
     def record_prefetch_result(
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
         l1_owners: dict[ObjectKey, int] | None = None,
+        read_plan: ReadPlan | None = None,
     ) -> None:
-        """Record the lock set acquired by the current lookup."""
+        """Record the lock set acquired by the current lookup.
+
+        Args:
+            hit_chunks: Chunks the lookup hit.
+            locked_gids: Object groups the lookup locked.
+            l1_owners: L1 manager holding each locked key.
+            read_plan: Hit keys to read from other objects; see
+                :data:`~lmcache.v1.distributed.api.ReadPlan`.
+        """
         with self._lock:
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
+            self._read_plan = dict(read_plan) if read_plan is not None else {}
 
     def get_prefetch_owners(self) -> dict[ObjectKey, int]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()
+
+    def get_read_plan(self) -> ReadPlan:
+        """Snapshot the read plan of this session's lookup; empty if none.
+
+        Returns:
+            Hit keys mapped to the segments they are read from.
+        """
+        with self._lock:
+            return self._read_plan.copy()
+
+    def lookup_locks_for(self, start: int, hit_chunks: int) -> LookupLocks | None:
+        """The lock set of the lookup a freed range belongs to.
+
+        A free names a replaced lookup's range by where that lookup started
+        and where its hit ended, and a tail of the current hit by its own
+        start and the current hit's end. The current lookup answers for a
+        range that matches it exactly; otherwise the newest replaced lookup
+        that started at ``start`` with that hit answers and is forgotten, so
+        each is released once; otherwise the current lookup answers for a
+        tail of its hit. Any other range belonged to a lookup no longer kept:
+        guessing its locks could strip another reader's lock.
+
+        Args:
+            start: First token of the range being freed.
+            hit_chunks: Chunks up to the end of the range being freed.
+
+        Returns:
+            The lookup's start, hit, locked groups, L1 owners and read plan,
+            or None when no kept lookup took the range.
+        """
+        with self._lock:
+            current = LookupLocks(
+                self._lookup_start(),
+                self.prefetch_hit_chunks,
+                self.prefetch_locked_gids,
+                self._prefetch_owners.copy(),
+                self._read_plan.copy(),
+            )
+            if (current.start, current.hit_chunks) == (start, hit_chunks):
+                return current
+            for i in reversed(range(len(self._replaced_lookups))):
+                locks = self._replaced_lookups[i]
+                if (locks.start, locks.hit_chunks) == (start, hit_chunks):
+                    return self._replaced_lookups.pop(i)
+            if start >= current.start and hit_chunks == current.hit_chunks:
+                return current
+            return None
+
+    def drop_replaced_lookups(self) -> None:
+        """Forget the lock sets of replaced lookups.
+
+        The free that carries a request's extra ranges names every range
+        its replaced lookups left, so after it none is named again.
+        """
+        with self._lock:
+            self._replaced_lookups.clear()
+
+    def _lookup_start(self) -> int:
+        """Token the current lookup started at; call with ``_lock`` held."""
+        return self.lookup_ipc_key.start if self.lookup_ipc_key is not None else 0
 
 
 class SessionManager:

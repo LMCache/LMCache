@@ -2,6 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TypedDict
 import threading
@@ -15,6 +16,7 @@ from lmcache.v1.distributed.api import (
     L1_ONLY_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
+    ReadPlan,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
@@ -102,16 +104,18 @@ def finish_lookup_read(
     Args:
         ctx: The server context owning the registry and storage manager.
         key: The lookup's IPC key, naming the registration.
-        obj_keys: The object keys to release.
+        obj_keys: The object keys to release; a key may repeat.
         l1_owners: The L1 manager that holds each key, when known.
     """
     desc = ctx.layout_desc_registry.find_shard_replication_desc(
         key.model_name, key.world_size
     )
+    # A key listed n times (a source object several readers share, see
+    # ReadPlan) releases n times the per-reader count.
     by_read_locks: dict[int, list[ObjectKey]] = {}
-    for obj_key in obj_keys:
+    for obj_key, times in Counter(obj_keys).items():
         by_read_locks.setdefault(
-            desc.num_kv_readers(obj_key.object_group_id), []
+            times * desc.num_kv_readers(obj_key.object_group_id), []
         ).append(obj_key)
     for read_locks, group_keys in by_read_locks.items():
         ctx.storage_manager.finish_read_prefetched(
@@ -555,6 +559,18 @@ class MPCacheServerContext:
     def storage_manager(self) -> StorageManager:
         """The storage manager instance."""
         return self._storage_manager
+
+    def get_read_plan(self, request_id: str) -> ReadPlan:
+        """Get the read plan of a request's lookup; empty if there is none.
+
+        Args:
+            request_id: Request whose lookup recorded the plan.
+
+        Returns:
+            Hit keys mapped to the segments they are read from.
+        """
+        session = self._session_manager.get(request_id)
+        return session.get_read_plan() if session is not None else {}
 
     def get_read_owners(self, request_id: str) -> dict[ObjectKey, int] | None:
         """Get the exact prefetch owners for a request, or None for legacy single L1.
