@@ -249,12 +249,14 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
 
 The eviction controller reads ``token_delete_optional_tags`` from
-``extra_config`` at startup. For a token-addressed delete, the directory's
-chunk-hash index supplies candidates and a shared identity-tag predicate
-allows extra candidate tags only when their names are configured and absent
-from the query. Explicit keys use exact tag matching. The directory still
-checks the model, cache salt and world size before dispatching concrete keys
-to the MP server.
+``extra_config`` at startup and uses that set as both the default and the
+limit for token-addressed deletes. A request can supply a subset through
+``optional_tags``, including an empty list for exact matching. The directory
+uses the effective set with the shared identity-tag predicate to match
+candidates from its chunk-hash index. It still checks the model, cache salt
+and world size before the coordinator dispatches concrete keys to the MP
+server. Requests with explicit keys require exact tags and reject
+``optional_tags``.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with

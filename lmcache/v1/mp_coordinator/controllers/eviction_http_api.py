@@ -449,7 +449,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Args:
             body: Target instance, ``keys`` or model/world_size, token_ids,
-                cache_salt, and tier, force.
+                cache_salt and optional tag override, plus tier and force.
 
         Returns:
             ``DeleteResponse`` with ``requested`` distinct chunks,
@@ -458,9 +458,10 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is
-                invalid; 404 if ``instance_id`` is not registered; 502 if the
-                target server is unreachable or rejects a batch (keys of
-                earlier batches stay deleted, and the detail says how many).
+                invalid. 404 if ``instance_id`` is not registered. 422 if the
+                optional tag override exceeds the configured list. 502 if the
+                target server is unreachable or rejects a batch. Earlier
+                batches stay deleted, and the detail says how many.
         """
         ctx = get_context(request)
         target = ctx.views.get(InstanceRegistry).get(body.instance_id)
@@ -469,12 +470,17 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status_code=404,
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
+        optional_tags: frozenset[str] = frozenset()
+        if body.token_ids:
+            try:
+                optional_tags = controller.resolve_token_delete_optional_tags(
+                    body.optional_tags_override
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
         resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
-            resolved,
-            optional_tags=frozenset()
-            if body.keys
-            else controller.token_delete_optional_tags,
+            resolved, optional_tags=optional_tags
         )
 
         if not chunks:

@@ -108,7 +108,7 @@ class FleetEvictionController(Controller):
         self._eviction_ratio = max(0.0, min(1.0, eviction_ratio))
         self._trigger_watermark = trigger_watermark
         self._check_interval = check_interval
-        self.token_delete_optional_tags = token_delete_optional_tags
+        self._token_delete_optional_tags = token_delete_optional_tags
         self._policy = IsolatedLRUEvictionPolicy()
         self._in_flight_dispatches: set[asyncio.Task] = set()
         self._pin_counts: dict[ObjectKey, int] = {}
@@ -236,6 +236,32 @@ class FleetEvictionController(Controller):
             check_interval=config.eviction_check_interval,
             token_delete_optional_tags=frozenset(optional_tags),
         )
+
+    def resolve_token_delete_optional_tags(
+        self, override: list[str] | None
+    ) -> frozenset[str]:
+        """Pick the optional tags for one token-addressed delete.
+
+        Args:
+            override: The request's list of names, or None to use the startup
+                default. An empty list requests exact matching.
+
+        Returns:
+            The names that can be omitted from the token query.
+
+        Raises:
+            ValueError: The request includes names outside the startup list.
+        """
+        if override is None:
+            return self._token_delete_optional_tags
+        requested = frozenset(override)
+        unconfigured = requested - self._token_delete_optional_tags
+        if unconfigured:
+            raise ValueError(
+                "optional_tags contains names outside the startup configuration: "
+                f"{sorted(unconfigured)}"
+            )
+        return requested
 
     def get_routers(self) -> tuple[APIRouter, ...]:
         """Return the ``/quota``, ``/cache/pins`` and ``/cache/delete``

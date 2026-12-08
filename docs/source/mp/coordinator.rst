@@ -1621,6 +1621,11 @@ copies with any value for that tag. If the request specifies ``variant``, its
 value must match. All other tags must match exactly. Use tag names without
 the ``lmcache.tag.`` prefix. The internal ``chunk_size`` tag is reserved.
 
+Token-addressed requests can set ``optional_tags`` to a list of tag names from
+the startup configuration. Omit the field to use the full configured list.
+Send ``"optional_tags": []`` to match all tags exactly for that request. The
+``keys`` form always matches tags exactly and rejects this field.
+
 **Response** (``200 OK``):
 
 .. code-block:: json
@@ -1648,7 +1653,8 @@ so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
 - ``404``: no server is registered under ``instance_id``.
 - ``422``: request body fails field-level validation, supplies both or neither
   of ``keys`` / ``token_ids``, omits ``model_name`` or ``world_size`` in the
-  tokens form, or carries more than 10,000 keys.
+  tokens form, carries more than 10,000 keys, or supplies ``optional_tags``
+  with ``keys`` or with names outside the startup configuration.
 - ``502``: the target server was unreachable or rejected a batch. Earlier
   batches stay deleted, and ``detail`` says how many keys were removed.
 - ``503``: a forced delete removed the keys, but dropping their pins could not

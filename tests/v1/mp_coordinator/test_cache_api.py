@@ -898,20 +898,25 @@ def _registered_delete_client(
 
 
 @pytest.mark.parametrize(
-    ("optional_tags", "request_form", "expected_variants"),
+    ("configured_tags", "request_form", "optional_tags", "expected_variants"),
     [
-        ([], "tokens", [""]),
-        (["variant"], "tokens", ["", "a", "b"]),
-        (["variant"], "tokens_with_variant", ["a"]),
-        (["variant"], "keys", [""]),
+        ([], "tokens", None, [""]),
+        (["variant", "encoding"], "tokens", None, ["", "a", "b", "packed"]),
+        (["variant", "encoding"], "tokens", [], [""]),
+        (["variant", "encoding"], "tokens", ["variant"], ["", "a", "b"]),
+        (["variant"], "tokens_with_variant", None, ["a"]),
+        (["variant"], "keys", None, [""]),
     ],
 )
 def test_delete_only_ignores_configured_tags_omitted_from_token_queries(
-    optional_tags: list[str], request_form: str, expected_variants: list[str]
+    configured_tags: list[str],
+    request_form: str,
+    optional_tags: list[str] | None,
+    expected_variants: list[str],
 ) -> None:
     deletes: list[dict[str, object]] = []
     extra_config = (
-        {"token_delete_optional_tags": optional_tags} if optional_tags else {}
+        {"token_delete_optional_tags": configured_tags} if configured_tags else {}
     )
     with _registered_delete_client(deletes, extra_config) as client:
         ctx = client.app.state.ctx
@@ -920,6 +925,7 @@ def test_delete_only_ignores_configured_tags_omitted_from_token_queries(
             "": _resolve_delete(ctx, tags=revision),
             "a": _resolve_delete(ctx, tags={**revision, "variant": "a"}),
             "b": _resolve_delete(ctx, tags={**revision, "variant": "b"}),
+            "packed": _resolve_delete(ctx, tags={**revision, "encoding": "packed"}),
         }
         other_revision = _resolve_delete(ctx, tags={"revision": "r2", "variant": "a"})
         other_salt = _resolve_delete(ctx, salt="bob", tags={**revision, "variant": "a"})
@@ -938,6 +944,8 @@ def test_delete_only_ignores_configured_tags_omitted_from_token_queries(
                 else revision
             )
             body = _delete_body("mp-1", tags=tags)
+        if optional_tags is not None:
+            body["optional_tags"] = optional_tags
         response = client.post("/cache/delete", json=body)
 
         assert response.status_code == 200, response.text
@@ -950,6 +958,36 @@ def test_delete_only_ignores_configured_tags_omitted_from_token_queries(
         dispatched = call["keys"]
         assert isinstance(dispatched, list)
         assert sorted(map(json.dumps, dispatched)) == sorted(map(json.dumps, expected))
+
+
+@pytest.mark.parametrize(
+    ("request_form", "optional_tags"),
+    [
+        ("tokens", ["variant", "unconfigured"]),
+        ("tokens", None),
+        ("keys", []),
+        ("keys", ["variant"]),
+    ],
+)
+def test_delete_rejects_invalid_optional_tag_overrides(
+    request_form: str, optional_tags: list[str] | None
+) -> None:
+    deletes: list[dict[str, object]] = []
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
+        if request_form == "keys":
+            first = _resolve_delete(client.app.state.ctx)[0]
+            body = {"instance_id": "mp-1", "keys": [_wire_key(first)]}
+        else:
+            body = _delete_body("mp-1")
+        response = client.post(
+            "/cache/delete", json={**body, "optional_tags": optional_tags}
+        )
+
+    assert response.status_code == 422, response.text
+    assert "optional_tags" in response.text
+    assert deletes == []
 
 
 @pytest.mark.parametrize("value", ["variant", [1], [""], ["chunk_size"]])
