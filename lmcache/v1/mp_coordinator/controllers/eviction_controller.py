@@ -57,6 +57,28 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _parse_token_delete_optional_tags(value: object, field: str) -> frozenset[str]:
+    """Validate a startup or request tag list and freeze it.
+
+    Args:
+        value: The supplied list of tag names.
+        field: The field name to report for invalid input.
+
+    Returns:
+        The validated tag names.
+
+    Raises:
+        ValueError: The list is malformed or uses a reserved tag.
+    """
+    if not isinstance(value, list) or any(
+        not isinstance(tag, str) or not tag for tag in value
+    ):
+        raise ValueError(f"{field} must be a list of tag names")
+    if CHUNK_SIZE_TAG in value:
+        raise ValueError(f"{field} cannot include {CHUNK_SIZE_TAG!r}")
+    return frozenset(value)
+
+
 @dataclass(frozen=True)
 class PinnedKey:
     """One L2-pinned key and how many pins hold it.
@@ -219,22 +241,16 @@ class FleetEvictionController(Controller):
             ValueError: The token delete tag list is malformed or contains a
                 reserved identity tag.
         """
-        optional_tags = config.extra_config.get("token_delete_optional_tags", [])
-        if not isinstance(optional_tags, list) or any(
-            not isinstance(tag, str) or not tag for tag in optional_tags
-        ):
-            raise ValueError("token_delete_optional_tags must be a list of tag names")
-        if CHUNK_SIZE_TAG in optional_tags:
-            raise ValueError(
-                f"token_delete_optional_tags cannot include {CHUNK_SIZE_TAG!r}"
-            )
         return cls(
             usage_manager=views.get(CacheUsageManager),
             registry=views.get(InstanceRegistry),
             eviction_ratio=config.eviction_ratio,
             trigger_watermark=config.trigger_watermark,
             check_interval=config.eviction_check_interval,
-            token_delete_optional_tags=frozenset(optional_tags),
+            token_delete_optional_tags=_parse_token_delete_optional_tags(
+                config.extra_config.get("token_delete_optional_tags", []),
+                "token_delete_optional_tags",
+            ),
         )
 
     def resolve_token_delete_optional_tags(
@@ -250,18 +266,11 @@ class FleetEvictionController(Controller):
             The names that can be omitted from the token query.
 
         Raises:
-            ValueError: The request includes names outside the startup list.
+            ValueError: The request contains an empty or reserved tag name.
         """
         if override is None:
             return self._token_delete_optional_tags
-        requested = frozenset(override)
-        unconfigured = requested - self._token_delete_optional_tags
-        if unconfigured:
-            raise ValueError(
-                "optional_tags contains names outside the startup configuration: "
-                f"{sorted(unconfigured)}"
-            )
-        return requested
+        return _parse_token_delete_optional_tags(override, "optional_tags")
 
     def get_routers(self) -> tuple[APIRouter, ...]:
         """Return the ``/quota``, ``/cache/pins`` and ``/cache/delete``

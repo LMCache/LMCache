@@ -1621,10 +1621,15 @@ copies with any value for that tag. If the request specifies ``variant``, its
 value must match. All other tags must match exactly. Use tag names without
 the ``lmcache.tag.`` prefix. The internal ``chunk_size`` tag is reserved.
 
-Token-addressed requests can set ``optional_tags`` to a list of tag names from
-the startup configuration. Omit the field to use the full configured list.
-Send ``"optional_tags": []`` to match all tags exactly for that request. The
-``keys`` form always matches tags exactly and rejects this field.
+Token-addressed requests can set ``optional_tags`` to replace the startup
+list. Omit the field to use the startup list, or send
+``"optional_tags": []`` to match all tags exactly. The ``keys`` form always
+matches tags exactly and rejects this field.
+
+Additional tag variants are selected only from indexed placements accessible
+to the target server in the requested tiers. L2 deletion uses the server's
+primary adapter. For a shared L2 pool, the target must declare the matching
+backend as shared, or have reported that placement itself.
 
 **Response** (``200 OK``):
 
@@ -1636,8 +1641,9 @@ Send ``"optional_tags": []`` to match all tags exactly for that request. The
 chunks the keys name). A key names its chunk: it is expanded to every copy the
 coordinator's directory holds of that chunk in the key's parallel setup -- every
 object group and every kv rank of the same world size -- so any one of the
-chunk's keys removes the whole chunk, not one rank's share. If any copy is
-pinned, a non-force delete holds back every copy. The expanded keys are sent to
+chunk's keys removes the whole chunk, not one rank's share. When a non-force
+delete touches L2, a pin protects all ranks and groups with the same full set
+of tags. Other tag variants can still be deleted. The expanded keys are sent to
 the server in batches of at most 10,000, the most it accepts per request.
 ``affected`` and
 ``skipped`` are **totals across the tiers acted on**: ``affected`` counts L1 keys
@@ -1654,7 +1660,7 @@ so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
 - ``422``: request body fails field-level validation, supplies both or neither
   of ``keys`` / ``token_ids``, omits ``model_name`` or ``world_size`` in the
   tokens form, carries more than 10,000 keys, or supplies ``optional_tags``
-  with ``keys`` or with names outside the startup configuration.
+  with ``keys`` or with an invalid tag name.
 - ``502``: the target server was unreachable or rejected a batch. Earlier
   batches stay deleted, and ``detail`` says how many keys were removed.
 - ``503``: a forced delete removed the keys, but dropping their pins could not

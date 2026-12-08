@@ -51,8 +51,12 @@ from lmcache.v1.mp_coordinator.schemas import (
     StatusResponse,
 )
 from lmcache.v1.mp_coordinator.utils.http import instance_url
-from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
+from lmcache.v1.mp_coordinator.views.instance_registry import (
+    InstanceRegistry,
+    MPInstance,
+)
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
+from lmcache.v1.mp_coordinator.views.server_config import ServerConfigRegistry
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     hash_token_ids,
@@ -73,6 +77,89 @@ _DEFAULT_SALT_SENTINEL = "_default"
 _QUOTA_TIER = Tier.L2
 # Usage is accounted on both concrete tiers, so status reads accept either.
 _ACCOUNTED_TIERS = (Tier.L1, Tier.L2)
+
+
+async def _optional_tag_delete_targets(
+    request: Request,
+    target: MPInstance,
+    tier: Tier,
+    directory: KeyDirectory,
+    candidates: list[ObjectKey],
+) -> tuple[dict[ObjectKey, Tier], str | None]:
+    """Resolve the storage tiers reachable for the extra tag variants.
+
+    Args:
+        request: The coordinator request providing HTTP and view access.
+        target: The only server that will receive the delete.
+        tier: The requested storage tier or both tiers.
+        directory: The directory holding the candidate placements.
+        candidates: Matching keys that exact tag matching did not select.
+
+    Returns:
+        Each reachable key's delete tier and the selected L2 adapter name.
+
+    Raises:
+        HTTPException: 502 if the target's adapter inventory cannot be read.
+    """
+    placements_by_key = list(zip(candidates, directory.lookup(candidates), strict=True))
+    primary_backend: str | None = None
+    shared_primary = False
+    if tier != Tier.L1 and any(
+        placement.tier == Tier.L2
+        and (placement.shared or placement.instance_id == target.instance_id)
+        for _, placements in placements_by_key
+        for placement in placements
+    ):
+        client = get_outbound_client(request)
+        try:
+            response = await client.get(instance_url(target, "/config/adapters"))
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"cannot read L2 adapters on {target.instance_id!r}: {exc}",
+            ) from exc
+        primary_backend = next(
+            (
+                adapter["type_name"]
+                for adapter in response.json()["adapters"]
+                if adapter["primary"]
+            ),
+            None,
+        )
+        config = get_context(request).views.get(ServerConfigRegistry)
+        shared_primary = any(
+            module.tier == Tier.L2
+            and module.backend == primary_backend
+            and module.shared
+            for module in config.get(target.instance_id)
+        )
+
+    targets: dict[ObjectKey, Tier] = {}
+    for key, placements in placements_by_key:
+        in_l1 = tier != Tier.L2 and any(
+            placement.tier == Tier.L1 and placement.instance_id == target.instance_id
+            for placement in placements
+        )
+        in_l2 = tier != Tier.L1 and any(
+            placement.tier == Tier.L2
+            and placement.backend == primary_backend
+            and (
+                placement.instance_id == target.instance_id
+                or (placement.shared and shared_primary)
+            )
+            for placement in placements
+        )
+        if in_l1 and in_l2:
+            targets[key] = Tier.ALL
+        elif in_l1:
+            targets[key] = Tier.L1
+        elif in_l2:
+            targets[key] = Tier.L2
+    adapter = (
+        primary_backend if any(tier != Tier.L1 for tier in targets.values()) else None
+    )
+    return targets, adapter
 
 
 def _save_or_undo(
@@ -459,7 +546,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is
                 invalid. 404 if ``instance_id`` is not registered. 422 if the
-                optional tag override exceeds the configured list. 502 if the
+                optional tag override has an invalid name. 502 if the
                 target server is unreachable or rejects a batch. Earlier
                 batches stay deleted, and the detail says how many.
         """
@@ -478,11 +565,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-        resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
-            resolved, optional_tags=optional_tags
-        )
-
+        query_keys, chunks = _resolve_request_keys(body, ctx.token_hasher)
         if not chunks:
             return DeleteResponse(
                 instance_id=body.instance_id,
@@ -492,10 +575,28 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status="noop",
             )
 
+        directory = ctx.views.get(KeyDirectory)
+        exact = directory.get_stored_keys_of_chunks(query_keys)
+        delete_targets = dict.fromkeys(exact, body.tier)
+        primary_backend = None
+        if optional_tags:
+            variants = [
+                key
+                for key in directory.get_stored_keys_of_chunks(
+                    query_keys, optional_tags=optional_tags
+                )
+                if key not in delete_targets
+            ]
+            variant_targets, primary_backend = await _optional_tag_delete_targets(
+                request, target, body.tier, directory, variants
+            )
+            delete_targets.update(variant_targets)
+
         # When the delete touches L2, hold back L2-pinned keys (non-force). They
         # are dropped from the delete set entirely, so a pinned key is retained
         # in both tiers; ``force`` deletes them and clears the pins.
         touches_l2 = body.tier in (Tier.L2, Tier.ALL)
+        resolved = list(delete_targets)
         if touches_l2 and not body.force:
             delete_keys = controller.filter_unpinned(resolved)
             pin_skipped = len(resolved) - len(delete_keys)
@@ -507,36 +608,51 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         node_skipped = 0
         client = get_outbound_client(request)
         url = instance_url(target, "/cache/objects")
-        # The node refuses more than MAX_DELETE_BATCH keys per request, and
-        # expanding each chunk to every group and rank can exceed it.
-        for start in range(0, len(delete_keys), MAX_DELETE_BATCH):
-            payload = {
-                "keys": [
-                    asdict(k.to_encoded_object_key())
-                    for k in delete_keys[start : start + MAX_DELETE_BATCH]
-                ],
-                "tier": body.tier.value,
-                "force": body.force,
-            }
-            try:
-                # httpx ``.delete`` can't take ``json=``; use ``request(...)``.
-                resp = await client.request("DELETE", url, json=payload)
-                resp.raise_for_status()
-                result = resp.json()
-            except httpx.HTTPError as exc:
-                raise HTTPException(
-                    status_code=502,
-                    detail=(
-                        f"delete to {body.instance_id!r} failed after "
-                        f"{node_deleted} keys were deleted: {exc}"
-                    ),
-                ) from None
-            node_deleted += result.get("deleted", 0)
-            node_skipped += result.get("skipped", 0)
+        keys_by_tier: dict[Tier, list[ObjectKey]] = {}
+        for key in delete_keys:
+            keys_by_tier.setdefault(delete_targets[key], []).append(key)
+        # Keep a variant found only in L1 out of the L2 delete batches.
+        for tier, keys in keys_by_tier.items():
+            for start in range(0, len(keys), MAX_DELETE_BATCH):
+                payload: dict[str, object] = {
+                    "keys": [
+                        asdict(k.to_encoded_object_key())
+                        for k in keys[start : start + MAX_DELETE_BATCH]
+                    ],
+                    "tier": tier.value,
+                    "force": body.force,
+                }
+                if tier != Tier.L1 and primary_backend is not None:
+                    payload["adapter"] = primary_backend
+                try:
+                    # httpx ``.delete`` can't take ``json=``; use ``request(...)``.
+                    resp = await client.request("DELETE", url, json=payload)
+                    resp.raise_for_status()
+                    result = resp.json()
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            f"delete to {body.instance_id!r} failed after "
+                            f"{node_deleted} keys were deleted: {exc}"
+                        ),
+                    ) from None
+                node_deleted += result.get("deleted", 0)
+                node_skipped += result.get("skipped", 0)
+                if result.get("ok") is False:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            f"delete to {body.instance_id!r} failed after "
+                            f"{node_deleted} keys were deleted: {result.get('error')}"
+                        ),
+                    )
 
         if touches_l2 and body.force:
             before = controller.capture()
-            controller.drop_pins(resolved)
+            controller.drop_pins(
+                [key for key in delete_keys if delete_targets[key] != Tier.L1]
+            )
             try:
                 ctx.metadata_persister.save()
             except MetadataWriteError as exc:

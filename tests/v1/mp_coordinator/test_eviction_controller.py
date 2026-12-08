@@ -126,9 +126,7 @@ def test_token_delete_override_does_not_change_the_startup_default() -> None:
     )
     controller = FleetEvictionController.from_config(config, build_views(config))
 
-    assert controller.resolve_token_delete_optional_tags(["variant"]) == {"variant"}
-    with pytest.raises(ValueError, match="unconfigured"):
-        controller.resolve_token_delete_optional_tags(["unconfigured"])
+    assert controller.resolve_token_delete_optional_tags(["layout"]) == {"layout"}
     assert controller.resolve_token_delete_optional_tags(None) == {
         "variant",
         "encoding",
