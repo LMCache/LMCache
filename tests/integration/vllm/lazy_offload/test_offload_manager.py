@@ -46,7 +46,7 @@ from lmcache.v1.common.token_codec import (  # noqa: E402
     num_packed_tokens,
     pack_token_ids,
 )
-from tests.v1.lazy_offload.block_pool_fake import (  # noqa: E402
+from tests.integration.vllm.lazy_offload.block_pool_fake import (  # noqa: E402
     TOKENS_PER_BLOCK,
     FakeBlockPool,
     give_real_hash,

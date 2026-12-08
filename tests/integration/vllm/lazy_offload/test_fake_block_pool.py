@@ -21,7 +21,7 @@ pytest.importorskip("vllm", reason="the fidelity guards build a real BlockPool")
 from vllm.v1.core.block_pool import BlockPool  # noqa: E402
 
 # First Party
-from tests.v1.lazy_offload.block_pool_fake import (  # noqa: E402
+from tests.integration.vllm.lazy_offload.block_pool_fake import (  # noqa: E402
     FakeBlockPool,
     clear_real_hash,
     give_real_hash,

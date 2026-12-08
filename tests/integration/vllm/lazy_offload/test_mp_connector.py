@@ -45,7 +45,9 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
 from lmcache.v1.common.token_codec import (  # noqa: E402
     pack_token_ids,
 )
-from tests.v1.lazy_offload.block_pool_fake import TOKENS_PER_BLOCK  # noqa: E402
+from tests.integration.vllm.lazy_offload.block_pool_fake import (  # noqa: E402
+    TOKENS_PER_BLOCK,
+)
 import lmcache.integration.vllm.lmcache_mp_connector as mp_connector_module  # noqa: E402
 
 
