@@ -5,6 +5,7 @@
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Sequence
 import threading
 import time
@@ -59,6 +60,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -191,6 +193,45 @@ def _fold_shard_replication_desc(
     )
 
 
+def _registered_device_shares_host_dram(
+    device: torch.device, kv_caches: KVCache
+) -> bool | None:
+    """Probe a single imported device without making telemetry a prerequisite."""
+    try:
+        # CUDA IPC imports resolve the exporter's UUID to a daemon-local
+        # ordinal. A mixed-device registration has no single capacity pool.
+        if not kv_caches or len({wrapper.device_uuid for wrapper in kv_caches}) != 1:
+            return None
+        spec = get_device_spec(device.type)
+        return spec.shares_host_dram(device) if spec is not None else None
+    except Exception:
+        # Device plugins can fail independently of the successful IPC import.
+        logger.exception("Could not query shared DRAM capability for %s", device)
+        return None
+
+
+def _sample_daemon_mem_available() -> dict[str, int | str] | None:
+    """Read the kernel's node availability estimate at status request time."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as meminfo:
+            for line in meminfo:
+                fields = line.split()
+                if (
+                    len(fields) == 3
+                    and fields[0] == "MemAvailable:"
+                    and fields[1].isdecimal()
+                    and fields[2] == "kB"
+                ):
+                    return {
+                        "bytes": int(fields[1]) * 1024,
+                        "source": "/proc/meminfo MemAvailable",
+                        "sampled_at": datetime.now(timezone.utc).isoformat(),
+                    }
+    except OSError:
+        pass  # procfs may be unavailable in the daemon's namespace.
+    return None
+
+
 @dataclass
 class ContextEntry:
     """Registered cache context metadata for a single worker instance.
@@ -217,6 +258,8 @@ class ContextEntry:
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
+        shares_host_dram: Whether the registered device shares host DRAM capacity.
+        engine_kv_capacity_bytes: Worker-reported backing capacity of this registration.
         shard_geometry: Non-default shard geometry in kernel group order.
     """
 
@@ -230,6 +273,8 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+    shares_host_dram: bool | None = None
+    engine_kv_capacity_bytes: int | None = None
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -505,8 +550,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """Return GPU transfer module status information.
 
         Returns:
-            A dict containing registered GPU instance IDs and
-            per-instance KV cache layout metadata.
+            Registered instance IDs, KV layouts and per-device host DRAM
+            capabilities. Includes a timestamped daemon MemAvailable sample
+            when a shared device is registered and procfs provides it.
         """
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
@@ -518,12 +564,22 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "model_name": entry.model_name,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
+                "device": str(ctx.device),
+                "shares_host_dram": entry.shares_host_dram,
+                "engine_kv_capacity_bytes": entry.engine_kv_capacity_bytes,
             }
 
-        return {
+        status: dict = {
             "registered_gpu_ids": registered_gpu_ids,
             "cache_context_meta": cache_context_meta,
         }
+        if any(
+            meta["shares_host_dram"] is True for meta in cache_context_meta.values()
+        ):
+            sample = _sample_daemon_mem_available()
+            if sample is not None:
+                status["daemon_mem_available"] = sample
+        return status
 
     def close(self) -> None:
         """Release GPU resources owned by this module."""
@@ -552,6 +608,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_kv_capacity_bytes: int | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -573,6 +630,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
+            engine_kv_capacity_bytes: Worker-observed unique backing capacity for
+                the registered KV tensors, or None when unknown.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -720,6 +779,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             cache_context.close()
             raise
 
+        shares_host_dram = _registered_device_shares_host_dram(
+            cache_context.device, kv_caches
+        )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
@@ -732,6 +794,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
+                shares_host_dram=shares_host_dram,
+                engine_kv_capacity_bytes=engine_kv_capacity_bytes,
             )
 
         logger.info(

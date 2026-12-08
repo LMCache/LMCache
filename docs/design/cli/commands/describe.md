@@ -106,6 +106,13 @@ programmatic access:
 }
 ```
 
+The optional `shared_dram_budget` section requires all active registrations to
+confirm a shared host DRAM pool on the same indexed CUDA device and at least
+one local DRAM L1. Sum the per-tagged DRAM allocators once. Use the daemon's
+timestamped node estimate for availability. For a single registration, use
+the worker-reported KV pool capacity after final sizing. Multiple registrations can alias the same pool, so the
+engine total is unknown without cross-registration backing identities.
+
 Per-model sections are generated for each unique `(model_name, world_size)` pair
 registered with the engine. The model section carries the context-wide fields —
 `num_layers`, `num_blocks`, and `cache_size_per_token` — and is followed by one

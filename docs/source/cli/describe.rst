@@ -268,6 +268,17 @@ L2 adapters are collected into lists for easy programmatic access:
      }
    }
 
+Shared DRAM budget
+------------------
+
+On a confirmed shared-memory CUDA device, such as a GB10, this section
+shows how much local DRAM L1 can grow to, its current allocator capacity,
+and how much of that capacity is in use. The server reads the Linux
+``MemAvailable`` estimate on its own node. A container's allocation limit
+may be lower. For a supported vLLM worker, engine KV pool capacity reports
+the total bytes in its unique KV backing buffers. It appears as ``N/A`` when a worker
+cannot establish that total or when several registrations may alias a pool.
+
 Engine KV Shape Abbreviations
 -----------------------------
 

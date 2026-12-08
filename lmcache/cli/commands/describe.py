@@ -11,6 +11,7 @@ from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Iterable
 import argparse
 import math
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -266,6 +267,7 @@ class KVCacheDescriber:
         """Run all section builders and emit."""
         self.add_overview()
         self.add_l1_storage()
+        self.add_shared_dram_budget()
         self.add_cache_hits()
         self.add_models()
         self.add_l2_adapters()
@@ -317,6 +319,66 @@ class KVCacheDescriber:
         if len(managers) > 1:
             for tag, manager in managers.items():
                 self._add_l1_section(tag, manager, evictions[tag])
+
+    def add_shared_dram_budget(self) -> None:
+        """Report the daemon's node estimate and local DRAM L1 budget in bytes."""
+        contexts = self.data.get("cache_context_meta", {})
+        if not contexts or self.data.get("registered_non_cuda_instance_ids"):
+            return
+        if any(ctx.get("shares_host_dram") is not True for ctx in contexts.values()):
+            return
+        devices = {ctx.get("device") for ctx in contexts.values()}
+        if len(devices) != 1:
+            return
+        device = devices.pop()
+        if not isinstance(device, str) or not re.fullmatch(r"cuda:[0-9]+", device):
+            return
+
+        managers = safe_get(self.data, "storage_manager", "l1_managers") or {}
+        dram = [
+            m
+            for m in managers.values()
+            if m.get("backend") == "dram" and m.get("residency") == "local"
+        ]
+        if not dram:
+            return
+
+        sec = self.metrics.add_section("shared_dram_budget", "Shared DRAM budget")
+        sec.add("device", "Daemon device", device)
+        sample = self.data.get("daemon_mem_available", {})
+        sec.add(
+            "mem_available_bytes",
+            "Node MemAvailable estimate (bytes)",
+            sample.get("bytes"),
+        )
+        sec.add("source", "Daemon sample source", sample.get("source"))
+        sec.add("sampled_at", "Sampled at", sample.get("sampled_at"))
+        # Worker-local byte counts cannot identify shared pools across registrations.
+        pool_bytes = (
+            next(iter(contexts.values())).get("engine_kv_capacity_bytes")
+            if len(contexts) == 1
+            else None
+        )
+        sec.add(
+            "engine_kv_capacity_bytes", "Engine KV pool capacity (bytes)", pool_bytes
+        )
+        for key, label, field in (
+            (
+                "l1_configured_bytes",
+                "L1 configured limit (bytes)",
+                "memory_configured_bytes",
+            ),
+            (
+                "l1_allocator_bytes",
+                "L1 current allocator capacity (bytes)",
+                "memory_total_bytes",
+            ),
+            ("l1_used_bytes", "L1 current usage (bytes)", "memory_used_bytes"),
+        ):
+            total = (
+                sum(m[field] for m in dram) if all(field in m for m in dram) else None
+            )
+            sec.add(key, label, total)
 
     def add_cache_hits(self) -> None:
         """Lookup hit counts and rates since the server started.

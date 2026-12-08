@@ -47,12 +47,14 @@ class RequestClient(Protocol):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_kv_capacity_bytes: int | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
         ``event_profile`` is required; pass None to retain current event output.
         ``chunk_size`` is the effective logical chunk size; ``None`` uses the
-        server default.
+        server default. A worker can report verified engine KV backing capacity
+        in bytes for this registration, omitting it when unknown.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
         A rejection raises MPRequestError with code INVALID_ARGUMENT and the

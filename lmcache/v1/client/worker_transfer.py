@@ -346,6 +346,7 @@ class TransferContext(ABC):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_kv_capacity_bytes: int | None = None,
     ) -> None:
         """Register KV caches with the server and wait for ACK.
 
@@ -361,6 +362,7 @@ class TransferContext(ABC):
                 contexts use it to normalize engine-specific KV layouts.
                 Adapters should pass their own :class:`EngineType`; the
                 default is :attr:`EngineType.VLLM` for backwards compatibility.
+            engine_kv_capacity_bytes: Worker-verified unique CUDA KV backing bytes.
             lmcache_chunk_tokens: Tokens in one LMCache chunk. Engine-driven
                 multi-group registration sizes every group from it; without
                 it the chunk is derived from ``blocks_in_chunk`` and this
@@ -608,6 +610,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_kv_capacity_bytes: int | None = None,
     ) -> None:
         """Register the worker KV cache with the LMCache server.
 
@@ -620,6 +623,7 @@ class LMCacheDrivenTransferContext(TransferContext):
             layout_hints: Optional KV-layout metadata.
             engine_group_infos: Optional engine KV-group metadata.
             engine_type: Serving engine that produced the caches.
+            engine_kv_capacity_bytes: Worker-verified unique CUDA KV backing bytes.
             lmcache_chunk_tokens: Effective logical tokens per LMCache chunk,
                 or ``None`` to use the server default.
 
@@ -651,6 +655,11 @@ class LMCacheDrivenTransferContext(TransferContext):
                     None,
                     lmcache_chunk_tokens,
                     self._worker_set_id,
+                    *(
+                        (engine_kv_capacity_bytes,)
+                        if engine_kv_capacity_bytes is not None
+                        else ()
+                    ),
                 )
             )
             future.result(timeout=mq_timeout)
@@ -951,6 +960,7 @@ class EngineDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_kv_capacity_bytes: int | None = None,
     ) -> None:
         """Register KV caches with the engine-driven context server.
 

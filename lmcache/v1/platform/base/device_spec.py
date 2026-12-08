@@ -36,6 +36,9 @@ from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 
 if TYPE_CHECKING:
+    # Third Party
+    import torch
+
     # First Party
     from lmcache.v1.platform.base.cache_context import BaseCacheContext
     from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -129,6 +132,18 @@ class DeviceSpec:
             ops.ensure_native()
             self._ops_cache = ops
         return ops
+
+    def shares_host_dram(self, device: torch.device) -> bool | None:
+        """Whether this device draws from the CPU's physical DRAM capacity.
+
+        Args:
+            device: The registered device, with an explicit accelerator index.
+
+        Returns:
+            True for a confirmed common pool, False for separate device memory,
+            or None when the backend cannot establish the physical topology.
+        """
+        return None
 
     def is_available(self) -> bool:
         """Return ``True`` when the device is usable on this system.

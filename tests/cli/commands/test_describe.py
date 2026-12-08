@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from threading import Event, Thread
+from typing import Any
 from unittest.mock import patch
 import json
 import time
@@ -64,7 +65,7 @@ def _eviction_status(policy: str) -> dict:
 
 
 _SINGLE_L1 = _l1_status(45_415_895_859, 64_424_509_440, 1024)  # ~42.30 / 60 GB
-SAMPLE_STATUS = {
+SAMPLE_STATUS: dict[str, Any] = {
     "is_healthy": True,
     "engine_type": "MPCacheServer",
     "chunk_size": 256,
@@ -121,7 +122,7 @@ SAMPLE_STATUS = {
 # A multi-L1 server sends only the per-tag maps; each L1 may set its own policy.
 # A shadow L1 ("peer") indexes a peer's bytes: it reports zero local memory and
 # the default eviction policy, but its objects are readable here.
-MULTI_L1_STATUS = {
+MULTI_L1_STATUS: dict[str, Any] = {
     **SAMPLE_STATUS,
     "storage_manager": {
         "is_healthy": True,
@@ -244,6 +245,7 @@ class TestDescribeKvcacheFields:
             output = json.loads(buf.getvalue())
 
         m = output["metrics"]
+        assert "shared_dram_budget" not in m
         assert m["health"] == "OK"
         assert m["url"] == "http://localhost:8000"
         assert m["engine_type"] == "MPCacheServer"
@@ -753,6 +755,105 @@ def _describe_json(url: str, target: str = "kvcache") -> dict:
     with patch("sys.stdout", buf):
         DescribeCommand().execute(args)
     return json.loads(buf.getvalue())["metrics"]
+
+
+@pytest.mark.parametrize(
+    "other_device, shared, residency, non_cuda, visible",
+    [
+        ("cuda:1", True, "local", [], True),
+        ("cuda:0", True, "local", [], False),
+        ("cuda:1", False, "local", [], False),
+        ("cuda:1", None, "local", [], False),
+        ("cuda:1", True, "shadow", [], False),
+        ("cuda:1", True, "local", [2], False),
+    ],
+)
+def test_remote_shared_dram_budget(
+    other_device: str,
+    shared: bool | None,
+    residency: str,
+    non_cuda: list[int],
+    visible: bool,
+) -> None:
+    meta = {
+        **SAMPLE_STATUS["cache_context_meta"]["0"],
+        "device": "cuda:1",
+        "shares_host_dram": True,
+        "engine_kv_capacity_bytes": 6 << 30,
+    }
+    l1 = {
+        **_l1_status(576 << 20, 4 << 30, 1),
+        "memory_configured_bytes": 12 << 30,
+        "residency": residency,
+    }
+    storage = {
+        **MULTI_L1_STATUS["storage_manager"],
+        "l1_managers": {"hot": l1, "peer": {**l1, "residency": "shadow"}},
+    }
+    status = {
+        **SAMPLE_STATUS,
+        "registered_gpu_ids": [0, 1],
+        "registered_non_cuda_instance_ids": non_cuda,
+        "storage_manager": storage,
+        "cache_context_meta": {
+            "0": meta,
+            "1": {**meta, "device": other_device, "shares_host_dram": shared},
+        },
+        "daemon_mem_available": {
+            "bytes": 60 << 30,
+            "sampled_at": "2026-12-08T12:00:00+00:00",
+            "source": "/proc/meminfo MemAvailable",
+        },
+    }
+    with _StubServer(b"", json_routes={"/status": status}) as server:
+        budget = _describe_json(server.url).get("shared_dram_budget")
+    if visible:
+        assert budget == {
+            "device": "cuda:1",
+            "mem_available_bytes": 60 << 30,
+            "sampled_at": "2026-12-08T12:00:00+00:00",
+            "source": "/proc/meminfo MemAvailable",
+            "engine_kv_capacity_bytes": None,
+            "l1_configured_bytes": 12 << 30,
+            "l1_allocator_bytes": 4 << 30,
+            "l1_used_bytes": 576 << 20,
+        }
+    else:
+        assert budget is None
+
+
+@pytest.mark.parametrize("pool_bytes", [6 << 30, None])
+def test_eviction_updates_usage_only(pool_bytes: int | None) -> None:
+    status = {
+        **MULTI_L1_STATUS,
+        "cache_context_meta": {
+            "0": {
+                **SAMPLE_STATUS["cache_context_meta"]["0"],
+                "device": "cuda:0",
+                "shares_host_dram": True,
+                "engine_kv_capacity_bytes": pool_bytes,
+            }
+        },
+    }
+    hot = {**_l1_status(256, 1024, 1), "residency": "local"}
+    warm = {
+        **_l1_status(512, 2048, 3),
+        "residency": "local",
+        "memory_configured_bytes": 4096,
+    }
+    status["storage_manager"] = {
+        **MULTI_L1_STATUS["storage_manager"],
+        "l1_managers": {"hot": hot, "warm": warm},
+    }
+    for used in (512, 128):
+        warm["memory_used_bytes"] = used
+        with _StubServer(b"", json_routes={"/status": status}) as server:
+            budget = _describe_json(server.url)["shared_dram_budget"]
+        assert budget["engine_kv_capacity_bytes"] == pool_bytes
+        assert budget["l1_used_bytes"] == 256 + used
+        assert budget["l1_configured_bytes"] == 5120
+        assert budget["l1_allocator_bytes"] == 3072
+        assert budget["mem_available_bytes"] is None
 
 
 _NA_HITS = {

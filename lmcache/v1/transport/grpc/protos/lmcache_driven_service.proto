@@ -19,6 +19,8 @@ message RegisterKvCacheRequest {
   optional KVEventProfile event_profile = 8;
   optional int64 chunk_size = 9;
   optional string worker_set_id = 10;
+  // Worker-observed KV backing capacity, deduplicated before IPC export.
+  optional uint64 engine_kv_capacity_bytes = 11;
 }
 
 message RegisterKvCacheResponse {
