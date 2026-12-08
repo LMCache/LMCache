@@ -131,6 +131,7 @@ class _StorageManagerStub:
         adapters: list[tuple[_FakeDescriptor, _FakeAdapter]],
     ) -> None:
         self._l1_managers = list(l1)
+        self._all_l1_managers = self._l1_managers
         self._adapters = adapters
         self._adapter_descriptors = {
             index: desc for index, (desc, _adapter) in enumerate(adapters)

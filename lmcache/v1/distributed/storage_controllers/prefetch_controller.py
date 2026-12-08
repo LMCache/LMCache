@@ -40,6 +40,7 @@ from lmcache.v1.distributed.api import (
     PrefetchPriority,
     PrefetchResult,
     PrefetchTaskSpec,
+    is_l1_only,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
@@ -598,6 +599,9 @@ class PrefetchController(StorageControllerInterface):
             buffers being staged, lookups not yet planned, and loaded
             objects still read-locked for a request that has not consumed
             them.
+        unfull_chunk_l1: The unfull-chunk L1, or None. Keys marked L1-only
+            are looked up there and only there; it is never an L2 load
+            target.
     """
 
     # Singleton dispatch for the in-flight load gauges: tests may construct
@@ -615,7 +619,9 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        unfull_chunk_l1: L1ManagerInterface | None = None,
     ) -> None:
+        # Peer L1s: L2 affinity, admission and L2 loads use only these.
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
             for desc, mgr in zip(l1_manager_descriptors, l1_managers, strict=True)
@@ -623,6 +629,19 @@ class PrefetchController(StorageControllerInterface):
         self._l1_manager_descriptors: dict[int, L1ManagerDescriptor] = {
             desc.index: desc for desc in l1_manager_descriptors
         }
+        # Every L1 a request can hold read locks in: the peers and, for keys
+        # marked L1-only (unfull chunks), the unfull-chunk L1.
+        self._lockable_l1_managers: dict[int, L1ManagerInterface] = dict(
+            self._l1_managers
+        )
+        self._unfull_chunk_l1_idx: int | None = None
+        if unfull_chunk_l1 is not None:
+            idx = unfull_chunk_l1.l1_manager_id
+            self._unfull_chunk_l1_idx = idx
+            self._lockable_l1_managers[idx] = unfull_chunk_l1
+            self._l1_manager_descriptors[idx] = L1ManagerDescriptor(
+                index=idx, config=unfull_chunk_l1.config
+            )
 
         self._l2_adapters: dict[int, L2AdapterInterface] = {
             desc.index: adapter
@@ -1362,9 +1381,16 @@ class PrefetchController(StorageControllerInterface):
         flattened_keys = request.get_flattened_keys()
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
+        has_unfull = any(is_l1_only(key) for key in flattened_keys)
+        has_peer = not has_unfull or not all(is_l1_only(key) for key in flattened_keys)
         completed = False
         try:
-            for l1_idx, l1_manager in self._l1_managers.items():
+            for l1_idx, l1_manager in self._lockable_l1_managers.items():
+                # A key marked L1-only lives in the unfull-chunk L1 only;
+                # every other key lives in the peer L1s only.
+                for_unfull = l1_idx == self._unfull_chunk_l1_idx
+                if not (has_unfull if for_unfull else has_peer):
+                    continue
                 if not _tags_allowed(
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
@@ -1373,13 +1399,16 @@ class PrefetchController(StorageControllerInterface):
                     key: reserved
                     for row in request.key_groups
                     for key, reserved in l1_manager.reserve_read(
-                        row.keys, row.num_kv_readers
+                        [k for k in row.keys if is_l1_only(k) == for_unfull]
+                        if has_unfull and has_peer
+                        else row.keys,
+                        row.num_kv_readers,
                     ).items()
                 }
                 res_bitmap = Bitmap(len(flattened_keys))
                 locked_keys: list[ObjectKey] = []
                 for i, key in enumerate(flattened_keys):
-                    error, _obj = result[key]
+                    error, _obj = result.get(key, (L1Error.KEY_NOT_EXIST, None))
                     if error != L1Error.SUCCESS:
                         continue
                     res_bitmap.set(i)
@@ -1430,7 +1459,9 @@ class PrefetchController(StorageControllerInterface):
         for l1_idx, cells in l1_dropped.items():
             for row, keys in _gather_keys_by_row(request.key_groups, cells):
                 if keys:
-                    self._l1_managers[l1_idx].finish_read(keys, row.num_kv_readers)
+                    self._lockable_l1_managers[l1_idx].finish_read(
+                        keys, row.num_kv_readers
+                    )
         for l2_idx, cells in l2_dropped.items():
             keys = _gather_keys(request.key_groups, cells)
             if keys:
@@ -1831,14 +1862,14 @@ class PrefetchController(StorageControllerInterface):
             if request.lock_mode == PrefetchLockMode.NO_LOCK:
                 for row, keys in _gather_keys_by_row(request.key_groups, locked):
                     if keys:
-                        self._l1_managers[l1_idx].finish_read(
+                        self._lockable_l1_managers[l1_idx].finish_read(
                             keys, read_locks=row.num_kv_readers
                         )
 
             # Notify the eviction module
             hit_keys = _gather_keys_by_chunk(request.key_groups, locked)
             if hit_keys:
-                self._l1_managers[l1_idx].touch_keys(hit_keys)
+                self._lockable_l1_managers[l1_idx].touch_keys(hit_keys)
 
         if len(request.l2_loaded_cells) > 0:
             l2_hit_cells = hit_cells & request.l2_loaded_cells
@@ -1854,7 +1885,7 @@ class PrefetchController(StorageControllerInterface):
                 l2_hit_cells=l2_hit_cells.to_list(),
                 found_cells=request.found_cells.to_list(),
                 l1_owners={
-                    key: self._l1_managers[idx].l1_manager_id
+                    key: self._lockable_l1_managers[idx].l1_manager_id
                     for idx, locked in states.l1_locked_keys.items()
                     for key in _gather_keys(request.key_groups, locked)
                 }
@@ -1934,7 +1965,7 @@ class PrefetchController(StorageControllerInterface):
         for l1_idx, cells in states.l1_locked_keys.items():
             for row, keys in _gather_keys_by_row(request.key_groups, cells):
                 if keys:
-                    self._l1_managers[l1_idx].finish_read(
+                    self._lockable_l1_managers[l1_idx].finish_read(
                         keys, read_locks=row.num_kv_readers
                     )
 

@@ -7,7 +7,7 @@ Could be implemented by native code in the future
 """
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
@@ -267,12 +267,13 @@ class ObjectKeyIdentity:
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
-"""``extra_attributes`` flag on a key whose object is read from L1 only, so
-the store controller never sends it to an L2 adapter."""
+"""``extra_attributes`` flag on a key whose object lives in the storage
+manager's unfull-chunk L1 only: never in a peer L1, never in L2. The storage
+manager reserves, looks up and reads such keys there."""
 
 
 def is_l1_only(key: "ObjectKey") -> bool:
-    """Return whether ``key``'s object must never be stored to L2.
+    """Return whether ``key``'s object lives in the unfull-chunk L1 only.
 
     Args:
         key: The object key to check.
@@ -281,6 +282,20 @@ def is_l1_only(key: "ObjectKey") -> bool:
         True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
     """
     return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
+
+
+def mark_l1_only(keys: Iterable["ObjectKey"]) -> None:
+    """Mark ``keys`` as unfull-chunk keys (see :data:`L1_ONLY_ATTRIBUTE`).
+
+    The mark is not part of a key's identity. Every key built for an unfull
+    chunk carries it, so the storage manager reserves, looks it up and reads
+    it in the unfull-chunk L1.
+
+    Args:
+        keys: Keys to mark in place; each must own its ``extra_attributes``.
+    """
+    for key in keys:
+        key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
 
 
 @dataclass(frozen=True, init=False)

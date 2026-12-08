@@ -9,7 +9,7 @@ bus are mocked.
 # Standard
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 from unittest import mock
 import time
 
@@ -30,6 +30,7 @@ from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
     ipc_key_to_object_keys,
+    mark_l1_only,
 )
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -38,6 +39,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
@@ -67,6 +69,7 @@ import lmcache.lmcache_native as lmcache_native
 CHUNK_SIZE = 16
 MODEL = "model"
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([CHUNK_SIZE, 1, 8])], dtypes=[torch.uint8])
+UNFULL_CHUNK_L1_SIZE = 16 * 1024 * 1024
 
 
 def test_unfull_chunk_key_differs_from_the_full_chunk_it_starts():
@@ -163,7 +166,10 @@ def _resolving_context() -> MPCacheServerContext:
         mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
         mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
     ):
-        ctx = MPCacheServerContext(mock.MagicMock(), chunk_size=CHUNK_SIZE)
+        ctx = MPCacheServerContext(
+            mock.MagicMock(unfull_chunk_l1_size_in_bytes=UNFULL_CHUNK_L1_SIZE),
+            chunk_size=CHUNK_SIZE,
+        )
     ctx.layout_desc_registry.register(
         MODEL,
         1,
@@ -175,23 +181,40 @@ def _resolving_context() -> MPCacheServerContext:
 
 
 @pytest.mark.parametrize(
-    ("store_policy", "stores"),
-    [("default", True), ("p2p", True), ("skip_l1", False)],
+    ("store_policy", "eviction_policy", "unfull_chunk_l1_size", "stores"),
+    [
+        ("default", "LRU", UNFULL_CHUNK_L1_SIZE, True),
+        ("p2p", "LRU", UNFULL_CHUNK_L1_SIZE, True),
+        ("skip_l1", "noop", UNFULL_CHUNK_L1_SIZE, True),
+        ("default", "LRU", 0, False),
+    ],
 )
-def test_server_stores_unfull_chunks_unless_l1_is_only_a_write_buffer(
-    store_policy: str, stores: bool
+def test_server_stores_unfull_chunks_only_with_an_unfull_chunk_l1(
+    store_policy: str,
+    eviction_policy: Literal["LRU", "noop"],
+    unfull_chunk_l1_size: int,
+    stores: bool,
 ):
-    """Under ``skip_l1`` a tail would neither reach L2 nor be freed from L1, so
-    the server does not store tails at all."""
-    with (
-        mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
-        mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
-    ):
-        ctx = MPCacheServerContext(
-            mock.MagicMock(store_policy=store_policy), chunk_size=CHUNK_SIZE
-        )
-
-    assert ctx.stores_unfull_chunks is stores
+    """Tails live only in the unfull-chunk L1, which frees them itself, so
+    the store and eviction policies do not matter; without that L1 no tail
+    is stored."""
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=16 * 1024 * 1024, use_lazy=False
+            ),
+        ),
+        eviction_config=EvictionConfig(eviction_policy=eviction_policy),
+        l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        store_policy=store_policy,
+        unfull_chunk_l1_size_in_bytes=unfull_chunk_l1_size,
+    )
+    with mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"):
+        ctx = MPCacheServerContext(config, chunk_size=CHUNK_SIZE)
+    try:
+        assert ctx.stores_unfull_chunks is stores
+    finally:
+        ctx.close()
 
 
 def _store_key(tokens: list[int]) -> IPCCacheServerKey:
@@ -223,10 +246,20 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
     assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys[0])
 
 
-def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2():
+def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[bool]:
+    """Whether each key is readable in ``l1_manager``; releases the reads."""
+    read = l1_manager.reserve_read(keys)
+    found = [k for k in keys if read[k][0] is L1Error.SUCCESS]
+    if found:
+        l1_manager.finish_read(found)
+    return [k in found for k in keys]
+
+
+def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
     """#6747: the tail mark survives the store's commit (the keys go through
-    the host-func dispatcher's msgpack round-trip, L1's finish_write and the
-    StoreListener) and the store controller keeps the tail out of L2."""
+    the host-func dispatcher's msgpack round-trip and finish_write); the tail
+    lands in the unfull-chunk L1, which has no path to L2, and full chunks in
+    the main L1, which writes them through to L2."""
     ctx = _resolving_context()
     key = _store_key(list(range(2 * CHUNK_SIZE + 5)))
     full_keys = ctx.resolve_obj_keys(key, [0])[0]
@@ -244,6 +277,7 @@ def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2():
             l2_adapter_config=L2AdaptersConfig(
                 adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
             ),
+            unfull_chunk_l1_size_in_bytes=UNFULL_CHUNK_L1_SIZE,
         )
     )
     try:
@@ -266,11 +300,14 @@ def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2():
         assert all(mock_adapter.debug_has_key(k) for k in full_keys)
         assert not any(mock_adapter.debug_has_key(k) for k in unfull_keys)
         assert mock_adapter.debug_get_stored_object_count() == len(full_keys)
-        # The tail is still resident in L1.
+        # The tail is resident in the unfull-chunk L1 and only there.
         (l1_manager,) = manager.l1_managers()
-        read = l1_manager.reserve_read(unfull_keys)
-        assert all(read[k][0] is L1Error.SUCCESS for k in unfull_keys)
-        l1_manager.finish_read(unfull_keys)
+        tail_l1 = manager.unfull_chunk_l1_manager()
+        assert tail_l1 is not None
+        assert _resident(tail_l1, unfull_keys) == [True] * len(unfull_keys)
+        assert _resident(l1_manager, unfull_keys) == [False] * len(unfull_keys)
+        assert _resident(l1_manager, full_keys) == [True] * len(full_keys)
+        assert _resident(tail_l1, full_keys) == [False] * len(full_keys)
     finally:
         manager.close()
 
@@ -543,6 +580,7 @@ def storage_manager():
             ),
             eviction_config=EvictionConfig(eviction_policy="LRU"),
             l2_adapter_config=L2AdaptersConfig(adapters=[]),
+            unfull_chunk_l1_size_in_bytes=UNFULL_CHUNK_L1_SIZE,
         )
     )
     yield manager
@@ -587,6 +625,7 @@ def test_reregister_with_smaller_chunk_does_not_hit_an_old_unfull_chunk() -> Non
         ),
         eviction_config=EvictionConfig(eviction_policy="LRU"),
         l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        unfull_chunk_l1_size_in_bytes=UNFULL_CHUNK_L1_SIZE,
     )
     ctx = MPCacheServerContext(config, chunk_size=CHUNK_SIZE)
     try:
@@ -796,6 +835,24 @@ def test_next_round_hits_the_previous_rounds_tail(lookup_module):
     assert _lookup(module, round_2, len(round_2) - 1, "r1", grid=4) == round_1_tail
 
 
+def test_server_without_an_unfull_chunk_l1_does_not_probe_for_tails(lookup_module):
+    """Without an unfull-chunk L1 no tail can be stored, so the lookup skips
+    the tail probes and returns the full-chunk hit."""
+    module, storage_manager, hasher = lookup_module
+    tokens = list(range(4 * CHUNK_SIZE))
+    _write(storage_manager, _chunk_keys(hasher, tokens, 1), is_temporary=False)
+    _write(storage_manager, _unfull_keys(hasher, tokens, CHUNK_SIZE + 8), False)
+    module._ctx.stores_unfull_chunks = False
+
+    with mock.patch.object(
+        storage_manager,
+        "submit_prefetch_task",
+        wraps=storage_manager.submit_prefetch_task,
+    ) as submit:
+        assert _lookup(module, tokens, len(tokens) - 1, "r1", grid=4) == CHUNK_SIZE
+    assert submit.call_count == 1
+
+
 def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     module, storage_manager, hasher = lookup_module
     tokens = list(range(2 * CHUNK_SIZE + 9))
@@ -938,13 +995,15 @@ def _unfull_keys(
     unfull_hash = TokenHasher.hash_to_bytes(
         hasher.hash_tokens(tokens[full:boundary], prefix)
     )
-    return ipc_key_to_object_keys(
+    keys = ipc_key_to_object_keys(
         _key(tokens, full, boundary, "writer"),
         [unfull_hash],
         [0],
         DEFAULT_SHARD_REPLICATION_DESC,
         chunk_size=CHUNK_SIZE,
     )[0]
+    mark_l1_only(keys)
+    return keys
 
 
 def _write(

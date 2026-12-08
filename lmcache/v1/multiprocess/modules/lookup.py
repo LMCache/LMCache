@@ -19,6 +19,7 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
+    mark_l1_only,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -742,6 +743,7 @@ class LookupModule(DiscoverableModule):
                 [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))],
                 chunk_size,
             )
+            mark_l1_only(unfull_obj_keys)
             locked_keys = session.get_prefetch_owners()
             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
                 obj_keys.extend(unfull_obj_keys)
@@ -1057,8 +1059,13 @@ class LookupModule(DiscoverableModule):
             )
         # A connector that does not load unfull chunks sends an aligned end
         # and no grid, so it has no candidate. A key carrying chunk hashes
-        # has no tokens to hash an unfull chunk from.
-        if not candidate_boundaries or key.chunk_hashes:
+        # has no tokens to hash an unfull chunk from. A server without an
+        # unfull-chunk L1 holds no unfull chunks.
+        if (
+            not candidate_boundaries
+            or key.chunk_hashes
+            or not self._ctx.stores_unfull_chunks
+        ):
             return 0, 0, {}
         group_layout_descs = (
             self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
@@ -1084,6 +1091,9 @@ class LookupModule(DiscoverableModule):
                 shard_replication_desc,
                 chunk_size,
             )
+            # The tail lives in the unfull-chunk L1.
+            for row in key_groups:
+                mark_l1_only(row.keys)
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,

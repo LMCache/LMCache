@@ -476,6 +476,22 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - *required without* ``--l1-manager``
      - Size of the L1 tier in GB. Sizes the pinned-DRAM L1 by default, or the
        GDS slab file when ``--gds-l1-path`` is set (see *GDS L1 Tier* below).
+   * - ``--unfull-chunk-l1-size-gb``
+     - ``0``
+     - Size in GB of a separate DRAM L1 that holds only unfull chunks (the
+       trailing partial chunks that ``lmcache.mp.save_unfull_chunk`` stores).
+       It is in addition to ``--l1-size-gb``: the server's host memory for KV
+       is the sum of the two, so on a host with a fixed budget lower
+       ``--l1-size-gb`` by this amount. ``0`` (the default) stores no unfull
+       chunks. The pool evicts the oldest stored tails first (a read does not
+       refresh a tail, because the request reading one usually replaces it
+       with a newer one), starting at 95% full; its lock TTLs, alignment and
+       initial lazy size follow the main L1. It never writes to L2, it does
+       not count as a second L1 for P2P or the SHM transfer pool, and it
+       works under every store and eviction policy. Size it for the tails
+       of the sessions whose next round should still hit: a tail store that
+       finds the pool full is skipped, and the lookup then stops at the last
+       full chunk.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -1153,8 +1169,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
        then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
        (e.g. ``32``; it must divide every KV cache group's block size).
-       Served from L1 only, never offloaded to L2; a server whose store
-       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
+       Served from the server's unfull-chunk L1 only, never offloaded to
+       L2; the server needs ``--unfull-chunk-l1-size-gb`` above ``0``,
+       otherwise it stores no partial chunks. Requires the ``lmcache_driven``
        transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
        compressed-attention models with a per-request ring (DeepSeek-V4.1,
        GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /
