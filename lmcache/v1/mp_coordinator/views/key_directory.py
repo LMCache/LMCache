@@ -23,8 +23,9 @@ import threading
 import numpy as np
 
 # First Party
+from lmcache.v1.common.identity import identity_tags_match
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey, Tier, identity_tags_match
+from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import (
     UNKNOWN_TOKEN_OFFSET,
     BlendMatch,
