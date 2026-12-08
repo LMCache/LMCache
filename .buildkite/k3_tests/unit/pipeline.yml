@@ -1,5 +1,5 @@
 # Unit tests — runs pytest with coverage against LMCache source.
-# No vLLM required; uses setup-lmcache-only-env.sh for a lighter install.
+# Uses setup-env.sh so pinned vLLM nightly is installed and vLLM integration UTs run.
 
 steps:
   - label: ":test_tube: Unit Tests"
