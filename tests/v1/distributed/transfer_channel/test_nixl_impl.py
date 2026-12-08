@@ -447,12 +447,16 @@ def test_submits_succeed_while_new_peers_handshake(fresh_contexts):
         [(half + i, _ALIGN) for i in range(0, half, _ALIGN)]
     )
     stop = threading.Event()
+    # Peers dial only once every thread has finished a transfer, so all three
+    # are submitting while the handshakes run.
+    submitting = threading.Barrier(4, timeout=30)
     errors: list[str] = []
     completed = [0, 0, 0]
 
     def submit_loop(slot: int, write: bool) -> None:
         submit = client.submit_write if write else client.submit_read
-        while not stop.is_set():
+        first = True
+        while True:
             try:
                 result = _wait_finished(client, submit(local, remote))
                 if result.succeeded_mask != [True] * len(local):
@@ -460,6 +464,11 @@ def test_submits_succeed_while_new_peers_handshake(fresh_contexts):
                 completed[slot] += 1
             except Exception as err:  # noqa: BLE001 - collected for the assert
                 errors.append(repr(err))
+            if first:
+                first = False
+                submitting.wait()
+            if stop.is_set():
+                return
 
     threads = [
         threading.Thread(target=submit_loop, args=(slot, write))
@@ -469,6 +478,7 @@ def test_submits_succeed_while_new_peers_handshake(fresh_contexts):
         thread.start()
     peers = []
     try:
+        submitting.wait()
         for _ in range(8):
             buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
             url = _next_url()
@@ -486,6 +496,7 @@ def test_submits_succeed_while_new_peers_handshake(fresh_contexts):
         for peer, _ in peers:
             peer.close()
 
+    assert not any(thread.is_alive() for thread in threads)
     assert errors == []
     assert all(count > 0 for count in completed)
     assert ctx_a.get_num_connected_clients() == 1 + len(peers)
@@ -594,26 +605,38 @@ def _raw_request(url: str, msg: bytes) -> bytes:
         sock.close(linger=0)
 
 
+def _unversioned_init_req(ctx: NixlTransferChannelContext) -> bytes:
+    """An InitReq with valid agent metadata from a peer that predates the
+    protocol version, so only the version check can reject it."""
+    return msgspec.msgpack.encode(
+        {
+            "type": "InitReq",
+            "agent_name": ctx.agent_name,
+            "agent_meta": ctx.agent.get_agent_metadata(),
+        }
+    )
+
+
 @pytest.mark.parametrize(
-    "request_bytes",
+    ("make_request", "error_part"),
     [
-        # An InitReq from a peer that predates the protocol version.
-        msgspec.msgpack.encode(
-            {"type": "InitReq", "agent_name": "a", "agent_meta": b""}
-        ),
-        b"not a handshake message",
+        (_unversioned_init_req, "speaks version 0"),
+        (lambda ctx: b"not a handshake message", ""),
     ],
     ids=["unversioned-peer", "garbage"],
 )
 def test_rejected_request_is_answered_and_later_handshakes_work(
-    fresh_contexts, request_bytes
+    fresh_contexts, make_request, error_part
 ):
     """A request the server cannot handle gets an error reply, and the server
     keeps answering later handshakes."""
     ctx_a, _, ctx_b, _ = fresh_contexts
 
-    reply = msgspec.msgpack.decode(_raw_request(ctx_b.advertise_url, request_bytes))
+    reply = msgspec.msgpack.decode(
+        _raw_request(ctx_b.advertise_url, make_request(ctx_a))
+    )
     assert reply["type"] == "ErrorResp"
+    assert error_part in reply["message"]
 
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
     local = ctx_a.get_transfer_channel_address([(0, _ALIGN)])
@@ -624,15 +647,22 @@ def test_rejected_request_is_answered_and_later_handshakes_work(
 
 
 def test_dialing_a_peer_of_another_protocol_version_fails_fast(fresh_contexts):
-    """A server answering with an unversioned InitResp is rejected at once."""
-    ctx_a, _, _, _ = fresh_contexts
+    """A server answering with an unversioned InitResp is rejected after the
+    first stage; without the check the dialer would load the agent and wait
+    out the 60 s timeout for a second reply that never comes."""
+    ctx_a, _, ctx_b, _ = fresh_contexts
     url = _next_url()
     server = zmq.Context.instance().socket(zmq.REP)
     server.setsockopt(zmq.LINGER, 0)
+    server.setsockopt(zmq.RCVTIMEO, 5000)
     server.bind(f"tcp://{url}")
     try:
         reply = msgspec.msgpack.encode(
-            {"type": "InitResp", "agent_name": "old", "agent_meta": b""}
+            {
+                "type": "InitResp",
+                "agent_name": ctx_b.agent_name,
+                "agent_meta": ctx_b.agent.get_agent_metadata(),
+            }
         )
 
         def answer_once() -> None:
@@ -641,11 +671,10 @@ def test_dialing_a_peer_of_another_protocol_version_fails_fast(fresh_contexts):
 
         responder = threading.Thread(target=answer_once, daemon=True)
         responder.start()
-        start = time.monotonic()
         with pytest.raises(RuntimeError, match="protocol mismatch"):
             ctx_a.get_transfer_channel_client(url)
-        assert time.monotonic() - start < 5.0
-        responder.join(timeout=5.0)
+        responder.join(timeout=10.0)
+        assert not responder.is_alive()
     finally:
         server.close(linger=0)
 
