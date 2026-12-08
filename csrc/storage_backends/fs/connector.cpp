@@ -401,26 +401,21 @@ void FSConnector::run_lookup(WorkerFSConn& conn,
   auto [batch, idx] = claim_next_key(exists_queue_);
   unlock_and_wake_next(lk);
 
+  // A key whose check throws is a miss, like ConnectorBase::do_batch_exists:
+  // failing the whole batch would lose every other key's answer.
   uint8_t found = 0;
-  bool failed = false;
-  std::string err;
+  const std::string& key = batch->keys[idx];
   try {
-    found = do_single_exists(conn, batch->keys[idx]) ? 1 : 0;
+    found = do_single_exists(conn, key) ? 1 : 0;
   } catch (const std::exception& e) {
-    failed = true;
-    err = e.what();
+    fprintf(stderr, "[LMCache EXISTS] key %s failed: %s\n", key.c_str(),
+            e.what());
   } catch (...) {
-    failed = true;
-    err = "unknown exception";
+    fprintf(stderr, "[LMCache EXISTS] key %s failed: unknown exception\n",
+            key.c_str());
   }
 
   lk.lock();
-  if (failed) {
-    batch->any_failed = true;
-    if (batch->first_error.empty()) {
-      batch->first_error = std::move(err);
-    }
-  }
   finish_key(lk, *batch, idx, found);
 }
 
@@ -478,8 +473,7 @@ void FSConnector::finish_key(std::unique_lock<std::mutex>& lk, PoolBatch& batch,
   }
   Completion comp;
   comp.future_id = batch.future_id;
-  comp.ok = !batch.any_failed;
-  comp.error = std::move(batch.first_error);
+  comp.ok = true;  // lookups and reads report failures per key
   comp.result_bytes = std::move(batch.ok);
   unlock_and_wake_next(lk);
   push_completion(std::move(comp));

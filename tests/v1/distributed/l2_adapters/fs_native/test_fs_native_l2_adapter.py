@@ -363,26 +363,36 @@ def test_disk_block_size_reports_odirect_alignment_unit(
 
 
 @pytest.mark.parametrize("num_read_workers", [0, 4])
-def test_lookup_error_fails_batch_while_read_error_zeroes_key(
+def test_lookup_and_read_errors_zero_only_their_key(
     tmp_path: Path, num_read_workers: int
 ) -> None:
-    """A lookup that cannot stat its file fails the whole batch, while a read
-    that cannot open its file reports only that key as missing, with or
-    without the read pool."""
+    """A lookup that cannot stat its file and a read that cannot open it each
+    report only that key as missing, with or without the read pool; the rest
+    of the batch is still answered."""
     client = LMCacheFSClient(str(tmp_path), 1, "", False, 0, num_read_workers, 0)
     tracker = _CompletionTracker(client)
     try:
         good_key = encode_storage_key(_make_key(1))
+        after_key = encode_storage_key(_make_key(3))
         src = bytearray(b"ok-payload" * 100)
-        assert tracker.wait(client.submit_batch_set([good_key], [memoryview(src)]))[0]
+        assert tracker.wait(
+            client.submit_batch_set(
+                [good_key, after_key], [memoryview(src), memoryview(src)]
+            )
+        )[0]
         loop_obj = _make_key(2)
         loop_path = tmp_path / encode_fs_filename(loop_obj)
         os.symlink(loop_path.name, loop_path)  # stat() fails with ELOOP
         loop_key = encode_storage_key(loop_obj)
+        missing_key = encode_storage_key(_make_key(4))
 
-        ok, err, _ = tracker.wait(client.submit_batch_exists([good_key, loop_key]))
-        assert not ok
-        assert err
+        # Without the pool one worker checks the batch as one tile: the hit
+        # after the failing key proves the loop goes on past the exception.
+        ok, err, bits = tracker.wait(
+            client.submit_batch_exists([good_key, loop_key, after_key, missing_key])
+        )
+        assert ok, err
+        assert bits == [True, False, True, False]
 
         dst_good = bytearray(len(src))
         dst_loop = bytearray(len(src))
