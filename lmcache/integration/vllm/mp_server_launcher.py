@@ -392,7 +392,10 @@ class MPServerLauncher:
             )
             return
 
-        if importlib.util.find_spec(_SERVER_PACKAGE) is None:
+        if (
+            importlib.util.find_spec(_SERVER_PACKAGE) is None
+            or importlib.util.find_spec(f"{_SERVER_PACKAGE}.http_server") is None
+        ):
             raise RuntimeError(
                 f"No LMCache MP server is reachable at {server_url}, and "
                 "lmcache.mp.autostart cannot start one here: starting a server "

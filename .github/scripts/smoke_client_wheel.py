@@ -28,7 +28,8 @@ FULL_WHEEL_ONLY = (
     "lmcache/cli/",
     "lmcache/v1/multiprocess/",
 )
-# Re-export modules under those paths that the client ships for old import paths.
+# Re-export modules under those paths that the client ships for the old import
+# paths the built-in LMCacheMPConnector in vLLM v0.34.0 imports.
 COMPAT_MODULES = (
     "lmcache/v1/multiprocess/__init__",
     "lmcache/v1/multiprocess/custom_types",
