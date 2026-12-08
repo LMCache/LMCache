@@ -218,9 +218,10 @@ def wait_producer_event(
 
     A backend whose GPU wait on an imported event can occupy a compute unit
     while it waits sets ``host_ready_before_imported_wait``; there the host
-    polls ``query_event`` until the fence has completed and only then queues
-    the wait, which then returns at once. Every other backend queues the wait
-    directly; ``is_alive`` and ``timeout_s`` do not apply to it.
+    polls ``query_event`` until the fence has completed and only then calls
+    ``wait_event``, which then returns at once (the ROCm host-wait backend
+    queues nothing). Every other backend queues the wait directly;
+    ``is_alive`` and ``timeout_s`` do not apply to it.
 
     The poll gives up, without queueing the wait, when ``is_alive`` returns
     False (checked once the poll has slowed down) or the fence is still
@@ -270,10 +271,10 @@ def wait_producer_event(
 
 
 class DefaultEventIPCBackend(EventIPCBackend):
-    """CUDA-style event IPC backend over an injectable event module.
+    """Event IPC backend over an injectable event module.
 
     Works for any backend whose ``Event`` class supports interprocess handles,
-    including the ``StubEvent`` used in CPU-only environments.
+    including the ``StubEvent`` used when no accelerator is present.
 
     Args:
         event_module: Object exposing an ``Event`` class that supports

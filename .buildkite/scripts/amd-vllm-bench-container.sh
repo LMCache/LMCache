@@ -47,6 +47,7 @@ esac
 echo "AMD kernel mode: ${AMD_KERNEL_MODE}"
 
 uv pip install --system --no-cache -r requirements/build.txt
+. tools/ensure_rust.sh
 uv pip install --system --no-cache --no-build-isolation -e .
 echo "Generating LMCache gRPC bindings"
 python3 lmcache/v1/transport/grpc/_proto_gen/_generate.py

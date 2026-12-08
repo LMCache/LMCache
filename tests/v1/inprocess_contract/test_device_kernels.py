@@ -66,21 +66,15 @@ LAYOUTS = {
         dtype=torch.bfloat16,
         page_shape=(BLOCKS, BLOCK_SIZE, 66),
     ),
-    "sglang-mla": PageLayout(
-        EngineKVFormat.NL_X_NBBS_ONE_HS,
-        planes=1,
-        heads=1,
-        page_shape=(BLOCKS * BLOCK_SIZE, 1, 8),
-    ),
 }
 NHD = ("flash-attn-nhd", "flashinfer-nhd")
 HND = ("flash-attn-hnd", "flashinfer-hnd")
 # Layouts each backend implements. Only the CUDA kernels address HND pages, and
 # the 4-byte MLA unit is checked on CUDA and the torch fallback.
 MULTI_LAYER_LAYOUTS = {
-    "cpu": (*NHD, "cross-layer", "mla", "mla-66", "sglang-mla"),
+    "cpu": (*NHD, "cross-layer", "mla", "mla-66"),
     "cuda": tuple(LAYOUTS),
-    "xpu": (*NHD, "cross-layer", "mla", "sglang-mla"),
+    "xpu": (*NHD, "cross-layer", "mla"),
 }
 SINGLE_LAYER_LAYOUTS = {
     "cpu": (*NHD, "mla"),

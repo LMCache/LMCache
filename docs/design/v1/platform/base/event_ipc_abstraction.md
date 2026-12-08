@@ -158,8 +158,7 @@ lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
 lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
 lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
-lmcache/v1/platform/devices/rocm/__init__.py     # ROCm backend registration
-lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm host-ready backend
+lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm opt-in host event wait
 lmcache/v1/platform/devices/musa/event_ipc.py    # MUSA capability gate and adapter
 lmcache/v1/platform/devices/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
 ```
@@ -187,11 +186,17 @@ accelerator's event implementation.
 
 ### ROCm backend
 
-`RocmEventIPCBackend` (`lmcache/v1/platform/devices/rocm/event_ipc.py`) is
-`DefaultEventIPCBackend` over `torch.cuda` (HIP) with
-`host_ready_before_imported_wait = True`. `RocmDeviceSpec.event_ipc_backend`
-returns it when isolated IPC is off. With isolated IPC, the CUDA selection (the
-timeline-semaphore backend) applies unchanged.
+ROCm uses the CUDA selection by default. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
+set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
+waits for the event on the host instead of queueing a stream wait, and falls
+back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
+a kernel that holds a compute unit; from 7.14 on it is a command-processor
+barrier. See `../devices/rocm/host_event_wait.md`.
+
+`RocmHostWaitEventIPCBackend` also sets `host_ready_before_imported_wait`, so
+the server's waits on producer fences go through the bounded poll of
+`wait_producer_event` above: a fence that never completes, or whose engine is
+gone, fails that one transfer instead of reaching the stream-wait fallback.
 
 ### MUSA backend
 
@@ -233,7 +238,8 @@ class CudaDeviceSpec(DeviceSpec):
 class RocmDeviceSpec(CudaDeviceSpec):
     @property
     def event_ipc_backend(self) -> EventIPCBackend:
-        # The CUDA selection under isolated IPC, else RocmEventIPCBackend()
+        # RocmHostWaitEventIPCBackend with LMCACHE_ROCM_HOST_EVENT_WAIT set
+        # and isolated IPC off, else the CUDA selection
         ...
 
 class MusaDeviceSpec(DeviceSpec):
@@ -319,7 +325,8 @@ that CUDA is required when a non-CUDA backend has its own implementation.
 5. Route worker-side producer-event export through the platform API.
 6. Route every server-side wait on an imported engine event (lmcache_driven
    STORE / RETRIEVE, the CacheBlend retrieve, the Q store's `store_q` and SDK
-   ring wait) through `wait_producer_event`, and register the ROCm backend.
+   ring wait) through `wait_producer_event`; mark the opt-in ROCm host-wait
+   backend `host_ready_before_imported_wait`.
 
 ## Testing
 
@@ -335,7 +342,8 @@ Tests cover:
 - `wait_producer_event`: poll-before-wait on a host-ready backend, no polling
   elsewhere, slow-down and warning, give-up at the deadline and when the
   engine is gone, no liveness check on the fast path;
-- ROCm backend selection with and without isolated IPC;
+- ROCm host-wait backend: polled by `wait_producer_event`, so a stuck or
+  orphaned fence fails the transfer and never reaches the stream-wait fallback;
 - server transfers (lmcache_driven STORE / RETRIEVE, CacheBlend retrieve,
   `store_q`, SDK transfers) failing without a stream wait when the engine is
   reaped mid-wait.

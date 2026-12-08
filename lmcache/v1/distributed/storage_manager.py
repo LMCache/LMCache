@@ -77,11 +77,6 @@ from lmcache.v1.distributed.storage_controllers.utils import (
 from lmcache.v1.distributed.storage_controllers.write_policy import (
     create_write_policy,
 )
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaState,
-    DevDaxArenaStatus,
-    DevDaxRemoveMode,
-)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -92,6 +87,11 @@ from lmcache.v1.mp_observability.trace.decorator import (
     publish_call_event,
 )
 from lmcache.v1.platform import HAS_EVENTFD
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaState,
+    DevDaxArenaStatus,
+    DevDaxRemoveMode,
+)
 
 logger = init_logger(__name__)
 
@@ -639,6 +639,34 @@ class StorageManager:
             )
         return result
 
+    def abandon_prefetch_task(self, handle: PrefetchHandle) -> dict[ObjectKey, int]:
+        """
+        Give up a prefetch task whose status nobody will query.
+
+        Args:
+            handle (PrefetchHandle): The handle of the prefetch task.
+
+        Returns:
+            The read locks the caller must release (e.g. with
+            finish_read_prefetched), as key to the id of the L1 manager
+            holding it. Empty while the task is in progress, which then
+            releases them itself, and after its result was queried.
+
+        Note:
+            Keys of a task older than their L1 manager's read-lock TTL are
+            left out: the lock has expired or been extended by other
+            readers, and releasing it could take a later reader's lock.
+        """
+        l1_owners = self._prefetch_controller.abandon_prefetch_request(
+            handle.prefetch_request_id
+        )
+        task_age = time.monotonic() - handle.submit_time
+        return {
+            key: owner
+            for key, owner in l1_owners.items()
+            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
+        }
+
     def wait_prefetch_status(
         self,
         handle: PrefetchHandle,
@@ -743,6 +771,23 @@ class StorageManager:
             A new list of the L1 managers, first placement target first.
         """
         return list(self._l1_managers)
+
+    def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
+        """Return the memory tags of the L1 manager with the given id.
+
+        Args:
+            l1_manager_id: The owner id on a memory object
+                (``MemoryObj.get_l1_manager``).
+
+        Returns:
+            The L1 manager's memory tags.
+
+        Raises:
+            LookupError: No L1 manager of this storage manager has that id.
+        """
+        if l1_manager_id not in self._l1_managers_by_id:
+            raise LookupError(f"No L1 manager has id {l1_manager_id}")
+        return self._l1_managers_by_id[l1_manager_id].get_memory_tags()
 
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.

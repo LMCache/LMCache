@@ -97,7 +97,8 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
     uv pip install "nixl<2" && \
     python3 -c 'import torch; print("TORCH=", torch.__version__)' && \
     python3 -c 'import importlib.metadata as m; print("NIXL=", m.version("nixl"))' && \
-    python3 setup.py bdist_wheel --dist-dir=dist_lmcache && \
+    ( . tools/ensure_rust.sh && \
+      python3 setup.py bdist_wheel --dist-dir=dist_lmcache ) && \
     bash docker/build_raw_block_wheel.sh dist_lmcache && \
     bash docker/build_nixl_wheel.sh dist_lmcache && \
     uv pip install ./dist_lmcache/*.whl --verbose && \
@@ -107,7 +108,9 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
     python3 -c 'import pygrpc_native' && \
     uv pip install -r requirements/kafka.txt && \
     python3 -c 'import confluent_kafka' && \
-    python3 -c 'import nixl, lmcache_nixl'
+    python3 -c 'import nixl, lmcache_nixl' && \
+    uv pip install -r requirements/valkey.txt && \
+    python3 -c 'from glide_sync import GlideClient'
 
 WORKDIR /workspace
 USER lmcache
@@ -126,6 +129,7 @@ ARG LMCACHE_VERSION
 
 RUN --mount=type=bind,source=requirements/grpc_native.txt,target=/tmp/grpc_native.txt \
     --mount=type=bind,source=requirements/kafka.txt,target=/tmp/kafka.txt \
+    --mount=type=bind,source=requirements/valkey.txt,target=/tmp/valkey.txt \
     --mount=type=bind,source=.github/scripts/assert_native_ops.py,target=/tmp/assert_native_ops.py \
     . /opt/venv/bin/activate && \
     CUDA_TAG=cu$(echo ${CUDA_VERSION} | tr -d '.') && \
@@ -155,7 +159,9 @@ RUN --mount=type=bind,source=requirements/grpc_native.txt,target=/tmp/grpc_nativ
     python3 -c 'import pygrpc_native' && \
     uv pip install -r /tmp/kafka.txt && \
     python3 -c 'import confluent_kafka' && \
-    python3 -c 'import nixl, lmcache_nixl'
+    python3 -c 'import nixl, lmcache_nixl' && \
+    uv pip install -r /tmp/valkey.txt && \
+    python3 -c 'from glide_sync import GlideClient'
 
 WORKDIR /workspace
 USER lmcache
