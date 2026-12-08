@@ -835,7 +835,9 @@ class DeleteRequest(KeysOrTokensRequest):
     instance_id: str
     tier: Tier = Tier.ALL
     force: bool = False
-    optional_tags: list[str] = Field(default_factory=list)
+    optional_tags: list[Annotated[str, StringConstraints(min_length=1)]] = Field(
+        default_factory=list
+    )
 
     @property
     def optional_tags_override(self) -> list[str] | None:

@@ -953,17 +953,16 @@ def test_delete_rejects_invalid_optional_tags(keys_form: bool) -> None:
                 "optional_tags": [],
             }
         else:
-            body = {**_delete_body("mp-1"), "optional_tags": ["chunk_size"]}
+            body = {**_delete_body("mp-1"), "optional_tags": [""]}
         response = client.post("/cache/delete", json=body)
     assert response.status_code == 422
     assert "optional_tags" in response.text
     assert not deletes
 
 
-@pytest.mark.parametrize("value", ["variant", ["chunk_size"]])
-def test_invalid_token_delete_default(value: object) -> None:
+def test_invalid_token_delete_default() -> None:
     with pytest.raises(ValueError, match="token_delete_optional_tags"):
-        _delete_client({"token_delete_optional_tags": value})
+        _delete_client({"token_delete_optional_tags": "variant"})
 
 
 def test_a_delete_reaches_every_object_group():

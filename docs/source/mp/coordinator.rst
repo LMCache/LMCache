@@ -1617,8 +1617,8 @@ Tags match exactly unless the coordinator sets a token-delete default.
 
 A listed tag matches any stored value when omitted from the query's ``tags``.
 Token requests can replace the default with ``optional_tags``. Send ``[]`` for
-exact matching. Use tag names without ``lmcache.tag.``. The internal
-``chunk_size`` tag is reserved. The ``keys`` form rejects ``optional_tags``.
+exact matching. Use tag names without ``lmcache.tag.``. The ``keys`` form rejects
+``optional_tags``.
 Extra variants require an indexed placement on the target or in a shared pool
 it declares. Requests for ``all`` use L2 placements to select extra variants.
 Use ``l1`` to select variants stored only in L1.

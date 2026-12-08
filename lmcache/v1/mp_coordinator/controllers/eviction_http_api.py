@@ -458,8 +458,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is
-                invalid, 404 for an unknown server, 422 for invalid optional
-                tags, or 502 if a batch fails after earlier batches deleted.
+                invalid; 404 if ``instance_id`` is not registered; 502 if the
+                target server is unreachable or rejects a batch (keys of
+                earlier batches stay deleted, and the detail says how many).
         """
         ctx = get_context(request)
         target = ctx.views.get(InstanceRegistry).get(body.instance_id)
@@ -468,14 +469,11 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status_code=404,
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
-        optional_tags: frozenset[str] = frozenset()
-        if body.token_ids:
-            try:
-                optional_tags = controller.resolve_token_delete_optional_tags(
-                    body.optional_tags_override
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        optional_tags = (
+            controller.resolve_token_delete_optional_tags(body.optional_tags_override)
+            if body.token_ids
+            else frozenset()
+        )
         keys, chunks = _resolve_request_keys(body, ctx.token_hasher)
         directory = ctx.views.get(KeyDirectory)
         resolved = directory.get_stored_keys_of_chunks(
@@ -483,40 +481,28 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         )
         if optional_tags and keys:
             query_tags = keys[0].identity.tags
-            variants = [key for key in resolved if key.identity.tags != query_tags]
-            if variants:
-                # ALL also touches L2 and can clear pins. L1-only variants
-                # can be selected with an explicit L1 delete.
-                scope = Tier.L1 if body.tier == Tier.L1 else Tier.L2
-                shared_backends = {
-                    module.backend
-                    for module in ctx.views.get(ServerConfigRegistry).get(
-                        body.instance_id
+            # ALL can clear L2 pins, so it also requires an L2 placement.
+            scope = Tier.L1 if body.tier == Tier.L1 else Tier.L2
+            shared_backends = {
+                module.backend
+                for module in ctx.views.get(ServerConfigRegistry).get(body.instance_id)
+                if module.tier == scope and module.shared
+            }
+            resolved = [
+                key
+                for key, placements in zip(
+                    resolved, directory.lookup(resolved), strict=True
+                )
+                if key.identity.tags == query_tags
+                or any(
+                    p.tier == scope
+                    and (
+                        p.instance_id == body.instance_id
+                        or (p.shared and p.backend in shared_backends)
                     )
-                    if module.tier == scope and module.shared
-                }
-                accessible = {
-                    key
-                    for key, placements in zip(
-                        variants, directory.lookup(variants), strict=True
-                    )
-                    if any(
-                        placement.tier == scope
-                        and (
-                            placement.instance_id == body.instance_id
-                            or (
-                                placement.shared
-                                and placement.backend in shared_backends
-                            )
-                        )
-                        for placement in placements
-                    )
-                }
-                resolved = [
-                    key
-                    for key in resolved
-                    if key.identity.tags == query_tags or key in accessible
-                ]
+                    for p in placements
+                )
+            ]
 
         if not chunks:
             return DeleteResponse(
