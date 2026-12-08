@@ -73,7 +73,6 @@ calls `torch.npu.init()` on demand and allocates ACL Host memory through the
 allocation/free pair selected by `acl_runtime.py`. The communication backend
 owns its registration.
 
-
 The NPU platform uses the same module for borrowed thread-context
 scopes. It lazily loads CANN's official `acl` Python package, checks return
 codes and preserves the calling thread's context without owning it. The

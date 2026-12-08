@@ -9,22 +9,26 @@ transfers between MP servers over Ascend device RoCE, using native **HIXL**
 (``--p2p-transfer-engine mooncake_te``).
 
 Shared P2P concepts, flags, and verification steps are covered in
-:doc:`/mp/p2p`; container setup, installation, and vLLM startup are covered in
-:doc:`lmcache_driven`. Only Ascend-specific requirements and commands are
-repeated here.
+:doc:`/mp/p2p`. See :doc:`index` for installation, :doc:`mp_mode` for container
+setup, and :doc:`lmcache_driven` for vLLM startup. This page provides
+Ascend-specific requirements and commands for configuring and verifying
+device RoCE transfers with HIXL and Mooncake TE. The NIXL/UCX path is
+described in :doc:`mp_mode`.
 
 Prerequisites
 -------------
 
-On every participating node:
+On every participating node, first satisfy the common NPU prerequisites in
+:doc:`index`, then apply these transport-specific requirements:
 
 * **LMCache with Ascend native ops:** Build LMCache with
   ``BUILD_WITH_ASCEND=1`` for the MP transfer kernels. The NPU backend allocates
   the non-lazy L1 pool with ACL Host memory when using the L1 settings below.
 * **CANN & HDK:** For native HIXL, install CANN 9.2.0 or later (with the
   official ``hixl`` and ``acl`` Python packages loaded via the CANN
-  environment script) and HDK 25.5 or later (required for ``LocalCommRes``
-  version ``1.3`` on A2/A3).
+  environment script). Use a matching CANN/driver combination that satisfies
+  the common NPU prerequisites and supports ``LocalCommRes`` version ``1.3``
+  on A2/A3.
 * **Devices & networking:** Expose the required NPU devices, driver libraries,
   and ``/etc/hccn.conf`` inside the container. Ensure reachability across both
   host listener networks and NPU device RoCE networks.
@@ -32,8 +36,8 @@ On every participating node:
 L1 allocation requirements
 --------------------------
 
-Both backends register a single, fixed, contiguous ACL Host L1 buffer in
-``lmcache_driven`` mode:
+The HIXL and Mooncake TE device RoCE configurations below register a single,
+fixed, contiguous ACL Host L1 buffer in ``lmcache_driven`` mode:
 
 .. code-block:: text
 
@@ -195,10 +199,10 @@ Using Mooncake TE on Ascend
 ---------------------------
 
 To use Mooncake Transfer Engine over Ascend device RoCE instead of native HIXL,
-install ``mooncake-transfer-engine-npu`` (with Ascend Direct Transport support,
-CANN Toolkit >= 9.1, and HDK >= 25.5), keep the same L1 allocation flags above,
-and export the Mooncake Ascend settings on each node (replacing ``eth0`` with
-your host interface):
+install ``mooncake-transfer-engine-npu`` with Ascend Direct Transport support
+in an environment meeting the common NPU prerequisites in :doc:`index`.
+Keep the same L1 allocation flags above and export the Mooncake Ascend settings
+on each node (replacing ``eth0`` with your host interface):
 
 .. code-block:: bash
 
