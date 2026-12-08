@@ -2,7 +2,7 @@
 """Management and utility operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import threading
 
 # First Party
@@ -21,6 +21,8 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    _LivenessTargets,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
@@ -73,7 +75,7 @@ class ManagementModule(DiscoverableModule):
     def __init__(
         self,
         ctx: MPCacheServerContext,
-        liveness_targets: Sequence[InstanceLivenessTarget] = (),
+        liveness_targets: Iterable[InstanceLivenessTarget] = (),
         worker_reap_timeout_seconds: float = 0.0,
         worker_registration_grace_seconds: float = 0.0,
         experimental: Sequence[str] = (),
@@ -81,7 +83,11 @@ class ManagementModule(DiscoverableModule):
     ) -> None:
         self._ctx = ctx
         self._clear_lock = threading.Lock()
-        self._liveness_targets = tuple(liveness_targets)
+        self._liveness_targets = (
+            liveness_targets
+            if isinstance(liveness_targets, _LivenessTargets)
+            else tuple(liveness_targets)
+        )
         self._registration_targets = dict(registration_targets or {})
         self._reap_timeout = worker_reap_timeout_seconds
         self._reap_grace = worker_registration_grace_seconds
@@ -180,10 +186,19 @@ class ManagementModule(DiscoverableModule):
             reaped.extend(
                 target.reap_stale_instances(self._reap_timeout, self._reap_grace)
             )
-        for instance_id in reaped:
-            for target in self._liveness_targets:
-                target.drop_instance_state(instance_id)
+        drop_mirrored_instance_state(self._liveness_targets, reaped)
         return ThreadRunSummary(success=True, message=f"reaped={len(reaped)}")
+
+    @request_handler(HandlerType.BLOCKING)
+    def list_worker_sets(self) -> list[str]:
+        """List worker-set IDs without refreshing worker liveness."""
+        return sorted(
+            {
+                worker_set_id
+                for target in self._registration_targets.values()
+                for worker_set_id in target.list_worker_sets()
+            }
+        )
 
     @request_handler()
     def get_chunk_size(self) -> int:

@@ -30,16 +30,20 @@ from lmcache.v1.distributed.memory_manager import (
     L1MemoryManager,
     ShadowL1MemoryManager,
 )
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
 from lmcache.v1.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
     MemoryFormat,
     MemoryObj,
+)
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
+    PagedTensorMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+    TensorMemoryAllocator,
 )
 
 # Importing this sets the process-wide MeterProvider with an

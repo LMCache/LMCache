@@ -26,6 +26,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    UnconfirmedDMAError,
+)
 
 # ------------------------------------------------------------------ #
 #  all_null_chunk_masks (store-side skip)                              #
@@ -442,6 +445,48 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     module.context.storage_manager.finish_read_prefetched.assert_not_called()
 
 
+def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
+    """The engine gets an error, not a completion event, and the read locks
+    stay: the objects and the blocks may still be in use."""
+    module, _, _ = _make_module(monkeypatch, 2, [-1])
+    cache_context = module.get_and_touch_context_entry(1).cache_context
+    module.context.get_read_owners.return_value = {"g0c0": 10, "g0c1": 10}
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    cache_context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.retrieve(
+            SimpleNamespace(
+                request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            ),
+            1,
+            [[1, 2]],
+            b"producer",
+        )
+    assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
+
+
+def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
+    """Aborting would free slab space a write may still land in."""
+    module, context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.store(
+            SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+            1,
+            [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+            b"producer",
+        )
+    queued = [c.args[1] for c in callback.call_args_list]
+    assert "abort_write" not in queued and "finish_write" not in queued
+
+
 # ------------------------------------------------------------------ #
 #  downsample_and_stage_block_ids (DSv4 sub-chunk SWA)
 # ------------------------------------------------------------------ #
@@ -601,6 +646,29 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     assert (["g0c0"], False) in reserved and (["g0u"], False) in reserved
     assert [group for group, _, _ in unfull_transfers] == [0, 1]
     assert unfull_transfers[0][1:] == ([[5, 5], [6, 6], [7, 7]], [1, 1, 1])
+
+
+def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
+    monkeypatch,
+):
+    """Under the ``skip_l1`` store policy nothing would free a tail from L1, so
+    the tail is not written; the full chunks of the same store still are."""
+    module, reserved, unfull_transfers = _make_unfull_store_module(
+        monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]]
+    )
+    module.context.stores_unfull_chunks = False
+
+    _handle, ok, mask = module.store_with_chunk_mask(
+        _unfull_key(request_configs=None),
+        1,
+        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        b"producer",
+    )
+
+    assert ok and mask == [True, False]
+    assert (["g0c0"], False) in reserved
+    assert all(keys not in (["g0u"], ["g1u"]) for keys, _ in reserved)
+    assert unfull_transfers == []
 
 
 def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):

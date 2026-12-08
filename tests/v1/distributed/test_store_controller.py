@@ -21,7 +21,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import L1_ONLY_ATTRIBUTE, MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -346,6 +346,42 @@ class TestStoreControllerSingleAdapter:
 
         assert adapter.debug_get_stored_object_count() == 0
         assert l1_manager.delete(keys)[keys[0]] == L1Error.SUCCESS
+
+        ctrl.stop()
+        adapter.close()
+
+    def test_l1_only_key_is_not_stored_to_l2(self, l1_manager):
+        """A key marked L1-only stays in L1 and never reaches an adapter, even
+        though the default policy targets every key; a full chunk committed in
+        the same call is still stored (#6747)."""
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultStorePolicy([l1_manager]),
+        )
+        ctrl.start()
+
+        tail = ObjectKey(
+            chunk_hash=ObjectKey.IntHash2Bytes(0),
+            model_name="test_model",
+            kv_rank=0,
+            extra_attributes={L1_ONLY_ATTRIBUTE: True},
+        )
+        full = make_object_key(1)
+        assert write_keys_to_l1(l1_manager, [tail, full], make_layout()) == [
+            tail,
+            full,
+        ]
+
+        assert wait_for_condition(lambda: adapter.debug_has_key(full))
+        time.sleep(0.3)
+        assert not adapter.debug_has_key(tail)
+        assert adapter.debug_get_stored_object_count() == 1
+        # The tail is still resident in L1.
+        assert l1_manager.reserve_read([tail])[tail][0] == L1Error.SUCCESS
+        l1_manager.finish_read([tail])
 
         ctrl.stop()
         adapter.close()

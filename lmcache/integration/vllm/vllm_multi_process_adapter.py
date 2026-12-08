@@ -14,7 +14,6 @@ import uuid
 # Third Party
 from prometheus_client import Counter, Gauge
 import torch
-import zmq
 
 # First Party
 from lmcache import torch_dev
@@ -599,7 +598,7 @@ class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
         server_urls: list[str],
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -614,7 +613,7 @@ class LMCacheMPSchedulerAdapter:
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
-            context: The ZMQ context
+            context: Optional transport context passed to the request client factory.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
@@ -1337,7 +1336,7 @@ class LMCacheMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -1352,7 +1351,7 @@ class LMCacheMPWorkerAdapter:
 
         Args:
             server_url: LMCache multiprocess request server URL.
-            context: The ZMQ context.
+            context: Optional transport context passed to the request client factory.
             model_name: The model name used for LMCache keys.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
@@ -1386,6 +1385,10 @@ class LMCacheMPWorkerAdapter:
             legacy_block_size,
             mq_timeout,
         )
+        worker_set_id = (extra_config or {}).get("lmcache.mp.worker_set_id")
+        if worker_set_id is not None and not isinstance(worker_set_id, str):
+            raise ValueError("lmcache.mp.worker_set_id must be a string")
+        self._worker_set_id = worker_set_id
         self._mp_server_launcher = None
         client_minimum_chunk_size: int | None = None
         if extra_config is not None:
@@ -1722,6 +1725,7 @@ class LMCacheMPWorkerAdapter:
             req_client=self.req_client,
             mode=self._mp_transfer_mode,
             fd_channel_path=fd_channel_path_for_url(self._server_url),
+            worker_set_id=self._worker_set_id,
         )
 
     def _send_register_kv_caches_request(

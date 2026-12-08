@@ -51,7 +51,7 @@ class KVEventProfile:
 class IPCCacheServerKey:
     """Cache key for the IPC (multiprocess) protocol.
 
-    This key type is sent by the client over ZMQ (serialized via msgspec).
+    The request client sends this key when accessing cached KV data.
 
     The client sends token_bytes, start, end, and request_id (all required).
     The server computes chunk hashes via TokenHasher and converts to
@@ -359,6 +359,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         chunk_size: Effective logical tokens per LMCache chunk.
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
+        worker_set_id: Optional opaque lifecycle identity shared by workers.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
@@ -376,6 +377,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     chunk_size: int
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
+    worker_set_id: str | None = None
 
 
 @dataclass

@@ -36,9 +36,9 @@ CPU-testable by import. All mutable state is created in
 
 ## Wire contract
 
-The existing ZMQ request IDs are frozen for compatibility; payload and response
-types come from the typed `RequestClient` contract. An incompatible shape
-change requires a **new operation name**, never a changed existing contract.
+Payload and response types come from the typed `RequestClient` contract. An
+incompatible shape change requires a **new operation name**, never a changed
+existing contract.
 
 | RPC | Payload → Response | Semantics |
 |---|---|---|

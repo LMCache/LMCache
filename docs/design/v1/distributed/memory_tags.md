@@ -1,7 +1,7 @@
 # Memory Tags for L1 Managers and L2 Adapters
 
 > **Scope — read before using these types.**
-> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly three
+> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly four
 > purposes:
 >
 > 1. **L1-L2 affinity**: choosing the L1 manager whose buffers an L2 adapter
@@ -13,6 +13,11 @@
 >    needs a particular L1 (the P2P controller registering the local DRAM
 >    buffer with the transfer channel, the Device-DAX reconfigure routes)
 >    asks for it by what it is, not by position.
+> 4. **Transfer engine selection**: the LMCache-driven transfer picks the
+>    engine that moves an L1 object from the tags of the object's L1
+>    (`ENGINE_BY_MEMORY_TAGS` in
+>    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
+>    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA.
 >
 > Do **not** use them for anything else, such as store routing, eviction,
 > quotas, metrics labels, capacity reporting, or feature gating, without first
@@ -55,10 +60,12 @@ class MemoryTags:
 Tags are compared by exact equality. `MemoryTags` is frozen, so it is hashable
 and can be put in sets.
 
-`LOCAL` and `REMOTE` objects carry an accessible tensor; a `SHADOW` object
-does not. Its bytes stay with the owner, and a reader reads them with
+`LOCAL` and `REMOTE` objects carry an accessible tensor; a `(DRAM, SHADOW)`
+object does not. Its bytes stay with the owner, and a reader reads them with
 its `read_many` into a device region it registered, so code that handles L1
-objects generically must not assume a tensor (`raw_tensor` is `None`).
+objects generically must not assume a tensor (`raw_tensor` is `None`). A
+`(CXL, SHADOW)` object is a borrow from CXL memory this host maps too, so it
+has a host pointer; no L1 reports those tags yet.
 
 There is deliberately no free-form `extra_attrs` field. Neither use case reads
 one, string matching has no defined semantics (exact? subset?), and an open bag

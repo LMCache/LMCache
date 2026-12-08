@@ -77,11 +77,6 @@ from lmcache.v1.distributed.storage_controllers.utils import (
 from lmcache.v1.distributed.storage_controllers.write_policy import (
     create_write_policy,
 )
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaState,
-    DevDaxArenaStatus,
-    DevDaxRemoveMode,
-)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -92,6 +87,11 @@ from lmcache.v1.mp_observability.trace.decorator import (
     publish_call_event,
 )
 from lmcache.v1.platform import HAS_EVENTFD
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaState,
+    DevDaxArenaStatus,
+    DevDaxRemoveMode,
+)
 
 logger = init_logger(__name__)
 
@@ -771,6 +771,23 @@ class StorageManager:
             A new list of the L1 managers, first placement target first.
         """
         return list(self._l1_managers)
+
+    def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
+        """Return the memory tags of the L1 manager with the given id.
+
+        Args:
+            l1_manager_id: The owner id on a memory object
+                (``MemoryObj.get_l1_manager``).
+
+        Returns:
+            The L1 manager's memory tags.
+
+        Raises:
+            LookupError: No L1 manager of this storage manager has that id.
+        """
+        if l1_manager_id not in self._l1_managers_by_id:
+            raise LookupError(f"No L1 manager has id {l1_manager_id}")
+        return self._l1_managers_by_id[l1_manager_id].get_memory_tags()
 
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.
