@@ -50,7 +50,7 @@ from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
-from lmcache.v1.transport.grpc._proto_gen import (
+from lmcache.v1.transport.grpc._proto_gen.peer import (
     p2p_service_pb2,
     p2p_service_pb2_grpc,
 )

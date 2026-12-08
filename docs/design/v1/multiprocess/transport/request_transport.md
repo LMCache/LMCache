@@ -241,7 +241,8 @@ methods since the front serves them.
 An ordinary RPC requires three changes:
 
 1. Add one typed `@rpc_method` to `RequestClient`.
-2. Add the protobuf request, response, and service method.
+2. Add the protobuf request, response, and service method in the listener's
+   directory under `lmcache/v1/transport/grpc/protos/` (`worker/` or `peer/`).
 3. Add a same-named `@request_handler` method to a business module.
 
 No request enum, Python protocol-definition registry,

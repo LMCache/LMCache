@@ -22,11 +22,13 @@ from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    lmcache_driven_service_pb2 as transfer_pb2,
+)
 from lmcache.v1.transport.grpc.method_registry import (
     get_method_codec_registry,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
-import lmcache.v1.transport.grpc._proto_gen.lmcache_driven_service_pb2 as transfer_pb2
 
 PROFILE = KVEventProfile("engine:sha256:bytes:v1", 16)
 GROUP = EngineGroupInfo(0, (0,), tokens_per_block=16)

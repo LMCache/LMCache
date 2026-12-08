@@ -101,7 +101,7 @@ write-side check does not replace precision-aware cache keys.
 | `reset_required` | The startup marker indicates potentially live users of lost metadata, such as after a crash or shutdown with registered clients. Only `DescribeRegion` is served until an offline reset. |
 
 Object keys, tensor shapes and layouts reuse `ObjectKey`, `TensorShape` and
-`MemoryLayoutDesc` from the MP transport's `protos/p2p_service.proto`.
+`MemoryLayoutDesc` from the MP transport's `protos/peer/p2p_service.proto`.
 `WireObjectKey` aliases `distributed.api.ObjectKey`, sharing its identity fields
 and validation. Invalid wire keys reject the entire reservation RPC with
 `INVALID_ARGUMENT` before changing region state. A codec test checks the shared

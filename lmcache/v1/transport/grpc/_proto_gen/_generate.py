@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate Python gRPC bindings from LMCache service schemas.
 
-Each ``_proto_gen`` package is generated from the ``protos`` directory next to
-it. Without arguments this builds every package in ``GENERATED_PACKAGES``; pass
+Each ``_proto_gen`` package mirrors the ``protos`` directory next to it.
+Without arguments this builds every package in ``GENERATED_PACKAGES``; pass
 package names to build only those. Run it as a file from the repository root,
 the way ``setup.py`` and CI do::
 
@@ -29,8 +29,9 @@ MYPY_IGNORE = "# mypy: ignore-errors\n"
 RUFF_IGNORE = "# ruff: noqa\n"
 FORMAT_OFF = "# fmt: off\n"
 ISORT_SKIP = "# isort: skip_file\n"
-FLAT_PB2_IMPORT_RE = re.compile(
-    r"^import ([A-Za-z_][A-Za-z0-9_]*_pb2) as ([A-Za-z_][A-Za-z0-9_]*)$",
+PB2_IMPORT_RE = re.compile(
+    r"^(?:from (?P<parent>[\w.]+) import |import )"
+    r"(?P<module>\w+_pb2) as (?P<alias>\w+)$",
     re.MULTILINE,
 )
 
@@ -43,9 +44,9 @@ def _package_dir(generated_package: str) -> Path:
 def _generated_files(directory: Path) -> tuple[Path, ...]:
     """Return generated protobuf modules, stubs, and gRPC modules."""
     return (
-        tuple(directory.glob("*_pb2.py"))
-        + tuple(directory.glob("*_pb2.pyi"))
-        + tuple(directory.glob("*_pb2_grpc.py"))
+        tuple(directory.rglob("*_pb2.py"))
+        + tuple(directory.rglob("*_pb2.pyi"))
+        + tuple(directory.rglob("*_pb2_grpc.py"))
     )
 
 
@@ -55,18 +56,24 @@ def _cleanup_generated_files(generated_dir: Path, proto_dir: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _patch_generated_file(path: Path, generated_package: str) -> None:
-    """Make generated imports package-safe and add repository headers."""
-    text = path.read_text()
-    text = FLAT_PB2_IMPORT_RE.sub(
-        rf"from {generated_package} import \1 as \2",
-        text,
-    )
-    # The orchestrator imports the P2P key and layout schemas.
-    text = text.replace(
-        f"from {generated_package} import p2p_service_pb2",
-        f"from {GENERATED_PACKAGE} import p2p_service_pb2",
-    )
+def _patch_generated_file(path: Path, module_packages: dict[str, str]) -> None:
+    """Qualify generated imports with their Python packages and add headers.
+
+    Args:
+        path: A generated Python module or type stub.
+        module_packages: Protobuf module names relative to a ``protos``
+            directory, such as ``worker.lookup_service_pb2``, mapped to the
+            Python package that holds them.
+    """
+
+    def qualify_import(match: re.Match[str]) -> str:
+        parent, module, alias = match.group("parent", "module", "alias")
+        package = module_packages.get(f"{parent}.{module}" if parent else module)
+        if package is None:
+            return match[0]
+        return f"from {package} import {module} as {alias}"
+
+    text = PB2_IMPORT_RE.sub(qualify_import, path.read_text())
     prefix = ""
     if not text.startswith(SPDX_HEADER):
         prefix += SPDX_HEADER
@@ -88,7 +95,12 @@ def _check_generated_imports(
     generated_package: str = GENERATED_PACKAGE,
 ) -> bool:
     """Import generated modules without importing ``lmcache.__init__``."""
-    module_names = tuple(path.stem for path in generated_files if path.suffix == ".py")
+    package_dir = _package_dir(generated_package)
+    module_names = tuple(
+        ".".join(path.relative_to(package_dir).with_suffix("").parts)
+        for path in generated_files
+        if path.suffix == ".py"
+    )
     script = f"""
 from pathlib import Path
 import importlib
@@ -140,19 +152,30 @@ def generate(generated_package: str = GENERATED_PACKAGE) -> None:
     """
     generated_dir = _package_dir(generated_package)
     proto_dir = generated_dir.parent / "protos"
-    proto_files = tuple(sorted(proto_dir.glob("*.proto")))
+    proto_files = tuple(sorted(proto_dir.rglob("*.proto")))
     if not proto_files:
         raise RuntimeError(f"No proto sources found under {proto_dir}")
 
     # Third Party
     from grpc_tools import protoc
 
+    # The orchestrator imports the P2P key and layout schemas.
+    transport_proto_dir = _package_dir(GENERATED_PACKAGE).parent / "protos"
+    module_packages: dict[str, str] = {}
+    for source_dir, package in (
+        (transport_proto_dir, GENERATED_PACKAGE),
+        (proto_dir, generated_package),
+    ):
+        for proto in source_dir.rglob("*.proto"):
+            parts = proto.relative_to(source_dir).with_suffix("").parts
+            module_packages[".".join(parts) + "_pb2"] = ".".join((package, *parts[:-1]))
+
     _cleanup_generated_files(generated_dir, proto_dir)
     result = protoc.main(
         [
             "grpc_tools.protoc",
             f"-I{proto_dir}",
-            f"-I{_package_dir(GENERATED_PACKAGE).parent / 'protos'}",
+            f"-I{transport_proto_dir}",
             f"--python_out={generated_dir}",
             f"--pyi_out={generated_dir}",
             f"--grpc_python_out={generated_dir}",
@@ -164,7 +187,7 @@ def generate(generated_package: str = GENERATED_PACKAGE) -> None:
 
     generated_files = _generated_files(generated_dir)
     for path in generated_files:
-        _patch_generated_file(path, generated_package)
+        _patch_generated_file(path, module_packages)
 
     if not _check_generated_imports(generated_files, generated_package):
         _cleanup_generated_files(generated_dir, proto_dir)

@@ -29,9 +29,9 @@ _FailingImport = Callable[[str, ImportError], AbstractContextManager[None]]
 def _cannot_import_binding() -> ImportError:
     return ImportError(
         "cannot import name 'p2p_service_pb2' from "
-        "'lmcache.v1.transport.grpc._proto_gen'",
-        name="lmcache.v1.transport.grpc._proto_gen",
-        path="lmcache/v1/transport/grpc/_proto_gen/__init__.py",
+        "'lmcache.v1.transport.grpc._proto_gen.peer'",
+        name="lmcache.v1.transport.grpc._proto_gen.peer",
+        path="lmcache/v1/transport/grpc/_proto_gen/peer/__init__.py",
     )
 
 
@@ -401,8 +401,8 @@ class TestServerCommandExecute:
         """``lmcache server`` through the real entry point names the generator.
 
         The child shares the fixture's simulated source location. Generated
-        files are hidden by pointing both ``_proto_gen`` packages at an empty
-        directory before the CLI runs.
+        files are hidden by pointing the ``_proto_gen`` packages that hold them
+        at an empty directory before the CLI runs.
         """
         empty = tmp_path / "no_bindings"
         empty.mkdir()
@@ -410,8 +410,12 @@ class TestServerCommandExecute:
             "from lmcache.cli.commands import base\n"
             f"base.__file__ = {base.__file__!r}\n"
             "import lmcache.v1.transport.grpc._proto_gen as transport\n"
+            "import lmcache.v1.transport.grpc._proto_gen.peer as peer\n"
+            "import lmcache.v1.transport.grpc._proto_gen.worker as worker\n"
             "import lmcache.v1.memory_orchestrator._proto_gen as orchestrator\n"
             f"transport.__path__ = [{str(empty)!r}]\n"
+            f"peer.__path__ = [{str(empty)!r}]\n"
+            f"worker.__path__ = [{str(empty)!r}]\n"
             f"orchestrator.__path__ = [{str(empty)!r}]\n"
             "from lmcache.cli.main import main\n"
             "main(['server'])\n"

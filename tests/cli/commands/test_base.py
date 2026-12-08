@@ -17,9 +17,9 @@ _ORCHESTRATOR = "lmcache.v1.memory_orchestrator._proto_gen"
 
 def _cannot_import_name() -> ImportError:
     return ImportError(
-        f"cannot import name 'p2p_service_pb2' from '{_TRANSPORT}'",
-        name=_TRANSPORT,
-        path=f"{_TRANSPORT}/__init__.py",
+        f"cannot import name 'p2p_service_pb2' from '{_TRANSPORT}.peer'",
+        name=f"{_TRANSPORT}.peer",
+        path=f"{_TRANSPORT}/peer/__init__.py",
     )
 
 
