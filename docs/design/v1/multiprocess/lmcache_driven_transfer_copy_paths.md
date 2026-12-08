@@ -140,6 +140,42 @@ the handler returned, so the handler returns a `Deferred[tuple[bytes, bool]]`
 pending the pool holds the client's later handlers (see
 [request_transport.md](transport/request_transport.md)).
 
+A late report, as the NIC engine of part 4 will make it:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant V as Inference engine
+    participant T as Request server
+    participant P as Affinity pool worker
+    participant H as RETRIEVE handler
+    participant D as RetrieveDMAContexts
+    participant E as Off-stream DMAContext
+    participant C as _RetrieveCompletion
+
+    V ->> T: RETRIEVE
+    T ->> P: submit(handler), returns a future
+    P ->> H: retrieve(...)
+    Note over H: inside entry.running_retrieve(): run the transfers, build C, entry.add_pending_retrieve(C)
+    H ->> D: flush(transfers_ran, C.finish)
+    D ->> E: flush(on_done), once per context
+    Note over E: keeps its steps and starts the reads (on-stream contexts call on_done here)
+    E -->> D: returns without reporting
+    D -->> H: returns, C.finish not called yet
+    H -->> P: Deferred, not completed
+    Note over P: the worker serves other clients, this client's next request waits
+    E ->> D: on_done(True) once its kernels are queued, from any thread
+    D ->> C: finish(True) after the last context reported
+    Note over C: record the event behind the kernels, release the read locks, publish MP_RETRIEVE_END
+    C ->> P: Deferred.set_result((event handle, True)) posts a resume
+    P -->> T: the worker completes the future, then runs the waiting requests
+    T -->> V: reply
+    Note over V: waits on the event, then reads the KV blocks
+```
+
+With only on-stream contexts, steps 9 and 10 happen inside step 5: `finish`
+runs before the handler returns, and the `Deferred` is already completed.
+
 A retrieve is always answered and its read locks released once: a flush
 that raises or an error while completing answers False or the error.
 Unregister, reap and shutdown close the `ContextEntry`, which waits for
