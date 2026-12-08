@@ -91,9 +91,17 @@ def build_grpc_request_server(
     if mode == "native":
         server = GrpcNativeMultiprocessServer(*server_args)
     elif mode == "aio":
-        server = GrpcAioMultiprocessServer(*server_args, tls_config=tls_config)
+        server = (
+            GrpcAioMultiprocessServer(*server_args, tls_config=tls_config)
+            if tls_config is not None
+            else GrpcAioMultiprocessServer(*server_args)
+        )
     else:
-        server = GrpcMultiprocessServer(*server_args, tls_config=tls_config)
+        server = (
+            GrpcMultiprocessServer(*server_args, tls_config=tls_config)
+            if tls_config is not None
+            else GrpcMultiprocessServer(*server_args)
+        )
     try:
         server.add_modules(modules)
     except BaseException:
