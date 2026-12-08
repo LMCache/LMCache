@@ -13,6 +13,7 @@ import sys
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.integration.vllm.utils import (
@@ -198,6 +199,16 @@ class TestVllmLayoutHints:
     def test_unresolved_layout_raises_through_hints(self):
         with pytest.raises(ValueError, match="resolved"):
             vllm_layout_hints(make_unresolved_vllm_config())
+
+
+def test_split_kv_pair_requires_explicit_layout_with_empty_hints():
+    # First Party
+    from lmcache.v1.common.kv_format.detectors.vllm import VLLM_Detector
+
+    k = torch.empty(2, 4, 8, 16)
+    v = torch.empty_like(k)
+    with pytest.raises(ValueError, match="require an explicit KV layout"):
+        VLLM_Detector().discover([[k, v]], {})
 
 
 class TestResolveVllmKVLayout:

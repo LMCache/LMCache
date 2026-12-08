@@ -139,12 +139,15 @@ class VLLM_Detector(EngineDetector):
                     kv_caches,
                 )
             if len(layer0_planes) == 2:
-                if is_hnd and layout_hints.get("split_kv_layout") != "NHD":
-                    if layout_hints.get("kv_layout_is_fallback"):
-                        raise ValueError(
-                            "Separate 4-D K/V tensors require an explicit KV layout; "
-                            "the legacy HND default is ambiguous."
-                        )
+                split_nhd = layout_hints.get("split_kv_layout") == "NHD"
+                if not split_nhd and (
+                    layout_hints.get("kv_layout") is None
+                    or layout_hints.get("kv_layout_is_fallback")
+                ):
+                    raise ValueError(
+                        "Separate 4-D K/V tensors require an explicit KV layout."
+                    )
+                if is_hnd and not split_nhd:
                     for pair in cast(list[list[torch.Tensor]], kv_caches):
                         if len(pair) != 2 or any(t.ndim != 4 for t in pair):
                             raise ValueError("Expected two 4-D HND tensors per layer")
