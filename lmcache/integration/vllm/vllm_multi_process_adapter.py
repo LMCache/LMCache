@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar
 import enum
 import os
 import threading
@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from lmcache.integration.vllm.experimental import Dispatcher
 
 logger = init_logger(__name__)
+_ProbeResult = TypeVar("_ProbeResult")
 
 # Export through vLLM's multiprocess Prometheus registry, independently of drains.
 _KV_EVENTS_BUFFERED = Gauge(
@@ -342,7 +343,7 @@ def get_experimental(
     req_client: RequestClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
 ) -> set[str]:
-    """Query the experimental capabilities a server advertises.
+    """Query advertised experimental capabilities within a local wait budget.
 
     Args:
         req_client: The LMCache multiprocess request client.
@@ -355,12 +356,42 @@ def get_experimental(
     try:
         return set(future.result(timeout=timeout))
     except TimeoutError:
+        future.cancel()
         logger.warning(
             "LMCache server did not answer GET_EXPERIMENTAL within %ss; "
             "treating it as advertising no experimental capabilities.",
             timeout,
         )
         return set()
+
+
+def _wait_for_probe(
+    future: MessagingFuture[_ProbeResult], deadline: float
+) -> _ProbeResult | None:
+    """Wait within the shared heartbeat budget and cancel an abandoned probe.
+
+    Args:
+        future: Submitted probe future whose response is awaited.
+        deadline: Monotonic timestamp marking the end of the heartbeat budget.
+
+    Returns:
+        The probe response, or ``None`` if the budget already expired before
+        waiting (in which case ``future`` is cancelled).
+
+    Raises:
+        TimeoutError: If the local wait expires or the server disconnects
+            (after cancelling ``future``).
+        MPRequestError: If the server returns an RPC failure.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        future.cancel()
+        return None
+    try:
+        return future.result(timeout=remaining)
+    except REQUEST_FAILURES:
+        future.cancel()
+        raise
 
 
 def _raise_server_unreachable(server_url: str, timeout: float) -> NoReturn:
@@ -1851,10 +1882,7 @@ class LMCacheMPWorkerAdapter:
         deadline = time.monotonic() + self._heartbeat_interval
         try:
             probe = self.req_client.ping_registered(self.instance_id, registration_type)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            return probe.result(timeout=remaining)
+            return _wait_for_probe(probe, deadline)
         except REQUEST_FAILURES:
             logger.debug("Worker registration probe failed", exc_info=True)
 
@@ -1862,14 +1890,11 @@ class LMCacheMPWorkerAdapter:
             return None
         try:
             capabilities = self.req_client.get_experimental()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            features = capabilities.result(timeout=remaining)
+            features = _wait_for_probe(capabilities, deadline)
         except REQUEST_FAILURES:
             logger.debug("Worker heartbeat capability check failed", exc_info=True)
             return None
-        if "ping_registered" in features:
+        if features is None or "ping_registered" in features:
             return None
         remaining = deadline - time.monotonic()
         if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):

@@ -14,6 +14,7 @@ import uuid
 import grpc
 
 # First Party
+from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
@@ -131,16 +132,20 @@ class GrpcMultiprocessClient(RequestClient):
                     raise request_error(exc) from exc
 
             return MessagingStream(read, call.cancel)
-        future: MessagingFuture[Any] = MessagingFuture()
         call = rpc.stub_method.future(
             request,
             metadata=self._metadata,
             wait_for_ready=True,
         )
+        future: MessagingFuture[Any] = MessagingFuture(cancel=call.cancel)
 
         def on_done(grpc_future: grpc.Future[Any]) -> None:
             try:
                 result = rpc.codec.response_decoder(grpc_future.result())
+            except grpc.FutureCancelledError as exc:
+                cancelled = MPServerUnavailableError("CANCELLED", "gRPC call cancelled")
+                cancelled.__cause__ = exc
+                future.set_exception(cancelled)
             except grpc.RpcError as exc:
                 error = request_error(exc)
                 error.__cause__ = exc
