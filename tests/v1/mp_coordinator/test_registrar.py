@@ -165,11 +165,14 @@ def test_keep_registered_sends_one_incarnation_per_call():
     """Re-registrations of one server repeat its incarnation; a new call
     (a restarted server) draws a different one."""
     tokens: list[str] = []
+    registered_twice = asyncio.Event()
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             metadata = json.loads(request.content)["metadata"]
             tokens.append(metadata[INCARNATION_METADATA_KEY])
+            if len(tokens) == 2:
+                registered_twice.set()
             return httpx.Response(
                 200, json={"instance_id": "i1", "re_registered": False}
             )
@@ -177,19 +180,37 @@ def test_keep_registered_sends_one_incarnation_per_call():
             return httpx.Response(404, json={"error": "unknown"})
         return httpx.Response(204)
 
-    async def run():
-        async with _client(handler) as client:
-            await _run_loop_briefly(client, instance_id="i1")
-            first_run = len(tokens)
-            await _run_loop_briefly(client, instance_id="i1")
-            return first_run
+    async def run_until_registered_twice(client: httpx.AsyncClient) -> list[str]:
+        tokens.clear()
+        registered_twice.clear()
+        task = asyncio.create_task(
+            keep_registered(
+                client,
+                _BASE,
+                http_port=8080,
+                advertise_ip="127.0.0.1",
+                instance_id="i1",
+                heartbeat_interval=0.01,
+                on_registered=lambda: None,
+            )
+        )
+        await asyncio.wait_for(registered_twice.wait(), timeout=10)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return tokens[:2]
 
-    first_run = asyncio.run(run())
-    assert first_run >= 2
-    assert all(tokens[:first_run])
-    assert len(set(tokens[:first_run])) == 1
-    assert len(set(tokens[first_run:])) == 1
-    assert tokens[0] != tokens[-1]
+    async def run() -> tuple[list[str], list[str]]:
+        async with _client(handler) as client:
+            return (
+                await run_until_registered_twice(client),
+                await run_until_registered_twice(client),
+            )
+
+    first, second = asyncio.run(run())
+    assert first[0] and first[0] == first[1]
+    assert second[0] and second[0] == second[1]
+    assert first[0] != second[0]
 
 
 def test_keep_registered_keeps_id_on_transient_heartbeat_failure():
