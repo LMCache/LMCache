@@ -392,6 +392,14 @@ class NixlTransferChannelServer(TransferChannelServer):
                 protocol_version=_HANDSHAKE_PROTOCOL_VERSION,
             )
         elif isinstance(req, MemRegReq):
+            # A server restarted between the two stages never loaded the
+            # sender's agent, so a client cached here could never transfer.
+            with self._ctx.remote_md_lock:
+                known = agent.check_remote_metadata(req.sender_agent_name)
+            if not known:
+                raise ValueError(
+                    f"Unknown agent {req.sender_agent_name!r}; redo the handshake"
+                )
             self._ctx.register_client(
                 key=req.sender_advertise_url,
                 client=NixlTransferChannelClient(
