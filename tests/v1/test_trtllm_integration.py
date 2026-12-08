@@ -2,8 +2,8 @@
 """Unit tests for the LMCache-side TRT-LLM integration components.
 
 Covers ``EngineType.TRTLLM``, the new ``NB_NL_TWO_NH_BS_HS`` GPU KV
-format, format-aware accessors in ``common/utils.py``, and the IPC wrapper
-ext code, without requiring TensorRT-LLM to be installed.
+format and format-aware accessors in ``common/utils.py``, without requiring
+TensorRT-LLM to be installed.
 """
 
 # Third Party
@@ -266,16 +266,3 @@ class TestAccessorsTRTLLM:
         assert get_concrete_engine_kv_shape(self._tensor(), fmt) == (
             "[4, 3, 2, 8, 16, 64]"
         )
-
-
-class TestIPCWrapperExtCode:
-    """Wrappers share one msgspec ext code."""
-
-    def test_serde_uses_shared_ext_code(self) -> None:
-        """Ext code 1 dispatches via ``DeviceIPCWrapper`` for all wrappers."""
-        # First Party
-        from lmcache.v1.transport.zmq import codec
-
-        registry = codec._CUSTOMERIZED_SERIALIZERS  # noqa: PLC2701
-        assert codec.DeviceIPCWrapper in registry
-        assert registry[codec.DeviceIPCWrapper].code == 1

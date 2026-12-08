@@ -55,10 +55,9 @@ class RequestClient(Protocol):
         server default.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
-        A rejection raises MPRequestError with the server's reason and code
-        INVALID_ARGUMENT on gRPC or invalid_argument on ZMQ, where the details
-        include the operation name. A gRPC outage raises MPServerUnavailableError;
-        a ZMQ wait can expire with LMCacheTimeoutError, as before.
+        A rejection raises MPRequestError with code INVALID_ARGUMENT and the
+        server's reason. A transport disconnect raises MPServerUnavailableError,
+        and a caller wait timeout raises LMCacheTimeoutError.
         Profiles do not activate native event output; bindings come separately.
         """
         ...

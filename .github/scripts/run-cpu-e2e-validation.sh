@@ -17,7 +17,7 @@ VLLM_LOG="${VLLM_LOG_FILE:-/tmp/build_${BUILD_ID}_vllm_cpu_validation.log}"
 LMCACHE_PID=""
 VLLM_PID=""
 LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
-LMCACHE_REQUEST_PORT="${LMCACHE_REQUEST_PORT:-${LMCACHE_ZMQ_PORT:-5555}}"
+LMCACHE_REQUEST_PORT="${LMCACHE_REQUEST_PORT:-5555}"
 LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 VLLM_PORT="${VLLM_PORT:-8000}"
 LMCACHE_L1_SIZE_GB="${LMCACHE_L1_SIZE_GB:-1}"
@@ -84,7 +84,6 @@ LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE:-engine_driven}"
 # --grpc-server-mode aio and native.
 LMCACHE_TRANSPORT_ARGS=(--transport "${LMCACHE_REQUEST_TRANSPORT}")
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-  zmq) LMCACHE_REQUEST_SCHEME="tcp" ;;
   grpc) LMCACHE_REQUEST_SCHEME="grpc" ;;
   grpc-aio|grpc-native)
     LMCACHE_REQUEST_SCHEME="grpc"
@@ -93,7 +92,7 @@ case "${LMCACHE_REQUEST_TRANSPORT}" in
     ;;
   *)
     echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'" >&2
-    echo "Valid values: zmq, grpc, grpc-aio, grpc-native" >&2
+    echo "Valid values: grpc, grpc-aio, grpc-native" >&2
     exit 1
     ;;
 esac
@@ -143,7 +142,7 @@ upload_artifacts() {
   cp -f "${VLLM_LOG}" "${ARTIFACT_DIR}/vllm_cpu_validation.log" 2>/dev/null || true
 
   if [ -n "${BUILDKITE_BUILD_ID:-}" ] && command -v buildkite-agent >/dev/null 2>&1; then
-    buildkite-agent artifact upload "${ARTIFACT_DIR}/*.log" || true
+    buildkite-agent artifact upload "${ARTIFACT_DIR}/**/*" || true
   fi
 }
 
@@ -191,6 +190,10 @@ print_failure_logs() {
 
 cleanup_processes() {
   set +e
+  local cleanup_status=0
+  if [ -n "${MP_TEST_PID_FILE:-}" ] && [ -f "$MP_TEST_PID_FILE" ]; then
+    LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
+  fi
   if [ -n "${VLLM_PID}" ] && kill -0 "${VLLM_PID}" 2>/dev/null; then
     echo "Stopping vLLM (PID=${VLLM_PID})"
     kill "${VLLM_PID}" 2>/dev/null || true
@@ -198,10 +201,12 @@ cleanup_processes() {
   fi
   if [ -n "${LMCACHE_PID}" ] && kill -0 "${LMCACHE_PID}" 2>/dev/null; then
     echo "Stopping LMCache server (PID=${LMCACHE_PID})"
-    kill "${LMCACHE_PID}" 2>/dev/null || true
-    wait "${LMCACHE_PID}" 2>/dev/null || true
+    python3 "${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_tests/multiprocess/scripts/stop-processes.py" \
+      "$LMCACHE_PID" --ports "$LMCACHE_REQUEST_PORT" "$LMCACHE_HTTP_PORT" \
+      || cleanup_status=$?
   fi
   set -e
+  return "$cleanup_status"
 }
 
 wait_for_endpoint_contains() {
@@ -388,6 +393,7 @@ import json
 print(json.dumps({
     'kv_connector': 'LMCacheMPConnector',
     'kv_role': 'kv_both',
+    'kv_load_failure_policy': 'recompute',
     'kv_connector_module_path': 'lmcache.integration.vllm.lmcache_mp_connector',
     'kv_connector_extra_config': {
         'lmcache.mp.host': '${LMCACHE_REQUEST_SCHEME}://localhost',
@@ -409,6 +415,10 @@ print(json.dumps({
   # code (e.g. DeepSeek-V2). Harmless for models that don't need it.
   if [ "${VLLM_TRUST_REMOTE_CODE:-0}" = "1" ]; then
     extra_serve_args+=(--trust-remote-code)
+  fi
+  # The shared random-prefill bench uses chat requests; OPT has no template.
+  if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" ]]; then
+    extra_serve_args+=(--chat-template "{% for message in messages %}{{ message['content'] }}{% endfor %}")
   fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
@@ -459,7 +469,8 @@ on_error() {
     sudo -n journalctl -k -b --since "@${CPU_VALIDATION_STARTED_AT}" --no-pager \
       --grep='Out of memory|oom-kill|Killed process|segfault|invalid opcode|general protection' || true
   fi
-  cleanup_processes
+  cleanup_processes || echo "❌ Process cleanup failed (exit code: $?)" >&2
+  set +e
   upload_artifacts
   cleanup_workspace || echo "❌ Workspace cleanup failed"
   set -e
@@ -601,8 +612,13 @@ fi
 
 # LMCACHE_SERVER_VENV: the server's own venv with the full wheel, while vLLM
 # runs the lmcache-client wheel (install_lmcache_cpu.sh).
-"${LMCACHE_SERVER_VENV:+${LMCACHE_SERVER_VENV}/bin/}lmcache" server "${LMCACHE_ARGS[@]}" \
-  >"${LMCACHE_LOG}" 2>&1 &
+# Preserve the exact CPU server configuration for the shared restart workload.
+MP_TEST_LMCACHE_LAUNCH_SCRIPT="$ARTIFACT_DIR/launch-lmcache.sh"
+printf '#!/usr/bin/env bash\nexec ' > "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
+printf '%q ' env VLLM_TARGET_DEVICE=cpu "${LMCACHE_SERVER_VENV:+${LMCACHE_SERVER_VENV}/bin/}lmcache" server "${LMCACHE_ARGS[@]}" \
+  >> "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
+printf '\n' >> "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
+bash "$MP_TEST_LMCACHE_LAUNCH_SCRIPT" >"${LMCACHE_LOG}" 2>&1 &
 LMCACHE_PID=$!
 echo "LMCache server started (PID=${LMCACHE_PID})"
 sleep 1
@@ -883,6 +899,9 @@ echo "✅ LMCache hit verified after repopulation (${READ_DELTA} chunks read)"
 
 # Restart vLLM
 echo "[Phase 3 / Step 8] Restarting vLLM (instance 2)"
+# Retain old IDs so recovery checks only the new engine's registrations.
+curl -fsS --max-time 10 "http://localhost:${LMCACHE_HTTP_PORT}/status" \
+  > "$ARTIFACT_DIR/registrations-before-vllm-restart.json"
 stop_vllm
 sleep 2
 start_vllm
@@ -937,6 +956,37 @@ if [ "${READ_DELTA}" -gt 0 ]; then
 fi
 echo "✅ Cache miss confirmed for different prompt — metrics are trustworthy"
 
+# One representative model, transfer mode, and RPC transport reuse this environment.
+if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
+      "$LMCACHE_MP_TRANSFER_MODE" == "lmcache_driven" &&
+      "$LMCACHE_REQUEST_TRANSPORT" == "grpc" ]]; then
+  echo "=== Shared fault tolerance and restart recovery (Phase 4) ==="
+  MP_SCRIPTS="${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_tests/multiprocess/scripts"
+  export MP_TEST_PID_FILE="$ARTIFACT_DIR/recovery-pids.txt"
+  printf '%s\n%s\n' "$LMCACHE_PID" "$VLLM_PID" > "$MP_TEST_PID_FILE"
+  export MP_TEST_LMCACHE_LAUNCH_SCRIPT
+  export MODEL="$VLLM_MODEL_ID" BUILD_ID VLLM_PORT LMCACHE_MP_TRANSFER_MODE
+  export ENGINE_PORT="$VLLM_PORT"
+  export CHUNK_SIZE="$LMCACHE_CHUNK_SIZE"
+  export LMCACHE_PORT="$LMCACHE_REQUEST_PORT" LMCACHE_HTTP_PORT
+  export ENGINE_LOG_FILE="$VLLM_LOG"
+  export LMCACHE_RESTART_LOG="$ARTIFACT_DIR/lmcache_restart.log"
+  export RESULTS_DIR="$ARTIFACT_DIR/recovery"
+  export RR_NUM_REQUESTS=4 RR_REQUEST_LEN=512
+  # BF16 OPT-125m: 12 layers * K/V * 12 heads * 64 dimensions * 2 bytes.
+  # Offline vLLM registers its local model path instead of the served model ID.
+  export RR_TOKENS_PER_GB=$((1024 * 1024 * 1024 / 36864))
+  export RR_EXCLUDE_REGISTRATIONS="$ARTIFACT_DIR/registrations-before-vllm-restart.json"
+  RR_PREPARE_ONLY=1 RR_EXPECTED_WORKERS=1 \
+    bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
+  FT_REUSE_SERVICES=1 NUM_PROMPTS=16 RANDOM_INPUT_LEN=512 RANDOM_OUTPUT_LEN=32 \
+    FT_REQUEST_RATE=2 FT_KILL_DELAY=1 \
+    bash "$MP_SCRIPTS/workloads/vllm/fault-tolerance.sh"
+  RR_SERVER_STOPPED=1 bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
+  LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
+  echo "✅ Shared fault tolerance and restart recovery passed"
+fi
+
 echo "[Phase 3 / Step 12] Cleaning up"
 stop_vllm
 cleanup_processes
@@ -944,11 +994,11 @@ echo "✅ Phase 3 cleanup completed"
 
 echo ""
 echo "=========================================="
-echo "✅ All phases passed (Phase 1 + 2 + 3)"
+echo "✅ All enabled CPU E2E phases passed"
 echo "=========================================="
 
 # Make sure lmcache/vllm processes started in this run are reaped so
-# the next CI step does not collide on their default ZMQ/HTTP ports.
+# the next CI step does not collide on their default request/HTTP ports.
 cleanup_processes
 
 # Upload artifacts BEFORE deleting the workspace
