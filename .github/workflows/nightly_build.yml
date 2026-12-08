@@ -688,7 +688,8 @@ jobs:
       - name: Install build tooling
         run: |
           python -m pip install --upgrade pip
-          pip install cibuildwheel
+          # build_client_wheel.sh reads the version with setuptools_scm.
+          pip install cibuildwheel "setuptools_scm>=8"
 
       # The cibuildwheel test-command smoke-tests the wheel.
       - name: Build lmcache-client wheel
