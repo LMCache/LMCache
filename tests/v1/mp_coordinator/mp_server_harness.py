@@ -53,7 +53,7 @@ from lmcache.v1.multiprocess.cache_control.key_resolver import (
     hash_token_ids,
     resolve_chunk_object_keys,
 )
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 CHUNK_SIZE = 4
 """Tokens per chunk, on the coordinator and every server alike."""

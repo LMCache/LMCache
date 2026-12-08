@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Discover transport-neutral RPC contracts from the request client API."""
+"""Discover typed RPC signatures from the request client API."""
 
 # Standard
 from collections.abc import Callable, Mapping
@@ -94,10 +94,11 @@ def _build_rpc_spec(operation: str, method: Callable[..., Any]) -> RpcSpec:
 @lru_cache(maxsize=None)
 def get_rpc_specs(rpc_client: type | None = None) -> Mapping[RpcOperation, RpcSpec]:
     """Discover marked RPC methods; default to the worker RequestClient."""
-    # First Party
-    from lmcache.v1.transport.request_client import RequestClient
+    if rpc_client is None:
+        # First Party
+        from lmcache.v1.transport.grpc.client import RequestClient
 
-    rpc_client = rpc_client or RequestClient
+        rpc_client = RequestClient
     specs = {
         name: _build_rpc_spec(name, method)
         for name, method in rpc_client.__dict__.items()

@@ -567,7 +567,7 @@ Key Source Files
      - Transport-neutral ``EngineModule`` protocol
    * - ``lmcache/v1/transport/rpc.py``
      - RPC discovery and typed operation specifications
-   * - ``lmcache/v1/transport/request_client.py``
+   * - ``lmcache/v1/transport/grpc/client.py``
      - Typed ``RequestClient`` contract
    * - ``lmcache/v1/multiprocess/transport/base.py``
      - ``RequestServer`` interface

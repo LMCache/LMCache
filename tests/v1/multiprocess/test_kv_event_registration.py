@@ -22,7 +22,7 @@ from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
-from lmcache.v1.transport.grpc.method_registry import (
+from lmcache.v1.transport.grpc.methods import (
     get_method_codec_registry,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native

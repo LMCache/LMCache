@@ -15,8 +15,8 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.transport.errors import MPServerUnavailableError
+from lmcache.v1.transport.grpc.client import RequestClient
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache
 
@@ -51,9 +51,7 @@ def _start(mode: str, port: int, log: Path) -> subprocess.Popen:
         )
 
 
-def _wait_ready(
-    client: GrpcMultiprocessClient, server: subprocess.Popen, log: Path
-) -> None:
+def _wait_ready(client: RequestClient, server: subprocess.Popen, log: Path) -> None:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         assert server.poll() is None, log.read_text()
@@ -86,7 +84,7 @@ def test_client_recovers_after_the_server_crashes(
     port = _unused_port()
     log = tmp_path / "server.log"
     servers.append(server := _start(mode, port, log))
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")  # type: ignore[abstract]
+    client = RequestClient(f"grpc://127.0.0.1:{port}")
     try:
         _wait_ready(client, server, log)
         # Stopping the process first keeps the call in flight when it dies.

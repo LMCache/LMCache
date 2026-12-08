@@ -14,7 +14,7 @@ from lmcache.v1.client.transfer_context.base import (
 )
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,

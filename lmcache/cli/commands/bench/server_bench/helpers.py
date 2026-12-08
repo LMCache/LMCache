@@ -14,7 +14,7 @@ import urllib.request
 # First Party
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 # ------------------------------------------------------------------ #
 #  Constants                                                           #

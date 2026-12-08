@@ -24,7 +24,7 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 # Configuration constants
 SERVER_HOST = "localhost"

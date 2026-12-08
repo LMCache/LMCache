@@ -41,7 +41,7 @@ import torch  # noqa: F401 -- initialize torch before native LMCache imports
 from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 from lmcache.v1.multiprocess.custom_types import RequestSnapshot, RequestSnapshotEntry
-from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
+from lmcache.v1.transport.grpc.methods import get_method_codec_registry
 
 
 def connector_config(mode: str, interval_ms: int) -> VllmConfig:

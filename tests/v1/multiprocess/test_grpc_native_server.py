@@ -26,7 +26,6 @@ import psutil
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
@@ -44,6 +43,7 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc.client import RequestClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -76,10 +76,8 @@ def _serve(modules: list[Any], **overrides: Any) -> GrpcMultiprocessServerBase:
     return server
 
 
-def _client(server: GrpcMultiprocessServerBase) -> GrpcMultiprocessClient:
-    return GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+def _client(server: GrpcMultiprocessServerBase) -> RequestClient:
+    return RequestClient(f"grpc://127.0.0.1:{server.bound_port}")
 
 
 def _status(error: BaseException) -> tuple[grpc.StatusCode, str]:
@@ -89,7 +87,7 @@ def _status(error: BaseException) -> tuple[grpc.StatusCode, str]:
     return call.code(), call.details()
 
 
-def _echo(client: GrpcMultiprocessClient, payload: bytes) -> bytes:
+def _echo(client: RequestClient, payload: bytes) -> bytes:
     response = client.server_module_call(
         ServerModuleCallRequest(method="echo", payload=payload)
     ).result(30)
@@ -476,9 +474,7 @@ def test_localhost_is_served_on_both_address_families() -> None:
     server = _serve([_EchoModule()], host="localhost")
     try:
         for host in ("127.0.0.1", "[::1]"):
-            client = GrpcMultiprocessClient(  # type: ignore[abstract]
-                f"grpc://{host}:{server.bound_port}"
-            )
+            client = RequestClient(f"grpc://{host}:{server.bound_port}")
             try:
                 assert _echo(client, b"ab") == b"ba"
             finally:
@@ -502,9 +498,7 @@ def test_unix_socket_forms_and_restart_after_a_stale_file() -> None:
             server.add_modules([_EchoModule()])
             server.start()
             assert server.bound_port == 1
-            client = GrpcMultiprocessClient(  # type: ignore[abstract]
-                f"grpc+unix://{path}"
-            )
+            client = RequestClient(f"grpc+unix://{path}")
             try:
                 assert _echo(client, b"ab") == b"ba"
             finally:

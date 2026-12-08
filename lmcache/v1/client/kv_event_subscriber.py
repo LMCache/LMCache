@@ -10,7 +10,7 @@ import threading
 from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

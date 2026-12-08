@@ -42,7 +42,7 @@ from lmcache.v1.platform.base.event_ipc import (
 )
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

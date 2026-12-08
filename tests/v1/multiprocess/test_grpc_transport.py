@@ -25,9 +25,6 @@ from lmcache.v1.client.kv_event_subscriber import (
     MPKVEventSubscriber,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.transport.grpc_impl.client import (
-    GrpcMultiprocessClient,
-)
 from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
     CBMatchResult,
@@ -78,7 +75,8 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.grpc import proto_codec
+from lmcache.v1.transport.grpc import methods
+from lmcache.v1.transport.grpc.client import RequestClient
 from lmcache.v1.transport.grpc.codecs import (
     get_message_codec_registry,
 )
@@ -86,7 +84,7 @@ from lmcache.v1.transport.grpc.descriptors import (
     get_service_bindings,
     iter_methods,
 )
-from lmcache.v1.transport.grpc.method_registry import (
+from lmcache.v1.transport.grpc.methods import (
     get_method_codec_registry,
 )
 from lmcache.v1.transport.grpc.utils import (
@@ -94,7 +92,6 @@ from lmcache.v1.transport.grpc.utils import (
     INITIAL_RECONNECT_BACKOFF_MS,
     MAX_RECONNECT_BACKOFF_MS,
 )
-from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -432,7 +429,7 @@ banned = (
     "cachetools",
     "lmcache.v1.distributed.utils",
     "lmcache.v1.transport.futures",
-    "lmcache.v1.transport.request_client",
+    "lmcache.v1.transport.grpc.client",
 )
 
 
@@ -479,9 +476,7 @@ def test_client_channel_bounds_connect_timeout_and_reconnect_backoff(
 
     monkeypatch.setattr(grpc, "insecure_channel", record_channel)
 
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        "grpc://127.0.0.1:15706"
-    )
+    client = RequestClient("grpc://127.0.0.1:15706")
     client.close()
 
     assert captured["grpc.min_reconnect_backoff_ms"] == CONNECT_TIMEOUT_MS
@@ -507,9 +502,7 @@ def test_client_connects_directly_when_a_proxy_is_set(
     )
     server = build_grpc_request_server([], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = RequestClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         # No module serves noop, so this answer can only come from the server.
         with pytest.raises(MPRequestError, match="UNIMPLEMENTED"):
@@ -640,14 +633,14 @@ def test_response_encoder_compiles_its_codec_once(
         "lmcache.v1.transport.grpc._proto_gen.kv_event_service_pb2"
     )
     compiled: list[Any] = []
-    compile_message_codec = proto_codec._compile_message_codec
+    compile_message_codec = methods._compile_message_codec
 
     def counting_compile(descriptor: Any, py_type: Any) -> Any:
         compiled.append(descriptor.full_name)
         return compile_message_codec(descriptor, py_type)
 
-    monkeypatch.setattr(proto_codec, "_compile_message_codec", counting_compile)
-    encode = proto_codec.compile_response_encoder_for_type(
+    monkeypatch.setattr(methods, "_compile_message_codec", counting_compile)
+    encode = methods.compile_response_encoder_for_type(
         kv_event_service_pb2.KVEventBatch, KVEventBatch
     )
     record = KVEventRecord(1, "stored", "cpu", "model", [b"h"], None, [1, 2, 3])
@@ -810,9 +803,7 @@ def test_call_fails_like_a_timeout_when_the_server_goes_away(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = RequestClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         future = client.ping(1)
         assert entered.wait(5)
@@ -862,7 +853,7 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
     url = f"grpc://127.0.0.1:{server.bound_port}"
-    clients = [GrpcMultiprocessClient(url) for _ in range(2)]  # type: ignore[abstract]
+    clients = [RequestClient(url) for _ in range(2)]
     try:
         assert all(f.result(5) for f in [clients[0].ping(i) for i in range(8)])
         for client, force in zip(clients, (False, True), strict=True):
@@ -910,7 +901,7 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = RequestClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         stream = client.subscribe_kv_events(1, "model", 0, 16)
         next(stream)
@@ -998,7 +989,7 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = RequestClient(f"grpc://127.0.0.1:{server.bound_port}")
     updates: list[KVEventBatch | KVEventStreamClosed] = []
     resubscribed = threading.Event()
 
@@ -1069,9 +1060,7 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
     )
     server.add_modules([BlockingModule()])
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = RequestClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         futures = [client.ping(i) for i in range(max_cpu_workers + 1)]
         for _ in range(max_cpu_workers):

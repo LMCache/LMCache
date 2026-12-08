@@ -25,7 +25,7 @@ from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
 )
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
-from lmcache.v1.transport.grpc.proto_codec import (
+from lmcache.v1.transport.grpc.methods import (
     compile_request_codec_for_types,
     compile_response_decoder_for_type,
 )

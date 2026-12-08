@@ -16,7 +16,7 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
-from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
+from lmcache.v1.transport.grpc.methods import compile_request_codec_for_types
 from tests.import_utils import lmcache_subprocess_env
 
 

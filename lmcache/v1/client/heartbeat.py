@@ -12,7 +12,7 @@ from lmcache.v1.common.periodic_thread import (
     ThreadLevel,
     ThreadRunSummary,
 )
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

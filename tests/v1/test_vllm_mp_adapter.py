@@ -49,7 +49,7 @@ from lmcache.v1.platform.ipc_policy import (
 )
 from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 # Test helpers
 from tests.v1.mp_scheduler_adapter_test_utils import (

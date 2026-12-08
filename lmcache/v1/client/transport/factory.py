@@ -5,7 +5,7 @@
 from typing import Any
 
 # First Party
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc.client import RequestClient
 
 _GRPC_SCHEMES = frozenset({"grpc", "grpc+unix"})
 

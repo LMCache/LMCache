@@ -18,15 +18,13 @@ from lmcache.v1.multiprocess.request_handler import (
 )
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding
 from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY
-from lmcache.v1.transport.grpc.method_registry import (
+from lmcache.v1.transport.grpc.methods import (
     GrpcMethodCodec,
-    get_method_codec_registry,
-)
-from lmcache.v1.transport.grpc.proto_codec import (
     RequestDecoder,
     ResponseEncoder,
     compile_request_decoder,
     compile_response_encoder,
+    get_method_codec_registry,
 )
 from lmcache.v1.transport.rpc import get_rpc_spec
 
