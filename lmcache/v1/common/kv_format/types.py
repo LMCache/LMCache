@@ -74,16 +74,3 @@ BLOCKED_SCALE_LAYOUT_TAG = "blocked_scale_v1"
 RELAID_BLOCKED_SCALE_ROWS = frozenset({68, 584})
 #: Every vLLM row width paged as values then scales.
 VLLM_BLOCKED_SCALE_ROWS = frozenset({132}) | RELAID_BLOCKED_SCALE_ROWS
-
-
-def blocked_scale_layout_tag(row_bytes: int) -> str:
-    """The ``STORED_LAYOUT_TAG`` value for a blocked-scale row.
-
-    Args:
-        row_bytes: Bytes of one token's record.
-
-    Returns:
-        ``BLOCKED_SCALE_LAYOUT_TAG`` for rows whose stored layout changed, else
-        ``""``.
-    """
-    return BLOCKED_SCALE_LAYOUT_TAG if row_bytes in RELAID_BLOCKED_SCALE_ROWS else ""

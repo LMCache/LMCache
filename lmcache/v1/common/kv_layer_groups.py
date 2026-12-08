@@ -324,11 +324,14 @@ def stored_layout_tag_for(
     # Lazy: the specs package resolves ``lmcache.device_ops`` on import.
     # First Party
     from lmcache.v1.common.kv_format.specs.registry import get_spec_class
-    from lmcache.v1.common.kv_format.types import blocked_scale_layout_tag
+    from lmcache.v1.common.kv_format.types import (
+        BLOCKED_SCALE_LAYOUT_TAG,
+        RELAID_BLOCKED_SCALE_ROWS,
+    )
 
     if fmt is None or not get_spec_class(fmt).requires_blocked_scale_repacking:
         return ""
-    return blocked_scale_layout_tag(row_bytes)
+    return BLOCKED_SCALE_LAYOUT_TAG if row_bytes in RELAID_BLOCKED_SCALE_ROWS else ""
 
 
 def kernel_group_layout_tag(group: KernelGroupInfo) -> str:
@@ -553,7 +556,7 @@ class KVLayerGroupsManager:
         Returns:
             One tag per object group, set when one of its kernel groups is a
             blocked-scale page whose row layout changed (see
-            ``blocked_scale_layout_tag``); ``()`` when no group is tagged.
+            ``stored_layout_tag_for``); ``()`` when no group is tagged.
         """
         tags = []
         for group in self.object_groups:

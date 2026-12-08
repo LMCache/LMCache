@@ -356,10 +356,12 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is invalid.
         """
-        ctx = get_context(request)
-        resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
+        resolved, chunks = _resolve_request_keys(
+            body, get_context(request).token_hasher
+        )
         if not body.keys:
-            resolved = ctx.views.get(KeyDirectory).with_stored_layouts(resolved)
+            directory = get_context(request).views.get(KeyDirectory)
+            resolved = directory.with_stored_layouts(resolved)
         before = controller.capture()
         controller.pin(resolved)
         _save_or_undo(request, controller, before)
@@ -386,10 +388,12 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is invalid.
         """
-        ctx = get_context(request)
-        resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
+        resolved, chunks = _resolve_request_keys(
+            body, get_context(request).token_hasher
+        )
         if not body.keys:
-            resolved = ctx.views.get(KeyDirectory).with_stored_layouts(resolved)
+            directory = get_context(request).views.get(KeyDirectory)
+            resolved = directory.with_stored_layouts(resolved)
         before = controller.capture()
         controller.unpin(resolved)
         _save_or_undo(request, controller, before)
@@ -471,10 +475,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
         resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        directory = ctx.views.get(KeyDirectory)
         if not body.keys:
-            resolved = directory.with_stored_layouts(resolved)
-        resolved = directory.get_stored_keys_of_chunks(resolved)
+            resolved = ctx.views.get(KeyDirectory).with_stored_layouts(resolved)
+        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(resolved)
 
         if not chunks:
             return DeleteResponse(
