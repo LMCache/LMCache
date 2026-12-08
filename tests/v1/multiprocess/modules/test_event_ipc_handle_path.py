@@ -222,8 +222,8 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     )
     monkeypatch.setattr(
         lmcache_driven_transfer,
-        "downsample_and_stage_block_ids",
-        lambda cache_context, block_ids: block_ids,
+        "downsample_block_ids",
+        lambda cache_context, block_ids: None,
     )
     monkeypatch.setattr(
         lmcache_driven_transfer,
@@ -286,6 +286,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
             ),
         ),
         calculate_num_blocks=lambda chunk_size, group_idx: 1,
+        stage_block_ids=lambda ids: ids,
         transfer_object_group=lambda *args, **kwargs: None,
     )
     entry = lmcache_driven_transfer.ContextEntry(

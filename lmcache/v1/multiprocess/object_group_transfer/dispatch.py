@@ -17,14 +17,18 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     split_into_runs,
 )
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    resolve_staged_block_ids,
+)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.object_group_transfer import StagedBlockIds
 import lmcache.lmcache_native as lmcache_native
 
 
 def transfer_kv_per_object_group(
     cache_context: BaseCacheContext,
-    block_ids_gpu: list[torch.Tensor],
+    block_ids_gpu: list[torch.Tensor] | StagedBlockIds,
     memory_objs: Sequence[MemoryObj | None],
     object_group_id: int,
     batch_size: int,
@@ -42,10 +46,13 @@ def transfer_kv_per_object_group(
 
     Args:
         cache_context: Cache context of the KV cache.
-        block_ids_gpu: Block IDs on the GPU, per kernel group. The caller
-            stages them with :func:`downsample_and_stage_block_ids`; for each
-            kernel group ``i``, ``len(block_ids_gpu[i])`` is
-            ``len(memory_objs)`` times the blocks kept per chunk in that group.
+        block_ids_gpu: Block IDs on the GPU per kernel group, or a deferred
+            provider staged on first non-direct copy use. The caller prepares
+            them with :func:`downsample_block_ids` (wrapped in
+            :class:`DeferredBlockIds`) or
+            :func:`downsample_and_stage_block_ids`; for each kernel group
+            ``i``, ``len(staged[i])`` is ``len(memory_objs)`` times the blocks
+            kept per chunk in that group.
         memory_objs: One object per chunk; a None entry raises on retrieve and
             skips its batch on store.
         object_group_id: Object group index.
@@ -76,7 +83,7 @@ def transfer_kv_per_object_group(
             continue
         run_staged_loop(
             cache_context,
-            block_ids_gpu,
+            resolve_staged_block_ids(block_ids_gpu),
             memory_objs,
             object_group_id,
             batch_size,

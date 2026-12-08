@@ -47,7 +47,7 @@ from lmcache.v1.multiprocess.native_completion import (
 from lmcache.v1.multiprocess.object_group_transfer import (
     DeferredBlockIds,
     build_dma_contexts,
-    downsample_and_stage_block_ids,
+    downsample_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
     split_unfull_chunk_block_ids,
@@ -956,8 +956,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 null_block_id,
             )
 
-            block_ids_per_group_gpu = downsample_and_stage_block_ids(
-                cache_context, gpu_block_ids
+            downsample_block_ids(cache_context, gpu_block_ids)
+            full_block_ids = DeferredBlockIds(cache_context, gpu_block_ids)
+            defer_block_ids = (
+                getattr(type(cache_context), "transfer_object_group", None)
+                is BaseCacheContext.transfer_object_group
             )
 
             producer_event = event_backend.import_event(
@@ -1048,14 +1051,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
                     # NOTE: batch_size must stay 1 for store.
                     cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
+                        full_block_ids if defer_block_ids else full_block_ids.staged(),
                         memory_objs,
                         object_group_id=obj_group_id,
                         batch_size=1,
                         skip_first_n_tokens=0,
                         direction=lmcache_native.TransferDirection.D2H,
                         transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
+                        block_ids_host=full_block_ids.host,
                     )
 
                 if unfull_obj_keys:
@@ -1346,9 +1349,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_backend.record_event(event, cache_context.stream)
                 return event_backend.export_event(event, cache_context.device), False
 
-            # Cut and stage all block_ids to GPU once before the transfer
-            block_ids_per_group_gpu = downsample_and_stage_block_ids(
-                cache_context, gpu_block_ids
+            # Downsample block_ids on host; GPU staging is deferred until a
+            # non-direct copy path needs device block_ids.
+            downsample_block_ids(cache_context, gpu_block_ids)
+            full_block_ids = DeferredBlockIds(cache_context, gpu_block_ids)
+            defer_block_ids = (
+                getattr(type(cache_context), "transfer_object_group", None)
+                is BaseCacheContext.transfer_object_group
             )
             producer_event = event_backend.import_event(
                 event_ipc_handle, cache_context.device
@@ -1423,14 +1430,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
                     cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
+                        full_block_ids if defer_block_ids else full_block_ids.staged(),
                         memory_objs,
                         object_group_id=obj_group_id,
                         batch_size=cache_context.max_batch_size,
                         skip_first_n_tokens=skip_first_n_tokens,
                         direction=lmcache_native.TransferDirection.H2D,
                         transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
+                        block_ids_host=full_block_ids.host,
                     )
                     prefetched_keys.extend(in_window_keys)
                 if retrieve_succeeded and unfull_retained_keys:

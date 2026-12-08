@@ -34,6 +34,9 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     UnconfirmedDMAError,
 )
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    resolve_staged_block_ids,
+)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
 from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform import torch_dev
@@ -159,7 +162,7 @@ class NvmeDmaContext(DMAContext):
         steps: list[StepTransfer] = []
         run_staged_loop(
             self._cache_context,
-            transfer.block_ids_gpu,
+            resolve_staged_block_ids(transfer.block_ids_gpu),
             transfer.memory_objs,
             transfer.object_group_id,
             1,

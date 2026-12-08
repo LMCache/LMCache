@@ -10,6 +10,69 @@ import torch
 
 # First Party
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.object_group_transfer import StagedBlockIds
+
+
+class DeferredBlockIds:
+    """Block IDs on the host, copied to the GPU on first staged use.
+
+    The direct copy reads block IDs from host lists only. Staging them on
+    the GPU costs a host-to-GPU copy on the transfer's stream, ahead of the
+    chunk data, so the copy is made only when an object or run takes a
+    kernel-staged path, and at most once per transfer.
+
+    Not thread-safe: one transfer's handler owns an instance.
+    """
+
+    def __init__(
+        self, cache_context: BaseCacheContext, block_ids_host: list[list[int]]
+    ) -> None:
+        """
+        Args:
+            cache_context: The cache context whose block id buffer stages
+                the ids.
+            block_ids_host: Fitted or downsampled host block id lists per
+                kernel group. Not copied: they must not change while the
+                instance is in use.
+        """
+        self._cache_context = cache_context
+        self._block_ids_host = block_ids_host
+        self._staged: list[torch.Tensor] | None = None
+
+    @property
+    def host(self) -> list[list[int]]:
+        """The block ids as host lists, per kernel group."""
+        return self._block_ids_host
+
+    def staged(self) -> list[torch.Tensor]:
+        """Return the block ids on the GPU, staging them on the first call.
+
+        Must be called under the transfer's stream: the staging copy is
+        queued on the current stream, ahead of whatever reads the ids.
+
+        Returns:
+            One GPU tensor of block ids per kernel group (see
+            :meth:`BaseCacheContext.stage_block_ids`).
+        """
+        if self._staged is None:
+            self._staged = self._cache_context.stage_block_ids(self._block_ids_host)
+        return self._staged
+
+
+def resolve_staged_block_ids(
+    block_ids: list[torch.Tensor] | StagedBlockIds,
+) -> list[torch.Tensor]:
+    """Return materialized GPU block-ID tensors, staging on demand if deferred.
+
+    Args:
+        block_ids: Already-staged GPU tensors or a deferred provider.
+
+    Returns:
+        One GPU tensor of block IDs per kernel group.
+    """
+    if isinstance(block_ids, list):
+        return block_ids
+    return block_ids.staged()
 
 
 def batched_iteration_with_skip(
@@ -52,29 +115,26 @@ def batched_iteration_with_skip(
         batch_start_idx += len(batch)
 
 
-def downsample_and_stage_block_ids(
+def downsample_block_ids(
     cache_context: BaseCacheContext,
     block_ids: list[list[int]],
-) -> list[torch.Tensor]:
-    """Cut the block id lists to skip the unneeded blocks in a chunk and
-    stage it into GPU tensors for later use.
+) -> None:
+    """Cut the block id lists in place to skip the unneeded blocks in a chunk.
+
+    Host work only: nothing is queued on the stream. Wrap the downsampled
+    lists in a :class:`DeferredBlockIds` to stage them when a copy path needs
+    GPU block IDs, or call :func:`downsample_and_stage_block_ids` to stage
+    eagerly.
 
     This mainly targets the case where a portion of the blocks are not
     needed for every chunk, such as deepseek v4's swa cache.
 
-    Note that the we do NOT do any object-level skipping here.
+    Note that we do NOT do any object-level skipping here.
 
     Args:
         cache_context: The cache context containing the KV cache information.
-        block_ids: The original block id lists, indexed by LMCache KV group index.
-
-    Returns:
-        The cut block id lists, indexed by LMCache KV group index.
-
-    Note:
-        This function has some coupled logic with transfer_kv_per_object_group below.
-        The caller need to make sure that the block ids seen by
-        transfer_kv_per_object_group are produced by this function.
+        block_ids: The original block id lists, indexed by LMCache KV group
+            index. Downsampled in place.
 
     Example:
         If a model have 2 kernel groups, one is full attention with block size 32,
@@ -87,7 +147,7 @@ def downsample_and_stage_block_ids(
           [11, 12, 13, 14, 15, 16, 17, 18], # block ids for the swa attention group
         ]
 
-        The output will be
+        In-place result:
         [
           [1, 2, 3, 4, 5, 6, 7, 8],  # full attention group still needs all block ids
           [13, 14, 17, 18], # swa attention group only needs the last 2 block per chunk
@@ -124,9 +184,29 @@ def downsample_and_stage_block_ids(
 
         block_ids[kernel_group_id] = new_block_ids
 
-    # Stage the cut block ids into GPU tensors
-    block_ids_gpu = cache_context.stage_block_ids(block_ids)
-    return block_ids_gpu
+
+def downsample_and_stage_block_ids(
+    cache_context: BaseCacheContext,
+    block_ids: list[list[int]],
+) -> list[torch.Tensor]:
+    """Cut the block id lists to skip the unneeded blocks in a chunk and
+    stage them into GPU tensors for later use.
+
+    Args:
+        cache_context: The cache context containing the KV cache information.
+        block_ids: The original block id lists, indexed by LMCache KV group index.
+
+    Returns:
+        The cut block id lists staged on GPU, indexed by LMCache KV group index.
+
+    Note:
+        This function has some coupled logic with transfer_kv_per_object_group.
+        The caller needs to make sure that the block ids seen by
+        transfer_kv_per_object_group are produced by this function or
+        :func:`downsample_block_ids`.
+    """
+    downsample_block_ids(cache_context, block_ids)
+    return cache_context.stage_block_ids(block_ids)
 
 
 def resolve_chunk_range(

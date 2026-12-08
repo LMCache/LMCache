@@ -22,6 +22,9 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     select_engine,
 )
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    DeferredBlockIds,
+)
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -95,52 +98,6 @@ def get_unfull_chunk_layout_desc(
             )
             dtypes.append(dtypes[index])
     return MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
-
-
-class DeferredBlockIds:
-    """An unfull chunk's fitted block ids, copied to the GPU on first use.
-
-    The direct copy reads block ids from host lists only. Staging them on
-    the GPU costs a host-to-GPU copy on the transfer's stream, ahead of the
-    unfull chunk's data, so the copy is made only when an object takes the
-    staged path, and once for all the objects of one unfull chunk.
-
-    Not thread-safe: one transfer's handler owns an instance.
-    """
-
-    def __init__(
-        self, cache_context: BaseCacheContext, block_ids_host: list[list[int]]
-    ) -> None:
-        """
-        Args:
-            cache_context: The cache context whose block id buffer stages
-                the ids.
-            block_ids_host: The fitted block ids per kernel group (the lists
-                :func:`trim_unfull_chunk_block_ids` fitted in place). Not
-                copied: they must not change while the instance is in use.
-        """
-        self._cache_context = cache_context
-        self._block_ids_host = block_ids_host
-        self._staged: list[torch.Tensor] | None = None
-
-    @property
-    def host(self) -> list[list[int]]:
-        """The fitted block ids as host lists, per kernel group."""
-        return self._block_ids_host
-
-    def staged(self) -> list[torch.Tensor]:
-        """Return the block ids on the GPU, staging them on the first call.
-
-        Must be called under the transfer's stream: the staging copy is
-        queued on the current stream, ahead of whatever reads the ids.
-
-        Returns:
-            One GPU tensor of block ids per kernel group (see
-            :meth:`BaseCacheContext.stage_block_ids`).
-        """
-        if self._staged is None:
-            self._staged = self._cache_context.stage_block_ids(self._block_ids_host)
-        return self._staged
 
 
 def trim_unfull_chunk_block_ids(

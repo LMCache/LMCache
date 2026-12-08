@@ -20,6 +20,14 @@ if TYPE_CHECKING:
     import lmcache.lmcache_native as lmcache_native
 
 
+class StagedBlockIds(Protocol):
+    """Block IDs copied to device memory on first call to ``staged()``."""
+
+    def staged(self) -> list[torch.Tensor]:
+        """Return one staged block-ID tensor per kernel group."""
+        ...
+
+
 class ObjectGroupTransfer(Protocol):
     """Enqueue one object group's copies on the supplied context's stream.
 
@@ -31,7 +39,7 @@ class ObjectGroupTransfer(Protocol):
     def __call__(
         self,
         cache_context: BaseCacheContext,
-        block_ids_gpu: list[torch.Tensor],
+        block_ids_gpu: list[torch.Tensor] | StagedBlockIds,
         memory_objs: Sequence[MemoryObj | None],
         object_group_id: int,
         batch_size: int,
@@ -45,7 +53,8 @@ class ObjectGroupTransfer(Protocol):
 
         Args:
             cache_context: KV layout, pointers, staging buffers and stream.
-            block_ids_gpu: Staged block IDs per kernel group, in chunk order.
+            block_ids_gpu: Staged block IDs per kernel group, or a deferred
+                provider staged on first non-direct copy use.
             memory_objs: One object per chunk. Retrieve rejects None entries;
                 store skips their batches.
             object_group_id: Object group index.

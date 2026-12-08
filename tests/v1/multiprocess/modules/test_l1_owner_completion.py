@@ -101,7 +101,7 @@ def test_store_owner_callback_round_trip(
         native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
     )
     monkeypatch.setattr(transfer, "torch_dev", MagicMock())
-    monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda cc, ids: ids)
+    monkeypatch.setattr(transfer, "downsample_block_ids", lambda cc, ids: None)
     layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
     monkeypatch.setattr(transfer, "get_layout_desc", lambda *args, **kwargs: layout)
     monkeypatch.setattr(transfer, "get_unfull_chunk_layout_desc", lambda *args: layout)

@@ -39,7 +39,10 @@ if TYPE_CHECKING:
     from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
     from lmcache.v1.common.memory_management import MemoryObj
     from lmcache.v1.common.ops_types import PageBufferShapeDesc
-    from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
+    from lmcache.v1.platform.base.object_group_transfer import (
+        ObjectGroupTransfer,
+        StagedBlockIds,
+    )
 
 
 class AttachedDMA(Protocol):
@@ -471,7 +474,7 @@ class BaseCacheContext(ABC):
 
     def transfer_object_group(
         self,
-        block_ids_gpu: list[torch.Tensor],
+        block_ids_gpu: list[torch.Tensor] | StagedBlockIds,
         memory_objs: Sequence[MemoryObj | None],
         *,
         object_group_id: int,

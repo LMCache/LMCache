@@ -347,6 +347,15 @@ the same rules as the staged planner, evaluated per chunk (the direct path
 has no batch of 4; the skip is `recalculate_blocks_to_skip` of the chunk's
 own skipped tokens).
 
+Full-chunk block IDs follow the same deferred-staging pattern as unfull chunks:
+the handlers call `downsample_block_ids` on the host and wrap the lists in a
+`DeferredBlockIds`. Contexts that inherit `BaseCacheContext.transfer_object_group`
+receive the deferred wrapper directly, so runs handled by `run_direct_transfer`
+never copy block IDs to the GPU; the first non-direct path (`native` plan,
+`run_staged_loop`, or `NvmeDmaContext`) calls `.staged()` once on the transfer
+stream right before its kernels. Subclasses overriding `transfer_object_group`
+continue to receive materialized `list[torch.Tensor]`.
+
 ## Selection
 
 There is no configuration knob: the direct path is taken whenever it can be.

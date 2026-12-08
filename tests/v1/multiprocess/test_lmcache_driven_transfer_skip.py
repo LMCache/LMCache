@@ -27,6 +27,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer import (
     DeferredBlockIds,
     downsample_and_stage_block_ids,
+    downsample_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
@@ -203,7 +204,7 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         transfer_calls.append((object_group_id, list(memory_objs)))
 
     cache_context.transfer_object_group.side_effect = fake_transfer
-    monkeypatch.setattr(mod, "downsample_and_stage_block_ids", lambda cc, b: b)
+    monkeypatch.setattr(mod, "downsample_block_ids", lambda cc, b: None)
     monkeypatch.setattr(mod, "submit_callback_to_stream", lambda *a, **k: None)
     monkeypatch.setattr(mod, "torch_dev", MagicMock())
     monkeypatch.setattr(mod, "Event", MagicMock())
@@ -232,9 +233,7 @@ def _make_checkpoint_module(
     module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: {
         key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys
     }
-    monkeypatch.setattr(
-        mod, "downsample_and_stage_block_ids", downsample_and_stage_block_ids
-    )
+    monkeypatch.setattr(mod, "downsample_block_ids", downsample_block_ids)
     monkeypatch.setattr(mod, "get_layout_desc", lambda *a, **kw: object())
     return module, context, reads, transfers
 
@@ -521,7 +520,7 @@ def test_downsample_keeps_last_window_of_each_chunk_dsv4_swa():
     bpc = chunk // tpb  # 128
     keep = sw // tpb  # 4
     original = list(range(n_chunks * bpc))
-    out = mod.downsample_and_stage_block_ids(ctx, [list(original)])
+    out = downsample_and_stage_block_ids(ctx, [list(original)])
     assert len(out[0]) == n_chunks * keep
     for c in range(n_chunks):
         src = original[c * bpc : (c + 1) * bpc]
@@ -537,7 +536,7 @@ def test_downsample_full_attention_keeps_every_block():
     ctx = _dsv4_swa_cache_context(chunk, sw_tokens=chunk, tpb=tpb)
     bpc = chunk // tpb
     raw = [list(range(n_chunks * bpc))]
-    out = mod.downsample_and_stage_block_ids(ctx, [list(raw[0])])
+    out = downsample_and_stage_block_ids(ctx, [list(raw[0])])
     assert out[0] == raw[0]
 
 

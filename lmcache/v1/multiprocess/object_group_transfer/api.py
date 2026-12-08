@@ -17,6 +17,7 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.platform.base.object_group_transfer import StagedBlockIds
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -71,7 +72,8 @@ class BulkyTransfer:
         direction: H2D (retrieve) or D2H (store).
         batch_size: Chunks per batch.
         transfer_key: Operation id for phase timing.
-        block_ids_gpu: Staged block ids per kernel group.
+        block_ids_gpu: Staged block ids per kernel group, or a deferred
+            provider staged on first kernel-path use.
         block_ids_host: The same ids on the host; may be empty.
     """
 
@@ -82,7 +84,7 @@ class BulkyTransfer:
     direction: "lmcache_native.TransferDirection"
     batch_size: int
     transfer_key: str
-    block_ids_gpu: list[torch.Tensor]
+    block_ids_gpu: list[torch.Tensor] | StagedBlockIds
     block_ids_host: Sequence[Sequence[int]]
 
 

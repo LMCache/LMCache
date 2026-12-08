@@ -24,6 +24,9 @@ from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     run_unfull_chunk_direct_transfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    resolve_staged_block_ids,
+)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
@@ -94,7 +97,7 @@ class GpuDmaContext(DMAContext):
         if native_plan_available():
             run_object_group_transfer_plan(
                 self._cache_context,
-                transfer.block_ids_gpu,
+                resolve_staged_block_ids(transfer.block_ids_gpu),
                 transfer.memory_objs,
                 transfer.object_group_id,
                 transfer.batch_size,
