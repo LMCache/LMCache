@@ -1,8 +1,7 @@
 # Raw Block L2 Adapter Design
 
 This document describes the built-in `raw_block` L2 adapter for LMCache MP
-mode. It covers the adapter shape, the shared raw-block core, and the recovery
-model.
+mode. It covers the native connector and the recovery model.
 
 ## Overview
 
@@ -15,19 +14,15 @@ raw-device I/O path.
 StoreController / PrefetchController
                 |
                 v
-        RawBlockL2Adapter
+        NativeConnectorL2Adapter
                 |
                 v
-          RawBlockCore
+          RawBlockConnector (Rust)
        (index, locks, slots, checkpoints)
                 |
                 v
-          RawBlockIO engine
-         (posix / io_uring)
-                |
-                v
-          lmcache_rust_raw_block_io
-       (pwrite_from_buffer / pread_into)
+          RawBlockDevice (Rust)
+         (POSIX / io_uring)
                 |
                 v
          raw block device / file
@@ -36,8 +31,7 @@ StoreController / PrefetchController
 ## Goals
 
 - Support LMCache MP mode using raw block storage as an L2 cache.
-- Reuse the same durable metadata and checkpoint model as the existing
-  non-MP raw-block backend.
+- Preserve the existing on-device metadata and checkpoint format.
 - Reuse the existing Rust raw-device I/O layer.
 - Preserve restart recovery semantics.
 - Keep the MP controller flow unchanged: store, lookup-and-lock, load, unlock.
@@ -50,11 +44,9 @@ queries FDP reclaim unit handle status from the device and reports the
 discovered mapping. Startup fails if the query fails or the device reports no
 placement identifiers.
 
-FDP plumbing is split by layer: `RawBlockL2Adapter` discovers and registers
-non-zero placement identifiers, while `RawBlockCore` enforces that explicit
-identifier 0 is never used. `fdp_placement_ids` is the KV data placement pool:
-explicit data identifiers are rejected if they overlap with
-`meta_checkpoint_placement_id` or are not reported by the device. If
+The Rust connector discovers and registers non-zero placement identifiers.
+It rejects explicit data identifiers in the `fdp_placement_ids` pool if they
+overlap with `meta_checkpoint_placement_id` or are not reported by the device. If
 `fdp_placement_ids` is omitted, the adapter registers all device-reported
 non-zero identifiers except the metadata checkpoint identifier.
 
@@ -76,7 +68,7 @@ defaulting to no directive when unset. User-facing FDP configuration rules live 
 `docs/source/mp/l2_storage/raw_block.rst`; low-level NVMe command encoding
 details live in `rust/raw_block/README.md`.
 
-When `pid_affinity` slot reuse is enabled, `RawBlockCore` tracks each free
+When `pid_affinity` slot reuse is enabled, the connector tracks each free
 slot's latest placement identifier in memory and prefers a matching slot during
 reuse. If no matching slot is available, it falls back to another free slot or
 allocates a new slot.
@@ -87,37 +79,16 @@ are reused.
 
 ## Key Design Choice
 
-The implementation is split into:
-
-- `RawBlockCore` in `lmcache/v1/distributed/l2_adapters/raw_block/`
-- `RawBlockL2Adapter` in `lmcache/v1/distributed/l2_adapters/`
-- `RustRawBlockBackend` as the legacy non-MP wrapper
-
-`RawBlockCore` owns the durable state and orchestrates I/O through a pluggable
-`RawBlockIO` engine:
-
-- raw device open/close
-- in-memory key index
-- free-slot tracking
-- lock refcounts used by MP lookup/load/unlock
-- metadata checkpointing and recovery
-
-The low-level "direct reads and writes through the Rust binding" responsibility
-lives in the `RawBlockIO` engine so storage and transfer behavior stays behind a
-single interface. `PosixBlockIO` implements synchronous `pread`/`pwrite` for
-`io_engine="posix"`; `IoUringBlockIO` implements batched io_uring reads/writes for
-`io_engine="io_uring"`, including optional NVMe raw-command (`use_uring_cmd`)
-passthrough. `RawBlockCore` holds one `RawBlockIO` instance and leases buffers
-through its `lease_buffer` / `lease_buffers` context managers, so callers never
-touch the engine's buffer primitives directly. This keeps the durable-state logic
-in one place while letting the I/O strategy be swapped without touching the core.
-
-This avoids maintaining separate raw-block implementations for MP and non-MP
-mode.
+The Python factory passes `setup_config` to the Rust `RawBlockConnector` and
+returns `NativeConnectorL2Adapter`. The connector owns the key index, free
+slots, pins and checkpoints. It uses `RawBlockDevice` for POSIX and io_uring,
+including NVMe command passthrough. The Rust key codec preserves the reversible
+RawBlock key format used in version-1 checkpoints and constructs Python
+`ObjectKey` instances for inventory and listener events.
 
 ## Adapter Contract
 
-`RawBlockL2Adapter` implements `L2AdapterInterface` directly. It exposes:
+`NativeConnectorL2Adapter` exposes the standard L2 operations for RawBlock.
 
 - three distinct eventfds: store, lookup, load
 - non-blocking task submission APIs
@@ -133,18 +104,17 @@ does not allocate destination buffers on the load path.
 Recoverable io_uring submission errors (`EAGAIN`, `EINTR`, and `EBUSY`) retry
 after completion progress or exponential backoff from 1 to 100 ms. Permanent
 errors, or 30 seconds without submission or completion progress, stop new
-native I/O admission. `RawBlockCore.report_status()` then reports
+native I/O admission. The adapter's `core` status then reports
 `is_healthy=False` and the terminal reason in `worker_error`. An ordinary
 per-request I/O error does not mark the worker as failed. On a confirmed NVMe
-unrecovered payload read, the core quarantines the physical slot until close,
-invalidates its owner and keeps successful sibling keys in the load bitmap.
+unrecovered payload read, the connector quarantines the physical slot until
+close, invalidates its owner and keeps successful sibling keys in the load bitmap.
 The prefetch controller combines available tiers and applies the request’s
 fetching policy. A full-attention prefix ends at the first missing chunk.
 
 An open adapter reports a known worker failure through its task results, not
-through a synchronous exception from `submit_*`. It allocates a task ID and
-passes an already-failed future to the existing completion callback without
-queuing work in the thread pool:
+through a synchronous exception from `submit_*`. The connector publishes a
+failed completion through its eventfd without queuing work for the device.
 
 - lookup and load complete with all-zero bitmaps of the submitted key count;
 - store completes with `L2StoreResult(False, 0)` without writing data;
@@ -155,8 +125,7 @@ This lets the controllers release failed-load buffers and lookup/store locks
 through their normal completion paths. Existing L1 and healthy-adapter hits
 remain usable; missing data can be recomputed by the serving engine. Unlocks
 remain available after worker failure. Invalid arguments and submissions after
-adapter close still raise. The legacy non-MP backend skips new stores after a
-known worker failure without retaining objects or raising to its caller.
+adapter close still raise.
 
 I/O already accepted by the kernel keeps its buffers until terminal completion
 or cancellation completion; a worker error alone must not complete those
@@ -170,15 +139,12 @@ LMCache MP already uses L1 locks for CPU-memory object lifetime. `raw_block`
 adds a separate L2-side lock refcount so a looked-up key cannot be deleted
 between `lookup_and_lock` and `load`.
 
-Rules:
-
-- `exists_many(..., lock=True)` increments the refcount for hits
-- `unlock_many(keys)` decrements and floors at zero
-- `delete(keys)` skips locked entries
+Lookup increments the refcount for hits under the index lock. Unlock
+decrements it, and deletion skips keys with a positive refcount.
 
 ## Persistence and Recovery
 
-`RawBlockCore` keeps the existing metadata checkpoint model:
+The Rust connector keeps the existing metadata checkpoint model.
 
 - metadata region reserved on the same device
 - periodic checkpointing
@@ -186,11 +152,17 @@ Rules:
 - optional verification on load
 - recovery by loading the latest durable checkpoint and rebuilding the in-memory
   index
-- header recovery dispatches by the engine's `max_batch_size`. Engines with
-  `max_batch_size == 1` (such as posix) validate per-slot headers with an
-  internal pool of 8 reader threads, while engines with `max_batch_size > 1`
-  (such as io_uring including `io_uring_cmd`) read the same headers through the
-  shared batched path in `max_batch_size`-sized chunks.
+- slot header verification uses io_uring batches or POSIX reads
+
+Each store clears the slot's header magic before writing the payload and
+publishes the new header only after the payload completes. With header
+verification enabled, an older checkpoint cannot recover a slot whose
+overwrite stopped partway through the payload. io_uring recovery retries
+failed header reads individually before dropping the affected entries.
+
+The connector publishes a store task's successful entries in request order as
+one notification. This preserves prefix-aware eviction order even when the task
+uses multiple I/O batches or only some of its writes succeed.
 
 The on-device format is intentionally unchanged by the MP adapter work.
 
@@ -248,16 +220,10 @@ Important validation rules:
   Writes zero the padding after the payload in place; objects without such
   padding keep the bounce buffer
 
-## Relationship to Non-MP Mode
-
-The legacy `RustRawBlockBackend` now acts as a thin facade over `RawBlockCore`.
-It preserves non-MP behavior such as prefix-oriented contains/get semantics,
-while the MP adapter uses the core's full-bitmap lookup/load API.
-
 ## References
 
 - Implementation: `lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py`
-- Shared core: `lmcache/v1/distributed/l2_adapters/raw_block/core.py`
-- I/O engine: `lmcache/v1/distributed/l2_adapters/raw_block/io_engine.py`
+- Rust connector: `rust/raw_block/src/object_store.rs`
+- Rust device I/O: `rust/raw_block/src/lib.rs`
 - User docs: `docs/source/mp/l2_storage/raw_block.rst`
 - Rust device layer: `rust/raw_block/README.md`

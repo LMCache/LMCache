@@ -18,6 +18,7 @@ import pytest
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
+    get_l2_adapter_config_class,
     get_type_name_for_config,
 )
 from lmcache.v1.distributed.l2_adapters.factory import (
@@ -40,7 +41,7 @@ _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 def _has_raw_block_ext() -> bool:
     try:
         # Third Party
-        import lmcache_rust_raw_block_io  # noqa: F401
+        from lmcache_rust_raw_block_io import RawBlockConnector  # noqa: F401
 
         return True
     except Exception:
@@ -96,10 +97,7 @@ class TestFactoryRegistry:
 
     def test_raw_block_factory_is_registered(self):
         config = RawBlockL2AdapterConfig(
-            device_path="/tmp/raw-block-dev",
-            slot_bytes=64 * 1024,
-            use_odirect=False,
-            meta_enable_periodic=False,
+            {"device_path": "/tmp/raw-block-dev", "slot_bytes": 64 * 1024},
         )
         name = get_type_name_for_config(config)
         assert name == "raw_block"
@@ -126,8 +124,8 @@ class TestFactoryRegistry:
     )
     def test_create_raw_block_via_registry(self):
         # First Party
-        from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
-            RawBlockL2Adapter,
+        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+            NativeConnectorL2Adapter,
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -135,16 +133,21 @@ class TestFactoryRegistry:
             with open(dev_path, "wb") as f:
                 f.truncate(8 * 1024 * 1024)
 
-            config = RawBlockL2AdapterConfig(
-                device_path=dev_path,
-                slot_bytes=64 * 1024,
-                use_odirect=False,
-                meta_total_bytes=1 * 1024 * 1024,
-                meta_enable_periodic=False,
+            config = get_l2_adapter_config_class("raw_block").from_dict(
+                dict(
+                    device_path=dev_path,
+                    slot_bytes=64 * 1024,
+                    use_odirect=False,
+                    meta_total_bytes=1 * 1024 * 1024,
+                    meta_enable_periodic=False,
+                )
             )
             adapter = create_l2_adapter_from_registry(config)
-            assert isinstance(adapter, RawBlockL2Adapter)
-            adapter.close()
+            try:
+                assert type(adapter) is NativeConnectorL2Adapter
+                assert adapter.report_status()["type"] == "RawBlockL2Adapter"
+            finally:
+                adapter.close()
 
     def test_duplicate_factory_raises(self):
         """Registering the same factory name twice should

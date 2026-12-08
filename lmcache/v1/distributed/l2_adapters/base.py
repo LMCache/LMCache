@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
@@ -385,6 +386,10 @@ class L2AdapterInterface(ABC):
         """Register a listener to receive L2 adapter events."""
         self._listeners.append(listener)
 
+    def _notify_listeners(self, notify: Callable[[L2AdapterListener], None]) -> None:
+        for listener in self._listeners:
+            notify(listener)
+
     def set_backend_identity(self, name: str, shared: bool = False) -> None:
         """Set the identity used to tag this adapter's cache events.
 
@@ -444,8 +449,7 @@ class L2AdapterInterface(ABC):
 
     def _publish_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         """Publish store notifications after byte accounting has been updated."""
-        for listener in self._listeners:
-            listener.on_l2_keys_stored(keys, sizes)
+        self._notify_listeners(lambda listener: listener.on_l2_keys_stored(keys, sizes))
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_KEYS_STORED,
@@ -461,8 +465,7 @@ class L2AdapterInterface(ABC):
     def _notify_keys_accessed(self, keys: list[ObjectKey]) -> None:
         # ``_notify_keys_accessed`` carries no byte impact — only LRU
         # bookkeeping cares about it, so no accounting is needed here.
-        for listener in self._listeners:
-            listener.on_l2_keys_accessed(keys)
+        self._notify_listeners(lambda listener: listener.on_l2_keys_accessed(keys))
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_KEYS_ACCESSED,
@@ -474,10 +477,13 @@ class L2AdapterInterface(ABC):
             )
         )
 
-    def _notify_keys_deleted(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+    def _notify_keys_deleted(
+        self, keys: list[ObjectKey], sizes: list[int], capacity_bytes: int | None = None
+    ) -> None:
         """Update byte accounting and notify listeners that ``keys`` were
         deleted. ``sizes[i]`` is the byte size of ``keys[i]`` (typically
         the same value the adapter passed to ``_notify_keys_stored``).
+        Set ``capacity_bytes`` to replace usable capacity, even if no key was deleted.
 
         Per-cache_salt buckets that drop to zero are removed so the
         ``bytes_by_cache_salt`` snapshot in ``AdapterUsage`` stays compact.
@@ -498,6 +504,10 @@ class L2AdapterInterface(ABC):
             total_delta += size
 
         with self._usage_lock:
+            if capacity_bytes is not None:
+                self._max_capacity_bytes = capacity_bytes
+                if not keys:
+                    return
             self._total_bytes_used -= total_delta
             if self._total_bytes_used < 0:
                 logger.warning(
@@ -517,8 +527,7 @@ class L2AdapterInterface(ABC):
                     self._bytes_by_cache_salt.pop(salt, None)
                 else:
                     self._bytes_by_cache_salt[salt] = new_total
-        for listener in self._listeners:
-            listener.on_l2_keys_deleted(keys)
+        self._notify_listeners(lambda listener: listener.on_l2_keys_deleted(keys))
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_KEYS_DELETED,
