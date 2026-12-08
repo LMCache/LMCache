@@ -505,6 +505,13 @@ class EvictionConfig:
     extra_logging_interval: float = field(default=10.0)
     """ Seconds between L1 memory usage log lines when extra logging is enabled. """
 
+    prefer_l2_backed: bool = False
+    """ Prefer L1 LRU candidates already confirmed by the configured L2 adapter. """
+
+    def __post_init__(self) -> None:
+        if self.prefer_l2_backed and self.eviction_policy != "LRU":
+            raise ValueError("L2-backed eviction preference requires LRU")
+
 
 @dataclass
 class DRAML1ManagerConfig(L1ManagerConfig):
@@ -1105,6 +1112,13 @@ def add_storage_manager_args(
         "Default is 0.2.",
     )
 
+    eviction_group.add_argument(
+        "--l1-evict-l2-backed-first",
+        action="store_true",
+        help="Prefer L1 LRU entries with a confirmed L2 copy. "
+        "Requires one L1 manager and one non-shared L2 adapter at startup.",
+    )
+
     # L2 Policies
     # Import here to break circular dependency:
     # config.py <-> storage_controllers (via eviction_controller)
@@ -1201,6 +1215,8 @@ def parse_args_to_config(
     Returns:
         StorageManagerConfig: The configuration object.
     """
+    if args.l1_evict_l2_backed_first and args.eviction_policy != "LRU":
+        raise ValueError("--l1-evict-l2-backed-first requires --eviction-policy LRU")
     if args.l2_prefetch_max_in_flight is not None:
         logger.warning(
             "--l2-prefetch-max-in-flight is deprecated and ignored; prefetch "
@@ -1214,6 +1230,7 @@ def parse_args_to_config(
             args.eviction_ratio,
             getattr(args, "enable_extra_logging", False),
             getattr(args, "extra_logging_interval", 10.0),
+            prefer_l2_backed=args.l1_evict_l2_backed_first,
         )
         if args.eviction_policy is not None
         else None
@@ -1341,6 +1358,7 @@ def parse_args_to_config(
         eviction_ratio=args.eviction_ratio,
         extra_logging_enabled=getattr(args, "enable_extra_logging", False),
         extra_logging_interval=getattr(args, "extra_logging_interval", 10.0),
+        prefer_l2_backed=args.l1_evict_l2_backed_first,
     )
 
     l2_adapter_config = parse_args_to_l2_adapters_config(args)

@@ -51,6 +51,7 @@ class LRUEvictionPolicy(EvictionPolicy):
 
         # OrderedDict to maintain LRU order - keys at the beginning are oldest
         self._order: OrderedDict[ObjectKey, None] = OrderedDict()
+        self._l2_backed: set[ObjectKey] = set()
 
         # List of registered eviction destinations
         self._destinations: list[EvictionDestination] = []
@@ -124,6 +125,30 @@ class LRUEvictionPolicy(EvictionPolicy):
                 # Remove from LRU order tracking
                 if key in self._order:
                     del self._order[key]
+                    self._l2_backed.discard(key)
+
+    def mark_l2_backed(self, keys: list[ObjectKey]) -> None:
+        """Prefer evicting tracked keys whose L2 store completed successfully.
+
+        Args:
+            keys: Keys confirmed by the backing adapter.
+        """
+        with self._lock:
+            self._l2_backed.update(key for key in keys if key in self._order)
+
+    def remove_l2_backing(self, keys: list[ObjectKey]) -> None:
+        """Withdraw preference for keys deleted from the backing adapter.
+
+        Args:
+            keys: Keys whose backing copy was deleted.
+        """
+        with self._lock:
+            self._l2_backed.difference_update(keys)
+
+    def clear_l2_backing(self) -> None:
+        """Withdraw backing preferences when the tracked adapter detaches."""
+        with self._lock:
+            self._l2_backed.clear()
 
     def get_eviction_actions(
         self,
@@ -133,7 +158,8 @@ class LRUEvictionPolicy(EvictionPolicy):
     ) -> list[EvictionAction]:
         """
         Get the eviction actions to evict objects from L1 cache.
-        Returns keys in LRU order (least recently used first).
+        Eligible backed keys come first when their L2 copies are known.
+        Each group remains in least-recently-used order.
 
         Args:
             expected_ratio (float): A hint indicating approximately what fraction
@@ -174,19 +200,21 @@ class LRUEvictionPolicy(EvictionPolicy):
             if target_count == 0:
                 return []
 
-            # Get keys in LRU order (from beginning - least recently used),
-            # skipping keys that fail the filter (e.g. locked keys).
-            keys_to_evict: list[ObjectKey] = []
-
+            backed: list[ObjectKey] = []
+            ordinary: list[ObjectKey] = []
             for key in self._order:
                 if key_eligible_filter is not None and not key_eligible_filter(key):
-                    # Skip keys that are not eligible for eviction
-                    # (e.g. currently locked by read/write operations)
                     continue
-                keys_to_evict.append(key)
-                if len(keys_to_evict) >= target_count:
-                    break
+                if key in self._l2_backed:
+                    backed.append(key)
+                    if len(backed) == target_count:
+                        break
+                elif len(ordinary) < target_count:
+                    ordinary.append(key)
+                    if not self._l2_backed and len(ordinary) == target_count:
+                        break
 
+            keys_to_evict = backed + ordinary[: target_count - len(backed)]
             if not keys_to_evict:
                 return []
 

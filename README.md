@@ -153,6 +153,15 @@ LMCache builds on research in KV cache management, including cache reuse, offloa
 
 </details>
 
+
+### Prioritize L2-backed L1 eviction (opt-in)
+
+On the MP server, add `--l1-evict-l2-backed-first` to an existing LRU
+configuration with a single L1 manager and a single non-shared L2 adapter.
+The LRU eviction batch prefers entries with a confirmed L2 copy and then fills
+any remaining slots in LRU order. See the
+[L2-backed eviction design](docs/design/v1/distributed/storage_controllers/l2_backed_eviction.md).
+
 ## License
 
 The LMCache codebase is licensed under Apache License 2.0. See the [LICENSE](LICENSE) file for details.

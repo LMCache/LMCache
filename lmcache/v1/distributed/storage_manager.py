@@ -140,6 +140,19 @@ class StorageManager:
                 range another L1 owns, no L1 has the memory tags an L2 adapter
                 wants, or a policy name is unknown.
         """
+        prefer_l2_backed = any(
+            (manager.eviction or config.eviction_config).prefer_l2_backed
+            for manager in config.l1_manager_configs
+        )
+        if prefer_l2_backed and (
+            len(config.l1_manager_configs) != 1
+            or len(config.l2_adapter_config.adapters) != 1
+            or config.l2_adapter_config.adapters[0].shared
+        ):
+            raise ValueError(
+                "L2-backed eviction preference requires one L1 manager "
+                "and one non-shared L2 adapter at startup"
+            )
         with ExitStack() as cleanup:
             self._event_bus = get_event_bus()
 
@@ -197,6 +210,8 @@ class StorageManager:
                 cleanup.callback(adapter.close)
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
+                if prefer_l2_backed:
+                    self._eviction_controllers[0].register_l2_backing(adapter)
 
             # Per-cache_salt quota registry. Shared across the L2 eviction
             # controller (reads quotas each cycle) and the HTTP quota
@@ -1168,6 +1183,8 @@ class StorageManager:
                 else nullcontext()
             ):
                 adapter = self._get_reconfigurable_l2_adapter(adapter_index)
+                for controller in self._eviction_controllers:
+                    controller.detach_l2_backing(adapter)
                 result = adapter.reconfigure(
                     operation,
                     payload,
@@ -1292,6 +1309,8 @@ class StorageManager:
                         "controller"
                     )
                 self._l2_eviction_controller.remove_adapter_state(adapter_id)
+                for controller in self._eviction_controllers:
+                    controller.detach_l2_backing(adapter)
                 # From here the adapter is detached: not active, but kept in
                 # the registry until its close succeeds.
                 with self._adapters_lock:

@@ -18,6 +18,9 @@ from lmcache.v1.distributed.eviction_policy import LRUEvictionPolicy
 from lmcache.v1.distributed.internal_api import (
     EvictionDestination,
 )
+from lmcache.v1.distributed.storage_controllers.eviction_controller import (
+    L2BackingListener,
+)
 
 # =============================================================================
 # Helper Functions
@@ -401,3 +404,43 @@ class TestLRUEvictionPolicyKeyEligibleFilter:
         assert len(actions[0].keys) == 2
         for k in actions[0].keys:
             assert ObjectKey.Bytes2IntHash(k.chunk_hash) % 5 == 0
+
+
+def test_lru_prefers_l2_backed_keys_and_respects_eligibility():
+    pending, locked, older_backed, newer_backed = map(make_key, range(4))
+    policy = LRUEvictionPolicy()
+    for key in (pending, locked, older_backed, newer_backed):
+        policy.on_keys_created([key])
+    policy.mark_l2_backed([locked, older_backed, newer_backed])
+
+    result = policy.get_eviction_actions(0.75, lambda key: key != locked)
+
+    assert result[0].keys == [older_backed, newer_backed, pending]
+
+
+def test_lru_drops_backing_preference_when_l1_or_l2_removes_a_key():
+    pending, l1_removed, l2_removed = map(make_key, range(3))
+    policy = LRUEvictionPolicy()
+    for key in (pending, l1_removed, l2_removed):
+        policy.on_keys_created([key])
+    policy.mark_l2_backed([l1_removed, l2_removed])
+    policy.on_keys_removed([l1_removed])
+    policy.on_keys_created([l1_removed])
+    policy.remove_l2_backing([l2_removed])
+
+    assert policy.get_eviction_actions(0.67)[0].keys == [pending, l2_removed]
+
+
+def test_lru_listener_forgets_backing_on_adapter_detach():
+    pending, backed = map(make_key, range(2))
+    policy = LRUEvictionPolicy()
+    policy.on_keys_created([pending])
+    policy.on_keys_created([backed])
+    listener = L2BackingListener(policy)
+    listener.on_l2_keys_stored([backed], [1])
+    assert policy.get_eviction_actions(0.5)[0].keys == [backed]
+
+    listener.detach()
+    listener.on_l2_keys_stored([backed], [1])
+
+    assert policy.get_eviction_actions(0.5)[0].keys == [pending]
