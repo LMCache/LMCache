@@ -9,6 +9,7 @@ from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 TOKEN_IDS = (11, 22, 33)
 
@@ -39,7 +40,7 @@ def test_lookup_event_carries_key_token_ids():
         request_id="req-1",
     )
 
-    LookupModule(ctx).lookup(key, tp_size=1)
+    in_process_client(LookupModule(ctx)).lookup(key, tp_size=1).result()
 
     (event,) = [
         call.args[0]

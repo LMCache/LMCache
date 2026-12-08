@@ -11,7 +11,6 @@ import pytest
 
 # First Party
 from lmcache.v1.client.transport.grpc_impl import create_request_client
-from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
@@ -28,6 +27,12 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (
 )
 from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    management_service_pb2 as management_pb,
+)
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 
@@ -42,24 +47,25 @@ class _AuthenticationTestModule:
         self._calls = calls
 
     @request_handler(operation="noop")
-    def noop(self) -> str:
+    def noop(self, _request: management_pb.NoopRequest) -> management_pb.NoopResponse:
         self._calls.unary += 1
-        return "ok"
+        return management_pb.NoopResponse(message="ok")
 
     @request_handler()
     def subscribe_kv_events(
-        self, instance_id: int, model_name: str, cursor: int, max_events: int
-    ) -> MessagingStream[KVEventBatch]:
-        del instance_id, model_name, cursor, max_events
+        self, _request: kv_event_pb.SubscribeKvEventsRequest
+    ) -> MessagingStream[kv_event_pb.KVEventBatch]:
         self._calls.streaming += 1
         sent = False
 
-        def read(closed: threading.Event) -> KVEventBatch:
+        def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
             nonlocal sent
             if closed.is_set() or sent:
                 raise StopIteration
             sent = True
-            return KVEventBatch(False, 1, 0, False, [])
+            return kv_event_pb.KVEventBatch(
+                enabled=False, incarnation=1, next_cursor=0, lost=False
+            )
 
         return MessagingStream(read, lambda: None)
 

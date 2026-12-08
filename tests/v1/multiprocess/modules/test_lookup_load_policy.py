@@ -30,6 +30,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_module import ModuleBuildContext
 from lmcache.v1.multiprocess.kv_load_policy import KVLoadContext, KVLoadPolicy
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 CHUNK_SIZE = 256
 CHUNK_HASHES = [b"h0", b"h1", b"h2"]
@@ -109,10 +110,12 @@ def test_declined_lookup_reports_miss_without_prefetch() -> None:
     policy = _RecordingPolicy(answer=False)
     module = LookupModule(ctx, policy)
 
-    module.lookup(_key({"lmcache.hint.engine_computed_tokens": 300}), tp_size=1)
+    in_process_client(module).lookup(
+        _key({"lmcache.hint.engine_computed_tokens": 300}), tp_size=1
+    ).result()
 
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert module.query_prefetch_status("req-1") == 0
+    assert in_process_client(module).query_prefetch_status("req-1").result() == 0
     metadata = _end_metadata(ctx)
     assert metadata["early_exit_reason"] == "load_policy_recompute"
     # Declined tokens still count as requested, so hit rate shows them unserved.
@@ -127,9 +130,9 @@ def test_declined_lookup_keeps_engine_covered_prefix_out_of_requested() -> None:
     ctx = _ctx()
     module = LookupModule(ctx, _RecordingPolicy(answer=False))
 
-    module.lookup(_key(None, start_chunks=1), tp_size=1)
+    in_process_client(module).lookup(_key(None, start_chunks=1), tp_size=1).result()
 
-    assert module.query_prefetch_status("req-1") == 0
+    assert in_process_client(module).query_prefetch_status("req-1").result() == 0
     metadata = _end_metadata(ctx)
     assert metadata["early_exit_reason"] == "load_policy_recompute"
     assert metadata["requested_tokens"] == (len(CHUNK_HASHES) - 1) * CHUNK_SIZE
@@ -145,12 +148,12 @@ def test_declined_lookup_reports_request_level_fields_from_hint() -> None:
     module = LookupModule(ctx, _RecordingPolicy(answer=False))
     engine_hit = CHUNK_SIZE + 40
 
-    module.lookup(
+    in_process_client(module).lookup(
         _key({"lmcache.hint.engine_computed_tokens": engine_hit}, start_chunks=1),
         tp_size=1,
-    )
+    ).result()
 
-    assert module.query_prefetch_status("req-1") == 0
+    assert in_process_client(module).query_prefetch_status("req-1").result() == 0
     metadata = _end_metadata(ctx)
     assert metadata["prompt_tokens"] == len(CHUNK_HASHES) * CHUNK_SIZE
     assert metadata["engine_hit_tokens"] == engine_hit
@@ -166,7 +169,7 @@ def test_policy_sees_lookup_and_request_configs() -> None:
     module = LookupModule(ctx, policy)
     configs = {"lmcache.hint.engine_computed_tokens": 300, "lmcache.skip_save": True}
 
-    module.lookup(_key(configs), tp_size=1)
+    in_process_client(module).lookup(_key(configs), tp_size=1).result()
 
     ctx.storage_manager.submit_prefetch_task.assert_called_once()
     assert policy.contexts == [
@@ -193,7 +196,7 @@ def test_factory_uses_configured_load_policy(should_load: bool) -> None:
     module = LookupModule.create(ModuleBuildContext(ctx, config, CoordinatorConfig()))
     assert isinstance(module, LookupModule)
 
-    module.lookup(_key(None), tp_size=1)
+    in_process_client(module).lookup(_key(None), tp_size=1).result()
 
     assert ctx.storage_manager.submit_prefetch_task.called is should_load
 
@@ -213,6 +216,6 @@ def test_default_policy_honors_skip_load(
     ctx = _ctx()
     module = LookupModule(ctx)
 
-    module.lookup(_key(request_configs), tp_size=1)
+    in_process_client(module).lookup(_key(request_configs), tp_size=1).result()
 
     assert ctx.storage_manager.submit_prefetch_task.called is prefetched

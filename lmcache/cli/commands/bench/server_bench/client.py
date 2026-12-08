@@ -55,8 +55,8 @@ from lmcache.v1.common.utils import LayoutHints
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import RequestClient
     from lmcache.v1.client.worker_transfer import IPCEvent, TransferContext
-    from lmcache.v1.transport.grpc.client import RequestClient
 
 
 @dataclass(frozen=True)

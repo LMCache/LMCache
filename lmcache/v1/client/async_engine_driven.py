@@ -17,6 +17,7 @@ from lmcache.v1.client.transfer_context.base import (
     gather_paged_kv_to_cpu,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     IPCEvent,
@@ -24,7 +25,6 @@ from lmcache.v1.client.worker_transfer import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

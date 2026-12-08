@@ -49,6 +49,7 @@ from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 MODEL = "model"
 CHUNK = 16
@@ -118,14 +119,22 @@ class _Server:
 
     def load(self, tokens: list[int], request_id: str, start: int = 0) -> int | None:
         """LOOKUP ``tokens`` and wait for the prefetch; return the hit tokens."""
-        self.lookup.lookup(_lookup_key(tokens, request_id, start), tp_size=1)
-        hit = self.lookup.wait_prefetch_status(request_id, WAIT_SECONDS)
+        in_process_client(self.lookup).lookup(
+            _lookup_key(tokens, request_id, start), tp_size=1
+        ).result()
+        hit = (
+            in_process_client(self.lookup)
+            .wait_prefetch_status(request_id, WAIT_SECONDS)
+            .result()
+        )
         _flush(self.bus)
         return hit
 
     def release(self, tokens: list[int], request_id: str, start: int = 0) -> None:
         """Release the lookup's read locks, as an engine does after its retrieve."""
-        self.lookup.free_lookup_locks(_lookup_key(tokens, request_id, start), tp_size=1)
+        in_process_client(self.lookup).free_lookup_locks(
+            _lookup_key(tokens, request_id, start), tp_size=1
+        ).result()
         _flush(self.bus)
 
     def records(self) -> list[KVEventRecord]:

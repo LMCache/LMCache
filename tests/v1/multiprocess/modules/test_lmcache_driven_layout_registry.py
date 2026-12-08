@@ -13,6 +13,7 @@ import torch
 
 # First Party
 from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 
 class _FakeKVLayerGroupsManager:
@@ -159,7 +160,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
     )
 
     module = lmcache_driven_transfer_mod.LMCacheDrivenTransferModule(ctx)
-    module.register_kv_cache(
+    module.register_paged_cache(
         1,
         [],
         "shared-model",
@@ -170,7 +171,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         event_profile=None,
         chunk_size=512,
     )
-    module.register_kv_cache(
+    module.register_paged_cache(
         2,
         [],
         "shared-model",
@@ -187,7 +188,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
     assert ctx.layout_desc_registry.find("shared-model", 1) is layout_desc
 
     with pytest.raises(ValueError, match="already registered"):
-        module.register_kv_cache(
+        module.register_paged_cache(
             1,
             [],
             "shared-model",
@@ -200,7 +201,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         )
 
     with pytest.raises(ValueError, match="Invalid shard geometry"):
-        module.register_kv_cache(
+        module.register_paged_cache(
             3,
             [],
             "shared-model",
@@ -213,11 +214,11 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         )
     assert module.get_and_touch_context_entry(3) is None
 
-    module.unregister_kv_cache(1)
+    in_process_client(module).unregister_kv_cache(1).result()
 
     assert ctx.layout_desc_registry.find("shared-model", 1) is layout_desc
 
-    module.unregister_kv_cache(2)
+    in_process_client(module).unregister_kv_cache(2).result()
     assert ctx.layout_desc_registry.find("shared-model", 1) is None
 
 

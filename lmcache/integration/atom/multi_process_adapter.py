@@ -21,6 +21,7 @@ import torch
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
 from lmcache.v1.client.heartbeat import HeartbeatThread
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
 from lmcache.v1.common.custom_types import (
     CHUNK_HASH_BYTES,
@@ -33,7 +34,6 @@ from lmcache.v1.common.group_view import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

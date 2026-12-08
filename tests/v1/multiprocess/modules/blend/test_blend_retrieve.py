@@ -22,6 +22,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 import lmcache.lmcache_native as lmcache_native
 
 # ---------------------------------------------------------------------------
@@ -771,7 +772,7 @@ def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
         end=len(query),
         request_id=request_id,
     )
-    result = blend.cb_unified_lookup(key, tp_size=1)
+    result = in_process_client(blend).cb_unified_lookup(key, tp_size=1).result()
     assert result is not None
     assert result.prefix_coverage_tokens == 0
     assert len(result.non_prefix_segments) == _UNRETRIEVED_N_CHUNKS
@@ -822,7 +823,7 @@ def test_repeat_lookup_releases_superseded_stash():
 
     # Repeat lookup: a fresh reservation is taken and the previous stash's
     # reservation is released at overwrite — never both held.
-    result = blend.cb_unified_lookup(key, tp_size=1)
+    result = in_process_client(blend).cb_unified_lookup(key, tp_size=1).result()
     assert result is not None
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 

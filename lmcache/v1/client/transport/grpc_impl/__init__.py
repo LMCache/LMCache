@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.transport.grpc.client import RequestClient
+    from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 
 
 def create_request_client(
@@ -32,9 +32,9 @@ def create_request_client(
     del context
 
     # First Party
-    from lmcache.v1.transport.auth import load_request_client_api_key
-    from lmcache.v1.transport.grpc.client import (
+    from lmcache.v1.client.transport.grpc_impl.client import (
         RequestClient,
     )
+    from lmcache.v1.transport.auth import load_request_client_api_key
 
     return RequestClient(server_url, api_key=load_request_client_api_key(api_key))

@@ -42,6 +42,8 @@ from lmcache.v1.memory_orchestrator.service import OrchestratorServicer
 from lmcache.v1.memory_orchestrator.state import RegionState
 from lmcache.v1.transport.grpc._proto_gen import (
     common_pb2,
+)
+from lmcache.v1.transport.grpc._proto_gen.peer import (
     p2p_service_pb2,
 )
 from tests.v1.memory_orchestrator.harness import (

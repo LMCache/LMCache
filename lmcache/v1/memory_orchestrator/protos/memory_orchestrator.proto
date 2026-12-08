@@ -7,7 +7,7 @@ syntax = "proto3";
 
 package lmcache.memory_orchestrator.v1;
 
-import "p2p_service.proto";
+import "peer/p2p_service.proto";
 
 service MemoryOrchestrator {
   // Committed objects are immutable until deleted; deleting one never reuses

@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import nullcontext
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -14,8 +15,9 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
-from lmcache.v1.transport.rpc import get_rpc_spec
 
 
 class _FakeEventBackend:
@@ -151,8 +153,11 @@ def test_worker_exports_events_through_platform_backend(
         lmcache_chunk_tokens=256,
     )
     call = client.register_kv_cache.call_args
-    signature = get_rpc_spec("register_kv_cache").signature
-    arguments = signature.bind(*call.args, **call.kwargs).arguments
+    arguments = (
+        signature(RequestClient.register_kv_cache)
+        .bind(client, *call.args, **call.kwargs)
+        .arguments
+    )
     assert arguments["chunk_size"] == 256
     assert arguments["worker_set_id"] == "p1"
     unregister_future = context.unregister()
@@ -300,18 +305,13 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         "get_and_touch_context_entry",
         lambda instance_id: entry,
     )
-    key = SimpleNamespace(
-        request_id="request",
-        cache_salt="",
-        worker_id=0,
-        has_unfull_chunk=lambda chunk_size: False,
-    )
+    key = IPCCacheServerKey.from_token_ids("model", 1, 0, [], request_id="request")
 
-    assert module.store(key, 1, [[]], b"store-producer") == (
+    assert module.store_with_chunk_mask(key, 1, [[]], b"store-producer")[:2] == (
         b"completion-handle",
         True,
     )
-    assert module.retrieve(key, 1, [[]], b"retrieve-producer") == (
+    assert module.retrieve_into_paged_cache(key, 1, [[]], b"retrieve-producer") == (
         b"completion-handle",
         False,
     )

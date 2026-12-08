@@ -16,6 +16,7 @@ from lmcache import torch_dev
 from lmcache.v1.client.transfer_context.base import (
     EngineDrivenContext,
 )
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.logging import init_logger
@@ -24,7 +25,6 @@ from lmcache.v1.common.transfer_context import (
     ShmSlotDescriptor,
 )
 from lmcache.v1.platform import current_device_spec
-from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

@@ -24,6 +24,7 @@ from lmcache.v1.client.transfer_context.base import (
     scatter_cpu_to_paged_kv,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.custom_types import (
     EngineType,
@@ -53,7 +54,6 @@ from lmcache.v1.platform.kv_wrap import kv_wrapper_fds_delivered, wrap_kv_caches
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc.client import RequestClient
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)

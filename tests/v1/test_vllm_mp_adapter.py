@@ -31,6 +31,7 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     ParallelStrategy,
     get_lmcache_chunk_size,
 )
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
@@ -49,7 +50,6 @@ from lmcache.v1.platform.ipc_policy import (
 )
 from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.grpc.client import RequestClient
 
 # Test helpers
 from tests.v1.mp_scheduler_adapter_test_utils import (

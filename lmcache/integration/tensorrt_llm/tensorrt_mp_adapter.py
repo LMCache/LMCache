@@ -33,6 +33,7 @@ import torch
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.common.logging import init_logger
@@ -42,7 +43,6 @@ from lmcache.v1.platform.base.event_ipc import (
 )
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

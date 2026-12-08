@@ -24,6 +24,7 @@ import torch
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.group_view import EngineGroupInfo
@@ -38,7 +39,6 @@ from lmcache.v1.mp_observability.config import DEFAULT_OBSERVABILITY_CONFIG
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
-from lmcache.v1.transport.grpc.client import RequestClient
 
 CHUNK = 16
 TIMEOUT = 30.0
@@ -167,7 +167,9 @@ def _lookup_when_visible(
     )
 
 
-def test_native_alias_sparse_checkpoint_roundtrip(native_client: RequestClient) -> None:
+def test_native_alias_sparse_checkpoint_roundtrip(
+    native_client: RequestClient,
+) -> None:
     """Restore exact page/checkpoint payloads without modifying adjacent bytes."""
     device = torch.device("cuda", 0)
     page_pool = torch.randint(0, 255, (32, 1, 96), dtype=torch.uint8, device=device)
@@ -283,7 +285,9 @@ def test_native_alias_sparse_checkpoint_roundtrip(native_client: RequestClient) 
         native_client.unregister_kv_cache(instance_id).result(TIMEOUT)
 
 
-def test_state_ordinals_alias_the_page_allocation(native_client: RequestClient) -> None:
+def test_state_ordinals_alias_the_page_allocation(
+    native_client: RequestClient,
+) -> None:
     """Multiple engine groups can register and copy the same native PAGE pool."""
     device = torch.device("cuda", 0)
     pool = torch.randint(0, 199, (40, 1, 96), dtype=torch.uint8, device=device)

@@ -14,7 +14,7 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.transport.grpc.client import RequestClient
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache
 

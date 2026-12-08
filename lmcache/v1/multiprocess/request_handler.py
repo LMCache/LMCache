@@ -1,14 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Transport-neutral request handler metadata and discovery."""
+"""Registration and scheduling metadata for MP gRPC handlers."""
 
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, TypeVar, get_type_hints
+from typing import Any, Callable, TypeVar
 import inspect
 
+# Third Party
+import msgspec
+
 # First Party
-from lmcache.v1.transport.rpc import RpcOperation, get_rpc_spec
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+
+
+def cache_key_from_proto(value: common_pb.IpcCacheServerKey) -> IPCCacheServerKey:
+    """Convert the cache key from protobuf."""
+    return IPCCacheServerKey(
+        model_name=value.model_name,
+        world_size=value.world_size,
+        worker_id=value.worker_id if value.HasField("worker_id") else None,
+        token_bytes=value.token_bytes,
+        start=value.start,
+        end=value.end,
+        request_id=value.request_id,
+        cache_salt=value.cache_salt,
+        request_configs=(
+            msgspec.msgpack.decode(value.encoded_request_configs, type=dict)
+            if value.encoded_request_configs
+            else {}
+        )
+        if value.HasField("encoded_request_configs")
+        else None,
+        chunk_hashes=value.chunk_hashes,
+    )
+
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -27,7 +54,7 @@ class HandlerType(Enum):
 class RequestHandlerOptions:
     """Scheduling metadata for a decorated request handler."""
 
-    operation: RpcOperation | None
+    operation: str | None
     handler_type: HandlerType
     requires_client_affinity: bool
 
@@ -36,7 +63,7 @@ class RequestHandlerOptions:
 class BoundRequestHandler:
     """A bound module method plus its resolved operation metadata."""
 
-    operation: RpcOperation
+    operation: str
     handler: Callable[..., Any]
     options: RequestHandlerOptions
 
@@ -44,10 +71,13 @@ class BoundRequestHandler:
 def request_handler(
     handler_type: HandlerType = HandlerType.SERIALIZED,
     *,
-    operation: RpcOperation | None = None,
+    operation: str | None = None,
     requires_client_affinity: bool = False,
 ) -> Callable[[F], F]:
-    """Attach scheduling metadata; operation defaults to the method name."""
+    """Schedule a handler for one protobuf request and its response or stream.
+
+    The operation defaults to the Python method name.
+    """
     if requires_client_affinity and handler_type is not HandlerType.BLOCKING:
         raise ValueError("Client affinity requires HandlerType.BLOCKING")
 
@@ -72,48 +102,12 @@ def get_request_handler_options(
     return getattr(source, _HANDLER_OPTIONS_ATTR, None)
 
 
-def _normalize_none_type(value: Any) -> Any:
-    return type(None) if value is None else value
-
-
-def validate_handler(
-    operation: RpcOperation,
-    handler: Callable[..., Any],
-    rpc_client: type | None = None,
-) -> None:
-    """Check handler against operation's RPC types; raise TypeError on mismatch."""
-    spec = get_rpc_spec(operation, rpc_client)
-    handler_signature = inspect.signature(handler)
-    hints = get_type_hints(handler)
-    parameters = tuple(handler_signature.parameters.values())
-    if parameters and parameters[0].name in {"self", "cls"}:
-        parameters = parameters[1:]
-    payload_types = tuple(
-        hints.get(parameter.name, parameter.annotation) for parameter in parameters
-    )
-    response_type = hints.get("return", handler_signature.return_annotation)
-    if payload_types != spec.payload_types:
-        raise TypeError(
-            f"Handler {handler.__qualname__} payload annotations "
-            f"{payload_types!r} do not match RPC {operation!r} types "
-            f"{spec.payload_types!r}"
-        )
-    if _normalize_none_type(response_type) != _normalize_none_type(
-        spec.handler_response_type
-    ):
-        raise TypeError(
-            f"Handler {handler.__qualname__} return annotation "
-            f"{response_type!r} does not match RPC {operation!r} type "
-            f"{spec.response_type!r}"
-        )
-
-
 def iter_request_handlers(
-    module: object, rpc_client: type | None = None
+    module: object,
 ) -> tuple[BoundRequestHandler, ...]:
-    """Discover decorated module handlers and validate them against RPC specs."""
+    """Discover decorated module handlers and reject duplicate operation names."""
     handlers: list[BoundRequestHandler] = []
-    seen: set[RpcOperation] = set()
+    seen: set[str] = set()
     module_type = module if inspect.isclass(module) else type(module)
     for name, source in inspect.getmembers(module_type, predicate=callable):
         options = get_request_handler_options(source)
@@ -125,7 +119,6 @@ def iter_request_handlers(
             raise ValueError(
                 f"{module_type.__name__} has multiple handlers for {operation!r}"
             )
-        validate_handler(operation, handler, rpc_client)
         seen.add(operation)
         handlers.append(
             BoundRequestHandler(

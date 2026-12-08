@@ -21,6 +21,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 REQUEST_ID = "req-abandoned"
 CHUNK_SIZE = 256
@@ -70,12 +71,12 @@ def _module_with_unconsumed_lookup(
         end=num_tokens,
         request_id=REQUEST_ID,
     )
-    module.lookup(key, 1)
+    in_process_client(module).lookup(key, 1).result()
     return module, ctx
 
 
 def _end_session(module: LookupModule, ctx: MagicMock) -> None:
-    module.end_session(REQUEST_ID)
+    in_process_client(module).end_session(REQUEST_ID).result()
 
 
 def _expire_session(module: LookupModule, ctx: MagicMock) -> None:
@@ -111,7 +112,7 @@ def test_ended_request_releases_nothing_the_storage_manager_keeps() -> None:
     module, ctx = _module_with_unconsumed_lookup()
     ctx.storage_manager.abandon_prefetch_task.return_value = {}
 
-    module.end_session(REQUEST_ID)
+    in_process_client(module).end_session(REQUEST_ID).result()
 
     ctx.storage_manager.abandon_prefetch_task.assert_called_once_with(
         ctx.storage_manager.submit_prefetch_task.return_value
@@ -130,9 +131,12 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
         l2_hit_cells=[Bitmap(NUM_CHUNKS)],
         l1_owners=OWNERS,
     )
-    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
+    assert (
+        in_process_client(module).query_prefetch_status(REQUEST_ID).result()
+        == 2 * CHUNK_SIZE
+    )
 
-    module.end_session(REQUEST_ID)
+    in_process_client(module).end_session(REQUEST_ID).result()
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
     ctx.storage_manager.finish_read_prefetched.assert_not_called()

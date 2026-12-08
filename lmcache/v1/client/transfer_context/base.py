@@ -26,13 +26,13 @@ import time
 import torch
 
 # First Party
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import LayoutHints
 from lmcache.v1.platform import resolve_device_ops
-from lmcache.v1.transport.grpc.client import RequestClient
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:

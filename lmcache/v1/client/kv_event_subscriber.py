@@ -7,10 +7,10 @@ from dataclasses import dataclass
 import threading
 
 # First Party
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.grpc.client import RequestClient
 
 logger = init_logger(__name__)
 

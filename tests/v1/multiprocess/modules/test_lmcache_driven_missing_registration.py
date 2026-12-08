@@ -12,6 +12,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 
 def _cache_key(
@@ -37,10 +38,8 @@ def _cache_key(
 def test_missing_registration_returns_terminal_false(method_name: str) -> None:
     """An absent context returns an event-free response instead of raising.
 
-    The MQ blocking-handler exception path does not send an error response.
-    Returning a normal response therefore ensures the caller's future reaches
-    a terminal state during the restart-before-registration window. The empty
-    handle indicates that the server submitted no device work.
+    During restart, the empty handle indicates that the server submitted no
+    device work.
     """
     module = LMCacheDrivenTransferModule.__new__(LMCacheDrivenTransferModule)
     module.get_and_touch_context_entry = MagicMock(  # type: ignore[method-assign]
@@ -50,12 +49,11 @@ def test_missing_registration_returns_terminal_false(method_name: str) -> None:
     producer_event = b"worker-producer-event"
     key = _cache_key(world_size=1, worker_id=0, request_id="request")
 
-    result = getattr(module, method_name)(
-        key,
-        42,
-        [[0]],
-        producer_event,
-    )
+    client = in_process_client(module)
+    if method_name == "store":
+        result = client.store(key, 42, [[0]], producer_event).result()
+    else:
+        result = client.retrieve(key, 42, [[0]], producer_event, 0).result()
 
     assert result == (b"", False)
     module.get_and_touch_context_entry.assert_called_once_with(42)

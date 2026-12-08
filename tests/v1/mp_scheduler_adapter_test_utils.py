@@ -19,8 +19,8 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPSchedulerAdapter,
     ParallelStrategy,
 )
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc.client import RequestClient
 
 
 class _NoopHeartbeatThread:

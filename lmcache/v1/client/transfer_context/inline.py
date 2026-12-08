@@ -12,9 +12,9 @@ import torch
 from lmcache.v1.client.transfer_context.base import (
     EngineDrivenContext,
 )
+from lmcache.v1.client.transport.grpc_impl.client import RequestClient
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.transport.grpc.client import RequestClient
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,

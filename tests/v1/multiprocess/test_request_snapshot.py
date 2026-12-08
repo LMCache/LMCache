@@ -23,6 +23,7 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 from tests.v1.multiprocess.transport_test_utils import (
     REQUEST_TRANSPORTS,
     RequestTransport,
+    in_process_client,
     request_server_config,
     request_server_url,
 )
@@ -84,8 +85,8 @@ def test_request_snapshot_without_subscribers_is_not_queued() -> None:
     bus = EventBus()
     module = _management(bus)
 
-    module.report_request_snapshot(
+    in_process_client(module).report_request_snapshot(
         RequestSnapshot("scheduler-a", 3, "model", "priority", ())
-    )
+    ).result()
 
     assert bus.queue_depth() == 0
