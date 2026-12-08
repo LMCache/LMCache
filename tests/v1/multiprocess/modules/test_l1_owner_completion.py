@@ -54,7 +54,7 @@ def test_store_owner_callback_round_trip(
         "lmcache.v1.memory_management._free_cpu_memory", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
-        "lmcache.v1.memory_allocators.mixed_memory_allocator.torch_dev",
+        "lmcache.v1.server_common.memory.allocators.mixed_memory_allocator.torch_dev",
         SimpleNamespace(is_available=lambda: False),
     )
     config = L1ManagerConfig(
@@ -110,8 +110,8 @@ def test_store_owner_callback_round_trip(
     )
     monkeypatch.setattr(
         transfer,
-        "trim_and_stage_unfull_chunk_block_ids",
-        lambda cc, ids, tokens: (ids, [0, 0], [0, 0]),
+        "trim_unfull_chunk_block_ids",
+        lambda cc, ids, tokens: ([0, 0], [0, 0]),
     )
     copied: list[MemoryObj] = []
 
@@ -123,11 +123,11 @@ def test_store_owner_callback_round_trip(
         if failure == "copy" and len(copied) == 2:
             raise RuntimeError("device copy failed")
 
-    monkeypatch.setattr(
-        transfer,
-        "transfer_unfull_chunk",
-        lambda cc, ids, skips, leads, obj, group, buffer, direction: copy(None, [obj]),
-    )
+    def copy_unfull(cc, ids, skips, leads, obj, group, buffer, direction) -> int:
+        copy(None, [obj])
+        return obj.get_size()
+
+    monkeypatch.setattr(transfer, "transfer_unfull_chunk", copy_unfull)
     keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]
     ctx = SimpleNamespace(
         default_chunk_size=2,

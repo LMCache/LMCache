@@ -87,7 +87,7 @@ KVLayerGroupInfo list   --STORE/RETRIEVE block_ids per info-->  transfer kernels
    (the 5-D key+value vs the 3-D key-only cache from step 1), and
    `block_stride_elems` separates physically different block layouts.
 4. Emit one `EngineGroupInfo` per identity; send the list in the
-   `REGISTER_KV_CACHE` payload (the message queue encodes it).
+   `REGISTER_KV_CACHE` payload (the request transport encodes it).
 
 ## Store and retrieve
 
