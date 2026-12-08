@@ -126,9 +126,9 @@ flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
 group in its selected manager. A key its L1 cannot allocate is omitted from
 the result: there is no overflow to another L1. The default policy sends every
-key to the first L1 in placement order, except keys marked L1-only (unfull
-chunks), which go to the unfull-chunk L1 (tag `_unfull_chunks`) that the
-storage manager creates after the configured L1s when
+key to the first L1 in placement order, except unfull-chunk keys
+(`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
+`StorageManagerConfig` appends that L1 to `l1_manager_configs` when
 `--unfull-chunk-l1-size-gb` is above 0; see
 [../multiprocess/unfull_chunk.md](../multiprocess/unfull_chunk.md). See
 `l1_manager/l1-manager-types.md` for the policy registry.

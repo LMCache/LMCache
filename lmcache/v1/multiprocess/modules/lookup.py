@@ -19,7 +19,6 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
-    mark_l1_only,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -743,7 +742,6 @@ class LookupModule(DiscoverableModule):
                 [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))],
                 chunk_size,
             )
-            mark_l1_only(unfull_obj_keys)
             locked_keys = session.get_prefetch_owners()
             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
                 obj_keys.extend(unfull_obj_keys)
@@ -1091,9 +1089,6 @@ class LookupModule(DiscoverableModule):
                 shard_replication_desc,
                 chunk_size,
             )
-            # The tail lives in the unfull-chunk L1.
-            for row in key_groups:
-                mark_l1_only(row.keys)
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,

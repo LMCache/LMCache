@@ -27,10 +27,10 @@ from lmcache.v1.distributed.api import (
     CHUNK_SIZE_TAG,
     DEFAULT_SHARD_REPLICATION_DESC,
     L1_ONLY_ATTRIBUTE,
+    UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ipc_key_to_object_keys,
-    mark_l1_only,
 )
 from lmcache.v1.distributed.config import (
     UNFULL_CHUNK_L1_TAG,
@@ -243,8 +243,9 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
     unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
     assert full_keys == [_chunk_keys(hasher, tokens, 2)]
     assert unfull_keys == _unfull_keys(hasher, tokens, len(tokens))
-    assert all(k.extra_attributes[L1_ONLY_ATTRIBUTE] is True for k in unfull_keys)
-    assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys[0])
+    for mark in (L1_ONLY_ATTRIBUTE, UNFULL_CHUNK_ATTRIBUTE):
+        assert all(k.extra_attributes[mark] is True for k in unfull_keys)
+        assert not any(mark in k.extra_attributes for k in full_keys[0])
 
 
 def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[bool]:
@@ -259,7 +260,7 @@ def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[boo
 def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
     """#6747: the tail mark survives the store's commit (the keys go through
     the host-func dispatcher's msgpack round-trip and finish_write); the tail
-    lands in the unfull-chunk L1, which has no path to L2, and full chunks in
+    lands in the unfull-chunk L1 and never reaches L2, and full chunks in
     the main L1, which writes them through to L2."""
     ctx = _resolving_context()
     key = _store_key(list(range(2 * CHUNK_SIZE + 5)))
@@ -1002,7 +1003,9 @@ def _unfull_keys(
         DEFAULT_SHARD_REPLICATION_DESC,
         chunk_size=CHUNK_SIZE,
     )[0]
-    mark_l1_only(keys)
+    for key in keys:
+        key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+        key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
     return keys
 
 

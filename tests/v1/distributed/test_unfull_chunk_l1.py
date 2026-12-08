@@ -3,6 +3,7 @@
 and how keys marked L1-only reach it through the write policy."""
 
 # Standard
+from dataclasses import replace
 import time
 
 # Third Party
@@ -11,10 +12,11 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import (
+    L1_ONLY_ATTRIBUTE,
+    UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
-    is_l1_only,
-    mark_l1_only,
+    is_unfull_chunk,
 )
 from lmcache.v1.distributed.config import (
     UNFULL_CHUNK_L1_EVICTION_RATIO,
@@ -24,7 +26,6 @@ from lmcache.v1.distributed.config import (
     L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
-    get_unfull_chunk_l1_configs,
     parse_args,
 )
 from lmcache.v1.distributed.error import L1Error
@@ -43,10 +44,14 @@ L1_ARGS = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([16, 1, 8])], dtypes=[torch.uint8])
 
 
-def _key(i: int, tail: bool = False) -> ObjectKey:
+def _key(i: int, tail: bool = False, l1_only: bool = False) -> ObjectKey:
+    """A key; ``tail`` gives it both marks an unfull chunk's key carries,
+    ``l1_only`` only the mark that keeps it out of L2."""
     key = ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0)
+    if tail or l1_only:
+        key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
     if tail:
-        mark_l1_only([key])
+        key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
     return key
 
 
@@ -141,7 +146,7 @@ def test_unfull_chunk_l1_size_flag_adds_to_the_l1_size():
 def test_unfull_chunk_l1_is_off_by_default():
     config = parse_args(L1_ARGS)
     assert config.unfull_chunk_l1_size_in_bytes == 0
-    assert get_unfull_chunk_l1_configs(config) == []
+    assert len(config.l1_manager_configs) == 1
 
 
 @pytest.mark.parametrize("size", ["-1", "nan", "inf"])
@@ -155,16 +160,26 @@ def test_negative_unfull_chunk_l1_size_is_rejected():
         _config(unfull_chunk_l1_size_in_bytes=-1)
 
 
-def test_peer_l1_cannot_take_the_unfull_chunk_l1_tag():
-    config = _config()
+def test_configured_l1_cannot_take_the_unfull_chunk_l1_tag():
+    config = _config(unfull_chunk_l1_size_in_bytes=0)
     config.l1_manager_config.tag = UNFULL_CHUNK_L1_TAG
     with pytest.raises(ValueError, match="reserved"):
         config.__post_init__()
 
 
-def test_unfull_chunk_l1_config_is_a_fifo_dram_pool_of_its_own():
+def test_reinitializing_the_config_keeps_one_unfull_chunk_l1():
+    """``replace`` runs initialization again on the appended list."""
+    config = replace(_config())
+    assert [c.tag for c in config.l1_manager_configs] == [
+        "_default",
+        UNFULL_CHUNK_L1_TAG,
+    ]
+
+
+def test_unfull_chunk_l1_config_is_appended_as_a_fifo_dram_pool():
     config = _config(unfull_chunk_l1_size_in_bytes=8 * MiB)
-    (tail,) = get_unfull_chunk_l1_configs(config)
+    first, tail = config.l1_manager_configs
+    assert first is config.l1_manager_config
     assert tail.tag == UNFULL_CHUNK_L1_TAG
     assert tail.memory_config.size_in_bytes == 8 * MiB
     assert tail.memory_config.shm_name == ""
@@ -180,13 +195,24 @@ def test_unfull_chunk_l1_config_is_a_fifo_dram_pool_of_its_own():
 # ---------------------------------------------------- storage manager routing
 
 
-def test_mark_l1_only_marks_keys_in_place_without_changing_identity():
+def test_unfull_chunk_mark_does_not_change_identity():
     plain, marked = _key(1), _key(1, tail=True)
-    assert not is_l1_only(plain) and is_l1_only(marked)
+    assert not is_unfull_chunk(plain) and is_unfull_chunk(marked)
     assert plain == marked
 
 
-def test_marked_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_peer_l1(
+def test_l1_only_without_the_unfull_chunk_mark_stays_in_the_first_l1(
+    manager: StorageManager,
+):
+    """Only the unfull-chunk mark selects the unfull-chunk L1."""
+    key = _key(0, l1_only=True)
+    peer, _ = _l1s(manager)
+    reserved = manager.reserve_write([key], LAYOUT)
+    assert l1_owners_of(reserved) == {key: peer.l1_manager_id}
+    manager.finish_write([key], l1_owners_of(reserved))
+
+
+def test_unfull_chunk_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_first(
     manager: StorageManager,
 ):
     full, tail = [_key(0), _key(1)], [_key(2, tail=True)]

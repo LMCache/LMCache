@@ -13,11 +13,12 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    L1_ONLY_ATTRIBUTE,
+    UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
-    mark_l1_only,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -673,8 +674,9 @@ class MPCacheServerContext:
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
             key is tagged with the registration's effective full chunk size
-            and marked ``L1_ONLY_ATTRIBUTE``, which keeps its object in the
-            storage manager's unfull-chunk L1.
+            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2, and
+            ``UNFULL_CHUNK_ATTRIBUTE`` so the write policy places it in the
+            unfull-chunk L1.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -700,9 +702,11 @@ class MPCacheServerContext:
                 chunk_size,
             )
         ]
-        # Tails live in the unfull-chunk L1 only, never in a peer L1 or L2
+        # Lookups read tails from L1 only, so an L2 copy is never read
         # (#6747). Each key owns its extra_attributes copy.
-        mark_l1_only(unfull_keys)
+        for unfull_key in unfull_keys:
+            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+            unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
         return unfull_keys
 
     @staticmethod

@@ -487,8 +487,9 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        refresh a tail, because the request reading one usually replaces it
        with a newer one), starting at 95% full; its lock TTLs, alignment and
        initial lazy size follow the main L1. It never writes to L2 and works
-       under every store and eviction policy. P2P is not supported with it
-       yet: it is a second DRAM L1, and P2P needs exactly one. Size it for the tails
+       under every store and eviction policy. It counts as a second L1: the
+       engine-driven SHM transfer pool is off with it, and P2P, which needs
+       exactly one DRAM L1, is not supported with it yet. Size it for the tails
        of the sessions whose next round should still hit: a tail store that
        finds the pool full is skipped, and the lookup then stops at the last
        full chunk.

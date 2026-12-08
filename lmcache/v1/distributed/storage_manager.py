@@ -32,7 +32,6 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
-    get_unfull_chunk_l1_configs,
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
@@ -146,7 +145,7 @@ class StorageManager:
 
             # L1 Managers:
             self._l1_managers: list[L1ManagerInterface] = create_l1_managers(
-                [*config.l1_manager_configs, *get_unfull_chunk_l1_configs(config)]
+                config.l1_manager_configs
             )
             for manager in self._l1_managers:
                 cleanup.callback(manager.close)

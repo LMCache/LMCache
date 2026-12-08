@@ -7,7 +7,7 @@ Could be implemented by native code in the future
 """
 
 # Standard
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
@@ -267,13 +267,12 @@ class ObjectKeyIdentity:
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
-"""``extra_attributes`` flag on a key whose object lives in the storage
-manager's unfull-chunk L1 only: never in a peer L1, never in L2. The storage
-manager reserves, looks up and reads such keys there."""
+"""``extra_attributes`` flag on a key whose object is read from L1 only, so
+the store controller never sends it to an L2 adapter."""
 
 
 def is_l1_only(key: "ObjectKey") -> bool:
-    """Return whether ``key``'s object lives in the unfull-chunk L1 only.
+    """Return whether ``key``'s object must never be stored to L2.
 
     Args:
         key: The object key to check.
@@ -284,18 +283,23 @@ def is_l1_only(key: "ObjectKey") -> bool:
     return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
 
 
-def mark_l1_only(keys: Iterable["ObjectKey"]) -> None:
-    """Mark ``keys`` as unfull-chunk keys (see :data:`L1_ONLY_ATTRIBUTE`).
+UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.unfull_chunk"
+"""``extra_attributes`` flag on the key of an unfull chunk (the trailing
+partial chunk of a prompt). The default write policy places such keys in the
+unfull-chunk L1 (see ``StorageManagerConfig.unfull_chunk_l1_size_in_bytes``).
+Independent of :data:`L1_ONLY_ATTRIBUTE`, which only keeps a key out of L2."""
 
-    The mark is not part of a key's identity. Every key built for an unfull
-    chunk carries it, so the storage manager reserves, looks it up and reads
-    it in the unfull-chunk L1.
+
+def is_unfull_chunk(key: "ObjectKey") -> bool:
+    """Return whether ``key`` is the key of an unfull chunk.
 
     Args:
-        keys: Keys to mark in place; each must own its ``extra_attributes``.
+        key: The object key to check.
+
+    Returns:
+        True when ``key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE]`` is true.
     """
-    for key in keys:
-        key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+    return bool(key.extra_attributes.get(UNFULL_CHUNK_ATTRIBUTE, False))
 
 
 @dataclass(frozen=True, init=False)
