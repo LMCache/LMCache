@@ -423,9 +423,10 @@ builds a smaller payload from the ``lmcache-client`` wheel instead, which holds
 only the engine-side connector code. It also ships ``grpcio``, which stock
 engine images may lack. The wheel is built for one Python minor and the torch
 version LMCache pins, so pick a payload that matches your engine image. Each
-stable release publishes one for Python 3.12 (``linux/amd64`` and
-``linux/arm64``) as ``lmcache/lmcache-client-payload:<tag>-py3.12`` and
-``latest-py3.12``. To build one yourself:
+release, including release candidates, publishes one for Python 3.12
+(``linux/amd64`` and ``linux/arm64``) as
+``lmcache/lmcache-client-payload:<tag>-py3.12``; ``latest-py3.12`` follows the
+latest stable release. To build one yourself:
 
 .. code-block:: bash
 

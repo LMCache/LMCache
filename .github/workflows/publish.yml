@@ -1042,15 +1042,15 @@ jobs:
 
     # Client payload (docker/Dockerfile.payload.client): the lmcache-client
     # wheel just published plus grpcio, for payload injection into stock engine
-    # images. One image per Python minor. Separate from publish-image so a
-    # failure here never blocks the other images.
+    # images. One image per Python minor, for stable and RC releases; RCs do
+    # not move latest-py<minor>. Separate from publish-image so a failure here
+    # never blocks the other images.
     publish-image-client-payload:
         name: Build client payload image (py${{ matrix.python }}, ${{ matrix.arch }})
         if: |
             needs.publish-client-pypi.result == 'success' &&
             !cancelled() &&
-            github.repository_owner == 'LMCache' && github.event.action == 'published' &&
-            !contains(github.ref_name, 'rc')
+            github.repository_owner == 'LMCache' && github.event.action == 'published'
 
         strategy:
             fail-fast: false
@@ -1159,9 +1159,11 @@ jobs:
                 LATEST_TAG: ${{ github.ref_name }}
                 PYTHON_MINOR: ${{ matrix.python }}
               run: |
-                docker buildx imagetools create \
-                  --tag "lmcache/lmcache-client-payload:latest-py${PYTHON_MINOR}" \
-                  --tag "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}" \
+                tags=(--tag "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}")
+                if [[ "${LATEST_TAG}" != *rc* ]]; then
+                  tags+=(--tag "lmcache/lmcache-client-payload:latest-py${PYTHON_MINOR}")
+                fi
+                docker buildx imagetools create "${tags[@]}" \
                   "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}-amd64" \
                   "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}-arm64"
                 docker buildx imagetools inspect "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}"
