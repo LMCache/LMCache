@@ -19,7 +19,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
     StepTransfer,
-    UnfullChunkTransfer,
+    UnfullChunkBulkyTransfer,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -76,7 +76,7 @@ class DMAContext(ABC):
         """
 
     def maybe_execute_unfull_chunk_transfer(
-        self, transfer: UnfullChunkTransfer
+        self, transfer: UnfullChunkBulkyTransfer
     ) -> int | None:
         """Move an unfull-chunk object by a path of this engine's own.
 

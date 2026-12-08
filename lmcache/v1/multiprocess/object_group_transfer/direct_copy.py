@@ -13,7 +13,7 @@ from lmcache import device_ops
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import UnfullChunkTransfer
+from lmcache.v1.multiprocess.object_group_transfer.api import UnfullChunkBulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.planning import resolve_chunk_range
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
@@ -262,7 +262,7 @@ def run_direct_transfer(
 
 
 def run_unfull_chunk_direct_transfer(
-    cache_context: BaseCacheContext, transfer: UnfullChunkTransfer
+    cache_context: BaseCacheContext, transfer: UnfullChunkBulkyTransfer
 ) -> int:
     """Copy one unfull-chunk object through the copy engine, like a full chunk.
 

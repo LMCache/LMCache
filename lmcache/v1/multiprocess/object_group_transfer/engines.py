@@ -19,7 +19,7 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
-    UnfullChunkTransfer,
+    UnfullChunkBulkyTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
@@ -223,7 +223,7 @@ def maybe_execute_bulky_transfer(
 def maybe_execute_unfull_chunk_transfer(
     engine: TransferEngine,
     cache_context: BaseCacheContext,
-    transfer: UnfullChunkTransfer,
+    transfer: UnfullChunkBulkyTransfer,
 ) -> int | None:
     """Let an engine's context move an unfull-chunk object by a path of its own.
 

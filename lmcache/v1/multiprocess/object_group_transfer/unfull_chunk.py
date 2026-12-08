@@ -15,7 +15,7 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     StagingBuffer,
     StepTransfer,
-    UnfullChunkTransfer,
+    UnfullChunkBulkyTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     maybe_execute_unfull_chunk_transfer,
@@ -348,7 +348,7 @@ def transfer_unfull_chunk(
     copied_bytes = maybe_execute_unfull_chunk_transfer(
         engine,
         cache_context,
-        UnfullChunkTransfer(
+        UnfullChunkBulkyTransfer(
             memory_obj,
             object_group_id,
             direction,

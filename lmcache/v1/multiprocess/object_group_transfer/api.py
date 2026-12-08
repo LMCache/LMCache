@@ -87,7 +87,7 @@ class BulkyTransfer:
 
 
 @dataclass(frozen=True)
-class UnfullChunkTransfer:
+class UnfullChunkBulkyTransfer:
     """One object group's unfull-chunk object, offered to its engine whole.
 
     Attributes:

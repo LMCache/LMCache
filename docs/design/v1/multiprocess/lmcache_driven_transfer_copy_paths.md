@@ -10,7 +10,7 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `direct_copy.py` | the `direct` path: eligibility and planner, for runs of full chunks and for the unfull chunk (`run_unfull_chunk_direct_transfer`) |
 | `staged_copy.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
 | `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `maybe_execute_bulky_transfer` / `run_step`, which give a run or a step to the engine's context, and `maybe_execute_unfull_chunk_transfer`, which offers it the unfull chunk |
-| `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `UnfullChunkTransfer` (the unfull chunk's object, offered the same way, with the fitted host block ids and where each block run sits in the object), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
+| `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `UnfullChunkBulkyTransfer` (the unfull chunk's object, offered the same way, with the fitted host block ids and where each block run sits in the object), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
 | `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `maybe_execute_unfull_chunk_transfer`, `run_step`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan for a run, and the direct copy for the unfull chunk |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which stages every batch through `run_step` |
@@ -227,7 +227,7 @@ flowchart TD
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
 - **Store.** Each batch is a D2H step: kernels, then stage out.
 - **Unfull chunk.** `transfer_unfull_chunk` first offers the object to its
-  engine's context as an `UnfullChunkTransfer`
+  engine's context as an `UnfullChunkBulkyTransfer`
   (`maybe_execute_unfull_chunk_transfer`). `GpuDmaContext` takes it by the
   direct copy under the same conditions as a run of full chunks (batch
   memcpy available, `direct_transfer_supported`); the other contexts keep

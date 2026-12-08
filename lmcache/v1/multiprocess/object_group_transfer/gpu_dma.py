@@ -15,7 +15,7 @@ from lmcache.v1.gpu_connector.gpu_ops import (
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
-    UnfullChunkTransfer,
+    UnfullChunkBulkyTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     batch_memcpy_available,
@@ -107,7 +107,7 @@ class GpuDmaContext(DMAContext):
         return False
 
     def maybe_execute_unfull_chunk_transfer(
-        self, transfer: UnfullChunkTransfer
+        self, transfer: UnfullChunkBulkyTransfer
     ) -> int | None:
         """Move an unfull-chunk object by the direct copy a full chunk takes.
 
