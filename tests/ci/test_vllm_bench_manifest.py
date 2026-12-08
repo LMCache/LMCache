@@ -148,18 +148,19 @@ def test_failing_verdict_keeps_the_measured_numbers(tmp_path):
     assert manifest["results"]["lmcache"]["total_token_throughput"] == 40.0
 
 
+@pytest.mark.parametrize("side", ["baseline", "lmcache"])
 @pytest.mark.parametrize(
     ("failure_mode", "expected_error"),
     [
-        ("missing_result", "missing_baseline_result"),
-        ("invalid_json", "invalid_baseline_result"),
-        ("missing_throughput", "missing_baseline_throughput"),
+        ("missing_result", "missing_{side}_result"),
+        ("invalid_json", "invalid_{side}_result"),
+        ("missing_throughput", "missing_{side}_throughput"),
     ],
 )
-def test_baseline_data_errors_are_explicit(tmp_path, failure_mode, expected_error):
+def test_result_data_errors_are_explicit(tmp_path, side, failure_mode, expected_error):
     """Unavailable or malformed comparison data is not a null percentage."""
     proc, manifest_path, _ = _run_workload(
-        tmp_path, {"STUB_BASELINE_FAILURE_MODE": failure_mode}
+        tmp_path, {f"STUB_{side.upper()}_FAILURE_MODE": failure_mode}
     )
 
     assert proc.returncode != 0
@@ -167,8 +168,11 @@ def test_baseline_data_errors_are_explicit(tmp_path, failure_mode, expected_erro
     manifest = _read_manifest(manifest_path)
     assert manifest["verdict"] == "FAIL"
     assert manifest["comparison"]["slowdown_percent"] is None
-    assert manifest["comparison"]["comparison_error"] == expected_error
-    assert manifest["results"]["lmcache"] is not None
+    assert manifest["comparison"]["comparison_error"] == expected_error.format(
+        side=side
+    )
+    other_side = "lmcache" if side == "baseline" else "baseline"
+    assert manifest["results"][other_side] is not None
 
 
 def test_zero_baseline_throughput_is_an_error(tmp_path):
