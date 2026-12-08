@@ -18,9 +18,8 @@ engine-specific rule, so it is not supported.
 
 :class:`HeteroTPPlanner` decides which prefetches may complete their hit from
 another TP size, and :class:`HeteroTPPlan` says how: which source keys to
-prefetch for the miss, and the read plan of that hit. Nothing calls the
-planner yet: the lookup's view that runs it comes with the server flag that
-turns the feature on.
+prefetch for the miss, and the read plan of that hit.
+:class:`~lmcache.v1.multiprocess.hetero_kv_view.HeteroKVView` runs the plan.
 """
 
 # Standard
