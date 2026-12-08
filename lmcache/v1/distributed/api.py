@@ -33,6 +33,11 @@ _OBJECT_KEY_HASH_ATTR = "_hash_value"
 CHUNK_SIZE_TAG = "chunk_size"
 """Identity tag containing an object's effective full chunk size."""
 
+STORED_LAYOUT_TAG = "stored_layout"
+"""Internal tag on keys whose stored layout changed, so older objects never match."""
+
+_RESERVED_TAGS = (CHUNK_SIZE_TAG, STORED_LAYOUT_TAG)
+
 FetchingPolicy = Literal["prefix", "full", "whole_chunk"]
 """Which found objects a prefetch loads and reports.
 
@@ -217,10 +222,8 @@ def get_request_tags(
         if not isinstance(value, str):
             raise ValueError("tags require non-empty string names and string values")
         tag_name = name.removeprefix("lmcache.tag.")
-        if tag_name == CHUNK_SIZE_TAG:
-            raise ValueError(
-                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
-            )
+        if tag_name in _RESERVED_TAGS:
+            raise ValueError(f"lmcache.tag.{tag_name} is reserved for internal use")
         tags[tag_name] = value
     validate_identity_tags(tags)
     return freeze_dict(tags, sort_keys=True)
@@ -235,6 +238,13 @@ def _get_object_identity_tags(
     if chunk_size is None:
         return tags
     return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
+
+
+def _with_layout_tag(tags: Mapping[str, str], layout_tag: str) -> Mapping[str, str]:
+    """``tags`` plus the layout tag, if any."""
+    if not layout_tag:
+        return tags
+    return freeze_dict({**tags, STORED_LAYOUT_TAG: layout_tag}, sort_keys=True)
 
 
 L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
@@ -622,6 +632,9 @@ class ShardReplicationDesc:
 
     group_tp_replicas: tuple[int, ...] = ()
     group_dcp_shards: tuple[int, ...] = ()
+    group_layout_tags: tuple[str, ...] = ()
+    """Per object group, its ``STORED_LAYOUT_TAG`` value; ``""`` for none. Kept
+    here because this descriptor reaches every key builder."""
 
     def __post_init__(self) -> None:
         if self.group_dcp_shards and len(self.group_dcp_shards) != len(
@@ -651,6 +664,19 @@ class ShardReplicationDesc:
         if not self.group_dcp_shards:
             return 1
         return self.group_dcp_shards[object_group_idx]
+
+    def layout_tag(self, object_group_idx: int) -> str:
+        """The object group's ``STORED_LAYOUT_TAG`` value.
+
+        Args:
+            object_group_idx: The object group.
+
+        Returns:
+            The tag, or ``""`` when the group has none.
+        """
+        if object_group_idx < len(self.group_layout_tags):
+            return self.group_layout_tags[object_group_idx]
+        return ""
 
     def num_kv_readers(self, object_group_idx: int) -> int:
         """Workers that retrieve one object of the group: the ranks sharing
@@ -934,7 +960,9 @@ def ipc_key_to_object_keys(
                 object_group_id=object_group_id,
                 cache_salt=cache_salt,
                 extra_attributes=extra_attributes,
-                tags=tags,
+                tags=_with_layout_tag(
+                    tags, shard_replication_desc.layout_tag(object_group_id)
+                ),
             )
             for chunk_hash in chunk_hashes
             for kv_rank in _lookup_kv_ranks(
@@ -1012,6 +1040,9 @@ def ipc_key_to_grouped_object_keys(
             )
         window = attn_desc.num_chunks_in_sw[object_group_id]
         num_kv_readers = shard_replication_desc.num_kv_readers(object_group_id)
+        group_tags = _with_layout_tag(
+            tags, shard_replication_desc.layout_tag(object_group_id)
+        )
         for kv_rank in _lookup_kv_ranks(
             ipc_key,
             shard_replication_desc.tp_replicas(object_group_id),
@@ -1027,7 +1058,7 @@ def ipc_key_to_grouped_object_keys(
                             object_group_id=object_group_id,
                             cache_salt=ipc_key.cache_salt,
                             extra_attributes=extra_attributes,
-                            tags=tags,
+                            tags=group_tags,
                         )
                         for chunk_hash in chunk_hashes
                     ],

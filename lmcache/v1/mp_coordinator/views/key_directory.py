@@ -25,7 +25,11 @@ import numpy as np
 # First Party
 from lmcache.v1.common.identity import identity_tags_match
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey, Tier
+from lmcache.v1.distributed.api import (
+    STORED_LAYOUT_TAG,
+    ObjectKey,
+    Tier,
+)
 from lmcache.v1.mp_coordinator.api import (
     UNKNOWN_TOKEN_OFFSET,
     BlendMatch,
@@ -52,6 +56,15 @@ if TYPE_CHECKING:
 from lmcache.v1.mp_coordinator.utils.encoding import decode_key, encode_key
 
 logger = init_logger(__name__)
+
+#: Token-resolved keys cannot know the layout tag, so matching ignores it.
+_LAYOUT_TAG = frozenset({STORED_LAYOUT_TAG})
+
+
+def _query_tags(tags: Mapping[str, str]) -> dict[str, str]:
+    """``tags`` without the layout tag, so it is ignored on both sides."""
+    return {k: v for k, v in tags.items() if k != STORED_LAYOUT_TAG}
+
 
 # Token ids are held as ``uint32``: a few hundred bytes per chunk instead
 # of the ~10 KB a ``tuple[int, ...]`` of boxed ints costs, and content
@@ -412,7 +425,9 @@ class KeyDirectory(View):
             for stored_key in chunk_binding.keys
             if ObjectKey.WorldSizeFromKVRank(stored_key.identity.kv_rank) == world_size
             and identity_tags_match(
-                stored_key.identity.tags, identity.tags, optional_tags=optional_tags
+                stored_key.identity.tags,
+                _query_tags(identity.tags),
+                optional_tags=optional_tags | _LAYOUT_TAG,
             )
             and replace(
                 stored_key.identity,
@@ -424,25 +439,63 @@ class KeyDirectory(View):
         ]
 
     def _get_stored_keys_in_other_groups(self, key: ObjectKey) -> list[ObjectKey]:
-        """Return the stored keys that differ from ``key`` only in object group.
+        """Return the stored keys that differ from ``key`` only in object group
+        and layout tag.
 
         Call under the directory lock.
         """
         chunk_binding = self._token_bindings.get(key.chunk_hash)
         if chunk_binding is None:
             return []
+        identity = key.identity
         return [
             stored_key
             for stored_key in chunk_binding.keys
             if stored_key.object_group_id != key.object_group_id
-            and replace(
-                stored_key,
-                identity=replace(
-                    stored_key.identity, object_group_id=key.object_group_id
-                ),
+            and identity_tags_match(
+                stored_key.identity.tags,
+                _query_tags(identity.tags),
+                optional_tags=_LAYOUT_TAG,
             )
-            == key
+            and replace(
+                stored_key.identity,
+                object_group_id=identity.object_group_id,
+                tags=identity.tags,
+            )
+            == identity
         ]
+
+    def with_stored_layouts(self, keys: list[ObjectKey]) -> list[ObjectKey]:
+        """Map each unstored key to its stored copies that differ only in the
+        layout tag; stored keys, and keys with no such copy, stay as they are.
+
+        Args:
+            keys: Keys resolved from tokens.
+
+        Returns:
+            The keys, with untagged ones replaced by their tagged stored copies.
+        """
+        with self._lock:
+            resolved: list[ObjectKey] = []
+            for key in keys:
+                binding = self._token_bindings.get(key.chunk_hash)
+                if binding is None or key in binding.keys:
+                    resolved.append(key)
+                    continue
+                resolved.extend(
+                    [
+                        k
+                        for k in binding.keys
+                        if identity_tags_match(
+                            k.identity.tags,
+                            _query_tags(key.identity.tags),
+                            optional_tags=_LAYOUT_TAG,
+                        )
+                        and replace(k.identity, tags=key.identity.tags) == key.identity
+                    ]
+                    or [key]
+                )
+            return resolved
 
     def get_token_ids(self, chunk_hashes: list[bytes]) -> list[tuple[int, ...]]:
         """Return the known token ids for each requested chunk hash.

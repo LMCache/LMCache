@@ -201,3 +201,21 @@ def test_vllm_tuple_equal_widths_stays_kv_pair():
     kv = [(_t(NB, BS, 1, HS), _t(NB, BS, 1, HS)) for _ in range(NL)]
     fmt, _ = detect_format(kv, EngineType.VLLM, {"kv_layout": "NHD"})
     assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
+
+
+@pytest.mark.parametrize("row", [132, 68, 584])
+@pytest.mark.parametrize("shape", [(4, 1, 16), (4, 16, 1)])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+def test_vllm_single_head_uint8_rows_are_blocked_scale(row, shape, layout):
+    """The DSA indexer (132, 68) and DeepSeek-V4 main KV (584) rows are
+    blocked-scale under either hint; the singleton head axis is squeezed."""
+    kv = [torch.zeros(*shape, row, dtype=torch.uint8) for _ in range(2)]
+    fmt, out = detect_format(kv, EngineType.VLLM, {"kv_layout": layout})
+    assert fmt == lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS
+    assert out[0].shape == (4, 16, row)
+
+
+def test_vllm_other_uint8_rows_are_not_blocked_scale():
+    kv = [torch.zeros(4, 1, 16, 576, dtype=torch.uint8) for _ in range(2)]
+    fmt, _ = detect_format(kv, EngineType.VLLM, {"kv_layout": "NHD"})
+    assert fmt != lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS

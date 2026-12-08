@@ -8,6 +8,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.kv_format.types import BLOCKED_SCALE_LAYOUT_TAG
 from lmcache.v1.common.kv_layer_groups import (
     KernelGroupIdentity,
     KernelGroupInfo,
@@ -894,6 +895,48 @@ def test_bundled_object_group_is_replicated_only_if_all_kernel_groups_are():
         _fold_shard_replication_desc(manager.object_groups, infos)
         == ShardReplicationDesc()
     )
+
+
+def _layout_group(fmt, row_bytes: int):
+    """A kernel group carrying only what the layout tag reads."""
+    # Standard
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        engine_kv_format=fmt,
+        shape_desc=SimpleNamespace(hs=row_bytes, element_size=1),
+    )
+
+
+def test_only_groups_with_changed_blocked_scale_rows_are_layout_tagged():
+    """584- and 68-byte blocked-scale rows get the tag; the 132-byte indexer row
+    and other formats do not."""
+    # Standard
+    from types import SimpleNamespace
+
+    bss = lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS
+    mla = lmcache_native.EngineKVFormat.NL_X_NB_BS_HS
+    manager = SimpleNamespace(
+        kernel_groups=[
+            _layout_group(mla, 1152),
+            _layout_group(bss, 584),
+            _layout_group(bss, 132),
+            _layout_group(bss, 68),
+        ],
+        object_groups=[
+            SimpleNamespace(kernel_group_indices=[0, 1]),
+            SimpleNamespace(kernel_group_indices=[0, 2]),
+            SimpleNamespace(kernel_group_indices=[3]),
+        ],
+    )
+
+    assert KVLayerGroupsManager.stored_layout_tags(manager) == (
+        BLOCKED_SCALE_LAYOUT_TAG,
+        "",
+        BLOCKED_SCALE_LAYOUT_TAG,
+    )
+    manager.object_groups = manager.object_groups[1:2]
+    assert KVLayerGroupsManager.stored_layout_tags(manager) == ()
 
 
 if __name__ == "__main__":

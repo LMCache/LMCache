@@ -914,3 +914,18 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
             ("m##query", [1, 36, 256, 4096]),
         ]
     ]
+
+
+def test_register_sets_the_layout_tags(monkeypatch) -> None:
+    """qstore stores through the same kernels, so it registers the same layout
+    tags as the LMCache-driven path."""
+    create = _stub_registration(monkeypatch)
+    manager = create.return_value.kv_layer_groups_manager
+    manager.stored_layout_tags.return_value = ("blocked_scale_v1",)
+    module = _module()
+
+    _register(module)
+
+    register = cast(MagicMock, module.context.layout_desc_registry.register)
+    desc = register.call_args.kwargs["shard_replication_desc"]
+    assert desc.layout_tag(0) == "blocked_scale_v1"

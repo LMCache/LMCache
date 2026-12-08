@@ -2861,3 +2861,51 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
+
+
+def test_engine_driven_registration_uses_the_workers_layout_tag(
+    stub_lmcache_native: Any,
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """The server takes each group's layout tag from the worker, which knows the
+    format it detected; a group without one (an older worker) stays untagged,
+    since that worker still stores the old layout."""
+    # First Party
+    from lmcache.v1.common.custom_types import (
+        GroupLayout,
+        RegisterEngineDrivenContextPayload,
+    )
+    from lmcache.v1.common.kv_format.types import BLOCKED_SCALE_LAYOUT_TAG
+
+    module, _, _, ctx = server_module_factory(chunk_size=16)
+
+    def group(stored_layout: str = "") -> "GroupLayout":
+        return GroupLayout(
+            num_layers=1,
+            hidden_dim_size=584,
+            dtype_str="uint8",
+            tokens_per_block=4,
+            num_physical_slots=16,
+            kv_size=1,
+            stored_layout=stored_layout,
+        )
+
+    module.register_kv_cache_engine_driven_context(
+        RegisterEngineDrivenContextPayload(
+            instance_id=1,
+            model_name="m",
+            world_size=1,
+            block_size=4,
+            num_layers=2,
+            hidden_dim_size=584,
+            dtype_str="uint8",
+            use_mla=True,
+            chunk_size=16,
+            num_physical_slots=16,
+            group_layouts=[group(BLOCKED_SCALE_LAYOUT_TAG), group()],
+        )
+    )
+
+    desc = ctx.layout_desc_registry.find_shard_replication_desc("m", 1)
+    assert desc.layout_tag(0) == BLOCKED_SCALE_LAYOUT_TAG
+    assert desc.layout_tag(1) == ""

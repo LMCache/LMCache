@@ -218,7 +218,10 @@ class LayoutDescRegistry:
             )
         geometry = _shard_geometry(shard_replication_desc)
         if not geometry:
-            shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+            # Nothing replicated; keep the layout tags.
+            shard_replication_desc = ShardReplicationDesc(
+                group_layout_tags=shard_replication_desc.group_layout_tags
+            )
 
         if group_layout_descs is None:
             group_layout_descs = {

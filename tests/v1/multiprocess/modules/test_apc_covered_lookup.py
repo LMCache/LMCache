@@ -87,6 +87,10 @@ def _ctx_with_hashes(n_chunks: int) -> MagicMock:
     ]
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    # A real descriptor: the key builder reads per-group strings from it.
+    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
+        DEFAULT_SHARD_REPLICATION_DESC
+    )
     return ctx
 
 
