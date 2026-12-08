@@ -473,24 +473,10 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             if body.token_ids
             else frozenset()
         )
-        keys, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        directory = ctx.views.get(KeyDirectory)
-        resolved = directory.get_stored_keys_of_chunks(
-            keys, optional_tags=optional_tags
+        resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
+        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
+            resolved, optional_tags=optional_tags
         )
-        if optional_tags and keys:
-            query_tags = keys[0].identity.tags
-            resolved = [
-                key
-                for key, placements in zip(
-                    resolved, directory.lookup(resolved), strict=True
-                )
-                if key.identity.tags == query_tags
-                or any(
-                    placement.instance_id == body.instance_id and not placement.shared
-                    for placement in placements
-                )
-            ]
 
         if not chunks:
             return DeleteResponse(

@@ -248,9 +248,8 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``GET`` | ``/cache/pins`` | Page through the pin table, filterable by ``cache_salt`` / ``model_name`` |
 | ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
 
-For token deletes, the directory matches variants by chunk hash and identity.
-The route limits extra matches to private placements on the target and passes
-the selected keys to the existing delete flow.
+For token deletes, the directory uses optional tags when expanding keys for
+the existing delete flow.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with

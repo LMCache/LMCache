@@ -797,18 +797,11 @@ def _keys_in_groups(ctx, tokens=TOKENS, salt="alice", groups=GROUPS):
     return [replace(key, object_group_id=g) for g in groups for key in keys]
 
 
-def _store(
-    ctx,
-    keys,
-    tier=Tier.L2,
-    first_seq=1,
-    *,
-    instance_id="mp-1",
-):
+def _store(ctx, keys, tier=Tier.L2, first_seq=1):
     for seq, key in enumerate(keys, start=first_seq):
         ctx.event_gate.ingest(
             CacheEventBatch(
-                instance_id=instance_id,
+                instance_id="mp-1",
                 incarnation=1,
                 seq=seq,
                 event_type=CacheEventType.STORE,
@@ -905,9 +898,9 @@ def _registered_delete_client(
 
 @pytest.mark.parametrize(
     ("override", "expected"),
-    [(None, {"base", "local"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
+    [(None, {"base", "variant"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
 )
-def test_token_delete_optional_tags_select_target_variants(
+def test_token_delete_optional_tag_overrides(
     override: list[str] | None, expected: set[str]
 ) -> None:
     deletes: list[dict[str, object]] = []
@@ -918,19 +911,11 @@ def test_token_delete_optional_tags_select_target_variants(
         tags = {"revision": "r1"}
         variants = {
             "base": _resolve_delete(ctx, tags=tags)[0],
-            "local": _resolve_delete(ctx, tags={**tags, "variant": "local"})[0],
+            "variant": _resolve_delete(ctx, tags={**tags, "variant": "a"})[0],
             "encoded": _resolve_delete(ctx, tags={**tags, "encoding": "packed"})[0],
         }
-        other_salt = _resolve_delete(
-            ctx, salt="bob", tags={**tags, "variant": "local"}
-        )[0]
+        other_salt = _resolve_delete(ctx, salt="bob", tags={**tags, "variant": "a"})[0]
         _store(ctx, [*variants.values(), other_salt])
-        client.post(
-            "/instances",
-            json={"instance_id": "mp-2", "ip": "127.0.0.2", "http_port": 8080},
-        ).raise_for_status()
-        remote = _resolve_delete(ctx, tags={**tags, "variant": "remote"})[0]
-        _store(ctx, [remote], instance_id="mp-2")
         body = _delete_body("mp-1", tier="l2", tags=tags)
         body["token_ids"] = TOKENS[:4]
         if override is not None:
