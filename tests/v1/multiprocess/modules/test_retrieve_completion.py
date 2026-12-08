@@ -358,3 +358,31 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     for report in reports:
         report(True)
     assert harness.order.count("finish_read_by_owner") == 1
+
+
+def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> None:
+    """A context reports late and its completion is still queuing work when
+    the entry closes: the cache context closes only after that work."""
+    late: list[Callable[[bool], None]] = []
+    harness.state.flush = late.append
+    harness.handed_off.append(_step())
+    response = harness.retrieve()
+    releasing, proceed = threading.Event(), threading.Event()
+
+    def slow_release(kind: str) -> None:
+        releasing.set()
+        assert proceed.wait(5)
+        harness.order.append(kind)
+
+    harness.state.release = slow_release
+    reporter = threading.Thread(target=late[0], args=(True,))
+    reporter.start()
+    assert releasing.wait(5)
+    closer = threading.Thread(target=harness.entry.close)
+    closer.start()
+    closer.join(0.2)
+    proceed.set()
+    reporter.join(5)
+    closer.join(5)
+    assert response.result(timeout=0) == (b"completion-handle", True)
+    assert harness.order[-4:] == [*_COMPLETION, "close"]

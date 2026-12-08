@@ -358,66 +358,73 @@ class _RetrieveCompletion:
         release the read locks, publish the end event and answer.
 
         The only place a retrieve is completed. Any thread may call it;
-        only the first call has an effect. It does not raise: an error
-        becomes the reply, and the read locks are released even if the
-        event cannot be recorded.
+        only the first call has an effect, and a later one returns once the
+        first has queued its work. It does not raise: an error becomes the
+        reply, and the read locks are released even if the event cannot be
+        recorded.
 
         Args:
             succeeded: Whether the blocks will hold the cached bytes.
         """
-        # Only the first call completes; the Deferred's callbacks then run
-        # outside the lock.
+        # The lock covers the work queued on the stream, so a second caller
+        # (close failing the retrieve) returns only once that work is queued.
+        # The reply is set after it, so the Deferred's callbacks run unlocked.
         with self._lock:
             if self._finished:
                 return
             self._finished = True
-        try:
-            with torch_dev.device(self.device), torch_dev.stream(self.stream):
-                failure: Exception | None = None
-                handle = b""
-                try:
-                    self.event_backend.record_event(self.event, self.stream)
-                    handle = self.event_backend.export_event(self.event, self.device)
-                except Exception as error:
-                    logger.exception("Cannot record the completion event")
-                    failure = error
-                if self.retained_keys:
-                    submit_callback_to_stream(
-                        self.cupy_stream, "finish_read_by_owner", self.read_completion
+            failure: Exception | None = None
+            handle = b""
+            num_tokens = 0
+            try:
+                with torch_dev.device(self.device), torch_dev.stream(self.stream):
+                    try:
+                        self.event_backend.record_event(self.event, self.stream)
+                        handle = self.event_backend.export_event(
+                            self.event, self.device
+                        )
+                    except Exception as error:
+                        logger.exception("Cannot record the completion event")
+                        failure = error
+                    if self.retained_keys:
+                        submit_callback_to_stream(
+                            self.cupy_stream,
+                            "finish_read_by_owner",
+                            self.read_completion,
+                        )
+                    complete = (
+                        failure is None
+                        and succeeded
+                        and len(self.prefetched_keys) == self.expected_num_keys
                     )
-                complete = (
-                    failure is None
-                    and succeeded
-                    and len(self.prefetched_keys) == self.expected_num_keys
-                )
-                num_tokens = self.full_num_tokens if complete else 0
-                self.event_bus.publish_on_stream(
-                    self.cupy_stream,
-                    Event(
-                        event_type=EventType.MP_RETRIEVE_END,
-                        session_id=self.session_id,
-                        metadata={
-                            **self.end_event_metadata,
-                            "retrieved_count": len(self.prefetched_keys),
-                            "total_bytes": self.total_bytes,
-                            "num_tokens": num_tokens,
-                        },
-                    ),
-                )
-            if failure is not None:
-                self.response.set_exception(failure)
-                return
-            if succeeded:
-                logger.info(
-                    "Retrieved %d tokens in %.3f seconds",
-                    num_tokens,
-                    time.perf_counter() - self.started_at,
-                )
-            self.response.set_result((handle, succeeded))
-        except Exception as error:
-            # Unanswered, the client's later requests would wait.
-            logger.exception("Cannot complete the retrieve")
-            self.response.set_exception(error)
+                    num_tokens = self.full_num_tokens if complete else 0
+                    self.event_bus.publish_on_stream(
+                        self.cupy_stream,
+                        Event(
+                            event_type=EventType.MP_RETRIEVE_END,
+                            session_id=self.session_id,
+                            metadata={
+                                **self.end_event_metadata,
+                                "retrieved_count": len(self.prefetched_keys),
+                                "total_bytes": self.total_bytes,
+                                "num_tokens": num_tokens,
+                            },
+                        ),
+                    )
+            except Exception as error:
+                # Unanswered, the client's later requests would wait.
+                logger.exception("Cannot complete the retrieve")
+                failure = error
+        if failure is not None:
+            self.response.set_exception(failure)
+            return
+        if succeeded:
+            logger.info(
+                "Retrieved %d tokens in %.3f seconds",
+                num_tokens,
+                time.perf_counter() - self.started_at,
+            )
+        self.response.set_result((handle, succeeded))
 
     @property
     def chunk_size(self) -> int:
