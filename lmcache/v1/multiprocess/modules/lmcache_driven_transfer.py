@@ -1209,6 +1209,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     @request_handler(
         HandlerType.BLOCKING,
         requires_client_affinity=True,
+        affinity_lane="retrieve",
     )
     @_lmcache_nvtx_annotate
     def retrieve(
@@ -1293,9 +1294,23 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
         )
 
+        use_retrieve_stream = (
+            getattr(cache_context, "has_separate_retrieve_stream", False) is True
+        )
+        retrieve_stream = (
+            cache_context.retrieve_stream
+            if use_retrieve_stream
+            else cache_context.stream
+        )
+        retrieve_cupy_stream = (
+            cache_context.retrieve_cupy_stream
+            if use_retrieve_stream
+            else cache_context.cupy_stream
+        )
+
         transfer_key = next_transfer_key(key.request_id)
         self._ctx.event_bus.publish_on_stream(
-            cache_context.cupy_stream,
+            retrieve_cupy_stream,
             Event(
                 event_type=EventType.MP_RETRIEVE_START,
                 session_id=key.request_id,
@@ -1320,7 +1335,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         with (
             torch_dev.device(cache_context.device),
-            torch_dev.stream(cache_context.stream),
+            torch_dev.stream(retrieve_stream),
         ):
             event = event_backend.create_event(cache_context.device)
 
@@ -1343,20 +1358,25 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     num_chunks,
                     blocks_per_chunk,
                 )
-                event_backend.record_event(event, cache_context.stream)
+                event_backend.record_event(event, retrieve_stream)
                 return event_backend.export_event(event, cache_context.device), False
 
             # Cut and stage all block_ids to GPU once before the transfer
-            block_ids_per_group_gpu = downsample_and_stage_block_ids(
-                cache_context, gpu_block_ids
-            )
+            if use_retrieve_stream:
+                block_ids_per_group_gpu = downsample_and_stage_block_ids(
+                    cache_context, gpu_block_ids, for_retrieve=True
+                )
+            else:
+                block_ids_per_group_gpu = downsample_and_stage_block_ids(
+                    cache_context, gpu_block_ids
+                )
             producer_event = event_backend.import_event(
                 event_ipc_handle, cache_context.device
             )
-            event_backend.wait_event(producer_event, cache_context.stream)
+            event_backend.wait_event(producer_event, retrieve_stream)
             import_token = cache_context.hold_imported_event(producer_event)
             submit_callback_to_stream(
-                cache_context.cupy_stream,
+                retrieve_cupy_stream,
                 "release_imported_event",
                 (instance_id, import_token),
             )
@@ -1457,10 +1477,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
-                event_backend.record_event(event, cache_context.stream)
+                event_backend.record_event(event, retrieve_stream)
                 if retained_keys:
                     submit_callback_to_stream(
-                        cache_context.cupy_stream,
+                        retrieve_cupy_stream,
                         "finish_read_by_owner",
                         read_completion,
                     )
@@ -1471,7 +1491,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     else 0
                 )
                 self._ctx.event_bus.publish_on_stream(
-                    cache_context.cupy_stream,
+                    retrieve_cupy_stream,
                     Event(
                         event_type=EventType.MP_RETRIEVE_END,
                         session_id=key.request_id,
@@ -1705,7 +1725,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             skip_first_n_tokens,
         )
         # Copied to the GPU only if an object takes the staged path.
-        fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
+        fitted_block_ids = DeferredBlockIds(
+            cache_context,
+            block_ids,
+            for_retrieve=True,
+        )
         found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
             obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )

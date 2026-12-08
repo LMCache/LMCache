@@ -90,6 +90,7 @@ class BaseCacheContext(ABC):
         self.num_layers_ = num_layers
         self.kv_layer_groups_manager_ = kv_layer_groups_manager
         self.block_ids_buffer_ = block_ids_buffer
+        self._retrieve_block_ids_buffer: torch.Tensor | None = None
         self.lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
         self._object_group_transfer = object_group_transfer
         # Imported worker events, held until the stream wait queued on each
@@ -204,6 +205,30 @@ class BaseCacheContext(ABC):
     # ------------------------------------------------------------------
     # Concrete -- shared implementations
     # ------------------------------------------------------------------
+
+    @property
+    def has_separate_retrieve_stream(self) -> bool:
+        """Whether :attr:`retrieve_stream` is a dedicated stream distinct from
+        :attr:`stream`."""
+        return False
+
+    @property
+    def retrieve_stream(self) -> Any:
+        """Returns the device stream for H2D retrieve transfers.
+
+        Defaults to :attr:`stream`. Backends that support full-duplex
+        D2H/H2D overlap override this to return a dedicated stream
+        independent of :attr:`stream`.
+        """
+        return self.stream
+
+    @property
+    def retrieve_cupy_stream(self) -> Any:
+        """Returns the cupy ExternalStream wrapping :attr:`retrieve_stream`.
+
+        Defaults to :attr:`cupy_stream`.
+        """
+        return self.cupy_stream
 
     def register_staging_buffer(  # noqa: B027 -- optional device capability
         self, registration: BufferRegistration
@@ -442,12 +467,30 @@ class BaseCacheContext(ABC):
         )
 
     def stage_block_ids(
-        self, block_ids_per_group: list[list[int]]
+        self,
+        block_ids_per_group: list[list[int]],
+        *,
+        for_retrieve: bool = False,
     ) -> list[torch.Tensor]:
-        """Stage per-group block IDs into the shared staging buffer.
+        """Stage per-group block IDs into the staging buffer.
 
-        Returns one non-overlapping view per LMCache group.
+        When ``for_retrieve`` is True on a backend whose
+        :attr:`retrieve_stream` is distinct from :attr:`stream`, stages into
+        a dedicated retrieve block-ID buffer (allocated lazily on first use)
+        so concurrent D2H store and H2D retrieve transfers never overwrite each
+        other's block IDs.
+
+        Args:
+            block_ids_per_group: Host block IDs per kernel group.
+            for_retrieve: Whether the staged IDs are for an H2D retrieve.
+
+        Returns:
+            One non-overlapping device tensor view per kernel group.
+
+        Raises:
+            ValueError: If the total block-ID count exceeds buffer capacity.
         """
+        buffer = self._block_ids_buffer_for(for_retrieve)
         offsets = [0]
         flat: array.array = array.array("q")
         for view_block_ids in block_ids_per_group:
@@ -455,18 +498,17 @@ class BaseCacheContext(ABC):
             offsets.append(len(flat))
 
         total = offsets[-1]
-        if total > self.block_ids_buffer_.shape[0]:
+        if total > buffer.shape[0]:
             raise ValueError(
                 "block ID total %d exceeds the pre-allocated buffer "
-                "size %d" % (total, self.block_ids_buffer_.shape[0])
+                "size %d" % (total, buffer.shape[0])
             )
         if total:
             cpu_tensor = torch.frombuffer(flat, dtype=torch.long)
-            self.block_ids_buffer_[:total].copy_(cpu_tensor, non_blocking=True)
+            buffer[:total].copy_(cpu_tensor, non_blocking=True)
 
         return [
-            self.block_ids_buffer_[offsets[i] : offsets[i + 1]]
-            for i in range(len(block_ids_per_group))
+            buffer[offsets[i] : offsets[i + 1]] for i in range(len(block_ids_per_group))
         ]
 
     def transfer_object_group(
@@ -585,6 +627,14 @@ class BaseCacheContext(ABC):
             "cache_size_per_token": self.cache_size_per_token(),
             "kernel_groups": group_reports,
         }
+
+    def _block_ids_buffer_for(self, for_retrieve: bool) -> torch.Tensor:
+        """Return the device block-ID buffer for store or retrieve."""
+        if not for_retrieve or not self.has_separate_retrieve_stream:
+            return self.block_ids_buffer_
+        if self._retrieve_block_ids_buffer is None:
+            self._retrieve_block_ids_buffer = torch.empty_like(self.block_ids_buffer_)
+        return self._retrieve_block_ids_buffer
 
 
 class DeviceStagingCacheContext(BaseCacheContext):

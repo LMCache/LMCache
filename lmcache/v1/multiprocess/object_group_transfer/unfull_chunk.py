@@ -109,7 +109,11 @@ class DeferredBlockIds:
     """
 
     def __init__(
-        self, cache_context: BaseCacheContext, block_ids_host: list[list[int]]
+        self,
+        cache_context: BaseCacheContext,
+        block_ids_host: list[list[int]],
+        *,
+        for_retrieve: bool = False,
     ) -> None:
         """
         Args:
@@ -118,9 +122,13 @@ class DeferredBlockIds:
             block_ids_host: The fitted block ids per kernel group (the lists
                 :func:`trim_unfull_chunk_block_ids` fitted in place). Not
                 copied: they must not change while the instance is in use.
+            for_retrieve: Whether the staged IDs are for an H2D retrieve; when
+                True on a dual-stream cache context, stages into the context's
+                dedicated retrieve block-ID buffer.
         """
         self._cache_context = cache_context
         self._block_ids_host = block_ids_host
+        self._for_retrieve = for_retrieve
         self._staged: list[torch.Tensor] | None = None
 
     @property
@@ -139,7 +147,16 @@ class DeferredBlockIds:
             :meth:`BaseCacheContext.stage_block_ids`).
         """
         if self._staged is None:
-            self._staged = self._cache_context.stage_block_ids(self._block_ids_host)
+            if (
+                self._for_retrieve
+                and getattr(self._cache_context, "has_separate_retrieve_stream", False)
+                is True
+            ):
+                self._staged = self._cache_context.stage_block_ids(
+                    self._block_ids_host, for_retrieve=True
+                )
+            else:
+                self._staged = self._cache_context.stage_block_ids(self._block_ids_host)
         return self._staged
 
 

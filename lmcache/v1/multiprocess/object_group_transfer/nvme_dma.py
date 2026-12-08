@@ -10,6 +10,7 @@ is Dongjoo Seo's (DongDongJu), from LMCache PR #5701.
 from collections import deque
 from collections.abc import Sequence
 from typing import Any, cast
+import threading
 
 # Third Party
 import torch
@@ -122,6 +123,9 @@ class NvmeDmaContext(DMAContext):
         self._slots: SlotStaging | None = None
         self._slot_streams: list[Any] = []
         self._aligned_slabs: list[GDSContext] = []
+        # Serialize concurrent D2H/H2D callers sharing this context's GDS slots.
+        self._io_lock = threading.Lock()
+        self._last_stream: Any = None
         # A slot stream could not be drained: its DMA may still use the slots.
         self._abandoned = False
         slabs = live_gds_contexts()
@@ -171,7 +175,9 @@ class NvmeDmaContext(DMAContext):
         slab = self._slab_for(transfer, steps, self._slots)
         if slab is None:
             return False
-        self._run_overlapped(slab, steps, transfer.direction, self._slots)
+        with self._io_lock:
+            self._run_overlapped(slab, steps, transfer.direction, self._slots)
+            self._last_stream = None
         return True
 
     def run_step(self, step: StepTransfer) -> None:
@@ -182,7 +188,12 @@ class NvmeDmaContext(DMAContext):
         """
         if self._abandoned:
             raise RuntimeError("The NVMe staging slots may still be in use")
-        super().run_step(step)
+        with self._io_lock:
+            caller_stream = self._caller_stream(step.direction)
+            if self._last_stream is not None and self._last_stream is not caller_stream:
+                caller_stream.wait_stream(self._last_stream)
+            super().run_step(step)
+            self._last_stream = caller_stream
 
     def close(self) -> None:
         """Release the slot streams, then the slots, unless a DMA may still
@@ -302,8 +313,11 @@ class NvmeDmaContext(DMAContext):
         is_h2d = direction == lmcache_native.TransferDirection.H2D
         slab_direction = SlabDirection.READ if is_h2d else SlabDirection.WRITE
         pending: deque[tuple[StepTransfer, int]] = deque()
+        caller_stream = self._caller_stream(direction)
         for stream in streams[: len(steps)]:
-            stream.wait_stream(self._cache_context.stream)
+            stream.wait_stream(caller_stream)
+            if self._last_stream is not None and self._last_stream is not caller_stream:
+                stream.wait_stream(self._last_stream)
         try:
             for index, step in enumerate(steps):
                 if len(pending) == len(streams):
@@ -348,6 +362,16 @@ class NvmeDmaContext(DMAContext):
             with torch_dev.stream(stream):
                 step.launch_kernels(_OneSlot(slots, slot), step.block_ids)
             platform_stream.synchronize_stream(device, stream)
+
+    def _caller_stream(self, direction: "lmcache_native.TransferDirection") -> Any:
+        """Return the context stream driving a transfer in *direction*."""
+        if (
+            direction == lmcache_native.TransferDirection.H2D
+            and getattr(self._cache_context, "has_separate_retrieve_stream", False)
+            is True
+        ):
+            return self._cache_context.retrieve_stream
+        return self._cache_context.stream
 
     def _drain(
         self, slab: GDSContext, pending: deque[tuple[StepTransfer, int]]

@@ -55,6 +55,8 @@ def batched_iteration_with_skip(
 def downsample_and_stage_block_ids(
     cache_context: BaseCacheContext,
     block_ids: list[list[int]],
+    *,
+    for_retrieve: bool = False,
 ) -> list[torch.Tensor]:
     """Cut the block id lists to skip the unneeded blocks in a chunk and
     stage it into GPU tensors for later use.
@@ -67,6 +69,9 @@ def downsample_and_stage_block_ids(
     Args:
         cache_context: The cache context containing the KV cache information.
         block_ids: The original block id lists, indexed by LMCache KV group index.
+        for_retrieve: Whether the staged IDs are for an H2D retrieve; when True
+            on a dual-stream cache context, stages into the context's dedicated
+            retrieve block-ID buffer.
 
     Returns:
         The cut block id lists, indexed by LMCache KV group index.
@@ -124,9 +129,15 @@ def downsample_and_stage_block_ids(
 
         block_ids[kernel_group_id] = new_block_ids
 
-    # Stage the cut block ids into GPU tensors
-    block_ids_gpu = cache_context.stage_block_ids(block_ids)
-    return block_ids_gpu
+    # Stage the cut block ids into GPU tensors. Only pass for_retrieve=True
+    # when the context actually owns a separate retrieve stream so single-stream
+    # contexts and test doubles keep the single-argument call shape.
+    if (
+        for_retrieve
+        and getattr(cache_context, "has_separate_retrieve_stream", False) is True
+    ):
+        return cache_context.stage_block_ids(block_ids, for_retrieve=True)
+    return cache_context.stage_block_ids(block_ids)
 
 
 def resolve_chunk_range(

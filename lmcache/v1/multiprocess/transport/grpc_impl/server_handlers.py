@@ -53,6 +53,7 @@ class GrpcRequestHandler:
     requires_client_affinity: bool
     request_decoder: RequestDecoder
     response_encoder: ResponseEncoder
+    affinity_lane: str | None = None
 
 
 def bind_module_handlers(
@@ -158,25 +159,40 @@ def build_service_handlers(
             ),
             request_decoder=method_codec.request_decoder,
             response_encoder=method_codec.response_encoder,
+            affinity_lane=(
+                bound_handler.options.affinity_lane
+                if bound_handler is not None
+                else None
+            ),
         )
     return service_handlers
 
 
 def client_affinity_key(
     context: grpc.ServicerContext | grpc.aio.ServicerContext,
+    lane: str | None = None,
 ) -> int:
     """Return the key that keeps one client's affinity handlers on one worker.
 
     Clients send a random ID in their metadata; callers without one fall back
-    to their peer address.
+    to their peer address. When *lane* is provided, the key is scoped to the
+    ``(client_id, lane)`` pair so independent lanes (such as store vs retrieve)
+    can run concurrently on separate workers while each lane stays FIFO.
 
     Args:
         context: The call's servicer context, sync or aio.
+        lane: Optional affinity sub-lane name.
 
     Returns:
-        A hash identifying the calling client.
+        A hash identifying the calling client (and optional lane).
     """
+    client_id: str | bytes | None = None
     for key, value in context.invocation_metadata() or ():
         if key == CLIENT_ID_METADATA_KEY:
-            return hash(value)
-    return hash(context.peer())
+            client_id = value
+            break
+    if client_id is None:
+        client_id = context.peer()
+    if lane is not None:
+        return hash((client_id, lane))
+    return hash(client_id)

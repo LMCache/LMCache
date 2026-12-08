@@ -115,7 +115,9 @@ class _GeneratedServicer:
             elif registered.handler_type is HandlerType.BLOCKING and (
                 registered.requires_client_affinity
             ):
-                affinity_key = client_affinity_key(context)
+                affinity_key = client_affinity_key(
+                    context, lane=registered.affinity_lane
+                )
                 with self._affinity_submit_lock:
                     future = self._affinity_pool.submit(
                         registered.handler,

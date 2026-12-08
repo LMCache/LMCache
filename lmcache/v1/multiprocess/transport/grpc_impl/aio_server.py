@@ -166,7 +166,9 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                 future = self._affinity_pool.submit(
                     handler,
                     *payloads,
-                    affinity_key=client_affinity_key(context),
+                    affinity_key=client_affinity_key(
+                        context, lane=registered.affinity_lane
+                    ),
                 )
                 result = await asyncio.wrap_future(future)
             else:

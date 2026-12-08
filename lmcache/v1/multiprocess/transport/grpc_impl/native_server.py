@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, cast
 import os
 import shutil
@@ -310,7 +311,9 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         if registered.handler_type is HandlerType.SERIALIZED:
             return self._serialized_pool.submit
         if registered.requires_client_affinity:
-            return self._submit_affinity
+            if registered.affinity_lane is None:
+                return self._submit_affinity
+            return partial(self._submit_affinity_lane, registered.affinity_lane)
         return self._normal_pool.submit
 
     def _submit_affinity(
@@ -323,6 +326,24 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
     ) -> Future[Any]:
         return self._affinity_pool.submit(
             fn, method, call_id, payload, client_key, affinity_key=hash(client_key)
+        )
+
+    def _submit_affinity_lane(
+        self,
+        lane: str,
+        fn: Callable[..., None],
+        method: _NativeMethod,
+        call_id: int,
+        payload: bytes,
+        client_key: bytes | str,
+    ) -> Future[Any]:
+        return self._affinity_pool.submit(
+            fn,
+            method,
+            call_id,
+            payload,
+            client_key,
+            affinity_key=hash((client_key, lane)),
         )
 
     def _dispatch_loop(self) -> None:

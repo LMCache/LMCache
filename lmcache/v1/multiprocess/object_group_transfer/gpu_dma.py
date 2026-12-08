@@ -15,6 +15,8 @@ from lmcache.v1.gpu_connector.gpu_ops import (
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
+    StagingBuffer,
+    StepTransfer,
     UnfullChunkBulkyTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
@@ -28,6 +30,8 @@ from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
 )
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.dma_resources import SlotStaging
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -60,7 +64,22 @@ class GpuDmaEngine:
 
 class GpuDmaContext(DMAContext):
     """Host memory is addressable, so a run or an unfull-chunk object can
-    skip the staged path."""
+    skip the staged path.
+
+    When the cache context exposes a dedicated ``retrieve_stream`` distinct from
+    its store ``stream``, staged H2D transfers lazily allocate their own
+    :class:`SlotStaging` so concurrent D2H stores and H2D retrieves never share
+    staging memory. Direct-copy H2D transfers bypass staging completely and
+    allocate no extra GPU memory.
+    """
+
+    def __init__(
+        self,
+        engine: "GpuDmaEngine",
+        cache_context: BaseCacheContext,
+    ) -> None:
+        super().__init__(engine, cache_context)
+        self._retrieve_staging: SlotStaging | None = None
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
         """Move the run by the direct copy if usable, else the native plan.
@@ -102,6 +121,7 @@ class GpuDmaContext(DMAContext):
                 transfer.direction,
                 transfer_key=transfer.transfer_key,
                 chunk_range=transfer.chunk_range,
+                staging=self._staging_for(transfer.direction),
             )
             return True
         return False
@@ -129,5 +149,36 @@ class GpuDmaContext(DMAContext):
             return run_unfull_chunk_direct_transfer(self._cache_context, transfer)
         return None
 
+    def run_step(self, step: StepTransfer) -> None:
+        """Run one staged step using direction-isolated staging slots."""
+        staging = self._staging_for(step.direction)
+        if step.direction == lmcache_native.TransferDirection.H2D:
+            self._engine.stage(
+                step.memory_objs, step.staging_regions(staging), step.direction
+            )
+            step.launch_kernels(staging, step.block_ids)
+        else:
+            step.launch_kernels(staging, step.block_ids)
+            self._engine.stage(
+                step.memory_objs, step.staging_regions(staging), step.direction
+            )
+
     def close(self) -> None:
-        """Nothing to release: it uses the cache context's stream and slots."""
+        """Release any lazily allocated retrieve staging slots."""
+        self._retrieve_staging = None
+
+    def _staging_for(
+        self, direction: "lmcache_native.TransferDirection"
+    ) -> StagingBuffer:
+        """Return staging slots isolated for H2D when dual-stream is active."""
+        if (
+            direction != lmcache_native.TransferDirection.H2D
+            or getattr(self._cache_context, "has_separate_retrieve_stream", False)
+            is not True
+        ):
+            return self._cache_context
+        if self._retrieve_staging is None:
+            self._retrieve_staging = self._cache_context.allocate_dma_staging(
+                self._cache_context.max_batch_size
+            )
+        return self._retrieve_staging
