@@ -132,8 +132,8 @@ jobs:
             token_drop:
               - 'lmcache/integration/vllm/experimental/token_drop_adapter.py'
               - 'lmcache/integration/vllm/experimental/token_drop_scheduler.py'
-              - 'tests/v1/test_token_drop_allocator_adapter.py'
-              - 'tests/v1/test_token_drop_prefix_caching_publication_guard.py'
+              - 'tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py'
+              - 'tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py'
               - '.github/workflows/test.yml'
 
   test:
@@ -254,7 +254,7 @@ jobs:
           assert vllm.__version__.split("+", 1)[0] == "0.25.1", vllm.__version__
           PY
 
-          pytest -q -rs --junitxml=token-drop-tests.xml tests/v1/test_token_drop_allocator_adapter.py tests/v1/test_token_drop_prefix_caching_publication_guard.py
+          pytest -q -rs --junitxml=token-drop-tests.xml tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py
 
           python - <<'PY'
           import xml.etree.ElementTree as ET

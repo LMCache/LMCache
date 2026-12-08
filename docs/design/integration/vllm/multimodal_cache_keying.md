@@ -119,8 +119,9 @@ need either substitution or an MM bypass guard):
 
 ## Verification
 
-- Unit: `tests/v1/test_mm_hash_utils.py` (properties +
-  16-bit collision regression), `tests/v1/test_mp_connector_mm_keys.py`.
+- Unit: `tests/integration/vllm/test_mm_hash_utils.py` (properties +
+  16-bit collision regression),
+  `tests/integration/vllm/test_mp_connector_mm_keys.py`.
 - Acceptance: `tests/e2e_mm/` (real-engine matrix: cross-image isolation,
   collision pressure, chunk-boundary phases, mixed traffic, multi-image,
   video modality, preemption recompute; T3 `mp_connector` scenario reruns
