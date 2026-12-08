@@ -19,6 +19,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
     StepTransfer,
+    UnfullChunkTransfer,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -43,9 +44,10 @@ class DMAContext(ABC):
     It stages in the cache context's slots. An engine that needs streams or
     slots of its own creates them in __init__ and releases them in close.
 
-    Every engine says how it moves a bulky transfer and what it releases.
-    run_step and flush default to on-stream: a step's kernels are queued
-    when run_step returns. An off-stream engine overrides both.
+    Every engine says how it moves a bulky transfer and what it releases;
+    it may also move an unfull-chunk object by a path of its own. run_step
+    and flush default to on-stream: a step's kernels are queued when
+    run_step returns. An off-stream engine overrides both.
     """
 
     def __init__(
@@ -72,6 +74,20 @@ class DMAContext(ABC):
         Returns:
             False if nothing was done: the run is then staged per batch.
         """
+
+    def maybe_execute_unfull_chunk_transfer(
+        self, transfer: UnfullChunkTransfer
+    ) -> int | None:
+        """Move an unfull-chunk object by a path of this engine's own.
+
+        Args:
+            transfer: The object and where its blocks sit in it.
+
+        Returns:
+            The bytes that crossed, or None if nothing was done: the object
+            is then staged as one step. The default does nothing.
+        """
+        return None
 
     def run_step(self, step: StepTransfer) -> None:
         """Run one step: stage then kernels on retrieve, the reverse on store.

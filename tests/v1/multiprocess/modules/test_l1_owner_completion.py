@@ -123,11 +123,13 @@ def test_store_owner_callback_round_trip(
         if failure == "copy" and len(copied) == 2:
             raise RuntimeError("device copy failed")
 
-    monkeypatch.setattr(
-        transfer,
-        "transfer_unfull_chunk",
-        lambda cc, ids, skips, leads, obj, group, buffer, direction: copy(None, [obj]),
-    )
+    def copy_unfull(
+        cc, ids, skips, leads, obj, group, buffer, direction, *, block_ids_host=()
+    ) -> int:
+        copy(None, [obj])
+        return obj.get_size()
+
+    monkeypatch.setattr(transfer, "transfer_unfull_chunk", copy_unfull)
     keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]
     ctx = SimpleNamespace(
         default_chunk_size=2,

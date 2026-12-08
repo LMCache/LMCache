@@ -15,8 +15,10 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     StagingBuffer,
     StepTransfer,
+    UnfullChunkTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    maybe_execute_unfull_chunk_transfer,
     run_step,
     select_engine,
 )
@@ -213,6 +215,44 @@ def get_unfull_chunk_staging_buffer(
     )
 
 
+def _unfull_chunk_regions(
+    cache_context: BaseCacheContext, object_group_id: int
+) -> tuple[list[tuple[int, int]], dict[int, tuple[int, int]]]:
+    """Return where an object group's unfull-chunk object holds each block run.
+
+    Args:
+        cache_context: The cache context containing the KV cache information.
+        object_group_id: Index of the object group.
+
+    Returns:
+        The (offset, bytes) of each kernel group's window region, in the
+        object group's kernel group order, and of each lead region, by
+        kernel group (see :func:`get_unfull_chunk_layout_desc`).
+    """
+    kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[
+        object_group_id
+    ].kernel_group_indices
+    layout = get_unfull_chunk_layout_desc(cache_context, object_group_id)
+    sizes = [
+        shape.numel() * dtype.itemsize
+        for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True)
+    ]
+    offsets = list(accumulate(sizes, initial=0))
+    num_regular = len(kernel_group_ids)
+    lead_group_ids = [
+        kernel_group_id
+        for kernel_group_id in kernel_group_ids
+        if has_unfull_chunk_lead_block(cache_context, kernel_group_id)
+    ]
+    regular_regions = [(offsets[i], sizes[i]) for i in range(num_regular)]
+    # Lead regions follow the regular ones, one per group that has one.
+    lead_regions = {
+        kernel_group_id: (offsets[num_regular + i], sizes[num_regular + i])
+        for i, kernel_group_id in enumerate(lead_group_ids)
+    }
+    return regular_regions, lead_regions
+
+
 def transfer_unfull_chunk(
     cache_context: BaseCacheContext,
     block_ids_gpu: list[torch.Tensor],
@@ -222,7 +262,9 @@ def transfer_unfull_chunk(
     object_group_id: int,
     object_buffer: torch.Tensor,
     direction: "lmcache_native.TransferDirection",
-) -> None:
+    *,
+    block_ids_host: Sequence[Sequence[int]] = (),
+) -> int:
     """Copy one object group's unfull-chunk object to or from the GPU.
 
     Args:
@@ -235,14 +277,43 @@ def transfer_unfull_chunk(
         object_buffer: The object's staging region, from
             :func:`get_unfull_chunk_staging_buffer`.
         direction: H2D (retrieve) or D2H (store).
+        block_ids_host: The fitted block ids as host lists, per kernel group
+            (the lists the same call fitted in place); empty forces the
+            staged path.
+
+    Returns:
+        The bytes that crossed between the object and the GPU: the copied
+        blocks when the engine moved the object by a path of its own, the
+        whole object when it was staged.
 
     Raises:
         NotImplementedError: If an object is owned by a peer.
 
     Notes:
-        Always staged, by the engine ``memory_obj`` selects.
+        The engine ``memory_obj`` selects may move it by a path of its own
+        (host memory: the direct copy a full chunk takes); otherwise it is
+        staged by that engine.
     """
     engine = select_engine(cache_context, memory_obj)
+    regular_regions, lead_regions = _unfull_chunk_regions(
+        cache_context, object_group_id
+    )
+    copied_bytes = maybe_execute_unfull_chunk_transfer(
+        engine,
+        cache_context,
+        UnfullChunkTransfer(
+            memory_obj,
+            object_group_id,
+            direction,
+            block_ids_host,
+            skip_blocks,
+            lead_blocks,
+            regular_regions,
+            lead_regions,
+        ),
+    )
+    if copied_bytes is not None:
+        return copied_bytes
 
     def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
         # The caller resolved the context's own region already.
@@ -274,6 +345,7 @@ def transfer_unfull_chunk(
             [memory_obj], block_ids_gpu, staging_regions, launch_kernels, direction
         ),
     )
+    return memory_obj.get_size()
 
 
 def _launch_unfull_chunk_kernels(
@@ -290,31 +362,15 @@ def _launch_unfull_chunk_kernels(
     kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[
         object_group_id
     ].kernel_group_indices
-    lead_group_ids = [
-        kernel_group_id
-        for kernel_group_id in kernel_group_ids
-        if has_unfull_chunk_lead_block(cache_context, kernel_group_id)
-    ]
-    if lead_group_ids:
-        layout = get_unfull_chunk_layout_desc(cache_context, object_group_id)
-        offsets = list(
-            accumulate(
-                (
-                    shape.numel() * dtype.itemsize
-                    for shape, dtype in zip(layout.shapes, layout.dtypes, strict=True)
-                ),
-                initial=0,
-            )
-        )
-        regular_ptrs = [
-            object_buffer.data_ptr() + offset
-            for offset in offsets[: len(kernel_group_ids)]
-        ]
+    regular_regions, lead_regions = _unfull_chunk_regions(
+        cache_context, object_group_id
+    )
+    if lead_regions:
+        base_ptr = object_buffer.data_ptr()
+        regular_ptrs = [base_ptr + offset for offset, _ in regular_regions]
         lead_ptrs = {
-            kernel_group_id: object_buffer.data_ptr() + offset
-            for kernel_group_id, offset in zip(
-                lead_group_ids, offsets[len(kernel_group_ids) : -1], strict=True
-            )
+            kernel_group_id: base_ptr + offset
+            for kernel_group_id, (offset, _) in lead_regions.items()
         }
     else:
         regular_ptrs = [

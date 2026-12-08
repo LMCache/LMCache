@@ -4,11 +4,13 @@
 A bulky transfer is a run of consecutive chunks of one engine, offered to
 the engine as a whole. If the engine does not take it, it is split into step
 transfers, one per batch: the objects to stage and the kernels of that batch.
+An unfull-chunk transfer is a request's trailing unfull chunk, one object,
+offered the same way; if the engine does not take it, it is one step.
 """
 
 # Standard
 from dataclasses import dataclass
-from typing import Callable, Protocol, Sequence
+from typing import Callable, Mapping, Protocol, Sequence
 
 # Third Party
 import torch
@@ -82,3 +84,31 @@ class BulkyTransfer:
     transfer_key: str
     block_ids_gpu: list[torch.Tensor]
     block_ids_host: Sequence[Sequence[int]]
+
+
+@dataclass(frozen=True)
+class UnfullChunkTransfer:
+    """One object group's unfull-chunk object, offered to its engine whole.
+
+    Attributes:
+        memory_obj: The unfull chunk's object for this object group.
+        object_group_id: Object group index.
+        direction: H2D (retrieve) or D2H (store).
+        block_ids_host: The fitted block ids per kernel group: the lead
+            block first when there is one, then the window's blocks.
+        skip_blocks: Leading window blocks not to copy, per kernel group.
+        lead_blocks: Lead blocks to copy (0 or 1), per kernel group.
+        regular_regions: (offset, bytes) in the object of each kernel
+            group's window region, in the object group's kernel group order.
+        lead_regions: (offset, bytes) of the lead region, by kernel group,
+            for the kernel groups whose objects have one.
+    """
+
+    memory_obj: MemoryObj
+    object_group_id: int
+    direction: "lmcache_native.TransferDirection"
+    block_ids_host: Sequence[Sequence[int]]
+    skip_blocks: Sequence[int]
+    lead_blocks: Sequence[int]
+    regular_regions: Sequence[tuple[int, int]]
+    lead_regions: Mapping[int, tuple[int, int]]

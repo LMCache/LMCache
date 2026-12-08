@@ -1058,7 +1058,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
 
                 if unfull_obj_keys:
-                    unfull_reserved = self._store_unfull_chunk_objects(
+                    (
+                        unfull_reserved,
+                        unfull_copied_bytes,
+                    ) = self._store_unfull_chunk_objects(
                         cache_context,
                         key,
                         unfull_obj_keys,
@@ -1067,9 +1070,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         chunk_size,
                     )
                     all_dict.update(unfull_reserved)
-                    total_bytes += sum(
-                        memory_obj.get_size() for memory_obj in unfull_reserved.values()
-                    )
+                    total_bytes += unfull_copied_bytes
 
                 store_succeeded = True
             except UnconfirmedDMAError:
@@ -1575,7 +1576,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         block_ids: list[list[int]],
         l1_owners: dict[ObjectKey, int],
         chunk_size: int,
-    ) -> dict[ObjectKey, MemoryObj]:
+    ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.
 
         Runs inside a store transaction, on its stream, after the producer
@@ -1596,13 +1597,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
-            The reserved objects, keyed by object key.
+            The reserved objects, keyed by object key, and the bytes copied
+            out of the GPU for them (see :func:`transfer_unfull_chunk`).
 
         Raises:
             ValueError: If a kernel group has no block for the unfull chunk.
         """
         if not self._ctx.stores_unfull_chunks:
-            return {}
+            return {}, 0
         manager = cache_context.kv_layer_groups_manager
         block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
             cache_context, block_ids, key.end % chunk_size
@@ -1615,7 +1617,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             self._ctx.null_block_id,
         )
         if any(null_mask[0] for null_mask in null_groups):
-            return {}
+            return {}, 0
         object_buffers: list[torch.Tensor] = []
         for obj_group_id in range(len(obj_keys)):
             object_buffer = get_unfull_chunk_staging_buffer(cache_context, obj_group_id)
@@ -1626,12 +1628,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "buffer; not storing it",
                     key.request_id,
                 )
-                return {}
+                return {}, 0
             object_buffers.append(object_buffer)
         is_temporary = bool(
             (key.request_configs or {}).get("lmcache.temporary_unfull_chunk", False)
         )
         reserved: dict[ObjectKey, MemoryObj] = {}
+        copied_bytes = 0
         for obj_group_id, (obj_key, object_buffer) in enumerate(
             zip(obj_keys, object_buffers, strict=True)
         ):
@@ -1646,7 +1649,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # Unreserved: already resident or out of memory.
             if memory_obj is None:
                 continue
-            transfer_unfull_chunk(
+            copied_bytes += transfer_unfull_chunk(
                 cache_context,
                 block_ids_gpu,
                 skip_blocks,
@@ -1655,8 +1658,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 obj_group_id,
                 object_buffer,
                 lmcache_native.TransferDirection.D2H,
+                block_ids_host=block_ids,
             )
-        return reserved
+        return reserved, copied_bytes
 
     def _retrieve_unfull_chunk_objects(
         self,
@@ -1685,7 +1689,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
-            The bytes copied.
+            The bytes copied into the GPU (see :func:`transfer_unfull_chunk`).
 
         Raises:
             ValueError: If an object is missing or does not fit the staging
@@ -1710,10 +1714,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             raise ValueError(
                 f"unfull chunk of request {key.request_id} not found during retrieve"
             )
+        copied_bytes = 0
         for obj_group_id, memory_obj, object_buffer in zip(
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
-            transfer_unfull_chunk(
+            copied_bytes += transfer_unfull_chunk(
                 cache_context,
                 block_ids_gpu,
                 skip_blocks,
@@ -1722,5 +1727,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 obj_group_id,
                 object_buffer,
                 lmcache_native.TransferDirection.H2D,
+                block_ids_host=block_ids,
             )
-        return sum(memory_obj.get_size() for memory_obj in memory_objs)
+        return copied_bytes

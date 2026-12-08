@@ -124,7 +124,7 @@ Server:
 | `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
 | `group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
-| `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_and_stage_unfull_chunk_block_ids`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`. The CUDA copy kernel is **unchanged**. |
+| `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_and_stage_unfull_chunk_block_ids`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`; in `direct_copy`, `run_unfull_chunk_direct_transfer`, offered through `DMAContext.maybe_execute_unfull_chunk_transfer`. The CUDA copy kernel and the direct-copy executor are **unchanged**. |
 | `MP_LOOKUP_PREFETCH_END` event | New fields `unfull_chunk_boundary`, `unfull_chunk_probes` (tail lengths checked). |
 
 vLLM integration:
@@ -377,9 +377,24 @@ full attention, keep = 16, 3 real blocks:
 ```
 
 Store and load pad the same way, so block `i` lands in the same slot both
-times. Tails always use the staging copy path (`transfer_unfull_chunk`), never
-the direct-copy path, which assumes full chunks. An object group whose tail
-blocks are all null stores nothing.
+times. An object group whose tail blocks are all null stores nothing.
+
+`transfer_unfull_chunk` offers each object to the DMA context of the engine
+the object selects, as the full-chunk dispatch offers a run
+(`lmcache_driven_transfer_copy_paths.md`):
+
+| Object | Path |
+|---|---|
+| Host memory, batch memcpy available, every kernel group of the object group on a layout the copy engine supports | `direct`: `GpuDmaContext` hands the fitted host block ids to `run_unfull_chunk_direct_transfer`, one `execute_direct_copy_transfer` call per object: one group entry per kernel group at its region's offset, the padding and engine-held blocks as `skip_prefix_n_blocks`. Only the real blocks cross; the padding slots and an unused lead region are neither read nor written. |
+| Anything else (storage-backed object, ineligible layout, no batch memcpy) | staged: the whole object through the staging buffer, then the block kernels. |
+
+Both paths put block `i` at the same bytes of the object, so a tail stored
+by one is loaded by the other. On a direct store the bytes the copy skips
+keep whatever L1 memory held; nothing reads them, since a load copies the
+same blocks and a staged load's kernels skip them. `transfer_unfull_chunk`
+returns the bytes that crossed between L1 and the GPU, which the handlers
+report in the transfer's `total_bytes`: the copied blocks on the direct
+path, the object's size on the staged path.
 
 #### Window lead block
 
@@ -408,7 +423,8 @@ multiple of `T`.)
   unchanged. The server registers these layouts next to the full-chunk ones
   for the lookup's L1 prefetch.
 - Copy: the regular copy runs as before; the lead block is one more launch of
-  the same kernel with one block. The object is larger than one
+  the same kernel with one block (on the direct path, one more group entry of
+  one block at the lead region's offset). The object is larger than one
   (batch, object-group) slot of the staging buffer, so it stages at the
   start of that buffer (`get_unfull_chunk_staging_buffer`, through
   `BaseCacheContext.get_temp_staging_buffer`), spanning the following slots.
