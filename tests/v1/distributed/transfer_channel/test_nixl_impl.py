@@ -54,6 +54,12 @@ def _next_url() -> str:
     return f"127.0.0.1:{next(_port_counter)}"
 
 
+def _peer_pattern() -> torch.Tensor:
+    """The peer's initial bytes; a period of 251 makes every aligned block
+    distinct, so a read from the wrong offset cannot match."""
+    return (torch.arange(_BUF_SIZE) % 251).to(torch.uint8)
+
+
 def _make_context_pair():
     """Create two contexts backed by two distinct CPU buffers.
 
@@ -61,7 +67,7 @@ def _make_context_pair():
     ``buf_a`` starts zeroed. Returns ``(ctx_a, buf_a, ctx_b, buf_b)``.
     """
     buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
-    buf_b = torch.arange(0, 256, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
+    buf_b = _peer_pattern()
     desc_a = L1MemoryDesc(ptr=buf_a.data_ptr(), size=buf_a.numel(), align_bytes=_ALIGN)
     desc_b = L1MemoryDesc(ptr=buf_b.data_ptr(), size=buf_b.numel(), align_bytes=_ALIGN)
 
@@ -177,25 +183,26 @@ def test_read_many_objects_lands_each_at_its_offset(shared_contexts):
     ctx_a, buf_a, ctx_b, buf_b = shared_contexts
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
 
-    # Scatter remote [0, 1024) in four 256-byte objects, reversed, into local
-    # [2048, 3072).
-    remote = ctx_b.get_transfer_channel_address([(i * 256, 256) for i in range(4)])
-    local = ctx_a.get_transfer_channel_address(
-        [(2048 + (3 - i) * 256, 256) for i in range(4)]
-    )
+    # Scatter four unaligned objects of different sizes from remote [0, 1000)
+    # into local [2048, 3048) in reverse order.
+    sizes = [100, 300, 256, 344]
+    starts = [sum(sizes[:i]) for i in range(4)]
+    dsts = [2048 + sum(sizes[i + 1 :]) for i in range(4)]
+    remote = ctx_b.get_transfer_channel_address(list(zip(starts, sizes, strict=True)))
+    local = ctx_a.get_transfer_channel_address(list(zip(dsts, sizes, strict=True)))
+    buf_a[2048:3048].zero_()
     task_id = client.submit_read(local, remote)
 
     result = _wait_finished(client, task_id)
     assert result.succeeded_mask == [True] * 4
-    for i in range(4):
-        dst = 2048 + (3 - i) * 256
-        assert torch.equal(buf_a[dst : dst + 256], buf_b[i * 256 : (i + 1) * 256])
+    for src, dst, size in zip(starts, dsts, sizes, strict=True):
+        assert torch.equal(buf_a[dst : dst + size], buf_b[src : src + size])
 
 
 def test_peers_with_different_alignments_can_read():
     """The reader and the peer may register L1 with different alignments."""
     buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
-    buf_b = torch.arange(0, 256, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
+    buf_b = _peer_pattern()
     url_a, url_b = _next_url(), _next_url()
     ctx_a = NixlTransferChannelContext(
         L1MemoryDesc(ptr=buf_a.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
@@ -282,7 +289,7 @@ def test_write_copies_local_data_into_remote_buffer(fresh_contexts):
     assert result.succeeded_mask == [True] * len(remote)
     assert torch.all(buf_b[:512] == 0xAB)
     # Bytes outside the written region keep the peer's pattern.
-    assert torch.equal(buf_b[512:768], torch.arange(0, 256, dtype=torch.uint8))
+    assert torch.equal(buf_b[512:768], _peer_pattern()[512:768])
 
 
 def test_write_into_offset_region(fresh_contexts):
@@ -298,7 +305,7 @@ def test_write_into_offset_region(fresh_contexts):
     result = _wait_finished(client, task_id)
     assert result.is_finished() is True
     assert torch.all(buf_b[1024:1280] == 0x5C)
-    assert torch.equal(buf_b[1280:1536], torch.arange(0, 256, dtype=torch.uint8))
+    assert torch.equal(buf_b[1280:1536], _peer_pattern()[1280:1536])
 
 
 def test_write_then_read_back_round_trips(fresh_contexts):
