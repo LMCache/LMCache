@@ -17,6 +17,14 @@ them with Nixl as a single prepped descriptor list. The **dynamic** adapter
 opens/registers files per operation, enabling persist/recover of cached KV
 metadata across restarts and avoiding OS open-file-descriptor limits.
 
+Both adapters register the whole L1 pool with Nixl once. With HF3FS, their
+configs set `mem_config` to `dram` and reject `dram_zc` through
+`nixl_backend_params` (in `nixl_native_l2_adapter.py`): HF3FS zero-copy
+registration maps a new shared-memory file over the pool, while the GPU (on
+x86 servers with PCIe GPUs, and for `cudaHostAlloc` L1) and any other process
+mapping the pool keep the old pages. The `nixl_native` design doc explains the
+failure in detail.
+
 ---
 
 ## Static Adapter: `NixlStoreL2Adapter`
