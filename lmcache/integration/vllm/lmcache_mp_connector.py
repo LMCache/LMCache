@@ -606,7 +606,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
-    - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
+    - lmcache.mp.mq_timeout: timeout (seconds) for blocking server requests.
     - lmcache.mp.chunk_size: optional client-side minimum chunk size.
     - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
@@ -1991,6 +1991,26 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return False
 
         return self._lazy_offload_manager.has_inflight_store_work()
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Request vLLM's bounded sliding-window replay.
+
+        Args:
+            kv_transfer_config: The active connector configuration.
+
+        Returns:
+            Whether the user opted in via ``lmcache.mp.rebuild_sliding_window``.
+            vLLM decides whether replay is supported by the model and runtime.
+        """
+        return bool(
+            resolve_extra_config_value(
+                kv_transfer_config.kv_connector_extra_config,
+                ExtraConfigDefault.rebuild_sliding_window,
+            )
+        )
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:

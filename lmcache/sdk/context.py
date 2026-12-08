@@ -153,7 +153,7 @@ class LMCacheSDKContext:
             http_url: HTTP endpoint URL for fetching information.
             model_name: Model name used by the running LMCache server instance.
             kind: The type of cache.
-            timeout: Timeout in seconds for blocking MQ calls. Defaults to 60.
+            timeout: Timeout in seconds for blocking server calls. Defaults to 60.
 
         Returns:
             LMCacheSDKContext instance.
@@ -455,7 +455,7 @@ class LMCacheSDKContext:
 
     @property
     def mq_timeout(self) -> float:
-        """Return the message queue timeout of the context."""
+        """Return the blocking request timeout of the context."""
         return self._mq_timeout
 
     @property

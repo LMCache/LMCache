@@ -373,6 +373,10 @@ class L2AdapterConfigBase(ABC):
         """
         ...
 
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether this configuration requires L1 to have one memory region."""
+        return False
+
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
         """
         Return the L1 memory tags this adapter can use for its buffers.
@@ -447,8 +451,8 @@ def add_l2_adapters_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         type=str,
         metavar="JSON",
         help='Adapter spec as JSON with a "type" field and adapter-specific configs'
-        ', e.g. \'{"type":"fs","base_path":"/data"}\'.'
-        "Repeat for multiple adapters."
+        ', e.g. \'{"type":"fs","base_path":"/data"}\'. '
+        "Repeat for multiple adapters. "
         "Supported adapters are: ["
         + ", ".join(sorted(get_registered_l2_adapter_types()))
         + "].",
