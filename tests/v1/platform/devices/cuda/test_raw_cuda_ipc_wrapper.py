@@ -28,7 +28,7 @@ class TestRawCudaIPCWrapperType:
 
     def test_kvcache_typing_unchanged(self) -> None:
         """``KVCache = list[DeviceIPCWrapper]`` should accept concrete wrappers,
-        which msgspec ext-code reuse over ZMQ relies on.
+        which the shared gRPC wrapper codec relies on.
         """
         # First Party
         from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, KVCache

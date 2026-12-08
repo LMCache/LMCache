@@ -82,7 +82,7 @@ timeout, the launcher terminates that owned process and raises `ConnectionError`
 If the server is already healthy, worker 0 does not start another process.
 
 The started process runs `lmcache.v1.multiprocess.http_server`, which only the
-full `lmcache` distribution ships. When no server is healthy and that package
+full `lmcache` distribution ships. When no server is healthy and that module
 cannot be found, as with only `lmcache-client` installed, worker 0 raises
 `RuntimeError` before spawning, naming the full distribution. A healthy server
 is still reused in that environment.

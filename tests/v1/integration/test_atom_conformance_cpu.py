@@ -30,7 +30,6 @@ import uuid
 # Third Party
 import pytest
 import torch
-import zmq
 
 # First Party
 from lmcache.integration.atom.hasher import TokenChainHasher
@@ -259,9 +258,7 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
         _fake_atom_request(tokens), chunk_tokens=_CHUNK_TOKENS
     )
     with _Server() as server:
-        context = zmq.Context()
-        context.setsockopt(zmq.LINGER, 0)
-        client = RequestClientFactory.create(server.rpc_url, context=context)
+        client = RequestClientFactory.create(server.rpc_url)
         kv_caches = {
             "latent": torch.randn((16, _CHUNK_TOKENS, 16), dtype=torch.float16)
         }
@@ -364,4 +361,3 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
             finally:
                 transfer.close()
                 client.close()
-                context.term()
