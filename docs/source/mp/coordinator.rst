@@ -1619,8 +1619,7 @@ A listed tag matches any stored value when omitted from the query's ``tags``.
 Token requests can replace the default with ``optional_tags``. Send ``[]`` for
 exact matching. Use tag names without ``lmcache.tag.``. The ``keys`` form rejects
 ``optional_tags``.
-Extra variants require an indexed placement on the target or in a shared pool
-it declares.
+Extra variants require an indexed private placement on the target server.
 
 **Response** (``200 OK``):
 

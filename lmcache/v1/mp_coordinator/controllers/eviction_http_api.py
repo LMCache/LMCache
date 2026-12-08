@@ -53,7 +53,6 @@ from lmcache.v1.mp_coordinator.schemas import (
 from lmcache.v1.mp_coordinator.utils.http import instance_url
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
-from lmcache.v1.mp_coordinator.views.server_config import ServerConfigRegistry
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     hash_token_ids,
@@ -481,11 +480,6 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         )
         if optional_tags and keys:
             query_tags = keys[0].identity.tags
-            shared_pools = {
-                (module.tier, module.backend)
-                for module in ctx.views.get(ServerConfigRegistry).get(body.instance_id)
-                if module.shared
-            }
             resolved = [
                 key
                 for key, placements in zip(
@@ -493,9 +487,8 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 )
                 if key.identity.tags == query_tags
                 or any(
-                    p.instance_id == body.instance_id
-                    or (p.shared and (p.tier, p.backend) in shared_pools)
-                    for p in placements
+                    placement.instance_id == body.instance_id and not placement.shared
+                    for placement in placements
                 )
             ]
 

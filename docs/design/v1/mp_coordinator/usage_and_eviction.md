@@ -249,8 +249,8 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
 
 For token deletes, the directory matches variants by chunk hash and identity.
-The route limits extra matches to placements on the target or in its declared
-shared pools and passes the selected keys to the existing delete flow.
+The route limits extra matches to private placements on the target and passes
+the selected keys to the existing delete flow.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with

@@ -905,9 +905,9 @@ def _registered_delete_client(
 
 @pytest.mark.parametrize(
     ("override", "expected"),
-    [(None, {"base", "variant"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
+    [(None, {"base", "local"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
 )
-def test_token_delete_optional_tag_overrides(
+def test_token_delete_optional_tags_select_target_variants(
     override: list[str] | None, expected: set[str]
 ) -> None:
     deletes: list[dict[str, object]] = []
@@ -918,10 +918,12 @@ def test_token_delete_optional_tag_overrides(
         tags = {"revision": "r1"}
         variants = {
             "base": _resolve_delete(ctx, tags=tags)[0],
-            "variant": _resolve_delete(ctx, tags={**tags, "variant": "a"})[0],
+            "local": _resolve_delete(ctx, tags={**tags, "variant": "local"})[0],
             "encoded": _resolve_delete(ctx, tags={**tags, "encoding": "packed"})[0],
         }
-        other_salt = _resolve_delete(ctx, salt="bob", tags={**tags, "variant": "a"})[0]
+        other_salt = _resolve_delete(
+            ctx, salt="bob", tags={**tags, "variant": "local"}
+        )[0]
         _store(ctx, [*variants.values(), other_salt])
         client.post(
             "/instances",
