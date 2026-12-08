@@ -445,8 +445,9 @@ multiple of `T`.)
   `LMCacheDrivenTransfer` and the lookup only mark keys and keep no state.
 - With it the server has two L1s, so the multi-L1 behaviour applies: reads
   are routed by the L1 owners the lookup recorded, and `report_status` lists
-  the L1s by tag. P2P needs exactly one local DRAM L1, so it does not start
-  with an unfull-chunk L1. The SHM transfer pool still uses the first L1.
+  the L1s by tag. The SHM transfer pool still uses the first L1. P2P is not
+  supported with an unfull-chunk L1: it needs exactly one local DRAM L1 and
+  refuses to start with two (see Limits).
 - Its store controller never queues a marked key, so tails never reach L2
   under any store policy, and its own eviction frees them, so tails also
   work under `skip_l1` and `noop` eviction, neither of which would free a
@@ -488,6 +489,9 @@ multiple of `T`.)
   are not read by the tail lookup; only L2 eviction, where configured,
   removes them. Looking tails up in L2, and P2P lookup of tails for
   LMCache-native PD, are follow-ups.
+- P2P does not start on a server with an unfull-chunk L1, so tails and P2P
+  cannot be used together yet. Letting P2P use the first local DRAM L1 is a
+  follow-up.
 - A tail reserves the lead blocks of its narrow-window groups even when the
   engine already holds them and they are not written; not reserving them
   would let the same unfull-chunk L1 hold more tails. A follow-up.
