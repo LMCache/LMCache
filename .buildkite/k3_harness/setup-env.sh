@@ -268,6 +268,8 @@ echo "--- :python: Installing LMCache from source"
 # (nightly, nightly-cu13) that crash the newer vcs_versioning backend.
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE:-0.0.0+ci}"
 uv pip freeze | sort > /tmp/env-before-lmcache.txt
+. tools/ensure_rust.sh
+uv pip install -c requirements/build.txt setuptools-rust
 uv pip install -e . --no-build-isolation
 
 # Editable installs do not run setuptools' build_py hook. Install the pinned
