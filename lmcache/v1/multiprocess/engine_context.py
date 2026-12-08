@@ -13,7 +13,6 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
-    L1_ONLY_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
@@ -674,9 +673,8 @@ class MPCacheServerContext:
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
             key is tagged with the registration's effective full chunk size
-            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2, and
-            ``UNFULL_CHUNK_ATTRIBUTE`` so the write policy places it in the
-            unfull-chunk L1.
+            and marked ``UNFULL_CHUNK_ATTRIBUTE``: the write policy places it in
+            the unfull-chunk L1, and it is never stored to L2.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -702,10 +700,8 @@ class MPCacheServerContext:
                 chunk_size,
             )
         ]
-        # Lookups read tails from L1 only, so an L2 copy is never read
-        # (#6747). Each key owns its extra_attributes copy.
+        # Each key owns its extra_attributes copy.
         for unfull_key in unfull_keys:
-            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
             unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
         return unfull_keys
 

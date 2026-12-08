@@ -478,21 +478,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        GDS slab file when ``--gds-l1-path`` is set (see *GDS L1 Tier* below).
    * - ``--unfull-chunk-l1-size-gb``
      - ``0``
-     - Size in GB of a separate DRAM L1 that holds only unfull chunks (the
-       trailing partial chunks that ``lmcache.mp.save_unfull_chunk`` stores).
-       It is in addition to ``--l1-size-gb``: the server's host memory for KV
-       is the sum of the two, so on a host with a fixed budget lower
-       ``--l1-size-gb`` by this amount. ``0`` (the default) stores no unfull
-       chunks. The pool evicts the oldest stored tails first (a read does not
-       refresh a tail, because the request reading one usually replaces it
-       with a newer one), starting at 95% full; its lock TTLs, alignment and
-       initial lazy size follow the main L1. It never writes to L2 and works
-       under every store and eviction policy. It counts as a second L1: the
-       engine-driven SHM transfer pool is off with it, and P2P, which needs
-       exactly one DRAM L1, is not supported with it yet. Size it for the tails
-       of the sessions whose next round should still hit: a tail store that
-       finds the pool full is skipped, and the lookup then stops at the last
-       full chunk.
+     - Size in GB of a separate host DRAM pool that stores unfull chunks
+       (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
+       stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
+       no pool, and the server stores no unfull chunks.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.

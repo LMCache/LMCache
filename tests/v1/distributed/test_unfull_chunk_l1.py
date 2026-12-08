@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the unfull-chunk L1: the FIFO eviction policy, its configuration
-and how keys marked L1-only reach it through the write policy."""
+and how unfull-chunk keys reach it through the write policy."""
 
 # Standard
 from dataclasses import replace
@@ -12,10 +12,10 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import (
-    L1_ONLY_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
+    is_l1_only,
     is_unfull_chunk,
 )
 from lmcache.v1.distributed.config import (
@@ -44,12 +44,9 @@ L1_ARGS = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([16, 1, 8])], dtypes=[torch.uint8])
 
 
-def _key(i: int, tail: bool = False, l1_only: bool = False) -> ObjectKey:
-    """A key; ``tail`` gives it both marks an unfull chunk's key carries,
-    ``l1_only`` only the mark that keeps it out of L2."""
+def _key(i: int, tail: bool = False) -> ObjectKey:
+    """A key; ``tail`` marks it as the key of an unfull chunk."""
     key = ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0)
-    if tail or l1_only:
-        key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
     if tail:
         key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
     return key
@@ -161,10 +158,16 @@ def test_negative_unfull_chunk_l1_size_is_rejected():
 
 
 def test_configured_l1_cannot_take_the_unfull_chunk_l1_tag():
-    config = _config(unfull_chunk_l1_size_in_bytes=0)
-    config.l1_manager_config.tag = UNFULL_CHUNK_L1_TAG
     with pytest.raises(ValueError, match="reserved"):
-        config.__post_init__()
+        StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=16 * MiB, use_lazy=False
+                ),
+                tag=UNFULL_CHUNK_L1_TAG,
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+        )
 
 
 def test_reinitializing_the_config_keeps_one_unfull_chunk_l1():
@@ -198,18 +201,8 @@ def test_unfull_chunk_l1_config_is_appended_as_a_fifo_dram_pool():
 def test_unfull_chunk_mark_does_not_change_identity():
     plain, marked = _key(1), _key(1, tail=True)
     assert not is_unfull_chunk(plain) and is_unfull_chunk(marked)
+    assert not is_l1_only(plain) and is_l1_only(marked)
     assert plain == marked
-
-
-def test_l1_only_without_the_unfull_chunk_mark_stays_in_the_first_l1(
-    manager: StorageManager,
-):
-    """Only the unfull-chunk mark selects the unfull-chunk L1."""
-    key = _key(0, l1_only=True)
-    peer, _ = _l1s(manager)
-    reserved = manager.reserve_write([key], LAYOUT)
-    assert l1_owners_of(reserved) == {key: peer.l1_manager_id}
-    manager.finish_write([key], l1_owners_of(reserved))
 
 
 def test_unfull_chunk_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_first(
@@ -232,13 +225,16 @@ def test_unfull_chunk_l1_is_reported_under_its_tag(manager: StorageManager):
     assert status["l1_managers"][UNFULL_CHUNK_L1_TAG]["is_healthy"]
 
 
-def test_without_an_unfull_chunk_l1_a_marked_key_is_rejected():
-    """Callers store tails only when the server has an unfull-chunk L1."""
+def test_without_an_unfull_chunk_l1_unfull_chunk_keys_go_to_the_first_l1():
     manager = StorageManager(_config(unfull_chunk_l1_size_in_bytes=0))
     try:
-        assert len(manager.l1_managers()) == 1
-        with pytest.raises(ValueError, match="unfull-chunk L1"):
-            manager.reserve_write([_key(0), _key(1, tail=True)], LAYOUT)
+        (l1_manager,) = manager.l1_managers()
+        keys = [_key(0), _key(1, tail=True)]
+        reserved = manager.reserve_write(keys, LAYOUT)
+        owners = l1_owners_of(reserved)
+        assert owners == {k: l1_manager.l1_manager_id for k in keys}
+        manager.finish_write(keys, owners)
+        assert _resident(l1_manager, keys) == [True, True]
     finally:
         manager.close()
 

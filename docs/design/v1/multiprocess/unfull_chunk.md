@@ -116,14 +116,14 @@ Server:
 
 | Interface | Change |
 |---|---|
-| `MPCacheServerContext` | New `resolve_unfull_chunk_obj_keys(key, object_group_ids)`: the tail's object key per group with two marks in `extra_attributes`: `L1_ONLY_ATTRIBUTE` (`"_lmcache_internal.l1_only"`), so the store controller never sends it to L2, and `UNFULL_CHUNK_ATTRIBUTE` (`"_lmcache_internal.unfull_chunk"`), so the write policy places it in the unfull-chunk L1. The marks are not part of the key's identity. `resolve_obj_keys` is unchanged (it floors `end`). |
-| `api` | New `UNFULL_CHUNK_ATTRIBUTE` and `is_unfull_chunk(key)`. It is independent of `L1_ONLY_ATTRIBUTE`: an L1-only key without it stays in the first L1. |
+| `MPCacheServerContext` | New `resolve_unfull_chunk_obj_keys(key, object_group_ids)`: the tail's object key per group, with `extra_attributes[UNFULL_CHUNK_ATTRIBUTE]` (`"_lmcache_internal.unfull_chunk"`) set to `True`: the write policy places it in the unfull-chunk L1, and the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` is unchanged (it floors `end`). |
+| `api` | New `UNFULL_CHUNK_ATTRIBUTE` and `is_unfull_chunk(key)`; it replaces `L1_ONLY_ATTRIBUTE`. `is_l1_only(key)` keeps its meaning (the object must never be stored to L2) and is true for unfull-chunk keys. |
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |
 | `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. It creates the unfull-chunk L1 (see [Where tails live](#where-tails-live)) after the configured L1s, through the same path. |
-| `DefaultWritePolicy` | Places unfull-chunk keys (`is_unfull_chunk`) in the L1 tagged `_unfull_chunks` and the rest in the first L1, as before. An unfull-chunk key without that L1 raises `ValueError`; callers store tails only when `stores_unfull_chunks` is `True`. |
-| `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
+| `DefaultWritePolicy` | Places unfull-chunk keys (`is_unfull_chunk`) in the L1 tagged `_unfull_chunks` and the rest in the first L1, as before. Without that L1 it logs a warning and places unfull-chunk keys in the first L1; callers store tails only when `stores_unfull_chunks` is `True`, so this does not happen in serving. |
+| `StoreController` | Never queues a key for which `is_l1_only` is true, so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
 | `config` | New `--unfull-chunk-l1-size-gb` (default `0`) and `StorageManagerConfig.unfull_chunk_l1_size_in_bytes`: above 0, initialization appends the unfull-chunk L1's configuration (reserved tag `_unfull_chunks`) to `l1_manager_configs`. |
 | `eviction_policy` | New `FIFOEvictionPolicy`: LRU bookkeeping that ignores touches. Used by the unfull-chunk L1 only; not a `--eviction-policy` choice. |
 | `MPCacheServerContext` | New `stores_unfull_chunks`: `True` when the server has an unfull-chunk L1. Without one `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
@@ -451,9 +451,8 @@ multiple of `T`.)
   which does not use it). P2P is not supported with an unfull-chunk L1: it
   needs exactly one local DRAM L1 and refuses to start with two (see
   Limits).
-- Tails also carry `L1_ONLY_ATTRIBUTE`, and its store controller never
-  queues such a key, so tails never reach L2
-  under any store policy, and its own eviction frees them, so tails also
+- Tail keys are L1-only (`is_l1_only`), and its store controller never
+  queues such a key, so tails never reach L2 under any store policy, and its own eviction frees them, so tails also
   work under `skip_l1` and `noop` eviction, neither of which would free a
   tail from the main L1.
 - Eviction is fixed: FIFO, from 95% full, 5% of the pool at a time. A read

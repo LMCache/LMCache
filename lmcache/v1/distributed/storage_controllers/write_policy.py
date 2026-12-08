@@ -11,9 +11,12 @@ batch, before any allocation.
 from abc import ABC, abstractmethod
 
 # First Party
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_unfull_chunk
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+
+logger = init_logger(__name__)
 
 
 class WritePolicy(ABC):
@@ -112,10 +115,8 @@ class DefaultWritePolicy(WritePolicy):
         """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
         first L1.
 
-        Raises:
-            ValueError: A key is an unfull-chunk key and no L1 has the
-                unfull-chunk L1 tag. Callers store unfull chunks only when
-                the server has that L1.
+        Without an unfull-chunk L1, unfull-chunk keys also go to the first L1,
+        with a warning.
         """
         unfull = [key for key in keys if is_unfull_chunk(key)]
         if not unfull:
@@ -124,7 +125,11 @@ class DefaultWritePolicy(WritePolicy):
             (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
         )
         if unfull_l1 is None:
-            raise ValueError("Unfull-chunk keys need an unfull-chunk L1")
+            logger.warning(
+                "No unfull-chunk L1: placing %d unfull-chunk keys in the first L1",
+                len(unfull),
+            )
+            return {l1_managers[0].l1_manager_id: list(keys)}
         targets = {unfull_l1.l1_manager_id: unfull}
         rest = [key for key in keys if not is_unfull_chunk(key)]
         if rest:

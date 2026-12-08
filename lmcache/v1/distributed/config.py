@@ -556,8 +556,7 @@ class EvictionConfig:
     """
 
     eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
-    """ The eviction policy to use. ``FIFO`` is internal: the unfull-chunk L1
-    uses it, and no command-line flag accepts it. """
+    """ The eviction policy to use. """
 
     trigger_watermark: float = field(default=0.8)
     """ The memory usage watermark to trigger eviction (0.0 to 1.0). """
@@ -863,7 +862,7 @@ class StorageManagerConfig:
 
     unfull_chunk_l1_size_in_bytes: int = 0
     """Size of the unfull-chunk L1, a DRAM pool of its own for the objects of
-    unfull chunks (keys marked with ``UNFULL_CHUNK_ATTRIBUTE``). Above 0,
+    unfull chunks (keys for which ``is_unfull_chunk`` is true). Above 0,
     initialization appends its configuration, tagged ``UNFULL_CHUNK_L1_TAG``,
     to ``l1_manager_configs``; the default write policy places the marked
     keys there. 0 creates none, and the server then stores no unfull
@@ -1066,11 +1065,10 @@ def add_storage_manager_args(
         "--unfull-chunk-l1-size-gb",
         type=float,
         default=0.0,
-        help="Size in GB of a DRAM pool of its own for unfull chunks (the "
-        "partial last chunk of a prompt that LMCache MP stores when the "
-        "connector sets lmcache.mp.save_unfull_chunk), in addition to L1. "
-        "When it is full the oldest unfull chunks are evicted. 0 (default) "
-        "stores no unfull chunks.",
+        help="Size in GB of a separate host DRAM pool that stores unfull "
+        "chunks (the partial last chunk of a prompt, stored when the "
+        "connector sets lmcache.mp.save_unfull_chunk), in addition to "
+        "--l1-size-gb. 0 (default) stores no unfull chunks.",
     )
     memory_group.add_argument(
         "--l1-use-lazy",

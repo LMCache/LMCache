@@ -26,11 +26,12 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     CHUNK_SIZE_TAG,
     DEFAULT_SHARD_REPLICATION_DESC,
-    L1_ONLY_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ipc_key_to_object_keys,
+    is_l1_only,
+    is_unfull_chunk,
 )
 from lmcache.v1.distributed.config import (
     UNFULL_CHUNK_L1_TAG,
@@ -167,10 +168,7 @@ def _resolving_context() -> MPCacheServerContext:
         mock.patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
         mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
     ):
-        ctx = MPCacheServerContext(
-            mock.MagicMock(unfull_chunk_l1_size_in_bytes=UNFULL_CHUNK_L1_SIZE),
-            chunk_size=CHUNK_SIZE,
-        )
+        ctx = MPCacheServerContext(mock.MagicMock(), chunk_size=CHUNK_SIZE)
     ctx.layout_desc_registry.register(
         MODEL,
         1,
@@ -243,9 +241,8 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
     unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
     assert full_keys == [_chunk_keys(hasher, tokens, 2)]
     assert unfull_keys == _unfull_keys(hasher, tokens, len(tokens))
-    for mark in (L1_ONLY_ATTRIBUTE, UNFULL_CHUNK_ATTRIBUTE):
-        assert all(k.extra_attributes[mark] is True for k in unfull_keys)
-        assert not any(mark in k.extra_attributes for k in full_keys[0])
+    assert all(is_unfull_chunk(k) and is_l1_only(k) for k in unfull_keys)
+    assert not any(is_unfull_chunk(k) or is_l1_only(k) for k in full_keys[0])
 
 
 def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[bool]:
@@ -266,7 +263,7 @@ def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
     key = _store_key(list(range(2 * CHUNK_SIZE + 5)))
     full_keys = ctx.resolve_obj_keys(key, [0])[0]
     unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
-    assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys)
+    assert not any(is_l1_only(k) for k in full_keys)
     manager = StorageManager(
         StorageManagerConfig(
             l1_manager_config=L1ManagerConfig(
@@ -1003,8 +1000,8 @@ def _unfull_keys(
         DEFAULT_SHARD_REPLICATION_DESC,
         chunk_size=CHUNK_SIZE,
     )[0]
+    # Marked as the server marks the tails it stores.
     for key in keys:
-        key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
         key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
     return keys
 
