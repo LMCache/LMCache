@@ -1620,8 +1620,7 @@ Token requests can replace the default with ``optional_tags``. Send ``[]`` for
 exact matching. Use tag names without ``lmcache.tag.``. The ``keys`` form rejects
 ``optional_tags``.
 Extra variants require an indexed placement on the target or in a shared pool
-it declares. Requests for ``all`` use L2 placements to select extra variants.
-Use ``l1`` to select variants stored only in L1.
+it declares.
 
 **Response** (``200 OK``):
 

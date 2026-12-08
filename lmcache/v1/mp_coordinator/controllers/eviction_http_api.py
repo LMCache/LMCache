@@ -481,12 +481,10 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         )
         if optional_tags and keys:
             query_tags = keys[0].identity.tags
-            # ALL can clear L2 pins, so it also requires an L2 placement.
-            scope = Tier.L1 if body.tier == Tier.L1 else Tier.L2
-            shared_backends = {
-                module.backend
+            shared_pools = {
+                (module.tier, module.backend)
                 for module in ctx.views.get(ServerConfigRegistry).get(body.instance_id)
-                if module.tier == scope and module.shared
+                if module.shared
             }
             resolved = [
                 key
@@ -495,11 +493,8 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 )
                 if key.identity.tags == query_tags
                 or any(
-                    p.tier == scope
-                    and (
-                        p.instance_id == body.instance_id
-                        or (p.shared and p.backend in shared_backends)
-                    )
+                    p.instance_id == body.instance_id
+                    or (p.shared and (p.tier, p.backend) in shared_pools)
                     for p in placements
                 )
             ]

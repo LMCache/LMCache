@@ -250,8 +250,7 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 
 For token deletes, the directory matches variants by chunk hash and identity.
 The route limits extra matches to placements on the target or in its declared
-shared pools. Both ``l2`` and ``all`` use L2 evidence before passing these keys
-to the existing delete flow, which can clear L2 pins on a forced delete.
+shared pools and passes the selected keys to the existing delete flow.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with
