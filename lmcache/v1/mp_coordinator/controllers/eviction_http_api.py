@@ -86,29 +86,29 @@ async def _optional_tag_delete_targets(
     directory: KeyDirectory,
     candidates: list[ObjectKey],
 ) -> tuple[dict[ObjectKey, Tier], str | None]:
-    """Resolve the storage tiers reachable for the extra tag variants.
+    """Scope extra tag variants to the target's local L1 or primary L2.
 
     Args:
-        request: The coordinator request providing HTTP and view access.
-        target: The only server that will receive the delete.
-        tier: The requested storage tier or both tiers.
-        directory: The directory holding the candidate placements.
-        candidates: Matching keys that exact tag matching did not select.
+        request: The coordinator HTTP request.
+        target: The server that will receive the delete.
+        tier: The requested tier or both tiers.
+        directory: Source of candidate placements.
+        candidates: Matching keys with extra tags.
 
     Returns:
-        Each reachable key's delete tier and the selected L2 adapter name.
+        The delete tiers by key and the L2 adapter to select, if needed.
 
     Raises:
-        HTTPException: 502 if the target's adapter inventory cannot be read.
+        HTTPException: The target's adapter inventory could not be read.
     """
-    placements_by_key = list(zip(candidates, directory.lookup(candidates), strict=True))
+    placements = directory.lookup(candidates)
     primary_backend: str | None = None
     shared_primary = False
     if tier != Tier.L1 and any(
         placement.tier == Tier.L2
         and (placement.shared or placement.instance_id == target.instance_id)
-        for _, placements in placements_by_key
-        for placement in placements
+        for group in placements
+        for placement in group
     ):
         client = get_outbound_client(request)
         try:
@@ -136,10 +136,10 @@ async def _optional_tag_delete_targets(
         )
 
     targets: dict[ObjectKey, Tier] = {}
-    for key, placements in placements_by_key:
+    for key, group in zip(candidates, placements, strict=True):
         in_l1 = tier != Tier.L2 and any(
             placement.tier == Tier.L1 and placement.instance_id == target.instance_id
-            for placement in placements
+            for placement in group
         )
         in_l2 = tier != Tier.L1 and any(
             placement.tier == Tier.L2
@@ -148,18 +148,15 @@ async def _optional_tag_delete_targets(
                 placement.instance_id == target.instance_id
                 or (placement.shared and shared_primary)
             )
-            for placement in placements
+            for placement in group
         )
-        if in_l1 and in_l2:
-            targets[key] = Tier.ALL
-        elif in_l1:
-            targets[key] = Tier.L1
+        if in_l1:
+            targets[key] = Tier.ALL if in_l2 else Tier.L1
         elif in_l2:
             targets[key] = Tier.L2
-    adapter = (
-        primary_backend if any(tier != Tier.L1 for tier in targets.values()) else None
-    )
-    return targets, adapter
+    if all(scope == Tier.L1 for scope in targets.values()):
+        primary_backend = None
+    return targets, primary_backend
 
 
 def _save_or_undo(
@@ -524,31 +521,18 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
     @router.post("/cache/delete")
     async def request_delete(body: DeleteRequest, request: Request) -> DeleteResponse:
-        """Delete keys, or a token sequence's keys, on one MP server, per
-        ``body.tier``.
-
-        ``body.tier`` is ``l1``, ``l2`` or ``all``. When the delete touches L2,
-        keys pinned in this controller's table are held back unless
-        ``body.force`` is set; a forced delete removes them and drops their
-        pins. Only token-addressed deletes may ignore configured tags when
-        omitted. Served by the controller that holds the pins, so a
-        replacement eviction controller serves its own.
+        """Delete object keys or token-addressed copies on one server.
 
         Args:
-            body: Target instance, ``keys`` or model/world_size, token_ids,
-                cache_salt and optional tag override, plus tier and force.
+            body: Target instance, storage tiers, and keys or a token query.
+            request: Coordinator request context.
 
         Returns:
-            ``DeleteResponse`` with ``requested`` distinct chunks,
-            ``affected`` keys removed, and ``skipped`` keys refused (L1 locks
-            reported by the node, plus L2 pins held back here).
+            Counts of requested chunks, affected keys and skipped keys.
 
         Raises:
-            HTTPException: 400 if the token cap is exceeded or a key field is
-                invalid. 404 if ``instance_id`` is not registered. 422 if the
-                optional tag override has an invalid name. 502 if the
-                target server is unreachable or rejects a batch. Earlier
-                batches stay deleted, and the detail says how many.
+            HTTPException: Invalid query, unknown target, delete failure, or
+                failure to persist pin changes.
         """
         ctx = get_context(request)
         target = ctx.views.get(InstanceRegistry).get(body.instance_id)
@@ -576,25 +560,25 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             )
 
         directory = ctx.views.get(KeyDirectory)
-        exact = directory.get_stored_keys_of_chunks(query_keys)
-        delete_targets = dict.fromkeys(exact, body.tier)
+        matching = directory.get_stored_keys_of_chunks(
+            query_keys, optional_tags=optional_tags
+        )
+        delete_targets: dict[ObjectKey, Tier] = {}
+        variants: list[ObjectKey] = []
+        # Token resolution uses the same tag map for every query key.
+        query_tags = query_keys[0].identity.tags
+        for key in matching:
+            if optional_tags and key.identity.tags != query_tags:
+                variants.append(key)
+            else:
+                delete_targets[key] = body.tier
         primary_backend = None
-        if optional_tags:
-            variants = [
-                key
-                for key in directory.get_stored_keys_of_chunks(
-                    query_keys, optional_tags=optional_tags
-                )
-                if key not in delete_targets
-            ]
+        if variants:
             variant_targets, primary_backend = await _optional_tag_delete_targets(
                 request, target, body.tier, directory, variants
             )
             delete_targets.update(variant_targets)
 
-        # When the delete touches L2, hold back L2-pinned keys (non-force). They
-        # are dropped from the delete set entirely, so a pinned key is retained
-        # in both tiers; ``force`` deletes them and clears the pins.
         touches_l2 = body.tier in (Tier.L2, Tier.ALL)
         resolved = list(delete_targets)
         if touches_l2 and not body.force:
@@ -611,42 +595,38 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         keys_by_tier: dict[Tier, list[ObjectKey]] = {}
         for key in delete_keys:
             keys_by_tier.setdefault(delete_targets[key], []).append(key)
-        # Keep a variant found only in L1 out of the L2 delete batches.
-        for tier, keys in keys_by_tier.items():
-            for start in range(0, len(keys), MAX_DELETE_BATCH):
-                payload: dict[str, object] = {
-                    "keys": [
-                        asdict(k.to_encoded_object_key())
-                        for k in keys[start : start + MAX_DELETE_BATCH]
-                    ],
-                    "tier": tier.value,
-                    "force": body.force,
-                }
-                if tier != Tier.L1 and primary_backend is not None:
-                    payload["adapter"] = primary_backend
-                try:
-                    # httpx ``.delete`` can't take ``json=``; use ``request(...)``.
-                    resp = await client.request("DELETE", url, json=payload)
-                    resp.raise_for_status()
-                    result = resp.json()
-                except httpx.HTTPError as exc:
-                    raise HTTPException(
-                        status_code=502,
-                        detail=(
-                            f"delete to {body.instance_id!r} failed after "
-                            f"{node_deleted} keys were deleted: {exc}"
-                        ),
-                    ) from None
+        batches = (
+            (tier, keys[start : start + MAX_DELETE_BATCH])
+            for tier, keys in keys_by_tier.items()
+            for start in range(0, len(keys), MAX_DELETE_BATCH)
+        )
+        for tier, batch in batches:
+            payload: dict[str, object] = {
+                "keys": [asdict(key.to_encoded_object_key()) for key in batch],
+                "tier": tier.value,
+                "force": body.force,
+            }
+            if tier != Tier.L1 and primary_backend is not None:
+                payload["adapter"] = primary_backend
+            error: str | None
+            try:
+                resp = await client.request("DELETE", url, json=payload)
+                resp.raise_for_status()
+                result = resp.json()
+            except httpx.HTTPError as exc:
+                error = str(exc)
+            else:
                 node_deleted += result.get("deleted", 0)
                 node_skipped += result.get("skipped", 0)
-                if result.get("ok") is False:
-                    raise HTTPException(
-                        status_code=502,
-                        detail=(
-                            f"delete to {body.instance_id!r} failed after "
-                            f"{node_deleted} keys were deleted: {result.get('error')}"
-                        ),
-                    )
+                error = str(result.get("error")) if result.get("ok") is False else None
+            if error is not None:
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"delete to {body.instance_id!r} failed after "
+                        f"{node_deleted} keys were deleted: {error}"
+                    ),
+                )
 
         if touches_l2 and body.force:
             before = controller.capture()

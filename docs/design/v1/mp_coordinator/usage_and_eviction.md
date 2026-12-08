@@ -248,18 +248,10 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``GET`` | ``/cache/pins`` | Page through the pin table, filterable by ``cache_salt`` / ``model_name`` |
 | ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
 
-The eviction controller reads ``token_delete_optional_tags`` from
-``extra_config`` at startup as the default for token-addressed deletes.
-A request can replace it through ``optional_tags``, including an empty list
-for exact matching. The directory uses the effective set with the shared
-identity-tag predicate to match candidates from its chunk-hash index. It
-still checks the model, cache salt and world size. Additional tag variants
-must have an indexed placement in the requested tiers reachable by the
-target MP server. For L2, the coordinator checks the primary adapter and
-uses the target's declared shared backend to identify the shared pool.
-Forced deletes release pins on additional variants with a reachable L2
-placement. Requests with explicit keys require exact tags and reject
-``optional_tags``.
+For token deletes, the controller resolves the optional tags and the directory
+matches variants by chunk hash and identity. The route checks their placements
+against the target's L1 and primary L2 adapter, using the target's declared
+backend to identify a shared pool. Only dispatched L2 variants can lose pins.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with

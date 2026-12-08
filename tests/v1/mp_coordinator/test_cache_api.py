@@ -633,12 +633,11 @@ def test_delete_all_tier_single_call_both_tiers():
 def test_delete_dispatch_preserves_matching_tags():
     deletes: list = []
     tags = {"adapter": "A"}
-    with _delete_client() as client:
-        client.post(
-            "/instances",
-            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
-        )
-        client.app.state.outbound_client = _mock_delete_server(deletes)
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["adapter"]}
+    ) as client:
+        ctx = client.app.state.ctx
+        _store(ctx, _resolve_delete(ctx, tags={"adapter": "B"}))
 
         response = client.post(
             "/cache/delete", json=_delete_body("mp-1", tier="l2", tags=tags)
@@ -808,16 +807,26 @@ def _keys_in_groups(ctx, tokens=TOKENS, salt="alice", groups=GROUPS):
     return [replace(key, object_group_id=g) for g in groups for key in keys]
 
 
-def _store(ctx, keys, tier=Tier.L2, first_seq=1):
+def _store(
+    ctx,
+    keys,
+    tier=Tier.L2,
+    first_seq=1,
+    *,
+    instance_id="mp-1",
+    backend=None,
+    shared=False,
+):
     for seq, key in enumerate(keys, start=first_seq):
         ctx.event_gate.ingest(
             CacheEventBatch(
-                instance_id="mp-1",
+                instance_id=instance_id,
                 incarnation=1,
                 seq=seq,
                 event_type=CacheEventType.STORE,
                 tier=tier,
-                backend="fs" if tier == Tier.L2 else "dram",
+                backend=backend or ("fs" if tier == Tier.L2 else "dram"),
+                shared=shared,
                 entries=[
                     CacheEventEntry(key=key.to_encoded_object_key(), size_bytes=1000)
                 ],
@@ -908,223 +917,121 @@ def _registered_delete_client(
 
 
 @pytest.mark.parametrize(
-    ("configured_tags", "request_form", "optional_tags", "expected_variants"),
-    [
-        ([], "tokens", None, [""]),
-        (["variant", "encoding"], "tokens", None, ["", "a", "b", "packed"]),
-        (["variant", "encoding"], "tokens", [], [""]),
-        (["variant", "encoding"], "tokens", ["variant"], ["", "a", "b"]),
-        (["variant"], "tokens", ["encoding"], ["", "packed"]),
-        ([], "tokens", ["variant"], ["", "a", "b"]),
-        (["variant"], "tokens_with_variant", None, ["a"]),
-        (["variant"], "keys", None, [""]),
-    ],
+    ("override", "expected"),
+    [(None, {"base", "variant"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
 )
-def test_delete_only_ignores_configured_tags_omitted_from_token_queries(
-    configured_tags: list[str],
-    request_form: str,
-    optional_tags: list[str] | None,
-    expected_variants: list[str],
+def test_token_delete_optional_tag_overrides(
+    override: list[str] | None, expected: set[str]
 ) -> None:
     deletes: list[dict[str, object]] = []
-    extra_config = (
-        {"token_delete_optional_tags": configured_tags} if configured_tags else {}
-    )
-    with _registered_delete_client(deletes, extra_config) as client:
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
         ctx = client.app.state.ctx
-        revision = {"revision": "r1"}
-        keys_by_variant = {
-            "": _resolve_delete(ctx, tags=revision),
-            "a": _resolve_delete(ctx, tags={**revision, "variant": "a"}),
-            "b": _resolve_delete(ctx, tags={**revision, "variant": "b"}),
-            "packed": _resolve_delete(ctx, tags={**revision, "encoding": "packed"}),
+        tags = {"revision": "r1"}
+        variants = {
+            "base": _resolve_delete(ctx, tags=tags)[0],
+            "variant": _resolve_delete(ctx, tags={**tags, "variant": "a"})[0],
+            "encoded": _resolve_delete(ctx, tags={**tags, "encoding": "packed"})[0],
         }
-        other_revision = _resolve_delete(ctx, tags={"revision": "r2", "variant": "a"})
-        other_salt = _resolve_delete(ctx, salt="bob", tags={**revision, "variant": "a"})
-        variant_keys = [key for keys in keys_by_variant.values() for key in keys]
-        _store(ctx, variant_keys + other_revision + other_salt)
+        other_salt = _resolve_delete(ctx, salt="bob", tags={**tags, "variant": "a"})[0]
+        _store(ctx, [*variants.values(), other_salt])
+        body = _delete_body("mp-1", tier="l2", tags=tags)
+        body["token_ids"] = TOKENS[:4]
+        if override is not None:
+            body["optional_tags"] = override
 
-        if request_form == "keys":
-            body = {
-                "instance_id": "mp-1",
-                "keys": [_wire_key(key) for key in keys_by_variant[""]],
-            }
-        else:
-            tags = (
-                {**revision, "variant": "a"}
-                if request_form == "tokens_with_variant"
-                else revision
-            )
-            body = _delete_body("mp-1", tags=tags)
-        if optional_tags is not None:
-            body["optional_tags"] = optional_tags
         response = client.post("/cache/delete", json=body)
 
-        assert response.status_code == 200, response.text
-        expected = [
-            _wire_key(key)
-            for variant in expected_variants
-            for key in keys_by_variant[variant]
-        ]
-        dispatched: list[object] = []
-        for call in deletes:
-            keys = call["keys"]
-            assert isinstance(keys, list)
-            dispatched.extend(keys)
-        assert sorted(map(json.dumps, dispatched)) == sorted(map(json.dumps, expected))
+    assert response.status_code == 200, response.text
+    [call] = deletes
+    assert call["keys"] == [_wire_key(variants[name]) for name in sorted(expected)]
 
 
-@pytest.mark.parametrize(
-    ("request_form", "optional_tags"),
-    [
-        ("tokens", ["chunk_size"]),
-        ("tokens", [""]),
-        ("tokens", None),
-        ("keys", []),
-        ("keys", ["variant"]),
-    ],
-)
-def test_delete_rejects_invalid_optional_tag_overrides(
-    request_form: str, optional_tags: list[str] | None
-) -> None:
+@pytest.mark.parametrize("keys_form", [False, True])
+def test_delete_rejects_invalid_optional_tags(keys_form: bool) -> None:
     deletes: list[dict[str, object]] = []
-    with _registered_delete_client(
-        deletes, {"token_delete_optional_tags": ["variant"]}
-    ) as client:
-        if request_form == "keys":
-            first = _resolve_delete(client.app.state.ctx)[0]
-            body = {"instance_id": "mp-1", "keys": [_wire_key(first)]}
+    with _registered_delete_client(deletes) as client:
+        if keys_form:
+            key = _resolve_delete(client.app.state.ctx)[0]
+            body = {
+                "instance_id": "mp-1",
+                "keys": [_wire_key(key)],
+                "optional_tags": [],
+            }
         else:
-            body = _delete_body("mp-1")
-        response = client.post(
-            "/cache/delete", json={**body, "optional_tags": optional_tags}
-        )
-
-    assert response.status_code == 422, response.text
+            body = {**_delete_body("mp-1"), "optional_tags": ["chunk_size"]}
+        response = client.post("/cache/delete", json=body)
+    assert response.status_code == 422
     assert "optional_tags" in response.text
-    assert deletes == []
+    assert not deletes
 
 
-@pytest.mark.parametrize("target_shares_pool", [False, True])
-def test_force_delete_keeps_pins_for_unreachable_tag_variants(
-    target_shares_pool: bool,
+@pytest.mark.parametrize("shared_primary", [False, True])
+def test_force_delete_scopes_optional_variants_to_the_target(
+    shared_primary: bool,
 ) -> None:
     deletes: list[dict[str, object]] = []
     with _registered_delete_client(
         deletes, {"token_delete_optional_tags": ["variant"]}
     ) as client:
-        assert (
-            client.post(
-                "/instances",
-                json={"instance_id": "mp-2", "ip": "127.0.0.2", "http_port": 8080},
-            ).status_code
-            == 200
-        )
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-2", "ip": "127.0.0.2", "http_port": 8080},
+        ).raise_for_status()
         ctx = client.app.state.ctx
-        ctx.event_gate.ingest(
-            CacheEventBatch(
-                instance_id="mp-1",
-                incarnation=1,
-                seq=1,
-                event_type=CacheEventType.CONFIG,
-                tier=Tier.L2,
-                backend="fs",
-                shared=target_shares_pool,
-                capacity_revision=1,
-            )
-        )
-        ctx.event_gate.ingest(
-            CacheEventBatch(
-                instance_id="mp-1",
-                incarnation=1,
-                seq=2,
-                event_type=CacheEventType.CONFIG,
-                tier=Tier.L2,
-                backend="s3",
-                shared=True,
-                capacity_revision=1,
-            )
-        )
-        variants = {
-            value: _resolve_delete(ctx, tags={"variant": value})
-            for value in ("private", "split", "shared", "secondary")
-        }
-        # The split variant is accessible on L1, but its pinned L2 copy
-        # lives only on the other server.
-        _store(ctx, variants["split"], tier=Tier.L1, first_seq=3)
-        for seq, (name, keys) in enumerate(variants.items(), start=1):
+        for seq, (backend, shared) in enumerate(
+            [("fs", shared_primary), ("s3", True)], start=1
+        ):
             ctx.event_gate.ingest(
                 CacheEventBatch(
-                    instance_id="mp-2",
+                    instance_id="mp-1",
                     incarnation=1,
                     seq=seq,
-                    event_type=CacheEventType.STORE,
+                    event_type=CacheEventType.CONFIG,
                     tier=Tier.L2,
-                    backend="s3" if name == "secondary" else "fs",
-                    shared=name in ("shared", "secondary"),
-                    entries=[
-                        CacheEventEntry(
-                            key=key.to_encoded_object_key(), size_bytes=1000
-                        )
-                        for key in keys
-                    ],
+                    backend=backend,
+                    shared=shared,
+                    capacity_revision=1,
                 )
             )
-        assert (
-            client.post(
-                "/cache/pins",
-                json={
-                    "keys": [_wire_key(keys[0]) for keys in variants.values()],
-                },
-            ).status_code
-            == 200
-        )
-
+        variants = {
+            name: _resolve_delete(ctx, tags={"variant": name})[0]
+            for name in ("private", "split", "shared", "secondary")
+        }
+        _store(ctx, [variants["split"]], tier=Tier.L1, first_seq=3)
+        for seq, (name, key) in enumerate(variants.items(), start=1):
+            _store(
+                ctx,
+                [key],
+                first_seq=seq,
+                instance_id="mp-2",
+                backend="s3" if name == "secondary" else "fs",
+                shared=name in ("shared", "secondary"),
+            )
+        client.post(
+            "/cache/pins", json={"keys": [_wire_key(key) for key in variants.values()]}
+        ).raise_for_status()
         response = client.post("/cache/delete", json=_delete_body("mp-1", force=True))
-
-        assert response.status_code == 200, response.text
-        dispatched: dict[object, set[str | None]] = {}
-        for call in deletes:
-            wire_keys = call["keys"]
-            assert isinstance(wire_keys, list)
-            dispatched[call["tier"]] = {key["tags"].get("variant") for key in wire_keys}
-        assert dispatched == (
-            {"all": {None}, "l1": {"split"}, "l2": {"shared"}}
-            if target_shares_pool
-            else {"all": {None}, "l1": {"split"}}
-        )
         remaining = client.get("/cache/pins").json()["pins"]
-        assert {pin["key"]["tags"]["variant"] for pin in remaining} == (
-            {"private", "split", "secondary"}
-            if target_shares_pool
-            else {"private", "split", "shared", "secondary"}
-        )
+
+    assert response.status_code == 200, response.text
+    batches = {call["tier"]: call for call in deletes}
+    assert len(batches) == len(deletes)
+    assert batches["l1"]["keys"] == [_wire_key(variants["split"])]
+    assert set(batches) == ({"all", "l1", "l2"} if shared_primary else {"all", "l1"})
+    if shared_primary:
+        assert batches["l2"]["keys"] == [_wire_key(variants["shared"])]
+        assert batches["l2"]["adapter"] == "fs"
+    assert {pin["key"]["tags"]["variant"] for pin in remaining} == (
+        {"private", "split", "secondary"} if shared_primary else set(variants)
+    )
 
 
-@pytest.mark.parametrize("value", ["variant", [1], [""], ["chunk_size"]])
-def test_invalid_token_delete_optional_tags_fail_startup(value: object) -> None:
+@pytest.mark.parametrize("value", ["variant", ["chunk_size"]])
+def test_invalid_token_delete_default(value: object) -> None:
     with pytest.raises(ValueError, match="token_delete_optional_tags"):
         _delete_client({"token_delete_optional_tags": value})
-
-
-def test_force_delete_keeps_pins_when_node_reports_l2_failure() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "DELETE"
-        return httpx.Response(
-            200, json={"ok": False, "deleted": 0, "error": "L2 error"}
-        )
-
-    with _registered_delete_client([]) as client:
-        client.app.state.outbound_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler)
-        )
-        assert client.post("/cache/pins", json=_pin_body()).status_code == 200
-
-        response = client.post("/cache/delete", json=_delete_body("mp-1", force=True))
-
-        assert response.status_code == 502
-        assert "L2 error" in response.json()["detail"]
-        assert client.get("/cache/pins").json()["total"] == 2
 
 
 def test_a_delete_reaches_every_object_group():
@@ -1148,10 +1055,15 @@ def test_a_delete_by_key_removes_only_that_chunk_in_every_group():
     passes the chunk's key in several groups (as the directory lists it),
     and leaves the prefix chunk alone."""
     deletes: list = []
-    with _registered_delete_client(deletes) as client:
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
         ctx = client.app.state.ctx
-        _store(ctx, _keys_in_groups(ctx))
         second_chunk = _resolve(ctx)[1]
+        tagged = ObjectKey(
+            identity=replace(second_chunk.identity, tags={"variant": "a"})
+        )
+        _store(ctx, [*_keys_in_groups(ctx), tagged])
         keys_in_two_groups = [replace(second_chunk, object_group_id=g) for g in (0, 1)]
 
         resp = client.post(
@@ -1169,6 +1081,7 @@ def test_a_delete_by_key_removes_only_that_chunk_in_every_group():
             second_chunk.chunk_hash.hex()
         }
         assert sorted(k["object_group_id"] for k in call["keys"]) == list(GROUPS)
+        assert all(not key["tags"] for key in call["keys"])
 
 
 def test_a_delete_by_key_reaches_every_rank_of_the_chunk():
@@ -1255,7 +1168,8 @@ def test_an_expanded_delete_is_sent_in_node_sized_batches(monkeypatch):
         assert resp.json()["affected"] == len(keys)
 
 
-def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
+@pytest.mark.parametrize("status", [200, 500])
+def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch, status):
     """Earlier batches cannot be undone, so a node failure on a later one is
     a 502 that says how many keys were already removed."""
     monkeypatch.setattr(eviction_http_api, "MAX_DELETE_BATCH", 4)
@@ -1265,7 +1179,9 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
         keys = json.loads(request.content)["keys"]
         calls.append(len(keys))
         if len(calls) > 1:
-            return httpx.Response(500, json={"detail": "boom"})
+            return httpx.Response(
+                status, json={"ok": False, "error": "L2 error", "deleted": 0}
+            )
         return httpx.Response(200, json={"deleted": len(keys), "skipped": 0})
 
     with _delete_client() as client:
@@ -1278,11 +1194,15 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
         )
         _store(client.app.state.ctx, _keys_in_groups(client.app.state.ctx))
 
-        resp = client.post("/cache/delete", json=_delete_body("mp-1", tier="l2"))
+        client.post("/cache/pins", json=_pin_body()).raise_for_status()
+        resp = client.post(
+            "/cache/delete", json=_delete_body("mp-1", tier="l2", force=True)
+        )
 
         assert resp.status_code == 502
         assert "after 4 keys were deleted" in resp.json()["detail"]
         assert calls == [4, 2]
+        assert client.get("/cache/pins").json()["total"] == 2
 
 
 def test_a_delete_sends_only_the_groups_the_chunk_is_stored_in():

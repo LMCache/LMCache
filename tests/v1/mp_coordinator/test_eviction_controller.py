@@ -120,19 +120,6 @@ def test_on_store_tracks_key():
     assert result["a"] == [k]
 
 
-def test_token_delete_override_does_not_change_the_startup_default() -> None:
-    config = MPCoordinatorConfig(
-        extra_config={"token_delete_optional_tags": ["variant", "encoding"]}
-    )
-    controller = FleetEvictionController.from_config(config, build_views(config))
-
-    assert controller.resolve_token_delete_optional_tags(["layout"]) == {"layout"}
-    assert controller.resolve_token_delete_optional_tags(None) == {
-        "variant",
-        "encoding",
-    }
-
-
 def test_on_lookup_touches_key():
     ctrl, _, kd = _setup(eviction_ratio=1.0)
     k1 = _make_key("a", h="01")

@@ -1609,27 +1609,17 @@ for ``POST /cache/pins`` (``keys``, or ``model_name``, ``world_size``,
 (bool, default ``false``). When ``force`` is ``true``, locked keys are deleted
 anyway (L1 read/write locks on the node and the coordinator's L2 pin set).
 
-Both request forms match tags exactly by default. For token-addressed
-deletes, coordinator operators can allow specific tags to be omitted:
+Tags match exactly unless the coordinator sets a token-delete default.
 
 .. code-block:: bash
 
     lmcache coordinator --extra-config '{"token_delete_optional_tags":["variant"]}'
 
-With this configuration, a request that omits ``variant`` can reach indexed
-copies with any value for that tag. If the request specifies ``variant``, its
-value must match. All other tags must match exactly. Use tag names without
-the ``lmcache.tag.`` prefix. The internal ``chunk_size`` tag is reserved.
-
-Token-addressed requests can set ``optional_tags`` to replace the startup
-list. Omit the field to use the startup list, or send
-``"optional_tags": []`` to match all tags exactly. The ``keys`` form always
-matches tags exactly and rejects this field.
-
-Additional tag variants are selected only from indexed placements accessible
-to the target server in the requested tiers. L2 deletion uses the server's
-primary adapter. For a shared L2 pool, the target must declare the matching
-backend as shared, or have reported that placement itself.
+A listed tag matches any stored value when omitted from the query's ``tags``.
+Token requests can replace the default with ``optional_tags``. Send ``[]`` for
+exact matching. Use tag names without ``lmcache.tag.``. The internal
+``chunk_size`` tag is reserved. The ``keys`` form rejects ``optional_tags``.
+Extra variants must have an indexed placement on the target's L1 or primary L2.
 
 **Response** (``200 OK``):
 
