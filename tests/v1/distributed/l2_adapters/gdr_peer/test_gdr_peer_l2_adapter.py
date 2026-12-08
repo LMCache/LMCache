@@ -428,3 +428,23 @@ def test_only_the_borrowing_config_needs_a_read_ttl_above_the_load_timeout() -> 
     GdrPeerL2AdapterConfig.check_timeouts(read_ttl_s=32, load_timeout_s=30)
     with pytest.raises(ValueError, match="l1-read-ttl-seconds"):
         GdrPeerL2AdapterConfig.check_timeouts(read_ttl_s=31, load_timeout_s=30)
+
+
+def test_unlock_of_a_bound_key_keeps_another_requests_reservation() -> None:
+    """The unlock that follows a load returns nothing for a bound key, so a
+    reservation another lookup of the key still holds stays borrowable."""
+    with _adapter() as (adapter, req_client, _tc_ctx, _tc_client):
+        key = _key(0)
+        hit = [TransferChannelAddress(offset=0, size=PAGE)]
+        _lookup(adapter, req_client, [key], hit)
+        _lookup(adapter, req_client, [key], hit)
+
+        first = _load(adapter, [key])[key]
+        adapter.submit_unlock([key])
+        req_client.p2p_unlock_objects.assert_not_called()
+
+        second = _load(adapter, [key])[key]
+        first.release()
+        second.release()
+        _wait_unlocks(req_client, 2)
+        assert adapter.get_local_borrow_count() == 0

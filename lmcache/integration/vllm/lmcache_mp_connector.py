@@ -55,7 +55,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 import torch
-import zmq
 
 # First Party
 from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
@@ -604,11 +603,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     - lmcache.mp.host: the host of the LMCache server, e.g. "127.0.0.1" or
       "grpc://127.0.0.1" (default "grpc://localhost"). The final URL is
       "{host}:{port}". If no transport scheme is provided, "grpc://" is
-      automatically prepended. "tcp://" selects the deprecated ZMQ transport.
+      automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
-    - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
+    - lmcache.mp.mq_timeout: timeout (seconds) for blocking server requests.
     - lmcache.mp.chunk_size: optional client-side minimum chunk size.
+    - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
@@ -632,6 +632,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
     # appends. The scheduler role sets it from the vLLM config.
     _mamba_relocation_window: int = 0
+    # vLLM's num_hash_lookahead_tokens under lazy offload; 0 otherwise, since
+    # eager stores read no vLLM block hashes.
+    _num_hash_lookahead_tokens: int = 0
+    # Draft tokens per step; 0 when speculative decoding is off.
+    _num_speculative_tokens: int = 0
 
     def __init__(
         self,
@@ -706,15 +711,23 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
         spec_config = getattr(vllm_config, "speculative_config", None)
+        self._num_speculative_tokens = (
+            spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
+        )
         if (
             self._save_unfull_chunk
-            and spec_config is not None
-            and (spec_config.num_speculative_tokens or 0) > 0
+            and self._num_speculative_tokens > 0
+            and kv_cache_config is not None
+            and kv_cache_config.has_mamba_layers
+            and vllm_mamba_cache_mode(vllm_config, kv_cache_config) != "align"
         ):
-            # Draft rows sit past the prompt end in relocated Mamba blocks,
-            # so the state at the prompt end is not isolated.
+            # Draft tokens are written past the prompt end, so attention rows
+            # and align-mode boundary-state snapshots of an unfull chunk stay
+            # intact. Other Mamba modes have no snapshot: a tail would read
+            # the running state block, which draft tokens advance.
             raise ValueError(
-                "lmcache.mp.save_unfull_chunk does not support speculative decoding"
+                "lmcache.mp.save_unfull_chunk supports speculative decoding "
+                "only for attention models and align-mode Mamba hybrids"
             )
         if (
             self._save_unfull_chunk
@@ -841,7 +854,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     f"Got pp_size={pp_size}."
                 )
 
-        zmq_context = zmq.Context.instance()
         parallel_strategy = build_parallel_strategy_from_vllm_config(
             vllm_config, n_servers
         )
@@ -856,6 +868,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self.lazy_offload = vllm_config.kv_transfer_config.get_from_extra_config(
             "lmcache.mp.lazy_offload", False
         )
+        # With speculative decoding, vLLM hashes a block only after the next few
+        # tokens exist, and lazy offload skips blocks without a hash. So wait for
+        # those tokens before saving (older vLLM has no such field: use 0).
+        if self.lazy_offload:
+            self._num_hash_lookahead_tokens = getattr(
+                vllm_config, "num_hash_lookahead_tokens", 0
+            )
         if self.lazy_offload and self._save_unfull_chunk:
             raise ValueError(
                 "lmcache.mp.save_unfull_chunk does not support lmcache.mp.lazy_offload"
@@ -874,7 +893,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             print_banner_once(sys.stderr)
             self.scheduler_adapter = LMCacheMPSchedulerAdapter(
                 server_urls=server_urls,
-                context=zmq_context,
+                context=None,
                 model_name=cache_model_name,
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
@@ -892,11 +911,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # Align-mode Mamba keeps one speculative block per draft token at
             # the tail of a request's block list.
-            spec_config = getattr(vllm_config, "speculative_config", None)
             self._mamba_relocation_window = (
-                spec_config.num_speculative_tokens or 0
-                if mamba_cache_mode == "align" and spec_config is not None
-                else 0
+                self._num_speculative_tokens if mamba_cache_mode == "align" else 0
             )
 
             # GPU block pool reference
@@ -915,7 +931,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             ]
             self.worker_adapter = self.create_lmcache_mp_worker_adapter(
                 server_url=local_server_url,
-                context=zmq_context,
+                context=None,
                 model_name=cache_model_name,
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
@@ -1865,9 +1881,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             and return_params is not None
             and "cached_token_stats" in params
         ):
-            request_tracker = self._get_request_tracker(request.request_id)
-            num_vllm = request_tracker.num_vllm_hit_tokens
-            num_lmcache = request_tracker.num_lmcache_hit_tokens
+            # None if the request was aborted before its first lookup.
+            request_tracker = self.request_trackers.get(request.request_id)
+            if request_tracker is None:
+                if request.status != RequestStatus.FINISHED_ABORTED:
+                    logger.warning(
+                        "No request tracker for finished request %s "
+                        "(status=%s); reporting zero cached_token_stats",
+                        request.request_id,
+                        request.status,
+                    )
+                num_vllm = num_lmcache = 0
+            else:
+                num_vllm = request_tracker.num_vllm_hit_tokens
+                num_lmcache = request_tracker.num_lmcache_hit_tokens
             return_params["cached_token_stats"] = {
                 "num_vllm_cached_tokens": num_vllm,
                 "num_lmcache_cached_tokens": num_lmcache,
@@ -1896,7 +1923,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 self.scheduler_adapter.end_session(request_id)
             return False, (return_params or None)
 
-        # A request preempted after an unfull-chunk store may store nothing
+        # A request preempted after a boundary-state store may store nothing
         # after it resumes. Its boundary-state blocks stay pinned until it is
         # reported in finished_sending, so it still delays.
         delay_free = (
@@ -1964,6 +1991,26 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return False
 
         return self._lazy_offload_manager.has_inflight_store_work()
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Request vLLM's bounded sliding-window replay.
+
+        Args:
+            kv_transfer_config: The active connector configuration.
+
+        Returns:
+            Whether the user opted in via ``lmcache.mp.rebuild_sliding_window``.
+            vLLM decides whether replay is supported by the model and runtime.
+        """
+        return bool(
+            resolve_extra_config_value(
+                kv_transfer_config.kv_connector_extra_config,
+                ExtraConfigDefault.rebuild_sliding_window,
+            )
+        )
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:
@@ -2077,8 +2124,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         scheduler_output: SchedulerOutput,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-
         for new_request in scheduler_output.scheduled_new_reqs:
             request_tracker = self._get_request_tracker(new_request.req_id)
 
@@ -2100,31 +2145,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-                request_tracker,
-                lmcache_tokens_per_chunk,
-                self._group_tokens_per_block,
-                save_decode_cache=self._save_decode_cache,
-            )
-            if r_meta is not None:
-                # In lazy_offload mode, add to pending queue instead of immediate store
-                if self.lazy_offload:
-                    self._lazy_offload_manager.add_store_candidate(r_meta)
-                else:
-                    metadata.add_request_metadata(r_meta)
-                    request_tracker.store_scheduled = True
-            if self._save_unfull_chunk:
-                self._add_unfull_chunk_stores(
-                    scheduler_output, request_tracker, metadata
-                )
+            self._add_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _process_cached_requests(
         self,
         scheduler_output: SchedulerOutput,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-
         cached_reqs = scheduler_output.scheduled_cached_reqs
         # vLLM MRV2 readmits resumed requests as full new requests.
         resumed_ids = getattr(cached_reqs, "resumed_req_ids", ())
@@ -2158,24 +2185,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-                request_tracker,
-                lmcache_tokens_per_chunk,
-                self._group_tokens_per_block,
-                save_decode_cache=self._save_decode_cache,
-            )
-
-            if r_meta is not None:
-                # In lazy_offload mode, add to pending queue instead of immediate store
-                if self.lazy_offload:
-                    self._lazy_offload_manager.add_store_candidate(r_meta)
-                else:
-                    metadata.add_request_metadata(r_meta)
-                    request_tracker.store_scheduled = True
-            if self._save_unfull_chunk:
-                self._add_unfull_chunk_stores(
-                    scheduler_output, request_tracker, metadata
-                )
+            self._add_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _report_block_allocation_deltas(
         self,
@@ -2348,6 +2358,60 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             for tokens_per_block in self._group_tokens_per_block
         )
 
+    def _add_chunk_stores(
+        self,
+        scheduler_output: SchedulerOutput,
+        request_tracker: LMCacheMPRequestTracker,
+        metadata: LMCacheMPConnectorMetadata,
+    ) -> None:
+        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+        r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+            request_tracker,
+            lmcache_tokens_per_chunk,
+            self._group_tokens_per_block,
+            save_decode_cache=self._save_decode_cache,
+            num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+        )
+        if r_meta is not None:
+            used_blocks: list[int] = []
+            block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+            offloads = getattr(block_state, "boundary_state_offloads", {})
+            if offloads and self._boundary_state_groups and self._gpu_block_pool:
+                # The offered checkpoint can replace a mid-block input
+                # state that still occupies the request-table slot.
+                for group, block_id, boundary in offloads.get(
+                    request_tracker.request_id, ()
+                ):
+                    if (
+                        group not in self._boundary_state_groups
+                        or not r_meta.op.start < boundary <= r_meta.op.end
+                        or boundary % lmcache_tokens_per_chunk
+                        or not block_id
+                    ):
+                        continue
+                    span = self._group_tokens_per_block[group]
+                    index = (boundary - r_meta.op.start) // span - 1
+                    if r_meta.op.block_ids[group][index] != block_id:
+                        r_meta.op.block_ids[group][index] = block_id
+                        used_blocks.append(block_id)
+            if self.lazy_offload:
+                # In lazy_offload mode, add to pending queue instead of immediate store
+                self._lazy_offload_manager.add_store_candidate(r_meta)
+            else:
+                self._pin_boundary_state_blocks(request_tracker.request_id, used_blocks)
+                metadata.add_request_metadata(r_meta)
+                request_tracker.store_scheduled = True
+
+        if self._save_unfull_chunk:
+            self._add_unfull_chunk_stores(scheduler_output, request_tracker, metadata)
+
+    def _pin_boundary_state_blocks(self, request_id: str, block_ids: list[int]) -> None:
+        if block_ids and (pool := self._gpu_block_pool) is not None:
+            pool.touch([pool.blocks[block_id] for block_id in block_ids])
+            self._pinned_boundary_state_blocks.setdefault(request_id, []).extend(
+                block_ids
+            )
+
     def _add_unfull_chunk_stores(
         self,
         scheduler_output: SchedulerOutput,
@@ -2387,19 +2451,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._unfull_chunk_grid,
             boundary_state_blocks,
             self._boundary_state_groups,
+            num_speculative_tokens=self._num_speculative_tokens,
         ):
-            if pool is not None and boundary_state_block_ids:
-                pool.touch(
-                    [pool.blocks[block_id] for block_id in boundary_state_block_ids]
-                )
-                self._pinned_boundary_state_blocks.setdefault(
-                    tracker.request_id, []
-                ).extend(boundary_state_block_ids)
+            self._pin_boundary_state_blocks(
+                tracker.request_id, boundary_state_block_ids
+            )
             metadata.add_request_metadata(r_meta)
             tracker.store_scheduled = True
 
     def _release_boundary_state_blocks(self, request_id: str) -> None:
-        """Unpin the boundary-state blocks a request's unfull-chunk stores read.
+        """Unpin the boundary-state blocks a request's stores read.
 
         Args:
             request_id: The request whose stores finished.

@@ -88,7 +88,14 @@ message ReportRequestSnapshotRequest {
 
 message ReportRequestSnapshotResponse {}
 
+message ListWorkerSetsRequest {}
+
+message ListWorkerSetsResponse {
+  repeated string worker_set_ids = 1;
+}
+
 service ManagementService {
+  rpc ListWorkerSets(ListWorkerSetsRequest) returns (ListWorkerSetsResponse);
   rpc Clear(ClearRequest) returns (ClearResponse);
   rpc GetChunkSize(GetChunkSizeRequest) returns (GetChunkSizeResponse);
   rpc GetExperimental(GetExperimentalRequest) returns (GetExperimentalResponse);

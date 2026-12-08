@@ -121,7 +121,6 @@ jobs:
               - 'lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py'
               - 'lmcache/v1/multiprocess/**'
               - 'tests/v1/distributed/l2_adapters/raw_block/**'
-              - 'tests/v1/multiprocess/test_raw_block_l2_adapter.py'
               - '.github/workflows/test.yml'
             hf3fs_native:
               - 'csrc/storage_backends/*.h'
@@ -133,8 +132,8 @@ jobs:
             token_drop:
               - 'lmcache/integration/vllm/experimental/token_drop_adapter.py'
               - 'lmcache/integration/vllm/experimental/token_drop_scheduler.py'
-              - 'tests/v1/test_token_drop_allocator_adapter.py'
-              - 'tests/v1/test_token_drop_prefix_caching_publication_guard.py'
+              - 'tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py'
+              - 'tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py'
               - '.github/workflows/test.yml'
 
   test:
@@ -255,7 +254,7 @@ jobs:
           assert vllm.__version__.split("+", 1)[0] == "0.25.1", vllm.__version__
           PY
 
-          pytest -q -rs --junitxml=token-drop-tests.xml tests/v1/test_token_drop_allocator_adapter.py tests/v1/test_token_drop_prefix_caching_publication_guard.py
+          pytest -q -rs --junitxml=token-drop-tests.xml tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py
 
           python - <<'PY'
           import xml.etree.ElementTree as ET
@@ -349,8 +348,7 @@ jobs:
       - name: Run raw-block tests
         run: |
           python -m pytest -q --basetemp=.pytest-tmp/raw-block \
-            tests/v1/distributed/l2_adapters/raw_block/ \
-            tests/v1/multiprocess/test_raw_block_l2_adapter.py
+            tests/v1/distributed/l2_adapters/raw_block/
 
   grpc-native-tests:
     needs: changes
@@ -389,8 +387,8 @@ jobs:
 
       - name: Run native, shared transport, real server and liveness tests
         run: |
-          pytest -q tests/v1/multiprocess/test_grpc_native_server.py \
+          pytest -q tests/v1/multiprocess/transport/grpc_impl/test_grpc_native_server.py \
             tests/v1/distributed/test_p2p.py \
             tests/v1/multiprocess/test_grpc_transport.py \
-            tests/v1/multiprocess/test_grpc_real_server.py \
+            tests/v1/client/transport/grpc_impl/test_grpc_real_server.py \
             tests/v1/multiprocess/test_worker_liveness.py
