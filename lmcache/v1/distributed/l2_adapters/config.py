@@ -35,6 +35,15 @@ T = TypeVar("T", bound="L2AdapterConfigBase")
 
 
 @dataclass(frozen=True)
+class L2DeviceRange:
+    """A device byte range an L2 adapter config will map."""
+
+    device_path: str
+    offset_bytes: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
 class PersistConfig:
     """
     Configuration for persist on an L2 adapter.
@@ -372,6 +381,10 @@ class L2AdapterConfigBase(ABC):
             A help string describing the config fields for this adapter type.
         """
         ...
+
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Return the device ranges this adapter will map at construction."""
+        return ()
 
     def requires_single_l1_memory_region(self) -> bool:
         """Return whether this configuration requires L1 to have one memory region."""
