@@ -105,6 +105,7 @@ def test_default_seed_is_stable_across_attempts(tmp_path):
     assert first_manifest["inputs"]["seed_source"] == "default"
     assert first_manifest["inputs"] == second_manifest["inputs"]
     assert first_manifest["results"] == second_manifest["results"]
+    assert first_manifest["comparison"]["comparison_error"] is None
 
 
 def test_both_sides_receive_the_same_seed(tmp_path):
@@ -142,8 +143,57 @@ def test_failing_verdict_keeps_the_measured_numbers(tmp_path):
     manifest = _read_manifest(manifest_path)
     assert manifest["verdict"] == "FAIL"
     assert manifest["comparison"]["slowdown_percent"] == pytest.approx(60.0)
+    assert manifest["comparison"]["comparison_error"] is None
     assert manifest["results"]["baseline"]["total_token_throughput"] == 100.0
     assert manifest["results"]["lmcache"]["total_token_throughput"] == 40.0
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_error"),
+    [
+        ("missing_result", "missing_baseline_result"),
+        ("invalid_json", "invalid_baseline_result"),
+        ("missing_throughput", "missing_baseline_throughput"),
+    ],
+)
+def test_baseline_data_errors_are_explicit(tmp_path, failure_mode, expected_error):
+    """Unavailable or malformed comparison data is not a null percentage."""
+    proc, manifest_path, _ = _run_workload(
+        tmp_path, {"STUB_BASELINE_FAILURE_MODE": failure_mode}
+    )
+
+    assert proc.returncode != 0
+
+    manifest = _read_manifest(manifest_path)
+    assert manifest["verdict"] == "FAIL"
+    assert manifest["comparison"]["slowdown_percent"] is None
+    assert manifest["comparison"]["comparison_error"] == expected_error
+    assert manifest["results"]["lmcache"] is not None
+
+
+def test_zero_baseline_throughput_is_an_error(tmp_path):
+    """A zero denominator fails verification instead of passing at 0%."""
+    proc, manifest_path, _ = _run_workload(tmp_path, {"STUB_BASELINE_THROUGHPUT": "0"})
+
+    assert proc.returncode != 0
+    assert "baseline throughput must be greater than zero" in proc.stdout
+
+    comparison = _read_manifest(manifest_path)["comparison"]
+    assert comparison["slowdown_percent"] is None
+    assert comparison["comparison_error"] == "zero_baseline_throughput"
+
+
+def test_single_instance_mode_marks_baseline_comparison_disabled(tmp_path):
+    """No baseline is expected in single-instance mode, not missing data."""
+    proc, manifest_path, _ = _run_workload(tmp_path, {"LAUNCH_BASELINE": "false"})
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    manifest = _read_manifest(manifest_path)
+    assert manifest["verdict"] == "PASS"
+    assert manifest["results"]["baseline"] is None
+    assert manifest["comparison"]["slowdown_percent"] is None
+    assert manifest["comparison"]["comparison_error"] == "baseline_disabled"
 
 
 def test_manifest_is_reachable_from_job_artifacts():

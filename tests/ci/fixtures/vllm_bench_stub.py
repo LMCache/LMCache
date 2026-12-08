@@ -50,6 +50,14 @@ def main() -> None:
 
     result_dir = pathlib.Path(args.result_dir)
     result_dir.mkdir(parents=True, exist_ok=True)
+    failure_mode = os.environ.get(f"STUB_{side.upper()}_FAILURE_MODE")
+    if failure_mode == "missing_result":
+        return
+    if failure_mode == "invalid_json":
+        (result_dir / args.result_filename).write_text("not-json", encoding="utf-8")
+        return
+    if failure_mode == "missing_throughput":
+        del result["total_token_throughput"]
     (result_dir / args.result_filename).write_text(json.dumps(result), encoding="utf-8")
 
     calls_log = os.environ.get("STUB_CALLS_LOG")

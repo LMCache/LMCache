@@ -27,7 +27,9 @@ EXPECTED_COMPLETED=$NUM_PROMPTS
 MAX_SLOWDOWN_PERCENT="${MAX_SLOWDOWN_PERCENT:-5}"
 
 # Reproducible seed. A stable default keeps every attempt of the same build on
-# identical inputs; an explicit RANDOM_SEED still wins for seed sweeps.
+# identical inputs; an explicit RANDOM_SEED still wins for seed sweeps. Set one
+# integer per Buildkite build (including a weekly build's top-level env); use
+# separate builds for a multi-seed sweep.
 DEFAULT_RANDOM_SEED=0
 if [[ -n "${RANDOM_SEED:-}" ]]; then
     SEED_SOURCE="override"
@@ -176,14 +178,14 @@ lmcache_tp = $lmcache_throughput
 baseline_tp = $baseline_throughput
 max_slowdown = $MAX_SLOWDOWN_PERCENT
 min_acceptable = baseline_tp * (1 - max_slowdown / 100.0)
-if baseline_tp > 0:
+if baseline_tp <= 0:
+    print('ERROR|baseline throughput must be greater than zero')
+else:
     slowdown_pct = ((baseline_tp - lmcache_tp) / baseline_tp) * 100
-else:
-    slowdown_pct = 0
-if lmcache_tp >= min_acceptable:
-    print(f'PASS|{slowdown_pct:.2f}')
-else:
-    print(f'FAIL|{slowdown_pct:.2f}')
+    if lmcache_tp >= min_acceptable:
+        print(f'PASS|{slowdown_pct:.2f}')
+    else:
+        print(f'FAIL|{slowdown_pct:.2f}')
 ")
 
     throughput_status=$(echo "$throughput_check" | cut -d'|' -f1)
@@ -191,6 +193,9 @@ else:
 
     if [ "$throughput_status" = "PASS" ]; then
         echo "Throughput: LMCache is ${slowdown_pct}% slower (max allowed: ${MAX_SLOWDOWN_PERCENT}%) PASS"
+    elif [ "$throughput_status" = "ERROR" ]; then
+        echo "Throughput comparison ERROR: $slowdown_pct"
+        failed=1
     else
         echo "Throughput: LMCache is ${slowdown_pct}% slower (max allowed: ${MAX_SLOWDOWN_PERCENT}%) FAIL"
         failed=1
@@ -249,20 +254,29 @@ write_manifest() {
     BENCH_INPUT_LEN="$RANDOM_INPUT_LEN" \
     BENCH_OUTPUT_LEN="$RANDOM_OUTPUT_LEN" \
     BENCH_MAX_SLOWDOWN="$MAX_SLOWDOWN_PERCENT" \
+    BENCH_BASELINE_ENABLED="${LAUNCH_BASELINE:-true}" \
     python3 - <<'PY'
 import json
 import os
 
 bench_dir = os.environ["VLLM_BENCH_DIR"]
+baseline_enabled = os.environ["BENCH_BASELINE_ENABLED"] == "true"
 
 
-def load_result(name):
-    path = os.path.join(bench_dir, name)
+def load_result(side):
+    path = os.path.join(bench_dir, f"{side}.json")
     try:
         with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
-        return None
+            record = json.load(handle)
+    except FileNotFoundError:
+        return None, f"missing_{side}_result"
+    except OSError:
+        return None, f"unreadable_{side}_result"
+    except ValueError:
+        return None, f"invalid_{side}_result"
+    if not isinstance(record, dict):
+        return None, f"invalid_{side}_result"
+    return record, None
 
 
 def installed_version(package):
@@ -284,15 +298,41 @@ def summarize(record):
     }
 
 
-baseline = summarize(load_result("baseline.json"))
-lmcache = summarize(load_result("lmcache.json"))
+comparison_error = None
+baseline_record = None
+baseline = None
+if baseline_enabled:
+    baseline_record, comparison_error = load_result("baseline")
+
+lmcache_record, lmcache_error = load_result("lmcache")
+if comparison_error is None:
+    comparison_error = lmcache_error
+
+if baseline_enabled and baseline_record is not None:
+    baseline = summarize(baseline_record)
+lmcache = summarize(lmcache_record)
 
 slowdown_percent = None
-if baseline and lmcache:
-    baseline_tp = baseline["total_token_throughput"]
-    lmcache_tp = lmcache["total_token_throughput"]
-    if baseline_tp:
-        slowdown_percent = round((baseline_tp - lmcache_tp) / baseline_tp * 100, 2)
+if not baseline_enabled:
+    comparison_error = lmcache_error or "baseline_disabled"
+elif comparison_error is None:
+    throughputs = {}
+    for side, record in (("baseline", baseline), ("lmcache", lmcache)):
+        throughput = record.get("total_token_throughput")
+        if throughput is None:
+            comparison_error = f"missing_{side}_throughput"
+            break
+        if isinstance(throughput, bool) or not isinstance(throughput, (int, float)):
+            comparison_error = f"invalid_{side}_throughput"
+            break
+        throughputs[side] = throughput
+    else:
+        baseline_tp = throughputs["baseline"]
+        lmcache_tp = throughputs["lmcache"]
+        if baseline_tp <= 0:
+            comparison_error = "zero_baseline_throughput"
+        else:
+            slowdown_percent = round((baseline_tp - lmcache_tp) / baseline_tp * 100, 2)
 
 manifest = {
     "schema_version": 1,
@@ -317,6 +357,8 @@ manifest = {
     "comparison": {
         "max_slowdown_percent": float(os.environ["BENCH_MAX_SLOWDOWN"]),
         "slowdown_percent": slowdown_percent,
+        # null means the percentage was computed (including a FAIL verdict).
+        "comparison_error": comparison_error,
     },
     "results": {"baseline": baseline, "lmcache": lmcache},
 }

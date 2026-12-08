@@ -36,6 +36,28 @@ LMCACHE_REQUEST_TRANSPORT=grpc \
 
 CI runs every workload with `grpc`, which uses `grpc://` connector addresses.
 
+## vLLM benchmark reproducibility
+
+`vllm_bench` uses `RANDOM_SEED=0` by default so retries of one build generate
+the same requests. Set `RANDOM_SEED=<integer>` on a Buildkite build to override
+it. The weekly orchestrator forwards the top-level `env` object from
+`.buildkite/k3_tests/weekly/manifest.json` to each Buildkite build, so adding
+`"RANDOM_SEED": "777"` there selects that seed for a weekly run. One build
+accepts one integer and uses it for both baseline and LMCache; use separate
+builds for a multi-seed sweep rather than a comma-separated value.
+
+After result verification, the workload writes
+`ci_results_<build>/vllm_bench/manifest.json` alongside the raw result JSON.
+The artifact paths below `ci_results_*/vllm_bench/` include it. Its `inputs`,
+`versions`, `checkout_sha`, `results`, and `verdict` record the attempt even
+when verification fails. `comparison.slowdown_percent` is null whenever no
+percentage could be computed; `comparison.comparison_error` then contains a
+stable reason such as `missing_baseline_result`, `invalid_lmcache_result`,
+`missing_baseline_throughput`, `zero_baseline_throughput`, or
+`baseline_disabled` for `LAUNCH_BASELINE=false`. A computed percentage has a
+null `comparison_error`, including when the 5% threshold fails. These
+diagnostics do not change the throughput limit or the token/completed checks.
+
 ## vLLM sleep mode
 
 `sleep_mode` covers vLLM's sleep and wake-up on the extensible KV cache, which
