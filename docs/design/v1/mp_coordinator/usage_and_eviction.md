@@ -246,6 +246,15 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``POST`` | ``/cache/pins`` | Pin keys against eviction, given as ``keys`` or resolved from ``token_ids`` |
 | ``DELETE`` | ``/cache/pins`` | Release them |
 | ``GET`` | ``/cache/pins`` | Page through the pin table, filterable by ``cache_salt`` / ``model_name`` |
+| ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
+
+The eviction controller reads ``token_delete_optional_tags`` from
+``extra_config`` at startup. For a token-addressed delete, the directory's
+chunk-hash index supplies candidates and a shared identity-tag predicate
+allows extra candidate tags only when their names are configured and absent
+from the query. Explicit keys use exact tag matching. The directory still
+checks the model, cache salt and world size before dispatching concrete keys
+to the MP server.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with

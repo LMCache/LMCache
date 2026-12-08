@@ -21,7 +21,7 @@ import msgspec
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import EncodedObjectKey, ObjectKey, Tier
+from lmcache.v1.distributed.api import CHUNK_SIZE_TAG, EncodedObjectKey, ObjectKey, Tier
 from lmcache.v1.distributed.eviction import EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
@@ -89,6 +89,7 @@ class FleetEvictionController(Controller):
         trigger_watermark: Eviction fires when usage reaches this
             fraction of the quota.
         check_interval: Seconds between sweeps. Zero runs no loop.
+        token_delete_optional_tags: Tags that token-addressed deletes can omit.
     """
 
     def __init__(
@@ -98,6 +99,8 @@ class FleetEvictionController(Controller):
         eviction_ratio: float = 0.5,
         trigger_watermark: float = 1.0,
         check_interval: float = 0.0,
+        *,
+        token_delete_optional_tags: frozenset[str] = frozenset(),
     ) -> None:
         self._quota_manager = QuotaManager()
         self._usage_manager = usage_manager
@@ -105,6 +108,7 @@ class FleetEvictionController(Controller):
         self._eviction_ratio = max(0.0, min(1.0, eviction_ratio))
         self._trigger_watermark = trigger_watermark
         self._check_interval = check_interval
+        self.token_delete_optional_tags = token_delete_optional_tags
         self._policy = IsolatedLRUEvictionPolicy()
         self._in_flight_dispatches: set[asyncio.Task] = set()
         self._pin_counts: dict[ObjectKey, int] = {}
@@ -207,13 +211,30 @@ class FleetEvictionController(Controller):
         Args:
             config: The coordinator configuration.
             views: The fleet's read models.
+
+        Returns:
+            The configured fleet eviction controller.
+
+        Raises:
+            ValueError: The token delete tag list is malformed or contains a
+                reserved identity tag.
         """
+        optional_tags = config.extra_config.get("token_delete_optional_tags", [])
+        if not isinstance(optional_tags, list) or any(
+            not isinstance(tag, str) or not tag for tag in optional_tags
+        ):
+            raise ValueError("token_delete_optional_tags must be a list of tag names")
+        if CHUNK_SIZE_TAG in optional_tags:
+            raise ValueError(
+                f"token_delete_optional_tags cannot include {CHUNK_SIZE_TAG!r}"
+            )
         return cls(
             usage_manager=views.get(CacheUsageManager),
             registry=views.get(InstanceRegistry),
             eviction_ratio=config.eviction_ratio,
             trigger_watermark=config.trigger_watermark,
             check_interval=config.eviction_check_interval,
+            token_delete_optional_tags=frozenset(optional_tags),
         )
 
     def get_routers(self) -> tuple[APIRouter, ...]:

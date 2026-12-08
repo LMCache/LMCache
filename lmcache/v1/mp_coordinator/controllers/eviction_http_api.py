@@ -443,8 +443,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         ``body.tier`` is ``l1``, ``l2`` or ``all``. When the delete touches L2,
         keys pinned in this controller's table are held back unless
         ``body.force`` is set; a forced delete removes them and drops their
-        pins. Served by the controller that holds the pins, so a replacement
-        eviction controller serves its own.
+        pins. Only token-addressed deletes may ignore configured tags when
+        omitted. Served by the controller that holds the pins, so a
+        replacement eviction controller serves its own.
 
         Args:
             body: Target instance, ``keys`` or model/world_size, token_ids,
@@ -469,7 +470,12 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
         resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(resolved)
+        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
+            resolved,
+            optional_tags=frozenset()
+            if body.keys
+            else controller.token_delete_optional_tags,
+        )
 
         if not chunks:
             return DeleteResponse(

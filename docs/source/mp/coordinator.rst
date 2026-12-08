@@ -1609,6 +1609,18 @@ for ``POST /cache/pins`` (``keys``, or ``model_name``, ``world_size``,
 (bool, default ``false``). When ``force`` is ``true``, locked keys are deleted
 anyway (L1 read/write locks on the node and the coordinator's L2 pin set).
 
+Both request forms match tags exactly by default. For token-addressed
+deletes, coordinator operators can allow specific tags to be omitted:
+
+.. code-block:: bash
+
+    lmcache coordinator --extra-config '{"token_delete_optional_tags":["variant"]}'
+
+With this configuration, a request that omits ``variant`` can reach indexed
+copies with any value for that tag. If the request specifies ``variant``, its
+value must match. All other tags must match exactly. Use tag names without
+the ``lmcache.tag.`` prefix. The internal ``chunk_size`` tag is reserved.
+
 **Response** (``200 OK``):
 
 .. code-block:: json
@@ -1627,8 +1639,8 @@ the server in batches of at most 10,000, the most it accepts per request.
 removed by the node plus L2 keys removed by the coordinator, and ``skipped``
 counts L1 keys the node refused plus L2 keys held back for an L2 pin (non-force
 only). A chunk resident in both tiers (``tier=all``) contributes to both counts,
-so ``affected`` may be up to ``2 x requested x world_size``. A sub-chunk
-sequence returns ``status`` ``"noop"``.
+so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
+``status`` ``"noop"``.
 
 **HTTP status codes:**
 

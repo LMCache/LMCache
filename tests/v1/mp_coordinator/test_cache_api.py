@@ -6,7 +6,7 @@ see ``test_quota_api.py``.
 """
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -484,10 +484,13 @@ def test_list_pins_pages_and_validates_bounds():
 # -- Delete dispatch (coordinator resolves; key-addressed L1 + L2 to the node) --
 
 
-def _delete_client() -> TestClient:
+def _delete_client(extra_config: Mapping[str, object] | None = None) -> TestClient:
     """A coordinator with a small chunk_size so short token sequences resolve."""
     config = MPCoordinatorConfig(
-        health_check_interval=0.0, eviction_check_interval=0.0, chunk_size=4
+        health_check_interval=0.0,
+        eviction_check_interval=0.0,
+        chunk_size=4,
+        extra_config=extra_config or {},
     )
     return TestClient(create_app(config))
 
@@ -882,14 +885,77 @@ def test_a_model_without_separate_groups_pins_exactly_as_before():
 
 
 @contextmanager
-def _registered_delete_client(deletes: list) -> Iterator[TestClient]:
-    with _delete_client() as client:
+def _registered_delete_client(
+    deletes: list, extra_config: Mapping[str, object] | None = None
+) -> Iterator[TestClient]:
+    with _delete_client(extra_config) as client:
         client.post(
             "/instances",
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         client.app.state.outbound_client = _mock_delete_server(deletes)
         yield client
+
+
+@pytest.mark.parametrize(
+    ("optional_tags", "request_form", "expected_variants"),
+    [
+        ([], "tokens", [""]),
+        (["variant"], "tokens", ["", "a", "b"]),
+        (["variant"], "tokens_with_variant", ["a"]),
+        (["variant"], "keys", [""]),
+    ],
+)
+def test_delete_only_ignores_configured_tags_omitted_from_token_queries(
+    optional_tags: list[str], request_form: str, expected_variants: list[str]
+) -> None:
+    deletes: list[dict[str, object]] = []
+    extra_config = (
+        {"token_delete_optional_tags": optional_tags} if optional_tags else {}
+    )
+    with _registered_delete_client(deletes, extra_config) as client:
+        ctx = client.app.state.ctx
+        revision = {"revision": "r1"}
+        keys_by_variant = {
+            "": _resolve_delete(ctx, tags=revision),
+            "a": _resolve_delete(ctx, tags={**revision, "variant": "a"}),
+            "b": _resolve_delete(ctx, tags={**revision, "variant": "b"}),
+        }
+        other_revision = _resolve_delete(ctx, tags={"revision": "r2", "variant": "a"})
+        other_salt = _resolve_delete(ctx, salt="bob", tags={**revision, "variant": "a"})
+        variant_keys = [key for keys in keys_by_variant.values() for key in keys]
+        _store(ctx, variant_keys + other_revision + other_salt)
+
+        if request_form == "keys":
+            body = {
+                "instance_id": "mp-1",
+                "keys": [_wire_key(key) for key in keys_by_variant[""]],
+            }
+        else:
+            tags = (
+                {**revision, "variant": "a"}
+                if request_form == "tokens_with_variant"
+                else revision
+            )
+            body = _delete_body("mp-1", tags=tags)
+        response = client.post("/cache/delete", json=body)
+
+        assert response.status_code == 200, response.text
+        expected = [
+            _wire_key(key)
+            for variant in expected_variants
+            for key in keys_by_variant[variant]
+        ]
+        [call] = deletes
+        dispatched = call["keys"]
+        assert isinstance(dispatched, list)
+        assert sorted(map(json.dumps, dispatched)) == sorted(map(json.dumps, expected))
+
+
+@pytest.mark.parametrize("value", ["variant", [1], [""], ["chunk_size"]])
+def test_invalid_token_delete_optional_tags_fail_startup(value: object) -> None:
+    with pytest.raises(ValueError, match="token_delete_optional_tags"):
+        _delete_client({"token_delete_optional_tags": value})
 
 
 def test_a_delete_reaches_every_object_group():
