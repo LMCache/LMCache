@@ -180,12 +180,6 @@ _COMPACT_UNEVICTABLE_ALLOWED = "/proc/sys/vm/compact_unevictable_allowed"
 _MLOCK_BACKENDS = ("rocm", "xpu")
 
 
-_SINGLE_REGION_L2_ADAPTERS = {
-    "nixl_store",
-    "nixl_store_dynamic",
-}
-
-
 def unwrap_l2_adapter_config(
     adapter_config: L2AdapterConfigBase,
 ) -> L2AdapterConfigBase:
@@ -211,14 +205,7 @@ def requires_single_l1_memory_region(
     """Return the adapter type requiring a single L1 memory region, if any."""
     adapter_config = unwrap_l2_adapter_config(adapter_config)
     type_name = get_type_name_for_config(adapter_config)
-    if type_name in _SINGLE_REGION_L2_ADAPTERS:
-        return type_name
-    if (
-        type_name == "mooncake_store"
-        and getattr(adapter_config, "setup_config", {}).get("protocol") == "rdma"
-    ):
-        return type_name
-    return None
+    return type_name if adapter_config.requires_single_l1_memory_region() else None
 
 
 def _check_hugepage_availability(size_in_bytes: int) -> None:
