@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Public-API unit tests for LMCache MP vLLM adapters. The MQ boundary is
+"""Public-API unit tests for LMCache MP vLLM adapters. The request client is
 stubbed (see ``fake_adapter``); no GPU or live server needed. End-to-end
 recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 
 # Standard
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Callable, ClassVar, cast
@@ -34,6 +35,7 @@ from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
+    RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
@@ -57,8 +59,8 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
 )
 
 
-class FakeMQClient:
-    """MessageQueueClient double that records close calls."""
+class FakeRequestClient:
+    """Request client double that records close calls."""
 
     def __init__(self, *_args, **_kwargs) -> None:
         self.closed = False
@@ -261,7 +263,7 @@ def _make_worker_adapter(
         )
     return LMCacheMPWorkerAdapter(
         server_url="tcp://127.0.0.1:0",
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy,
@@ -356,8 +358,9 @@ def _patch_transfer_context_factory(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         contexts.append(ctx)
         return ctx
@@ -370,7 +373,7 @@ def _patch_transfer_context_factory(
 
 def _patch_request_client_factory(
     monkeypatch: pytest.MonkeyPatch,
-    client: MagicMock | FakeMQClient,
+    client: MagicMock | FakeRequestClient,
 ) -> None:
     """Make the transport-neutral factory return the supplied client double."""
     factory = MagicMock(name="request_client_factory")
@@ -448,6 +451,87 @@ def fake_adapter(monkeypatch):
     adapter = _make_worker_adapter()
     req_client.reset_mock()
     return adapter, req_client, future
+
+
+@pytest.fixture
+def snapshot_scheduler(
+    fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]]:
+    """Construct a scheduler with independent mock clients for two servers."""
+    clients = {url: MagicMock(spec=RequestClient) for url in ("server-a", "server-b")}
+    for client in clients.values():
+        client.report_request_snapshot.return_value.query.return_value = False
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory,
+        "create",
+        lambda url, **kwargs: clients[url],
+    )
+    adapter = LMCacheMPSchedulerAdapter(
+        server_urls=list(clients),
+        context=MagicMock(),
+        model_name="test-model",
+        vllm_block_size=16,
+        parallel_strategy=ParallelStrategy(
+            vllm_world_size=2,
+            vllm_worker_id=0,
+            tp_size=2,
+            pp_size=1,
+            n_servers=2,
+        ),
+    )
+    try:
+        yield adapter, clients
+    finally:
+        adapter.shutdown()
+
+
+def test_request_snapshots_do_not_wait_for_previous_reports(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+) -> None:
+    """Send every step, including empty snapshots, without waiting for replies."""
+    adapter, clients = snapshot_scheduler
+    requests = (RequestSnapshotEntry("waiting", (1, 2, 3), -1, 1.0, "WAITING"),)
+    adapter.report_request_snapshot(requests, "priority")
+    first = clients["server-a"].report_request_snapshot.call_args.args[0]
+    assert first.requests == requests
+    assert first.model_name == "test-model"
+    assert first.scheduling_policy == "priority"
+    assert first.scheduler_id
+    assert first.sequence > 0
+    clients["server-b"].report_request_snapshot.assert_called_once_with(first)
+
+    adapter.report_request_snapshot((), "priority")
+    for client in clients.values():
+        assert client.report_request_snapshot.call_count == 2
+        future = client.report_request_snapshot.return_value
+        future.result.assert_not_called()
+        future.wait.assert_not_called()
+
+    latest = clients["server-a"].report_request_snapshot.call_args.args[0]
+    assert latest.requests == ()
+    assert latest.scheduler_id == first.scheduler_id
+    assert latest.sequence > first.sequence
+    clients["server-b"].report_request_snapshot.assert_called_with(latest)
+
+
+def test_request_snapshots_skip_unhealthy_servers(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+) -> None:
+    """Snapshot reporting respects the adapter's existing health decision."""
+    adapter, clients = snapshot_scheduler
+    adapter.maybe_submit_lookup_request("lookup", list(range(256)))
+    FakeHeartbeatThread.instances[0].health_event.clear()
+    assert not adapter.is_healthy
+    assert adapter.report_request_snapshot((), "fcfs") is False
+    for client in clients.values():
+        client.report_request_snapshot.assert_not_called()
+
+    FakeHeartbeatThread.instances[0].health_event.set()
+    assert adapter.is_healthy
+    assert adapter.report_request_snapshot((), "fcfs") is True
+    for client in clients.values():
+        client.report_request_snapshot.assert_called_once()
 
 
 def test_scheduler_reset_cache_clears_every_server_without_force(
@@ -538,12 +622,12 @@ def test_scheduler_adapter_does_not_autostart(monkeypatch) -> None:
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", maybe_start)
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    _patch_request_client_factory(monkeypatch, FakeMQClient())
+    _patch_request_client_factory(monkeypatch, FakeRequestClient())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
     LMCacheMPSchedulerAdapter(
         server_urls=["tcp://localhost:5555"],
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(),
@@ -578,7 +662,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
 
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=servers,
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=ParallelStrategy(
@@ -622,7 +706,7 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", FakeHeartbeatThread)
     adapter = LMCacheMPSchedulerAdapter(
         server_urls=[server],
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(),
@@ -644,8 +728,8 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
     )
 
 
-def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
-    """Actual worker 0 ensures the MP server is ready before MQ connects."""
+def test_worker_zero_autostarts_before_request_client(monkeypatch) -> None:
+    """Actual worker 0 ensures the MP server is ready before the client connects."""
     events: list[str] = []
     launcher = MagicMock(name="launcher")
 
@@ -654,33 +738,35 @@ def test_worker_zero_autostarts_before_mq_client(monkeypatch) -> None:
         assert kwargs["server_url"] == "tcp://localhost:5555"
         return launcher
 
-    class RecordingMQClient(FakeMQClient):
+    class RecordingRequestClient(FakeRequestClient):
         def __init__(self, *_args, **_kwargs) -> None:
-            events.append("mq_client")
+            events.append("request_client")
             super().__init__(*_args, **_kwargs)
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", fake_maybe_start)
     wait_for_server = MagicMock(name="wait_for_mp_server_from_url")
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", RecordingMQClient)
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory, "create", RecordingRequestClient
+    )
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     LMCacheMPWorkerAdapter(
         server_url="tcp://localhost:5555",
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=_parallel_strategy(vllm_worker_id=0),
         extra_config={"lmcache.mp.autostart": True},
     )
 
-    assert events == ["maybe_start", "mq_client"]
+    assert events == ["maybe_start", "request_client"]
     wait_for_server.assert_not_called()
     launcher.shutdown.assert_not_called()
 
 
-def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
+def test_nonzero_worker_waits_before_request_client(monkeypatch) -> None:
     """Nonzero vLLM worker ranks wait even when ``kv_worker_id`` is zero."""
     events: list[str] = []
 
@@ -688,9 +774,9 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
         events.append("wait_for_server")
         assert kwargs["server_url"] == "tcp://localhost:5555"
 
-    class RecordingMQClient(FakeMQClient):
+    class RecordingRequestClient(FakeRequestClient):
         def __init__(self, *_args, **_kwargs) -> None:
-            events.append("mq_client")
+            events.append("request_client")
             super().__init__(*_args, **_kwargs)
 
     maybe_start = MagicMock(name="maybe_start_mp_server_from_url")
@@ -698,13 +784,15 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
     monkeypatch.setattr(
         adapter_mod, "wait_for_mp_server_from_url", fake_wait_for_server
     )
-    monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", RecordingMQClient)
+    monkeypatch.setattr(
+        adapter_mod.RequestClientFactory, "create", RecordingRequestClient
+    )
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     LMCacheMPWorkerAdapter(
         server_url="tcp://localhost:5555",
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         # Rank 1 must wait rather than race rank 0 for server ownership.
@@ -712,7 +800,7 @@ def test_nonzero_worker_waits_before_mq_client(monkeypatch) -> None:
         extra_config={"lmcache.mp.autostart": True},
     )
 
-    assert events == ["wait_for_server", "mq_client"]
+    assert events == ["wait_for_server", "request_client"]
     maybe_start.assert_not_called()
 
 
@@ -723,13 +811,13 @@ def test_legacy_worker_adapter_does_not_autostart(monkeypatch) -> None:
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", maybe_start)
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    _patch_request_client_factory(monkeypatch, FakeMQClient())
+    _patch_request_client_factory(monkeypatch, FakeRequestClient())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     LMCacheMPWorkerAdapter(
         "tcp://localhost:5555",
-        MagicMock(name="zmq_context"),
+        None,
         "test-model",
         1,
         0,
@@ -746,7 +834,7 @@ def test_worker_adapter_does_not_shutdown_autostarted_server_on_init_failure(
 ) -> None:
     """Worker init failure does not call the launcher's shutdown method."""
     launcher = MagicMock(name="launcher")
-    fake_client = FakeMQClient()
+    fake_client = FakeRequestClient()
 
     monkeypatch.setattr(
         adapter_mod,
@@ -768,7 +856,7 @@ def test_worker_adapter_does_not_shutdown_autostarted_server_on_init_failure(
     with pytest.raises(ConnectionError, match="Cannot reach the LMCache MP server"):
         LMCacheMPWorkerAdapter(
             server_url="tcp://localhost:5555",
-            context=MagicMock(name="zmq_context"),
+            context=None,
             model_name="test-model",
             vllm_block_size=16,
             parallel_strategy=_parallel_strategy(),
@@ -793,7 +881,7 @@ def test_register_kv_caches_updates_kv_caches_and_submits(fake_adapter):
 
 
 def test_register_kv_caches_raises_connection_error_on_timeout(fake_adapter):
-    """Public register_kv_caches surfaces ConnectionError on MQ timeout."""
+    """Public register_kv_caches surfaces ConnectionError on request timeout."""
     adapter, _send_mock, future = fake_adapter
     future.result.side_effect = TimeoutError("server down")
 
@@ -826,8 +914,9 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)
@@ -844,11 +933,21 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
     contexts[1].close.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "extra_config,expected_set_id",
+    [
+        ({}, "env-set"),
+        ({"lmcache.mp.worker_set_id": "config-set"}, "config-set"),
+        ({"lmcache.mp.worker_set_id": ""}, None),
+    ],
+)
 def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
-    fake_adapter, monkeypatch
+    fake_adapter, monkeypatch, extra_config, expected_set_id
 ):
     """CPU-only capability fallback registers without requiring an event."""
-    adapter, req_client, _ = fake_adapter
+    _, req_client, _ = fake_adapter
+    monkeypatch.setenv("LMCACHE_WORKER_SET_ID", "env-set")
+    adapter = _make_worker_adapter(extra_config=extra_config)
     monkeypatch.setattr(
         "lmcache.v1.client.worker_transfer._supports_async_primitives",
         lambda: False,
@@ -864,8 +963,14 @@ def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
 
     assert adapter.kv_caches is cpu_kv
     req_client.register_kv_cache_engine_driven_context.assert_called_once()
-    assert len(req_client.register_kv_cache_engine_driven_context.call_args.args) == 1
+    (payload,) = req_client.register_kv_cache_engine_driven_context.call_args.args
+    assert payload.worker_set_id == expected_set_id
     assert adapter.create_recorded_event() is None
+
+
+def test_worker_set_id_requires_a_string(fake_adapter):
+    with pytest.raises(ValueError, match="lmcache.mp.worker_set_id must be a string"):
+        _make_worker_adapter(extra_config={"lmcache.mp.worker_set_id": 42})
 
 
 def test_register_kv_caches_tuple_caches_use_engine_driven_context(
@@ -1118,8 +1223,9 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         req_client: RequestClient,
         mode: str | None,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del instance_id, req_client, fd_channel_path
+        del instance_id, req_client, fd_channel_path, worker_set_id
         calls.append(("create_transfer_context", is_isolated_ipc(), mode))
         return transfer_ctx
 
@@ -1808,7 +1914,7 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
     )
     adapter = _NullingTransferCtxAdapter(
         server_url="tcp://127.0.0.1:0",
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="test-model",
         vllm_block_size=16,
         parallel_strategy=parallel_strategy,
@@ -1918,8 +2024,9 @@ def test_recover_after_shutdown_discards_registered_ctx(
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
         contexts.append(ctx)
@@ -2166,8 +2273,9 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         req_client: RequestClient,
         mode: str,
         fd_channel_path: str,
+        worker_set_id: str | None,
     ) -> MagicMock:
-        del kv_caches, instance_id, req_client, mode, fd_channel_path
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)

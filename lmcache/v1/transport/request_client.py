@@ -17,6 +17,7 @@ from lmcache.v1.common.custom_types import (
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
+    RequestSnapshot,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format.types import LayoutHints
@@ -45,6 +46,7 @@ class RequestClient(Protocol):
         engine_group_infos: list[EngineGroupInfo],
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
+        worker_set_id: str | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
@@ -53,16 +55,17 @@ class RequestClient(Protocol):
         server default.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
-        A rejection raises MPRequestError with the server's reason and code
-        INVALID_ARGUMENT on gRPC or invalid_argument on ZMQ, where the details
-        include the operation name. A gRPC outage raises MPServerUnavailableError;
-        a ZMQ wait can expire with LMCacheTimeoutError, as before.
+        A rejection raises MPRequestError with code INVALID_ARGUMENT and the
+        server's reason. A transport disconnect raises MPServerUnavailableError,
+        and a caller wait timeout raises LMCacheTimeoutError.
         Profiles do not activate native event output; bindings come separately.
         """
         ...
 
     @rpc_method
-    def unregister_kv_cache(self, instance_id: int) -> MessagingFuture[None]: ...
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> MessagingFuture[None]: ...
 
     @rpc_method
     def register_q_cache(
@@ -171,7 +174,7 @@ class RequestClient(Protocol):
 
     @rpc_method
     def unregister_kv_cache_engine_driven_context(
-        self, instance_id: int
+        self, instance_id: int | None = None, worker_set_id: str | None = None
     ) -> MessagingFuture[None]: ...
 
     @rpc_method
@@ -210,6 +213,9 @@ class RequestClient(Protocol):
     def clear(self, force: bool = False) -> MessagingFuture[None]: ...
 
     @rpc_method
+    def list_worker_sets(self) -> MessagingFuture[list[str]]: ...
+
+    @rpc_method
     def get_chunk_size(self) -> MessagingFuture[int]: ...
 
     @rpc_method
@@ -229,6 +235,20 @@ class RequestClient(Protocol):
         model_name: str,
         records: list[BlockAllocationRecord],
     ) -> MessagingFuture[None]: ...
+
+    @rpc_method
+    def report_request_snapshot(
+        self, snapshot: RequestSnapshot
+    ) -> MessagingFuture[None]:
+        """Publish observed requests to the server's best-effort event bus.
+
+        Args:
+            snapshot: Immutable scheduler observations, including empty updates.
+
+        Returns:
+            A future for handler completion, not subscriber delivery.
+        """
+        ...
 
     @rpc_method
     def noop(self) -> MessagingFuture[str]: ...

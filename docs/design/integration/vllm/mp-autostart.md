@@ -16,7 +16,7 @@ multi-node deployments, remote servers, crash recovery, or automatic restart.
 
 vLLM creates worker KV connectors before the scheduler KV connector. Starting
 the MP server from the scheduler would make workers race the server startup and
-potentially time out while creating their message queue clients.
+potentially time out while creating their request clients.
 
 To avoid that ordering problem, the worker adapter owns startup:
 
@@ -54,14 +54,12 @@ The launcher uses the connector's resolved server URL. When
 `lmcache.mp.server_urls` is set, `lmcache.mp.host` and `lmcache.mp.port` are
 ignored, including during auto-start. Otherwise the connector builds the URL
 from those host/port settings.
-The URL scheme picks the server transport: `grpc://` starts a gRPC server
-(`--transport grpc`) and `tcp://` starts a deprecated ZMQ server
-(`--transport zmq`). `grpc+unix://` is not
+The URL scheme picks the server transport: both `grpc://` and `tcp://` start a
+gRPC server (`--transport grpc`). `grpc+unix://` is not
 accepted, because auto-start binds a local TCP port.
 Only `localhost` and `127.0.0.1` are accepted. IPv6 endpoints (including `::1`)
-raise `ValueError` before probing or starting a process: the MP ZMQ transport
-does not enable IPv6 sockets. Disabling auto-start leaves connect-only behavior
-unchanged. Endpoint CLI flags
+raise `ValueError` before probing or starting a process. Disabling auto-start
+leaves connect-only behavior unchanged. Endpoint CLI flags
 `--host`, `--port`, `--http-host`, and `--transport` are rejected in
 `server_args` because the autostarted server must bind the same local endpoint,
 over the same transport, that the connector will use.
@@ -84,7 +82,7 @@ timeout, the launcher terminates that owned process and raises `ConnectionError`
 If the server is already healthy, worker 0 does not start another process.
 
 The started process runs `lmcache.v1.multiprocess.http_server`, which only the
-full `lmcache` distribution ships. When no server is healthy and that package
+full `lmcache` distribution ships. When no server is healthy and that module
 cannot be found, as with only `lmcache-client` installed, worker 0 raises
 `RuntimeError` before spawning, naming the full distribution. A healthy server
 is still reused in that environment.

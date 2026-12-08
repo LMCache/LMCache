@@ -62,6 +62,8 @@ uv pip install \
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE:-0.0.0+ci}"
 
 uv pip uninstall cupy-cuda12x 2>/dev/null || true
+. tools/ensure_rust.sh
+uv pip install -c requirements/build.txt setuptools-rust
 uv pip install -e . --no-build-isolation
 
 uv pip install -r requirements/proto.txt
