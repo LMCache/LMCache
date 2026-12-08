@@ -743,3 +743,67 @@ def test_flush_inflight_stores_waits_for_pending_multigroup_gather(
     assert flushed.is_set()
     assert future.result(timeout=1) is True
     ctx.close()
+
+
+def _create_context_on(monkeypatch: pytest.MonkeyPatch, device: str) -> MagicMock:
+    """Create an engine-driven context for KV caches reported to be on ``device``.
+
+    Args:
+        monkeypatch: Pytest fixture for replacing the accelerator module.
+        device: Device the KV caches are reported to be on.
+
+    Returns:
+        The fake accelerator module that saw the calls.
+    """
+    fake_torch_dev = MagicMock()
+    monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
+    monkeypatch.setattr(worker_transfer, "get_device", lambda _t: torch.device(device))
+    monkeypatch.setattr(
+        worker_transfer, "_build_engine_driven_context", lambda *_a, **_k: object()
+    )
+    worker_transfer.create_transfer_context(
+        {"layer.0": torch.zeros(1)},
+        instance_id=1,
+        req_client=MagicMock(),
+        mode="engine_driven",
+    )
+    return fake_torch_dev
+
+
+def test_create_builds_context_on_kv_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A context for cuda:1 is built inside ``torch_dev.device(1)``."""
+    fake_torch_dev = _create_context_on(monkeypatch, "cuda:1")
+    fake_torch_dev.device.assert_called_once_with(1)
+    guard = fake_torch_dev.device.return_value
+    guard.__enter__.assert_called_once()
+    guard.__exit__.assert_called_once()
+
+
+def test_create_does_not_switch_device_for_cpu_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU KV caches have no accelerator device to switch to."""
+    fake_torch_dev = _create_context_on(monkeypatch, "cpu")
+    fake_torch_dev.device.assert_not_called()
+
+
+def test_create_survives_device_switch_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failing device switch is logged and does not stop context creation."""
+    fake_torch_dev = MagicMock()
+    fake_torch_dev.device.side_effect = RuntimeError("device switch failed")
+    monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
+    monkeypatch.setattr(
+        worker_transfer, "get_device", lambda _t: torch.device("cuda:1")
+    )
+    monkeypatch.setattr(
+        worker_transfer, "_build_engine_driven_context", lambda *_a, **_k: object()
+    )
+    ctx = worker_transfer.create_transfer_context(
+        {"layer.0": torch.zeros(1)},
+        instance_id=1,
+        req_client=MagicMock(),
+        mode="engine_driven",
+    )
+    assert ctx is not None

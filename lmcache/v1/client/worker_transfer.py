@@ -3,7 +3,8 @@
 
 # Standard
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from math import lcm
 from typing import Any, Callable, Protocol, cast
@@ -263,6 +264,26 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
     if not kv_caches:
         raise ValueError("Transfer requires at least one KV cache")
     return get_device(next(iter(kv_caches.values())))
+
+
+@contextmanager
+def _on_kv_device(kv_caches: dict[str, torch.Tensor]) -> Iterator[None]:
+    """Run a block with the calling thread on the KV caches' device.
+    
+    If the switch fails, it is logged and the block runs on the thread's
+    current device.
+
+    Args:
+        kv_caches: Worker KV cache tensors keyed by layer name.
+    """
+    with ExitStack() as stack:
+        try:
+            device = _get_kv_device(kv_caches)
+            if device.type != "cpu" and device.index is not None:
+                stack.enter_context(torch_dev.device(device.index))
+        except Exception:
+            logger.exception("Failed to switch to the KV cache device")
+        yield
 
 
 class TransferContext(ABC):
@@ -1782,4 +1803,5 @@ def create_transfer_context(
         return _build_lmcache_driven_context(
             device_type, instance_id, req_client, fd_channel_path, worker_set_id
         )
-    return _build_engine_driven_context(instance_id, req_client, worker_set_id)
+    with _on_kv_device(kv_caches):
+        return _build_engine_driven_context(instance_id, req_client, worker_set_id)
