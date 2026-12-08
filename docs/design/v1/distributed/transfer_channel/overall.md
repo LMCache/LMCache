@@ -212,10 +212,11 @@ points:
   one descriptor per alignment page of the whole L1, so the handshake, the
   memory held per peer, and the work of each submit would grow with bytes
   instead of objects; KV objects are few and large (one per chunk and object
-  group). Submits resolve the remote agent on every call while the handshake
-  server may add agents, so the context serializes `initialize_xfer` and
-  `add_remote_agent` under one lock instead of relying on nixl's internal
-  locking, which is off by default.
+  group). Submits resolve the remote agent and the local registrations on
+  every call while the handshake server may add agents and a caller may
+  register a region, so the context serializes `initialize_xfer`,
+  `add_remote_agent` and memory (de)registration under one lock instead of
+  relying on nixl's internal locking, which is off by default.
 - **Handshake timeout.** The dialing side sets a `RCVTIMEO` of
   `_HANDSHAKE_TIMEOUT_MS` (60 s) on the handshake socket. A wrong/unreachable
   url or a blocked port therefore raises a clear `TimeoutError` instead of
