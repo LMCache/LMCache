@@ -23,11 +23,11 @@ import threading
 import numpy as np
 
 # First Party
+from lmcache.v1.common.identity import identity_tags_match
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     STORED_LAYOUT_TAG,
     ObjectKey,
-    ObjectKeyIdentity,
     Tier,
 )
 from lmcache.v1.mp_coordinator.api import (
@@ -57,16 +57,8 @@ from lmcache.v1.mp_coordinator.utils.encoding import decode_key, encode_key
 
 logger = init_logger(__name__)
 
-
-def _without_stored_layout(identity: ObjectKeyIdentity) -> ObjectKeyIdentity:
-    """``identity`` without the stored-layout tag, which token-resolved keys
-    cannot know; chunk matching ignores it like the object group."""
-    if STORED_LAYOUT_TAG not in identity.tags:
-        return identity
-    return replace(
-        identity,
-        tags={k: v for k, v in identity.tags.items() if k != STORED_LAYOUT_TAG},
-    )
+#: Token-resolved keys cannot know the layout tag, so matching ignores it.
+_LAYOUT_TAG = frozenset({STORED_LAYOUT_TAG})
 
 
 # Token ids are held as ``uint32``: a few hundred bytes per chunk instead
@@ -349,11 +341,13 @@ class KeyDirectory(View):
             lookup_stats.chunks_found += chunks_found
             lookup_stats.chunks_found_per_request.observe(chunks_found)
 
-    def get_stored_keys_of_chunks(self, keys: list[ObjectKey]) -> list[ObjectKey]:
+    def get_stored_keys_of_chunks(
+        self, keys: list[ObjectKey], *, optional_tags: frozenset[str] = frozenset()
+    ) -> list[ObjectKey]:
         """Return every stored copy of the chunks ``keys`` name.
 
         A key names its chunk: the copies are the stored keys that share its
-        chunk hash, model, cache salt, tags and world size, in any object
+        chunk hash, model, cache salt, matching tags and world size, in any object
         group and on any kv rank. A delete by key uses this, so any one of a
         chunk's keys removes the whole chunk rather than one rank's share of
         it. Another world size's copy is a different parallel setup's
@@ -361,10 +355,12 @@ class KeyDirectory(View):
 
         Args:
             keys: Keys naming the chunks.
+            optional_tags: Names to ignore on stored copies when missing from
+                the query key. Tags match exactly by default.
 
         Returns:
             Each key, then the other stored copies of its chunk ordered by
-            ``(object_group_id, kv_rank)``; a key reached twice is returned
+            ``(object_group_id, kv_rank, tags)``; a key reached twice is returned
             once, at its first position.
         """
         with self._lock:
@@ -374,8 +370,12 @@ class KeyDirectory(View):
                 stored_copies.update(
                     dict.fromkeys(
                         sorted(
-                            self._get_stored_copies_of_chunk(key),
-                            key=lambda copy: (copy.object_group_id, copy.kv_rank),
+                            self._get_stored_copies_of_chunk(key, optional_tags),
+                            key=lambda copy: (
+                                copy.object_group_id,
+                                copy.kv_rank,
+                                tuple(copy.identity.tags.items()),
+                            ),
                         )
                     )
                 )
@@ -403,29 +403,34 @@ class KeyDirectory(View):
                 expanded_keys.extend(key_in_each_group)
             return expanded_keys
 
-    def _get_stored_copies_of_chunk(self, key: ObjectKey) -> list[ObjectKey]:
-        """Return the stored keys of ``key``'s chunk in its parallel setup:
-        same chunk hash, model, salt, tags and world size, any group or rank.
+    def _get_stored_copies_of_chunk(
+        self, key: ObjectKey, optional_tags: frozenset[str]
+    ) -> list[ObjectKey]:
+        """Match chunk copies across groups and ranks, with query-specific tags.
 
         Call under the directory lock.
         """
         chunk_binding = self._token_bindings.get(key.chunk_hash)
         if chunk_binding is None:
             return []
-        world_size = ObjectKey.WorldSizeFromKVRank(key.identity.kv_rank)
-        wanted = _without_stored_layout(key.identity)
+        identity = key.identity
+        world_size = ObjectKey.WorldSizeFromKVRank(identity.kv_rank)
         return [
             stored_key
             for stored_key in chunk_binding.keys
             if ObjectKey.WorldSizeFromKVRank(stored_key.identity.kv_rank) == world_size
-            and _without_stored_layout(
-                replace(
-                    stored_key.identity,
-                    object_group_id=key.identity.object_group_id,
-                    kv_rank=key.identity.kv_rank,
-                )
+            and identity_tags_match(
+                stored_key.identity.tags,
+                identity.tags,
+                optional_tags=optional_tags | _LAYOUT_TAG,
             )
-            == wanted
+            and replace(
+                stored_key.identity,
+                object_group_id=identity.object_group_id,
+                kv_rank=identity.kv_rank,
+                tags=identity.tags,
+            )
+            == identity
         ]
 
     def _get_stored_keys_in_other_groups(self, key: ObjectKey) -> list[ObjectKey]:
@@ -437,15 +442,20 @@ class KeyDirectory(View):
         chunk_binding = self._token_bindings.get(key.chunk_hash)
         if chunk_binding is None:
             return []
-        wanted = _without_stored_layout(key.identity)
+        identity = key.identity
         return [
             stored_key
             for stored_key in chunk_binding.keys
             if stored_key.object_group_id != key.object_group_id
-            and _without_stored_layout(
-                replace(stored_key.identity, object_group_id=key.object_group_id)
+            and identity_tags_match(
+                stored_key.identity.tags, identity.tags, optional_tags=_LAYOUT_TAG
             )
-            == wanted
+            and replace(
+                stored_key.identity,
+                object_group_id=identity.object_group_id,
+                tags=identity.tags,
+            )
+            == identity
         ]
 
     def with_stored_layouts(self, keys: list[ObjectKey]) -> list[ObjectKey]:
@@ -465,12 +475,16 @@ class KeyDirectory(View):
                 if binding is None or key in binding.keys:
                     resolved.append(key)
                     continue
-                wanted = _without_stored_layout(key.identity)
                 resolved.extend(
                     [
                         k
                         for k in binding.keys
-                        if _without_stored_layout(k.identity) == wanted
+                        if identity_tags_match(
+                            k.identity.tags,
+                            key.identity.tags,
+                            optional_tags=_LAYOUT_TAG,
+                        )
+                        and replace(k.identity, tags=key.identity.tags) == key.identity
                     ]
                     or [key]
                 )

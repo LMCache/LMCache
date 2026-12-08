@@ -752,6 +752,12 @@ through openEuler ``libnds.so`` and the ``nds_p2p`` driver
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on
        ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely.
+   * - ``--gds-l1-io-concurrency``
+     - ``0``
+     - Aligned GDS transfers a GPU cache context keeps in flight at once, 0
+       to 4, each on its own stream. Needs cuFile and direct IO; 0 keeps
+       transfers in order on the context's stream. In the JSON L1 form the
+       key is ``io_concurrency``.
 
 L1 Manager TTLs
 ----------------
@@ -1132,6 +1138,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.save_decode_cache``
      - ``false``
      - Cache generated tokens in addition to prompt tokens.
+   * - ``lmcache.mp.rebuild_sliding_window``
+     - ``false``
+     - Opt into vLLM's bounded SWA replay for DeepSeek-V4 on ROCm. With PCP
+       size 1 and replay enabled in vLLM, LMCache stores the compressed KV
+       and vLLM approximately rebuilds the SWA and compressor state after a
+       prefix hit.
    * - ``lmcache.mp.save_unfull_chunk``
      - ``false``
      - Also cache the trailing partial chunk of each prompt, covering the

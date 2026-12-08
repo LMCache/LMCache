@@ -784,7 +784,7 @@ def test_lazy_l1_objects_copy_through_the_boundary_splitting_helper(
     import torch
 
     # First Party
-    from lmcache.v1.memory_allocators.lazy_memory_allocator import (
+    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
         LazyMemoryAllocator,
     )
 
