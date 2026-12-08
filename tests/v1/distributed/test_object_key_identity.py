@@ -14,10 +14,32 @@ import msgspec
 import pytest
 
 # First Party
+from lmcache.v1.common.identity import identity_tags_match
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
 from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
 from tests.import_utils import lmcache_subprocess_env
+
+
+@pytest.mark.parametrize(
+    ("stored", "query", "optional_tags", "matches"),
+    [
+        ({"variant": "a"}, {}, frozenset(), False),
+        ({"variant": "a"}, {}, frozenset({"variant"}), True),
+        ({}, {}, frozenset({"variant"}), True),
+        ({"variant": "a"}, {"variant": "a"}, frozenset({"variant"}), True),
+        ({"variant": "b"}, {"variant": "a"}, frozenset({"variant"}), False),
+        ({}, {"variant": "a"}, frozenset({"variant"}), False),
+        ({"revision": "r1", "variant": "a"}, {}, frozenset({"variant"}), False),
+    ],
+)
+def test_identity_tags_match(
+    stored: dict[str, str],
+    query: dict[str, str],
+    optional_tags: frozenset[str],
+    matches: bool,
+) -> None:
+    assert identity_tags_match(stored, query, optional_tags=optional_tags) is matches
 
 
 def test_existing_constructors_share_one_identity() -> None:
