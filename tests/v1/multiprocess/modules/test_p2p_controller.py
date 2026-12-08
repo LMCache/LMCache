@@ -899,6 +899,27 @@ def test_poll_cycle_new_id_at_held_url_replaces_old_adapter_first():
     assert controller.report_status()["p2p_peers"] == ["new"]
 
 
+def test_poll_cycle_superseded_registration_stays_ignored():
+    """After a newer registration took over a URL and left, the older one,
+    still listed until it goes stale, is not connected to again; the same id
+    registering anew is."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8, 9]
+    client = _enable_polling(controller, advertise_url="me:1")
+    old = _entry("old", "tc:1", registration_time=10.0)
+
+    _poll(controller, client, [old])
+    _poll(controller, client, [_entry("new", "tc:1", registration_time=20.0), old])
+    _poll(controller, client, [old])
+
+    assert ctx.storage_manager.add_l2_adapter.call_count == 2
+
+    _poll(controller, client, [_entry("old", "tc:1", registration_time=30.0)])
+
+    assert ctx.storage_manager.add_l2_adapter.call_count == 3
+    assert "old" in controller.report_status()["p2p_peers"]
+
+
 def test_poll_cycle_keeps_latest_registration_per_url():
     """Of two ids listed at one transfer URL, only the most recently
     registered one, the process listening there now, gets an adapter."""
