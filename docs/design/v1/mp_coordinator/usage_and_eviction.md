@@ -248,10 +248,10 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``GET`` | ``/cache/pins`` | Page through the pin table, filterable by ``cache_salt`` / ``model_name`` |
 | ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
 
-For token deletes, the controller resolves the optional tags and the directory
-matches variants by chunk hash and identity. The route checks their placements
-against the target's L1 and primary L2 adapter, using the target's declared
-backend to identify a shared pool. Only dispatched L2 variants can lose pins.
+For token deletes, the directory matches variants by chunk hash and identity.
+The route limits extra matches to placements on the target or in its declared
+shared pools. Both ``l2`` and ``all`` use L2 evidence before passing these keys
+to the existing delete flow, which can clear L2 pins on a forced delete.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with

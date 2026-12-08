@@ -1619,7 +1619,9 @@ A listed tag matches any stored value when omitted from the query's ``tags``.
 Token requests can replace the default with ``optional_tags``. Send ``[]`` for
 exact matching. Use tag names without ``lmcache.tag.``. The internal
 ``chunk_size`` tag is reserved. The ``keys`` form rejects ``optional_tags``.
-Extra variants must have an indexed placement on the target's L1 or primary L2.
+Extra variants require an indexed placement on the target or in a shared pool
+it declares. Requests for ``all`` use L2 placements to select extra variants.
+Use ``l1`` to select variants stored only in L1.
 
 **Response** (``200 OK``):
 

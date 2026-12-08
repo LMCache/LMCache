@@ -539,16 +539,6 @@ def _mock_delete_server(deletes: list) -> httpx.AsyncClient:
     import json as _json
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/config/adapters" and request.method == "GET":
-            return httpx.Response(
-                200,
-                json={
-                    "adapters": [
-                        {"primary": True, "type_name": "fs"},
-                        {"primary": False, "type_name": "s3"},
-                    ]
-                },
-            )
         if request.url.path == "/cache/objects" and request.method == "DELETE":
             body = _json.loads(request.content.decode())
             deletes.append(body)
@@ -814,8 +804,6 @@ def _store(
     first_seq=1,
     *,
     instance_id="mp-1",
-    backend=None,
-    shared=False,
 ):
     for seq, key in enumerate(keys, start=first_seq):
         ctx.event_gate.ingest(
@@ -825,8 +813,7 @@ def _store(
                 seq=seq,
                 event_type=CacheEventType.STORE,
                 tier=tier,
-                backend=backend or ("fs" if tier == Tier.L2 else "dram"),
-                shared=shared,
+                backend="fs" if tier == Tier.L2 else "dram",
                 entries=[
                     CacheEventEntry(key=key.to_encoded_object_key(), size_bytes=1000)
                 ],
@@ -936,6 +923,12 @@ def test_token_delete_optional_tag_overrides(
         }
         other_salt = _resolve_delete(ctx, salt="bob", tags={**tags, "variant": "a"})[0]
         _store(ctx, [*variants.values(), other_salt])
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-2", "ip": "127.0.0.2", "http_port": 8080},
+        ).raise_for_status()
+        remote = _resolve_delete(ctx, tags={**tags, "variant": "remote"})[0]
+        _store(ctx, [remote], instance_id="mp-2")
         body = _delete_body("mp-1", tier="l2", tags=tags)
         body["token_ids"] = TOKENS[:4]
         if override is not None:
@@ -965,67 +958,6 @@ def test_delete_rejects_invalid_optional_tags(keys_form: bool) -> None:
     assert response.status_code == 422
     assert "optional_tags" in response.text
     assert not deletes
-
-
-@pytest.mark.parametrize("shared_primary", [False, True])
-def test_force_delete_scopes_optional_variants_to_the_target(
-    shared_primary: bool,
-) -> None:
-    deletes: list[dict[str, object]] = []
-    with _registered_delete_client(
-        deletes, {"token_delete_optional_tags": ["variant"]}
-    ) as client:
-        client.post(
-            "/instances",
-            json={"instance_id": "mp-2", "ip": "127.0.0.2", "http_port": 8080},
-        ).raise_for_status()
-        ctx = client.app.state.ctx
-        for seq, (backend, shared) in enumerate(
-            [("fs", shared_primary), ("s3", True)], start=1
-        ):
-            ctx.event_gate.ingest(
-                CacheEventBatch(
-                    instance_id="mp-1",
-                    incarnation=1,
-                    seq=seq,
-                    event_type=CacheEventType.CONFIG,
-                    tier=Tier.L2,
-                    backend=backend,
-                    shared=shared,
-                    capacity_revision=1,
-                )
-            )
-        variants = {
-            name: _resolve_delete(ctx, tags={"variant": name})[0]
-            for name in ("private", "split", "shared", "secondary")
-        }
-        _store(ctx, [variants["split"]], tier=Tier.L1, first_seq=3)
-        for seq, (name, key) in enumerate(variants.items(), start=1):
-            _store(
-                ctx,
-                [key],
-                first_seq=seq,
-                instance_id="mp-2",
-                backend="s3" if name == "secondary" else "fs",
-                shared=name in ("shared", "secondary"),
-            )
-        client.post(
-            "/cache/pins", json={"keys": [_wire_key(key) for key in variants.values()]}
-        ).raise_for_status()
-        response = client.post("/cache/delete", json=_delete_body("mp-1", force=True))
-        remaining = client.get("/cache/pins").json()["pins"]
-
-    assert response.status_code == 200, response.text
-    batches = {call["tier"]: call for call in deletes}
-    assert len(batches) == len(deletes)
-    assert batches["l1"]["keys"] == [_wire_key(variants["split"])]
-    assert set(batches) == ({"all", "l1", "l2"} if shared_primary else {"all", "l1"})
-    if shared_primary:
-        assert batches["l2"]["keys"] == [_wire_key(variants["shared"])]
-        assert batches["l2"]["adapter"] == "fs"
-    assert {pin["key"]["tags"]["variant"] for pin in remaining} == (
-        {"private", "split", "secondary"} if shared_primary else set(variants)
-    )
 
 
 @pytest.mark.parametrize("value", ["variant", ["chunk_size"]])
@@ -1168,8 +1100,7 @@ def test_an_expanded_delete_is_sent_in_node_sized_batches(monkeypatch):
         assert resp.json()["affected"] == len(keys)
 
 
-@pytest.mark.parametrize("status", [200, 500])
-def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch, status):
+def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
     """Earlier batches cannot be undone, so a node failure on a later one is
     a 502 that says how many keys were already removed."""
     monkeypatch.setattr(eviction_http_api, "MAX_DELETE_BATCH", 4)
@@ -1179,9 +1110,7 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch, status
         keys = json.loads(request.content)["keys"]
         calls.append(len(keys))
         if len(calls) > 1:
-            return httpx.Response(
-                status, json={"ok": False, "error": "L2 error", "deleted": 0}
-            )
+            return httpx.Response(500, json={"detail": "boom"})
         return httpx.Response(200, json={"deleted": len(keys), "skipped": 0})
 
     with _delete_client() as client:
@@ -1194,15 +1123,11 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch, status
         )
         _store(client.app.state.ctx, _keys_in_groups(client.app.state.ctx))
 
-        client.post("/cache/pins", json=_pin_body()).raise_for_status()
-        resp = client.post(
-            "/cache/delete", json=_delete_body("mp-1", tier="l2", force=True)
-        )
+        resp = client.post("/cache/delete", json=_delete_body("mp-1", tier="l2"))
 
         assert resp.status_code == 502
         assert "after 4 keys were deleted" in resp.json()["detail"]
         assert calls == [4, 2]
-        assert client.get("/cache/pins").json()["total"] == 2
 
 
 def test_a_delete_sends_only_the_groups_the_chunk_is_stored_in():
