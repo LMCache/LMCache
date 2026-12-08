@@ -146,23 +146,16 @@ class RegistrationMixin:
                 len(rot_entry) not in (2, 3)
                 or int(rot_entry[0]) < 0
                 or int(rot_entry[1]) <= 0
+                or (
+                    len(rot_entry) == 3 and int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE
+                )
             ):
                 raise ValueError(
-                    f"group_rot[{eg_idx}] = {rot_entry!r}: expected "
-                    "(offset >= 0, width > 0[, view_at_scalar]) or None."
+                    f"group_rot[{eg_idx}] = {rot_entry!r}: expected (offset >= 0, "
+                    f"width > 0[, view scalar in {sorted(_AT_SCALAR_ITEMSIZE)}]) "
+                    "or None."
                 )
-            if len(rot_entry) == 3:
-                if int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE:
-                    raise ValueError(
-                        f"group_rot[{eg_idx}] = {rot_entry!r}: view scalar type "
-                        f"must be one of {sorted(_AT_SCALAR_ITEMSIZE)} "
-                        "(at::ScalarType Half/Float/BFloat16)."
-                    )
-                norm_rot.append(
-                    (int(rot_entry[0]), int(rot_entry[1]), int(rot_entry[2]))
-                )
-            else:
-                norm_rot.append((int(rot_entry[0]), int(rot_entry[1])))
+            norm_rot.append(tuple(int(v) for v in rot_entry))
 
         cos_sin_caches: list[torch.Tensor] = []
         for cache_idx, cache_ipc in enumerate(cos_sin_caches_ipc):

@@ -672,16 +672,6 @@ class ShardReplicationDesc:
                 f"{len(self.group_dcp_shards)} entries but group_tp_replicas "
                 f"has {len(self.group_tp_replicas)}"
             )
-        if (
-            self.group_layout_tags
-            and self.group_tp_replicas
-            and len(self.group_layout_tags) != len(self.group_tp_replicas)
-        ):
-            raise ValueError(
-                f"ShardReplicationDesc: group_layout_tags has "
-                f"{len(self.group_layout_tags)} entries but group_tp_replicas "
-                f"has {len(self.group_tp_replicas)}"
-            )
 
     @property
     def num_object_groups(self) -> int:

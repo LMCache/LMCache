@@ -870,15 +870,15 @@ class RetrieveMixin:
 
         logger.debug("CB retrieving object keys: %s", all_obj_keys)
 
-        # Each staged group's paged chunk must tile the LMCache chunk (in tokens).
-        for _ki in staged_kernel:
-            _tpb = gpu_context.kv_layer_groups_manager.kernel_groups[
-                _ki
+        # Every staged kernel group's paged chunk must tile the LMCache chunk.
+        for group_idx in staged_kernel:
+            tokens_per_block = gpu_context.kv_layer_groups_manager.kernel_groups[
+                group_idx
             ].tokens_per_block
-            if _tpb <= 0 or chunk_size % _tpb != 0:
+            if tokens_per_block <= 0 or chunk_size % tokens_per_block != 0:
                 raise ValueError(
-                    f"chunk_size {chunk_size} must be a multiple of kernel "
-                    f"group {_ki} tokens_per_block {_tpb}"
+                    f"chunk_size {chunk_size} must be a multiple of "
+                    f"tokens_per_block {tokens_per_block}"
                 )
 
         # Retrieve-owned stream: never the shared stream (FIFO behind store
@@ -1016,8 +1016,8 @@ class RetrieveMixin:
                     # Bound by the smallest group: under HMA the sliding group
                     # has fewer blocks than the full group, so [0] isn't safe.
                     num_slots = min(
-                        int(ids.shape[0]) * tokens_per_block
-                        for ids, tokens_per_block, _ in cpu_block_tables
+                        int(block_ids.shape[0]) * group_bs
+                        for block_ids, group_bs, _ in cpu_block_tables
                     )
                     for r, chunk_objs in zip(
                         cb_match_result, grouped_objs, strict=True

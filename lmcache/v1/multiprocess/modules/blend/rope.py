@@ -171,7 +171,7 @@ def _cb_group_rope_geometry(
     Raises:
         RopeWindowDoesNotFit: If a declared window ends past a viewed uint8 row.
         RuntimeError: On an unsupported kv_size, a head_size/hidden_dim
-            mismatch, or a float-row window that does not end the row.
+            mismatch, or a declared window that does not fit the row.
     """
     if rot is not None and rot[0] > 0:
         rot_offset, rot_width = rot
@@ -181,22 +181,19 @@ def _cb_group_rope_geometry(
                 f"{rot} but has kv_size={kv_size}; MLA latents are a "
                 "single plane (kv_size 1)."
             )
-        row = hidden_dim if row_elems is None else row_elems
-        if rot_offset + rot_width > row:
-            # Only a viewed uint8 row can be a side plane; on a float row the
-            # window is misdeclared.
-            error = RuntimeError if row_elems is None else RopeWindowDoesNotFit
-            raise error(
-                f"CB: group {group_idx} rope window {rot} ends past the row "
-                f"({row} elements)."
-            )
-        if row_elems is None and rot_offset + rot_width != hidden_dim:
+        if row_elems is not None:
+            if rot_offset + rot_width > row_elems:
+                raise RopeWindowDoesNotFit(
+                    f"CB: group {group_idx} rope window {rot} ends past the "
+                    f"{row_elems}-element view of its row."
+                )
+        elif rot_offset + rot_width != hidden_dim:
             raise RuntimeError(
                 f"CB: group {group_idx} rope window {rot} does not end "
                 f"the row (hidden_dim={hidden_dim}); MLA latents are "
                 "[content | rope]."
             )
-        return False, row, 1, rot_offset
+        return False, row_elems or hidden_dim, 1, rot_offset
     if kv_size not in (1, 2):
         raise RuntimeError(
             f"CB: group {group_idx} has kv_size={kv_size}; only K/V "

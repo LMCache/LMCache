@@ -466,15 +466,14 @@ class KeyDirectory(View):
                     resolved.append(key)
                     continue
                 wanted = _without_stored_layout(key.identity)
-                variants = sorted(
-                    (
-                        stored_key
-                        for stored_key in binding.keys
-                        if _without_stored_layout(stored_key.identity) == wanted
-                    ),
-                    key=lambda variant: sorted(variant.identity.tags.items()),
+                resolved.extend(
+                    [
+                        k
+                        for k in binding.keys
+                        if _without_stored_layout(k.identity) == wanted
+                    ]
+                    or [key]
                 )
-                resolved.extend(variants or [key])
             return resolved
 
     def get_token_ids(self, chunk_hashes: list[bytes]) -> list[tuple[int, ...]]:
