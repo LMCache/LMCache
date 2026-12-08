@@ -27,7 +27,6 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
 )
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
-from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import (
@@ -54,6 +53,9 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
     trim_and_stage_unfull_chunk_block_ids,
+)
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -1070,6 +1072,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
 
                 store_succeeded = True
+            except UnconfirmedDMAError:
+                # A write may still land in the reserved slab space: keep the
+                # reservations rather than abort them.
+                l1_owners = {}
+                raise
             except Exception:
                 logger.exception("Cannot store keys due to exception")
             finally:
@@ -1195,7 +1202,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             separate_object_groups=self._ctx.separate_object_groups,
             full_sw_kv=self._ctx.full_sw_kv,
             object_group_transfer=transfer_kv_per_object_group,
-            buffer_registration=GDSBufferRegistration(),
         )
 
     @request_handler(
@@ -1440,6 +1446,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         chunk_size,
                     )
                     prefetched_keys.extend(unfull_retained_keys)
+            except UnconfirmedDMAError:
+                # The copy may still run: keep the read locks, and raise so
+                # the engine gets an error, not the completion event.
+                retained_keys = []
+                raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False

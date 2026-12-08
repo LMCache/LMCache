@@ -26,6 +26,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    UnconfirmedDMAError,
+)
 
 # ------------------------------------------------------------------ #
 #  all_null_chunk_masks (store-side skip)                              #
@@ -440,6 +443,48 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
         call(cache_context.cupy_stream, "finish_read_by_owner", completion),
     ]
     module.context.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
+    """The engine gets an error, not a completion event, and the read locks
+    stay: the objects and the blocks may still be in use."""
+    module, _, _ = _make_module(monkeypatch, 2, [-1])
+    cache_context = module.get_and_touch_context_entry(1).cache_context
+    module.context.get_read_owners.return_value = {"g0c0": 10, "g0c1": 10}
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    cache_context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.retrieve(
+            SimpleNamespace(
+                request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            ),
+            1,
+            [[1, 2]],
+            b"producer",
+        )
+    assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
+
+
+def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
+    """Aborting would free slab space a write may still land in."""
+    module, context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.store(
+            SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+            1,
+            [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+            b"producer",
+        )
+    queued = [c.args[1] for c in callback.call_args_list]
+    assert "abort_write" not in queued and "finish_write" not in queued
 
 
 # ------------------------------------------------------------------ #

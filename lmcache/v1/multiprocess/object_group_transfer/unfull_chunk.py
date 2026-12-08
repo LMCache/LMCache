@@ -192,8 +192,8 @@ def get_unfull_chunk_staging_buffer(
         stages at the start of the staging buffer
         (:meth:`BaseCacheContext.get_temp_staging_buffer`), spanning the
         following slots; transfers on the stream run in order, so nothing
-        else uses them meanwhile. The buffer is registered for GPUDirect
-        Storage, so a GDS-backed L1 can hold the object.
+        else uses them meanwhile. An engine with staging of its own passes
+        it as staging.
     """
     staging = cache_context if staging is None else staging
     kernel_group_ids = cache_context.kv_layer_groups_manager.object_groups[
