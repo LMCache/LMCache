@@ -11,6 +11,9 @@ import sys
 # Third Party
 import pytest
 
+# First Party
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 @pytest.fixture
 def trt_mp_module(monkeypatch: pytest.MonkeyPatch):
@@ -236,7 +239,7 @@ def test_retrieve_covers_only_the_locked_range(
     """A lookup hit frees the chunks inside TensorRT-LLM's prefix and
     retrieves the rest, so each lookup lock is released exactly once."""
     module = trt_mp_module
-    client = MagicMock(spec=module.RequestClient)
+    client = MagicMock(spec=GrpcMultiprocessClient)
     client.get_chunk_size.return_value.result.return_value = 16
     client.query_prefetch_status.return_value.result.return_value = cached
     monkeypatch.setattr(

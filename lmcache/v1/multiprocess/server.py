@@ -458,15 +458,15 @@ def _start_cache_server(
         p2p_server = None
         if mp_config.p2p_config.enabled:
             # First Party
-            from lmcache.v1.distributed.p2p import P2PClient
             from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
                 build_grpc_request_server,
             )
+            from lmcache.v1.transport.grpc._proto_gen import peer as peer_services
 
             p2p_server = build_grpc_request_server(
                 modules_for_service(components.modules, "p2p"),
                 replace(mp_config, port=mp_config.p2p_config.rpc_port),
-                rpc_client=P2PClient,
+                service_package=peer_services,
             )
             engine.attach_p2p_server(p2p_server)
 

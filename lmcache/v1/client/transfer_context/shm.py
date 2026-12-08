@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared-memory EngineDrivenContext implementation for multiprocess mode."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from multiprocessing import shared_memory
 from multiprocessing.resource_tracker import unregister
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import ctypes
 import threading
 
@@ -24,7 +27,11 @@ from lmcache.v1.common.transfer_context import (
     ShmSlotDescriptor,
 )
 from lmcache.v1.platform import current_device_spec
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -39,7 +46,7 @@ class EngineDrivenContextShm(EngineDrivenContext):
     def __init__(
         self,
         metadata: EngineDrivenContextMetadata,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mq_timeout: float,
         shm_name: str,
         pool_size: int,

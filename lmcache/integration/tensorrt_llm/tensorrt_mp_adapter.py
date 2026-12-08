@@ -14,9 +14,12 @@ because TRT-LLM's pool is allocated outside PyTorch's caching allocator
 ``UntypedStorage._share_cuda_()`` raise. The wrapper bypasses that path.
 """
 
+# Future
+from __future__ import annotations
+
 # Standard
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, List, Optional, Tuple, cast
 import os
 import time
 
@@ -42,7 +45,11 @@ from lmcache.v1.platform.base.event_ipc import (
 )
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -59,7 +66,7 @@ def _get_server_url(llm_args: "TorchLlmArgs") -> str:
 
 
 def _resolve_chunk_size(
-    req_client: RequestClient, timeout: float, block_size: int
+    req_client: GrpcMultiprocessClient, timeout: float, block_size: int
 ) -> int:
     """Round the server minimum up to the TensorRT-LLM block size.
 
@@ -103,7 +110,7 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         # request_id -> (all_tokens, num_matched, num_computed, cached).
         self._pending: dict = {}
 
-        self._req_client: RequestClient = RequestClientFactory.create(
+        self._req_client: GrpcMultiprocessClient = RequestClientFactory.create(
             _get_server_url(self._llm_args),
         )
         self._mq_timeout = float(
@@ -312,7 +319,7 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
         super().__init__(llm_args)
         self._block_size: int = self._llm_args.kv_cache_config.tokens_per_block
 
-        self._req_client: RequestClient = RequestClientFactory.create(
+        self._req_client: GrpcMultiprocessClient = RequestClientFactory.create(
             _get_server_url(self._llm_args),
         )
         self._mq_timeout = float(

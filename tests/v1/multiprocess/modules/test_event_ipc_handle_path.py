@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import nullcontext
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -14,8 +15,8 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
-from lmcache.v1.transport.rpc import get_rpc_spec
 
 
 class _FakeEventBackend:
@@ -151,8 +152,11 @@ def test_worker_exports_events_through_platform_backend(
         lmcache_chunk_tokens=256,
     )
     call = client.register_kv_cache.call_args
-    signature = get_rpc_spec("register_kv_cache").signature
-    arguments = signature.bind(*call.args, **call.kwargs).arguments
+    arguments = (
+        signature(GrpcMultiprocessClient.register_kv_cache)
+        .bind(client, *call.args, **call.kwargs)
+        .arguments
+    )
     assert arguments["chunk_size"] == 256
     assert arguments["worker_set_id"] == "p1"
     unregister_future = context.unregister()

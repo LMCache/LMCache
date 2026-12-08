@@ -86,7 +86,7 @@ def test_client_recovers_after_the_server_crashes(
     port = _unused_port()
     log = tmp_path / "server.log"
     servers.append(server := _start(mode, port, log))
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")
     try:
         _wait_ready(client, server, log)
         # Stopping the process first keeps the call in flight when it dies.

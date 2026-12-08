@@ -55,8 +55,8 @@ from lmcache.v1.common.utils import LayoutHints
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
     from lmcache.v1.client.worker_transfer import IPCEvent, TransferContext
-    from lmcache.v1.transport.request_client import RequestClient
 
 
 @dataclass(frozen=True)
@@ -208,7 +208,7 @@ class ServerBenchClient:
         self._config = config
         self._log = log
         self._client_index = client_index
-        self._req_client: "RequestClient | None" = None
+        self._req_client: "GrpcMultiprocessClient | None" = None
         self._workers: list[WorkerContext] = []
         self._transfer_executor: ThreadPoolExecutor | None = None
         self._transfer_uncertain = False
@@ -981,7 +981,7 @@ class ServerBenchClient:
 
         self._log("")
 
-    def _require_started(self) -> "RequestClient":
+    def _require_started(self) -> "GrpcMultiprocessClient":
         """Return the live multiprocess client or raise before startup."""
         if not self._started or self._req_client is None:
             raise RuntimeError("ServerBenchClient must be started before use")
@@ -991,7 +991,7 @@ class ServerBenchClient:
             )
         return self._req_client
 
-    def _check_request_ready(self, request: RequestContext) -> "RequestClient":
+    def _check_request_ready(self, request: RequestContext) -> "GrpcMultiprocessClient":
         self._validate_request(request)
         return self._require_started()
 

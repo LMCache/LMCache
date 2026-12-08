@@ -19,8 +19,8 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPSchedulerAdapter,
     ParallelStrategy,
 )
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
 
 
 class _NoopHeartbeatThread:
@@ -58,9 +58,9 @@ def make_request_client(chunk_size: int) -> MagicMock:
         chunk_size: LMCache chunk size the server reports.
 
     Returns:
-        A ``RequestClient``-spec mock.
+        A ``GrpcMultiprocessClient``-spec mock.
     """
-    client = MagicMock(spec=RequestClient)
+    client = MagicMock(spec=GrpcMultiprocessClient)
     client.get_chunk_size.return_value = ready_future(chunk_size)
     client.lookup.return_value = MessagingFuture()
     client.query_prefetch_status.return_value = MessagingFuture()

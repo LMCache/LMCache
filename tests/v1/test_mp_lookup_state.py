@@ -14,9 +14,9 @@ import pytest
 
 # First Party
 from lmcache.integration.vllm.mp_lookup_state import LookupState
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
 
 TOKENS_PER_CHUNK = 64
 
@@ -54,7 +54,7 @@ class WaitRecorder(MessagingFuture[Any]):
 
 
 class FakeClient:
-    """RequestClient stub that hands out futures the test completes."""
+    """GrpcMultiprocessClient stub that hands out futures the test completes."""
 
     def __init__(self) -> None:
         self.lookups: list[MessagingFuture[Any]] = []
@@ -131,7 +131,10 @@ def make_state(
     clients = [FakeClient() for _ in range(count)]
     state = LookupState(
         make_key(),
-        {f"s{i}": cast(RequestClient, client) for i, client in enumerate(clients)},
+        {
+            f"s{i}": cast(GrpcMultiprocessClient, client)
+            for i, client in enumerate(clients)
+        },
         tp_size=1,
         tokens_per_chunk=TOKENS_PER_CHUNK,
         timeout=timeout,

@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Engine-neutral reception of the MP CPU KV-event stream."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 import threading
 
 # First Party
 from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -49,7 +57,7 @@ class MPKVEventSubscriber:
 
     def __init__(
         self,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         instance_id: int,
         model_name: str,
         on_update: Callable[["MPKVEventSubscriber"], None],

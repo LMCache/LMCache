@@ -15,6 +15,7 @@ no ring blocks.
 from __future__ import annotations
 
 # Standard
+from typing import TYPE_CHECKING
 import dataclasses
 import threading
 import time
@@ -28,7 +29,11 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.transport.qstore import QRingInfo
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -142,7 +147,7 @@ class RingMapping:
 
     def __init__(
         self,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         model_name: str,
         world_size: int,
         timeout: float,
@@ -154,7 +159,7 @@ class RingMapping:
         self._ring: MappedRing | None = None
 
     @property
-    def req_client(self) -> RequestClient:
+    def req_client(self) -> GrpcMultiprocessClient:
         """The client the ring is read and written through."""
         return self._req_client
 

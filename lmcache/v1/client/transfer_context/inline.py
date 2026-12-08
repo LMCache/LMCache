@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inline EngineDrivenContext implementation for multiprocess mode."""
 
+# Future
+from __future__ import annotations
+
 # Standard
-from typing import cast
+from typing import TYPE_CHECKING, cast
 import math
 
 # Third Party
@@ -14,7 +17,6 @@ from lmcache.v1.client.transfer_context.base import (
 )
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,
@@ -24,6 +26,11 @@ from lmcache.v1.transport.tensor_wire import (
 
 # Tensor bytes per inline message. Keep pages well below transport message size
 # limits; 64-256 MiB pages measured as fast as one message.
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
+
 INLINE_PAGE_BYTES = 128 * 1024 * 1024
 
 
@@ -71,7 +78,7 @@ class EngineDrivenContextInline(EngineDrivenContext):
     def __init__(
         self,
         metadata: EngineDrivenContextMetadata,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mq_timeout: float,
     ) -> None:
         super().__init__(metadata, req_client, mq_timeout)

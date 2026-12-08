@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import json
 import time
 import urllib.error
@@ -14,11 +14,15 @@ import urllib.request
 # First Party
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
 
 # ------------------------------------------------------------------ #
 #  Constants                                                           #
 # ------------------------------------------------------------------ #
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 _HELLO_TOKEN_ID = 9906
 _MODEL_NAME = "test-model"
@@ -106,7 +110,7 @@ def _make_key(
 
 
 def _send_lookup(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     key: IPCCacheServerKey,
     tp_size: int = 1,
 ) -> bool:
@@ -124,7 +128,7 @@ def _send_lookup(
 
 
 def _poll_prefetch_status(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     request_id: str,
     max_polls: int = 50,
     poll_interval: float = 0.05,
@@ -147,7 +151,7 @@ def _poll_prefetch_status(
 
 
 def _send_end_session(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     request_id: str,
 ) -> None:
     """END_SESSION — clean up server-side session state."""
@@ -208,7 +212,7 @@ def _query_checksum(
 # ------------------------------------------------------------------ #
 
 
-def _get_chunk_size(client: RequestClient) -> int:
+def _get_chunk_size(client: GrpcMultiprocessClient) -> int:
     """Query the server's chunk size."""
     result = _wait_for_result(client.get_chunk_size())
     if result is _TIMEOUT or result is None:

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -65,11 +68,11 @@ from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache.v1.platform.ipc_policy import set_ipc_policy
 from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.integration.vllm.experimental import Dispatcher
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 
 logger = init_logger(__name__)
 
@@ -262,7 +265,7 @@ class _IpcEvent(Protocol):
 
 
 def get_lmcache_chunk_size(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
     required_chunk_alignment: int | None = None,
     client_minimum_chunk_size: int | None = None,
@@ -303,7 +306,7 @@ def get_lmcache_chunk_size(
 
 
 def _verify_recovered_chunk_size(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     expected_chunk_size: int,
     timeout: float,
     required_chunk_alignment: int | None,
@@ -338,7 +341,7 @@ def _verify_recovered_chunk_size(
 
 
 def get_experimental(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
 ) -> set[str]:
     """Query the experimental capabilities a server advertises.
@@ -647,7 +650,7 @@ class LMCacheMPSchedulerAdapter:
         assert len(server_urls) >= 1, "At least one server url required"
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
-        self.req_clients: dict[str, RequestClient] = {
+        self.req_clients: dict[str, GrpcMultiprocessClient] = {
             url: RequestClientFactory.create(
                 url, context=context, api_key=request_api_key
             )
@@ -802,7 +805,7 @@ class LMCacheMPSchedulerAdapter:
                 )
 
                 def recover(
-                    server_url: str = url, req_client: RequestClient = client
+                    server_url: str = url, req_client: GrpcMultiprocessClient = client
                 ) -> bool:
                     return self._recover_server_chunk_size(server_url, req_client)
 
@@ -812,7 +815,7 @@ class LMCacheMPSchedulerAdapter:
             self._heartbeats = heartbeats
 
     def _recover_server_chunk_size(
-        self, server_url: str, req_client: RequestClient
+        self, server_url: str, req_client: GrpcMultiprocessClient
     ) -> bool:
         """Restore one server's chunk-size agreement before marking it healthy."""
         return _verify_recovered_chunk_size(

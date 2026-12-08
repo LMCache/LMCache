@@ -17,19 +17,19 @@ from lmcache.v1.platform.base.ipc_wire import TensorMetadata
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.cuda.ipc_wire import CudaIPCData
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
-from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
+from lmcache.v1.transport.grpc.values import (
+    device_ipc_from_proto,
+    device_ipc_to_proto,
+)
 
 
 def _encode(wrapper: DeviceIPCWrapper) -> bytes:
-    message = common_pb2.DeviceIpcWrapper()
-    get_message_codecs()[0].writer(message, wrapper)
+    message = device_ipc_to_proto(wrapper)
     return message.SerializeToString()
 
 
 def _decode(payload: bytes) -> DeviceIPCWrapper:
-    return get_message_codecs()[0].reader(
-        common_pb2.DeviceIpcWrapper.FromString(payload)
-    )
+    return device_ipc_from_proto(common_pb2.DeviceIpcWrapper.FromString(payload))
 
 
 def _get_cuda_ipc_wrapper():

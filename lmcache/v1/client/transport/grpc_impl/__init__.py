@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.transport.request_client import RequestClient
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 
 
 def create_request_client(
@@ -17,12 +17,12 @@ def create_request_client(
     *,
     context: Any | None = None,
     api_key: str | None = None,
-) -> RequestClient:
+) -> GrpcMultiprocessClient:
     """Create a generated-stub gRPC request client.
 
     Args:
         server_url: gRPC endpoint selected by the request client factory.
-        context: Ignored; accepted for parity with other transports.
+        context: Ignored; accepted for compatibility.
         api_key: Optional explicit request credential. Environment request-key
             sources are used when omitted.
 
@@ -37,7 +37,6 @@ def create_request_client(
     )
     from lmcache.v1.transport.auth import load_request_client_api_key
 
-    # Descriptor-derived methods are installed on the class at import time.
-    return GrpcMultiprocessClient(  # type: ignore[abstract]
+    return GrpcMultiprocessClient(
         server_url, api_key=load_request_client_api_key(api_key)
     )

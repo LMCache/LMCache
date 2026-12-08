@@ -52,7 +52,7 @@ from lmcache.v1.transport.server_module import (
 pytest.importorskip("pygrpc_native")
 
 extension_service_pb2 = importlib.import_module(
-    "lmcache.v1.transport.grpc._proto_gen.extension_service_pb2"
+    "lmcache.v1.transport.grpc._proto_gen.worker.extension_service_pb2"
 )
 
 _PING = "/lmcache.mp.ManagementService/Ping"
@@ -77,9 +77,7 @@ def _serve(modules: list[Any], **overrides: Any) -> GrpcMultiprocessServerBase:
 
 
 def _client(server: GrpcMultiprocessServerBase) -> GrpcMultiprocessClient:
-    return GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    return GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
 
 
 def _status(error: BaseException) -> tuple[grpc.StatusCode, str]:
@@ -476,9 +474,7 @@ def test_localhost_is_served_on_both_address_families() -> None:
     server = _serve([_EchoModule()], host="localhost")
     try:
         for host in ("127.0.0.1", "[::1]"):
-            client = GrpcMultiprocessClient(  # type: ignore[abstract]
-                f"grpc://{host}:{server.bound_port}"
-            )
+            client = GrpcMultiprocessClient(f"grpc://{host}:{server.bound_port}")
             try:
                 assert _echo(client, b"ab") == b"ba"
             finally:
@@ -502,9 +498,7 @@ def test_unix_socket_forms_and_restart_after_a_stale_file() -> None:
             server.add_modules([_EchoModule()])
             server.start()
             assert server.bound_port == 1
-            client = GrpcMultiprocessClient(  # type: ignore[abstract]
-                f"grpc+unix://{path}"
-            )
+            client = GrpcMultiprocessClient(f"grpc+unix://{path}")
             try:
                 assert _echo(client, b"ab") == b"ba"
             finally:

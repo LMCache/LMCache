@@ -81,11 +81,12 @@ gRPC implementation and schema development
 The gRPC client lives under ``lmcache/v1/client/transport/grpc_impl`` and the
 gRPC servers under ``lmcache/v1/multiprocess/transport/grpc_impl``. Both take
 endpoint parsing, the client-ID metadata key and the protobuf schemas from
-``lmcache/v1/transport/grpc``. They expose the named
-``RequestClient`` operations and annotated engine-module handlers, with
-protobuf defining the gRPC wire format. Schemas live in
-``lmcache/v1/transport/grpc/protos``, and package builds generate their Python
-bindings under ``lmcache/v1/transport/grpc/_proto_gen``.
+``lmcache/v1/transport/grpc``. The schemas in
+``lmcache/v1/transport/grpc/protos`` define service methods, message fields
+and streaming directions. Package builds generate their Python bindings
+under ``lmcache/v1/transport/grpc/_proto_gen``. The named methods on
+``GrpcMultiprocessClient`` call the generated stubs, and server adapters
+convert messages for engine-module handlers.
 
 After changing a schema, regenerate and validate all bindings with:
 

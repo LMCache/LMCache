@@ -50,7 +50,8 @@ from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
-from lmcache.v1.transport.grpc._proto_gen import (
+from lmcache.v1.transport.grpc._proto_gen import peer as peer_services
+from lmcache.v1.transport.grpc._proto_gen.peer import (
     p2p_service_pb2,
     p2p_service_pb2_grpc,
 )
@@ -264,7 +265,7 @@ def test_independent_peer_channel(
     peer_server = build_grpc_request_server(
         modules_for_service(modules, "p2p"),
         replace(config, port=config.p2p_config.rpc_port),
-        rpc_client=P2PClient,
+        service_package=peer_services,
     )
     engine = MPCacheServer(peer.context, modules, peer_server)
     peer_server.start()
@@ -301,7 +302,9 @@ def test_independent_peer_channel(
         # Closing P2P leaves worker RPCs alive and releases the peer listener.
         assert worker_client.noop().result(5) == "worker"
         replacement = build_grpc_request_server(
-            [peer], replace(config, port=peer_port), rpc_client=P2PClient
+            [peer],
+            replace(config, port=peer_port),
+            service_package=peer_services,
         )
         replacement.close(wait=True)
     finally:

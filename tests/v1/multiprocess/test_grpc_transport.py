@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal, cast
 import importlib
 import queue
@@ -17,7 +18,6 @@ import time
 # Third Party
 import grpc
 import pytest
-import torch
 
 # First Party
 from lmcache.v1.client.kv_event_subscriber import (
@@ -41,7 +41,6 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.token_codec import pack_token_ids
-from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.ext_server_module import ExtServerModuleRouter
 from lmcache.v1.multiprocess.modules.blend import BlendModule
@@ -63,38 +62,30 @@ from lmcache.v1.multiprocess.request_handler import (
 from lmcache.v1.multiprocess.transport.grpc_impl import (
     server_builder as grpc_server_builder,
 )
+from lmcache.v1.multiprocess.transport.grpc_impl.method_adapters import METHOD_ADAPTERS
 from lmcache.v1.multiprocess.transport.grpc_impl.server import (
     GrpcMultiprocessServer,
 )
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
     build_grpc_request_server,
 )
-from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
-    validate_method_handler,
-)
-from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
 from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.grpc import proto_codec
-from lmcache.v1.transport.grpc.codecs import (
-    get_message_codec_registry,
-)
+from lmcache.v1.transport.grpc._proto_gen import peer as peer_services
+from lmcache.v1.transport.grpc._proto_gen import worker as worker_services
 from lmcache.v1.transport.grpc.descriptors import (
+    client_method_name,
     get_service_bindings,
     iter_methods,
-)
-from lmcache.v1.transport.grpc.method_registry import (
-    get_method_codec_registry,
 )
 from lmcache.v1.transport.grpc.utils import (
     CONNECT_TIMEOUT_MS,
     INITIAL_RECONNECT_BACKOFF_MS,
     MAX_RECONNECT_BACKOFF_MS,
 )
-from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -148,7 +139,7 @@ class _Calls:
 @pytest.fixture(params=_GRPC_SERVER_MODES)
 def grpc_client(
     request: pytest.FixtureRequest,
-) -> Iterator[tuple[RequestClient, _Calls]]:
+) -> Iterator[tuple[GrpcMultiprocessClient, _Calls]]:
     calls = _Calls()
 
     class FakeModules:
@@ -294,92 +285,26 @@ def grpc_client(
         server.close()
 
 
-def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
-    """Every generated RPC has one codec derived from its gRPC service."""
-    bindings = get_service_bindings()
-    assert set(bindings) == {
+def test_generated_services_cover_server_module_handlers() -> None:
+    """Each generated operation is bound to a handler adapter."""
+    assert set(get_service_bindings()) == {
         _expected_grpc_service_name(module_type) for module_type in _GRPC_MODULE_TYPES
     }
+    peer_bindings = get_service_bindings(service_package=peer_services)
+    assert set(peer_bindings) == {"P2PService"}
 
-    registry = get_method_codec_registry()
-    generated_methods = {method.full_name for _, method in iter_methods()}
-    assert set(registry.by_full_name) == generated_methods
-
-    lookup_codec = registry.by_full_name["lmcache.mp.LookupService.Lookup"]
-    assert lookup_codec.operation == "lookup"
-    assert lookup_codec.payload_types == (IPCCacheServerKey, int)
-    assert lookup_codec.response_type is type(None)
-
-    store_codec = registry.by_full_name["lmcache.mp.LMCacheDrivenService.Store"]
-    assert store_codec.payload_types == (
-        IPCCacheServerKey,
-        int,
-        list[list[int]],
-        bytes,
-    )
-    assert store_codec.response_type == tuple[bytes, bool]
-
-    clear_codec = registry.by_full_name["lmcache.mp.ManagementService.Clear"]
-    assert clear_codec.operation == "clear"
-    assert clear_codec.payload_types == (bool,)
-    assert clear_codec.request_decoder(clear_codec.request_encoder((), {})) == (False,)
-    assert clear_codec.request_decoder(
-        clear_codec.request_encoder((), {"force": True})
-    ) == (True,)
-
-    registration_codec = registry.by_full_name[
-        "lmcache.mp.EngineDrivenService.RegisterKvCacheEngineDrivenContext"
-    ]
-    registration_request = registration_codec.request_encoder(
-        (),
-        {
-            "instance_id": 7,
-            "model_name": "model",
-            "world_size": 2,
-            "block_size": 16,
-            "num_layers": 32,
-            "hidden_dim_size": 128,
-            "dtype_str": "float16",
-            "use_mla": False,
-            "chunk_size": 32,
-            "num_physical_slots": 32,
-        },
-    )
-    assert registration_codec.request_decoder(registration_request) == (
-        RegisterEngineDrivenContextPayload(
-            instance_id=7,
-            model_name="model",
-            world_size=2,
-            block_size=16,
-            num_layers=32,
-            hidden_dim_size=128,
-            dtype_str="float16",
-            use_mla=False,
-            chunk_size=32,
-            num_physical_slots=32,
-        ),
-    )
-    server_module_codec = registry.by_full_name[
-        "lmcache.mp.ExtensionService.ServerModuleCall"
-    ]
-    assert server_module_codec.operation == "server_module_call"
-    assert server_module_codec.payload_types == (ServerModuleCallRequest,)
-    assert server_module_codec.response_type is ServerModuleCallResponse
-
-
-def test_module_annotations_cover_and_match_generated_grpc_methods() -> None:
-    """Every generated RPC resolves to one compatible module annotation."""
+    generated = {client_method_name(method.name) for _, method in iter_methods()}
+    peer_generated = {
+        client_method_name(method.name)
+        for _, method in iter_methods(service_package=peer_services)
+    }
     handlers = {
-        registered.operation: registered.handler
+        registered.operation
         for module_type in _GRPC_MODULE_TYPES
         for registered in iter_request_handlers(module_type)
     }
-    registry = get_method_codec_registry()
-    codecs = tuple(registry.by_full_name.values())
-
-    assert set(handlers) == {codec.operation for codec in codecs}
-    for codec in codecs:
-        validate_method_handler(codec, handlers[codec.operation])
+    assert generated == handlers
+    assert METHOD_ADAPTERS.keys() == generated | peer_generated
 
 
 def test_grpc_client_import_does_not_load_server_implementation() -> None:
@@ -432,7 +357,7 @@ banned = (
     "cachetools",
     "lmcache.v1.distributed.utils",
     "lmcache.v1.transport.futures",
-    "lmcache.v1.transport.request_client",
+    "lmcache.v1.client.transport.grpc_impl.client",
 )
 
 
@@ -455,7 +380,7 @@ def test_generated_protobuf_type_stubs_are_available() -> None:
     """Generated protobuf modules include static type information."""
     module_names = (
         "common_pb2",
-        "p2p_service_pb2",
+        "peer.p2p_service_pb2",
     )
     package = "lmcache.v1.transport.grpc._proto_gen"
 
@@ -479,9 +404,7 @@ def test_client_channel_bounds_connect_timeout_and_reconnect_backoff(
 
     monkeypatch.setattr(grpc, "insecure_channel", record_channel)
 
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        "grpc://127.0.0.1:15706"
-    )
+    client = GrpcMultiprocessClient("grpc://127.0.0.1:15706")
     client.close()
 
     assert captured["grpc.min_reconnect_backoff_ms"] == CONNECT_TIMEOUT_MS
@@ -507,9 +430,7 @@ def test_client_connects_directly_when_a_proxy_is_set(
     )
     server = build_grpc_request_server([], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         # No module serves noop, so this answer can only come from the server.
         with pytest.raises(MPRequestError, match="UNIMPLEMENTED"):
@@ -538,7 +459,7 @@ def test_build_grpc_request_server_uses_configured_server_workers(
             max_gpu_workers: int,
             grpc_server_workers: int,
             authentication: Any,
-            rpc_client: type | None = None,
+            service_package: ModuleType = worker_services,
         ) -> None:
             self.args = (
                 bind_url,
@@ -603,64 +524,6 @@ def test_grpc_server_registers_out_of_tree_services() -> None:
     assert len(registered_servers) == 1
 
 
-def test_service_message_codec_registry_round_trips_custom_types() -> None:
-    """Service-owned codecs handle only their registered protobuf types."""
-    registry = get_message_codec_registry()
-    common_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.common_pb2"
-    )
-    p2p_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.p2p_service_pb2"
-    )
-
-    wrapper = CpuShmTensorWrapper(
-        torch.empty((2, 4), dtype=torch.float16), "/lmcache_codec_test"
-    )
-    wrapper_message = common_pb2.DeviceIpcWrapper()
-    wrapper_codec = registry.find(wrapper_message.DESCRIPTOR, type(wrapper))
-    assert wrapper_codec is not None
-    wrapper_codec.writer(wrapper_message, wrapper)
-    decoded_wrapper = wrapper_codec.reader(wrapper_message)
-    assert type(decoded_wrapper) is CpuShmTensorWrapper
-    assert decoded_wrapper == wrapper
-
-    shape = torch.Size([2, 4])
-    shape_message = p2p_service_pb2.TensorShape()
-    shape_codec = registry.find(shape_message.DESCRIPTOR, torch.Size)
-    assert shape_codec is not None
-    shape_codec.writer(shape_message, shape)
-    assert shape_codec.reader(shape_message) == shape
-
-
-def test_response_encoder_compiles_its_codec_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Encoding many responses compiles the structural codec only once."""
-    kv_event_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.kv_event_service_pb2"
-    )
-    compiled: list[Any] = []
-    compile_message_codec = proto_codec._compile_message_codec
-
-    def counting_compile(descriptor: Any, py_type: Any) -> Any:
-        compiled.append(descriptor.full_name)
-        return compile_message_codec(descriptor, py_type)
-
-    monkeypatch.setattr(proto_codec, "_compile_message_codec", counting_compile)
-    encode = proto_codec.compile_response_encoder_for_type(
-        kv_event_service_pb2.KVEventBatch, KVEventBatch
-    )
-    record = KVEventRecord(1, "stored", "cpu", "model", [b"h"], None, [1, 2, 3])
-    batch = KVEventBatch(True, 1, 2, False, [record])
-
-    first = encode(batch).SerializeToString()
-    after_first = len(compiled)
-    for _ in range(3):
-        assert encode(batch).SerializeToString() == first
-    assert after_first > 0
-    assert len(compiled) == after_first
-
-
 def test_tcp_alias_preserves_caller_context() -> None:
     """A ``tcp://`` endpoint reaches a gRPC server and leaves caller context open."""
 
@@ -696,7 +559,7 @@ def test_tcp_alias_preserves_caller_context() -> None:
 
 
 def test_generated_grpc_services_communicate_end_to_end(
-    grpc_client: tuple[RequestClient, _Calls],
+    grpc_client: tuple[GrpcMultiprocessClient, _Calls],
 ) -> None:
     client, calls = grpc_client
     key = IPCCacheServerKey(
@@ -771,7 +634,7 @@ def test_generated_grpc_services_communicate_end_to_end(
 
 
 def test_generated_grpc_server_module_call_round_trips(
-    grpc_client: tuple[RequestClient, _Calls],
+    grpc_client: tuple[GrpcMultiprocessClient, _Calls],
 ) -> None:
     client, _calls = grpc_client
 
@@ -810,9 +673,7 @@ def test_call_fails_like_a_timeout_when_the_server_goes_away(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         future = client.ping(1)
         assert entered.wait(5)
@@ -862,7 +723,7 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
     url = f"grpc://127.0.0.1:{server.bound_port}"
-    clients = [GrpcMultiprocessClient(url) for _ in range(2)]  # type: ignore[abstract]
+    clients = [GrpcMultiprocessClient(url) for _ in range(2)]
     try:
         assert all(f.result(5) for f in [clients[0].ping(i) for i in range(8)])
         for client, force in zip(clients, (False, True), strict=True):
@@ -910,7 +771,7 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         stream = client.subscribe_kv_events(1, "model", 0, 16)
         next(stream)
@@ -949,7 +810,7 @@ def test_auto_server_mode_follows_pygrpc_native(
     assert config.grpc_server_mode == "auto"
     worker = build_grpc_request_server([], config)
     try:
-        p2p = build_grpc_request_server([], config, rpc_client=P2PClient)
+        p2p = build_grpc_request_server([], config, service_package=peer_services)
         try:
             assert type(worker) is expected
             assert type(p2p) is expected
@@ -998,7 +859,7 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     updates: list[KVEventBatch | KVEventStreamClosed] = []
     resubscribed = threading.Event()
 
@@ -1069,9 +930,7 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
     )
     server.add_modules([BlockingModule()])
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         futures = [client.ping(i) for i in range(max_cpu_workers + 1)]
         for _ in range(max_cpu_workers):

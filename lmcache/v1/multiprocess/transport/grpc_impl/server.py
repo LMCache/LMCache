@@ -2,6 +2,7 @@
 """gRPC request server construction for multiprocess requests."""
 
 # Standard
+from types import ModuleType
 from typing import Any, Callable
 import threading
 
@@ -26,6 +27,7 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
 )
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen import worker as worker_services
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding
 
 logger = init_logger(__name__)
@@ -71,7 +73,7 @@ class _GeneratedServicer:
                 def forward() -> None:
                     try:
                         for response in stream:
-                            send(handler.response_encoder(response))
+                            send(handler.adapter.encode_response(response))
                     except Exception:
                         if context.is_active():
                             logger.exception(
@@ -108,7 +110,7 @@ class _GeneratedServicer:
                     f"{registered.operation} is not enabled on this server",
                 )
                 raise RuntimeError("gRPC context abort unexpectedly returned")
-            payloads = registered.request_decoder(request)
+            payloads = registered.adapter.decode_request(request)
             if registered.handler_type is HandlerType.SERIALIZED:
                 with self._serialized_handler_lock:
                     result = registered.handler(*payloads)
@@ -134,7 +136,7 @@ class _GeneratedServicer:
                 )
             if isinstance(result, MessagingStream):
                 return result
-            return registered.response_encoder(result)
+            return registered.adapter.encode_response(result)
         except InvalidRequestError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise RuntimeError("gRPC context abort unexpectedly returned") from exc
@@ -158,7 +160,7 @@ class GrpcMultiprocessServer(GrpcMultiprocessServerBase):
         max_gpu_workers: int,
         grpc_server_workers: int,
         authentication: APIKeyVerifier | None = None,
-        rpc_client: type | None = None,
+        service_package: ModuleType = worker_services,
     ) -> None:
         super().__init__(
             bind_url,
@@ -166,7 +168,7 @@ class GrpcMultiprocessServer(GrpcMultiprocessServerBase):
             max_gpu_workers,
             grpc_server_workers,
             authentication,
-            rpc_client,
+            service_package=service_package,
         )
         self._normal_slots = threading.BoundedSemaphore(max_cpu_workers)
         self._affinity_submit_lock = threading.Lock()

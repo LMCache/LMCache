@@ -32,11 +32,12 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import LayoutHints
 from lmcache.v1.platform import resolve_device_ops
-from lmcache.v1.transport.request_client import RequestClient
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
     pass
 
 logger = init_logger(__name__)
@@ -71,7 +72,7 @@ class EngineDrivenContext(ABC):
     def __init__(
         self,
         metadata: EngineDrivenContextMetadata,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mq_timeout: float,
     ) -> None:
         self.metadata = metadata
@@ -242,7 +243,7 @@ class EngineDrivenContext(ABC):
 
 def create_engine_driven_context(
     metadata: EngineDrivenContextMetadata,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     mq_timeout: float,
     shm_name: str,
     pool_size: int,

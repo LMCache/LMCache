@@ -26,7 +26,6 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.transport.rpc import get_rpc_spec
 
 # Test helpers
 from tests.v1.mp_scheduler_adapter_test_utils import (
@@ -40,25 +39,6 @@ from tests.v1.multiprocess.transport_test_utils import (
     request_server_url,
     start_lookup_request_server,
 )
-
-# ============================================================================
-# Protocol definition tests
-# ============================================================================
-
-
-def test_free_locks_payload_classes():
-    """FREE_LOOKUP_LOCKS payload should be [key, tp_size, extra_ranges]."""
-    payload_classes = get_rpc_spec("free_lookup_locks").payload_types
-    assert len(payload_classes) == 3
-    assert payload_classes[0] is IPCCacheServerKey
-    assert payload_classes[1] is int
-
-
-def test_free_locks_response_class():
-    """FREE_LOOKUP_LOCKS should have no response (None)."""
-    response_class = get_rpc_spec("free_lookup_locks").response_type
-    assert response_class is type(None)
-
 
 # ============================================================================
 # Request-transport round-trip test

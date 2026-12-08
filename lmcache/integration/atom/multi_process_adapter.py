@@ -7,10 +7,13 @@ ATOM-specific cache geometry stays in the ATOM connector; engine-neutral
 transport and device-event futures stay under :mod:`lmcache.v1.multiprocess`.
 """
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 import threading
 import uuid
 
@@ -33,7 +36,11 @@ from lmcache.v1.common.group_view import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -50,7 +57,7 @@ class _IpcEvent(Protocol):
 
 
 def _get_chunk_size(
-    client: RequestClient, timeout: float, required_alignment: int
+    client: GrpcMultiprocessClient, timeout: float, required_alignment: int
 ) -> int:
     """Resolve the server minimum to the ATOM block alignment.
 

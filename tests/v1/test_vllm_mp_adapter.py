@@ -31,6 +31,7 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     ParallelStrategy,
     get_lmcache_chunk_size,
 )
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
@@ -49,7 +50,6 @@ from lmcache.v1.platform.ipc_policy import (
 )
 from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
 
 # Test helpers
 from tests.v1.mp_scheduler_adapter_test_utils import (
@@ -277,12 +277,12 @@ def _make_scheduler_adapter(
 ) -> tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]:
     """Build scheduler reset state around transport-neutral client mocks."""
     clients: dict[str, MagicMock] = {
-        server: MagicMock(name=f"req_client[{server}]", spec=RequestClient)
+        server: MagicMock(name=f"req_client[{server}]", spec=GrpcMultiprocessClient)
         for server in servers
     }
     adapter = LMCacheMPSchedulerAdapter.__new__(LMCacheMPSchedulerAdapter)
     adapter._server_urls = servers
-    adapter.req_clients = cast(dict[str, RequestClient], clients)
+    adapter.req_clients = cast(dict[str, GrpcMultiprocessClient], clients)
     adapter._mq_timeout = 5.0
     adapter._health_events = {}
     for server in servers:
@@ -355,7 +355,7 @@ def _patch_transfer_context_factory(
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -386,7 +386,7 @@ def _return_future_from_request_methods(
     future: MagicMock,
 ) -> None:
     """Configure every request method on a client mock with one future."""
-    for name, method in RequestClient.__dict__.items():
+    for name, method in GrpcMultiprocessClient.__dict__.items():
         if not name.startswith("_") and name != "close" and callable(method):
             getattr(client, name).return_value = future
 
@@ -413,7 +413,7 @@ def fake_adapter(monkeypatch):
     """Build an adapter with the network boundary stubbed. Returns
     ``(adapter, req_client, future)``; ``future.result()`` defaults to succeed.
     ``HeartbeatThread`` is replaced by ``FakeHeartbeatThread``."""
-    req_client = MagicMock(name="req_client", spec=RequestClient)
+    req_client = MagicMock(name="req_client", spec=GrpcMultiprocessClient)
     _patch_request_client_factory(monkeypatch, req_client)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
@@ -459,7 +459,9 @@ def snapshot_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]]:
     """Construct a scheduler with independent mock clients for two servers."""
-    clients = {url: MagicMock(spec=RequestClient) for url in ("server-a", "server-b")}
+    clients = {
+        url: MagicMock(spec=GrpcMultiprocessClient) for url in ("server-a", "server-b")
+    }
     for client in clients.values():
         client.report_request_snapshot.return_value.query.return_value = False
     monkeypatch.setattr(
@@ -642,7 +644,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
     """The first lookup starts and retains every server heartbeat exactly once."""
     servers = ["tcp://server-a:5555", "tcp://server-b:5555"]
     clients: dict[str, MagicMock] = {
-        server: MagicMock(name=f"req_client[{server}]", spec=RequestClient)
+        server: MagicMock(name=f"req_client[{server}]", spec=GrpcMultiprocessClient)
         for server in servers
     }
     for client in clients.values():
@@ -694,7 +696,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
 
 def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> None:
     server = "tcp://server-a:5555"
-    client = MagicMock(name="req_client", spec=RequestClient)
+    client = MagicMock(name="req_client", spec=GrpcMultiprocessClient)
     client.lookup.return_value = MagicMock(name="lookup_future")
     monkeypatch.setattr(
         adapter_mod.RequestClientFactory, "create", lambda *_args, **_kwargs: client
@@ -907,7 +909,7 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -1216,7 +1218,7 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         _kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str | None,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -1874,7 +1876,7 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
         def transfer_ctx(self, value):
             pass
 
-    req_client = MagicMock(name="req_client", spec=RequestClient)
+    req_client = MagicMock(name="req_client", spec=GrpcMultiprocessClient)
     _patch_request_client_factory(monkeypatch, req_client)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
@@ -2017,7 +2019,7 @@ def test_recover_after_shutdown_discards_registered_ctx(
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -2266,7 +2268,7 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,

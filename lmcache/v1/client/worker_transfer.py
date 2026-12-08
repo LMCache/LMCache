@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Transfer context abstractions for LMCache multiprocess worker adapters."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import lcm
-from typing import Any, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
 import os
 import threading
 
@@ -53,8 +56,12 @@ from lmcache.v1.platform.kv_wrap import kv_wrapper_fds_delivered, wrap_kv_caches
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
 import lmcache.lmcache_native as lmcache_native
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -105,7 +112,7 @@ def _supports_async_primitives() -> bool:
 
 def _build_engine_driven_context(
     instance_id: int,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     worker_set_id: str | None = None,
 ) -> "TransferContext":
     """Build the engine-driven context, async when device-capable else sync.
@@ -157,7 +164,7 @@ def _resolve_mode(mode: "str | MPTransferMode | None") -> MPTransferMode:
 def _build_lmcache_driven_context(
     device_type: str,
     instance_id: int,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     fd_channel_path: str,
     worker_set_id: str | None,
 ) -> "TransferContext":
@@ -277,7 +284,7 @@ class TransferContext(ABC):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         *,
         worker_set_id: str | None = None,
     ) -> None:
@@ -553,7 +560,7 @@ class LMCacheDrivenTransferContext(TransferContext):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         fd_channel_path: str = "",
         *,
         worker_set_id: str | None = None,
@@ -877,7 +884,7 @@ class EngineDrivenTransferContext(TransferContext):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         *,
         worker_set_id: str | None = None,
     ) -> None:
@@ -1722,7 +1729,7 @@ def create_transfer_context(
     kv_caches: dict[str, torch.Tensor],
     *,
     instance_id: int,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     mode: "str | MPTransferMode | None" = None,
     fd_channel_path: str = "",
     worker_set_id: str | None = None,

@@ -18,9 +18,9 @@ from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import KVEventBatch, KVEventRecord
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
 
 
 def test_import_does_not_load_inference_engines() -> None:
@@ -54,7 +54,7 @@ class EventChannel:
         self.cancelled = threading.Event()
         self.subscribed = threading.Event()
         self.reading = threading.Event()
-        self.client = MagicMock(spec=RequestClient)
+        self.client = MagicMock(spec=GrpcMultiprocessClient)
         self.client.subscribe_kv_events.side_effect = self.subscribe
 
     def subscribe(self, *args: object) -> MessagingStream[KVEventBatch]:

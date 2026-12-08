@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Per-request lookup state for the LMCache multiprocess scheduler adapter."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 import enum
 import functools
 import threading
@@ -14,7 +18,11 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -46,7 +54,7 @@ class _Phase(enum.Enum):
 class _Server:
     """One server's progress through a lookup."""
 
-    client: RequestClient
+    client: GrpcMultiprocessClient
 
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
@@ -100,7 +108,7 @@ class LookupState:
     def __init__(
         self,
         key: IPCCacheServerKey,
-        clients: Mapping[str, RequestClient],
+        clients: Mapping[str, GrpcMultiprocessClient],
         *,
         tp_size: int,
         tokens_per_chunk: int,
