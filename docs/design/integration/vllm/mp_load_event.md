@@ -62,7 +62,7 @@ step's retrieves with that event.
 
 ## Tests
 
-`tests/v1/test_mp_connector_kv_roles.py`: one event at the bind and the load
+`tests/integration/vllm/test_mp_connector_kv_roles.py`: one event at the bind and the load
 uses it; none without a retrieve; an unused event is released and never reaches
 a later step; a second load in a step records its own; the fallback when the
 bind has no event. One GPU test queues slow writes around the bind and reads
