@@ -1040,6 +1040,132 @@ jobs:
                   "lmcache/standalone:${LATEST_TAG}-arm64"
                 docker buildx imagetools inspect "lmcache/standalone:${LATEST_TAG}"
 
+    # Client payload (docker/Dockerfile.payload.client): the lmcache-client
+    # wheel just published plus grpcio, for payload injection into stock engine
+    # images. One image per Python minor. Separate from publish-image so a
+    # failure here never blocks the other images.
+    publish-image-client-payload:
+        name: Build client payload image (py${{ matrix.python }}, ${{ matrix.arch }})
+        if: |
+            needs.publish-client-pypi.result == 'success' &&
+            !cancelled() &&
+            github.repository_owner == 'LMCache' && github.event.action == 'published' &&
+            !contains(github.ref_name, 'rc')
+
+        strategy:
+            fail-fast: false
+            matrix:
+                # Keep in step with publish-image-client-payload-manifest.
+                python: ["3.12"]
+                arch: [amd64, arm64]
+                include:
+                    - arch: amd64
+                      runner: ubuntu-24.04
+                      artifact: release-client-artifacts
+                    - arch: arm64
+                      runner: ubuntu-24.04-arm
+                      artifact: release-client-artifacts-arm64
+
+        runs-on: ${{ matrix.runner }}
+        needs: [build-client, publish-client-pypi]
+        env:
+            IMAGE: lmcache/lmcache-client-payload:${{ github.ref_name }}-py${{ matrix.python }}-${{ matrix.arch }}
+
+        steps:
+            - name: "Harden Runner"
+              uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+              with:
+                disable-sudo-and-containers: false
+                egress-policy: audit
+
+            - name: Login to DockerHub
+              uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+              with:
+                username: ${{ vars.DOCKERHUB_USERNAME }}
+                password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+              with:
+                driver: docker
+
+            - name: Checkout code
+              uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+            # The wheels publish-client-pypi uploaded, so the image does not
+            # wait for PyPI to serve them.
+            - name: Fetch client release artifacts
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              with:
+                name: ${{ matrix.artifact }}
+                path: dist-client
+
+            - name: Build lmcache/lmcache-client-payload image
+              env:
+                PYTHON_MINOR: ${{ matrix.python }}
+              run: |
+                cp="cp${PYTHON_MINOR/./}"
+                wheel="$(cd dist-client && ls lmcache_client-*-"${cp}"-"${cp}"-*.whl)"
+                docker buildx build --load \
+                  --platform linux/${{ matrix.arch }} \
+                  --build-context client-wheels=dist-client \
+                  --build-arg PYTHON_VERSION=${{ matrix.python }} \
+                  --build-arg LMCACHE_CLIENT="/wheels/${wheel}" \
+                  --tag "${IMAGE}" \
+                  --file docker/Dockerfile.payload.client .
+
+            # Run the ENTRYPOINT copy, then import grpcio from the copy to check
+            # that it matches the Python minor. Engine images provide
+            # typing_extensions.
+            - name: Smoke test lmcache/lmcache-client-payload
+              run: |
+                test "$(docker image inspect --format '{{.Architecture}}' "${IMAGE}")" = "${{ matrix.arch }}"
+                docker run --rm -e SHARED_DIR=/out -v "$PWD/client-payload-out:/out" "${IMAGE}"
+                test -f client-payload-out/lmcache/__init__.py
+                docker run --rm -v "$PWD/client-payload-out:/p:ro" python:${{ matrix.python }}-slim sh -c \
+                  "pip install -q --root-user-action=ignore typing_extensions && PYTHONPATH=/p python -c 'import grpc; from importlib.metadata import version; assert grpc.__file__.startswith(\"/p/\"); print(version(\"lmcache-client\"), grpc.__version__)'"
+
+            - name: Push lmcache/lmcache-client-payload image to DockerHub
+              run: |
+                docker push "${IMAGE}"
+
+    publish-image-client-payload-manifest:
+        name: Publish client payload manifest (py${{ matrix.python }})
+        if: needs.publish-image-client-payload.result == 'success'
+        needs: [publish-image-client-payload]
+        strategy:
+            matrix:
+                python: ["3.12"]
+        runs-on: ubuntu-24.04
+
+        steps:
+            - name: "Harden Runner"
+              uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+              with:
+                disable-sudo-and-containers: false
+                egress-policy: audit
+
+            - name: Login to DockerHub
+              uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+              with:
+                username: ${{ vars.DOCKERHUB_USERNAME }}
+                password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+            - name: Publish lmcache/lmcache-client-payload manifest
+              env:
+                LATEST_TAG: ${{ github.ref_name }}
+                PYTHON_MINOR: ${{ matrix.python }}
+              run: |
+                docker buildx imagetools create \
+                  --tag "lmcache/lmcache-client-payload:latest-py${PYTHON_MINOR}" \
+                  --tag "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}" \
+                  "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}-amd64" \
+                  "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}-arm64"
+                docker buildx imagetools inspect "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}"
+
     # Build lmcache/sglang (SGLang release image + LMCache compiled from source) for every
     # published release, stable or RC. Separate from publish-image so an SGLang
     # build failure never blocks the vLLM and standalone images.
