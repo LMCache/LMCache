@@ -17,13 +17,13 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaState,
-    DevDaxArenaStatus,
-)
 from lmcache.v1.mp_coordinator.registrar import keep_registered
 from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router as l1_router
 from lmcache.v1.multiprocess.http_apis.reconfigure_api import router
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaState,
+    DevDaxArenaStatus,
+)
 
 _DAX_OPS = ["status", "add", "remove", "resize"]
 
@@ -255,6 +255,9 @@ def test_add_resolves_public_dax_index_to_generic_reconfigure_index():
     [
         ({"device_path": "/dev/daxX.X", "size_bytes": 1024}, 422),
         ({"device_path": "/dev/daxX.X", "size": "many"}, 400),
+        # Superscript digits pass ``str.isdigit`` but not ``Decimal``.
+        ({"device_path": "/dev/daxX.X", "size": "\u00b2GiB"}, 400),
+        ({"device_path": "/dev/daxX.X", "size": "1.\u00b2GiB"}, 400),
     ],
 )
 def test_add_rejects_invalid_size_payloads(

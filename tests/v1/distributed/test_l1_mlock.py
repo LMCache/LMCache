@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the ROCm ``--l1-mlock`` option of the DRAM L1."""
+"""Tests for the ROCm / XPU ``--l1-mlock`` option of the DRAM L1."""
 
 # Standard
 from types import SimpleNamespace
+from uuid import uuid4
 import json
+import os
 import resource
 
 # Third Party
@@ -82,13 +84,25 @@ def test_mlock_rejected_when_compaction_may_move_locked_pages(node):
         _config(mlock=True)
 
 
-def test_mlock_rejected_off_rocm(node, monkeypatch):
+@pytest.mark.parametrize("backend", ["rocm", "xpu"])
+def test_mlock_accepted_on_supported_backends(node, monkeypatch, backend):
+    monkeypatch.setattr(
+        config_module,
+        "current_device_spec",
+        SimpleNamespace(
+            backend_name=backend, is_pin_supported=current_device_spec.is_pin_supported
+        ),
+    )
+    assert _config(mlock=True).mlock is True
+
+
+def test_mlock_rejected_on_other_backends(node, monkeypatch):
     monkeypatch.setattr(
         config_module,
         "current_device_spec",
         SimpleNamespace(backend_name="cuda", is_pin_supported=True),
     )
-    with pytest.raises(ValueError, match="only supported on ROCm"):
+    with pytest.raises(ValueError, match="only supported on these backends: rocm, xpu"):
         _config(mlock=True)
 
 
@@ -113,6 +127,33 @@ def test_l1_buffer_locked_only_with_mlock(node, mlock):
         assert ("lo" in _vm_flags(manager.get_l1_memory_desc().ptr)) is mlock
     finally:
         manager.close()
+
+
+@pytest.mark.parametrize("mlock", [False, True])
+def test_shm_l1_buffer_locked_only_with_mlock(node, mlock):
+    """The SHM L1 stays a shared POSIX SHM mapping and is locked with mlock."""
+    soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if mlock and soft != resource.RLIM_INFINITY and soft < _SIZE:
+        pytest.skip("RLIMIT_MEMLOCK is smaller than the test L1")
+    shm_name = f"lmcache_l1_pool_test_mlock_{uuid4().hex}"
+    manager = L1MemoryManager(
+        L1MemoryManagerConfig(
+            size_in_bytes=_SIZE,
+            use_lazy=False,
+            init_size_in_bytes=_SIZE,
+            shm_name=shm_name,
+            mlock=mlock,
+        )
+    )
+    try:
+        assert os.path.exists(f"/dev/shm/{shm_name}")
+        flags = _vm_flags(manager.get_l1_memory_desc().ptr)
+        assert "sh" in flags
+        assert ("lo" in flags) is mlock
+    finally:
+        manager.close()
+        if os.path.exists(f"/dev/shm/{shm_name}"):
+            os.unlink(f"/dev/shm/{shm_name}")
 
 
 def _has_cap_ipc_lock() -> bool:

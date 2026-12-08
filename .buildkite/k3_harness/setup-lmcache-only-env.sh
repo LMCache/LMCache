@@ -38,11 +38,13 @@ else
     # (nightly, nightly-cu13) that crash the newer vcs_versioning backend.
     export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE:-0.0.0+ci}"
     uv pip install -r requirements/proto.txt
+    . tools/ensure_rust.sh
+    uv pip install -c requirements/build.txt setuptools-rust
     uv pip install -e . --no-build-isolation
 
     # Generate ignored bindings for editable installs that skip the build_py hook.
     echo "--- :gear: Generating LMCache gRPC bindings"
-    python "${REPO_ROOT}/lmcache/v1/multiprocess/transport/grpc_impl/_proto_gen/_generate.py"
+    python "${REPO_ROOT}/lmcache/v1/transport/grpc/_proto_gen/_generate.py"
 fi
 
 echo "--- :white_check_mark: Environment ready (LMCache only, no vLLM)"

@@ -8,11 +8,9 @@ signal background loops from other threads.  On Linux it is backed by
 ``os.pipe``.  Callers never touch ``os.eventfd`` directly.
 
 Built-in accelerator- and OS-specific implementations live under the
-dedicated :mod:`lmcache.v1.platform.devices` namespace so each can evolve
-independently without making generic platform modules part of discovery:
-
-* :mod:`lmcache.v1.platform.devices.cuda` -- CUDA-backed implementations.
-* :mod:`lmcache.v1.platform.devices.cpu`  -- CPU-only fallbacks.
+dedicated :mod:`lmcache.v1.platform.devices` namespace, one sub-package per
+backend, so each can evolve independently without making generic platform
+modules part of discovery.
 
 Third-party accelerators can ship a :class:`DeviceSpec` subclass in a
 separate wheel and register it through the ``lmcache.device_plugins`` Python
@@ -41,11 +39,12 @@ __all__ = [
 ]
 
 # Standard
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 import os
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform._device_detect import (
     DEVICE_BACKEND_ENV_VAR,
     _build_backend_registry,
@@ -125,12 +124,17 @@ def resolve_kv_wrapper_factory(device_type: str) -> Any:
 _FALLBACK_CPU_SPEC: DeviceSpec = DeviceSpec()
 
 
+@lru_cache(maxsize=None)
 def _resolve_device_spec(device_type: str) -> DeviceSpec:
     """Resolve the :class:`DeviceSpec` for *device_type*.
 
     ``"cpu"`` normally resolves through the registry; ``""`` uses the bare
     :class:`DeviceSpec` fallback.  If ``"cpu"`` is absent from the registry
     (e.g. tests strip it), it also falls back.
+
+    Note:
+        A successful resolution is cached per *device_type* for the life of
+        the process. Failed lookups are not cached.
 
     Raises:
         RuntimeError: If an accelerator device has no registered spec.
@@ -190,7 +194,8 @@ def resolve_device_ops(device_type: str) -> DeviceOps:
     Returns a cached singleton via :meth:`DeviceSpec.get_ops`.  Callers
     hitting the same *device_type* twice always get the same instance, so
     any state set on it (native handles, cached lookups) is shared across
-    the process.
+    the process.  The backend behind *device_type* is selected on the first
+    successful call and reused afterwards.
     """
     return _resolve_device_spec(device_type).get_ops()
 

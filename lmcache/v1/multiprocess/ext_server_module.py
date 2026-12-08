@@ -12,14 +12,14 @@ import inspect
 import json
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.subclass_discovery import discover_subclasses
 from lmcache.v1.multiprocess.engine_module import DiscoverableModule, EngineModule
-from lmcache.v1.multiprocess.protocols.server_module import (
+from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.utils.subclass_discovery import discover_subclasses
 
 if TYPE_CHECKING:
     # First Party
@@ -34,7 +34,6 @@ _ServerModuleDecorated = TypeVar(
 )
 _SERVER_MODULE_HANDLER_ATTR = "__lmcache_server_module_handler__"
 _GRPC_SERVICE_REGISTRAR = "register_grpc_services"
-_ZMQ_SERVICE_REGISTRAR = "register_zmq_services"
 
 
 @dataclass(frozen=True)
@@ -119,7 +118,7 @@ def server_module_handler(
 
     A handler with ``requires_client_affinity=True`` is served by
     ``server_module_affinity_call``. It runs on the calling client's affinity
-    thread, in order with that client's store and retrieve requests.
+    thread, so it never overlaps that client's store and retrieve requests.
 
     Args:
         method: Namespaced method name, such as ``"my_package.echo"``.
@@ -209,8 +208,8 @@ class ExtServerModuleRouter:
     ) -> ServerModuleCallResponse:
         """Dispatch one request on the calling client's affinity thread.
 
-        The transport queues it in order with the client's other affinity
-        requests, such as store and retrieve.
+        It never overlaps the client's other affinity requests, such as
+        store and retrieve.
 
         Args:
             request: Opaque extension request envelope.
@@ -373,23 +372,6 @@ def register_grpc_services(
         TypeError: If a module exposes a non-callable registrar attribute.
     """
     _register_transport_services(modules, server, _GRPC_SERVICE_REGISTRAR)
-
-
-def register_zmq_services(
-    modules: Sequence[object],
-    server: Any,
-) -> None:
-    """Register out-of-tree ZMQ services exposed by server modules.
-
-    Args:
-        modules: Ordered server modules to inspect for a
-            ``register_zmq_services(server)`` method.
-        server: The concrete ``MessageQueueServer`` owned by the ZMQ transport.
-
-    Raises:
-        TypeError: If a module exposes a non-callable registrar attribute.
-    """
-    _register_transport_services(modules, server, _ZMQ_SERVICE_REGISTRAR)
 
 
 def iter_server_module_handlers(

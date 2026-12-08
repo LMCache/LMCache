@@ -39,13 +39,13 @@ request metadata throughout the request lifecycle.
 
 .. important::
 
-   Forwarding a value does not by itself make the MP server act on it or make
-   it part of cache identity.  The current MP server treats request configs as
-   metadata.  Do not rely on ``lmcache.tag.*``, ``lmcache.ttl``,
-   ``lmcache.skip_save``, or another request config for isolation, expiration,
-   or cache-control behavior in MP mode unless the selected server-side
-   feature explicitly documents support for it.  The in-process
-   ``LMCacheConnectorV1`` may interpret these values differently.
+   Forwarding a value does not by itself make the MP server act on it.  The
+   MP server makes ``lmcache.tag.*`` entries part of cache identity (the
+   vLLM connector uses this for `LoRA adapters`_) and treats the other
+   request configs as metadata.  Do not rely on ``lmcache.ttl``,
+   ``lmcache.skip_save``, or another request config for expiration or
+   cache-control behavior in MP mode unless the selected server-side feature
+   feature explicitly documents support for it.
 
 The MP server's default ``--kv-load-policy`` acts on ``lmcache.skip_load``: a
 request that sets it to ``true`` gets a lookup miss and is recomputed by the
@@ -68,8 +68,9 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Default
      - Description
    * - ``--transport``
-     - ``zmq``
-     - Request transport exposed by the server. Choices: ``zmq`` or ``grpc``.
+     - ``grpc``
+     - Request transport exposed by the server. See
+       :doc:`request_transport`.
    * - ``--instance-id``
      - *(unset, default UUID v4)*
      - Stable identity of this MP server. Used as the coordinator
@@ -86,9 +87,9 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - Port to bind the selected request server.
    * - ``--chunk-size``
      - ``256``
-     - Minimum chunk size for KV cache operations (in tokens). The vLLM MP
-       connector may negotiate it upward to satisfy the model's KV geometry;
-       see :doc:`chunk_size_negotiation`.
+     - Server minimum chunk size in tokens. MP connectors can resolve a larger
+       size per model and world size. CacheBlend and Coordinator require an
+       exact match with the configured value. See :doc:`chunk_size_negotiation`.
    * - ``--null-block-id``
      - ``0``
      - Engine block ID that denotes absent KV data. Keep the default for
@@ -111,8 +112,10 @@ Source: ``lmcache/v1/multiprocess/config.py``
      - ``32``
      - gRPC request-dispatch threads. Used only with ``--transport grpc``.
    * - ``--grpc-server-mode``
-     - ``sync``
-     - gRPC server implementation: ``sync``, ``aio`` or ``native``.
+     - ``auto``
+     - gRPC server implementation: ``auto``, ``sync``, ``aio`` or ``native``.
+       ``auto`` picks ``native`` when ``pygrpc-native`` is installed and
+       ``aio`` otherwise.
        ``aio`` receives requests on one event loop and hands only the
        handlers to worker threads. ``native`` does the HTTP/2 and gRPC
        framing in Rust, outside the GIL; it needs the ``pygrpc-native``
@@ -121,8 +124,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
        All three serve the same clients over TCP.
        In ``native`` mode the native front reports the call count and
        duration metrics itself (pygrpc-native 0.3.0 or later), under the
-       same names, but not the message size ones. Used only with
-       ``--transport grpc``.
+       same names, but not the message size ones. Used with
+       ``--transport grpc`` and by the P2P listener.
    * - ``--hash-algorithm``
      - ``blake3``
      - Hash algorithm for token-based operations.
@@ -183,22 +186,49 @@ Source: ``lmcache/v1/multiprocess/config.py``
        execution and only enable it on a trusted network.
    * - ``--shm-name``
      - ``""``
-     - SHM segment name for non-GPU KV transfer (only used when the
-       non-GPU path is loaded, i.e. ``--supported-transfer-mode`` is
+     - SHM segment name for engine-driven KV transfer (only used when the
+       engine-driven path is loaded, i.e. ``--supported-transfer-mode`` is
        ``auto`` or ``engine_driven``).
        ``""`` (empty string, default): SHM disabled; KV transfer uses
-       the typed inline path.  Any other value: create a SHM pool and use
-       that exact name for its segment.
+       the typed inline path, which serialises every KV chunk through the
+       request channel and is much slower.  Any other value: create a SHM
+       pool named ``lmcache_l1_pool_<name>`` and use it for KV transfers.
+       **Requires** ``--no-l1-use-lazy``; with the default lazy allocation
+       the name is ignored (the server logs a warning) and SHM stays
+       disabled.  Mutually exclusive with ``--l1-devdax-path`` and
+       ``--l1-use-hugepages``: either combination is rejected with a
+       ``ValueError`` at config validation.  See :ref:`mp-transfer-mode`.
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
-       and reconnects. Workers receive pushes over ZMQ or gRPC and republish
+       and reconnects. The scheduler receives pushes over gRPC and republishes
        them as KV events. ``0`` disables the channel. The channel requires
        the observability event bus, which ``--disable-observability`` turns
-       off. When vLLM KV events are enabled, workers subscribe to the server
-       automatically. When the channel is disabled, the server answers the
-       subscription with ``enabled=False``. The worker then reports only its
-       own completed stores.
+       off. When vLLM KV events are enabled, its scheduler subscribes to every
+       configured server at startup and maintains a separate heartbeat identity.
+       ``take_events()`` drains these events directly, including under
+       ``MultiConnector``. Disabled channels and terminal stream failures
+       withdraw announced CPU placements and stop reporting them; successful
+       worker stores do not synthesize events. Caching continues unchanged.
+       Publication while idle requires vLLM to call ``take_events()`` while idle.
+       A chunk is announced whether its L1 copy was stored by this engine or
+       loaded by one of its lookups from L2 or a P2P peer. A temporary
+       prefetch copy (``--l2-prefetch-policy skip_l1``, which
+       ``--enable-p2p-write`` selects) is removed again when its reader
+       finishes.
+       Events still carry LMCache chunk hashes and chunk size; native engine
+       block identities are separate work.
+       Must be ``0`` for clients that send chunk hashes instead of tokens;
+       see :ref:`mp-client-chunk-hashes`.
+       With the channel enabled, Stored requires a committed L1 copy of every
+       distinct shard of each registered object group, as determined by its
+       TP replication and DCP sharding, within the same salt and identity tags.
+       Evicting one of several copies of an object does not remove its CPU
+       placement; losing the final copy of a required object does.
+       Duplicate commits are suppressed while the
+       Stored record remains in the replay log. A later commit refreshes an
+       aged-out record. EventBus loss clears the ownership projection and
+       requires fresh commits for every required object.
    * - ``--worker-reap-timeout-seconds``
      - ``120.0``
      - Silence budget (seconds) after which a worker that has sent at
@@ -231,20 +261,24 @@ Source: ``lmcache/v1/multiprocess/config.py``
        L1-resident and only the dropped gap is recomputed, instead of
        truncating the prefix at the gap. No effect for other engines. See
        :doc:`/mp/l2_storage/fault_inject` for a way to exercise it.
-   * - ``--enable-dedup-content``
+   * - ``--enable-dedup-content-fingerprint``
      - ``False``
-     - ``--engine-type blend`` only: skip fingerprint registration for a chunk
-       whose content is already indexed, so the same text stored behind two
-       prefixes is indexed once. No effect for other engines.
+     - Blend only: don't re-register fingerprints for content already
+       indexed. KV is still stored. ``--enable-dedup-content`` is a
+       deprecated alias.
+   * - ``--enable-dedup-content-kv``
+     - ``False``
+     - Blend only: don't store chunks fully covered by this request's
+       fingerprint hits (content already cached under another prefix).
    * - ``--separate-object-groups`` / ``--no-separate-object-groups``
-     - ``False``
+     - ``True``
      - Split a hybrid model's kernel groups into one object group per
        cross-chunk attention window (full attention, each sliding-window
-       size, mamba/GDN) at KV-cache registration. Off by default; pass
-       ``--separate-object-groups`` to enable it. **Required for Mamba /
-       linear-attention hybrids** (it lets their recurrent state be cached
-       independently). For a non-hybrid model it makes no difference —
-       every layer resolves to one object group. See :doc:`/mp/hybrid_models`.
+       size, mamba/GDN) at KV-cache registration. Enabled by default; pass
+       ``--no-separate-object-groups`` to disable it. Keep it enabled for Mamba
+       / linear-attention hybrids so their recurrent state is cached
+       independently. For a non-hybrid model it makes no difference — every
+       layer resolves to one object group. See :doc:`/mp/hybrid_models`.
 
 Lookup Hash Logging
 -------------------
@@ -280,6 +314,50 @@ Observability group.
      - Max number of log files to keep.  Oldest files are deleted
        when this limit is exceeded.
 
+.. _mp-client-chunk-hashes:
+
+Client-Computed Chunk Hashes
+----------------------------
+
+Source: ``lmcache/v1/client/chunk_hashes.py``
+
+By default every lookup, lock release, store and retrieve key carries the
+request's whole token prefix, and the server decodes it and hashes it chunk
+by chunk. A client may instead send the hashes itself
+(``IPCCacheServerKey.chunk_hashes``): the rolling hash of every complete
+chunk in ``[0, end)``, computed with the server's own ``TokenHasher`` so the
+keys are byte-identical. The server then neither decodes nor hashes tokens.
+The ATOM adapters send them when built with ``client_chunk_hashes=True``;
+other clients keep sending tokens. Use the adapter's
+``lmcache_tokens_per_chunk`` when computing hashes for ATOM. See
+:doc:`chunk_size_negotiation` for how the adapter resolves this value.
+This key form has these requirements:
+
+- **blake3 only.** Client hashes are blake3. A server started with another
+  ``--hash-algorithm`` rejects such keys.
+- **No unfull chunk.** The hashes cover complete chunks only, so such a key
+  never stores or loads the unfull chunk at an unaligned ``end``; its ``end``
+  is floored to a chunk boundary as before unfull chunks existed. The key must
+  carry exactly ``end // chunk_size`` hashes at the registration's chunk size;
+  the server rejects any other count.
+- **Upgrade the server first.** An older server does not know the field and
+  sees an empty token prefix: lookups report no hit and stores and retrieves
+  fail. Turn the client option on only after every server it talks to runs a
+  version that supports it.
+- **KV events and coordinator reporting must be off.** Both bind every stored
+  chunk to its token ids, which these keys do not have, and the KV-event
+  channel is on by default (``--kv-event-log-size 32768``). While either is
+  enabled, the server rejects these keys with an error naming the flags. Start
+  the server with ``--kv-event-log-size 0`` (or ``--disable-observability``),
+  without ``--coordinator-event-reporting``, and without
+  ``--trace-level events``.
+
+Example:
+
+.. code-block:: bash
+
+   lmcache server        --hash-algorithm blake3        --kv-event-log-size 0
+
 HTTP Frontend
 -------------
 
@@ -300,6 +378,16 @@ The HTTP frontend is included when running ``lmcache server``.
    * - ``--http-port``
      - ``8080``
      - Port to bind the HTTP server.
+   * - ``--http-log-level``
+     - ``info``
+     - Log level of the HTTP server (uvicorn), including its access log:
+       ``critical``, ``error``, ``warning``, ``info``, ``debug`` or
+       ``trace``. ``LMCACHE_LOG_LEVEL`` does not affect these loggers.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - on
+     - Log one line per HTTP request. Turn it off when ``/metrics`` scrapes
+       and health probes bury the rest of the log; failed requests are then
+       not logged either.
    * - ``--api-key-file``
      - unset
      - Read a bearer API key from a file. Repeat the option to accept multiple
@@ -334,6 +422,12 @@ is set, which additionally requires a coordinator URL via
      - ``""``
      - Transfer-channel server ``host:port`` to bind. Defaults to
        ``--p2p-advertise-url``.
+   * - ``--p2p-rpc-port``
+     - ``0``
+     - Independent P2P gRPC control port, bound on ``--host``. ``0`` lets the
+       OS choose a free port. Pin and allow this port when a firewall,
+       Docker port mapping, or NetworkPolicy restricts reachable ports;
+       allowing only the worker ``--port`` is insufficient.
    * - ``--p2p-lookup-timeout``
      - ``30.0``
      - Seconds before a peer lookup result counts as a miss.
@@ -343,6 +437,22 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
+   * - ``--enable-p2p-write``
+     - off
+     - Store objects into peers' L1 once the local DRAM L1 is fuller than
+       ``--p2p-write-l1-usage-threshold``, and drop the local copy. Use it on
+       a server whose peers extend its DRAM, on only one side of a pair.
+       Selects the ``p2p`` store policy and the ``skip_l1`` prefetch policy
+       unless ``--l2-store-policy`` or ``--l2-prefetch-policy`` is set.
+       See :doc:`p2p_deployment`.
+   * - ``--p2p-write-l1-usage-threshold``
+     - ``0.7``
+     - Used fraction of the local DRAM L1, in ``(0, 1]``, at which new objects
+       are stored into a peer instead of staying local. Keep it below
+       ``--eviction-trigger-watermark``.
+   * - ``--p2p-store-timeout``
+     - ``30.0``
+     - Seconds before a store into a peer counts as a failure.
 
 L1 Memory Manager
 ------------------
@@ -370,7 +480,9 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
        Pass ``--l1-use-lazy`` to enable (default) or
-       ``--no-l1-use-lazy`` to explicitly disable.
+       ``--no-l1-use-lazy`` to explicitly disable.  Lazy allocation
+       disables the SHM transfer pool: pass ``--no-l1-use-lazy`` whenever
+       you set ``--shm-name`` for engine-driven workers.
    * - ``--l1-init-size-gb``
      - ``20``
      - Initial allocation size (GB) when using lazy allocation.
@@ -388,8 +500,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - Optional ``/dev/dax*`` device or mmap-able file to use as the L1
        backing arena.  When set, disable lazy allocation with
        ``--no-l1-use-lazy`` and leave ``--shm-name`` at its default ``""``
-       (SHM transfer disabled) because the L1 bytes live in the DAX
-       mapping.  A ``dax`` L2 adapter may not map the same device range;
+       because the L1 bytes live in the DAX mapping; a non-empty
+       ``--shm-name`` (or ``--l1-use-lazy``) together with this flag is
+       rejected with a ``ValueError``.  A ``dax`` L2 adapter may not map the
+       same device range;
        give the L1 and the adapter disjoint ranges. Pass the device node,
        for example
        ``--l1-devdax-path /dev/dax0.0 --l1-size-gb 512 --no-l1-use-lazy
@@ -405,8 +519,8 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        ``--l1-manager`` key: ``offset_gb``.
    * - ``--l1-mlock``
      - ``False``
-     - ROCm only. ``mlock`` the DRAM L1 so memory compaction cannot migrate
-       it. See *Locked L1 on ROCm* below. ``--l1-manager`` key: ``mlock``.
+     - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
+       migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
 
 .. _mp-devdax-l1:
 
@@ -480,14 +594,24 @@ SHM transfer channel is disabled; GDS L1 and ``--l1-mlock`` cannot be
 combined with it. For a persistent Device-DAX tier use the L2 adapter in
 :doc:`l2_storage/dax`.
 
-Locked L1 on ROCm
------------------
+Locked L1 on ROCm and XPU
+-------------------------
 
 On ROCm, ``hipHostRegister`` does not page-lock memory: when the kernel
 migrates a registered L1 page (memory compaction), the driver evicts all GPU
 queues of the server until the mapping is restored, which stalls transfers for
-seconds. ``--l1-mlock`` keeps the L1 as ordinary anonymous memory (O_DIRECT,
-RDMA registration and memory-cgroup accounting are unchanged) and locks it.
+seconds.
+
+On XPU with the Linux ``xe`` driver, registered host memory is a userptr whose
+pages also stay movable. In the engine-driven SHM transfer mode every vLLM
+worker registers the whole SHM L1 pool. When compaction migrates one of its
+pages, ``xe`` has to re-map the whole registration; for a large L1 more pages
+move before that finishes, the driver gives up (``VM worker error: -16`` in
+``dmesg``) and the worker fails with ``UR_RESULT_ERROR_DEVICE_LOST``. Locking
+the pool in the server also protects these worker registrations, because the
+pages themselves are locked. ``--l1-mlock`` keeps the existing L1 backing
+(anonymous memory, or POSIX shared memory in SHM mode) and only locks it;
+O_DIRECT, RDMA registration and memory-cgroup accounting are unchanged.
 Requirements, checked at startup:
 
 - the node sets ``sysctl -w vm.compact_unevictable_allowed=0``; otherwise
@@ -497,8 +621,9 @@ Requirements, checked at startup:
 
 Not covered: explicit page migration (``move_pages``, ``migrate_pages``,
 NUMA balancing), khugepaged when transparent huge pages are ``always``
-(use ``madvise`` or ``never``), and host memory registered by other
-processes such as vLLM. Device-DAX L1 is rejected.
+(use ``madvise`` or ``never``), and other host memory that processes such
+as vLLM register themselves (their registrations of the locked L1 pool are
+covered). Device-DAX L1 is rejected.
 
 GDS L1 Tier
 -----------
@@ -547,7 +672,24 @@ to load. Follow the
 to build ``libphoenix.so``, load the ``phoenixfs`` kernel module, and
 verify the installation.
 
+**NDS** (``libnds.so``) is the Ascend backend. Select it with
+``--gds-l1-backend nds``. ``auto`` selects it when ``torch.npu`` is available
+and no earlier backend is the default: a CUDA build claims cuFile, a ROCm
+build claims hipFile, and a MUSA build claims muFile. Like cuFile it uses a
+filesystem slab. ``--gds-l1-path`` names a directory on a local NVMe
+filesystem, ``--gds-l1-use-direct-io`` applies, and one slab per process
+lives at ``<path>/lmcache_gds_slab.bin``. LMCache reads and writes that file
+through openEuler ``libnds.so`` and the ``nds_p2p`` driver
+(``/dev/p2p_device``). Reads and writes stay ordered with the NPU stream.
+``libnds.so`` loads from ``/usr/local/lib/libnds.so``, or from
+``NDS_LIBRARY_PATH`` when that variable is set.
 
+.. note::
+
+   NDS requires the ``nds_p2p`` kernel driver, the ``/dev/p2p_device`` node,
+   and a slab file on a local block device. A path that is not on a local
+   block device is rejected at startup. ``libnds.so`` must be reachable
+   through the loader (``ldconfig`` or ``LD_LIBRARY_PATH``).
 
 .. note::
 
@@ -598,17 +740,24 @@ verify the installation.
      - Not set
      - NVMe directory for the GDS L1 slab, or the raw device path when
        ``--gds-l1-backend ugds`` is used. Setting this enables the GDS L1
-       tier; with cuFile, hipFile, or phx one shared slab per process lives
+       tier. cuFile, hipFile, phx, and NDS keep one shared slab per process
        at ``<path>/lmcache_gds_slab.bin``.
    * - ``--gds-l1-backend``
      - ``auto``
      - GDS implementation: ``auto``, ``cufile``, ``hipfile``, ``mufile``,
-       ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA, hipFile on
-       ROCm, and muFile on MUSA.
+       ``nds``, ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA,
+       hipFile on ROCm, muFile on MUSA, and NDS on Ascend when none of
+       those builds is the default.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on
        ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely.
+   * - ``--gds-l1-io-concurrency``
+     - ``0``
+     - Aligned GDS transfers a GPU cache context keeps in flight at once, 0
+       to 4, each on its own stream. Needs cuFile and direct IO; 0 keeps
+       transfers in order on the context's stream. In the JSON L1 form the
+       key is ``io_concurrency``.
 
 L1 Manager TTLs
 ----------------
@@ -663,6 +812,10 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--eviction-ratio``
      - ``0.2``
      - Fraction of allocated memory to evict when triggered (0.0--1.0).
+       It also sets when stores to L2 wait: new ones wait once in-flight ones
+       reach ``trigger_watermark * (1 - eviction_ratio)`` of L1, so locked data
+       cannot fill L1 and block new KV and prefetches. At ``1.0`` this is 0, so
+       they go out one batch at a time.
 
 L2 Policies
 -----------
@@ -683,16 +836,22 @@ Source: ``lmcache/v1/distributed/config.py``
        The ``default`` policy stores all keys to all adapters and keeps L1.
        The ``skip_l1`` policy stores all keys to all adapters and then
        deletes them from L1 (buffer-only mode).
-       Choices: ``default``, ``skip_l1``.
+       The ``p2p`` policy keeps keys in L1 until its usage reaches
+       ``--p2p-write-l1-usage-threshold``, then stores new keys into one P2P
+       peer and deletes them from L1; ``--enable-p2p-write`` selects it
+       automatically (see :doc:`p2p_deployment`).
+       Choices: ``default``, ``skip_l1``, ``p2p``.
    * - ``--l2-prefetch-policy``
      - ``default``
      - L2 prefetch policy.  Determines which adapter loads each key
        when multiple adapters have it.
-       The ``default`` policy picks the first adapter (lowest index).
-       Prefetched keys are temporary (deleted after the reader finishes).
-       The ``retain`` policy uses the same load plan but keeps
-       prefetched keys permanently in L1.
-       Choices: ``default``, ``retain``.
+       The ``default`` policy picks the first adapter (lowest index) and
+       keeps prefetched keys in L1.
+       The ``skip_l1`` policy uses the same load plan, but prefetched keys
+       are temporary (deleted after the reader finishes);
+       ``--enable-p2p-write`` selects it automatically.
+       Choices: ``default``, ``skip_l1``.  ``retain`` is a deprecated alias
+       of ``default``.
    * - ``--l2-prefetch-inflight-watermark``
      - ``0.5``
      - Fraction of L1 capacity, in (0, 1], that in-flight prefetch
@@ -814,10 +973,8 @@ vLLM Client Configuration
 --------------------------
 
 On the vLLM side, specify the LMCache server host and port via the
-``kv_connector_extra_config`` parameter. The URL scheme selects the request
-transport: use ``tcp://`` for ZMQ or ``grpc://`` for gRPC, matching the
-server's ``--transport`` setting. A bare host is accepted and normalized to
-``tcp://`` for backward compatibility:
+``kv_connector_extra_config`` parameter. Use a gRPC listener with a bare host
+or ``grpc://``:
 
 .. code-block:: bash
 
@@ -840,7 +997,30 @@ data parallelism (``dp_size > 1``) are rejected with a clear error.
     vllm serve Qwen/Qwen3-14B \
         --tensor-parallel-size 4 \
         --kv-transfer-config \
-        '{"kv_connector":"LMCacheMPConnector", "kv_role":"kv_both", "kv_connector_extra_config": {"lmcache.mp.server_urls": "tcp://host1:6667,tcp://host2:6667"}}'
+        '{"kv_connector":"LMCacheMPConnector", "kv_role":"kv_both", "kv_connector_extra_config": {"lmcache.mp.server_urls": "grpc://host1:6667,grpc://host2:6667"}}'
+
+LoRA adapters
+~~~~~~~~~~~~~
+
+With ``--enable-lora``, the same prompt produces different KV under each
+adapter, so the connector adds the adapter to every lookup, store, retrieve
+and lock release as the ``lora`` tag (the ``lmcache.tag.lora`` request
+config). The server makes ``lmcache.tag.*`` part of each object key, so KV
+written under one adapter is never loaded for another adapter or for the base
+model. The tag is
+``hashlib.blake2b(f"{lora_name}\0{lora_path}".encode(), digest_size=16).hexdigest()``
+(``lora_cache_tag`` in ``lmcache/integration/vllm/utils.py``), so replicas and
+P/D peers share an adapter's KV only when they load it under the same name
+and path. The connector ignores a ``lmcache.tag.lora`` value sent by the
+client.
+
+Base-model keys do not change, and adapter requests keep their
+``cache_salt``, so per-salt metrics and quotas still count them with their
+tenant. KV that adapter requests wrote before this change sits under
+base-model keys, where base-model requests keep hitting it until it is
+evicted, so clear persistent L2 backends when upgrading. Upgrade every
+replica and MP server together, since an older MP server ignores the tag and
+adapters would share KV again.
 
 Decode context parallelism (DCP)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -858,13 +1038,14 @@ by one interleave layout from being loaded by another. It does not change the
 model name served by vLLM, but the decorated cache model name is visible in MP
 metric labels so operators can distinguish incompatible cache layouts.
 
-The vLLM MP connector automatically negotiates a compatible chunk size. For a
+The vLLM MP connector automatically resolves a compatible effective chunk size.
+For a
 single attention group, the required alignment is
 ``block_size * decode_context_parallel_size``. For a hybrid model, it is the
 least common multiple of every attention group's DCP-scaled block span and
-every recurrent-state group's unscaled physical block span. The server treats
-``--chunk-size`` as a minimum and rounds it up to the smallest compatible
-multiple; see :doc:`chunk_size_negotiation`.
+every recurrent-state group's unscaled physical block span. The connector
+treats the server's ``--chunk-size`` as a minimum and rounds it up locally to
+the smallest compatible multiple; see :doc:`chunk_size_negotiation`.
 
 The example model also needs a vLLM build that can run it under DCP:
 Kimi-Linear DCP support landed after v0.27.1 (vLLM commit ``63ac04a61e``,
@@ -873,7 +1054,7 @@ PR #50484). On stock v0.27.1 the command below fails at startup with
 
 .. code-block:: bash
 
-    # block_size 1024 x dcp 2 -> a configured minimum of 256 negotiates to 2048
+    # block_size 1024 x dcp 2 -> a server minimum of 256 resolves to 2048
     lmcache server --host localhost --port 6000 --chunk-size 256 \
         --l1-size-gb 20 --eviction-policy LRU
 
@@ -908,6 +1089,26 @@ itself, so this connector does not re-check it.
 ``LMCacheMPConnector`` reads the following keys from
 ``kv_connector_extra_config``:
 
+Model revision
+~~~~~~~~~~~~~~
+
+``--revision`` is part of the cache identity. When vLLM resolves it to a commit
+hash, the connector adds ``lmcache.tag.revision=<commit>`` to every request's
+configuration. The server extracts it with the same ``lmcache.tag.*`` contract
+as any other identity tag, so objects written by two revisions of one model ID
+never mix while the served model name stays unchanged. Tags are already part of
+the L2 key format, so the separation holds for disk and remote tiers as well.
+
+A revision vLLM cannot resolve (local model path, ModelScope, offline Hub
+lookup) is sent literally; pinning a commit hash keeps the identity stable
+across restarts. Engines that do not pass ``--revision`` add no tag and keep
+their existing cache namespace.
+
+The KV layout registry is keyed by model name and world size, so engines at two
+revisions of one model ID share the registered layout. That is correct as long
+as the revisions keep the same cache layout, which is the case for weights-only
+revisions.
+
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -929,31 +1130,73 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - Key
      - Default
      - Description
+   * - ``lmcache.mp.chunk_size``
+     - *(unset)*
+     - Optional positive client minimum in tokens. The connector takes the
+       larger of this value and the server minimum, then rounds it up to the
+       model's alignment. See :doc:`chunk_size_negotiation` for an example.
    * - ``lmcache.mp.save_decode_cache``
      - ``false``
      - Cache generated tokens in addition to prompt tokens.
+   * - ``lmcache.mp.rebuild_sliding_window``
+     - ``false``
+     - Opt into vLLM's bounded SWA replay for DeepSeek-V4 on ROCm. With PCP
+       size 1 and replay enabled in vLLM, LMCache stores the compressed KV
+       and vLLM approximately rebuilds the SWA and compressor state after a
+       prefix hit.
+   * - ``lmcache.mp.save_unfull_chunk``
+     - ``false``
+     - Also cache the trailing partial chunk of each prompt, covering the
+       prompt up to where vLLM's prefix cache could resume (a token count on
+       its hit grid, below the prompt's last token), and, for a request that
+       ends at its prompt (a disaggregated prefill), up to the full prompt
+       length, so a later lookup (a disaggregated decode, or a chat's next
+       round) can hit past the last chunk boundary. A request whose ``kv_transfer_params`` set
+       ``"lmcache.temporary_unfull_chunk": true`` stores its partial chunk
+       read-once. That grid point falls inside the last chunk only when vLLM's
+       hit grid is finer than the chunk. For a Mamba hybrid vLLM's grid
+       defaults to its unified block size, which the chunk is a multiple of;
+       with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
+       then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
+       (e.g. ``32``; it must divide every KV cache group's block size).
+       Served from L1 only, never offloaded to L2; a server whose store
+       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
+       transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
+       compressed-attention models with a per-request ring (DeepSeek-V4.1,
+       GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /
+       MTP), attention models store both tails, align-mode Mamba hybrids
+       store only the grid tail (no exact prompt-end tail), and Mamba
+       hybrids in ``mamba_cache_mode="all"`` are rejected at startup.
    * - ``lmcache.mp.server_urls``
      - *(unset)*
      - Multi-server deployment: list (or comma-separated string) of
        ``<transport>://<host>:<port>`` URLs, e.g.
-       ``"tcp://host1:6667,tcp://host2:6667"``. The transport prefix
+       ``"grpc://host1:6667,grpc://host2:6667"``. The transport prefix
        may be omitted -- bare ``host:port`` entries such as
-       ``"host1:6667,host2:6667"`` are normalized to ``tcp://`` by the
+       ``"host1:6667,host2:6667"`` are normalized to ``grpc://`` by the
        connector. When set, takes precedence over ``lmcache.mp.host`` /
        ``lmcache.mp.port``; the vLLM world size must be divisible by the
        number of servers, and each worker connects to its
        locally-assigned server.
    * - ``lmcache.mp.host``
-     - ``tcp://localhost``
+     - ``grpc://localhost``
      - Single-server deployment: request transport and host of the LMCache MP
-       server. Use ``tcp://`` for ZMQ or ``grpc://`` for gRPC. A bare
-       ``localhost`` / ``127.0.0.1`` is normalized to ``tcp://`` by the
-       connector. Ignored when ``lmcache.mp.server_urls`` is set.
+       server. A bare ``localhost`` / ``127.0.0.1`` is normalized to
+       ``grpc://`` by the connector, and ``tcp://`` is accepted as an alias for
+       ``grpc://``. Ignored when ``lmcache.mp.server_urls`` is set.
    * - ``lmcache.mp.port``
      - ``5555``
      - Single-server deployment: port of the LMCache MP server. Must
        match the server's ``--port``. Ignored when
        ``lmcache.mp.server_urls`` is set.
+   * - ``lmcache.mp.api_key_file``
+     - *(unset)*
+     - File holding the API key this engine sends to the LMCache server. Use it
+       when the server requires a key and the engine should not hold the fleet
+       key: the inbound key set this server accepts is a different trust domain
+       from the key a caller presents. The file must hold exactly one non-empty
+       line. When unset, the request clients keep their ``LMCACHE_API_KEY`` /
+       ``LMCACHE_API_KEY_FILE`` fallback.
    * - ``lmcache.mp.mq_timeout``
      - ``300.0``
      - Timeout (seconds) for blocking message-queue requests, including
@@ -963,7 +1206,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.heartbeat_interval``
      - ``10.0``
      - Interval (seconds) between periodic heartbeat pings sent from the
-       connector to the server.
+       connector to the server. The vLLM worker also checks that its KV
+       registration still exists on servers that support ``ping_registered``.
+       With older servers that support ordinary PING, the worker falls back
+       to that probe. After detecting a missing registration, cache operations
+       degrade until re-registration succeeds.
+       Sleep-released KV caches are not re-registered until wake-up.
    * - ``lmcache.mp.nonblocking_lookup_status``
      - ``true``
      - Poll lookup-status replies without blocking the scheduler by default.
@@ -977,18 +1225,25 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        allowing L2-to-L1 KV staging to overlap with scheduler queue wait.
        Resumable requests are skipped because their token IDs may be incomplete
        at enqueue time.
+   * - ``lmcache.mp.request_snapshot``
+     - ``false``
+     - Publish request snapshots. See :ref:`mp-request-snapshot`.
+   * - ``lmcache.mp.request_snapshot_interval_ms``
+     - ``0``
+     - Minimum interval in ms (nonnegative integer); ``0`` reports every step.
    * - ``lmcache.mp.autostart``
      - ``false``
      - Whether vLLM worker 0 should start a local ``lmcache server`` process
        before workers connect to it. Other local workers wait for the server to
        become reachable. Only ``localhost`` and ``127.0.0.1`` are supported.
-       The URL scheme picks the server transport: ``tcp://`` starts a ZMQ
-       server and ``grpc://`` starts a gRPC server.
-       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup
-       because the MP ZMQ transport does not enable IPv6 sockets.
+       IPv6 endpoints, including ``::1``, raise ``ValueError`` before startup.
        Auto-start supports exactly one server endpoint; configuring
        multiple ``lmcache.mp.server_urls`` raises ``ValueError`` during
        connector initialization.
+       Starting a server needs the full ``lmcache`` distribution. With only
+       ``lmcache-client`` installed, worker 0 raises ``RuntimeError`` instead
+       of starting one when no server answers at the endpoint; a server that
+       is already running there is still used.
    * - ``lmcache.mp.autostart.wait_timeout``
      - ``90.0``
      - Timeout (seconds) to wait for the auto-started server to respond to
@@ -1024,16 +1279,29 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        server's ``--isolated-ipc`` flag -- a mismatch fails at event
        import on whichever side receives the foreign handle.
    * - ``lmcache.mp.use_vmm_api``
-     - ``false``
-     - Set when the engine allocates its KV cache through the CUDA VMM
-       API (vLLM's ``--enable-cumem-allocator``): such memory has no
+     - auto-detected
+     - Selects VMM IPC when the engine allocates its KV cache through the
+       CUDA VMM API. LMCache detects vLLM's ``--enable-cumem-allocator`` and
+       resolved extensible-KV-cache mode automatically; set this key to
+       ``true`` or ``false`` only to override that result. VMM memory has no
        legacy CUDA IPC handle, so KV-cache registration exports it via
        ``cuMemExportToShareableHandle`` instead (a fabric handle when
        the allocation is fabric-exportable -- requires an IMEX channel
        device, e.g. ``NVIDIA_IMEX_CHANNELS=0`` -- or a POSIX fd
-       otherwise). Composes with ``lmcache.mp.isolated_ipc`` for
-       fabric-exportable pools; a POSIX-fd-only pool under isolated IPC
-       is rejected at registration.
+       otherwise). POSIX fds reach the server over its fd channel,
+       ``/dev/shm/lmcache_fd_<port>.sock``, so the engine and the
+       server must share ``/dev/shm`` (``--ipc host``) and the server
+       URL must name a TCP port. The fd channel is Linux-only; on other
+       platforms the server skips it with an INFO message and registering
+       POSIX-fd KV caches fails on the worker with ``RuntimeError``.
+       Registrations without POSIX-fd handles remain available. Composes with
+       ``lmcache.mp.isolated_ipc`` for fabric-exportable pools; a
+       POSIX-fd-only pool under isolated IPC is rejected at
+       registration. vLLM sleep mode (``/sleep``,
+       ``/release_kv_cache_memory``) needs the connector shipped by
+       LMCache (``kv_connector_module_path``): it drops the server's
+       mapping of the KV cache before vLLM releases the memory, and maps
+       the new memory on wake-up.
    * - ``lmcache.mp.lazy_offload``
      - ``false``
      - Buffer stores on the scheduler and submit them according to the
@@ -1116,6 +1384,35 @@ auto-start disabled in vLLM:
             }
         }'
 
+.. _mp-request-snapshot:
+
+Request snapshots
+~~~~~~~~~~~~~~~~~
+
+Snapshots are disabled by default. Enable them with a 100 ms reporting interval:
+
+.. code-block:: bash
+
+    vllm serve meta-llama/Llama-3.1-8B-Instruct \
+        --kv-transfer-config \
+        '{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"lmcache.mp.request_snapshot": true, "lmcache.mp.request_snapshot_interval_ms": 100}}'
+
+Each snapshot reports request IDs, tokens, priority, arrival time, and status.
+Reporting is independent of eager prefetch and does not change scheduling or
+start cache transfers.
+
+Each scheduler step checks the interval before copying tokens. The first report
+and a transition to empty bypass the interval.
+
+Subscribe to ``EventType.MP_REQUEST_SNAPSHOT`` and read
+``event.metadata["snapshot"]`` with server observability enabled
+(omit ``--disable-observability``). Consumers must handle missed or stale
+snapshots; the server does not retain them.
+
+Reporting requires vLLM's ``on_new_request`` callback and a server supporting
+this RPC.
+See ``docs/design/integration/vllm/request_snapshot.md`` for the contract.
+
 Environment Variables
 ---------------------
 
@@ -1128,6 +1425,8 @@ Environment Variables
    * - ``LMCACHE_LOG_LEVEL``
      - Log level for LMCache (``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``).
        Set to ``DEBUG`` to see L2 store activity, prefetch results, etc.
+       Does not change the HTTP server's own log lines; use
+       ``--http-log-level`` and ``--no-http-access-log`` for those.
    * - ``PYTHONHASHSEED``
      - Set to a fixed value for reproducible hashing across processes
        (relevant when using ``--hash-algorithm builtin``).
@@ -1167,7 +1466,7 @@ Full Example
         --l2-store-policy skip_l1 \
         --eviction-trigger-watermark 0.9 \
         --eviction-ratio 0.1 \
-        --l2-prefetch-policy default \
+        --l2-prefetch-policy skip_l1 \
         --l2-prefetch-inflight-watermark 0.5 \
         --periodic-notifier-interval-ms 5 \
         --l2-adapter '{"type": "nixl_store", "backend": "POSIX", "backend_params": {"file_path": "/data/lmcache/l2", "use_direct_io": "false"}, "pool_size": 64}' \
@@ -1175,6 +1474,42 @@ Full Example
         --metrics-sample-rate 0.01 \
         --enable-tracing \
         --otlp-endpoint http://localhost:4317
+
+KV-event registration
+---------------------
+
+``register_kv_cache`` takes a required final ``event_profile`` argument and
+returns the profile recorded for the registration. Every current integration
+passes ``None``; caching and router-visible events are unchanged. There is no
+configuration knob for enabling a native profile in this PR.
+
+``KVEventProfile(profile_id, block_size)`` is an immutable contract with a
+nonempty opaque identity and a positive engine event block size. Before any
+context, layout or liveness state changes, the server validates:
+
+* positive world size and a block size that divides the effective chunk size;
+* one full-attention engine block address space with the declared block size;
+* agreement across active registrations for the same model and world size,
+  including whether a profile is present;
+* no model/world change for an existing instance when a profile is involved.
+
+A rejection raises ``MPRequestError`` with ``INVALID_ARGUMENT`` and the
+server's reason. A transport disconnect raises ``MPServerUnavailableError``,
+and a caller wait timeout raises ``LMCacheTimeoutError``.
+
+With ``None``, gRPC's optional request field is absent and the response is
+empty, preserving both byte strings. QStore's request and response bytes are
+unchanged.
+
+* Over gRPC, an older worker can register with a newer server: absence means
+  ``None``.
+* Over gRPC, a newer worker can register with an older server, but its returned
+  profile is absent. A future profile sender must compare the returned value.
+
+There is no handshake or fallback. Profiles live until unregister, reap or
+shutdown. STORE bindings, the first integration sending and checking a
+profile, and native event records remain later steps of
+`issue #5932 <https://github.com/LMCache/LMCache/issues/5932>`_.
 
 Anonymous Usage Statistics
 --------------------------

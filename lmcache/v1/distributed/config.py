@@ -14,8 +14,8 @@ import mmap
 import os
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import L1BackendType
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import L1BackendType, MemorySegment
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     L2AdaptersConfig,
@@ -72,6 +72,23 @@ def _l1_offset_bytes(values: dict[str, object]) -> int:
     ):
         raise ValueError("offset_gb must be a finite non-negative number")
     return int(value * (1 << 30))
+
+
+def _parse_shared_devdax(raw: object) -> "SharedDevDaxConfig":
+    """Read the JSON ``shared`` object; ``SharedDevDaxConfig`` checks the values."""
+    if not isinstance(raw, dict):
+        raise ValueError("shared must be a JSON object")
+    fields = {"orchestrator", "region_id", "client_id", "rpc_timeout_seconds"}
+    if unknown := set(raw) - fields:
+        raise ValueError(f"Unknown shared fields: {sorted(unknown)}")
+    names = ("orchestrator", "region_id", "client_id")
+    for name in names:
+        if not isinstance(raw.get(name), str):
+            raise ValueError(f"shared.{name} must be a string")
+    return SharedDevDaxConfig(
+        **{name: raw[name] for name in names},
+        rpc_timeout_seconds=_l1_number(raw, "rpc_timeout_seconds", 5.0),
+    )
 
 
 def _parse_l1_common(
@@ -158,11 +175,9 @@ HUGEPAGE_SIZE_BYTES = 2 * 1024 * 1024
 # unless this sysctl is 0.
 _COMPACT_UNEVICTABLE_ALLOWED = "/proc/sys/vm/compact_unevictable_allowed"
 
-
-_SINGLE_REGION_L2_ADAPTERS = {
-    "nixl_store",
-    "nixl_store_dynamic",
-}
+# Backends whose host registration keeps pages movable (KFD / xe userptr), so a
+# migrated L1 page stalls the GPU (ROCm) or makes it drop the mapping (XPU).
+_MLOCK_BACKENDS = ("rocm", "xpu")
 
 
 def unwrap_l2_adapter_config(
@@ -190,14 +205,7 @@ def requires_single_l1_memory_region(
     """Return the adapter type requiring a single L1 memory region, if any."""
     adapter_config = unwrap_l2_adapter_config(adapter_config)
     type_name = get_type_name_for_config(adapter_config)
-    if type_name in _SINGLE_REGION_L2_ADAPTERS:
-        return type_name
-    if (
-        type_name == "mooncake_store"
-        and getattr(adapter_config, "setup_config", {}).get("protocol") == "rdma"
-    ):
-        return type_name
-    return None
+    return type_name if adapter_config.requires_single_l1_memory_region() else None
 
 
 def _check_hugepage_availability(size_in_bytes: int) -> None:
@@ -270,7 +278,7 @@ class L1MemoryManagerConfig:
     starts. Lets several servers share one device with disjoint ranges. """
 
     mlock: bool = False
-    """ mlock the L1 buffer so compaction cannot migrate it (ROCm only). """
+    """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -309,8 +317,11 @@ class L1MemoryManagerConfig:
                 "--no-l1-use-lazy when enabling hugepages."
             )
         if self.mlock:
-            if current_device_spec.backend_name != "rocm":
-                raise ValueError("l1-mlock is only supported on ROCm.")
+            if current_device_spec.backend_name not in _MLOCK_BACKENDS:
+                supported = ", ".join(_MLOCK_BACKENDS)
+                raise ValueError(
+                    f"l1-mlock is only supported on these backends: {supported}."
+                )
             if self.devdax_path:
                 raise ValueError("l1-mlock cannot be used with l1-devdax-path.")
             with open(_COMPACT_UNEVICTABLE_ALLOWED) as f:
@@ -336,15 +347,16 @@ class GdsL1Config:
 
     When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
     slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
-    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile and
-    hipFile use a filesystem slab; uGDS uses a raw device. Phoenix uses a
-    filesystem slab on any VFS-mounted storage: local NVMe for the DMA fast
-    path, NFS / NVMe-oF mounts with degraded (non-DMA) performance. Carries
-    the slab location, capacity, backend, and DMA mode.
+    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile,
+    hipFile, phx, and NDS use a filesystem slab; uGDS uses a raw device.
+    Phoenix uses a filesystem slab on any VFS-mounted storage: local NVMe
+    for the DMA fast path, NFS / NVMe-oF mounts with degraded (non-DMA)
+    performance. NDS requires the slab directory on a local block device.
+    Carries the slab location, capacity, backend, and DMA mode.
     """
 
     file_location: str
-    """Directory for a cuFile/hipFile/phx slab, or an ``ugds_drv``
+    """Directory for a cuFile/hipFile/phx/nds slab, or an ``ugds_drv``
     character-device path for uGDS."""
 
     size_in_bytes: int
@@ -353,17 +365,57 @@ class GdsL1Config:
     must not exceed its reported namespace capacity."""
 
     use_direct_io: bool = True
-    """Use ``O_DIRECT`` for cuFile/hipFile. Ignored by uGDS."""
+    """Use ``O_DIRECT`` for cuFile/hipFile/phx/nds. Ignored by uGDS."""
 
     backend: str = "auto"
-    """GPU storage backend. ``auto`` selects cuFile on CUDA and hipFile on
-    ROCm; ``ugds`` can be used on either platform with a matching
+    """GPU storage backend. ``auto`` selects cuFile on CUDA, hipFile on
+    ROCm, muFile on MUSA, and NDS on Ascend when no earlier backend is the
+    default. ``ugds`` can be used on CUDA or ROCm with a matching
     ``libugds.so`` and treats ``file_location`` as a character-device path;
     ``phx`` uses the Phoenix phxfs DMA path with a filesystem slab and a
-    matching ``libphoenix.so``."""
+    matching ``libphoenix.so``; ``nds`` uses openEuler ``libnds.so``."""
 
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
+
+    io_concurrency: int = 0
+    """Aligned transfers a cache context overlaps, 0 to 4; 0 keeps them in
+    order. Needs cuFile and use_direct_io."""
+
+    def __post_init__(self) -> None:
+        """Raise ValueError unless io_concurrency is an integer from 0 to 4."""
+        if type(self.io_concurrency) is not int or not 0 <= self.io_concurrency <= 4:
+            raise ValueError("GDS io_concurrency must be an integer from 0 to 4")
+
+
+@dataclass(frozen=True)
+class SharedDevDaxConfig:
+    """The ``shared`` object of a Device-DAX L1.
+
+    A memory orchestrator owns the region's allocation and object readiness;
+    each MP server maps the region through its L1's own ``path`` and ``offset_gb``.
+    """
+
+    orchestrator: str
+    """ ``host:port`` of the region's memory orchestrator. """
+
+    region_id: str
+    """ Must equal the orchestrator's region ID. """
+
+    client_id: str
+    """ Stable identity of this MP server, unique among the region's servers. """
+
+    rpc_timeout_seconds: float = 5.0
+    """ Deadline of each orchestrator RPC attempt. """
+
+    def __post_init__(self) -> None:
+        for name in ("orchestrator", "region_id", "client_id"):
+            if not getattr(self, name).strip():
+                raise ValueError(f"shared.{name} must be a non-empty string")
+        if not (
+            math.isfinite(self.rpc_timeout_seconds) and self.rpc_timeout_seconds > 0
+        ):
+            raise ValueError("shared.rpc_timeout_seconds must be finite and positive")
 
 
 @dataclass
@@ -514,6 +566,9 @@ class DRAML1ManagerConfig(L1ManagerConfig):
 class DevDaxL1ManagerConfig(L1ManagerConfig):
     """A Device-DAX L1 whose whole pool lives on the device."""
 
+    shared: SharedDevDaxConfig | None = None
+    """ Memory orchestrator binding; None keeps the private Device-DAX L1. """
+
     @classmethod
     def from_dict(
         cls,
@@ -526,6 +581,8 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
 
         Args:
             values: JSON fields for this backend, including tag and size_gb.
+                An optional ``shared`` object binds the range to a memory
+                orchestrator; its eviction policy then defaults to ``noop``.
             defaults: Global eviction settings, or None to require a local policy.
             read_ttl: Default read-lock lifetime in seconds.
             write_ttl: Default write-lock lifetime in seconds.
@@ -536,15 +593,34 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         Raises:
             ValueError: A field is unknown, malformed, or incompatible.
         """
+        if "shared" in values and "eviction" not in values:
+            values = {**values, "eviction": {"eviction_policy": "noop"}}
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "offset_gb"}
+            cls, values, defaults, read_ttl, write_ttl, {"path", "offset_gb", "shared"}
         )
         config.memory_config = replace(
             config.memory_config,
             devdax_path=_l1_path(values),
             devdax_offset_in_bytes=_l1_offset_bytes(values),
         )
+        if "shared" in values:
+            config.shared = _parse_shared_devdax(values["shared"])
         return config
+
+
+def validate_shared_devdax_l1(config: DevDaxL1ManagerConfig) -> None:
+    """Reject a shared Device-DAX L1 this revision cannot serve, before mapping.
+
+    Args:
+        config: A Device-DAX L1 configuration with ``shared`` set.
+
+    Raises:
+        ValueError: The path is missing or the eviction policy is not ``noop``.
+    """
+    if not config.memory_config.devdax_path:
+        raise ValueError("A shared Device-DAX L1 requires a path")
+    if config.eviction is not None and config.eviction.eviction_policy != "noop":
+        raise ValueError("A shared Device-DAX L1 requires eviction_policy noop")
 
 
 @dataclass
@@ -574,7 +650,12 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             ValueError: A field is unknown, malformed, or incompatible.
         """
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "backend", "direct_io"}
+            cls,
+            values,
+            defaults,
+            read_ttl,
+            write_ttl,
+            {"path", "backend", "direct_io", "io_concurrency"},
         )
         if config.memory_config.align_bytes < 4096:
             raise ValueError("GDS align_bytes must be at least 4096")
@@ -587,8 +668,84 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             _l1_bool(values, "direct_io", True),
             backend,
             config.memory_config.align_bytes,
+            cast(int, values.get("io_concurrency", 0)),
         )
         return config
+
+
+@dataclass
+class ShadowL1ManagerConfig(L1ManagerConfig):
+    """A shadow L1: the index a borrowing L2 adapter keeps of a peer's bytes.
+
+    It owns no memory, so it needs no size and evicts nothing; configure one
+    per borrowed ``segment``, after the L1s that own memory, since the first
+    L1 receives the engine's writes.
+    """
+
+    memory_config: L1MemoryManagerConfig = field(
+        default_factory=lambda: L1MemoryManagerConfig(
+            size_in_bytes=0, use_lazy=False, shm_name=""
+        )
+    )
+
+    segment: MemorySegment = MemorySegment.DRAM
+    """The segment of the peer memory the views point into."""
+
+    @classmethod
+    def from_dict(
+        cls,
+        values: dict[str, object],
+        defaults: EvictionConfig | None,
+        read_ttl: int = 300,
+        write_ttl: int = 600,
+    ) -> "ShadowL1ManagerConfig":
+        """Parse a shadow L1: its tag, borrowed segment and lock TTLs.
+
+        Args:
+            values: JSON fields: ``tag``, ``segment`` and optional
+                ``read_ttl_seconds`` / ``write_ttl_seconds``.
+            defaults: Global eviction settings, kept for the status report.
+            read_ttl: Default read-lock lifetime in seconds.
+            write_ttl: Default write-lock lifetime in seconds.
+
+        Returns:
+            A validated ShadowL1ManagerConfig.
+
+        Raises:
+            ValueError: A field is unknown or malformed; ``size_gb`` and
+                ``eviction`` are unknown here.
+        """
+        unknown = set(values) - {
+            "type",
+            "tag",
+            "segment",
+            "read_ttl_seconds",
+            "write_ttl_seconds",
+        }
+        if unknown:
+            raise ValueError(f"Unknown shadow L1 fields: {sorted(unknown)}")
+        tag = values.get("tag")
+        if not isinstance(tag, str) or not tag.strip() or tag == "_default":
+            raise ValueError("tag must be a non-empty string other than _default")
+        segment = values.get("segment")
+        if not isinstance(segment, str):
+            raise ValueError("segment must be a string")
+        ttls = []
+        for name, default in (
+            ("read_ttl_seconds", read_ttl),
+            ("write_ttl_seconds", write_ttl),
+        ):
+            value = values.get(name, default)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+            ttls.append(value)
+        return cls(
+            tag=tag,
+            segment=MemorySegment(segment),
+            read_ttl_seconds=ttls[0],
+            write_ttl_seconds=ttls[1],
+            eviction=defaults,
+        )
 
 
 @dataclass
@@ -618,8 +775,9 @@ class StorageManagerConfig:
     """ The L1 write-placement policy name. """
 
     prefetch_inflight_watermark: float = 0.5
-    """ Fraction of each L1's capacity that in-flight L2 prefetches may stage
-    before new prefetch requests wait, in (0, 1]. """
+    """ Fraction of each L1's capacity, in (0, 1], that L2 prefetches may hold
+    (in flight, or loaded but not yet consumed) before new prefetch requests
+    wait. """
 
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
@@ -637,6 +795,10 @@ class StorageManagerConfig:
             raise ValueError("L1 tags must be non-empty strings")
         if len(set(tags)) != len(tags):
             raise ValueError("L1 tags must be unique")
+        if isinstance(self.l1_manager_configs[0], ShadowL1ManagerConfig):
+            raise ValueError(
+                "The first L1 receives engine writes: a shadow cannot be first"
+            )
         if sum(c.gds_l1_config is not None for c in self.l1_manager_configs) > 1:
             raise ValueError("Only one GDS L1 slab is supported per process")
         for c in self.l1_manager_configs:
@@ -648,6 +810,26 @@ class StorageManagerConfig:
                 f"{self.prefetch_inflight_watermark}"
             )
         validate_storage_manager_config(self)
+        if self.prefetch_policy == "retain":
+            logger.warning(
+                "Prefetch policy 'retain' is deprecated; use 'default', which "
+                "also keeps loaded keys in L1"
+            )
+        # Only the built-in prefetch policies are known to keep loaded keys.
+        if (
+            self.store_policy == "skip_l1"
+            and self.prefetch_policy in ("default", "retain")
+            and any(
+                (c.eviction or self.eviction_config).eviction_policy == "noop"
+                for c in self.l1_manager_configs
+            )
+        ):
+            logger.warning(
+                "Prefetch policy %r keeps loaded keys in L1, and the noop "
+                "eviction policy never frees them; use prefetch policy "
+                "'skip_l1' with store policy 'skip_l1'",
+                self.prefetch_policy,
+            )
 
 
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
@@ -661,10 +843,20 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
 
     Raises:
         ValueError: If mutually exclusive L1 tiers are both configured, DRAM
-            managers share a shared-memory name, or a ``dax`` L2 adapter
-            maps the device range of a Device-DAX L1.
+            managers share a shared-memory name, a ``dax`` L2 adapter maps
+            the device range of a Device-DAX L1, or more than one shared
+            Device-DAX L1 or an unsupported one is configured.
     """
     by_tag = {c.tag: c for c in config.l1_manager_configs}
+    shared = [
+        c
+        for c in by_tag.values()
+        if isinstance(c, DevDaxL1ManagerConfig) and c.shared is not None
+    ]
+    if len(shared) > 1:
+        raise ValueError("Only one shared Device-DAX L1 is supported per MP server")
+    for c in shared:
+        validate_shared_devdax_l1(c)
     shm_names = [
         c.memory_config.shm_name
         for c in by_tag.values()
@@ -752,8 +944,9 @@ def add_storage_manager_args(
         default=[],
         metavar="JSON",
         help=(
-            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS), tag, size_gb "
-            "and backend fields. Repeat for multiple L1s."
+            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
+            "fields. Owned L1s require size_gb; SHADOW requires segment and "
+            "must follow an owned L1. Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config
@@ -823,8 +1016,8 @@ def add_storage_manager_args(
         "--l1-mlock",
         action="store_true",
         help=(
-            "ROCm only: mlock the L1 buffer so memory compaction cannot migrate "
-            "it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
+            "ROCm and XPU only: mlock the L1 buffer so memory compaction cannot "
+            "migrate it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
             "unlimited memlock ulimit (or CAP_IPC_LOCK)."
         ),
     )
@@ -834,15 +1027,15 @@ def add_storage_manager_args(
         "GDS L1 tier",
         "Configuration for the GDS L1 tier. Setting --gds-l1-path makes the "
         "L1 medium an NVMe slab accessed via GPUDirect Storage DMA instead of "
-        "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, and "
-        "phx use a slab file, while uGDS uses a dedicated raw device. "
+        "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, phx, "
+        "and NDS use a slab file, while uGDS uses a dedicated raw device. "
         "Disable byte-array L2 adapters when this is on.",
     )
     gds_group.add_argument(
         "--gds-l1-path",
         type=str,
         default=None,
-        help="NVMe directory for cuFile/hipFile/phx, or /dev/ugds_drvX for "
+        help="NVMe directory for cuFile/hipFile/phx/nds, or /dev/ugds_drvX for "
         "uGDS. Setting this enables GDS L1.",
     )
     gds_group.add_argument(
@@ -857,6 +1050,14 @@ def add_storage_manager_args(
         default="auto",
         choices=("auto", *available_backends()),
         help="GDS backend. auto selects the default for this environment.",
+    )
+    gds_group.add_argument(
+        "--gds-l1-io-concurrency",
+        type=int,
+        default=0,
+        choices=range(5),
+        help="Aligned GDS transfers a GPU cache context overlaps, each on its "
+        "own stream (cuFile with direct IO). 0 keeps them in order. Default 0.",
     )
     # L1 Manager Config (TTL settings)
     ttl_group = parser.add_argument_group(
@@ -936,15 +1137,18 @@ def add_storage_manager_args(
         choices=get_registered_prefetch_policies(),
         default="default",
         help="L2 prefetch policy. Determines which adapter loads each key "
-        "when multiple adapters have it. "
-        "Default is 'default' (pick the first adapter by index).",
+        "when multiple adapters have it, and whether loaded keys stay in L1. "
+        "Default is 'default' (pick the first adapter by index, keep loaded "
+        "keys in L1). 'skip_l1' deletes them after the read. 'retain' is a "
+        "deprecated alias of 'default'.",
     )
     policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
         type=float,
         default=0.5,
-        help="Fraction of L1 capacity, in (0, 1], that in-flight L2 prefetch "
-        "requests may stage before new prefetch requests wait. Default is 0.5.",
+        help="Fraction of L1 capacity, in (0, 1], that L2 prefetches may hold "
+        "(in flight, or loaded but not yet consumed) before new prefetch "
+        "requests wait. Default is 0.5.",
     )
     # Deprecated: released deployers (operator) still render this flag into
     # server args, and rejecting it crashes the pod on startup.
@@ -1026,11 +1230,13 @@ def parse_args_to_config(
             str,
             type[DRAML1ManagerConfig]
             | type[DevDaxL1ManagerConfig]
-            | type[GDSL1ManagerConfig],
+            | type[GDSL1ManagerConfig]
+            | type[ShadowL1ManagerConfig],
         ] = {
             "DRAM": DRAML1ManagerConfig,
             "DEVDAX": DevDaxL1ManagerConfig,
             "GDS": GDSL1ManagerConfig,
+            "SHADOW": ShadowL1ManagerConfig,
         }
         l1_configs: list[L1ManagerConfig] = []
         for raw in raw_configs:
@@ -1040,7 +1246,9 @@ def parse_args_to_config(
                 or not isinstance(values.get("type"), str)
                 or values["type"] not in classes
             ):
-                raise ValueError("--l1-manager requires type DRAM, DEVDAX or GDS")
+                raise ValueError(
+                    "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW"
+                )
             l1_configs.append(
                 classes[values["type"]].from_dict(
                     values,
@@ -1117,6 +1325,7 @@ def parse_args_to_config(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
             use_direct_io=args.gds_l1_use_direct_io,
             backend=args.gds_l1_backend,
+            io_concurrency=args.gds_l1_io_concurrency,
         )
 
     l1_manager_config = L1ManagerConfig(

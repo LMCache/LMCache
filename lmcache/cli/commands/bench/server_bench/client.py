@@ -11,12 +11,9 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Event
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 import hashlib
 import time
-
-# Third Party
-import zmq
 
 # First Party
 from lmcache import torch_dev
@@ -43,24 +40,23 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
     _wait_for_result,
 )
-from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.utils import LayoutHints
-from lmcache.v1.kv_layer_groups import (
+from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    create_transfer_context,
+)
+from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     format_kvcache_shape_spec,
     parse_kvcache_shape_spec,
 )
-from lmcache.v1.multiprocess.transfer_context import (
-    EngineDrivenTransferContext,
-    create_transfer_context,
-)
-from lmcache.v1.multiprocess.transport.factory import RequestClientFactory
+from lmcache.v1.common.utils import LayoutHints
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.multiprocess.transfer_context import TransferContext
-    from lmcache.v1.multiprocess.transfer_context.worker_transfer import IPCEvent
-    from lmcache.v1.multiprocess.transport.base import RequestClient
+    from lmcache.v1.client.worker_transfer import IPCEvent, TransferContext
+    from lmcache.v1.transport.request_client import RequestClient
 
 
 @dataclass(frozen=True)
@@ -212,7 +208,6 @@ class ServerBenchClient:
         self._config = config
         self._log = log
         self._client_index = client_index
-        self._zmq_context: Any | None = None
         self._req_client: "RequestClient | None" = None
         self._workers: list[WorkerContext] = []
         self._transfer_executor: ThreadPoolExecutor | None = None
@@ -251,15 +246,16 @@ class ServerBenchClient:
                 ready.set()
             for future in warmup:
                 future.result(timeout=self._config.transfer_timeout_s)
+            self._allocator = BlockAllocator(
+                self._num_engine_group_infos,
+                self._num_blocks,
+                null_block_id=self._config.null_block_id,
+                allocation_order=self._config.block_allocation,
+            )
         except BaseException:
             self.close()
             raise
 
-        self._allocator = BlockAllocator(
-            self._num_engine_group_infos,
-            self._num_blocks,
-            allocation_order=self._config.block_allocation,
-        )
         self._started = True
 
     def create_request(
@@ -344,8 +340,6 @@ class ServerBenchClient:
             start=0,
             end=request.num_full_tokens,
             world_size=self._kv_world_size,
-            num_kv_readers=sum(w.spec.retrieve_enabled for w in self._workers)
-            // self._kv_world_size,
         )
         started_at = time.monotonic()
         if not _send_lookup(req_client, lookup_key, tp_size=len(self._workers)):
@@ -361,9 +355,8 @@ class ServerBenchClient:
                 error="timeout",
             )
 
-        hit_chunks = _poll_prefetch_status(req_client, lookup_key.request_id)
-        if hit_chunks is None:
-            hit_chunks = 0
+        hit_tokens = _poll_prefetch_status(req_client, lookup_key.request_id)
+        hit_chunks = 0 if hit_tokens is None else hit_tokens // self._chunk_size
         latency_ms = (time.monotonic() - started_at) * 1000
         self._log(
             "  [seq %d/%s] LOOKUP: %d/%d chunks hit (%.1f ms)"
@@ -523,8 +516,13 @@ class ServerBenchClient:
                 worker.spec.kv_worker_id: checksums[worker.spec.rank]
                 for worker in workers
             }
+            # A reader's object is written by the first of its tp_replicas
+            # consecutive ranks.
             checksums = {
-                worker.spec.rank: writer_checksums[worker.spec.kv_worker_id]
+                worker.spec.rank: writer_checksums[
+                    worker.spec.kv_worker_id
+                    - worker.spec.kv_worker_id % self._tp_replicas
+                ]
                 for worker in self._workers
                 if worker.spec.retrieve_enabled
             }
@@ -656,13 +654,6 @@ class ServerBenchClient:
                 self._log("  [warning] Request client close failed: %s" % exc)
             finally:
                 self._req_client = None
-        if self._zmq_context is not None:
-            try:
-                self._zmq_context.term()
-            except Exception as exc:
-                self._log("  [warning] ZMQ context close failed: %s" % exc)
-            finally:
-                self._zmq_context = None
 
         self._workers.clear()
         self._requests.clear()
@@ -824,12 +815,7 @@ class ServerBenchClient:
             "Connecting to LMCache MP Server at %s (mode=%s) ..."
             % (config.rpc_url, config.mode)
         )
-        self._zmq_context = zmq.Context()
-        self._zmq_context.setsockopt(zmq.LINGER, 0)
-        self._req_client = RequestClientFactory.create(
-            config.rpc_url,
-            context=self._zmq_context,
-        )
+        self._req_client = RequestClientFactory.create(config.rpc_url)
 
         self._chunk_size = _get_chunk_size(self._req_client)
         self._log("Server chunk_size = %d" % self._chunk_size)
@@ -916,15 +902,19 @@ class ServerBenchClient:
                 "--use-mla requires --kvcache-shape-spec with kv_size=1 "
                 "(single-plane MLA group), got kv_size=%s" % kv_size_display
             )
-        self._kv_world_size = 1 if use_mla else config.tp_size
+        # MLA replicates KV on every rank: the ranks share one object per
+        # chunk, keyed by rank 0, and the server counts them as its readers.
+        self._kv_world_size = config.tp_size
+        self._tp_replicas = config.tp_size if use_mla else 1
 
         for rank in range(config.tp_size):
             instance_id = _INSTANCE_ID_BASE + self._client_index * config.tp_size + rank
-            kv_worker_id = 0 if use_mla else rank
+            kv_worker_id = rank
             buffers = KVCacheBuffers(
                 groups=tensor_groups,
                 device=None if use_gpu else "cpu",
                 block_size=self._block_size,
+                tp_replicas=self._tp_replicas,
             )
             kv_caches = buffers.kv_caches
             self._log(
@@ -980,6 +970,7 @@ class ServerBenchClient:
                     layout_hints=layout_hints,
                     engine_group_infos=buffers.engine_group_infos,
                     engine_type=EngineType.VLLM,
+                    lmcache_chunk_tokens=self._chunk_size,
                 )
             except TimeoutError:
                 raise RuntimeError(

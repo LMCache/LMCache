@@ -9,26 +9,25 @@ import threading
 
 # Third Party
 import pytest
-import zmq
 
 # First Party
+from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleRouter,
     build_server_module_router,
     server_module_handler,
 )
-from lmcache.v1.multiprocess.protocols.server_module import (
-    ServerModuleCallRequest,
-    ServerModuleCallResponse,
-)
 from lmcache.v1.multiprocess.request_handler import (
     HandlerType,
     get_request_handler_options,
     request_handler,
 )
-from lmcache.v1.multiprocess.transport.factory import RequestClientFactory
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.server_module import (
+    ServerModuleCallRequest,
+    ServerModuleCallResponse,
+)
 
 
 def _ok(payload: bytes) -> ServerModuleCallResponse:
@@ -136,9 +135,9 @@ def test_router_status_lists_affinity_methods() -> None:
     }
 
 
-@pytest.mark.parametrize("transport", ["zmq", "grpc"])
-def test_affinity_call_runs_in_order_over_real_transport(
-    transport: Literal["zmq", "grpc"],
+@pytest.mark.parametrize("transport", ["grpc"])
+def test_affinity_call_holds_back_later_affinity_requests(
+    transport: Literal["grpc"],
 ) -> None:
     """The call runs on the client's affinity thread, can report progress
     before it returns, and holds back the client's later affinity requests."""
@@ -153,12 +152,9 @@ def test_affinity_call_runs_in_order_over_real_transport(
         grpc_server_workers=4,
     )
     server: Any = create_request_server([plugin, router], config)
-    if transport == "grpc":
-        url = f"grpc://127.0.0.1:{server.bound_port}"
-    else:
-        url = server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    client = RequestClientFactory.create(url)
     try:
         affinity_thread = client.noop().result(timeout=5)
         assert "affinity" in affinity_thread
