@@ -302,6 +302,15 @@ hits `336`.
 - The tail's L1 owners are recorded with the chunks' owners. FREE_LOOKUP_LOCKS
   frees a tail only if all its keys are among them, so a key ending anywhere
   else releases nothing extra.
+- Stage 2 hashes each candidate from the lookup key's own tokens, chaining
+  from its hit chunks, and FREE_LOOKUP_LOCKS hashes the tail from its own key
+  the same way. Neither reads the request's session tokens: the session
+  holds the tokens of whichever message of the request was handled last, and
+  a store or retrieve of the request's earlier, shorter prompt can be handled
+  between the lookup and its status query or free. Hashed from the session,
+  the tail could end beyond the session's tokens (the status query raised at
+  every poll and the request hung) or be hashed from tokens that are not the
+  lookup's.
 - **Several servers**: if they report different hits, the client keeps only
   the full chunks every server hit and frees each server's locks above that,
   its tail included.

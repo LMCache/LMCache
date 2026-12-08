@@ -531,20 +531,22 @@ def test_registry_falls_back_to_full_layouts_for_unfull_chunks() -> None:
     assert registry.find_group_unfull_chunk_layout_descs("other", 1) is None
 
 
+def _l1_only_storage_config() -> StorageManagerConfig:
+    return StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=16 * 1024 * 1024,
+                use_lazy=False,
+            ),
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        l2_adapter_config=L2AdaptersConfig(adapters=[]),
+    )
+
+
 @pytest.fixture
 def storage_manager():
-    manager = StorageManager(
-        StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
-                memory_config=L1MemoryManagerConfig(
-                    size_in_bytes=16 * 1024 * 1024,
-                    use_lazy=False,
-                ),
-            ),
-            eviction_config=EvictionConfig(eviction_policy="LRU"),
-            l2_adapter_config=L2AdaptersConfig(adapters=[]),
-        )
-    )
+    manager = StorageManager(_l1_only_storage_config())
     yield manager
     manager.close()
 
@@ -578,17 +580,7 @@ def lookup_module(storage_manager):
 def test_reregister_with_smaller_chunk_does_not_hit_an_old_unfull_chunk() -> None:
     """A tail stored under one chunk size cannot become a full-chunk hit
     after the same model is re-registered with a smaller chunk size."""
-    config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
-            memory_config=L1MemoryManagerConfig(
-                size_in_bytes=16 * 1024 * 1024,
-                use_lazy=False,
-            ),
-        ),
-        eviction_config=EvictionConfig(eviction_policy="LRU"),
-        l2_adapter_config=L2AdaptersConfig(adapters=[]),
-    )
-    ctx = MPCacheServerContext(config, chunk_size=CHUNK_SIZE)
+    ctx = MPCacheServerContext(_l1_only_storage_config(), chunk_size=CHUNK_SIZE)
     try:
         larger_chunk_size = 2 * CHUNK_SIZE
         larger_layout = MemoryLayoutDesc(
@@ -882,6 +874,84 @@ def test_tail_hit_past_an_engine_covered_prefix_is_counted(lookup_module):
     assert meta["hit_tokens"] == 5
     assert meta["l1_hit_tokens"] == 5
     assert meta["request_hit_tokens"] == len(tokens)
+
+
+@pytest.fixture
+def server_context():
+    """A server context with a real L1-only storage manager and ``MODEL``
+    registered."""
+    ctx = MPCacheServerContext(_l1_only_storage_config(), chunk_size=CHUNK_SIZE)
+    ctx.layout_desc_registry.register(
+        MODEL,
+        1,
+        LAYOUT,
+        chunk_size=CHUNK_SIZE,
+        hash_algorithm=ctx.hash_algorithm_name,
+    )
+    yield ctx
+    ctx.close()
+
+
+# A request's earlier prompt: two full chunks and 8 tokens.
+_EARLIER_PROMPT = list(range(2 * CHUNK_SIZE + 8))
+
+
+@pytest.mark.parametrize(
+    "num_new_tokens", [4, 12], ids=["same_last_chunk", "one_more_full_chunk"]
+)
+@pytest.mark.parametrize(
+    "engine_holds_full_chunks", [False, True], ids=["from_0", "engine_covered"]
+)
+@pytest.mark.parametrize(
+    "earlier_store",
+    ["none", "before_status", "before_free", "before_free_without_status"],
+)
+def test_lookup_and_free_name_their_own_tokens_while_an_earlier_store_lands(
+    server_context, num_new_tokens, engine_holds_full_chunks, earlier_store
+):
+    """A request is looked up with its longer prompt while a store of its
+    earlier, shorter prompt is still to be handled. However the store
+    interleaves, the lookup answers for the tokens it was given and the free
+    releases exactly what the lookup locked."""
+    ctx = server_context
+    module = LookupModule(ctx)
+    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
+    prompt = _EARLIER_PROMPT + [1000 + i for i in range(num_new_tokens)]
+    full_tokens = len(prompt) - len(prompt) % CHUNK_SIZE
+    _write(
+        ctx.storage_manager,
+        _chunk_keys(hasher, prompt, full_tokens // CHUNK_SIZE),
+        is_temporary=False,
+    )
+    # Read once: deleted when the last read lock on it is released.
+    _write(
+        ctx.storage_manager,
+        _unfull_keys(hasher, prompt, len(prompt)),
+        is_temporary=True,
+    )
+
+    def store_earlier_prompt() -> None:
+        # The store's key resolution hands the session the tokens it carries.
+        store_key = replace(
+            _key(_EARLIER_PROMPT, 0, len(_EARLIER_PROMPT), "r1"), worker_id=0
+        )
+        ctx.resolve_obj_keys(store_key, [0])
+        ctx.resolve_unfull_chunk_obj_keys(store_key, [0], CHUNK_SIZE)
+
+    lookup_start = full_tokens if engine_holds_full_chunks else 0
+    module.lookup(_key(prompt, lookup_start, len(prompt), "r1"), tp_size=1)
+    if earlier_store in ("before_status", "before_free_without_status"):
+        store_earlier_prompt()
+    if earlier_store != "before_free_without_status":
+        assert module.wait_prefetch_status("r1", timeout=5.0) == len(prompt)
+    if earlier_store == "before_free":
+        store_earlier_prompt()
+    module.free_lookup_locks(_key(prompt, 0, len(prompt), "r1"), tp_size=1)
+
+    l1_status = ctx.storage_manager.report_status()["l1_manager"]
+    assert l1_status["read_locked_count"] == 0
+    # The lookup read the tail, so releasing it deleted it.
+    assert _lookup(module, prompt, len(prompt), "r2") == full_tokens
 
 
 def _end_metadata(module: LookupModule, request_id: str) -> dict:
