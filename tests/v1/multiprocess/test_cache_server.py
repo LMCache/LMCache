@@ -33,8 +33,8 @@ CHUNK_SIZE = 256
 CPU_BUFFER_SIZE = 5.0
 DEFAULT_TIMEOUT = 20.0
 pytestmark = pytest.mark.cuda
-RequestTransport = Literal["zmq", "grpc"]
-REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("zmq", "grpc")
+RequestTransport = Literal["grpc"]
+REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
 
 
 def _has_working_new_shared_cuda() -> bool:
@@ -322,8 +322,7 @@ def client(
     """
     Fixture that provides a request client for each test function.
     """
-    scheme = "tcp" if request_transport == "zmq" else "grpc"
-    server_url = f"{scheme}://{SERVER_HOST}:{SERVER_PORT}"
+    server_url = f"{request_transport}://{SERVER_HOST}:{SERVER_PORT}"
     client = RequestClientFactory.create(server_url)
     yield client
     # Client cleanup

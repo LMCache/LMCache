@@ -95,8 +95,8 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
         """Resolve the L1 requirements before allocating the pool."""
         return _load_mooncake_extension().get_l1_requirements(self.setup_config)
 
-    @property
-    def requires_l1_registration(self) -> bool:
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether Mooncake needs to preregister a single L1 region."""
         return self.l1_requirements.requires_registration
 
     def validate_l1_hugepages(self, use_hugepages: bool) -> None:

@@ -10,14 +10,16 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.memory_allocators.lazy_memory_allocator import (
-    LazyMemoryAllocator,
-    mlock_on_fault,
-)
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
+)
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+    mlock_on_fault,
+)
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
 )
 
 logger = init_logger(__name__)

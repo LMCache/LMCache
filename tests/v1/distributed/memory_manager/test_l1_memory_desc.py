@@ -11,9 +11,13 @@ import torch
 # First Party
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.memory_manager import L1MemoryManager
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_management import AddressManager, MemoryAllocatorInterface
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
 import lmcache.v1.distributed.memory_manager.l1_memory_manager as l1_memory_manager
 
 _ALIGN = 4096

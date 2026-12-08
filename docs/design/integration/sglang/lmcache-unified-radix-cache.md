@@ -166,15 +166,18 @@ sequenceDiagram
     M->>M: Validate chunk and block geometry
     M->>S: Register selected transfer context
     S-->>M: Establish handle or worker-driven context
-    M->>M: Publish registered state and start heartbeat
+    M->>M: Confirm registration across TP/PP ranks and start heartbeat
     M->>S: Periodic PING with instance ID
 ```
 
 SGLang constructs the connector after model warmup, CUDA graph capture, and
-final KV sizing. Successful registration starts the heartbeat before any cache
-operation, keeping idle registered workers live even when no request arrives.
-Failed registration does not start a heartbeat. The MP server's registration
-grace period still covers interrupted registration/ACK exchanges.
+final KV sizing. The connector starts its first heartbeat after all ranks in
+its TP/PP mesh have registered, before any cache operation. This keeps idle
+workers live and avoids probing while another rank is still importing CUDA
+IPC handles. If a rank fails to register, all participating ranks abort startup
+without starting heartbeats. The process groups' timeouts bound the wait for
+a missing rank. The MP server's registration grace period covers workers
+waiting for their first heartbeat.
 SGLang uses the shared MP `HeartbeatThread`: a
 failed probe clears the connector's local health state. Existing operation
 consensus propagates the resulting miss or failed transfer across TP/PP ranks,

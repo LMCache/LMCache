@@ -39,6 +39,7 @@ from lmcache.v1.platform.posix_shm import (
     shm_open_pool_as_mmap,
     shm_unlink,
 )
+from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.tensor_wire import (
     decode_tensors,
     encode_tensors,
@@ -932,18 +933,12 @@ def test_scatter_unpinned_chunks_survive_back_to_back_groups() -> None:
 
     # First Party
     from lmcache.v1.client.transfer_context.base import (
-        _detect_block_transfer_accepts_tensor,
         scatter_cpu_to_paged_kv,
     )
-    from lmcache.v1.platform import resolve_device_ops
 
     if not (torch_dev.is_available() and torch_device_type == "cuda"):
         _pytest.skip("needs CUDA and compiled block-transfer ops")
-    # The capability is per transfer op now, so ask the ops this test uses.
-    if _detect_block_transfer_accepts_tensor(
-        resolve_device_ops("cuda").multi_layer_block_kv_transfer
-    ):
-        _pytest.skip("needs CUDA and compiled block-transfer ops")
+    _pytest.importorskip("lmcache.cuda_ops")
 
     torch.manual_seed(0)
     dev = "cuda:0"
@@ -1433,9 +1428,17 @@ def test_server_register_and_find_non_cuda_context_layout(
 ) -> None:
     """Ensure backend-agnostic registration stores metadata and lookup finds layout."""
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    response = module.register_kv_cache_engine_driven_context(
-        _default_register_payload(instance_id=1, chunk_size=16, num_physical_slots=16)
+    payload = _default_register_payload(
+        instance_id=1, chunk_size=16, num_physical_slots=16
     )
+    response = module.register_kv_cache_engine_driven_context(
+        msgspec.structs.replace(payload, worker_set_id="")
+    )
+    module.register_kv_cache_engine_driven_context(payload)
+    with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
+        module.register_kv_cache_engine_driven_context(
+            msgspec.structs.replace(payload, worker_set_id="p1")
+        )
     assert response.shm_name == ""
     assert response.pool_size == 0
 

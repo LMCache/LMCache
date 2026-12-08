@@ -663,16 +663,21 @@ class TestMooncakeStoreNativeConnector:
         ("settings", "expected"),
         [
             ({}, (False, False, False)),
+            ({"protocol": "tcp"}, (False, False, False)),
             ({"protocol": "rdma"}, (True, False, False)),
-            ({"replica_num": "0", "nof_replica_num": "1"}, (True, True, True)),
-            ({"protocol": "tcp", "nof_replica_num": "1"}, (True, False, True)),
+            ({"replica_num": 0, "nof_replica_num": 1}, (True, True, True)),
+            (
+                {"protocol": "tcp", "replica_num": 0, "nof_replica_num": 2},
+                (True, True, True),
+            ),
+            ({"protocol": "tcp", "nof_replica_num": 1}, (True, False, True)),
         ],
-        ids=["default", "rdma-memory", "ssd-only", "mixed"],
+        ids=["default", "tcp-memory", "rdma-memory", "ssd-only", "tcp-ssd", "mixed"],
     )
     def test_l1_requirements(
-        self, settings: dict[str, str], expected: tuple[bool, bool, bool]
+        self, settings: dict[str, object], expected: tuple[bool, bool, bool]
     ) -> None:
-        config = MooncakeStoreL2AdapterConfig(setup_config=settings)
+        config = MooncakeStoreL2AdapterConfig.from_dict(settings)
         try:
             requirements = config.l1_requirements
         except ValueError as error:
@@ -684,6 +689,7 @@ class TestMooncakeStoreNativeConnector:
             requirements.requires_hugepages,
             requirements.pad_buffers_to_alignment,
         ) == expected
+        assert config.requires_single_l1_memory_region() is expected[0]
 
     @pytest.mark.parametrize(
         ("counts", "error"),

@@ -29,22 +29,32 @@ change the hook deliberately and treat it as an extension-API change.
 # Standard
 from types import SimpleNamespace
 from typing import Any, Callable, cast
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 import inspect
 import threading
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
 from lmcache.integration.vllm.vllm_multi_process_adapter import LMCacheMPWorkerAdapter
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
+from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    TransferEngine,
+    get_dma_context,
+)
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
+from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
+from lmcache.v1.platform.posix_shm import shm_unlink
 from tests.v1.multiprocess.test_lmcache_driven_transfer_skip import (
     _make_checkpoint_module,
     _make_module,
@@ -145,7 +155,7 @@ def test_register_builds_the_context_through_the_hook():
     module._ctx = MagicMock(default_chunk_size=256)
     module._lock = threading.Lock()
     module._cache_contexts = {}
-    kv_caches, infos = object(), [object()]
+    kv_caches, infos = object(), [EngineGroupInfo(engine_group_id=0)]
     engine_type = next(iter(mod.EngineType))
 
     with pytest.raises(_StopHere):
@@ -171,7 +181,7 @@ def test_default_cache_context_hook_applies_server_settings(monkeypatch):
     module._ctx = SimpleNamespace(
         default_chunk_size=128, separate_object_groups=True, full_sw_kv=True
     )
-    kv_caches, infos = object(), [object()]
+    kv_caches, infos = object(), [EngineGroupInfo(engine_group_id=0)]
     engine_type = next(iter(mod.EngineType))
 
     result = module._create_cache_context(
@@ -193,11 +203,52 @@ def test_default_cache_context_hook_applies_server_settings(monkeypatch):
         separate_object_groups=True,
         full_sw_kv=True,
         object_group_transfer=mod.transfer_kv_per_object_group,
-        buffer_registration=ANY,
     )
-    assert isinstance(
-        create.call_args.kwargs["buffer_registration"], mod.GDSBufferRegistration
+
+
+def _register_with_hook_result(cache_context: Any) -> None:
+    """Register an instance whose hook override returns cache_context."""
+
+    class _Module(LMCacheDrivenTransferModule):
+        def _create_cache_context(self, kv_caches, **kwargs):
+            return cache_context
+
+    module = _Module.__new__(_Module)
+    module._ctx = MagicMock(default_chunk_size=16)
+    module._lock = threading.Lock()
+    module._cache_contexts = {}
+    module.register_kv_cache(
+        7, [], "m", 1, next(iter(mod.EngineType)), {}, [], event_profile=None
     )
+
+
+def test_a_context_from_a_hook_override_gets_its_dma_contexts(monkeypatch):
+    """An override only builds the cache context, as on earlier versions."""
+    tensors = [torch.zeros((2, 4, 16, 2, 8), dtype=torch.float16) for _ in range(2)]
+    wrappers = [migrate_to_shm_and_wrap(tensor) for tensor in tensors]
+    cache_context = CPUCacheContext(
+        cast(KVCache, wrappers), lmcache_tokens_per_chunk=16
+    )
+    # End the registration once the context is built and prepared.
+    monkeypatch.setattr(mod, "get_event_ipc_backend", MagicMock(side_effect=_StopHere))
+    try:
+        with pytest.raises(_StopHere):
+            _register_with_hook_result(cache_context)
+        get_dma_context(cache_context, TransferEngine.GPU_DMA)
+    finally:
+        cache_context.close()
+        for wrapper in wrappers:
+            shm_unlink(wrapper.shm_name)
+
+
+def test_a_context_whose_dma_contexts_cannot_be_built_is_closed(monkeypatch):
+    cache_context = MagicMock()
+    monkeypatch.setattr(
+        mod, "build_dma_contexts", MagicMock(side_effect=RuntimeError("cuFile"))
+    )
+    with pytest.raises(RuntimeError):
+        _register_with_hook_result(cache_context)
+    cache_context.close.assert_called_once_with()
 
 
 # ------------------------------------------------------------------ #
@@ -230,6 +281,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
     adapter.instance_id = 42
     adapter.req_client = object()
     adapter._mp_transfer_mode = "lmcache_driven"
+    adapter._worker_set_id = "worker-set-1"
     adapter._server_url = "tcp://localhost:16555"
     kv_caches = {"layer.0": object()}
 
@@ -240,6 +292,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
         req_client=adapter.req_client,
         mode="lmcache_driven",
         fd_channel_path="/dev/shm/lmcache_fd_16555.sock",
+        worker_set_id="worker-set-1",
     )
 
 

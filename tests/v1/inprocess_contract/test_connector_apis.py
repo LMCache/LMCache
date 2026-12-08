@@ -10,8 +10,10 @@ import sys
 import pytest
 
 # First Party
-from lmcache.v1.plugin.runtime_plugin_launcher import RuntimePluginLauncher
-from lmcache.v1.utils.bloom_filter import BloomFilter
+from lmcache.v1.common.bloom_filter import BloomFilter
+from lmcache.v1.server_common.plugin.runtime_plugin_launcher import (
+    RuntimePluginLauncher,
+)
 
 
 def test_lookup_statistics_count_a_repeated_prefix_once() -> None:
