@@ -3,12 +3,15 @@
 
 # Standard
 from collections.abc import Iterator
+from types import SimpleNamespace
 from unittest.mock import Mock
 import ctypes
+import importlib.util
 import sys
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.v1.distributed.config import GdsL1Config
@@ -47,6 +50,99 @@ def backend(bindings: Mock) -> Iterator[CuFileBackend]:
     backend = CuFileBackend()
     yield backend
     backend.close_driver()
+
+
+def _fake_cdll(library: object | None):
+    """Stand in for ``ctypes.CDLL``: return ``library``, or fail to load."""
+
+    def load(name: str) -> object:
+        assert name == "libcufile.so"
+        if library is None:
+            raise OSError(f"{name}: cannot open shared object file")
+        return library
+
+    return load
+
+
+_XFILE = SimpleNamespace(xfile_driver_get_properties=object())
+_NVIDIA = SimpleNamespace(cuFileDriverOpen=object())
+
+
+@pytest.mark.parametrize(
+    ("cuda", "hip", "xpu", "shim", "expected"),
+    [
+        ("12.9", None, None, False, True),
+        (None, "6.4", None, True, False),
+        (None, None, "20250201", True, True),
+        (None, None, "20250201", False, False),
+        (None, None, None, True, False),
+    ],
+    ids=["cuda", "rocm", "xpu-shim", "xpu-no-shim", "cpu"],
+)
+def test_is_default_requires_shim_on_xpu(
+    monkeypatch: pytest.MonkeyPatch,
+    cuda: str | None,
+    hip: str | None,
+    xpu: str | None,
+    shim: bool,
+    expected: bool,
+) -> None:
+    """XPU auto-selects cufile only when the xFile shim can be found."""
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(torch.version, "xpu", xpu)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if shim else None
+    )
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll(_XFILE if shim else None))
+    assert CuFileBackend.is_default() is expected
+
+
+@pytest.mark.parametrize(
+    ("bindings", "library"),
+    [(True, None), (True, _NVIDIA), (False, _XFILE)],
+    ids=["no-library", "nvidia-libcufile", "no-bindings"],
+)
+def test_is_default_needs_bindings_and_xfile_library_on_xpu(
+    monkeypatch: pytest.MonkeyPatch, bindings: bool, library: object | None
+) -> None:
+    """Without both, cufile would fail on XPU at import or at driver open."""
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.version, "xpu", "20250201")
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if bindings else None
+    )
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll(library))
+    assert not CuFileBackend.is_default()
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "device", "accepted"),
+    [
+        (True, "cuda", True),
+        (False, "xpu", True),
+        (False, "cpu", False),
+    ],
+)
+def test_register_buffer_accepts_cuda_and_xpu_only(
+    bindings: Mock,
+    backend: CuFileBackend,
+    is_cuda: bool,
+    device: str,
+    accepted: bool,
+) -> None:
+    buffer = Mock(is_cuda=is_cuda, device=torch.device(device))
+    buffer.data_ptr.return_value = 0x1000
+    buffer.numel.return_value = 4096
+    buffer.element_size.return_value = 1
+    if accepted:
+        backend.register_buffer(buffer)
+        bindings.libcufile.cuFileBufRegister.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="CUDA or XPU"):
+            backend.register_buffer(buffer)
+        bindings.libcufile.cuFileBufRegister.assert_not_called()
 
 
 def test_driver_opens_once_and_can_reopen_after_close(
