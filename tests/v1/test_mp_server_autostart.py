@@ -658,7 +658,12 @@ def test_launcher_skips_start_when_server_already_healthy(monkeypatch) -> None:
     popen_mock.assert_not_called()
 
 
-def test_launcher_without_server_package_fails_before_spawning(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "missing", ["lmcache.v1.multiprocess", "lmcache.v1.multiprocess.http_server"]
+)
+def test_launcher_without_server_package_fails_before_spawning(
+    monkeypatch, missing: str
+) -> None:
     """With no server to start, the error names the full distribution."""
     popen_mock = MagicMock()
     monkeypatch.setattr(
@@ -667,8 +672,8 @@ def test_launcher_without_server_package_fails_before_spawning(monkeypatch) -> N
         lambda server_url, zmq_context, **_: False,
     )
     monkeypatch.setattr(launcher_mod.subprocess, "Popen", popen_mock)
-    # As under lmcache-client, which has no lmcache.v1.multiprocess.
-    monkeypatch.setitem(sys.modules, "lmcache.v1.multiprocess", None)
+    # As under lmcache-client, which ships no server under lmcache.v1.multiprocess.
+    monkeypatch.setitem(sys.modules, missing, None)
     config = MPServerAutostartConfig.from_extra_config(
         extra_config={"lmcache.mp.autostart": True},
         server_host="grpc://localhost",
