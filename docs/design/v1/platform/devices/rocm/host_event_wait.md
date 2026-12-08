@@ -61,6 +61,13 @@ From ROCm 7.14 on the stream wait is a barrier in the command processor
 ([rocm-systems#5575](https://github.com/ROCm/rocm-systems/pull/5575)) instead
 of a kernel, so the fallback does not block such a kernel.
 
+The server's waits on engine producer fences (lmcache_driven STORE and
+RETRIEVE, the CacheBlend retrieve, the Q store) do not reach this fallback.
+The backend sets `host_ready_before_imported_wait`, so they go through
+`wait_producer_event` (`../../base/event_ipc_abstraction.md`), which polls with
+its own bounds and fails that transfer, without queueing a stream wait, when
+the engine is no longer registered or the fence is still pending after 150 s.
+
 ## Selection
 
 `RocmDeviceSpec.event_ipc_backend` returns this backend when both hold:
