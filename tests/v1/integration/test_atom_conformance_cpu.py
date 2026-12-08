@@ -88,6 +88,7 @@ def _fake_atom_layout() -> AtomStoreLayout:
                 tokens_per_block=_CHUNK_TOKENS,
             ),
         ),
+        num_blocks=16,
     )
 
 
