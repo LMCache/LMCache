@@ -16,7 +16,7 @@ multi-node deployments, remote servers, crash recovery, or automatic restart.
 
 vLLM creates worker KV connectors before the scheduler KV connector. Starting
 the MP server from the scheduler would make workers race the server startup and
-potentially time out while creating their message queue clients.
+potentially time out while creating their request clients.
 
 To avoid that ordering problem, the worker adapter owns startup:
 

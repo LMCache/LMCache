@@ -242,7 +242,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         # _q_contexts and guarded by the same lock.
         self._q_rings: dict[int, _QRingState] = {}
         # Guards all reads/writes of _q_contexts. The reaper mutates it
-        # off the MQ main loop, so register/unregister/store and
+        # outside the request handlers, so register/unregister/store and
         # report_status all serialize through this lock. Held only for dict
         # ops -- never across context creation, layout-registry calls, or
         # empty_cache (leaf-lock invariant: no thread holds two locks).
@@ -495,8 +495,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         # NOOP-register: an already-registered instance (e.g. a recovering
         # worker re-registering on its first ping) refreshes its last-seen
         # time so a stale entry is not reaped right after recovery.
-        # REGISTER_Q_CACHE is SERIALIZED on the MQ main loop, so it is
-        # the sole inserter.
+        # REGISTER_Q_CACHE is a SERIALIZED handler, so it is the sole
+        # inserter.
         with self._lock:
             existing = self._q_contexts.get(instance_id)
             if existing is not None:

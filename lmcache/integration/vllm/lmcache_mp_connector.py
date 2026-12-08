@@ -606,7 +606,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
-    - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
+    - lmcache.mp.mq_timeout: timeout (seconds) for blocking server requests.
     - lmcache.mp.chunk_size: optional client-side minimum chunk size.
     - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
