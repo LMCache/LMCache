@@ -61,6 +61,11 @@ logger = init_logger(__name__)
 _LAYOUT_TAG = frozenset({STORED_LAYOUT_TAG})
 
 
+def _query_tags(tags: Mapping[str, str]) -> dict[str, str]:
+    """``tags`` without the layout tag, so it is ignored on both sides."""
+    return {k: v for k, v in tags.items() if k != STORED_LAYOUT_TAG}
+
+
 # Token ids are held as ``uint32``: a few hundred bytes per chunk instead
 # of the ~10 KB a ``tuple[int, ...]`` of boxed ints costs, and content
 # comparison against a query window stays vectorized.
@@ -421,7 +426,7 @@ class KeyDirectory(View):
             if ObjectKey.WorldSizeFromKVRank(stored_key.identity.kv_rank) == world_size
             and identity_tags_match(
                 stored_key.identity.tags,
-                identity.tags,
+                _query_tags(identity.tags),
                 optional_tags=optional_tags | _LAYOUT_TAG,
             )
             and replace(
@@ -448,7 +453,9 @@ class KeyDirectory(View):
             for stored_key in chunk_binding.keys
             if stored_key.object_group_id != key.object_group_id
             and identity_tags_match(
-                stored_key.identity.tags, identity.tags, optional_tags=_LAYOUT_TAG
+                stored_key.identity.tags,
+                _query_tags(identity.tags),
+                optional_tags=_LAYOUT_TAG,
             )
             and replace(
                 stored_key.identity,
@@ -481,7 +488,7 @@ class KeyDirectory(View):
                         for k in binding.keys
                         if identity_tags_match(
                             k.identity.tags,
-                            key.identity.tags,
+                            _query_tags(key.identity.tags),
                             optional_tags=_LAYOUT_TAG,
                         )
                         and replace(k.identity, tags=key.identity.tags) == key.identity
