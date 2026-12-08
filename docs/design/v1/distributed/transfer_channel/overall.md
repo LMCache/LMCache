@@ -207,6 +207,9 @@ points:
   url or a blocked port therefore raises a clear `TimeoutError` instead of
   hanging forever. The server's `_serve_loop` polls with a 1 s timeout so it can
   observe shutdown.
+- **Bad handshake requests.** A request that cannot be decoded or handled gets an
+  empty reply (and a logged exception) and the server keeps serving; the dialing
+  side fails fast on the undecodable reply instead of waiting out the timeout.
 
 ## Extending: add a new transfer channel implementation
 
