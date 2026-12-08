@@ -369,6 +369,11 @@ class PeerL2AdapterBase(L2AdapterInterface):
         config: Peer RPC endpoint and lookup deadline.
     """
 
+    @property
+    def requires_lookup_for_recency(self) -> bool:
+        """Return True because only a lookup reaches the peer's L1 eviction state."""
+        return True
+
     def __init__(self, config: PeerL2AdapterConfigBase) -> None:
         super().__init__(max_capacity_bytes=0)
         self._config = config

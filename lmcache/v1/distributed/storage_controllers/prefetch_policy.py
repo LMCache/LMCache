@@ -146,7 +146,11 @@ class PrefetchPolicy(ABC):
             l1_locked_keys: L1 manager index -> per-group bitmaps indicating
                 which keys are read-locked in L1 managers.
             l2_locked_keys: L2 adapter index -> per-row bitmaps indicating
-                which keys are locked in the specific l2 adapter.
+                which keys are locked in that L2 adapter. The controller may
+                omit columns read-locked in L1 across every row from the L2
+                lookup for adapters that can refresh recency via a touch.
+                Policies must plan any retained L1-locked cells
+                from L1.
             l1_manager_descs: L1 manager index -> descriptor, for every L1
                 manager that may appear in ``l1_locked_keys``.
             l2_adapter_descs: L2 adapter index -> descriptor, for every L2
