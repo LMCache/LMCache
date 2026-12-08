@@ -22,7 +22,18 @@ _ACL_ERROR_RT_CONTEXT_NULL = 107002
 
 
 def check_acl_status(code: int, operation: str) -> None:
-    """Raise an ordinary runtime error with the operation and ACL status."""
+    """Check an ACL operation's return code.
+
+    Args:
+        code: ACL status code; zero indicates success.
+        operation: Operation name to include in the error message.
+
+    Returns:
+        None when the status indicates success.
+
+    Raises:
+        RuntimeError: The status is nonzero; includes the operation and code.
+    """
     status = int(code)
     if status != 0:
         raise RuntimeError(f"{operation} failed | ACL Error Code: {status}")
@@ -217,12 +228,27 @@ def _load_host_ops(
 
 
 def load_host_registration() -> HostRegistration | None:
-    """Return registration ops when available; pinning can degrade gracefully."""
+    """Load paired Host registration operations without requiring availability.
+
+    Returns:
+        Registration and unregistration operations from the official ACL Python
+        binding or a ctypes adapter, or None if neither is available. The caller
+        decides whether to fall back when registration is unavailable.
+    """
     return _load_host_ops(("host_register", "host_unregister"), _HostRegistration)
 
 
 def load_host_allocation() -> HostAllocation:
-    """Require a matching allocator and deallocator from one ACL binding."""
+    """Load a matching Host allocator and deallocator from one ACL binding.
+
+    Returns:
+        Paired allocation and free operations from the official ACL Python
+        binding or a ctypes adapter. Use this pair for both allocation and
+        release of each owned Host buffer.
+
+    Raises:
+        RuntimeError: Neither binding provides both allocation and free.
+    """
     ops = _load_host_ops(("malloc_host", "free_host"), _HostAllocation)
     if ops is None:
         raise RuntimeError(

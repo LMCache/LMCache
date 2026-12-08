@@ -172,7 +172,25 @@ class NpuDeviceOps(DeviceOps):
         return load_host_allocation()
 
     def alloc_pinned_ptr(self, size: int, flags: int = 0) -> int:
-        """Allocate unmapped ACL Host bytes. Ascend ignores the generic flags."""
+        """Initialize the NPU runtime on demand and allocate ACL Host memory.
+
+        Does not explicitly register or map the allocation for device access.
+        The caller owns the buffer and must release its original address with
+        free_pinned_ptr after all uses and communication registrations end.
+
+        Args:
+            size: Positive allocation size in bytes, representable as size_t.
+            flags: Generic allocator flags, ignored on Ascend.
+
+        Returns:
+            The nonzero Host base address as an integer.
+
+        Raises:
+            ValueError: The requested size is not positive.
+            OverflowError: The size exceeds the native size_t range.
+            RuntimeError: Runtime initialization or allocation fails, the ACL
+                allocation binding is unavailable, or the returned address is null.
+        """
         if size <= 0:
             raise ValueError("alloc_pinned_ptr requires a positive size")
         if size > ctypes.c_size_t(-1).value:
@@ -185,7 +203,23 @@ class NpuDeviceOps(DeviceOps):
         return int(ptr)
 
     def free_pinned_ptr(self, ptr: int) -> None:
-        """Free an original ACL Host pointer after communication registrations end."""
+        """Release an owned ACL Host buffer allocated by alloc_pinned_ptr.
+
+        The caller must finish all accesses and remove registrations before
+        freeing the buffer. Repeated frees are not supported.
+
+        Args:
+            ptr: Original Host base address returned by alloc_pinned_ptr, not
+                an address inside the allocation.
+
+        Returns:
+            None after a successful release.
+
+        Raises:
+            ValueError: The pointer is outside the native address range.
+            RuntimeError: The ACL allocation binding is unavailable or freeing
+                the buffer fails.
+        """
         if not 0 <= ptr <= _MAX_HOST_ADDRESS:
             raise ValueError("Host pointer is outside the native address range")
         code = self._host_allocation.free_host(ptr)
