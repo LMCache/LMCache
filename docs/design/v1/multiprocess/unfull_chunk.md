@@ -121,9 +121,10 @@ Server:
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |
-| `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. New unfull-chunk L1 (see [Where tails live](#where-tails-live)), built when `StorageManagerConfig.unfull_chunk_l1_size_in_bytes > 0` (`--unfull-chunk-l1-size-gb`): `reserve_write` sends marked keys there and the rest through the write policy; reads without L1 owners resolve marked keys there; `delete_l1_keys`, `touch_cached_keys`, `get_l1_usage`, `clear` and `memcheck` cover it. `l1_managers()` and `is_multi_l1` leave it out; new `unfull_chunk_l1_manager()`; `report_status` has an `unfull_chunk_l1` entry. |
-| `PrefetchController` | Takes the unfull-chunk L1 as well: it looks marked keys up only there and unmarked keys only in the peer L1s, and returns its owner id in `l1_owners`. Affinity, admission and L2 loads still see the peer L1s only. |
-| `config` | New `--unfull-chunk-l1-size-gb` (default `0`), `get_unfull_chunk_l1_config()`, and the reserved L1 tag `_unfull_chunks`. |
+| `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. It creates the unfull-chunk L1 (see [Where tails live](#where-tails-live)) after the configured L1s, through the same path. |
+| `DefaultWritePolicy` | Places keys marked L1-only in the L1 tagged `_unfull_chunks` and the rest in the first L1, as before. A marked key without that L1 raises `ValueError`; callers store tails only when `stores_unfull_chunks` is `True`. |
+| `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
+| `config` | New `--unfull-chunk-l1-size-gb` (default `0`), `get_unfull_chunk_l1_configs()`, and the reserved L1 tag `_unfull_chunks`. |
 | `eviction_policy` | New `FIFOEvictionPolicy`: LRU bookkeeping that ignores touches. Used by the unfull-chunk L1 only; not a `--eviction-policy` choice. |
 | `MPCacheServerContext` | New `stores_unfull_chunks`: `True` when the server has an unfull-chunk L1. Without one `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
 | `group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). |
@@ -430,19 +431,26 @@ multiple of `T`.)
 
 ### Where tails live
 
-- Tails go to an L1 of their own, the *unfull-chunk L1*, which the storage
-  manager builds when `--unfull-chunk-l1-size-gb` is above 0. Its size is in
-  addition to `--l1-size-gb`. Without it the server stores no tails.
-- The key's mark selects it: `reserve_write` places marked keys there, and
-  the prefetch controller looks marked keys up only there. Everything else
-  in the server routes by the object's L1 owner, as with several peer L1s,
-  so `LMCacheDrivenTransfer` and the lookup only mark keys and keep no state.
-- It is not a peer L1: the write policy, P2P, the SHM transfer pool and L1
-  affinity never see it, so turning tails on keeps a single-L1 server
-  single-L1. It has no store controller, so tails never reach L2 under any
-  store policy, and its own eviction frees them, so tails also work under
-  `skip_l1` and `noop` eviction, neither of which would free a tail from the
-  main L1.
+- Tails go to an L1 of their own, the *unfull-chunk L1*. When
+  `--unfull-chunk-l1-size-gb` is above 0, `get_unfull_chunk_l1_configs()`
+  resolves its configuration (tag `_unfull_chunks`) and the storage manager
+  creates it after the configured L1s, through the same code path: it gets
+  an eviction controller and a store controller like any L1, the prefetch
+  controller looks keys up in it, and owner-routed reads, deletes and status
+  cover it. Its size is in addition to `--l1-size-gb`. Without it the server
+  stores no tails.
+- The write policy selects it by the key's mark: `DefaultWritePolicy`
+  places marked keys there and every other key in the first L1. Tail keys
+  have their own hashes, so a lookup finds a tail only there.
+  `LMCacheDrivenTransfer` and the lookup only mark keys and keep no state.
+- With it the server has two L1s, so the multi-L1 behaviour applies: reads
+  are routed by the L1 owners the lookup recorded, and `report_status` lists
+  the L1s by tag. P2P needs exactly one local DRAM L1, so it does not start
+  with an unfull-chunk L1. The SHM transfer pool still uses the first L1.
+- Its store controller never queues a marked key, so tails never reach L2
+  under any store policy, and its own eviction frees them, so tails also
+  work under `skip_l1` and `noop` eviction, neither of which would free a
+  tail from the main L1.
 - Eviction is fixed: FIFO, from 95% full, 5% of the pool at a time. A read
   does not refresh a tail: in a chat the request that reads a tail stores a
   newer one seconds later, so refreshing on read would keep exactly the

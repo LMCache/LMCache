@@ -961,7 +961,6 @@ def _wire_capacity_publishing(sm: StorageManager) -> None:
             ),
         )
     ]
-    sm._all_l1_managers = sm._l1_managers
     if not hasattr(sm, "_adapter_descriptors"):
         sm._adapter_descriptors = {
             adapter_id: cast(L2AdapterDescriptor, _FakeAdapterDescriptor("fake"))

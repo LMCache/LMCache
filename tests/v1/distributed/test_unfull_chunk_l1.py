@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the unfull-chunk L1: the FIFO eviction policy, its configuration
-and how the storage manager routes keys marked L1-only to it."""
+and how keys marked L1-only reach it through the write policy."""
 
 # Standard
 import time
@@ -24,7 +24,7 @@ from lmcache.v1.distributed.config import (
     L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
-    get_unfull_chunk_l1_config,
+    get_unfull_chunk_l1_configs,
     parse_args,
 )
 from lmcache.v1.distributed.error import L1Error
@@ -70,6 +70,13 @@ def manager():
     manager = StorageManager(_config())
     yield manager
     manager.close()
+
+
+def _l1s(manager: StorageManager) -> tuple[L1ManagerInterface, L1ManagerInterface]:
+    """Return the first L1 and the unfull-chunk L1, created after it."""
+    peer, tail_l1 = manager.l1_managers()
+    assert tail_l1.config.tag == UNFULL_CHUNK_L1_TAG
+    return peer, tail_l1
 
 
 def _write(manager: StorageManager, keys: list[ObjectKey]) -> None:
@@ -134,7 +141,7 @@ def test_unfull_chunk_l1_size_flag_adds_to_the_l1_size():
 def test_unfull_chunk_l1_is_off_by_default():
     config = parse_args(L1_ARGS)
     assert config.unfull_chunk_l1_size_in_bytes == 0
-    assert get_unfull_chunk_l1_config(config) is None
+    assert get_unfull_chunk_l1_configs(config) == []
 
 
 @pytest.mark.parametrize("size", ["-1", "nan", "inf"])
@@ -157,8 +164,7 @@ def test_peer_l1_cannot_take_the_unfull_chunk_l1_tag():
 
 def test_unfull_chunk_l1_config_is_a_fifo_dram_pool_of_its_own():
     config = _config(unfull_chunk_l1_size_in_bytes=8 * MiB)
-    tail = get_unfull_chunk_l1_config(config)
-    assert tail is not None
+    (tail,) = get_unfull_chunk_l1_configs(config)
     assert tail.tag == UNFULL_CHUNK_L1_TAG
     assert tail.memory_config.size_in_bytes == 8 * MiB
     assert tail.memory_config.shm_name == ""
@@ -185,9 +191,7 @@ def test_marked_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_peer_l1(
 ):
     full, tail = [_key(0), _key(1)], [_key(2, tail=True)]
     reserved = manager.reserve_write(full + tail, LAYOUT)
-    tail_l1 = manager.unfull_chunk_l1_manager()
-    (peer,) = manager.l1_managers()
-    assert tail_l1 is not None
+    peer, tail_l1 = _l1s(manager)
     owners = l1_owners_of(reserved)
     assert {owners[k] for k in full} == {peer.l1_manager_id}
     assert owners[tail[0]] == tail_l1.l1_manager_id
@@ -197,28 +201,18 @@ def test_marked_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_peer_l1(
     assert _resident(peer, tail + full) == [False, True, True]
 
 
-def test_unfull_chunk_l1_is_not_a_peer_l1(manager: StorageManager):
-    """Tails do not turn a single-L1 server into a multi-L1 one (P2P and
-    the SHM pool depend on that) and the status reports the pool apart."""
-    assert len(manager.l1_managers()) == 1
-    assert not manager.is_multi_l1
+def test_unfull_chunk_l1_is_reported_under_its_tag(manager: StorageManager):
     status = manager.report_status()
-    assert UNFULL_CHUNK_L1_TAG not in status["l1_managers"]
-    assert status["unfull_chunk_l1"] is not None
-    assert status["unfull_chunk_l1"]["l1_manager"]["is_healthy"]
+    assert status["l1_managers"][UNFULL_CHUNK_L1_TAG]["is_healthy"]
 
 
-def test_without_an_unfull_chunk_l1_marked_keys_are_not_written():
+def test_without_an_unfull_chunk_l1_a_marked_key_is_rejected():
+    """Callers store tails only when the server has an unfull-chunk L1."""
     manager = StorageManager(_config(unfull_chunk_l1_size_in_bytes=0))
     try:
-        assert manager.unfull_chunk_l1_manager() is None
-        full, tail = _key(0), _key(1, tail=True)
-        reserved = manager.reserve_write([full, tail], LAYOUT)
-        assert list(reserved) == [full]
-        manager.finish_write([full], l1_owners_of(reserved))
-        (peer,) = manager.l1_managers()
-        assert _resident(peer, [full, tail]) == [True, False]
-        assert manager.report_status()["unfull_chunk_l1"] is None
+        assert len(manager.l1_managers()) == 1
+        with pytest.raises(ValueError, match="unfull-chunk L1"):
+            manager.reserve_write([_key(0), _key(1, tail=True)], LAYOUT)
     finally:
         manager.close()
 
@@ -236,12 +230,6 @@ def test_prefetch_finds_a_tail_only_in_the_unfull_chunk_l1(manager: StorageManag
     assert manager.delete_l1_keys(tail) == (1, 0)
 
 
-def test_unmarked_lookup_does_not_see_a_tail(manager: StorageManager):
-    """The peer L1 is searched for unmarked keys only, and it holds no tail."""
-    _write(manager, [_key(1, tail=True)])
-    assert _prefetch_hits(manager, [_key(1)]) == 0
-
-
 def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
     manager: StorageManager,
 ):
@@ -256,8 +244,7 @@ def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
 def test_delete_l1_keys_reaches_the_unfull_chunk_l1(manager: StorageManager):
     tail = [_key(1, tail=True)]
     _write(manager, tail)
-    tail_l1 = manager.unfull_chunk_l1_manager()
-    assert tail_l1 is not None
+    _, tail_l1 = _l1s(manager)
 
     assert manager.delete_l1_keys(tail) == (1, 0)
     assert _resident(tail_l1, tail) == [False]

@@ -486,9 +486,9 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        chunks. The pool evicts the oldest stored tails first (a read does not
        refresh a tail, because the request reading one usually replaces it
        with a newer one), starting at 95% full; its lock TTLs, alignment and
-       initial lazy size follow the main L1. It never writes to L2, it does
-       not count as a second L1 for P2P or the SHM transfer pool, and it
-       works under every store and eviction policy. Size it for the tails
+       initial lazy size follow the main L1. It never writes to L2 and works
+       under every store and eviction policy. It is a second DRAM L1, so P2P,
+       which needs exactly one, does not start with it. Size it for the tails
        of the sessions whose next round should still hit: a tail store that
        finds the pool full is skipped, and the lookup then stops at the last
        full chunk.

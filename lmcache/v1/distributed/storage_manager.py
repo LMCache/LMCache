@@ -28,12 +28,11 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     PrefetchTaskSpec,
     Tier,
-    is_l1_only,
 )
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
-    get_unfull_chunk_l1_config,
+    get_unfull_chunk_l1_configs,
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
@@ -43,11 +42,7 @@ from lmcache.v1.distributed.internal_api import (
     L1OperationResult,
     L2AdapterListener,
 )
-from lmcache.v1.distributed.l1_manager import (
-    DevDaxL1Manager,
-    create_l1_manager,
-    create_l1_managers,
-)
+from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -151,38 +146,12 @@ class StorageManager:
 
             # L1 Managers:
             self._l1_managers: list[L1ManagerInterface] = create_l1_managers(
-                config.l1_manager_configs
+                [*config.l1_manager_configs, *get_unfull_chunk_l1_configs(config)]
             )
             for manager in self._l1_managers:
                 cleanup.callback(manager.close)
 
-            # The unfull-chunk L1: a pool of its own for the keys marked
-            # L1-only (unfull chunks). Not a peer L1: no write placement, no
-            # L2, not in l1_managers; requests reach it by the key mark.
-            unfull_chunk_l1_config = get_unfull_chunk_l1_config(config)
-            self._unfull_chunk_l1: L1ManagerInterface | None = None
-            if unfull_chunk_l1_config is not None:
-                self._unfull_chunk_l1 = create_l1_manager(unfull_chunk_l1_config)
-                cleanup.callback(self._unfull_chunk_l1.close)
-                logger.info(
-                    "Unfull-chunk L1: %.2f GiB, in addition to the main L1",
-                    config.unfull_chunk_l1_size_in_bytes / (1 << 30),
-                )
-            else:
-                logger.info(
-                    "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
-                    "unfull chunks are not stored"
-                )
-            self._all_l1_managers: list[L1ManagerInterface] = list(self._l1_managers)
-            if self._unfull_chunk_l1 is not None:
-                self._all_l1_managers.append(self._unfull_chunk_l1)
-
-            self._peer_l1_managers_by_id = {
-                m.l1_manager_id: m for m in self._l1_managers
-            }
-            self._l1_managers_by_id = {
-                m.l1_manager_id: m for m in self._all_l1_managers
-            }
+            self._l1_managers_by_id = {m.l1_manager_id: m for m in self._l1_managers}
             self._l1_by_tag = {m.config.tag: m for m in self._l1_managers}
 
             self._write_policy = create_write_policy(config.write_policy)
@@ -195,15 +164,6 @@ class StorageManager:
             for eviction_controller in self._eviction_controllers:
                 eviction_controller.start()
                 cleanup.callback(eviction_controller.stop)
-            self._unfull_chunk_eviction_controller: L1EvictionController | None = None
-            if self._unfull_chunk_l1 is not None:
-                assert unfull_chunk_l1_config is not None
-                assert unfull_chunk_l1_config.eviction is not None
-                self._unfull_chunk_eviction_controller = L1EvictionController(
-                    self._unfull_chunk_l1, unfull_chunk_l1_config.eviction
-                )
-                self._unfull_chunk_eviction_controller.start()
-                cleanup.callback(self._unfull_chunk_eviction_controller.stop)
 
             # Locks:
             # Serializes L1/L2 additions and L2 adapter registration/deletion.
@@ -307,7 +267,6 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
-                unfull_chunk_l1=self._unfull_chunk_l1,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
@@ -343,12 +302,6 @@ class StorageManager:
             is_temporary: Store the objects as temporary: L1 deletes each one
                 when its last read lock is released, and never offloads it
                 to L2.
-
-        Keys marked L1-only (:func:`is_l1_only`, unfull chunks) are reserved
-        in the unfull-chunk L1, the others where the write policy places them
-        among the peer L1s. Without an unfull-chunk L1 the marked keys are not
-        reserved.
-
         Returns:
             dict[ObjectKey, MemoryObj]: A dictionary mapping object keys to their
                 reserved memory objects. Note that not all requested keys could be
@@ -358,24 +311,9 @@ class StorageManager:
             ValueError: The write policy selected an unregistered L1 manager
                 or did not place every key exactly once.
         """
-        unfull_keys = [k for k in keys if is_l1_only(k)]
-        peer_keys = [k for k in keys if not is_l1_only(k)] if unfull_keys else keys
-        targets: dict[int, list[ObjectKey]] = {}
-        if peer_keys:
-            targets = self._write_policy.select_write_targets(
-                peer_keys, self._l1_managers
-            )
-            _validate_write_targets(peer_keys, targets, self._peer_l1_managers_by_id)
+        targets = self._write_policy.select_write_targets(keys, self._l1_managers)
+        _validate_write_targets(keys, targets, self._l1_managers_by_id)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
-        if unfull_keys:
-            # Unfull chunks live only in the unfull-chunk L1; without one
-            # they are not stored.
-            if self._unfull_chunk_l1 is None:
-                reserve_result.update(
-                    dict.fromkeys(unfull_keys, (L1Error.KEY_NOT_WRITABLE, None))
-                )
-            else:
-                targets[self._unfull_chunk_l1.l1_manager_id] = unfull_keys
         for owner, group in targets.items():
             reserve_result.update(
                 self._l1_managers_by_id[owner].reserve_write(
@@ -786,7 +724,7 @@ class StorageManager:
                 Missing keys are a no-op, so the operation is idempotent.
         """
         results: dict[ObjectKey, L1Error] = {}
-        for manager in self._all_l1_managers:
+        for manager in self._l1_managers:
             for key, error in manager.delete(keys, force=force).items():
                 if error == L1Error.KEY_IS_LOCKED or (
                     error != L1Error.KEY_NOT_EXIST
@@ -834,19 +772,6 @@ class StorageManager:
             A new list of the L1 managers, first placement target first.
         """
         return list(self._l1_managers)
-
-    def unfull_chunk_l1_manager(self) -> L1ManagerInterface | None:
-        """Return the L1 manager that holds unfull chunks, if there is one.
-
-        It is not among :meth:`l1_managers`: only keys marked with
-        :func:`~lmcache.v1.distributed.api.mark_l1_only` go to it, and it
-        never writes to L2.
-
-        Returns:
-            The unfull-chunk L1 manager, or ``None`` when the configured
-            size is 0 (the server then stores no unfull chunks).
-        """
-        return self._unfull_chunk_l1
 
     def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
         """Return the memory tags of the L1 manager with the given id.
@@ -946,7 +871,7 @@ class StorageManager:
             L1 per backing medium, then one entry per L2 adapter.
         """
         per_backend: dict[L1BackendType, int] = defaultdict(int)
-        for manager in self._all_l1_managers:
+        for manager in self._l1_managers:
             per_backend[manager.backend_type] += manager.get_capacity_bytes()
         capacities = [
             ModuleMemoryCapacity(
@@ -985,7 +910,7 @@ class StorageManager:
         Returns:
             Tuple of ``(used_bytes, total_bytes)``.
         """
-        usages = [m.get_memory_usage() for m in self._all_l1_managers]
+        usages = [m.get_memory_usage() for m in self._l1_managers]
         return sum(u for u, _ in usages), sum(t for _, t in usages)
 
     # L1 reconfiguration APIs
@@ -1407,7 +1332,7 @@ class StorageManager:
                 If False (default), only clear unlocked objects, keeping
                 write-locked and read-locked objects intact.
         """
-        for manager in self._all_l1_managers:
+        for manager in self._l1_managers:
             manager.clear(force=force)
 
     def close(self):
@@ -1424,8 +1349,6 @@ class StorageManager:
             controller.stop()
         for controller in self._eviction_controllers:
             controller.stop()
-        if self._unfull_chunk_eviction_controller is not None:
-            self._unfull_chunk_eviction_controller.stop()
         self._l2_eviction_controller.stop()
 
         with self._adapters_lock:
@@ -1446,14 +1369,12 @@ class StorageManager:
             logger.error("Leaving L1 open: an L2 adapter failed to close")
             return
 
-        for manager in self._all_l1_managers:
+        for manager in self._l1_managers:
             manager.close()
 
     @property
     def is_multi_l1(self) -> bool:
-        """Whether more than one peer L1 is configured.
-
-        The unfull-chunk L1 does not count: it is reached by the key mark.
+        """Whether more than one L1 is configured.
 
         Gates the per-tag status shape, owner-routed read completion and the
         ``L1[tag]`` device-owner names; reads without owners still resolve.
@@ -1479,15 +1400,6 @@ class StorageManager:
         prefetch = self._prefetch_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
         adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
-        unfull_chunk_l1: dict[str, Any] | None = None
-        if self._unfull_chunk_l1 is not None:
-            assert self._unfull_chunk_eviction_controller is not None
-            unfull_chunk_l1 = {
-                "l1_manager": self._unfull_chunk_l1.report_status(),
-                "l1_eviction_controller": (
-                    self._unfull_chunk_eviction_controller.report_status()
-                ),
-            }
         result = {
             "is_healthy": all(
                 c["is_healthy"]
@@ -1498,7 +1410,6 @@ class StorageManager:
                     prefetch,
                     l2_eviction,
                     *adapters,
-                    *(unfull_chunk_l1 or {}).values(),
                 ]
             ),
             "l1_managers": l1s,
@@ -1510,7 +1421,6 @@ class StorageManager:
             "num_l2_adapters": len(adapters),
             "l1_usage": self.get_l1_usage(),
             "l1_capacity_bytes_by_backend": dict(capacities),
-            "unfull_chunk_l1": unfull_chunk_l1,
         }
         if not self.is_multi_l1:
             result.update(
@@ -1542,7 +1452,7 @@ class StorageManager:
         Returns:
             True if memory is consistent, False otherwise.
         """
-        checks = [m.memcheck() for m in self._all_l1_managers]
+        checks = [m.memcheck() for m in self._l1_managers]
         return all(checks)
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
@@ -1606,27 +1516,6 @@ class StorageManager:
             groups[owner].append(key)
         return groups
 
-    def _route_unfull_chunk_keys(
-        self, keys: list[ObjectKey], groups: dict[int, list[ObjectKey]]
-    ) -> list[ObjectKey]:
-        """Assign the keys marked L1-only to the unfull-chunk L1.
-
-        Args:
-            keys: Keys of a read without owners.
-            groups: Owner groups to add the marked keys to; without an
-                unfull-chunk L1 they are dropped (no L1 holds them).
-
-        Returns:
-            The keys that are not marked, in order.
-        """
-        if not any(is_l1_only(k) for k in keys):
-            return keys
-        if self._unfull_chunk_l1 is not None:
-            groups[self._unfull_chunk_l1.l1_manager_id].extend(
-                k for k in keys if is_l1_only(k)
-            )
-        return [k for k in keys if not is_l1_only(k)]
-
     def _warn_fanout(self) -> None:
         """Log that an owner-less read is probing every L1."""
         logger.warning(
@@ -1642,21 +1531,16 @@ class StorageManager:
         """Resolve which L1 manager holds each key.
 
         With ``owners`` the groups are exactly the owners' choice. Without
-        them a key marked L1-only goes to the unfull-chunk L1, and of the
-        others a single peer L1 gets every key; with several peer L1s each
-        key goes to the first L1, in placement order, that holds it
-        read-locked. Keys no L1 holds are absent from the result.
+        them a single L1 gets every key; with several L1s each key goes to
+        the first L1, in placement order, that holds it read-locked. Keys
+        no L1 holds are absent from the result.
         """
         if owners is not None:
             return self._group_by_owner(keys, owners)
-        groups: dict[int, list[ObjectKey]] = defaultdict(list)
-        keys = self._route_unfull_chunk_keys(keys, groups)
-        if not keys:
-            return groups
         if len(self._l1_managers) == 1:
-            groups[self._l1_managers[0].l1_manager_id].extend(keys)
-            return groups
+            return {self._l1_managers[0].l1_manager_id: list(keys)}
         self._warn_fanout()
+        groups: dict[int, list[ObjectKey]] = defaultdict(list)
         pending = list(keys)
         for manager in self._l1_managers:
             if not pending:
@@ -1682,16 +1566,9 @@ class StorageManager:
         results: dict[ObjectKey, L1OperationResult] = {
             key: (L1Error.KEY_NOT_EXIST, None) for key in keys
         }
-        if owners is None:
-            unfull_groups: dict[int, list[ObjectKey]] = defaultdict(list)
-            keys = self._route_unfull_chunk_keys(keys, unfull_groups)
-            for owner, group in unfull_groups.items():
-                results.update(self._l1_managers_by_id[owner].unsafe_read(group))
         if owners is not None or len(self._l1_managers) == 1:
             for owner, group in self._read_groups(keys, owners).items():
                 results.update(self._l1_managers_by_id[owner].unsafe_read(group))
-            return results
-        if not keys:
             return results
         self._warn_fanout()
         pending = list(keys)

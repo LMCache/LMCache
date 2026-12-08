@@ -812,8 +812,10 @@ class StorageManagerConfig:
     unfull_chunk_l1_size_in_bytes: int = 0
     """Size of the unfull-chunk L1, a DRAM pool of its own for the objects of
     unfull chunks (keys marked with ``L1_ONLY_ATTRIBUTE``). 0 creates none, and
-    the server then stores no unfull chunks. It is not a peer L1: it is not in
-    ``l1_manager_configs``, takes no write placement, and has no L2."""
+    the server then stores no unfull chunks. The storage manager creates it
+    after the L1s of ``l1_manager_configs`` (see
+    :func:`get_unfull_chunk_l1_configs`); the write policy places the marked
+    keys there."""
 
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:
@@ -869,13 +871,14 @@ class StorageManagerConfig:
             )
 
 
-def get_unfull_chunk_l1_config(
+def get_unfull_chunk_l1_configs(
     config: StorageManagerConfig,
-) -> L1ManagerConfig | None:
-    """Build the configuration of the unfull-chunk L1.
+) -> list[L1ManagerConfig]:
+    """Build the configuration of the unfull-chunk L1, if one is configured.
 
-    The unfull-chunk L1 is a DRAM pool of its own, with the first peer L1's
-    lock TTLs and allocation settings, no shared memory, no hugepages and no
+    The storage manager creates it after the L1s in ``l1_manager_configs``,
+    like any other L1. It is a DRAM pool of its own with the first L1's lock
+    TTLs and allocation settings, no shared memory, no hugepages and no
     Device-DAX. Its eviction is fixed: FIFO (a read does not refresh a tail;
     the request reading one replaces it with a newer tail soon after) with a
     high watermark and a small ratio, since a tail store that finds no room
@@ -885,33 +888,36 @@ def get_unfull_chunk_l1_config(
         config: The storage manager configuration.
 
     Returns:
-        The unfull-chunk L1's configuration, or None when its size is 0.
+        The unfull-chunk L1's configuration, or an empty list when its size
+        is 0.
     """
     size = config.unfull_chunk_l1_size_in_bytes
     if size == 0:
-        return None
+        return []
     first = config.l1_manager_config
     memory = first.memory_config
     defaults = config.eviction_config
-    return L1ManagerConfig(
-        memory_config=L1MemoryManagerConfig(
-            size_in_bytes=size,
-            use_lazy=True,
-            init_size_in_bytes=memory.init_size_in_bytes,
-            align_bytes=memory.align_bytes,
-            shm_name="",
-        ),
-        write_ttl_seconds=first.write_ttl_seconds,
-        read_ttl_seconds=first.read_ttl_seconds,
-        tag=UNFULL_CHUNK_L1_TAG,
-        eviction=EvictionConfig(
-            eviction_policy="FIFO",
-            trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
-            eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
-            extra_logging_enabled=defaults.extra_logging_enabled,
-            extra_logging_interval=defaults.extra_logging_interval,
-        ),
-    )
+    return [
+        L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=size,
+                use_lazy=True,
+                init_size_in_bytes=memory.init_size_in_bytes,
+                align_bytes=memory.align_bytes,
+                shm_name="",
+            ),
+            write_ttl_seconds=first.write_ttl_seconds,
+            read_ttl_seconds=first.read_ttl_seconds,
+            tag=UNFULL_CHUNK_L1_TAG,
+            eviction=EvictionConfig(
+                eviction_policy="FIFO",
+                trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
+                eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
+                extra_logging_enabled=defaults.extra_logging_enabled,
+                extra_logging_interval=defaults.extra_logging_interval,
+            ),
+        )
+    ]
 
 
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:

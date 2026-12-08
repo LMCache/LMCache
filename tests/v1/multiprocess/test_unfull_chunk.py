@@ -33,6 +33,7 @@ from lmcache.v1.distributed.api import (
     mark_l1_only,
 )
 from lmcache.v1.distributed.config import (
+    UNFULL_CHUNK_L1_TAG,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
@@ -301,9 +302,8 @@ def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
         assert not any(mock_adapter.debug_has_key(k) for k in unfull_keys)
         assert mock_adapter.debug_get_stored_object_count() == len(full_keys)
         # The tail is resident in the unfull-chunk L1 and only there.
-        (l1_manager,) = manager.l1_managers()
-        tail_l1 = manager.unfull_chunk_l1_manager()
-        assert tail_l1 is not None
+        l1_manager, tail_l1 = manager.l1_managers()
+        assert tail_l1.config.tag == UNFULL_CHUNK_L1_TAG
         assert _resident(tail_l1, unfull_keys) == [True] * len(unfull_keys)
         assert _resident(l1_manager, unfull_keys) == [False] * len(unfull_keys)
         assert _resident(l1_manager, full_keys) == [True] * len(full_keys)

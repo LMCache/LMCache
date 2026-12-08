@@ -9,6 +9,7 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -18,12 +19,14 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
     mark_l1_only,
 )
-from lmcache.v1.distributed.config import StorageManagerConfig
+from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
+
+logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -475,9 +478,15 @@ class MPCacheServerContext:
             storage_manager_config
         )
         self._storage_manager = StorageManager(storage_manager_config)
-        self._stores_unfull_chunks = (
-            self._storage_manager.unfull_chunk_l1_manager() is not None
+        self._stores_unfull_chunks = any(
+            m.config.tag == UNFULL_CHUNK_L1_TAG
+            for m in self._storage_manager.l1_managers()
         )
+        if not self._stores_unfull_chunks:
+            logger.info(
+                "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
+                "unfull chunks are not stored"
+            )
         self._default_token_hasher = TokenHasher(
             chunk_size=chunk_size, hash_algorithm=hash_algorithm
         )
