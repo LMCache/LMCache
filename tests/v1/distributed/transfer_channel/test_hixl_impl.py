@@ -107,6 +107,11 @@ def native_sdk(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         SimpleNamespace(
             Hixl=Mock(return_value=engine),
             SUCCESS=0,
+            NOT_CONNECTED=103902,
+            OPTION_LOCAL_COMM_RES="LocalCommRes",
+            OPTION_BUFFER_POOL="BufferPool",
+            OPTION_AUTO_CONNECT="AutoConnect",
+            OPTION_GLOBAL_RESOURCE_CONFIG="GlobalResourceConfig",
             MEM_HOST=1,
             MemDesc=_MemDesc,
             TransferOp=_Operation,

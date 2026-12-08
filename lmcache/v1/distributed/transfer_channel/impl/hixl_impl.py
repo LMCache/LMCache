@@ -52,7 +52,6 @@ logger = init_logger(__name__)
 _ENV_PREFIX = "LMCACHE_HIXL_"
 _HANDSHAKE_TIMEOUT_MS = 60_000
 _DISCONNECT_TIMEOUT_MS = 1000
-_HIXL_NOT_CONNECTED = 103902
 _INT32_MAX = (1 << 31) - 1
 _UINT32_MAX = (1 << 32) - 1
 _UINTPTR_MAX = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
@@ -217,16 +216,24 @@ class _HixlConfig:
 
         The registered L1 is used directly, without a HIXL staging pool.
         """
+        # Third Party
+        from hixl import (
+            OPTION_AUTO_CONNECT,
+            OPTION_BUFFER_POOL,
+            OPTION_GLOBAL_RESOURCE_CONFIG,
+            OPTION_LOCAL_COMM_RES,
+        )
+
         comm: dict[str, str | int] = {
             "comm_resource_config.protocol_desc": "roce:device",
         }
         if self.comm_listen_port is not None:
             comm["comm_resource_config.listen_port"] = self.comm_listen_port
         return {
-            "LocalCommRes": '{"version":"1.3"}',
-            "BufferPool": "0:0",
-            "AutoConnect": "0",
-            "GlobalResourceConfig": json.dumps(comm),
+            OPTION_LOCAL_COMM_RES: '{"version":"1.3"}',
+            OPTION_BUFFER_POOL: "0:0",
+            OPTION_AUTO_CONNECT: "0",
+            OPTION_GLOBAL_RESOURCE_CONFIG: json.dumps(comm),
         }
 
 
@@ -603,6 +610,7 @@ class HixlTransferChannelContext(TransferChannelContext):
             # Third Party
             from hixl import (
                 MEM_HOST,
+                NOT_CONNECTED,
                 Hixl,
                 MemDesc,
             )
@@ -612,6 +620,8 @@ class HixlTransferChannelContext(TransferChannelContext):
                 prepare_acl_context,
                 use_acl_context,
             )
+
+            options = self._config.initialize_options()
         except (ImportError, OSError) as exc:
             raise RuntimeError(
                 "HIXL Context requires the official CANN hixl Python package"
@@ -620,7 +630,7 @@ class HixlTransferChannelContext(TransferChannelContext):
         self._use_acl_context: Callable[[int], AbstractContextManager[None]] = (
             use_acl_context
         )
-        options = self._config.initialize_options()
+        self._not_connected = NOT_CONNECTED
         self._acl_context = prepare_acl_context(self._config.device_id)
         with self._engine_lock, self._use_acl_context(self._acl_context):
             engine = Hixl()
@@ -787,7 +797,7 @@ class HixlTransferChannelContext(TransferChannelContext):
                 code = engine.disconnect(
                     engine_id, timeout_in_millis=_DISCONNECT_TIMEOUT_MS
                 )
-                if code != _HIXL_NOT_CONNECTED:
+                if code != self._not_connected:
                     _check_status(code, "Disconnect")
             del self._connections[engine_id]
 
@@ -914,7 +924,7 @@ class HixlTransferChannelContext(TransferChannelContext):
                                 engine_id,
                                 timeout_in_millis=_DISCONNECT_TIMEOUT_MS,
                             )
-                            if code != _HIXL_NOT_CONNECTED:
+                            if code != self._not_connected:
                                 _check_status(code, "Disconnect")
                         finally:
                             # Finalize owns any resources left by a failed call.

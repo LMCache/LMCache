@@ -72,6 +72,11 @@ def test_selected_hixl_reports_dependency_failure(
     hixl_source = textwrap.dedent("""
         MEM_HOST = 1
         SUCCESS = 0
+        NOT_CONNECTED = 103902
+        OPTION_LOCAL_COMM_RES = "LocalCommRes"
+        OPTION_BUFFER_POOL = "BufferPool"
+        OPTION_AUTO_CONNECT = "AutoConnect"
+        OPTION_GLOBAL_RESOURCE_CONFIG = "GlobalResourceConfig"
         class Hixl: pass
         class MemDesc: pass
     """)
