@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared parts of the data-only device IPC descriptors for ZMQ and gRPC.
+"""Shared parts of the data-only device IPC descriptors sent over gRPC.
 
 Each device package defines its own tagged descriptors on top of
 :class:`IPCData` and :class:`TensorMetadata`.

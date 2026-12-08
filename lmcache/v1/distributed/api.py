@@ -15,8 +15,8 @@ import enum
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.frozen_dict import freeze_dict
 
 if TYPE_CHECKING:
     # First Party
@@ -264,6 +264,23 @@ class ObjectKeyIdentity:
             raise ValueError("cache_salt exceeds max length 128")
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+
+
+L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
+"""``extra_attributes`` flag on a key whose object is read from L1 only, so
+the store controller never sends it to an L2 adapter."""
+
+
+def is_l1_only(key: "ObjectKey") -> bool:
+    """Return whether ``key``'s object must never be stored to L2.
+
+    Args:
+        key: The object key to check.
+
+    Returns:
+        True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
+    """
+    return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
 
 
 @dataclass(frozen=True, init=False)

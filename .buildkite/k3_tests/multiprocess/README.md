@@ -35,7 +35,6 @@ LMCACHE_REQUEST_TRANSPORT=grpc \
 ```
 
 CI runs every workload with `grpc`, which uses `grpc://` connector addresses.
-The deprecated `zmq` still works locally and uses `tcp://`.
 
 ## vLLM sleep mode
 
@@ -145,7 +144,7 @@ export ENGINE_NAME="ExampleEngine"
 export ENGINE_DEFAULT_MODEL="example/model"
 
 ENGINE_SUPPORTED_TRANSFER_MODES=(lmcache_driven)
-ENGINE_SUPPORTED_REQUEST_TRANSPORTS=(zmq grpc)
+ENGINE_SUPPORTED_REQUEST_TRANSPORTS=(grpc)
 
 # Use normalized underscore names. Keep this empty when all common workloads
 # are supported.

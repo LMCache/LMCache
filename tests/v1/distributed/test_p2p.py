@@ -2,20 +2,24 @@
 """Independent peer control RPCs, serialization, authentication and lifecycle."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent import futures
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
 import argparse
+import threading
 
 # Third Party
+import grpc
 import pytest
 import torch
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
+from lmcache.v1.distributed import p2p as p2p_mod
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -42,7 +46,14 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
     build_grpc_request_server,
 )
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
-from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.errors import (
+    MPRequestError,
+    MPServerUnavailableError,
+)
+from lmcache.v1.transport.grpc._proto_gen import (
+    p2p_service_pb2,
+    p2p_service_pb2_grpc,
+)
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 
@@ -166,17 +177,17 @@ def test_run_cache_server_closes_engine_when_peer_listener_build_fails(
 
 
 @pytest.mark.parametrize(
-    ("worker_transport", "peer_mode"),
+    ("worker_transport", "peer_mode", "explicit_peer_port"),
     [
-        ("zmq", "sync"),
-        ("zmq", "aio"),
-        pytest.param("zmq", "native", marks=requires_pygrpc_native),
-        ("grpc", "sync"),
+        ("grpc", "sync", True),
+        ("grpc", "aio", False),
+        pytest.param("grpc", "native", False, marks=requires_pygrpc_native),
     ],
 )
 def test_independent_peer_channel(
-    worker_transport: Literal["zmq", "grpc"],
+    worker_transport: Literal["grpc"],
     peer_mode: Literal["sync", "aio", "native"],
+    explicit_peer_port: bool,
     unused_tcp_port_factory: Callable[[], int],
     tmp_path: Path,
 ) -> None:
@@ -235,7 +246,7 @@ def test_independent_peer_channel(
     key_file = tmp_path / "key"
     key_file.write_text("secret\n")
     parser = add_p2p_args(argparse.ArgumentParser())
-    peer_port = unused_tcp_port_factory() if worker_transport == "grpc" else 0
+    peer_port = unused_tcp_port_factory() if explicit_peer_port else 0
     args = ["--p2p-rpc-port", str(peer_port)] if peer_port else []
     p2p_config = parse_args_to_p2p_config(parser.parse_args(args))
     assert p2p_config.rpc_port == peer_port
@@ -264,9 +275,8 @@ def test_independent_peer_channel(
     peer_url = f"grpc://127.0.0.1:{peer_port}"
     worker = create_request_server(modules_for_service(modules, "worker"), config)
     worker.start()
-    scheme = "tcp" if worker_transport == "zmq" else "grpc"
     worker_client = RequestClientFactory.create(
-        f"{scheme}://127.0.0.1:{config.port}", api_key="secret"
+        f"{worker_transport}://127.0.0.1:{config.port}", api_key="secret"
     )
     client = P2PClient(peer_url, api_key="secret")
     unauthorized = P2PClient(peer_url, api_key="wrong")
@@ -300,3 +310,113 @@ def test_independent_peer_channel(
         worker_client.close()
         worker.close()
         engine.close()
+
+
+_KEYS = [ObjectKey(b"chunk", "model", 0)]
+_LAYOUTS = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
+
+
+class _FakePeer(p2p_service_pb2_grpc.P2PServiceServicer):
+    """Acks every lookup with task 7 and answers every query with no keys,
+    each only while its event (``lookups``, ``queries``) is set."""
+
+    def __init__(self) -> None:
+        self.lookups = threading.Event()
+        self.queries = threading.Event()
+        self.lookups.set()
+        self.queries.set()
+
+    def P2PLookupAndLock(self, request: Any, context: Any) -> Any:
+        self.lookups.wait()
+        return p2p_service_pb2.P2pLookupAndLockResponse(task_id=7)
+
+    def P2PQueryLookupResults(self, request: Any, context: Any) -> Any:
+        self.queries.wait()
+        return p2p_service_pb2.P2pQueryLookupResultsResponse(
+            addresses=p2p_service_pb2.TransferChannelAddressList()
+        )
+
+
+@pytest.fixture
+def short_deadline(monkeypatch: pytest.MonkeyPatch) -> float:
+    monkeypatch.setattr(p2p_mod, "LOOKUP_RPC_TIMEOUT_S", 0.2)
+    return 0.2
+
+
+@pytest.fixture
+def peer_port(unused_tcp_port_factory: Callable[[], int]) -> int:
+    return unused_tcp_port_factory()
+
+
+@pytest.fixture
+def client(peer_port: int) -> Iterator[P2PClient]:
+    client = P2PClient(f"grpc://127.0.0.1:{peer_port}")
+    yield client
+    client.close()
+
+
+@pytest.fixture
+def peer(peer_port: int) -> Iterator[tuple[_FakePeer, Callable[[], None]]]:
+    """Yield a fake peer and a callback that binds its port and starts it."""
+    fake = _FakePeer()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    p2p_service_pb2_grpc.add_P2PServiceServicer_to_server(fake, server)
+
+    def start() -> None:
+        server.add_insecure_port(f"127.0.0.1:{peer_port}")
+        server.start()
+
+    yield fake, start
+    fake.lookups.set()
+    fake.queries.set()
+    server.stop(None)
+
+
+def test_lookup_does_not_wait_for_a_down_peer(client: P2PClient) -> None:
+    with pytest.raises(MPServerUnavailableError):
+        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+
+def test_lookup_fails_at_the_deadline(
+    short_deadline: float,
+    client: P2PClient,
+    peer: tuple[_FakePeer, Callable[[], None]],
+) -> None:
+    fake, start_peer = peer
+    fake.lookups.clear()
+    start_peer()
+    with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
+        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+
+def test_query_waits_for_the_peer(
+    short_deadline: float,
+    client: P2PClient,
+    peer: tuple[_FakePeer, Callable[[], None]],
+) -> None:
+    """Keep a query pending on a failed connection until the peer comes up."""
+    # Establish that the channel sees a connection failure before queuing the query.
+    with pytest.raises(MPServerUnavailableError, match="UNAVAILABLE"):
+        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+    _, start_peer = peer
+    query = client.p2p_query_lookup_results(7)
+    assert not query.wait(2 * short_deadline)
+    start_peer()
+    assert query.result(5) == []
+
+
+def test_probe_completes_once_the_peer_acks_a_lookup(
+    client: P2PClient, peer: tuple[_FakePeer, Callable[[], None]]
+) -> None:
+    fake, start_peer = peer
+    fake.queries.clear()
+    start_peer()
+    assert client.probe().result(5) is None
+
+
+def test_probe_fails_at_the_deadline_against_a_down_peer(
+    short_deadline: float, client: P2PClient
+) -> None:
+    with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
+        client.probe().result(5)

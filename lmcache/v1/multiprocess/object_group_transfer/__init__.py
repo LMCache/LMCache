@@ -14,29 +14,39 @@ from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
 from lmcache.v1.multiprocess.object_group_transfer.dispatch import (
     transfer_kv_per_object_group,
 )
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    retrieve_dma_contexts,
+)
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    build_dma_contexts,
+)
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     downsample_and_stage_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.unfull_chunk import (
+    DeferredBlockIds,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
     has_unfull_chunk_lead_block,
     split_unfull_chunk_block_ids,
     transfer_unfull_chunk,
-    trim_and_stage_unfull_chunk_block_ids,
+    trim_unfull_chunk_block_ids,
 )
 
 __all__ = [
+    "DeferredBlockIds",
     "batched_iteration_with_skip",
+    "build_dma_contexts",
     "direct_transfer_supported",
     "downsample_and_stage_block_ids",
     "get_unfull_chunk_layout_desc",
     "get_unfull_chunk_staging_buffer",
     "has_unfull_chunk_lead_block",
+    "retrieve_dma_contexts",
     "run_direct_transfer",
     "split_unfull_chunk_block_ids",
     "transfer_kv_per_object_group",
     "transfer_unfull_chunk",
-    "trim_and_stage_unfull_chunk_block_ids",
+    "trim_unfull_chunk_block_ids",
 ]

@@ -39,6 +39,7 @@ from lmcache.v1.platform.posix_shm import (
     shm_open_pool_as_mmap,
     shm_unlink,
 )
+from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.tensor_wire import (
     decode_tensors,
     encode_tensors,
@@ -1427,9 +1428,17 @@ def test_server_register_and_find_non_cuda_context_layout(
 ) -> None:
     """Ensure backend-agnostic registration stores metadata and lookup finds layout."""
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    response = module.register_kv_cache_engine_driven_context(
-        _default_register_payload(instance_id=1, chunk_size=16, num_physical_slots=16)
+    payload = _default_register_payload(
+        instance_id=1, chunk_size=16, num_physical_slots=16
     )
+    response = module.register_kv_cache_engine_driven_context(
+        msgspec.structs.replace(payload, worker_set_id="")
+    )
+    module.register_kv_cache_engine_driven_context(payload)
+    with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
+        module.register_kv_cache_engine_driven_context(
+            msgspec.structs.replace(payload, worker_set_id="p1")
+        )
     assert response.shm_name == ""
     assert response.pool_size == 0
 
