@@ -97,13 +97,62 @@ def get_unfull_chunk_layout_desc(
     return MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
 
 
-def trim_and_stage_unfull_chunk_block_ids(
+class DeferredBlockIds:
+    """An unfull chunk's fitted block ids, copied to the GPU on first use.
+
+    The direct copy reads block ids from host lists only. Staging them on
+    the GPU costs a host-to-GPU copy on the transfer's stream, ahead of the
+    unfull chunk's data, so the copy is made only when an object takes the
+    staged path, and once for all the objects of one unfull chunk.
+
+    Not thread-safe: one transfer's handler owns an instance.
+    """
+
+    def __init__(
+        self, cache_context: BaseCacheContext, block_ids_host: list[list[int]]
+    ) -> None:
+        """
+        Args:
+            cache_context: The cache context whose block id buffer stages
+                the ids.
+            block_ids_host: The fitted block ids per kernel group (the lists
+                :func:`trim_unfull_chunk_block_ids` fitted in place). Not
+                copied: they must not change while the instance is in use.
+        """
+        self._cache_context = cache_context
+        self._block_ids_host = block_ids_host
+        self._staged: list[torch.Tensor] | None = None
+
+    @property
+    def host(self) -> list[list[int]]:
+        """The fitted block ids as host lists, per kernel group."""
+        return self._block_ids_host
+
+    def staged(self) -> list[torch.Tensor]:
+        """Return the block ids on the GPU, staging them on the first call.
+
+        Must be called under the transfer's stream: the staging copy is
+        queued on the current stream, ahead of whatever reads the ids.
+
+        Returns:
+            One GPU tensor of block ids per kernel group (see
+            :meth:`BaseCacheContext.stage_block_ids`).
+        """
+        if self._staged is None:
+            self._staged = self._cache_context.stage_block_ids(self._block_ids_host)
+        return self._staged
+
+
+def trim_unfull_chunk_block_ids(
     cache_context: BaseCacheContext,
     block_ids: list[list[int]],
     num_tokens: int,
     skip_first_n_tokens: int = 0,
-) -> tuple[list[torch.Tensor], list[int], list[int]]:
-    """Fit an unfull chunk's block id lists to the chunk layout and stage them.
+) -> tuple[list[int], list[int]]:
+    """Fit an unfull chunk's block id lists to the chunk layout.
+
+    Host work only: nothing is queued on the stream. Wrap the fitted lists
+    in a :class:`DeferredBlockIds` to stage them when a copy needs them.
 
     Args:
         cache_context: The cache context containing the KV cache information.
@@ -116,10 +165,9 @@ def trim_and_stage_unfull_chunk_block_ids(
             size, below ``num_tokens``.
 
     Returns:
-        The fitted block id lists staged on GPU, the number of leading
-        blocks to skip (padding plus blocks below ``skip_first_n_tokens``),
-        and the number of lead blocks to copy (0 or 1), all indexed by
-        kernel group.
+        The number of leading blocks to skip (padding plus blocks below
+        ``skip_first_n_tokens``) and the number of lead blocks to copy (0 or
+        1), both indexed by kernel group.
 
     Raises:
         ValueError: If a kernel group has no block id.
@@ -169,7 +217,7 @@ def trim_and_stage_unfull_chunk_block_ids(
             + max(0, engine_held_blocks - (len(group_block_ids) - len(kept)) - lead)
         )
         lead_blocks.append(lead)
-    return cache_context.stage_block_ids(block_ids), skip_blocks, lead_blocks
+    return skip_blocks, lead_blocks
 
 
 def get_unfull_chunk_staging_buffer(
@@ -255,31 +303,29 @@ def _unfull_chunk_regions(
 
 def transfer_unfull_chunk(
     cache_context: BaseCacheContext,
-    block_ids_gpu: list[torch.Tensor],
+    block_ids: DeferredBlockIds,
     skip_blocks: list[int],
     lead_blocks: list[int],
     memory_obj: MemoryObj,
     object_group_id: int,
     object_buffer: torch.Tensor,
     direction: "lmcache_native.TransferDirection",
-    *,
-    block_ids_host: Sequence[Sequence[int]] = (),
 ) -> int:
     """Copy one object group's unfull-chunk object to or from the GPU.
 
     Args:
         cache_context: The GPU cache context containing the KV cache information.
-        block_ids_gpu: Block ids from :func:`trim_and_stage_unfull_chunk_block_ids`.
-        skip_blocks: Leading padding blocks per kernel group, from the same call.
+        block_ids: The block ids :func:`trim_unfull_chunk_block_ids` fitted,
+            shared by all the unfull chunk's objects. They are staged on the
+            GPU here, once, when an object takes the staged path.
+        skip_blocks: Leading padding blocks per kernel group, from
+            :func:`trim_unfull_chunk_block_ids`.
         lead_blocks: Lead blocks per kernel group, from the same call.
         memory_obj: The unfull chunk's object for this object group.
         object_group_id: Index of the object group being copied.
         object_buffer: The object's staging region, from
             :func:`get_unfull_chunk_staging_buffer`.
         direction: H2D (retrieve) or D2H (store).
-        block_ids_host: The fitted block ids as host lists, per kernel group
-            (the lists the same call fitted in place); empty forces the
-            staged path.
 
     Returns:
         The bytes that crossed between the object and the GPU: the copied
@@ -291,8 +337,9 @@ def transfer_unfull_chunk(
 
     Notes:
         The engine ``memory_obj`` selects may move it by a path of its own
-        (host memory: the direct copy a full chunk takes); otherwise it is
-        staged by that engine.
+        (host memory: the direct copy a full chunk takes), which queues
+        nothing but the object's data on the stream; otherwise it is staged
+        by that engine.
     """
     engine = select_engine(cache_context, memory_obj)
     regular_regions, lead_regions = _unfull_chunk_regions(
@@ -305,7 +352,7 @@ def transfer_unfull_chunk(
             memory_obj,
             object_group_id,
             direction,
-            block_ids_host,
+            block_ids.host,
             skip_blocks,
             lead_blocks,
             regular_regions,
@@ -338,6 +385,9 @@ def transfer_unfull_chunk(
             staging,
         )
 
+    # First staged object of the unfull chunk: the ids go to the GPU here,
+    # on the stream ahead of its copies and kernels.
+    block_ids_gpu = block_ids.staged()
     run_step(
         engine,
         cache_context,

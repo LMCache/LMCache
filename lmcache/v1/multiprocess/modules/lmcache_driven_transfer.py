@@ -45,6 +45,7 @@ from lmcache.v1.multiprocess.native_completion import (
     submit_callback_to_stream,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    DeferredBlockIds,
     build_dma_contexts,
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
@@ -52,7 +53,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
-    trim_and_stage_unfull_chunk_block_ids,
+    trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
@@ -1606,9 +1607,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if not self._ctx.stores_unfull_chunks:
             return {}, 0
         manager = cache_context.kv_layer_groups_manager
-        block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             cache_context, block_ids, key.end % chunk_size
         )
+        # Copied to the GPU only if an object takes the staged path.
+        fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
         null_groups = all_null_chunk_masks(
             block_ids,
             manager.object_groups,
@@ -1651,14 +1654,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 continue
             copied_bytes += transfer_unfull_chunk(
                 cache_context,
-                block_ids_gpu,
+                fitted_block_ids,
                 skip_blocks,
                 lead_blocks,
                 memory_obj,
                 obj_group_id,
                 object_buffer,
                 lmcache_native.TransferDirection.D2H,
-                block_ids_host=block_ids,
             )
         return reserved, copied_bytes
 
@@ -1696,12 +1698,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 buffer (a store never keeps one that does not), or a kernel
                 group has no block for the unfull chunk.
         """
-        block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             cache_context,
             block_ids,
             key.end % chunk_size,
             skip_first_n_tokens,
         )
+        # Copied to the GPU only if an object takes the staged path.
+        fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
         found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
             obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )
@@ -1720,13 +1724,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         ):
             copied_bytes += transfer_unfull_chunk(
                 cache_context,
-                block_ids_gpu,
+                fitted_block_ids,
                 skip_blocks,
                 lead_blocks,
                 memory_obj,
                 obj_group_id,
                 object_buffer,
                 lmcache_native.TransferDirection.H2D,
-                block_ids_host=block_ids,
             )
         return copied_bytes

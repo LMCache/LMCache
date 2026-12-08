@@ -124,7 +124,7 @@ Server:
 | `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
 | `group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
-| `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_and_stage_unfull_chunk_block_ids`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`; in `direct_copy`, `run_unfull_chunk_direct_transfer`, offered through `DMAContext.maybe_execute_unfull_chunk_transfer`. The CUDA copy kernel and the direct-copy executor are **unchanged**. |
+| `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_unfull_chunk_block_ids`, `DeferredBlockIds`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`; in `direct_copy`, `run_unfull_chunk_direct_transfer`, offered through `DMAContext.maybe_execute_unfull_chunk_transfer`. The CUDA copy kernel and the direct-copy executor are **unchanged**. |
 | `MP_LOOKUP_PREFETCH_END` event | New fields `unfull_chunk_boundary`, `unfull_chunk_probes` (tail lengths checked). |
 
 vLLM integration:
@@ -395,6 +395,14 @@ same blocks and a staged load's kernels skip them. `transfer_unfull_chunk`
 returns the bytes that crossed between L1 and the GPU, which the handlers
 report in the transfer's `total_bytes`: the copied blocks on the direct
 path, the object's size on the staged path.
+
+The handlers fit the tail's block ids on the host
+(`trim_unfull_chunk_block_ids`) and hand them over as one `DeferredBlockIds`
+per transfer. The direct path reads the host lists only. The ids are copied
+to the GPU's block id buffer only when an object takes the staged path, once
+for all the objects of the transfer, right before that object's kernels on
+the same stream. A tail moved by the direct path alone stages no ids, so its
+copy does not wait behind a host-to-GPU copy of the ids.
 
 #### Window lead block
 

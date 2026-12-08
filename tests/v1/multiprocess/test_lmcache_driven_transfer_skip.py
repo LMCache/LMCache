@@ -25,6 +25,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     all_null_chunk_masks,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    DeferredBlockIds,
     downsample_and_stage_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
@@ -602,12 +603,15 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
         group,
         buffer,
         direction,
-        *,
-        block_ids_host=(),
     ):
-        # The handler hands over the fitted host lists next to the staged ones.
-        assert list(block_ids_host) == list(block_ids)
-        unfull_transfers.append((group, list(block_ids), list(skips)))
+        # The handler hands over the fitted lists unstaged: only the staged
+        # path copies them to the GPU.
+        assert isinstance(block_ids, DeferredBlockIds)
+        assert all(
+            staged.args[0] is not block_ids.host
+            for staged in cc.stage_block_ids.call_args_list
+        )
+        unfull_transfers.append((group, list(block_ids.host), list(skips)))
         return _UNFULL_COPIED_BYTES
 
     monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
@@ -723,8 +727,8 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     module.context.resolve_unfull_chunk_obj_keys.return_value = ["g0u", "g1u", "g2u"]
     monkeypatch.setattr(
         mod,
-        "trim_and_stage_unfull_chunk_block_ids",
-        lambda cc, b, num_tokens, skip_tokens: (b, [0] * len(b), [0] * len(b)),
+        "trim_unfull_chunk_block_ids",
+        lambda cc, b, num_tokens, skip_tokens: ([0] * len(b), [0] * len(b)),
     )
     monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
     unfull_transfers: list[int] = []
@@ -738,10 +742,9 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
         group,
         buffer,
         direction,
-        *,
-        block_ids_host=(),
     ):
-        assert list(block_ids_host) == [[4], [5], [6]]
+        assert isinstance(block_ids, DeferredBlockIds)
+        assert block_ids.host == [[4], [5], [6]]
         unfull_transfers.append(group)
         return _UNFULL_COPIED_BYTES
 

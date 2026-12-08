@@ -110,8 +110,8 @@ def test_store_owner_callback_round_trip(
     )
     monkeypatch.setattr(
         transfer,
-        "trim_and_stage_unfull_chunk_block_ids",
-        lambda cc, ids, tokens: (ids, [0, 0], [0, 0]),
+        "trim_unfull_chunk_block_ids",
+        lambda cc, ids, tokens: ([0, 0], [0, 0]),
     )
     copied: list[MemoryObj] = []
 
@@ -123,9 +123,7 @@ def test_store_owner_callback_round_trip(
         if failure == "copy" and len(copied) == 2:
             raise RuntimeError("device copy failed")
 
-    def copy_unfull(
-        cc, ids, skips, leads, obj, group, buffer, direction, *, block_ids_host=()
-    ) -> int:
+    def copy_unfull(cc, ids, skips, leads, obj, group, buffer, direction) -> int:
         copy(None, [obj])
         return obj.get_size()
 

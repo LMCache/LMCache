@@ -29,6 +29,7 @@ pytest.importorskip("lmcache.cuda_ops", reason="Requires lmcache.cuda_ops")
 from lmcache.v1.common.group_view import EngineGroupInfo  # noqa: E402
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
+    DeferredBlockIds,
     build_dma_contexts,
     direct_transfer_supported,
     get_unfull_chunk_layout_desc,
@@ -39,7 +40,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
 )
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
     transfer_unfull_chunk,
-    trim_and_stage_unfull_chunk_block_ids,
+    trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
     unfull_chunk as unfull_chunk_module,
@@ -181,12 +182,28 @@ def _written_mask(
 
 
 class _Transfers:
-    """Runs unfull-chunk transfers and counts those the direct path took."""
+    """Runs unfull-chunk transfers and counts those the direct path took and
+    the block id lists staged on the GPU."""
 
     def __init__(self, ctx: GPUCacheContext, num_tokens: int, monkeypatch) -> None:
         self._ctx = ctx
         self._num_tokens = num_tokens
         self.direct_calls = 0
+        self.staged_lists = 0
+        self._allow_direct = True
+        batch_memcpy_available = gpu_dma_module.batch_memcpy_available
+        monkeypatch.setattr(
+            gpu_dma_module,
+            "batch_memcpy_available",
+            lambda: self._allow_direct and batch_memcpy_available(),
+        )
+        stage_block_ids = ctx.stage_block_ids
+
+        def counted_stage(block_ids):
+            self.staged_lists += 1
+            return stage_block_ids(block_ids)
+
+        monkeypatch.setattr(ctx, "stage_block_ids", counted_stage)
         run_direct = gpu_dma_module.run_unfull_chunk_direct_transfer
 
         def counted(*args, **kwargs):
@@ -208,11 +225,14 @@ class _Transfers:
         ctx = self._ctx
         host_ids = [list(ids) for ids in block_ids]
         calls_before = self.direct_calls
+        staged_before = self.staged_lists
+        self._allow_direct = direct
         copied: list[int] = []
         with torch_dev.device(ctx.device), torch_dev.stream(ctx.stream):
-            staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+            skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
                 ctx, host_ids, self._num_tokens, skip_first_n_tokens
             )
+            deferred = DeferredBlockIds(ctx, host_ids)
             for object_group_id, obj in enumerate(objs):
                 object_buffer = get_unfull_chunk_staging_buffer(ctx, object_group_id)
                 assert object_buffer is not None
@@ -220,18 +240,19 @@ class _Transfers:
                 copied.append(
                     transfer_unfull_chunk(
                         ctx,
-                        staged,
+                        deferred,
                         skip_blocks,
                         lead_blocks,
                         obj,
                         object_group_id,
                         object_buffer,
                         direction,
-                        block_ids_host=host_ids if direct else (),
                     )
                 )
         ctx.stream.synchronize()
         assert self.direct_calls - calls_before == (len(objs) if direct else 0)
+        # The ids reach the GPU once for the staged path, never for the direct.
+        assert self.staged_lists - staged_before == (0 if direct else 1)
         return copied, skip_blocks, lead_blocks
 
 

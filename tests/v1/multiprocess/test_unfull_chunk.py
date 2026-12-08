@@ -9,7 +9,7 @@ bus are mocked.
 # Standard
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Callable, cast
 from unittest import mock
 import time
 
@@ -52,11 +52,12 @@ from lmcache.v1.multiprocess.engine_context import (
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.object_group_transfer import (
+    DeferredBlockIds,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
     split_unfull_chunk_block_ids,
     transfer_unfull_chunk,
-    trim_and_stage_unfull_chunk_block_ids,
+    trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaContext
@@ -357,11 +358,11 @@ def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
     context = _stub_context(windows=(8,))
     block_ids = [list(range(10, 10 + -(-num_tokens // 4)))]
 
-    staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+    skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
         context, block_ids, num_tokens
     )
 
-    assert staged[0].tolist() == expected_ids
+    assert block_ids[0] == expected_ids
     assert skip_blocks == [expected_skip]
     assert lead_blocks == [expected_lead]
 
@@ -390,22 +391,21 @@ def test_unfull_chunk_skips_the_blocks_the_engine_already_holds(
     context = _stub_context(windows=windows)
     block_ids = [list(range(10, 10 + -(-num_tokens // 4)))]
 
-    staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+    skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
         context, block_ids, num_tokens, skip_tokens
     )
 
-    assert staged[0].tolist() == expected_ids
+    assert block_ids[0] == expected_ids
     assert (skip_blocks, lead_blocks) == ([expected_skip], [lead])
 
 
 def test_unfull_chunk_without_a_narrow_window_has_no_lead_block() -> None:
     context = _stub_context(windows=(CHUNK_SIZE,))
 
-    staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
-        context, [[10, 11, 12]], 9
-    )
+    block_ids = [[10, 11, 12]]
+    skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(context, block_ids, 9)
 
-    assert staged[0].tolist() == [10, 10, 11, 12]
+    assert block_ids[0] == [10, 10, 11, 12]
     assert (skip_blocks, lead_blocks) == ([1], [0])
 
 
@@ -454,14 +454,14 @@ def test_unfull_chunk_round_trip_carries_the_window_lead_block(
 
     def copy(layers, block_ids, direction, skip_tokens=0):
         stub.paged_layers = layers
-        staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             context, block_ids, 9, skip_tokens
         )
         object_buffer = get_unfull_chunk_staging_buffer(context, 0)
         assert object_buffer is not None
         transfer_unfull_chunk(
             context,
-            staged,
+            DeferredBlockIds(context, block_ids),
             skip_blocks,
             lead_blocks,
             memory_obj,
@@ -593,14 +593,27 @@ def _direct_copy_double(host_bytes: dict[int, torch.Tensor]) -> SimpleNamespace:
 
 
 def _use_direct_copy_double(
-    monkeypatch: pytest.MonkeyPatch, double: SimpleNamespace, *, available: bool
+    monkeypatch: pytest.MonkeyPatch,
+    double: SimpleNamespace,
+    available: Callable[[], bool],
 ) -> None:
-    """Route the staged kernels and the direct copy through ``double``, and
-    say whether the batched copy is available."""
+    """Route the staged kernels and the direct copy through ``double``.
+
+    ``available`` stands for the build's batched copy: the direct path is
+    taken while it returns True, the staged path otherwise. The stub's
+    layouts always qualify for the direct copy.
+    """
     monkeypatch.setattr(object_group_transfer.unfull_chunk, "device_ops", double)
     monkeypatch.setattr(object_group_transfer.direct_copy, "device_ops", double)
     monkeypatch.setattr(
-        object_group_transfer.gpu_dma, "batch_memcpy_available", lambda: available
+        object_group_transfer.gpu_dma, "batch_memcpy_available", available
+    )
+    monkeypatch.setattr(
+        object_group_transfer.gpu_dma,
+        "direct_transfer_supported",
+        lambda cache_context, object_group_id, memory_objs, block_ids_host: bool(
+            block_ids_host
+        ),
     )
 
 
@@ -694,20 +707,15 @@ def test_unfull_chunk_direct_path_matches_the_staged_path(
             for memory_obj in (staged_obj, direct_obj)
         }
     )
-    _use_direct_copy_double(monkeypatch, double, available=True)
-    monkeypatch.setattr(
-        object_group_transfer.gpu_dma,
-        "direct_transfer_supported",
-        lambda cache_context, object_group_id, memory_objs, block_ids_host: bool(
-            block_ids_host
-        ),
-    )
+    use_direct = [True]
+    _use_direct_copy_double(monkeypatch, double, lambda: use_direct[0])
     num_blocks = -(-num_tokens // _BLOCK_SIZE)
 
     def copy(layers, ids, memory_obj, direction, direct, skip=0):
         stub.paged_layers = layers
+        use_direct[0] = direct
         block_ids = [list(ids[:num_blocks]) for _ in windows]
-        staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             context, block_ids, num_tokens, skip
         )
         object_buffer = get_unfull_chunk_staging_buffer(context, 0)
@@ -715,14 +723,13 @@ def test_unfull_chunk_direct_path_matches_the_staged_path(
         calls_before = double.calls
         copied_bytes = transfer_unfull_chunk(
             context,
-            staged,
+            DeferredBlockIds(context, block_ids),
             skip_blocks,
             lead_blocks,
             memory_obj,
             0,
             object_buffer,
             direction,
-            block_ids_host=block_ids if direct else (),
         )
         assert double.calls - calls_before == int(direct)
         return copied_bytes, skip_blocks, lead_blocks
@@ -790,30 +797,180 @@ def test_unfull_chunk_stays_staged_without_the_batch_copy(
     key = _unfull_keys(TokenHasher(chunk_size=CHUNK_SIZE), list(range(9)), 9)[0]
     reserved = storage_manager.reserve_write([key], layout)
     double = _direct_copy_double({})
-    _use_direct_copy_double(monkeypatch, double, available=False)
+    _use_direct_copy_double(monkeypatch, double, lambda: False)
     stub.paged_layers = [_paged_layers(torch.randn) for _ in range(2)]
     block_ids = [[1, 2, 3], [5, 6, 7]]
-    staged, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
-        context, block_ids, 9
-    )
+    skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(context, block_ids, 9)
     object_buffer = get_unfull_chunk_staging_buffer(context, 0)
     assert object_buffer is not None
 
     copied_bytes = transfer_unfull_chunk(
         context,
-        staged,
+        DeferredBlockIds(context, block_ids),
         skip_blocks,
         lead_blocks,
         reserved[key],
         0,
         object_buffer,
         lmcache_native.TransferDirection.D2H,
-        block_ids_host=block_ids,
     )
     storage_manager.finish_write([key], l1_owners_of(reserved))
 
     assert double.calls == 0
     assert copied_bytes == reserved[key].get_size()
+
+
+@pytest.mark.parametrize(
+    ("windows", "num_tokens", "skip_tokens"),
+    [
+        ((8,), 3, 0),
+        ((8,), 9, 0),
+        ((8,), 13, 8),
+        ((CHUNK_SIZE,), 9, 4),
+        ((CHUNK_SIZE, 8), 13, 4),
+    ],
+)
+def test_trim_unfull_chunk_block_ids_stages_nothing(
+    windows: tuple[int, ...], num_tokens: int, skip_tokens: int
+) -> None:
+    """Fitting is host work only; the ids reach the GPU through
+    ``DeferredBlockIds``, once, as fitted."""
+    stub = _CountingStubCacheContext(windows)
+    context = cast(BaseCacheContext, stub)
+    num_blocks = -(-num_tokens // _BLOCK_SIZE)
+    block_ids = [list(range(10, 10 + num_blocks)) for _ in windows]
+
+    trim_unfull_chunk_block_ids(context, block_ids, num_tokens, skip_tokens)
+    assert stub.staged_block_ids == []
+
+    deferred = DeferredBlockIds(context, block_ids)
+    assert deferred.host is block_ids
+    assert stub.staged_block_ids == []
+    staged = deferred.staged()
+    assert deferred.staged() is staged
+    assert stub.staged_block_ids == [block_ids]
+    assert [ids.tolist() for ids in staged] == block_ids
+
+    with pytest.raises(ValueError, match="no block"):
+        trim_unfull_chunk_block_ids(context, [[] for _ in windows], num_tokens)
+
+
+@pytest.mark.parametrize(
+    "direct_paths", [(True, True), (False, False), (True, False), (False, True)]
+)
+@pytest.mark.parametrize(("num_tokens", "skip_tokens"), [(3, 0), (9, 4), (13, 0)])
+def test_unfull_chunk_deferred_block_ids_are_staged_once_and_only_when_needed(
+    storage_manager: StorageManager,
+    monkeypatch: pytest.MonkeyPatch,
+    direct_paths: tuple[bool, bool],
+    num_tokens: int,
+    skip_tokens: int,
+) -> None:
+    """The objects of one unfull chunk share one ``DeferredBlockIds``. With
+    every object on the direct path nothing is staged; otherwise the ids are
+    staged once, at the first object that takes the staged path. Each object
+    then holds, and loads, bit for bit what it does with the ids staged up
+    front, whichever path each object takes."""
+    windows = (CHUNK_SIZE, 8)
+    stub = attach_dma_contexts(
+        _CountingStubCacheContext(windows), storage_manager.get_l1_memory_tags
+    )
+    context = cast(BaseCacheContext, stub)
+    layout = get_unfull_chunk_layout_desc(context, 0)
+    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
+    keys = [
+        _unfull_keys(hasher, list(range(base, base + num_tokens)), num_tokens)[0]
+        for base in (0, 100, 200, 300)
+    ]
+    reserved = storage_manager.reserve_write(keys, layout)
+    assert set(reserved) == set(keys)
+    upfront_objs = [reserved[key] for key in keys[:2]]
+    deferred_objs = [reserved[key] for key in keys[2:]]
+    sentinel = 0xAB
+    for memory_obj in upfront_objs + deferred_objs:
+        _object_bytes(memory_obj).fill_(sentinel)
+    double = _direct_copy_double(
+        {
+            memory_obj.data_ptr: _object_bytes(memory_obj)
+            for memory_obj in upfront_objs + deferred_objs
+        }
+    )
+    use_direct = [True]
+    _use_direct_copy_double(monkeypatch, double, lambda: use_direct[0])
+    num_blocks = -(-num_tokens // _BLOCK_SIZE)
+
+    def copy(layers, ids, memory_objs, direction, upfront, skip=0):
+        """Move the objects, each by its path in ``direct_paths``. Returns
+        the lists staged meanwhile, how many were staged before each object,
+        and the fitted lists."""
+        stub.paged_layers = layers
+        # A staged store copies the whole region: make its unwritten bytes
+        # the same in every run.
+        stub.staging_buffer.zero_()
+        stub.staged_block_ids.clear()
+        block_ids = [list(ids[:num_blocks]) for _ in windows]
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
+            context, block_ids, num_tokens, skip
+        )
+        deferred = DeferredBlockIds(context, block_ids)
+        if upfront:
+            deferred.staged()
+        object_buffer = get_unfull_chunk_staging_buffer(context, 0)
+        assert object_buffer is not None
+        staged_before_object: list[int] = []
+        for memory_obj, direct in zip(memory_objs, direct_paths, strict=True):
+            staged_before_object.append(len(stub.staged_block_ids))
+            calls_before = double.calls
+            use_direct[0] = direct
+            transfer_unfull_chunk(
+                context,
+                deferred,
+                skip_blocks,
+                lead_blocks,
+                memory_obj,
+                0,
+                object_buffer,
+                direction,
+            )
+            assert double.calls - calls_before == int(direct)
+        return list(stub.staged_block_ids), staged_before_object, block_ids
+
+    def assert_staged_on_demand(staged, staged_before_object, fitted) -> None:
+        assert staged == ([] if all(direct_paths) else [fitted])
+        # Not before the first object that takes the staged path.
+        assert staged_before_object == [
+            int(not all(direct_paths[:index])) for index in range(len(direct_paths))
+        ]
+
+    d2h = lmcache_native.TransferDirection.D2H
+    h2d = lmcache_native.TransferDirection.H2D
+    prefill = [_paged_layers(torch.randn) for _ in windows]
+    staged, staged_before_object, fitted = copy(
+        prefill, _STORE_BLOCK_IDS, upfront_objs, d2h, True
+    )
+    assert (staged, staged_before_object) == ([fitted], [1, 1])
+    assert_staged_on_demand(*copy(prefill, _STORE_BLOCK_IDS, deferred_objs, d2h, False))
+    storage_manager.finish_write(keys, l1_owners_of(reserved))
+    for upfront_obj, deferred_obj in zip(upfront_objs, deferred_objs, strict=True):
+        assert torch.equal(_object_bytes(deferred_obj), _object_bytes(upfront_obj))
+        assert (_object_bytes(deferred_obj) != sentinel).any()
+
+    upfront_pages = [_paged_layers(torch.zeros) for _ in windows]
+    copy(upfront_pages, _LOAD_BLOCK_IDS, upfront_objs, h2d, True, skip_tokens)
+    deferred_pages = [_paged_layers(torch.zeros) for _ in windows]
+    assert_staged_on_demand(
+        *copy(deferred_pages, _LOAD_BLOCK_IDS, deferred_objs, h2d, False, skip_tokens)
+    )
+    src, dst = _STORE_BLOCK_IDS[num_blocks - 1], _LOAD_BLOCK_IDS[num_blocks - 1]
+    for group in range(len(windows)):
+        for layer in range(_NUM_LAYERS):
+            assert torch.equal(
+                deferred_pages[group][layer], upfront_pages[group][layer]
+            )
+            # Not vacuous: the last block arrived.
+            assert torch.equal(
+                deferred_pages[group][layer][:, dst], prefill[group][layer][:, src]
+            )
 
 
 def test_only_the_gpu_dma_context_moves_an_unfull_chunk_itself() -> None:
@@ -1365,6 +1522,18 @@ class _StubCacheContext:
 
     def get_engine_kv_format(self, kernel_group_idx: int) -> object:
         return lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS
+
+
+class _CountingStubCacheContext(_StubCacheContext):
+    """``_StubCacheContext`` that records the block id lists it stages."""
+
+    def __init__(self, windows: tuple[int, ...]) -> None:
+        super().__init__(windows)
+        self.staged_block_ids: list[list[list[int]]] = []
+
+    def stage_block_ids(self, block_ids: list[list[int]]) -> list[torch.Tensor]:
+        self.staged_block_ids.append([list(ids) for ids in block_ids])
+        return super().stage_block_ids(block_ids)
 
 
 def _stub_context(windows: tuple[int, ...]) -> BaseCacheContext:
