@@ -2878,7 +2878,18 @@ def test_engine_driven_registration_uses_the_workers_layout_tag(
     from lmcache.v1.common.kv_format.types import BLOCKED_SCALE_LAYOUT_TAG
 
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    common = dict(num_layers=1, tokens_per_block=4, num_physical_slots=16, kv_size=1)
+
+    def group(stored_layout: str = "") -> "GroupLayout":
+        return GroupLayout(
+            num_layers=1,
+            hidden_dim_size=584,
+            dtype_str="uint8",
+            tokens_per_block=4,
+            num_physical_slots=16,
+            kv_size=1,
+            stored_layout=stored_layout,
+        )
+
     module.register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=1,
@@ -2891,15 +2902,7 @@ def test_engine_driven_registration_uses_the_workers_layout_tag(
             use_mla=True,
             chunk_size=16,
             num_physical_slots=16,
-            group_layouts=[
-                GroupLayout(
-                    hidden_dim_size=584,
-                    dtype_str="uint8",
-                    stored_layout=BLOCKED_SCALE_LAYOUT_TAG,
-                    **common,
-                ),
-                GroupLayout(hidden_dim_size=584, dtype_str="uint8", **common),
-            ],
+            group_layouts=[group(BLOCKED_SCALE_LAYOUT_TAG), group()],
         )
     )
 

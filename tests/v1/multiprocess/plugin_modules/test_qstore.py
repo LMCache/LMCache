@@ -926,7 +926,6 @@ def test_register_sets_the_layout_tags(monkeypatch) -> None:
 
     _register(module)
 
-    desc = module.context.layout_desc_registry.register.call_args.kwargs[
-        "shard_replication_desc"
-    ]
+    register = cast(MagicMock, module.context.layout_desc_registry.register)
+    desc = register.call_args.kwargs["shard_replication_desc"]
     assert desc.layout_tag(0) == "blocked_scale_v1"
