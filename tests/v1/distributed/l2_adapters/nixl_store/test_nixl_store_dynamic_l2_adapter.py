@@ -1472,3 +1472,105 @@ def test_store_uses_hashed_layout_and_loads_back():
     finally:
         adpt.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def _store_loop_barrier() -> None:
+    """Run after the already submitted store has entered its first await."""
+
+
+def _submitted_stores_have_started(adpt) -> None:
+    asyncio.run_coroutine_threadsafe(_store_loop_barrier(), adpt._loop).result(
+        timeout=5
+    )
+
+
+def _collect_store_results(adpt, count):
+    completed = {}
+    while len(completed) < count:
+        assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5)
+        completed.update(adpt.pop_completed_store_tasks())
+    return completed
+
+
+@pytest.mark.parametrize("owner_fails", [False, True])
+def test_overlap_waits_for_owner_before_reporting_success(adapter, owner_fails):
+    """A second public submit waits and either skips a commit or repairs a failure."""
+    adpt, buf, _ = adapter
+    key = create_object_key(81)
+    started = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    calls = []
+
+    async def hold_first(mem_indices, store_key):
+        calls.append(store_key)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+            if owner_fails:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, store_key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_first):
+        first = adpt.submit_store_task([key], [create_memory_obj(buf, 0, 11)])
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task([key], [create_memory_obj(buf, 1, 22)])
+        _submitted_stores_have_started(adpt)
+        early = adpt.pop_completed_store_tasks()
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = dict(early)
+        complete.update(_collect_store_results(adpt, 2 - len(early)))
+
+    assert second not in early, "An overlapping store must not report early success"
+    assert complete[first].is_successful() is (not owner_fails)
+    assert complete[first].bytes_transferred() == (0 if owner_fails else PAGE_SIZE)
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == (PAGE_SIZE if owner_fails else 0)
+    assert len(calls) == (2 if owner_fails else 1)
+    assert adpt.get_usage().total_bytes_used == PAGE_SIZE
+
+
+def test_partial_overlap_preserves_committed_and_repaired_keys(adapter):
+    """A failed shared key must not hide another owner's successful key."""
+    adpt, buf, _ = adapter
+    failed, kept, extra = [create_object_key(i) for i in [82, 83, 84]]
+    started = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts = {}
+
+    async def one_failure(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if key == failed and attempts[key] == 1:
+            started.set()
+            await release.wait()
+            raise RuntimeError("controlled partial failure")
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=one_failure):
+        first = adpt.submit_store_task(
+            [failed, kept], [create_memory_obj(buf, 0), create_memory_obj(buf, 1)]
+        )
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task(
+            [failed, extra], [create_memory_obj(buf, 2), create_memory_obj(buf, 3)]
+        )
+        _submitted_stores_have_started(adpt)
+        early = adpt.pop_completed_store_tasks()
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = dict(early)
+        complete.update(_collect_store_results(adpt, 2 - len(early)))
+
+    assert second not in early
+    assert not complete[first].is_successful()
+    # L2StoreResult uses a failure sentinel, not a partial byte count.
+    assert complete[first].bytes_transferred() == 0
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == 2 * PAGE_SIZE
+    assert attempts == {failed: 2, kept: 1, extra: 1}
+    assert adpt.get_usage().total_bytes_used == 3 * PAGE_SIZE
+    lookup = adpt.submit_lookup_and_lock_task([failed, kept, extra], {0: _EMPTY_LAYOUT})
+    assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd(), timeout=5)
+    found = adpt.query_lookup_and_lock_result(lookup)
+    assert found is not None and all(found.test(i) for i in range(3))
+    adpt.submit_unlock([failed, kept, extra])
