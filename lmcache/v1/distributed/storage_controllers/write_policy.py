@@ -126,7 +126,9 @@ class DefaultWritePolicy(WritePolicy):
         )
         if unfull_l1 is None:
             logger.warning(
-                "No unfull-chunk L1: placing %d unfull-chunk keys in the first L1",
+                "No unfull-chunk L1: placing %d unfull-chunk keys in the first "
+                "L1, please use --unfull-chunk-l1-size-gb to configure memory "
+                "for unfull chunks",
                 len(unfull),
             )
             return {l1_managers[0].l1_manager_id: list(keys)}
