@@ -3,7 +3,8 @@
 File-system based L2 adapter using aiofiles for async I/O.
 
 Stores KV cache objects as raw tensor bytes on disk (no metadata
-header).  Each ObjectKey maps to a separate ``.data`` file whose
+header), optionally followed by a CRC32 trailer (``checksum="crc32"``).
+Each ObjectKey maps to a separate ``.data`` file whose
 name encodes all key fields so it can be reversed on startup.
 """
 
@@ -16,8 +17,11 @@ from typing import TYPE_CHECKING, Iterator, Optional, Union
 import asyncio
 import ctypes
 import errno
+import mmap
 import os
+import struct
 import threading
+import zlib
 
 if TYPE_CHECKING:
     # First Party
@@ -61,6 +65,11 @@ logger = init_logger(__name__)
 # at the transfer itself. Any of these means "use buffered I/O instead",
 # not "this key is lost". (ENOTSUP equals EOPNOTSUPP on Linux.)
 _DIRECT_IO_REFUSED_ERRNOS = frozenset({errno.EINVAL, errno.EOPNOTSUPP})
+
+# Trailer written right after the payload when ``checksum="crc32"``.
+_CRC32_TRAILER = struct.Struct("<4sI")  # magic, zlib.crc32(payload)
+_CRC32_MAGIC = b"LMC1"
+_CHECKSUM_ALGORITHMS = ("none", "crc32")
 
 
 def _device_logical_block_size(path: Path) -> int:
@@ -160,6 +169,20 @@ async def _async_readinto_full(
     return total
 
 
+def _crc32_trailer_matches(
+    payload: Union[bytearray, memoryview, bytes], trailer: bytes
+) -> bool:
+    """Return True if *trailer* is a CRC32 trailer matching *payload*.
+
+    A short trailer (old-format or truncated file) or a wrong magic is a
+    mismatch.
+    """
+    if len(trailer) < _CRC32_TRAILER.size:
+        return False
+    magic, stored_crc = _CRC32_TRAILER.unpack_from(trailer)
+    return magic == _CRC32_MAGIC and zlib.crc32(payload) == stored_crc
+
+
 class FSL2AdapterConfig(L2AdapterConfigBase):
     """
     Config for the filesystem-backed L2 adapter.
@@ -168,6 +191,10 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
     - base_path: directory for storing KV cache files.
     - relative_tmp_dir: optional relative sub-dir for
       temp files (same as fs_connector_relative_tmp_dir).
+    - checksum: ``"none"`` (default) or ``"crc32"``. With ``"crc32"``
+      every file carries a CRC32 trailer that is verified on load; a
+      mismatch is served as a miss and the key's next store rewrites the
+      file. Loads never modify files.
     """
 
     def __init__(
@@ -176,6 +203,7 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
         relative_tmp_dir: Optional[str] = None,
         read_ahead_size: Optional[int] = None,
         use_odirect: bool = False,
+        checksum: str = "none",
     ):
         """Initialize FSL2AdapterConfig.
 
@@ -190,11 +218,21 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
                 using O_DIRECT for both reads and writes.
                 Requires buffer sizes aligned to the
                 filesystem block size.
+            checksum: Integrity check for stored objects, one of
+                ``"none"`` or ``"crc32"``.
+
+        Raises:
+            ValueError: If ``checksum`` is not a supported algorithm.
         """
+        if checksum not in _CHECKSUM_ALGORITHMS:
+            raise ValueError(
+                f"checksum must be one of {_CHECKSUM_ALGORITHMS}, got {checksum!r}"
+            )
         self.base_path = base_path
         self.relative_tmp_dir = relative_tmp_dir
         self.read_ahead_size = read_ahead_size
         self.use_odirect = use_odirect
+        self.checksum = checksum
 
     @classmethod
     def from_dict(cls, d: dict) -> "FSL2AdapterConfig":
@@ -212,11 +250,15 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
         use_odirect = d.get("use_odirect", False)
         if not isinstance(use_odirect, bool):
             raise ValueError("use_odirect must be a boolean")
+        checksum = d.get("checksum", "none")
+        if not isinstance(checksum, str):
+            raise ValueError("checksum must be a string")
         return cls(
             base_path=base_path,
             relative_tmp_dir=relative_tmp_dir,
             read_ahead_size=read_ahead_size,
             use_odirect=use_odirect,
+            checksum=checksum,
         )
 
     @classmethod
@@ -232,7 +274,9 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
             "readahead by reading this many bytes first "
             "(optional)\n"
             "- use_odirect (bool): bypass page cache "
-            "via O_DIRECT (optional, default false)"
+            "via O_DIRECT (optional, default false)\n"
+            "- checksum (str): 'none' (default) or 'crc32'; "
+            "crc32 verifies every load and treats a mismatch as a miss"
         )
 
 
@@ -241,8 +285,10 @@ class FSL2Adapter(L2AdapterInterface):
     File-system backed L2 adapter with async I/O via *aiofiles*.
 
     Each file stores **only** the raw tensor bytes (no metadata
-    header), which gives maximum I/O throughput.  The file name
-    itself encodes the full ``ObjectKey`` so it is reversible.
+    header), which gives maximum I/O throughput.  With
+    ``checksum="crc32"`` an 8-byte trailer (padded to one block under
+    O_DIRECT) follows the payload and is verified on every load.  The file
+    name itself encodes the full ``ObjectKey`` so it is reversible.
 
     Thread safety is ensured via a lock for shared bookkeeping
     and an asyncio event loop running on a dedicated daemon
@@ -282,6 +328,11 @@ class FSL2Adapter(L2AdapterInterface):
         # I/O tuning options aligned with FSConnector
         self._read_ahead_size = config.read_ahead_size
         self._use_odirect = config.use_odirect
+        self._use_crc32 = config.checksum == "crc32"
+        # Keys whose file failed verification; their next store rewrites it.
+        # Loads add and stores discard from different threads: each set
+        # operation is atomic, and a lost race only costs one extra rewrite.
+        self._unverified_keys: set[ObjectKey] = set()
         self._os_disk_bs = 0
         # O_DIRECT fallbacks repeat for every object of a misaligned or
         # refusing deployment, so each kind is logged once per adapter.
@@ -423,6 +474,7 @@ class FSL2Adapter(L2AdapterInterface):
             "type": "FSL2Adapter",
             "base_path": str(self._base_path),
             "use_odirect": self._use_odirect,
+            "checksum": self._config.checksum,
             "event_loop_alive": self._loop_thread.is_alive(),
         }
 
@@ -583,7 +635,7 @@ class FSL2Adapter(L2AdapterInterface):
         self,
         file_path: Path,
         dst_buf: Union[bytearray, memoryview, bytes],
-    ) -> int:
+    ) -> tuple[int, bool]:
         """Synchronous O_DIRECT read into *dst_buf*.
 
         Falls back to a buffered read when *dst_buf* is not aligned, or when
@@ -591,9 +643,13 @@ class FSL2Adapter(L2AdapterInterface):
         file, propagates to the caller, so a failed read is not mistaken for
         a short one.
 
-        Returns the number of bytes actually read.
-        Runs in an executor (not on the event loop).
+        Returns the number of payload bytes read and whether the payload
+        verified against its CRC32 trailer (always True when checksums are
+        disabled; meaningless after a short read). Verifying here keeps the
+        read and the hash in one executor call. Runs in an executor (not on
+        the event loop).
         """
+        size = len(dst_buf)
         if self._odirect_usable(file_path, dst_buf):
             try:
                 fd = os.open(
@@ -606,24 +662,45 @@ class FSL2Adapter(L2AdapterInterface):
                     os.close(fd)
                     raise
                 with fdo:
-                    return _readinto_full(fdo, dst_buf)
+                    num_read = _readinto_full(fdo, dst_buf)
+                    if not self._use_crc32 or num_read != size:
+                        return num_read, True
+                    # One aligned read; a buffered-written trailer is shorter.
+                    block = mmap.mmap(-1, self._os_disk_bs)
+                    try:
+                        got = fdo.readinto(block) or 0
+                        trailer = block[: min(got, _CRC32_TRAILER.size)]
+                    finally:
+                        block.close()
+                    return num_read, _crc32_trailer_matches(dst_buf, trailer)
             except OSError as e:
                 if e.errno not in _DIRECT_IO_REFUSED_ERRNOS:
                     raise
                 self._warn_refused("read", file_path, e)
         with open(file_path, "rb") as f:
-            return _readinto_full(f, dst_buf)
+            num_read = _readinto_full(f, dst_buf)
+            if not self._use_crc32 or num_read != size:
+                return num_read, True
+            trailer = f.read(_CRC32_TRAILER.size)
+            return num_read, _crc32_trailer_matches(dst_buf, trailer)
 
     def _write_with_odirect(
-        self, file_path: Path, buf: Union[bytearray, memoryview, bytes]
-    ) -> None:
-        """Synchronous O_DIRECT write of *buf*.
+        self,
+        file_path: Path,
+        buf: Union[bytearray, memoryview, bytes],
+        trailer: bytes = b"",
+    ) -> int:
+        """Synchronous O_DIRECT write of *buf*, then *trailer* padded to a block.
 
         Falls back to a buffered write when *buf* is not aligned, or when
-        the filesystem refuses O_DIRECT. The buffered write starts over, so a
-        partial O_DIRECT write never survives. Any other error propagates.
+        the filesystem refuses O_DIRECT; that write appends *trailer*
+        unpadded. The buffered write starts over, so a partial O_DIRECT
+        write never survives. Any other error propagates.
 
         Runs in an executor (not on the event loop).
+
+        Returns:
+            The number of bytes written to the file.
         """
         if self._odirect_usable(file_path, buf):
             try:
@@ -634,43 +711,60 @@ class FSL2Adapter(L2AdapterInterface):
                 )
                 try:
                     _write_full(fd, buf)
+                    if trailer:
+                        block = mmap.mmap(-1, self._os_disk_bs)
+                        try:
+                            block[: len(trailer)] = trailer
+                            with memoryview(block) as view:
+                                _write_full(fd, view)
+                        finally:
+                            block.close()
                 finally:
                     os.close(fd)
-                return
+                return len(buf) + (self._os_disk_bs if trailer else 0)
             except OSError as e:
                 if e.errno not in _DIRECT_IO_REFUSED_ERRNOS:
                     raise
                 self._warn_refused("write", file_path, e)
         with open(file_path, "wb") as f:
             f.write(buf)
+            f.write(trailer)
+        return len(buf) + len(trailer)
 
     # ---- store ----------------------------------------------------------
 
     def _store_keys_sync(
         self,
         pairs: list[tuple[ObjectKey, "MemoryObj"]],
-    ) -> tuple[list[ObjectKey], list[int], bool]:
+    ) -> tuple[list[ObjectKey], list[int], list[ObjectKey], list[int], bool]:
         """Store a bounded batch in one executor job.
 
         Runs on the executor thread: one open/write/replace per key, with the
         same skip-existing and failure-isolation rules as the per-key path.
         The file-exists check runs before ``byte_array`` is touched, so a key
-        that is already on disk never depends on the source object.
+        that is already on disk never depends on the source object. A key
+        whose file failed verification is rewritten instead of skipped.
 
-        Returns the stored keys, their sizes, and whether any key failed.
+        Returns the stored keys and their file sizes, the rewritten keys and
+        the sizes of the files they replaced, and whether any key failed.
         """
         stored: list[ObjectKey] = []
         sizes: list[int] = []
+        replaced: list[ObjectKey] = []
+        replaced_sizes: list[int] = []
         failed = False
         for key, obj in pairs:
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
-            if os.path.exists(file_path):
+            rewrite = key in self._unverified_keys
+            if not rewrite and os.path.exists(file_path):
                 continue
             try:
                 buf = obj.byte_array
-                size = len(buf)
+                trailer = b""
+                if self._use_crc32:
+                    trailer = _CRC32_TRAILER.pack(_CRC32_MAGIC, zlib.crc32(buf))
                 if self._use_odirect:
-                    self._write_with_odirect(tmp_path, buf)
+                    size = self._write_with_odirect(tmp_path, buf, trailer)
                 else:
                     fd = os.open(
                         tmp_path,
@@ -679,9 +773,23 @@ class FSL2Adapter(L2AdapterInterface):
                     )
                     try:
                         _write_full(fd, buf)
+                        if trailer:
+                            _write_full(fd, trailer)
                     finally:
                         os.close(fd)
+                    size = len(buf) + len(trailer)
+                replaced_size = 0
+                if rewrite:
+                    try:
+                        replaced_size = os.stat(file_path).st_size
+                    except FileNotFoundError:
+                        pass
+                # Atomic: a concurrent reader keeps the inode it opened.
                 os.replace(tmp_path, file_path)
+                self._unverified_keys.discard(key)
+                if replaced_size:
+                    replaced.append(key)
+                    replaced_sizes.append(replaced_size)
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
                 try:
@@ -693,10 +801,11 @@ class FSL2Adapter(L2AdapterInterface):
                     pass
                 failed = True
                 continue
+            # File length, so delete()'s st_size-based accounting matches.
             stored.append(key)
             sizes.append(size)
             logger.debug("FSL2Adapter stored key %s (%d bytes)", file_path.name, size)
-        return stored, sizes, failed
+        return stored, sizes, replaced, replaced_sizes, failed
 
     def _store_batches(
         self,
@@ -730,11 +839,19 @@ class FSL2Adapter(L2AdapterInterface):
         bytes_written = 0
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
+        replaced_keys: list[ObjectKey] = []
+        replaced_sizes: list[int] = []
 
         try:
             for batch in self._store_batches(keys, objects):
                 try:
-                    stored, sizes, failed = await self._loop.run_in_executor(
+                    (
+                        stored,
+                        sizes,
+                        replaced,
+                        old_sizes,
+                        failed,
+                    ) = await self._loop.run_in_executor(
                         None, self._store_keys_sync, batch
                     )
                 except Exception:
@@ -743,12 +860,16 @@ class FSL2Adapter(L2AdapterInterface):
                     continue
                 stored_keys.extend(stored)
                 stored_sizes.extend(sizes)
+                replaced_keys.extend(replaced)
+                replaced_sizes.extend(old_sizes)
                 bytes_written += sum(sizes)
                 success = success and not failed
         except Exception:
             logger.exception("FSL2Adapter store task %s failed", task_id)
             success = False
 
+        if replaced_keys:
+            self._notify_keys_deleted(replaced_keys, replaced_sizes)
         if stored_keys:
             self._notify_keys_stored(stored_keys, stored_sizes)
 
@@ -775,6 +896,32 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- load -----------------------------------------------------------
 
+    async def _read_buffered(
+        self,
+        file_path: Path,
+        dst_buf: Union[bytearray, memoryview, bytes],
+    ) -> tuple[int, bytes]:
+        """Read the payload into *dst_buf* with optional read-ahead.
+
+        Returns the number of payload bytes read and, when checksums are
+        enabled, the trailer bytes that follow (empty when disabled).
+        """
+        async with aiofiles.open(file_path, "rb") as f:
+            if self._read_ahead_size is None:
+                num_read = await _async_readinto_full(f, dst_buf)
+            else:
+                if not isinstance(dst_buf, memoryview):
+                    dst_buf = memoryview(dst_buf)
+                # Trigger readahead with a small initial read
+                ra = self._read_ahead_size
+                num_read = await _async_readinto_full(f, dst_buf[:ra])
+                if num_read == ra:
+                    num_read += await _async_readinto_full(f, dst_buf[ra:])
+            trailer = b""
+            if self._use_crc32 and num_read == len(dst_buf):
+                trailer = await f.read(_CRC32_TRAILER.size)
+        return num_read, trailer
+
     async def _execute_load(
         self,
         keys: list[ObjectKey],
@@ -791,7 +938,7 @@ class FSL2Adapter(L2AdapterInterface):
 
                 # O_DIRECT path (sync, via executor)
                 if self._use_odirect:
-                    num_read = await self._loop.run_in_executor(
+                    num_read, verified = await self._loop.run_in_executor(
                         None,
                         self._read_with_odirect,
                         file_path,
@@ -804,34 +951,10 @@ class FSL2Adapter(L2AdapterInterface):
                             expected,
                             num_read or 0,
                         )
-                    else:
-                        bitmap.set(i)
-                        logger.debug(
-                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
-                            file_path.name,
-                            num_read,
-                        )
-                    continue
-
-                # Standard async path with optional
-                # read-ahead
-                expected = len(dst_buf)
-                async with aiofiles.open(file_path, "rb") as f:
-                    if self._read_ahead_size is None:
-                        num_read = await _async_readinto_full(f, dst_buf)
-                    else:
-                        if not isinstance(dst_buf, memoryview):
-                            dst_buf = memoryview(dst_buf)
-                        # Trigger readahead with a
-                        # small initial read
-                        ra = self._read_ahead_size
-                        n_head = await _async_readinto_full(f, dst_buf[:ra])
-                        if n_head == ra:
-                            n_tail = await _async_readinto_full(f, dst_buf[ra:])
-                            num_read = n_head + n_tail
-                        else:
-                            num_read = n_head
-
+                        continue
+                else:
+                    # Standard async path with optional read-ahead
+                    num_read, trailer = await self._read_buffered(file_path, dst_buf)
                     if num_read != expected:
                         logger.warning(
                             "Incomplete read for %s: expected %d, got %d",
@@ -840,13 +963,28 @@ class FSL2Adapter(L2AdapterInterface):
                             num_read,
                         )
                         continue
-
-                    bitmap.set(i)
-                    logger.debug(
-                        "FSL2Adapter loaded key %s (%d bytes)",
-                        file_path.name,
-                        num_read,
+                    verified = not self._use_crc32 or await self._loop.run_in_executor(
+                        None, _crc32_trailer_matches, dst_buf, trailer
                     )
+
+                if not verified:
+                    # Never delete here: a concurrent store may already have
+                    # replaced the file we read. The next store rewrites it.
+                    self._unverified_keys.add(key)
+                    logger.warning(
+                        "FSL2Adapter checksum mismatch for %s; serving a miss, "
+                        "the next store of this key rewrites it",
+                        file_path.name,
+                    )
+                    continue
+
+                self._unverified_keys.discard(key)
+                bitmap.set(i)
+                logger.debug(
+                    "FSL2Adapter loaded key %s (%d bytes)",
+                    file_path.name,
+                    num_read,
+                )
             except FileNotFoundError:
                 continue
             except Exception:
@@ -874,6 +1012,7 @@ class FSL2Adapter(L2AdapterInterface):
 
         async def _delete_one(key: ObjectKey) -> tuple[ObjectKey, int] | None:
             file_path = self._key_to_path(key)
+            self._unverified_keys.discard(key)
             async with sem:
                 try:
                     size = (await aiofiles.os.stat(file_path)).st_size
