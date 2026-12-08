@@ -220,8 +220,10 @@ _EXCLUDED_FUNCS: set[str] = {
     "execute_direct_copy_transfer",
     "batch_memcpy_supported",
     "direct_copy_format_supported",
-    # This native entry point releases the GIL around a call into PyTorch C++.
+    # These optional entry points release the GIL around PyTorch C++ calls.
     "preopen_ipc_mapping",
+    "exchange_cuda_device",
+    "maybe_exchange_cuda_device",
 }
 
 # CUDA-only plan descriptors intentionally remain native-only. Descriptor
