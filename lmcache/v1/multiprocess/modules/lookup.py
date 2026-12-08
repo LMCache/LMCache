@@ -91,11 +91,6 @@ def _key_unfull_chunk_hashes(
     hash of the ``num_full_chunks`` full chunks before it, which are hashed
     once for all boundaries.
 
-    Hashed from the key rather than from the request's session: the session
-    holds the tokens of whichever message of the request was handled last,
-    and a store or retrieve of the request's earlier, shorter prompt can be
-    handled between a lookup and its status query or free.
-
     Args:
         hasher: The server's token hasher.
         key: Key carrying ``token_bytes`` up to every boundary.
