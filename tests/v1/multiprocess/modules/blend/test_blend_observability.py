@@ -458,6 +458,44 @@ class TestLookupOnlyRequestEnds:
         assert submit.args[3] is PrefetchPriority.HIGH
         assert job.non_prefix == [first, later]
 
+    def test_coordinator_candidates_off_the_shift_grid_are_dropped(self):
+        """Coordinator matches skip the local matcher, so the lookup applies
+        the shift grid to them: an odd shift on a grid of 2 is not fetched."""
+        rid = "req-grid"
+
+        def match(cur_st, old_st, chunk_hash):
+            return CBMatchResult(
+                old_st=old_st,
+                old_ed=old_st + _CHUNK,
+                cur_st=cur_st,
+                cur_ed=cur_st + _CHUNK,
+                hash=chunk_hash,
+            )
+
+        on_grid = match(2 * _CHUNK, 0, b"on")
+        off_grid = match(3 * _CHUNK + 1, 0, b"off")
+        job = _CBUnifiedJob(
+            matches=[],
+            num_tokens=5 * _CHUNK,
+            prefix_chunks=1,
+            prefix_handle=MagicMock(),
+        )
+        eng = self._engine_with_finished_job(rid, job)
+        eng._coordinator = MagicMock()
+        eng._poll_coordinator_match.return_value = [on_grid, off_grid]
+        eng._cb_shift_align.return_value = 2
+        eng._non_overlapping_after_prefix = BlendModule._non_overlapping_after_prefix
+        eng._sparse_prefetch_submit.return_value = (
+            MagicMock(total_requested_keys=0),
+            {},
+            {},
+        )
+        eng._ctx.storage_manager.query_prefetch_status.return_value = None
+
+        _bind(eng, "cb_unified_lookup")(self._key(rid, 5), 2)
+
+        assert eng._sparse_prefetch_submit.call_args.args[2] == [on_grid]
+
     def test_prefix_held_bytes_sums_the_locked_prefix_cells(self):
         """Rows are group-major / rank-minor; each counts at its group's size."""
         layouts = {

@@ -1159,3 +1159,59 @@ def test_shift_align_is_the_lcm_of_the_ratios():
         )
     }
     assert eng._cb_shift_align(SimpleNamespace(model_name="m", world_size=1)) == 12
+
+
+def test_plan_rotates_a_viewed_uint8_row_and_copies_its_side_plane():
+    """One engine group, window (224, 64) on a bf16 view: the 584-byte main KV
+    row is rotated with its offset in bytes; the 132-byte indexer row is too
+    narrow for the window, so it is staged and scattered without rope."""
+    # Third Party
+    import torch
+
+    eng, gpu_context, _, _ = _build_plan_engine_and_context(num_groups=2)
+    rows = (584, 132)
+    kgm = gpu_context.kv_layer_groups_manager
+    kgm.kernel_groups = [
+        SimpleNamespace(
+            tokens_per_block=4,
+            slots_per_block=4,
+            engine_group_idx=0,
+            engine_kv_format=fmt,
+            shape_desc=SimpleNamespace(nb=100),
+        )
+        for fmt in (
+            lmcache_native.EngineKVFormat.NL_X_NB_BS_HS,
+            lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS,
+        )
+    ]
+    bufs = {
+        (s, g): torch.zeros(1, 2, 4, rows[g], dtype=torch.uint8)
+        for s in range(2)
+        for g in range(2)
+    }
+    gpu_context.get_temp_kernel_group_buffer.side_effect = lambda s, g: bufs[(s, g)]
+    gpu_context.get_engine_kv_format.side_effect = lambda g: kgm.kernel_groups[
+        g
+    ].engine_kv_format
+    obj = [torch.zeros(2 * 4 * sum(rows), dtype=torch.uint8) for _ in range(2)]
+    gpu_context.get_temp_object_group_buffer.side_effect = lambda s, og: obj[s]
+    rope_state = _CBRopeState(
+        head_size=584,
+        is_neox_style=False,
+        cos_sin_caches=[torch.zeros(64, 64, dtype=torch.bfloat16)],
+        group_to_cache=[0],
+        group_rot=[(224, 64, 15)],
+    )
+
+    # Capture the spec arguments: the native spec hides most fields.
+    with patch.object(
+        retrieve_mod.device_ops, "CBGroupSpec", lambda **kw: SimpleNamespace(**kw)
+    ):
+        plan = eng._resolve_cb_plan_invariants(gpu_context, rope_state, 2)
+
+    assert plan is not None
+    main, side = plan[0]
+    assert main.rot_dim == 64
+    assert main.rope_base_offset == 224 * 2  # bf16 elements -> bytes
+    assert main.key_scalar_type == 15
+    assert side.cos_sin_cache == 0

@@ -1115,3 +1115,16 @@ def test_blend_namespace_ignores_the_stored_layout_tag():
     assert BlendNamespace.from_object_key(
         _layout_key(1, 0)
     ) == BlendNamespace.from_object_key(_grouped_key(1, 0))
+
+
+def test_a_chunk_stored_only_under_a_tagged_key_is_blend_matched():
+    """Every key of the chunk carries the layout tag; a requester's namespace
+    has no tag, yet the chunk is found."""
+    directory = KeyDirectory()
+    directory.enable_blend_lookup(chunk_size=2, probe_stride=1)
+    directory.consume(
+        _batch(seq=1, keys=[_layout_key(1, 0)], token_ids=[7, 8], token_offset=64)
+    )
+
+    (match,) = directory.blend_match(np.asarray([7, 8], dtype=np.uint64), NS)
+    assert match.old_st == 64

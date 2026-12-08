@@ -2863,13 +2863,13 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
         shm_unlink(shm_name)
 
 
-def test_engine_driven_registration_tags_changed_blocked_scale_rows(
+def test_engine_driven_registration_uses_the_workers_layout_tag(
     stub_lmcache_native: Any,
     server_module_factory: ServerModuleFactory,
 ) -> None:
-    """Worker-side single-plane uint8 584-byte rows are stored in the new
-    blocked-scale layout, so their object group gets the layout tag; a float
-    group does not."""
+    """The server takes each group's layout tag from the worker, which knows the
+    format it detected; a group without one (an older worker) stays untagged,
+    since that worker still stores the old layout."""
     # First Party
     from lmcache.v1.common.custom_types import (
         GroupLayout,
@@ -2878,7 +2878,7 @@ def test_engine_driven_registration_tags_changed_blocked_scale_rows(
     from lmcache.v1.common.kv_format.types import BLOCKED_SCALE_LAYOUT_TAG
 
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    common = dict(num_layers=1, tokens_per_block=4, num_physical_slots=16)
+    common = dict(num_layers=1, tokens_per_block=4, num_physical_slots=16, kv_size=1)
     module.register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=1,
@@ -2886,16 +2886,19 @@ def test_engine_driven_registration_tags_changed_blocked_scale_rows(
             world_size=1,
             block_size=4,
             num_layers=2,
-            hidden_dim_size=16,
-            dtype_str="float32",
-            use_mla=False,
+            hidden_dim_size=584,
+            dtype_str="uint8",
+            use_mla=True,
             chunk_size=16,
             num_physical_slots=16,
             group_layouts=[
                 GroupLayout(
-                    hidden_dim_size=584, dtype_str="uint8", kv_size=1, **common
+                    hidden_dim_size=584,
+                    dtype_str="uint8",
+                    stored_layout=BLOCKED_SCALE_LAYOUT_TAG,
+                    **common,
                 ),
-                GroupLayout(hidden_dim_size=16, dtype_str="float32", **common),
+                GroupLayout(hidden_dim_size=584, dtype_str="uint8", **common),
             ],
         )
     )

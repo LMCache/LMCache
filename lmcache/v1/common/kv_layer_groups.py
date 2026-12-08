@@ -309,6 +309,34 @@ class ObjectGroupInfo:
     pages; such groups keep their window even under ``full_sw_kv``."""
 
 
+def stored_layout_tag_for(
+    fmt: "lmcache_native.EngineKVFormat | None", row_bytes: int
+) -> str:
+    """The ``STORED_LAYOUT_TAG`` value for pages of one format and row width.
+
+    Args:
+        fmt: The pages' Engine KV format.
+        row_bytes: Bytes of one token's row.
+
+    Returns:
+        The tag for blocked-scale rows whose layout changed, else ``""``.
+    """
+    # Lazy: the specs package resolves ``lmcache.device_ops`` on import.
+    # First Party
+    from lmcache.v1.common.kv_format.specs.registry import get_spec_class
+    from lmcache.v1.common.kv_format.types import blocked_scale_layout_tag
+
+    if fmt is None or not get_spec_class(fmt).requires_blocked_scale_repacking:
+        return ""
+    return blocked_scale_layout_tag(row_bytes)
+
+
+def kernel_group_layout_tag(group: KernelGroupInfo) -> str:
+    """``stored_layout_tag_for`` one kernel group."""
+    sd = group.shape_desc
+    return stored_layout_tag_for(group.engine_kv_format, sd.hs * sd.element_size)
+
+
 class KVLayerGroupsManager:
     """Partition a model's KV layers into transfer-kernel dispatch units.
 
@@ -527,25 +555,19 @@ class KVLayerGroupsManager:
             blocked-scale page whose row layout changed (see
             ``blocked_scale_layout_tag``); ``()`` when no group is tagged.
         """
-        # Lazy: the specs package resolves ``lmcache.device_ops`` on import.
-        # First Party
-        from lmcache.v1.common.kv_format.specs.registry import get_spec_class
-        from lmcache.v1.common.kv_format.types import blocked_scale_layout_tag
-
-        def tag(group: KernelGroupInfo) -> str:
-            fmt = group.engine_kv_format
-            if fmt is None or not get_spec_class(fmt).requires_blocked_scale_repacking:
-                return ""
-            sd = group.shape_desc
-            return blocked_scale_layout_tag(sd.hs * sd.element_size)
-
-        tags = tuple(
-            max(
-                (tag(self.kernel_groups[i]) for i in g.kernel_group_indices), default=""
-            )
-            for g in self.object_groups
-        )
-        return tags if any(tags) else ()
+        tags = []
+        for group in self.object_groups:
+            found = {
+                kernel_group_layout_tag(self.kernel_groups[i])
+                for i in group.kernel_group_indices
+            } - {""}
+            if len(found) > 1:
+                raise ValueError(
+                    f"object group {group.kernel_group_indices} mixes stored layouts "
+                    f"{sorted(found)}"
+                )
+            tags.append(found.pop() if found else "")
+        return tuple(tags) if any(tags) else ()
 
     @property
     @lmcache_deprecate("`num_groups` is an outdated alias for `num_kernel_groups`")

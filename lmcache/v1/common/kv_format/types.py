@@ -71,7 +71,9 @@ def blocked_scale_geometry(row_bytes: int) -> tuple[int, int]:
 #: engine block order (68 B MXFP4 indexer, 584 B DeepSeek-V4 main KV). The
 #: 132 B indexer row was always blocked-scale and stays untagged.
 BLOCKED_SCALE_LAYOUT_TAG = "blocked_scale_v1"
-_RELAID_BLOCKED_SCALE_ROWS = frozenset({68, 584})
+RELAID_BLOCKED_SCALE_ROWS = frozenset({68, 584})
+#: Every vLLM row width paged as values then scales.
+VLLM_BLOCKED_SCALE_ROWS = frozenset({132}) | RELAID_BLOCKED_SCALE_ROWS
 
 
 def blocked_scale_layout_tag(row_bytes: int) -> str:
@@ -84,4 +86,4 @@ def blocked_scale_layout_tag(row_bytes: int) -> str:
         ``BLOCKED_SCALE_LAYOUT_TAG`` for rows whose stored layout changed, else
         ``""``.
     """
-    return BLOCKED_SCALE_LAYOUT_TAG if row_bytes in _RELAID_BLOCKED_SCALE_ROWS else ""
+    return BLOCKED_SCALE_LAYOUT_TAG if row_bytes in RELAID_BLOCKED_SCALE_ROWS else ""

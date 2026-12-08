@@ -20,7 +20,6 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
 )
-from lmcache.v1.common.kv_format.types import blocked_scale_layout_tag
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
     ThreadLevel,
@@ -476,12 +475,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 group_layouts.append(
                     MemoryLayoutDesc(shapes=[g_shape], dtypes=[g_dtype])
                 )
-        # Worker-side single-plane uint8 rows of these widths are blocked-scale.
-        layout_tags = tuple(
-            blocked_scale_layout_tag(int(gl.shapes[0][-1]))
-            if gl.dtypes[0] == torch.uint8 and len(gl.shapes[0]) == 3
-            else ""
-            for gl in (group_layouts or [layout_desc])
+        # The worker reports how it stores each group; older workers send "".
+        layout_tags = tuple(gl.stored_layout for gl in payload.group_layouts) or (
+            payload.stored_layout,
         )
         shard_replication_desc = ShardReplicationDesc(
             group_layout_tags=layout_tags if any(layout_tags) else ()

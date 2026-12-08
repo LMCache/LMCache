@@ -331,6 +331,8 @@ class GroupLayout(msgspec.Struct):
             (Mamba/GDN/linear attention) rather than per-token attention KV.
         num_physical_slots: Physical slots stored per chunk, after windowing
             and slot compression.
+        stored_layout: The group's ``STORED_LAYOUT_TAG`` value, as the worker
+            stores it; ``""`` (also from older workers) for none.
     """
 
     num_layers: int
@@ -342,6 +344,7 @@ class GroupLayout(msgspec.Struct):
     kv_size: int = 0
     window_chunks: int = 0
     recurrent: bool = False
+    stored_layout: str = ""
 
 
 class RegisterEngineDrivenContextPayload(msgspec.Struct):
@@ -364,6 +367,8 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
+        stored_layout: The sole group's ``STORED_LAYOUT_TAG`` value when
+            ``group_layouts`` is empty; ``""`` for none.
     """
 
     instance_id: int
@@ -378,6 +383,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    stored_layout: str = ""
 
 
 @dataclass
