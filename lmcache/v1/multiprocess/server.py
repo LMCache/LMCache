@@ -169,7 +169,7 @@ class MPCacheServer:
         """Used by ``/cache/clear``; delegates to :class:`ManagementModule`."""
         for module in self._modules:
             if isinstance(module, ManagementModule):
-                module.clear(force=force)
+                module.clear_cache(force=force)
                 return
         raise RuntimeError("MPCacheServer.clear: no ManagementModule registered")
 

@@ -36,7 +36,6 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     KVLayerGroupInfo,
@@ -51,6 +50,7 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
     build_grpc_request_server,
 )
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.worker import lookup_service_pb2 as lookup_pb
 
 
 def _make_shape_desc(
@@ -798,13 +798,17 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
 
     class Lookup:
         @request_handler()
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
+        def lookup(self, _request: lookup_pb.LookupRequest) -> lookup_pb.LookupResponse:
             pass
+            return lookup_pb.LookupResponse()
 
         @request_handler()
-        def query_prefetch_status(self, request_id: str) -> int | None:
+        def query_prefetch_status(
+            self, request: lookup_pb.QueryPrefetchStatusRequest
+        ) -> lookup_pb.QueryPrefetchStatusResponse:
+            request_id = request.request_id
             assert request_id == key.request_id
-            return next(polls)
+            return lookup_pb.QueryPrefetchStatusResponse(chunk_count=next(polls))
 
     config = MPServerConfig(host="127.0.0.1", port=0, grpc_server_mode="sync")
     server = build_grpc_request_server([cast(EngineModule, Lookup())], config)

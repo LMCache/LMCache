@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Handler binding shared by the sync and aio gRPC request servers."""
+"""Bind generated gRPC service methods to engine-module handlers."""
 
 # Standard
 from collections.abc import Sequence
@@ -14,10 +14,6 @@ from lmcache.v1.multiprocess.request_handler import (
     BoundRequestHandler,
     HandlerType,
     iter_request_handlers,
-)
-from lmcache.v1.multiprocess.transport.grpc_impl.method_adapters import (
-    METHOD_ADAPTERS,
-    MethodAdapter,
 )
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding, client_method_name
 from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY
@@ -39,7 +35,6 @@ class GrpcRequestHandler:
     handler: Callable[..., Any] | None
     handler_type: HandlerType
     requires_client_affinity: bool
-    adapter: MethodAdapter
 
 
 def bind_module_handlers(
@@ -76,9 +71,6 @@ def build_service_handlers(
 
     Returns:
         The handler for every method, keyed by the method's full name.
-
-    Raises:
-        KeyError: If a generated method has no protobuf adapter.
     """
     service_handlers: dict[str, GrpcRequestHandler] = {}
     for method in binding.descriptor.methods:
@@ -97,7 +89,6 @@ def build_service_handlers(
                 if bound_handler is not None
                 else False
             ),
-            adapter=METHOD_ADAPTERS[operation],
         )
     return service_handlers
 

@@ -384,7 +384,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         try:
             # Only methods with a handler get a submitter.
             handler = cast(Callable[..., Any], registered.handler)
-            result = handler(*registered.adapter.decode_request(request))
+            result = handler(request)
             if method.server_streaming:
                 if not isinstance(result, MessagingStream):
                     raise TypeError(
@@ -395,7 +395,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
             if isinstance(result, MessagingStream):
                 result.close()
                 raise TypeError(f"{registered.operation} returned a stream")
-            response = registered.adapter.encode_response(result).SerializeToString()
+            response = result.SerializeToString()
         except NotImplementedError as exc:
             front.fail(call_id, _UNIMPLEMENTED, str(exc))
             return
@@ -450,7 +450,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         front = self._front
         try:
             for response in stream:
-                data = registered.adapter.encode_response(response).SerializeToString()
+                data = response.SerializeToString()
                 if not front.stream_send(call_id, data):
                     break
             else:

@@ -159,7 +159,7 @@ def test_store_owner_callback_round_trip(
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
     try:
-        _, succeeded = module.store(
+        _, succeeded, _mask = module.store_with_chunk_mask(
             cast(
                 Any,
                 SimpleNamespace(

@@ -33,6 +33,7 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
     make_request_client,
     make_scheduler_adapter,
 )
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 CHUNK_SIZE = 16
 
@@ -310,7 +311,7 @@ def test_all_covered_lookup_touches_and_submits_no_prefetch():
 
     ctx = _lookup_ctx(4)
     module = LookupModule(ctx)
-    module.lookup(_make_key(4, start_chunks=4), 1)
+    in_process_client(module).lookup(_make_key(4, start_chunks=4), 1).result()
 
     ctx.storage_manager.touch_cached_keys.assert_called_once()
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
@@ -331,11 +332,13 @@ def test_server_honors_the_lookup_key_start():
     from lmcache.v1.multiprocess.modules.lookup import LookupModule
 
     covered_ctx = _lookup_ctx(4)
-    LookupModule(covered_ctx).lookup(_make_key(4, start_chunks=2), 1)
+    in_process_client(LookupModule(covered_ctx)).lookup(
+        _make_key(4, start_chunks=2), 1
+    ).result()
     covered_ctx.storage_manager.touch_cached_keys.assert_called_once()
 
     plain_ctx = _lookup_ctx(4)
-    LookupModule(plain_ctx).lookup(_make_key(4), 1)
+    in_process_client(LookupModule(plain_ctx)).lookup(_make_key(4), 1).result()
     plain_ctx.storage_manager.touch_cached_keys.assert_not_called()
 
 
@@ -357,7 +360,7 @@ def test_end_session_refreshes_both_tiers():
     session.get_hashes.return_value = [1, 2, 3, 4]
     ctx.session_manager.remove.return_value = session
 
-    LookupModule(ctx).end_session("r")
+    in_process_client(LookupModule(ctx)).end_session("r").result()
 
     ctx.storage_manager.touch_cached_keys.assert_called_once()
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]

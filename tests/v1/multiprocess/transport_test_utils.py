@@ -2,18 +2,24 @@
 """Shared helpers for request-transport integration tests."""
 
 # Standard
+from concurrent.futures import Future
 from typing import Any, Literal
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import importlib.util
 
 # Third Party
+from google.protobuf.message import Message
 import pytest
 
 # First Party
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.grpc.descriptors import client_method_name
 
 RequestTransport = Literal["grpc"]
 REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
@@ -105,3 +111,37 @@ def create_cache_key(index: int, model: str = "testmodel") -> IPCCacheServerKey:
         end=chunk_size,
         request_id=f"test_request_{index}",
     )
+
+
+def in_process_client(module: object) -> GrpcMultiprocessClient:
+    """Run client request building and reply decoding against a local handler."""
+    with patch("grpc.insecure_channel", return_value=_handler_channel(module)):
+        return GrpcMultiprocessClient("grpc://127.0.0.1:1")
+
+
+def in_process_peer(module: object) -> P2PClient:
+    """Run the peer client against a local handler."""
+    with (
+        patch("grpc.insecure_channel", return_value=_handler_channel(module)),
+        patch(
+            "lmcache.v1.distributed.p2p.load_request_client_api_key", return_value=None
+        ),
+    ):
+        return P2PClient("grpc://127.0.0.1:1")
+
+
+def _handler_channel(module: object) -> Mock:
+    def unary_unary(path: str, **_kwargs: Any) -> Mock:
+        operation = client_method_name(path.rsplit("/", 1)[1])
+
+        def invoke(request: Message, **_kwargs: Any) -> Future[Message]:
+            result: Future[Message] = Future()
+            try:
+                result.set_result(getattr(module, operation)(request))
+            except Exception as exc:
+                result.set_exception(exc)
+            return result
+
+        return Mock(future=invoke)
+
+    return Mock(unary_unary=unary_unary)

@@ -26,6 +26,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 CHUNK_SIZE = 256
 
@@ -158,11 +159,11 @@ def _end_metadata(
     ctx.storage_manager.query_prefetch_status.return_value = _result(l1_rows, l2_rows)
 
     module = LookupModule(ctx)
-    module.lookup(
+    in_process_client(module).lookup(
         _lookup_key(world_size, start_chunks, prompt_tokens, engine_hit_tokens),
         tp_size=1,
-    )
-    module.query_prefetch_status("req-1")
+    ).result()
+    in_process_client(module).query_prefetch_status("req-1").result()
 
     for call in ctx.event_bus.publish.call_args_list:
         event = call.args[0]

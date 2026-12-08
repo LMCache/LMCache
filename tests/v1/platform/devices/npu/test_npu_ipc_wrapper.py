@@ -18,10 +18,6 @@ from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.npu import NpuDeviceSpec
 from lmcache.v1.platform.devices.npu.ipc_wrapper import NpuIPCWrapper, PlaneRecord
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
-from lmcache.v1.transport.grpc.values import (
-    device_ipc_from_proto,
-    device_ipc_to_proto,
-)
 
 requires_npu = pytest.mark.skipif(
     not (hasattr(torch, "npu") and torch.npu.is_available()),
@@ -226,8 +222,8 @@ def _spawn_worker(encoded: list[bytes], result_queue: mp.Queue) -> None:
         checksums = []
         forms = []
         for payload in encoded:
-            wrapper = device_ipc_from_proto(
-                common_pb2.DeviceIpcWrapper.FromString(payload)
+            wrapper = DeviceIPCWrapper.Deserialize(
+                common_pb2.DeviceIpcWrapper.FromString(payload).descriptor_payload
             )
             value = wrapper.to_tensor()
             forms.append(isinstance(value, torch.Tensor))
@@ -260,7 +256,9 @@ def test_multiprocess_roundtrip_preserves_registration_form() -> None:
 
     encoded = []
     for wrapper in wrappers:
-        message = device_ipc_to_proto(wrapper)
+        message = common_pb2.DeviceIpcWrapper(
+            descriptor_payload=DeviceIPCWrapper.Serialize(wrapper)
+        )
         encoded.append(message.SerializeToString())
     result_queue = ctx.Queue()
     process = ctx.Process(target=_spawn_worker, args=(encoded, result_queue))

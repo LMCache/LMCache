@@ -85,8 +85,8 @@ endpoint parsing, the client-ID metadata key and the protobuf schemas from
 ``lmcache/v1/transport/grpc/protos`` define service methods, message fields
 and streaming directions. Package builds generate their Python bindings
 under ``lmcache/v1/transport/grpc/_proto_gen``. The named methods on
-``GrpcMultiprocessClient`` call the generated stubs, and server adapters
-convert messages for engine-module handlers.
+``GrpcMultiprocessClient`` call the generated stubs. Engine-module handlers
+receive and return the generated protobuf messages.
 
 After changing a schema, regenerate and validate all bindings with:
 

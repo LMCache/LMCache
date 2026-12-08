@@ -1,11 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Transport-neutral request handler metadata and discovery."""
+"""Registration and scheduling metadata for MP gRPC handlers."""
 
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any, Callable, TypeVar
 import inspect
+
+# Third Party
+import msgspec
+
+# First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+
+
+def cache_key_from_proto(value: common_pb.IpcCacheServerKey) -> IPCCacheServerKey:
+    """Convert the cache key from protobuf."""
+    return IPCCacheServerKey(
+        model_name=value.model_name,
+        world_size=value.world_size,
+        worker_id=value.worker_id if value.HasField("worker_id") else None,
+        token_bytes=value.token_bytes,
+        start=value.start,
+        end=value.end,
+        request_id=value.request_id,
+        cache_salt=value.cache_salt,
+        request_configs=(
+            msgspec.msgpack.decode(value.encoded_request_configs, type=dict)
+            if value.encoded_request_configs
+            else {}
+        )
+        if value.HasField("encoded_request_configs")
+        else None,
+        chunk_hashes=value.chunk_hashes,
+    )
+
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -44,7 +74,10 @@ def request_handler(
     operation: str | None = None,
     requires_client_affinity: bool = False,
 ) -> Callable[[F], F]:
-    """Attach scheduling metadata; operation defaults to the method name."""
+    """Schedule a handler for one protobuf request and its response or stream.
+
+    The operation defaults to the Python method name.
+    """
     if requires_client_affinity and handler_type is not HandlerType.BLOCKING:
         raise ValueError("Client affinity requires HandlerType.BLOCKING")
 

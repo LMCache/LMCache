@@ -11,6 +11,7 @@ import pytest
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.server import MPCacheServer
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 
 def _storage_manager_config() -> MagicMock:
@@ -43,7 +44,7 @@ def test_management_get_chunk_size_always_returns_server_minimum() -> None:
     ):
         module = ManagementModule(_context(chunk_size=256))
 
-        assert module.get_chunk_size() == 256
+        assert in_process_client(module).get_chunk_size().result() == 256
 
 
 def test_global_chunk_size_mode_rejects_model_specific_size() -> None:

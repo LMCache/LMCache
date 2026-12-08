@@ -15,11 +15,16 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    management_service_pb2 as management_pb,
+)
 
 
 class FailingModule:
     @request_handler(HandlerType.BLOCKING)
-    def clear(self, force: bool = False) -> None:
+    def clear(
+        self, _request: management_pb.ClearRequest
+    ) -> management_pb.ClearResponse:
         raise RuntimeError("handler failed on purpose")
 
 

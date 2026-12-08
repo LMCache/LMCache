@@ -27,7 +27,13 @@ from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
 from lmcache.v1.transport.grpc._proto_gen.worker import (
     lmcache_driven_service_pb2 as transfer_pb2,
 )
-from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    management_service_pb2 as management_pb,
+)
+from tests.v1.multiprocess.transport_test_utils import (
+    in_process_client,
+    requires_pygrpc_native,
+)
 
 PROFILE = KVEventProfile("engine:sha256:bytes:v1", 16)
 GROUP = EngineGroupInfo(0, (0,), tokens_per_block=16)
@@ -37,7 +43,9 @@ class RejectingModule:
     """Exercise typed rejection on a serialized operation other than registration."""
 
     @request_handler(HandlerType.SERIALIZED)
-    def clear(self, force: bool = False) -> None:
+    def clear(
+        self, _request: management_pb.ClearRequest
+    ) -> management_pb.ClearResponse:
         """Refuse the request without changing any state."""
         raise InvalidRequestError("clear rejected without changing state")
 
@@ -109,11 +117,11 @@ def test_profile_conflict_does_not_mutate_registration(
     profile: KVEventProfile | None,
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload())
+    module.register_paged_cache(*_payload())
     before = module.context_entries_snapshot()[1].last_seen
     layout = module.context.layout_desc_registry.find("model", 2)
     with pytest.raises(ValueError, match="conflicts with registration"):
-        module.register_kv_cache(*_payload(instance, profile))
+        module.register_paged_cache(*_payload(instance, profile))
     assert module.context_entries_snapshot()[1].last_seen == before
     assert len(created) == module.tracked_instance_count() == 1
     assert module.context.layout_desc_registry.find("model", 2) is layout
@@ -139,7 +147,7 @@ def test_unsupported_groups_fail_before_opening_device_context(
     payload = list(_payload())
     payload[6] = groups
     with pytest.raises(ValueError, match="full-attention engine group"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
     assert created == [] and module.tracked_instance_count() == 0
 
 
@@ -147,18 +155,18 @@ def test_profile_lifetime_and_identical_reregistration(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload())
-    module.register_kv_cache(*_payload())
-    module.register_kv_cache(*_payload(2))
+    module.register_paged_cache(*_payload())
+    module.register_paged_cache(*_payload())
+    module.register_paged_cache(*_payload(2))
     assert len(created) == 2
     assert all(
         e.event_profile == PROFILE for e in module.context_entries_snapshot().values()
     )
-    module.unregister_kv_cache(1)
+    in_process_client(module).unregister_kv_cache(1).result()
     with pytest.raises(ValueError, match="conflicts"):
-        module.register_kv_cache(*_payload(3, None))
-    module.unregister_kv_cache(2)
-    module.register_kv_cache(*_payload(3, None))
+        module.register_paged_cache(*_payload(3, None))
+    in_process_client(module).unregister_kv_cache(2).result()
+    module.register_paged_cache(*_payload(3, None))
     assert module.context_entries_snapshot()[3].event_profile is None
 
 
@@ -171,7 +179,7 @@ def test_reregistration_rejects_changed_shard_geometry(
     module, created = registration
     payload = list(_payload(profile=None))
     payload[6] = [msgspec.structs.replace(GROUP, tp_replicas=2)]
-    module.register_kv_cache(*payload)
+    module.register_paged_cache(*payload)
     entry = module.context_entries_snapshot()[1]
     before = entry.last_seen
     layout = module.context.layout_desc_registry.find("model", 2)
@@ -180,7 +188,7 @@ def test_reregistration_rejects_changed_shard_geometry(
         msgspec.structs.replace(GROUP, tp_replicas=replicas, dcp_shards=shards)
     ]
     with pytest.raises(InvalidRequestError, match="different shard geometry"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
 
     assert module.context_entries_snapshot()[1] is entry
     assert entry.last_seen == before
@@ -195,9 +203,9 @@ def test_reregistration_accepts_equivalent_default_shard_geometry(
     module, created = registration
     payload = list(_payload(profile=None))
     payload[6] = []
-    module.register_kv_cache(*payload)
+    module.register_paged_cache(*payload)
     payload[6] = [GROUP]
-    module.register_kv_cache(*payload)
+    module.register_paged_cache(*payload)
     assert len(created) == 1
 
 
@@ -211,7 +219,7 @@ def test_profile_rejects_incompatible_chunk_geometry(
     payload = list(_payload(profile=KVEventProfile("geometry", block)))
     payload[3] = world
     with pytest.raises(ValueError, match="positive world size.*divides"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
     assert created == [] and module.tracked_instance_count() == 0
 
 
@@ -219,9 +227,9 @@ def test_profile_cannot_upgrade_an_active_unprofiled_registration(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload(profile=None))
+    module.register_paged_cache(*_payload(profile=None))
     with pytest.raises(ValueError, match="conflicts"):
-        module.register_kv_cache(*_payload(2))
+        module.register_paged_cache(*_payload(2))
     assert len(created) == 1
 
 
@@ -229,11 +237,11 @@ def test_profile_cannot_change_instance_namespace(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload())
+    module.register_paged_cache(*_payload())
     payload = list(_payload())
     payload[2] = "other-model"
     with pytest.raises(ValueError, match="instance context mismatch"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
     assert len(created) == 1
 
 

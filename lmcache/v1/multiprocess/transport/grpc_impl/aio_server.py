@@ -154,10 +154,9 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             raise RuntimeError("gRPC context abort unexpectedly returned")
         loop = asyncio.get_running_loop()
         try:
-            payloads = registered.adapter.decode_request(request)
             if registered.handler_type is HandlerType.SERIALIZED:
                 result = await loop.run_in_executor(
-                    self._serialized_pool, handler, *payloads
+                    self._serialized_pool, handler, request
                 )
             elif registered.handler_type is not HandlerType.BLOCKING:
                 raise NotImplementedError(
@@ -167,23 +166,19 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                 # Only the loop thread submits, so this needs no submit lock.
                 future = self._affinity_pool.submit(
                     handler,
-                    *payloads,
+                    request,
                     affinity_key=client_affinity_key(context),
                 )
                 result = await asyncio.wrap_future(future)
             else:
-                result = await loop.run_in_executor(
-                    self._normal_pool, handler, *payloads
-                )
+                result = await loop.run_in_executor(self._normal_pool, handler, request)
         except InvalidRequestError as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise RuntimeError("gRPC context abort unexpectedly returned") from exc
         except NotImplementedError as exc:
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(exc))
             raise RuntimeError("gRPC context abort unexpectedly returned") from exc
-        if isinstance(result, MessagingStream):
-            return result
-        return registered.adapter.encode_response(result)
+        return result
 
     async def forward(
         self,
@@ -223,7 +218,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                         response = next(stream)
                     except StopIteration:
                         break
-                    put(registered.adapter.encode_response(response))
+                    put(response)
             except Exception as exc:
                 put(exc)
             finally:

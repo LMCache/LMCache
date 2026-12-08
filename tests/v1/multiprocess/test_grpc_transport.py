@@ -17,6 +17,7 @@ import time
 
 # Third Party
 import grpc
+import msgspec
 import pytest
 
 # First Party
@@ -34,7 +35,6 @@ from lmcache.v1.common.custom_types import (
     CBUnifiedLookupResult,
     IPCCacheServerKey,
     KVEventBatch,
-    KVEventRecord,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
@@ -56,13 +56,13 @@ from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.plugin_modules.qstore import QStoreModule
 from lmcache.v1.multiprocess.request_handler import (
     HandlerType,
+    cache_key_from_proto,
     iter_request_handlers,
     request_handler,
 )
 from lmcache.v1.multiprocess.transport.grpc_impl import (
     server_builder as grpc_server_builder,
 )
-from lmcache.v1.multiprocess.transport.grpc_impl.method_adapters import METHOD_ADAPTERS
 from lmcache.v1.multiprocess.transport.grpc_impl.server import (
     GrpcMultiprocessServer,
 )
@@ -74,8 +74,23 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
 from lmcache.v1.transport.grpc._proto_gen import peer as peer_services
 from lmcache.v1.transport.grpc._proto_gen import worker as worker_services
+from lmcache.v1.transport.grpc._proto_gen.worker import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.worker import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.worker import (
+    management_service_pb2 as management_pb,
+)
 from lmcache.v1.transport.grpc.descriptors import (
     client_method_name,
     get_service_bindings,
@@ -144,115 +159,129 @@ def grpc_client(
 
     class FakeModules:
         @request_handler(HandlerType.BLOCKING)
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
-            calls.lookup = (key, tp_size)
+        def lookup(self, request: lookup_pb.LookupRequest) -> lookup_pb.LookupResponse:
+            calls.lookup = (cache_key_from_proto(request.key), request.tp_size)
+            return lookup_pb.LookupResponse()
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
         def store(
-            self,
-            key: IPCCacheServerKey,
-            instance_id: int,
-            block_ids: list[list[int]],
-            event_ipc_handle: bytes,
-        ) -> tuple[bytes, bool]:
-            assert instance_id == 7
-            assert block_ids == [[1, 2], [3]]
-            assert event_ipc_handle == b"input-event"
-            return b"output-event", key.model_name == "model"
-
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
-        def prepare_store(
-            self,
-            key: IPCCacheServerKey,
-            instance_id: int,
-            skipped_chunks: tuple[tuple[int, ...], ...] = (),
-        ) -> PrepareStoreResponse:
-            assert key.request_configs == {"blend": True}
-            assert instance_id == 7
-            return PrepareStoreResponse(
-                context={
-                    "slots": [{"offset": 8}],
-                    "chunk_indices": [2],
-                    "skipped": [list(g) for g in skipped_chunks],
-                }
+            self, request: lmcache_driven_pb.StoreRequest
+        ) -> lmcache_driven_pb.StoreResponse:
+            assert request.instance_id == 7
+            assert [list(group.block_ids) for group in request.gpu_block_ids] == [
+                [1, 2],
+                [3],
+            ]
+            assert request.event_ipc_handle == b"input-event"
+            return lmcache_driven_pb.StoreResponse(
+                result=common_pb.EventIpcHandleResult(
+                    event_ipc_handle=b"output-event",
+                    success=request.key.model_name == "model",
+                )
             )
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
+        def prepare_store(
+            self, request: engine_driven_pb.PrepareStoreRequest
+        ) -> engine_driven_pb.PrepareStoreResponse:
+            assert msgspec.msgpack.decode(request.key.encoded_request_configs) == {
+                "blend": True,
+            }
+            assert request.instance_id == 7
+            return engine_driven_pb.PrepareStoreResponse(
+                encoded_context=msgspec.msgpack.encode(
+                    {
+                        "slots": [{"offset": 8}],
+                        "chunk_indices": [2],
+                        "skipped": [
+                            list(group.indices) for group in request.skipped_chunks
+                        ],
+                    }
+                )
+            )
+
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
         def prepare_retrieve(
-            self,
-            key: IPCCacheServerKey,
-            instance_id: int,
-            chunk_start: int = 0,
-            chunk_count: int = 0,
-        ) -> PrepareRetrieveResponse:
-            assert key.request_configs == {"blend": True}
-            assert instance_id == 7
-            assert (chunk_start, chunk_count) == (2, 3)
-            return PrepareRetrieveResponse(
+            self, request: engine_driven_pb.PrepareRetrieveRequest
+        ) -> engine_driven_pb.PrepareRetrieveResponse:
+            assert msgspec.msgpack.decode(request.key.encoded_request_configs) == {
+                "blend": True,
+            }
+            assert request.instance_id == 7
+            assert (request.chunk_start, request.chunk_count) == (2, 3)
+            return engine_driven_pb.PrepareRetrieveResponse(
                 success=True,
                 data=b"retrieved",
-                context={"slot": 3},
+                encoded_context=msgspec.msgpack.encode({"slot": 3}),
             )
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
         def commit_retrieve(
-            self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
-        ) -> bool:
-            return failed
+            self, request: engine_driven_pb.CommitRetrieveRequest
+        ) -> engine_driven_pb.CommitRetrieveResponse:
+            return engine_driven_pb.CommitRetrieveResponse(success=request.failed)
 
         @request_handler()
         def register_kv_cache_engine_driven_context(
-            self, payload: RegisterEngineDrivenContextPayload
-        ) -> RegisterEngineDrivenContextResponse:
-            assert payload.num_physical_slots == 32
-            assert payload.chunk_size == 32
-            return RegisterEngineDrivenContextResponse("shared-memory", 4096)
+            self, request: engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest
+        ) -> engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse:
+            assert request.num_physical_slots == 32
+            assert request.chunk_size == 32
+            return engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+                shm_name="shared-memory",
+                pool_size=4096,
+            )
 
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
-            return instance_id == 7
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            return management_pb.PingResponse(ok=request.instance_id == 7)
 
         @request_handler(HandlerType.BLOCKING)
-        def clear(self, force: bool = False) -> None:
-            calls.clear_force = force
+        def clear(
+            self, request: management_pb.ClearRequest
+        ) -> management_pb.ClearResponse:
+            calls.clear_force = request.force
+            return management_pb.ClearResponse()
 
         @request_handler(operation="noop")
-        def debug(self) -> str:
-            return "ok"
+        def debug(
+            self, _request: management_pb.NoopRequest
+        ) -> management_pb.NoopResponse:
+            return management_pb.NoopResponse(message="ok")
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            operation="report_block_allocation",
-        )
+        @request_handler(HandlerType.BLOCKING, operation="report_block_allocation")
         def report_block_allocations(
-            self,
-            instance_id: int,
-            model_name: str,
-            records: list[BlockAllocationRecord],
-        ) -> None:
-            calls.allocation = (instance_id, model_name, records)
+            self, request: management_pb.ReportBlockAllocationRequest
+        ) -> management_pb.ReportBlockAllocationResponse:
+            calls.allocation = (
+                request.instance_id,
+                request.model_name,
+                [
+                    BlockAllocationRecord(
+                        item.req_id, list(item.new_block_ids), list(item.new_token_ids)
+                    )
+                    for item in request.records
+                ],
+            )
+            return management_pb.ReportBlockAllocationResponse()
 
         @request_handler(HandlerType.BLOCKING)
         def cb_unified_lookup(
-            self, key: IPCCacheServerKey, tp_size: int
-        ) -> CBUnifiedLookupResult | None:
-            assert key.model_name == "model"
-            assert tp_size == 2
-            return CBUnifiedLookupResult(
-                prefix_coverage_tokens=16,
-                non_prefix_segments=[CBMatchResult(0, 2, 4, 6, b"hash")],
+            self, request: blend_pb.CbUnifiedLookupRequest
+        ) -> blend_pb.CbUnifiedLookupResponse:
+            assert request.key.model_name == "model"
+            assert request.tp_size == 2
+            return blend_pb.CbUnifiedLookupResponse(
+                payload=blend_pb.CbUnifiedLookupPayload(
+                    prefix_coverage_tokens=16,
+                    non_prefix_segments=[
+                        blend_pb.CbMatchResult(
+                            old_ed=2, cur_st=4, cur_ed=6, hash=b"hash"
+                        )
+                    ],
+                ),
             )
 
         @request_handler(HandlerType.BLOCKING)
@@ -294,17 +323,12 @@ def test_generated_services_cover_server_module_handlers() -> None:
     assert set(peer_bindings) == {"P2PService"}
 
     generated = {client_method_name(method.name) for _, method in iter_methods()}
-    peer_generated = {
-        client_method_name(method.name)
-        for _, method in iter_methods(service_package=peer_services)
-    }
     handlers = {
         registered.operation
         for module_type in _GRPC_MODULE_TYPES
         for registered in iter_request_handlers(module_type)
     }
     assert generated == handlers
-    assert METHOD_ADAPTERS.keys() == generated | peer_generated
 
 
 def test_grpc_client_import_does_not_load_server_implementation() -> None:
@@ -529,8 +553,13 @@ def test_tcp_alias_preserves_caller_context() -> None:
 
     class Health:
         @request_handler()
-        def ping(self, instance_id: int | None) -> bool:
-            return instance_id is None
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            instance_id = (
+                request.instance_id if request.HasField("instance_id") else None
+            )
+            return management_pb.PingResponse(ok=instance_id is None)
 
     class CallerContext:
         def __init__(self) -> None:
@@ -660,10 +689,12 @@ def test_call_fails_like_a_timeout_when_the_server_goes_away(
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             entered.set()
             release.wait(10)
-            return True
+            return management_pb.PingResponse(ok=True)
 
     config = MPServerConfig(
         transport="grpc",
@@ -698,7 +729,9 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             nonlocal running, peak
             with lock:
                 running += 1
@@ -706,11 +739,15 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
             time.sleep(0.02)
             with lock:
                 running -= 1
-            return True
+            return management_pb.PingResponse(ok=True)
 
         @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
-        def clear(self, force: bool = False) -> None:
+        def clear(
+            self, request: management_pb.ClearRequest
+        ) -> management_pb.ClearResponse:
+            force = request.force
             affinity_threads.setdefault(int(force), set()).add(threading.get_ident())
+            return management_pb.ClearResponse()
 
     config = MPServerConfig(
         transport="grpc",
@@ -747,17 +784,26 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
-            def read(closed: threading.Event) -> KVEventBatch:
+            self, request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
+            model_name = request.model_name
+
+            def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
                 nonlocal reads
                 if closed.is_set():
                     raise StopIteration
                 reads += 1
-                record = KVEventRecord(
-                    reads, "store", "cpu", model_name, [b"h"], None, [1] * 4096
+                record = kv_event_pb.KVEventRecord(
+                    seq=reads,
+                    kind="store",
+                    medium="cpu",
+                    model_name=model_name,
+                    block_hashes=[b"h"],
+                    token_ids=[1] * 4096,
                 )
-                return KVEventBatch(True, 1, reads, False, [record])
+                return kv_event_pb.KVEventBatch(
+                    enabled=True, incarnation=1, next_cursor=reads, events=[record]
+                )
 
             return MessagingStream(read, lambda: None)
 
@@ -830,21 +876,26 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
             nonlocal subscriptions
             subscriptions += 1
             attempt = subscriptions
             sent = False
 
-            def read(closed: threading.Event) -> KVEventBatch:
+            def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
                 nonlocal sent
                 if not sent:
                     sent = True
-                    return KVEventBatch(True, attempt, attempt, False, [])
+                    return kv_event_pb.KVEventBatch(
+                        enabled=True,
+                        incarnation=attempt,
+                        next_cursor=attempt,
+                        lost=False,
+                    )
                 if attempt == 1:
                     if failure == "encode":
-                        return cast(KVEventBatch, object())
+                        return kv_event_pb.KVEventBatch.FromString(b"\xff")
                     raise RuntimeError("event bus failed")
                 closed.wait()
                 raise StopIteration
@@ -915,12 +966,17 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
 
     class BlockingModule:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            instance_id = (
+                request.instance_id if request.HasField("instance_id") else None
+            )
             entered.put(None)
             assert release.wait(10)
             if instance_id == 0:
                 raise RuntimeError("handler failed")
-            return True
+            return management_pb.PingResponse(ok=True)
 
     server = GrpcMultiprocessServer(
         "grpc://127.0.0.1:0",

@@ -27,10 +27,6 @@ from lmcache.v1.platform.devices.npu.ipc_wire import NpuIPCData, NpuPlaneData
 from lmcache.v1.platform.devices.rocm.ipc_wire import VmmRocmIPCData
 from lmcache.v1.platform.devices.xpu.ipc_wire import XpuIPCData
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
-from lmcache.v1.transport.grpc.values import (
-    device_ipc_from_proto,
-    device_ipc_to_proto,
-)
 
 METADATA = TensorMetadata("float32", (2, 3), (3, 1), 0, "device-uuid")
 DESCRIPTORS = [
@@ -98,8 +94,8 @@ DESCRIPTORS = [
 
 
 def _decode_grpc(payload: bytes) -> DeviceIPCWrapper:
-    return device_ipc_from_proto(
-        common_pb2.DeviceIpcWrapper(descriptor_payload=payload)
+    return DeviceIPCWrapper.Deserialize(
+        common_pb2.DeviceIpcWrapper(descriptor_payload=payload).descriptor_payload
     )
 
 
@@ -128,8 +124,10 @@ def test_pickle_rejected_before_execution(
 def test_descriptor_roundtrip_through_grpc(descriptor: msgspec.Struct) -> None:
     """Concrete wrapper types and all transmitted fields survive the gRPC codec."""
     wrapper = DeviceIPCWrapper.Deserialize(msgspec.msgpack.encode(descriptor))
-    message = device_ipc_to_proto(wrapper)
-    restored = device_ipc_from_proto(message)
+    message = common_pb2.DeviceIpcWrapper(
+        descriptor_payload=DeviceIPCWrapper.Serialize(wrapper)
+    )
+    restored = DeviceIPCWrapper.Deserialize(message.descriptor_payload)
     assert type(restored) is type(wrapper)
     assert restored.to_wire() == descriptor
 

@@ -17,13 +17,14 @@ MP integration / SDK / benchmark
               |
      generated gRPC service
               |
-     protobuf adapter -> engine-module handler
+     @request_handler -> engine module
 ```
 
 The client constructs generated requests with named fields and returns Python
 values to callers through `MessagingFuture` or `MessagingStream`. Server
-adapters read the generated messages to call transport-independent business
-methods and build generated replies. `@request_handler` carries scheduling
+handlers receive generated requests and return generated responses (or streams
+of responses). They convert domain values where the operation uses them.
+`@request_handler` carries scheduling
 metadata, including optional client affinity. The gRPC method name resolves to
 the snake-case handler name by default. An explicitly named handler may set
 `operation=` to select that operation.
@@ -128,10 +129,8 @@ The servers use generated descriptors to register services and select unary
 or server-streaming dispatch. Schemas in `protos/worker/` serve the engine
 and SDK APIs. Schemas in `protos/peer/` serve cache-server traffic. The
 generated packages mirror these directories, and each listener registers
-services from its package. Each method binds to
-conversions in `multiprocess/transport/grpc_impl/method_adapters.py`. Shared
-worker and peer value conversions live in `transport/grpc/values.py` and
-`distributed/p2p_messages.py`, respectively.
+services from its package. Dispatch passes each request to its engine-module
+handler with the declared scheduling policy.
 
 The server follows the same boundary. `server.py` builds transport-neutral
 engine modules and passes them to `create_request_server()`, which returns the
@@ -236,8 +235,8 @@ methods since the front serves them.
 
 1. Define the service method and its messages in the service's `.proto` file.
 2. Regenerate the bindings with `python lmcache/v1/transport/grpc/_proto_gen/_generate.py`.
-3. Add a client method that calls the generated stub and a server adapter that
-   converts the messages for the corresponding `@request_handler` method.
+3. Call the generated stub in the client and implement the server's
+   `@request_handler` with the generated request and response messages.
 4. Exercise the RPC through the client and server.
 
 ## KV event subscriptions

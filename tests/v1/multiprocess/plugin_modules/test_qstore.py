@@ -16,7 +16,7 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.common.custom_types import TRANSFER_QUERY
+from lmcache.v1.common.custom_types import TRANSFER_QUERY, IPCCacheServerKey
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_module import discover_modules
@@ -29,6 +29,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import ContextEntry
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.plugin_modules import qstore as qstore_mod
 from lmcache.v1.multiprocess.plugin_modules.qstore import QStoreModule
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 REGISTER_ARGS = ("model##query", 2)
 QSTORE_SPEC = ExtServerModuleSpec("lmcache.v1.multiprocess.plugin_modules.qstore")
@@ -68,7 +69,7 @@ def _register(
 ) -> None:
     """Registers a Q ring with the module, using the stubbed
     create_cache_context."""
-    module.register_q_cache(
+    module.register_ring(
         instance_id,
         MagicMock(),
         *REGISTER_ARGS,
@@ -108,7 +109,7 @@ def test_duplicate_register_refreshes_without_rebuilding(monkeypatch) -> None:
     assert entry.last_seen > 0.0
 
     with pytest.raises(ValueError, match="already registered"):
-        module.register_q_cache(
+        module.register_ring(
             1,
             MagicMock(),
             *REGISTER_ARGS,
@@ -152,11 +153,13 @@ def test_unregister_releases_context_and_layout(monkeypatch) -> None:
         ),
     )
     module = _module()
+    rpc = in_process_client(module)
     context = MagicMock()
     context.close.side_effect = lambda: calls.append("close")
     module._q_contexts[1] = ContextEntry(context, *REGISTER_ARGS, 256, time.monotonic())
+    rpc = in_process_client(module)
 
-    module.unregister_q_cache(1)
+    rpc.unregister_q_cache(1).result()
 
     assert module.tracked_instance_count() == 0
     # Reclaim must come after close so the last IPC tensor reference is gone
@@ -166,7 +169,7 @@ def test_unregister_releases_context_and_layout(monkeypatch) -> None:
         MagicMock, module.context.layout_desc_registry.unregister
     ).assert_called_once_with(*REGISTER_ARGS)
 
-    module.unregister_q_cache(1)  # already gone -> no exception
+    rpc.unregister_q_cache(1).result()  # already gone -> no exception
 
 
 def test_release_tolerates_backends_without_ipc_collect(monkeypatch) -> None:
@@ -179,7 +182,7 @@ def test_release_tolerates_backends_without_ipc_collect(monkeypatch) -> None:
         MagicMock(), *REGISTER_ARGS, 256, time.monotonic()
     )
 
-    module.unregister_q_cache(1)
+    in_process_client(module).unregister_q_cache(1).result()
 
     assert module.tracked_instance_count() == 0
 
@@ -254,7 +257,7 @@ def stub_device(monkeypatch):
 def test_store_q_unregistered_instance_raises() -> None:
     """A store for an unknown instance is a protocol error."""
     with pytest.raises(ValueError, match="No Q ring registered"):
-        _module().store_q(MagicMock(), 42, [[0]], b"handle")
+        in_process_client(_module()).store_q(_sdk_key(), 42, [[0]], b"handle").result()
 
 
 def test_store_q_block_id_underflow_fails_closed(stub_device) -> None:
@@ -276,7 +279,11 @@ def test_store_q_block_id_underflow_fails_closed(stub_device) -> None:
         event_backend=stub_device,
     )
 
-    handle, ok = module.store_q(MagicMock(), 1, [[0, 1, 2]], b"peer-handle")
+    handle, ok = (
+        in_process_client(module)
+        .store_q(_sdk_key(), 1, [[0, 1, 2]], b"peer-handle")
+        .result()
+    )
 
     assert ok is False
     assert handle == b"event-handle"
@@ -330,10 +337,10 @@ def test_server_builds_q_store_module(
 
     qstore = next(m for m in modules if isinstance(m, QStoreModule))
     management = next(m for m in modules if isinstance(m, ManagementModule))
-    assert TRANSFER_QUERY in management.get_experimental()
+    assert TRANSFER_QUERY in in_process_client(management).get_experimental().result()
     touch = MagicMock()
     monkeypatch.setattr(qstore, "touch_instance", touch)
-    management.ping(123)
+    in_process_client(management).ping(123).result()
     touch.assert_called_once_with(123)
 
 
@@ -345,7 +352,9 @@ def test_server_omits_qstore_without_server_module(
 
     assert not any(isinstance(m, QStoreModule) for m in modules)
     management = next(m for m in modules if isinstance(m, ManagementModule))
-    assert TRANSFER_QUERY not in management.get_experimental()
+    assert (
+        TRANSFER_QUERY not in in_process_client(management).get_experimental().result()
+    )
 
 
 @pytest.mark.parametrize(
@@ -369,10 +378,12 @@ def test_server_wires_event_module_liveness(
     events = next(module for module in modules if isinstance(module, KVEventModule))
     management = next(m for m in modules if isinstance(m, ManagementModule))
     assert events.enabled is enabled
-    assert TRANSFER_QUERY not in management.get_experimental()
+    assert (
+        TRANSFER_QUERY not in in_process_client(management).get_experimental().result()
+    )
     touch = MagicMock()
     monkeypatch.setattr(events, "touch_instance", touch)
-    management.ping(123)
+    in_process_client(management).ping(123).result()
     touch.assert_called_once_with(123)
 
 
@@ -419,16 +430,17 @@ def test_register_tracks_an_unused_ring(monkeypatch) -> None:
 
 def test_report_replaces_the_used_view_and_ignores_older_reports() -> None:
     module = _module()
+    rpc = in_process_client(module)
     state = _ring_state(module)
 
-    module.report_q_ring_state(1, 0, [0, 1], 5)
-    module.report_q_ring_state(1, 0, [0], 4)  # arrived late
+    rpc.report_q_ring_state(1, 0, [0, 1], 5).result()
+    rpc.report_q_ring_state(1, 0, [0], 4).result()  # arrived late
 
     assert (state.used_blocks, state.num_alloc, state.worker_id) == ({0, 1}, 5, 0)
 
 
 def test_report_for_an_unknown_ring_is_ignored() -> None:
-    _module().report_q_ring_state(42, 0, [0], 1)
+    in_process_client(_module()).report_q_ring_state(42, 0, [0], 1).result()
 
 
 def test_completed_store_blocks_leave_the_used_view() -> None:
@@ -436,10 +448,10 @@ def test_completed_store_blocks_leave_the_used_view() -> None:
     its next step, so the server frees them itself."""
     module = _module()
     state = _ring_state(module)
-    module.report_q_ring_state(1, 0, [0, 1, 2], 1)
+    in_process_client(module).report_q_ring_state(1, 0, [0, 1, 2], 1).result()
     state.pending_stores = [(_Done(True), [0, 1]), (_Done(False), [2])]
 
-    (ring,) = module.get_q_ring(*REGISTER_ARGS)
+    (ring,) = module._snapshot_rings(*REGISTER_ARGS)
 
     assert ring.used_blocks == [2]
     assert [blocks for _, blocks in state.pending_stores] == [[2]]
@@ -452,21 +464,22 @@ def test_a_newer_report_wins_over_a_completed_store() -> None:
     state = _ring_state(module)
     state.pending_stores = [(_Done(True), [0])]
 
-    module.report_q_ring_state(1, 0, [0], 1)
-    (ring,) = module.get_q_ring(*REGISTER_ARGS)
+    in_process_client(module).report_q_ring_state(1, 0, [0], 1).result()
+    (ring,) = module._snapshot_rings(*REGISTER_ARGS)
 
     assert ring.used_blocks == [0]
 
 
 def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
     module = _module()
+    rpc = in_process_client(module)
     _ring_state(module, instance_id=7)
     _ring_state(module, instance_id=3)
     _ring_state(module, instance_id=9, model_name="other##query")
-    module.report_q_ring_state(7, 0, [0], 1)
-    module.report_q_ring_state(3, 1, [0], 1)
+    rpc.report_q_ring_state(7, 0, [0], 1).result()
+    rpc.report_q_ring_state(3, 1, [0], 1).result()
 
-    rings = module.get_q_ring(*REGISTER_ARGS)
+    rings = module._snapshot_rings(*REGISTER_ARGS)
 
     assert [(r.instance_id, r.worker_id) for r in rings] == [(7, 0), (3, 1)]
     assert rings[0].q_caches == module._q_rings[7].q_caches
@@ -498,7 +511,11 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     )
     state = _ring_state(module)
 
-    _, ok = module.store_q(MagicMock(), 1, [[0, 1]], b"peer-handle")
+    _, ok = (
+        in_process_client(module)
+        .store_q(_sdk_key(), 1, [[0, 1]], b"peer-handle")
+        .result()
+    )
 
     assert ok
     assert transfers == [0]
@@ -511,7 +528,7 @@ def test_unregister_drops_the_ring_state(monkeypatch) -> None:
     module = _module()
     _register(module)
 
-    module.unregister_q_cache(1)
+    in_process_client(module).unregister_q_cache(1).result()
 
     assert 1 not in module._q_rings
 
@@ -597,7 +614,7 @@ def _sdk_module(stub_device, monkeypatch):
 
 
 def _sdk_key() -> Any:
-    return SimpleNamespace(model_name="m", world_size=1, request_id="req")
+    return IPCCacheServerKey.from_token_ids("m", 1, 0, [1], request_id="req")
 
 
 def _piece(ring_context, piece_id: int):
@@ -661,7 +678,11 @@ def test_sdk_retrieve_copies_objects_into_pieces_in_chunk_order(
     )
     pieces = [7, 0, 1, 2, 3, 4]
 
-    handle, ok = module.sdk_retrieve(_sdk_key(), 1, [0], pieces, b"peer")
+    handle, ok = (
+        in_process_client(module)
+        .sdk_retrieve(_sdk_key(), 1, [0], pieces, b"peer")
+        .result()
+    )
 
     assert (handle, ok) == (b"event-handle", True)
     for chunk in range(3):
@@ -695,7 +716,9 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     module._q_rings[1].used_blocks = {3}
     storage = ctx.storage_manager
 
-    assert module.sdk_retrieve(_sdk_key(), 1, [0], pieces, b"h") == (b"", False)
+    assert in_process_client(module).sdk_retrieve(
+        _sdk_key(), 1, [0], pieces, b"h"
+    ).result() == (b"", False)
     assert storage.prepare_read_completion.call_args.args[0] == ["a0", "a1", "a2"]
     storage.finish_read_by_owner.assert_called_once_with(
         storage.prepare_read_completion.return_value
@@ -709,9 +732,11 @@ def test_sdk_retrieve_without_the_kv_registration_is_rejected(
     """Without a registration the keys cannot be resolved; the locks expire
     with the read-lock TTL."""
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
-    key = SimpleNamespace(model_name="other", world_size=1, request_id="req")
+    key = IPCCacheServerKey.from_token_ids("other", 1, 0, [1], request_id="req")
 
-    assert module.sdk_retrieve(key, 1, [0], [0, 1, 2, 3, 4, 5], b"h") == (
+    assert in_process_client(module).sdk_retrieve(
+        key, 1, [0], [0, 1, 2, 3, 4, 5], b"h"
+    ).result() == (
         b"",
         False,
     )
@@ -721,7 +746,9 @@ def test_sdk_retrieve_without_the_kv_registration_is_rejected(
 def test_sdk_transfers_reject_unknown_groups(stub_device, monkeypatch) -> None:
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
 
-    assert module.sdk_retrieve(_sdk_key(), 1, [1], [0, 1, 2, 3, 4, 5], b"h") == (
+    assert in_process_client(module).sdk_retrieve(
+        _sdk_key(), 1, [1], [0, 1, 2, 3, 4, 5], b"h"
+    ).result() == (
         b"",
         False,
     )
@@ -748,7 +775,11 @@ def test_sdk_store_writes_pieces_into_reserved_objects_and_commits(
     for index, piece_id in enumerate(pieces):
         _piece(ring_context, piece_id)[:] = index
 
-    handle, ok = module.sdk_store(_sdk_key(), 1, [0], pieces, b"peer")
+    handle, ok = (
+        in_process_client(module)
+        .sdk_store(_sdk_key(), 1, [0], pieces, b"peer")
+        .result()
+    )
 
     assert (handle, ok) == (b"event-handle", True)
     assert sorted(reserved) == ["a0", "a1", "a2"]
@@ -766,7 +797,9 @@ def test_sdk_store_rejects_pieces_in_blocks_vllm_holds(
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
     module._q_rings[1].used_blocks = {0}
 
-    assert module.sdk_store(_sdk_key(), 1, [0], [0, 2, 3, 4, 5, 6], b"h") == (
+    assert in_process_client(module).sdk_store(
+        _sdk_key(), 1, [0], [0, 2, 3, 4, 5, 6], b"h"
+    ).result() == (
         b"",
         False,
     )
@@ -845,9 +878,11 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
         keys,
         [objects[k] for k in keys],
     )
-    key = SimpleNamespace(model_name="model##query", world_size=2, request_id="r")
+    key = IPCCacheServerKey.from_token_ids("model##query", 2, 0, [1], request_id="r")
 
-    assert module.sdk_retrieve(key, 1, [0], [5], b"peer") == (b"event-handle", True)
+    assert in_process_client(module).sdk_retrieve(
+        key, 1, [0], [5], b"peer"
+    ).result() == (b"event-handle", True)
     assert layouts == [ring_context]
     assert torch.equal(_piece(ring_context, 5), torch.full((8,), 7.0))
     assert ctx.storage_manager.prepare_read_completion.call_args.args[0] == ["q0"]

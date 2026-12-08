@@ -26,7 +26,6 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
     client_affinity_key,
 )
 from lmcache.v1.transport.errors import InvalidRequestError
-from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc._proto_gen import worker as worker_services
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding
 
@@ -73,7 +72,7 @@ class _GeneratedServicer:
                 def forward() -> None:
                     try:
                         for response in stream:
-                            send(handler.adapter.encode_response(response))
+                            send(response)
                     except Exception:
                         if context.is_active():
                             logger.exception(
@@ -110,10 +109,9 @@ class _GeneratedServicer:
                     f"{registered.operation} is not enabled on this server",
                 )
                 raise RuntimeError("gRPC context abort unexpectedly returned")
-            payloads = registered.adapter.decode_request(request)
             if registered.handler_type is HandlerType.SERIALIZED:
                 with self._serialized_handler_lock:
-                    result = registered.handler(*payloads)
+                    result = registered.handler(request)
             elif registered.handler_type is HandlerType.BLOCKING and (
                 registered.requires_client_affinity
             ):
@@ -121,7 +119,7 @@ class _GeneratedServicer:
                 with self._affinity_submit_lock:
                     future = self._affinity_pool.submit(
                         registered.handler,
-                        *payloads,
+                        request,
                         affinity_key=affinity_key,
                     )
                 result = future.result()
@@ -129,14 +127,12 @@ class _GeneratedServicer:
                 # gRPC already runs this call on a worker. Bound handler
                 # concurrency without a second executor submission and wait.
                 with self._normal_slots:
-                    result = registered.handler(*payloads)
+                    result = registered.handler(request)
             else:
                 raise NotImplementedError(
                     f"{registered.handler_type.name} handlers are not supported"
                 )
-            if isinstance(result, MessagingStream):
-                return result
-            return registered.adapter.encode_response(result)
+            return result
         except InvalidRequestError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise RuntimeError("gRPC context abort unexpectedly returned") from exc

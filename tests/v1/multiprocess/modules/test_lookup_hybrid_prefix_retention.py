@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 CHUNK_SIZE = 16
 
@@ -144,7 +145,7 @@ def test_covered_prefix_touch_keeps_chunk_major_across_groups():
     ctx = _make_ctx(n_chunks, num_groups, DEFAULT_SHARD_REPLICATION_DESC)
     key = _make_key(n_chunks, world_size=1)
 
-    LookupModule(ctx).lookup(key, 1)
+    in_process_client(LookupModule(ctx)).lookup(key, 1).result()
 
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]
     hashes = ctx.layout_desc_registry.get_token_hasher.return_value
@@ -183,7 +184,7 @@ def test_covered_prefix_touch_keeps_chunk_major_with_heterogeneous_replication()
     ctx = _make_ctx(n_chunks, num_groups, shard_replication_desc)
     key = _make_key(n_chunks, world_size=world_size)
 
-    LookupModule(ctx).lookup(key, 1)
+    in_process_client(LookupModule(ctx)).lookup(key, 1).result()
 
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]
     hashes = ctx.layout_desc_registry.get_token_hasher.return_value

@@ -16,6 +16,7 @@ import threading
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import PrefetchHandle, PrefetchResult
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 
 def _result(found):
@@ -72,7 +73,10 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
         chunk_size=256,
     )
 
-    assert module.wait_prefetch_status("req", timeout=1.0) == 4 * ctx.default_chunk_size
+    assert (
+        in_process_client(module).wait_prefetch_status("req", timeout=1.0).result()
+        == 4 * ctx.default_chunk_size
+    )
     ctx.storage_manager.wait_prefetch_status.assert_called_once_with(handle, 1.0)
     ctx.event_bus.publish.assert_called_once()
     # Exactly-once: the job is removed after a non-None result.
@@ -96,7 +100,10 @@ def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
     )
     module._prefetch_jobs["req"] = job
 
-    assert module.wait_prefetch_status("req", timeout=0.5) is None
+    assert (
+        in_process_client(module).wait_prefetch_status("req", timeout=0.5).result()
+        is None
+    )
     ctx.storage_manager.query_prefetch_status.assert_not_called()
     # Job is kept so a later wait/query can still resolve it.
     assert module._prefetch_jobs["req"] is job
@@ -104,4 +111,7 @@ def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
 
 def test_wait_prefetch_status_unknown_request_returns_zero():
     module = _make_module(_make_ctx())
-    assert module.wait_prefetch_status("missing", timeout=1.0) == 0
+    assert (
+        in_process_client(module).wait_prefetch_status("missing", timeout=1.0).result()
+        == 0
+    )

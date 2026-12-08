@@ -44,6 +44,7 @@ from lmcache.v1.transport.tensor_wire import (
     decode_tensors,
     encode_tensors,
 )
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
@@ -1428,17 +1429,18 @@ def test_server_register_and_find_non_cuda_context_layout(
 ) -> None:
     """Ensure backend-agnostic registration stores metadata and lookup finds layout."""
     module, _, _, ctx = server_module_factory(chunk_size=16)
+    rpc = in_process_client(module)
     payload = _default_register_payload(
         instance_id=1, chunk_size=16, num_physical_slots=16
     )
-    response = module.register_kv_cache_engine_driven_context(
+    response = rpc.register_kv_cache_engine_driven_context(
         msgspec.structs.replace(payload, worker_set_id="")
-    )
-    module.register_kv_cache_engine_driven_context(payload)
+    ).result()
+    rpc.register_kv_cache_engine_driven_context(payload).result()
     with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
-        module.register_kv_cache_engine_driven_context(
+        rpc.register_kv_cache_engine_driven_context(
             msgspec.structs.replace(payload, worker_set_id="p1")
-        )
+        ).result()
     assert response.shm_name == ""
     assert response.pool_size == 0
 
@@ -1461,7 +1463,9 @@ def test_server_rejects_invalid_single_group_chunk_geometry(
     )
 
     with pytest.raises(ValueError, match="multiple of block_size"):
-        module.register_kv_cache_engine_driven_context(payload)
+        in_process_client(module).register_kv_cache_engine_driven_context(
+            payload
+        ).result()
 
 
 def test_server_register_uses_worker_physical_slots(
@@ -1476,7 +1480,7 @@ def test_server_register_uses_worker_physical_slots(
         num_physical_slots=128,
     )
 
-    module.register_kv_cache_engine_driven_context(payload)
+    in_process_client(module).register_kv_cache_engine_driven_context(payload).result()
 
     layout = ctx.layout_desc_registry.find("m", 1)
     assert layout is not None
@@ -1506,7 +1510,7 @@ def test_register_multigroup_sizes_object_group_count(
         tokens_per_block=4,
         num_physical_slots=16,
     )
-    module.register_kv_cache_engine_driven_context(
+    in_process_client(module).register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=1,
             model_name="m",
@@ -1520,7 +1524,7 @@ def test_register_multigroup_sizes_object_group_count(
             num_physical_slots=16,
             group_layouts=[group, group],
         )
-    )
+    ).result()
 
     assert ctx.layout_desc_registry.find_attn_desc("m", 1).num_object_groups == 2
     group_descs = ctx.layout_desc_registry.find_group_layout_descs("m", 1)
@@ -1552,7 +1556,7 @@ def test_register_group_physical_slots(
             num_physical_slots=physical_slots,
         )
     ]
-    module.register_kv_cache_engine_driven_context(payload)
+    in_process_client(module).register_kv_cache_engine_driven_context(payload).result()
     layouts = ctx.layout_desc_registry.find_group_layout_descs("m", 1)
     assert layouts is not None
     assert layouts[0].shapes == [torch.Size([1, physical_slots, 16])]
@@ -1588,7 +1592,7 @@ def _register_windowed_three_group_instance(module: Any) -> None:
             window_chunks=window_chunks,
         )
 
-    module.register_kv_cache_engine_driven_context(
+    in_process_client(module).register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=1,
             model_name="m",
@@ -1602,7 +1606,7 @@ def _register_windowed_three_group_instance(module: Any) -> None:
             num_physical_slots=16,
             group_layouts=[_group(0), _group(2), _group(1)],
         )
-    )
+    ).result()
 
 
 def test_prepare_retrieve_serves_each_group_window(
@@ -1613,22 +1617,27 @@ def test_prepare_retrieve_serves_each_group_window(
     """The server hands the strategy only each group's in-window suffix, the
     chunks prefetch locked, with each group's first chunk position."""
     module, _, _, _ = server_module_factory(chunk_size=16)
+    rpc = in_process_client(module)
     _register_windowed_three_group_instance(module)
     keys = [[_group_obj_key(g, c) for c in range(4)] for g in range(3)]
     monkeypatch.setattr(
         module, "_group_keys_for", lambda entry, key: [list(k) for k in keys]
     )
     strategy = MagicMock()
+    strategy.prepare_retrieve.return_value = PrepareRetrieveResponse(
+        success=True, data=b"", context={}
+    )
     module._strategies[1] = strategy
+    rpc = in_process_client(module)
 
-    module.prepare_retrieve(_default_key(), 1)
+    rpc.prepare_retrieve(_default_key(), 1).result()
 
     kwargs = strategy.prepare_retrieve.call_args.kwargs
     assert kwargs["group_keys"] == [keys[0], keys[1][2:], keys[2][3:]]
     assert kwargs["group_first_chunk"] == [0, 2, 3]
 
     # A page keeps the windows of the whole key and serves its slice of each.
-    module.prepare_retrieve(_default_key(tokens=64), 1, 1, 2)
+    rpc.prepare_retrieve(_default_key(tokens=64), 1, 1, 2).result()
 
     kwargs = strategy.prepare_retrieve.call_args.kwargs
     assert kwargs["group_keys"] == [keys[0][1:3], keys[1][2:3], []]
@@ -1641,24 +1650,27 @@ def test_prepare_store_validates_skipped_chunks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module, _, _, _ = server_module_factory(chunk_size=16)
+    rpc = in_process_client(module)
     _register_windowed_three_group_instance(module)
     keys = [[_group_obj_key(g, c) for c in range(4)] for g in range(3)]
     monkeypatch.setattr(
         module, "_group_keys_for", lambda entry, key: [list(k) for k in keys]
     )
     strategy = MagicMock()
+    strategy.prepare_store.return_value = PrepareStoreResponse(context={})
     module._strategies[1] = strategy
+    rpc = in_process_client(module)
 
-    module.prepare_store(_default_key(), 1, ((), (0, 1), (0, 1, 2)))
+    rpc.prepare_store(_default_key(), 1, ((), (0, 1), (0, 1, 2))).result()
     assert strategy.prepare_store.call_args.kwargs["skipped_chunks"] == (
         (),
         (0, 1),
         (0, 1, 2),
     )
     with pytest.raises(ValueError, match="2 groups for 3 registered"):
-        module.prepare_store(_default_key(), 1, ((), (0,)))
+        rpc.prepare_store(_default_key(), 1, ((), (0,))).result()
     with pytest.raises(ValueError, match="outside its 4 chunks"):
-        module.prepare_store(_default_key(), 1, ((), (4,), ()))
+        rpc.prepare_store(_default_key(), 1, ((), (4,), ())).result()
 
 
 def test_register_multigroup_registers_group_windows_and_kinds(
@@ -1688,20 +1700,24 @@ def test_register_multigroup_registers_group_windows_and_kinds(
             recurrent=recurrent,
         )
 
-    response = module.register_kv_cache_engine_driven_context(
-        RegisterEngineDrivenContextPayload(
-            instance_id=1,
-            model_name="m",
-            world_size=1,
-            block_size=4,
-            num_layers=3,
-            hidden_dim_size=16,
-            dtype_str="float32",
-            use_mla=False,
-            chunk_size=16,
-            num_physical_slots=16,
-            group_layouts=[_group(0, False), _group(2, False), _group(1, True)],
+    response = (
+        in_process_client(module)
+        .register_kv_cache_engine_driven_context(
+            RegisterEngineDrivenContextPayload(
+                instance_id=1,
+                model_name="m",
+                world_size=1,
+                block_size=4,
+                num_layers=3,
+                hidden_dim_size=16,
+                dtype_str="float32",
+                use_mla=False,
+                chunk_size=16,
+                num_physical_slots=16,
+                group_layouts=[_group(0, False), _group(2, False), _group(1, True)],
+            )
         )
+        .result()
     )
 
     attn_desc = ctx.layout_desc_registry.find_attn_desc("m", 1)
@@ -1739,7 +1755,7 @@ def test_register_multigroup_sizes_each_group_by_its_kv_size(
     )
 
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    module.register_kv_cache_engine_driven_context(
+    in_process_client(module).register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
             instance_id=1,
             model_name="m",
@@ -1763,7 +1779,7 @@ def test_register_multigroup_sizes_each_group_by_its_kv_size(
                 for kv_size in kv_sizes
             ],
         )
-    )
+    ).result()
 
     group_descs = ctx.layout_desc_registry.find_group_layout_descs("m", 1)
     assert group_descs is not None
@@ -1796,13 +1812,14 @@ def test_server_store_and_retrieve_cpu_chunks(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2)
-    )
+    ).result()
     payload = torch.ones(2, 2, 8, 16)
     key = _default_key()
-    store_ok = module.commit_store(key, 2, encode_tensors([payload]))
-    response = module.prepare_retrieve(key, 2)
+    store_ok = rpc.commit_store(key, 2, encode_tensors([payload])).result()
+    response = rpc.prepare_retrieve(key, 2).result()
     success = response.success
     cpu_data = response.data
 
@@ -1853,16 +1870,19 @@ def test_server_publishes_transfer_events(
         object_keys=keys,
         mock_storage=storage,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2, chunk_size=16, num_physical_slots=16)
-    )
+    ).result()
     key = _default_key(tokens=32)
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
-        module.prepare_store(key, 2)
-        assert module.commit_store(key, 2, b"" if use_shm else encode_tensors(tensors))
-        assert module.prepare_retrieve(key, 2).success
-        assert module.commit_retrieve(key, 2)
+        rpc.prepare_store(key, 2).result()
+        assert rpc.commit_store(
+            key, 2, b"" if use_shm else encode_tensors(tensors)
+        ).result()
+        assert rpc.prepare_retrieve(key, 2).result().success
+        assert rpc.commit_retrieve(key, 2).result()
     assert [event.event_type for event in events] == [
         EventType.MP_STORE_SUBMITTED,
         EventType.MP_STORE_START,
@@ -1913,24 +1933,25 @@ def test_server_pages_inline_store_and_retrieve(
         object_keys=keys,
         mock_storage=storage,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2)
-    )
+    ).result()
     key = _default_key(tokens=24)
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
-        module.prepare_store(key, 2)
-        assert module.commit_store(key, 2, encode_tensors(tensors[:2]), 0, 2)
+        rpc.prepare_store(key, 2).result()
+        assert rpc.commit_store(key, 2, encode_tensors(tensors[:2]), 0, 2).result()
         assert storage.reserve_write.call_args.args[0] == keys[:2]
         assert EventType.MP_STORE_END not in [e.event_type for e in events]
-        assert module.commit_store(key, 2, encode_tensors(tensors[2:]), 2, 0)
+        assert rpc.commit_store(key, 2, encode_tensors(tensors[2:]), 2, 0).result()
         assert storage.reserve_write.call_args.args[0] == keys[2:]
 
         pages = [
-            module.prepare_retrieve(key, 2, 0, 2),
-            module.prepare_retrieve(key, 2, 2, 0),
+            rpc.prepare_retrieve(key, 2, 0, 2).result(),
+            rpc.prepare_retrieve(key, 2, 2, 0).result(),
         ]
-        assert module.commit_retrieve(key, 2)
+        assert rpc.commit_retrieve(key, 2).result()
     retrieved = [
         chunk
         for page, count in zip(pages, (2, 1), strict=True)
@@ -1953,7 +1974,7 @@ def test_server_pages_inline_store_and_retrieve(
     assert events[2].metadata["stored_count"] == 3
     assert events[5].metadata["retrieved_count"] == 3
     with pytest.raises(ValueError, match="outside"):
-        module.commit_store(key, 2, b"", 2, 5)
+        rpc.commit_store(key, 2, b"", 2, 5).result()
 
 
 def test_server_page_range_uses_registered_chunk_size(
@@ -1961,16 +1982,17 @@ def test_server_page_range_uses_registered_chunk_size(
 ) -> None:
     """Page bounds use the engine's registered size, not the server default."""
     module, _, _, _ = server_module_factory(chunk_size=8)
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(
             instance_id=2,
             chunk_size=16,
             num_physical_slots=16,
         )
-    )
+    ).result()
 
     with pytest.raises(ValueError, match="outside the key's 4 chunks"):
-        module.prepare_retrieve(_default_key(tokens=64), 2, 4, 1)
+        rpc.prepare_retrieve(_default_key(tokens=64), 2, 4, 1).result()
 
 
 @pytest.mark.parametrize("failure", ["miss", "raise"])
@@ -1999,18 +2021,19 @@ def test_server_failed_retrieve_page_releases_later_pages(
         object_keys=keys,
         mock_storage=storage,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2)
-    )
+    ).result()
     key = _default_key(tokens=24)
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
-        assert module.prepare_retrieve(key, 2, 0, 1).success
+        assert rpc.prepare_retrieve(key, 2, 0, 1).result().success
         if failure == "raise":
             with pytest.raises(RuntimeError):
-                module.prepare_retrieve(key, 2, 1, 1)
+                rpc.prepare_retrieve(key, 2, 1, 1).result()
         else:
-            assert not module.prepare_retrieve(key, 2, 1, 1).success
+            assert not rpc.prepare_retrieve(key, 2, 1, 1).result().success
     released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
     assert released == [["obj0"], ["obj2"]]
     assert [event.event_type for event in events] == [
@@ -2032,13 +2055,14 @@ def test_server_page_without_inline_data_releases_later_pages(
         object_keys=keys,
         mock_storage=storage,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2)
-    )
+    ).result()
     _, strategy = module._resolve_for_transfer(2)
     shm_answer = PrepareRetrieveResponse(success=True, data=b"", context={})
     with patch.object(strategy, "prepare_retrieve", return_value=shm_answer):
-        module.prepare_retrieve(_default_key(tokens=24), 2, 0, 1)
+        rpc.prepare_retrieve(_default_key(tokens=24), 2, 0, 1).result()
     released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
     assert released == [["obj1", "obj2"]]
 
@@ -2065,15 +2089,20 @@ def test_server_commit_after_failed_retrieve_records_failure(
         object_keys=keys,
         mock_storage=storage,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2)
-    )
+    ).result()
     key = _default_key(tokens=24)
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
         for page in range(pages_read):
-            assert module.prepare_retrieve(key, 2, page, 1 if page < 2 else 0).success
-        assert not module.commit_retrieve(key, 2, True)
+            assert (
+                rpc.prepare_retrieve(key, 2, page, 1 if page < 2 else 0)
+                .result()
+                .success
+            )
+        assert not rpc.commit_retrieve(key, 2, True).result()
     released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
     if pages_read == 1:
         assert released == [["obj0"], ["obj1", "obj2"]]
@@ -2092,16 +2121,17 @@ def test_server_closes_failed_transfer_events(
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config()
     )
-    module.register_kv_cache_engine_driven_context(_default_register_payload())
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(_default_register_payload()).result()
     key = _default_key()
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
-        module.prepare_store(key, 1)
+        rpc.prepare_store(key, 1).result()
         if finish == "invalid_commit":
             with pytest.raises(msgspec.DecodeError):
-                module.commit_store(key, 1, b"invalid")
+                rpc.commit_store(key, 1, b"invalid").result()
         elif finish == "unregister":
-            module.unregister_kv_cache(1)
+            rpc.unregister_kv_cache_engine_driven_context(1).result()
         elif finish == "reap":
             module.touch_instance(1)
             assert module.reap_stale_instances(0.0, 0.0) == [1]
@@ -2159,6 +2189,7 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
                 shm_name="expiry" if use_shm else "", pool_size=8192
             )
         )
+        rpc = in_process_client(module)
         patches.enter_context(
             patch.object(ctx.event_bus, "publish", side_effect=events.append)
         )
@@ -2166,7 +2197,9 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
         storage.unsafe_read.return_value = (["obj"], [memory_obj])
         storage.read_prefetched_results.side_effect = read_prefetched
         clock.monotonic.return_value = 1000.0
-        module.register_kv_cache_engine_driven_context(_default_register_payload())
+        rpc.register_kv_cache_engine_driven_context(
+            _default_register_payload()
+        ).result()
         management = ManagementModule(
             ctx,
             liveness_targets=[module],
@@ -2182,24 +2215,24 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             else:
                 create_reaper.assert_not_called()
             if operation == "store":
-                module.prepare_store(key, 1)
+                rpc.prepare_store(key, 1).result()
                 end_type = EventType.MP_STORE_END
                 count_name = "stored_count"
             else:
-                assert module.prepare_retrieve(key, 1).success
+                assert rpc.prepare_retrieve(key, 1).result().success
                 end_type = EventType.MP_RETRIEVE_END
                 count_name = "retrieved_count"
 
             clock.monotonic.return_value = 1060.0
             if reap_timeout > 0:
-                management.ping(1)
+                in_process_client(management).ping(1).result()
                 create_reaper.call_args.kwargs["execute_fn"]()
             cleanup()
             assert not any(event.event_type == end_type for event in events)
 
             clock.monotonic.return_value = 1181.0
             if reap_timeout > 0:
-                management.ping(1)
+                in_process_client(management).ping(1).result()
                 create_reaper.call_args.kwargs["execute_fn"]()
             for _ in range(2):
                 cleanup()
@@ -2221,9 +2254,9 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
 
             if operation == "store":
                 data = b"" if use_shm else encode_tensors([tensor])
-                assert module.commit_store(key, 1, data)
+                assert rpc.commit_store(key, 1, data).result()
             else:
-                assert module.commit_retrieve(key, 1)
+                assert rpc.commit_retrieve(key, 1).result()
             assert sum(event.event_type == end_type for event in events) == 1
             if use_shm:
                 if operation == "store":
@@ -2248,18 +2281,19 @@ def test_server_pairs_interleaved_worker_transfers(
         storage_manager_config=_make_storage_manager_config(),
         mock_storage=storage,
     )
+    rpc = in_process_client(module)
     for instance_id in (1, 2):
-        module.register_kv_cache_engine_driven_context(
+        rpc.register_kv_cache_engine_driven_context(
             _default_register_payload(instance_id)
-        )
+        ).result()
     key = _default_key()
     data = encode_tensors([torch.ones(2, 2, 8, 16)])
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
         for instance_id in (1, 2):
-            module.prepare_store(key, instance_id)
+            rpc.prepare_store(key, instance_id).result()
         for instance_id in (1, 2):
-            assert module.commit_store(key, instance_id, data)
+            assert rpc.commit_store(key, instance_id, data).result()
     starts = [event for event in events if event.event_type == EventType.MP_STORE_START]
     ends = [event for event in events if event.event_type == EventType.MP_STORE_END]
     assert len(starts) == len(ends) == 2
@@ -2281,11 +2315,12 @@ def test_server_commit_store_rejects_untyped_payload_before_storage_access(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=2)
-    )
+    ).result()
     with pytest.raises(msgspec.DecodeError):
-        module.commit_store(_default_key(), 2, b"not-a-typed-tensor-envelope")
+        rpc.commit_store(_default_key(), 2, b"not-a-typed-tensor-envelope").result()
 
     mock_storage.reserve_write.assert_not_called()
 
@@ -2314,18 +2349,19 @@ def test_server_shm_commit_store_allows_noop_when_all_keys_exist(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=3)
-    )
+    ).result()
     key = _default_key()
     with patch.object(ctx.event_bus, "publish") as publish:
-        prepare_response = module.prepare_store(key, 3)
+        prepare_response = rpc.prepare_store(key, 3).result()
         # Server signals all-cached via empty slots list (not missing "slots" key).
         assert prepare_response.context == {"slots": [], "chunk_indices": []}
 
         # commit_store without a matching prepare must fail (no entry leaked).
-        assert module.commit_store(key, 3, b"") is False
-        module.unregister_kv_cache(3)
+        assert rpc.commit_store(key, 3, b"").result() is False
+        rpc.unregister_kv_cache_engine_driven_context(3).result()
     publish.assert_not_called()
 
 
@@ -2353,11 +2389,12 @@ def test_server_prepare_store_releases_unused_reserved_write_locks(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=5)
-    )
+    ).result()
     key = _default_key()
-    prepare_response = module.prepare_store(key, 5)
+    prepare_response = rpc.prepare_store(key, 5).result()
     assert isinstance(prepare_response, PrepareStoreResponse)
     assert prepare_response.context == {"slots": [], "chunk_indices": []}
     reserved_keys = mock_storage.reserve_write.call_args[0][0]
@@ -2390,15 +2427,16 @@ def test_server_shm_transport_uses_engine_level_config(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=6)
-    )
-    module.register_kv_cache_engine_driven_context(
+    ).result()
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=7)
-    )
+    ).result()
     key = _default_key()
-    assert module.prepare_store(key, 6).context.get("slots")
-    assert module.prepare_store(key, 7).context.get("slots")
+    assert rpc.prepare_store(key, 6).result().context.get("slots")
+    assert rpc.prepare_store(key, 7).result().context.get("slots")
     assert mock_storage.reserve_write.call_count == 2
 
 
@@ -2412,24 +2450,25 @@ def test_server_engine_driven_reregister_returns_existing_shm_response(
             shm_name="lmcache_test_pool", pool_size=2048
         ),
     )
+    rpc = in_process_client(module)
     payload = _default_register_payload(
         instance_id=8, chunk_size=16, num_physical_slots=16
     )
-    first_response = module.register_kv_cache_engine_driven_context(payload)
-    second_response = module.register_kv_cache_engine_driven_context(payload)
+    first_response = rpc.register_kv_cache_engine_driven_context(payload).result()
+    second_response = rpc.register_kv_cache_engine_driven_context(payload).result()
 
     assert first_response.shm_name == "lmcache_l1_pool_lmcache_test_pool"
     assert first_response.pool_size == 2048
     assert second_response.shm_name == "lmcache_l1_pool_lmcache_test_pool"
     assert second_response.pool_size == 2048
     with pytest.raises(ValueError, match="already registered"):
-        module.register_kv_cache_engine_driven_context(
+        rpc.register_kv_cache_engine_driven_context(
             msgspec.structs.replace(
                 payload,
                 chunk_size=32,
                 num_physical_slots=32,
             )
-        )
+        ).result()
 
 
 def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
@@ -2459,14 +2498,15 @@ def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=4)
-    )
+    ).result()
     key = _default_key()
-    assert module.prepare_store(key, 4).context.get("slots")
-    assert module.prepare_retrieve(key, 4).success is True
+    assert rpc.prepare_store(key, 4).result().context.get("slots")
+    assert rpc.prepare_retrieve(key, 4).result().success is True
 
-    module.unregister_kv_cache(4)
+    rpc.unregister_kv_cache_engine_driven_context(4).result()
 
     mock_storage.finish_write.assert_called_once()
     mock_storage.finish_read_prefetched.assert_called_once()
@@ -2553,11 +2593,12 @@ def test_server_prepare_store_includes_chunk_indices(
         mock_storage=mock_storage,
         mock_session=mock_session,
     )
-    module.register_kv_cache_engine_driven_context(
+    rpc = in_process_client(module)
+    rpc.register_kv_cache_engine_driven_context(
         _default_register_payload(instance_id=10)
-    )
+    ).result()
     key = _default_key(tokens=16)
-    response = module.prepare_store(key, 10)
+    response = rpc.prepare_store(key, 10).result()
     response_context = response.context
 
     # slots should have 1 entry (only obj2 reserved)
@@ -2567,9 +2608,9 @@ def test_server_prepare_store_includes_chunk_indices(
 
     other = replace(key, request_configs={"lmcache.tag.tenant": "other"})
     assert other == key
-    module.prepare_store(other, 10)
-    assert module.commit_store(key, 10, b"") is True
-    assert module.commit_store(other, 10, b"") is True
+    rpc.prepare_store(other, 10).result()
+    assert rpc.commit_store(key, 10, b"").result() is True
+    assert rpc.commit_store(other, 10, b"").result() is True
 
 
 class _CompletedFuture:

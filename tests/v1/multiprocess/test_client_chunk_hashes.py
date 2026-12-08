@@ -31,6 +31,7 @@ from lmcache.v1.multiprocess.modules.lookup import (
 )
 from lmcache.v1.multiprocess.session import Session
 from lmcache.v1.transport.futures import MessagingFuture
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 CHUNK = 16
 
@@ -244,7 +245,7 @@ def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) ->
         # A lookup fails before it publishes or hashes anything, and so does
         # resolving a store's or retrieve's object keys.
         with pytest.raises(ValueError, match="token ids"):
-            LookupModule(ctx).lookup(hash_key, tp_size=1)
+            in_process_client(LookupModule(ctx)).lookup(hash_key, tp_size=1).result()
         ctx.event_bus.publish.assert_not_called()
         with pytest.raises(ValueError, match="token ids"):
             MPCacheServerContext.resolve_obj_keys(ctx, hash_key, [0])
@@ -282,9 +283,11 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
         with pytest.raises(ValueError, match="chunk hash"):
             check_chunk_hash_key(ctx, key)
         with pytest.raises(ValueError, match="chunk hash"):
-            LookupModule(ctx).lookup(key, tp_size=1)
+            in_process_client(LookupModule(ctx)).lookup(key, tp_size=1).result()
         with pytest.raises(ValueError, match="chunk hash"):
-            LookupModule(ctx).free_lookup_locks(key, tp_size=1)
+            in_process_client(LookupModule(ctx)).free_lookup_locks(
+                key, tp_size=1
+            ).result()
         with pytest.raises(ValueError, match="chunk hash"):
             MPCacheServerContext.resolve_obj_keys(ctx, key, [0])
         ctx.event_bus.publish.assert_not_called()

@@ -2,6 +2,7 @@
 """Convert peer cache keys, layouts and addresses to and from protobuf."""
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -10,7 +11,6 @@ from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
 from lmcache.v1.transport.grpc._proto_gen.peer import p2p_service_pb2 as p2p_pb
-from lmcache.v1.transport.grpc.metadata import decode_mapping, encode_mapping
 
 
 def _dtype_from_name(name: str) -> torch.dtype:
@@ -41,7 +41,11 @@ def object_key_from_proto(value: p2p_pb.ObjectKey) -> ObjectKey:
     """Convert the object key from protobuf."""
     return ObjectKey(
         identity=object_key_identity_from_proto(value.identity),
-        extra_attributes=decode_mapping(value.encoded_extra_attributes),
+        extra_attributes=(
+            msgspec.msgpack.decode(value.encoded_extra_attributes, type=dict)
+            if value.encoded_extra_attributes
+            else {}
+        ),
     )
 
 
@@ -77,7 +81,11 @@ def object_key_to_proto(value: ObjectKey) -> p2p_pb.ObjectKey:
     """Convert the object key to protobuf."""
     return p2p_pb.ObjectKey(
         identity=object_key_identity_to_proto(value.identity),
-        encoded_extra_attributes=encode_mapping(value.extra_attributes),
+        encoded_extra_attributes=(
+            msgspec.msgpack.encode(value.extra_attributes)
+            if value.extra_attributes
+            else b""
+        ),
     )
 
 

@@ -12,6 +12,7 @@ import uuid
 # Third Party
 from google.protobuf.message import Message
 import grpc
+import msgspec
 
 # First Party
 from lmcache.v1.common.custom_types import (
@@ -22,6 +23,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventProfile,
+    KVEventRecord,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
@@ -32,7 +34,6 @@ from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.grpc import values
 from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
 from lmcache.v1.transport.grpc._proto_gen.worker import blend_service_pb2 as blend_pb
 from lmcache.v1.transport.grpc._proto_gen.worker import (
@@ -75,13 +76,73 @@ from lmcache.v1.transport.grpc._proto_gen.worker import (
 )
 from lmcache.v1.transport.grpc.auth import GrpcClientAuthenticationInterceptor
 from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY, parse_grpc_target
-from lmcache.v1.transport.grpc.metadata import encode_mapping
 from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
 from lmcache.v1.transport.qstore import QRingInfo
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
 )
+
+
+def _cache_key_to_proto(value: IPCCacheServerKey) -> common_pb.IpcCacheServerKey:
+    """Convert the cache key to protobuf."""
+    return common_pb.IpcCacheServerKey(
+        model_name=value.model_name,
+        world_size=value.world_size,
+        worker_id=value.worker_id,
+        token_bytes=value.token_bytes,
+        start=value.start,
+        end=value.end,
+        request_id=value.request_id,
+        cache_salt=value.cache_salt,
+        encoded_request_configs=(
+            msgspec.msgpack.encode(dict(value.request_configs))
+            if value.request_configs
+            else b""
+        )
+        if value.request_configs is not None
+        else None,
+        chunk_hashes=value.chunk_hashes,
+    )
+
+
+def _cb_match_to_proto(value: CBMatchResult) -> blend_pb.CbMatchResult:
+    """Convert the cb match to protobuf."""
+    return blend_pb.CbMatchResult(
+        old_st=value.old_st,
+        old_ed=value.old_ed,
+        cur_st=value.cur_st,
+        cur_ed=value.cur_ed,
+        hash=value.hash,
+    )
+
+
+def _device_ipc_to_proto(value: DeviceIPCWrapper) -> common_pb.DeviceIpcWrapper:
+    """Convert the device ipc to protobuf."""
+    return common_pb.DeviceIpcWrapper(
+        descriptor_payload=DeviceIPCWrapper.Serialize(value)
+    )
+
+
+def request_snapshot_to_proto(value: RequestSnapshot) -> management_pb.RequestSnapshot:
+    """Convert the request snapshot to protobuf."""
+    return management_pb.RequestSnapshot(
+        scheduler_id=value.scheduler_id,
+        sequence=value.sequence,
+        model_name=value.model_name,
+        scheduling_policy=value.scheduling_policy,
+        requests=[
+            management_pb.RequestSnapshotEntry(
+                request_id=item.request_id,
+                token_ids=item.token_ids,
+                priority=item.priority,
+                arrival_time=item.arrival_time,
+                status=item.status,
+            )
+            for item in value.requests
+        ],
+    )
+
 
 T = TypeVar("T")
 
@@ -136,7 +197,7 @@ class GrpcMultiprocessClient:
             blend_pb.CbRegisterRopeRequest(
                 instance_id=instance_id,
                 cos_sin_caches_ipc=[
-                    values.device_ipc_to_proto(item) for item in cos_sin_caches_ipc
+                    _device_ipc_to_proto(item) for item in cos_sin_caches_ipc
                 ],
                 head_size=head_size,
                 is_neox_style=is_neox_style,
@@ -168,10 +229,8 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._blend.CbRetrievePreComputed,
             blend_pb.CbRetrievePreComputedRequest(
-                key=values.cache_key_to_proto(key),
-                cb_match_result=[
-                    values.cb_match_to_proto(item) for item in match_results
-                ],
+                key=_cache_key_to_proto(key),
+                cb_match_result=[_cb_match_to_proto(item) for item in match_results],
                 gpu_block_ids=[
                     common_pb.BlockIdGroup(block_ids=item) for item in block_ids
                 ],
@@ -188,9 +247,31 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._blend.CbUnifiedLookup,
             blend_pb.CbUnifiedLookupRequest(
-                key=values.cache_key_to_proto(key), tp_size=tp_size
+                key=_cache_key_to_proto(key), tp_size=tp_size
             ),
-            lambda reply: values.cb_lookup_payload_from_proto(reply.payload)
+            lambda reply: CBUnifiedLookupResult(
+                prefix_coverage_tokens=reply.payload.prefix_coverage_tokens,
+                non_prefix_segments=[
+                    CBMatchResult(
+                        old_st=item.old_st,
+                        old_ed=item.old_ed,
+                        cur_st=item.cur_st,
+                        cur_ed=item.cur_ed,
+                        hash=item.hash,
+                    )
+                    for item in reply.payload.non_prefix_segments
+                ],
+                segmented_prefix_segments=[
+                    CBMatchResult(
+                        old_st=item.old_st,
+                        old_ed=item.old_ed,
+                        cur_st=item.cur_st,
+                        cur_ed=item.cur_ed,
+                        hash=item.hash,
+                    )
+                    for item in reply.payload.segmented_prefix_segments
+                ],
+            )
             if reply.HasField("payload")
             else None,
         )
@@ -202,7 +283,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._blend.CbReorderPlan,
             blend_pb.CbReorderPlanRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 keep_prefix=keep_prefix,
                 budget_ms=budget_ms,
             ),
@@ -215,8 +296,30 @@ class GrpcMultiprocessClient:
         """Call RegisterKvCacheEngineDrivenContext on the EngineDrivenService."""
         return self._unary(
             self._engine_driven.RegisterKvCacheEngineDrivenContext,
-            values.engine_context_request_to_proto(payload),
-            values.engine_context_response_from_proto,
+            engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest(
+                instance_id=payload.instance_id,
+                model_name=payload.model_name,
+                world_size=payload.world_size,
+                block_size=payload.block_size,
+                num_layers=payload.num_layers,
+                hidden_dim_size=payload.hidden_dim_size,
+                dtype_str=payload.dtype_str,
+                use_mla=payload.use_mla,
+                chunk_size=payload.chunk_size,
+                num_physical_slots=payload.num_physical_slots,
+                group_layouts=[
+                    engine_driven_pb.GroupLayout(**msgspec.structs.asdict(item))
+                    for item in payload.group_layouts
+                ],
+                worker_set_id=payload.worker_set_id,
+            ),
+            (
+                lambda reply: RegisterEngineDrivenContextResponse(
+                    shm_name=reply.shm_name,
+                    pool_size=reply.pool_size,
+                    null_block_id=reply.null_block_id,
+                )
+            ),
         )
 
     def unregister_kv_cache_engine_driven_context(
@@ -241,14 +344,20 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._engine_driven.PrepareStore,
             engine_driven_pb.PrepareStoreRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 skipped_chunks=[
                     engine_driven_pb.ChunkIndexList(indices=item)
                     for item in skipped_chunks
                 ],
             ),
-            values.prepare_store_response_from_proto,
+            (
+                lambda reply: PrepareStoreResponse(
+                    context=msgspec.msgpack.decode(reply.encoded_context, type=dict)
+                    if reply.encoded_context
+                    else {}
+                )
+            ),
         )
 
     def commit_store(
@@ -263,7 +372,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._engine_driven.CommitStore,
             engine_driven_pb.CommitStoreRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 data=data,
                 chunk_start=chunk_start,
@@ -283,12 +392,20 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._engine_driven.PrepareRetrieve,
             engine_driven_pb.PrepareRetrieveRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 chunk_start=chunk_start,
                 chunk_count=chunk_count,
             ),
-            values.prepare_retrieve_response_from_proto,
+            (
+                lambda reply: PrepareRetrieveResponse(
+                    success=reply.success,
+                    data=reply.data,
+                    context=msgspec.msgpack.decode(reply.encoded_context, type=dict)
+                    if reply.encoded_context
+                    else {},
+                )
+            ),
         )
 
     def commit_retrieve(
@@ -298,7 +415,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._engine_driven.CommitRetrieve,
             engine_driven_pb.CommitRetrieveRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 failed=failed,
             ),
@@ -311,8 +428,8 @@ class GrpcMultiprocessClient:
         """Call ServerModuleCall on the ExtensionService."""
         return self._unary(
             self._extension.ServerModuleCall,
-            values.server_module_call_request_to_proto(request),
-            values.server_module_call_response_from_proto,
+            request,
+            lambda reply: reply,
         )
 
     def server_module_affinity_call(
@@ -321,8 +438,8 @@ class GrpcMultiprocessClient:
         """Call ServerModuleAffinityCall on the ExtensionService."""
         return self._unary(
             self._extension.ServerModuleAffinityCall,
-            values.server_module_call_request_to_proto(request),
-            values.server_module_call_response_from_proto,
+            request,
+            lambda reply: reply,
         )
 
     def subscribe_kv_events(
@@ -337,7 +454,28 @@ class GrpcMultiprocessClient:
                 cursor=cursor,
                 max_events=max_events,
             ),
-            values.kv_event_batch_from_proto,
+            (
+                lambda reply: KVEventBatch(
+                    enabled=reply.enabled,
+                    incarnation=reply.incarnation,
+                    next_cursor=reply.next_cursor,
+                    lost=reply.lost,
+                    events=[
+                        KVEventRecord(
+                            seq=item.seq,
+                            kind=item.kind,
+                            medium=item.medium,
+                            model_name=item.model_name,
+                            block_hashes=list(item.block_hashes),
+                            parent_block_hash=item.parent_block_hash
+                            if item.HasField("parent_block_hash")
+                            else None,
+                            token_ids=list(item.token_ids),
+                        )
+                        for item in reply.events
+                    ],
+                )
+            ),
         )
 
     def register_kv_cache(
@@ -369,22 +507,29 @@ class GrpcMultiprocessClient:
             self._lmcache_driven.RegisterKvCache,
             lmcache_driven_pb.RegisterKvCacheRequest(
                 instance_id=instance_id,
-                kv_cache=[values.device_ipc_to_proto(item) for item in kv_cache],
+                kv_cache=[_device_ipc_to_proto(item) for item in kv_cache],
                 model_name=model_name,
                 world_size=world_size,
                 engine_type=engine_type.value,
-                encoded_layout_hints=encode_mapping(layout_hints),
+                encoded_layout_hints=msgspec.msgpack.encode(layout_hints)
+                if layout_hints
+                else b"",
                 engine_group_infos=[
-                    values.engine_group_info_to_proto(item)
+                    common_pb.EngineGroupInfo(**msgspec.structs.asdict(item))
                     for item in engine_group_infos
                 ],
-                event_profile=values.kv_event_profile_to_proto(event_profile)
+                event_profile=common_pb.KVEventProfile(
+                    profile_id=event_profile.profile_id,
+                    block_size=event_profile.block_size,
+                )
                 if event_profile is not None
                 else None,
                 chunk_size=chunk_size,
                 worker_set_id=worker_set_id,
             ),
-            lambda reply: values.kv_event_profile_from_proto(reply.result)
+            lambda reply: KVEventProfile(
+                profile_id=reply.result.profile_id, block_size=reply.result.block_size
+            )
             if reply.HasField("result")
             else None,
         )
@@ -412,7 +557,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._lmcache_driven.Store,
             lmcache_driven_pb.StoreRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 gpu_block_ids=[
                     common_pb.BlockIdGroup(block_ids=item) for item in block_ids
@@ -434,7 +579,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._lmcache_driven.Retrieve,
             lmcache_driven_pb.RetrieveRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 gpu_block_ids=[
                     common_pb.BlockIdGroup(block_ids=item) for item in block_ids
@@ -449,9 +594,7 @@ class GrpcMultiprocessClient:
         """Call Lookup on the LookupService."""
         return self._unary(
             self._lookup.Lookup,
-            lookup_pb.LookupRequest(
-                key=values.cache_key_to_proto(key), tp_size=tp_size
-            ),
+            lookup_pb.LookupRequest(key=_cache_key_to_proto(key), tp_size=tp_size),
             lambda _reply: None,
         )
 
@@ -483,7 +626,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._lookup.FreeLookupLocks,
             lookup_pb.FreeLookupLocksRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 tp_size=tp_size,
                 extra_ranges=[
                     lookup_pb.TokenRange(start=item[0], end=item[1])
@@ -571,7 +714,12 @@ class GrpcMultiprocessClient:
                 instance_id=instance_id,
                 model_name=model_name,
                 records=[
-                    values.block_allocation_record_to_proto(item) for item in records
+                    management_pb.BlockAllocationRecord(
+                        req_id=item.req_id,
+                        new_block_ids=item.new_block_ids,
+                        new_token_ids=item.new_token_ids,
+                    )
+                    for item in records
                 ],
             ),
             lambda _reply: None,
@@ -591,7 +739,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._management.ReportRequestSnapshot,
             management_pb.ReportRequestSnapshotRequest(
-                snapshot=values.request_snapshot_to_proto(snapshot)
+                snapshot=request_snapshot_to_proto(snapshot)
             ),
             lambda _reply: None,
         )
@@ -612,13 +760,15 @@ class GrpcMultiprocessClient:
             self._qstore.RegisterQCache,
             qstore_pb.RegisterQCacheRequest(
                 instance_id=instance_id,
-                kv_cache=[values.device_ipc_to_proto(item) for item in q_cache],
+                kv_cache=[_device_ipc_to_proto(item) for item in q_cache],
                 model_name=model_name,
                 world_size=world_size,
                 engine_type=engine_type.value,
-                encoded_layout_hints=encode_mapping(layout_hints),
+                encoded_layout_hints=msgspec.msgpack.encode(layout_hints)
+                if layout_hints
+                else b"",
                 engine_group_infos=[
-                    values.engine_group_info_to_proto(item)
+                    common_pb.EngineGroupInfo(**msgspec.structs.asdict(item))
                     for item in engine_group_infos
                 ],
                 chunk_size=chunk_size,
@@ -645,7 +795,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._qstore.StoreQ,
             lmcache_driven_pb.StoreRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 gpu_block_ids=[
                     common_pb.BlockIdGroup(block_ids=item) for item in block_ids
@@ -678,7 +828,17 @@ class GrpcMultiprocessClient:
             self._qstore.GetQRing,
             qstore_pb.GetQRingRequest(model_name=model_name, world_size=world_size),
             lambda reply: [
-                values.q_ring_info_from_proto(item) for item in reply.result
+                QRingInfo(
+                    instance_id=item.instance_id,
+                    worker_id=item.worker_id,
+                    q_caches=[
+                        DeviceIPCWrapper.Deserialize(item.descriptor_payload)
+                        for item in item.q_caches
+                    ],
+                    used_blocks=list(item.used_blocks),
+                    num_alloc=item.num_alloc,
+                )
+                for item in reply.result
             ],
         )
 
@@ -694,7 +854,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._qstore.SDKRetrieve,
             qstore_pb.SDKRetrieveRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 object_group_ids=object_group_ids,
                 piece_ids=piece_ids,
@@ -715,7 +875,7 @@ class GrpcMultiprocessClient:
         return self._unary(
             self._qstore.SDKStore,
             qstore_pb.SDKStoreRequest(
-                key=values.cache_key_to_proto(key),
+                key=_cache_key_to_proto(key),
                 instance_id=instance_id,
                 object_group_ids=object_group_ids,
                 piece_ids=piece_ids,

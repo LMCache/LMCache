@@ -546,8 +546,8 @@ Adding a new RPC
 
 1. Add the request, response, and service method to the service's ``.proto`` file.
 2. Regenerate the bindings as described in :doc:`request_transport`.
-3. Add a client method that calls the generated stub and a server adapter
-   for the corresponding ``@request_handler`` on the ``EngineModule``.
+3. Call the generated stub from the client and use the generated request and
+   response messages in the engine module's ``@request_handler``.
 
 Key Source Files
 ----------------
