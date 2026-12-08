@@ -129,9 +129,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKDIR: ${{ runner.temp }}/rerun
         run: |
           set -euo pipefail
+          # A maintainer may have rerun the run since it was classified.
+          current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt)
+          if [ "$current_attempt" != "$ATTEMPT" ]; then
+            echo "Attempt $current_attempt started after attempt $ATTEMPT was classified, so no rerun is requested."
+            echo "Superseded before rerun: attempt $current_attempt started after classification, no rerun requested." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           mapfile -t job_ids < <(python -c \
             "import json,os;print('\n'.join(map(str,json.load(open(os.path.join(os.environ['WORKDIR'],'decision.json')))['rerun_job_ids'])))")
           for job_id in "${job_ids[@]}"; do
