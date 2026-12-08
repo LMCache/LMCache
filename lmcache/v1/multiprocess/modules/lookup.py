@@ -692,9 +692,9 @@ class LookupModule(DiscoverableModule):
         Hashes are computed only for chunks in ``[start, end)`` to avoid
         unnecessary work on tokens outside that range.
         ``start`` and ``end`` must be aligned to ``chunk_size``; it is the
-        caller's responsibility to align the boundaries as desired. An
-        unaligned ``end`` releases the full chunks below it, plus the unfull
-        chunk ending exactly there if the lookup locked it.
+        caller's responsibility to align the boundaries as desired. ``end``
+        may be unaligned only at a lookup's hit boundary, where the lookup
+        locked the unfull chunk ending at ``end``.
 
         Only the keys the prefetch actually read-locked are released: the
         key's range is floored to the current lookup's ``start``, and each
@@ -713,10 +713,12 @@ class LookupModule(DiscoverableModule):
             key: Cache key whose read locks should be released.
             tp_size: Legacy wire field; ignored (kept for payload arity).
             extra_ranges: Lock ranges left over from this request's earlier,
-                abandoned lookups, as ``(start, end)`` token pairs. Each end
-                must be that lookup's hit boundary, so the range resolves to
-                exactly the keys it locked (sliding-window groups translate
-                from the hit).
+                abandoned lookups, or from the current lookup's hit beyond
+                what the engine loads, as ``(start, end)`` token pairs. Each
+                end must be that lookup's hit boundary, so the range resolves
+                to exactly the keys it locked (sliding-window groups translate
+                from the hit). An unaligned end releases the unfull chunk
+                ending there too.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes the server cannot use
@@ -792,26 +794,48 @@ class LookupModule(DiscoverableModule):
                     token_hasher,
                 )
             )
-        # A key ending at the unfull chunk the lookup locked releases it too.
-        # The lookup's retained owners name every key it locked, so a key
-        # ending anywhere else releases no unfull chunk.
-        if key.has_unfull_chunk(chunk_size):
-            unfull_obj_keys = self._all_object_keys(
-                key,
-                _key_unfull_chunk_hashes(
-                    token_hasher, key, key.end // chunk_size, [key.end]
-                ),
-                chunk_size,
+        # A range ending inside a chunk ends at a lookup's hit boundary, so
+        # that lookup locked the unfull chunk ending there: release it too.
+        ranges = [(key.start, key.end), *extra_ranges]
+        for boundary in [
+            end
+            for start, end in ranges
+            if start < end and replace(key, end=end).has_unfull_chunk(chunk_size)
+        ]:
+            obj_keys.extend(
+                self._all_object_keys(
+                    key,
+                    _key_unfull_chunk_hashes(
+                        token_hasher, key, boundary // chunk_size, [boundary]
+                    ),
+                    chunk_size,
+                )
             )
-            locked_keys = session.get_prefetch_owners()
-            if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
-                obj_keys.extend(unfull_obj_keys)
         if not obj_keys:
             return
 
-        finish_lookup_read(
-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
-        )
+        owners = self._ctx.get_read_owners(key.request_id)
+        if owners is None:
+            finish_lookup_read(self._ctx, key, obj_keys)
+            return
+        # The session records the L1 of every key its current lookup locked.
+        # Only an abandoned lookup's keys that the re-lookup did not lock
+        # again are missing from it: the storage manager finds the L1 that
+        # holds each of them read-locked.
+        recorded = [obj_key for obj_key in obj_keys if obj_key in owners]
+        unrecorded = [obj_key for obj_key in obj_keys if obj_key not in owners]
+        if recorded:
+            finish_lookup_read(self._ctx, key, recorded, owners)
+        if unrecorded:
+            logger.warning(
+                "free_lookup_locks for request %s: %d of %d keys are not in "
+                "the current lookup's lock record; releasing them on the L1 "
+                "that holds them read-locked",
+                key.request_id,
+                len(unrecorded),
+                len(obj_keys),
+            )
+            finish_lookup_read(self._ctx, key, unrecorded)
 
     @request_handler(HandlerType.BLOCKING)
     def end_session(self, request_id: str) -> None:

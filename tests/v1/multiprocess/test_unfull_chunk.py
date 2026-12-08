@@ -1077,7 +1077,11 @@ def lookup_module(storage_manager):
     ctx.storage_manager = storage_manager
     ctx.default_token_hasher = hasher
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
-    ctx.get_read_owners.return_value = None
+    # As MPCacheServerContext.get_read_owners with the unfull-chunk L1 beside
+    # the main one: the L1 owners the request's current lookup recorded.
+    ctx.get_read_owners.side_effect = lambda request_id: (
+        ctx.session_manager.get(request_id).get_prefetch_owners()
+    )
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.find.return_value = LAYOUT
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
@@ -1333,8 +1337,8 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     _write(storage_manager, _unfull_keys(hasher, tokens, hit), is_temporary=True)
     assert _lookup(module, tokens, len(tokens), "r1", grid=4) == hit
 
-    # A free ending past the hit releases the full chunks only.
-    module.free_lookup_locks(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
+    # A free ending at a chunk boundary releases the full chunks only.
+    module.free_lookup_locks(_key(tokens, 0, 2 * CHUNK_SIZE, "r1"), tp_size=1)
     assert _lookup(module, tokens, len(tokens), "r2", grid=4) == hit
 
     # Ending at the hit releases the unfull chunk; with both lookups' locks
@@ -1342,6 +1346,57 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     module.free_lookup_locks(_key(tokens, 2 * CHUNK_SIZE, hit, "r1"), tp_size=1)
     module.free_lookup_locks(_key(tokens, 0, hit, "r2"), tp_size=1)
     assert _lookup(module, tokens, len(tokens), "r3", grid=4) == 2 * CHUNK_SIZE
+
+
+@pytest.mark.parametrize(
+    "relocks_the_tail", [True, False], ids=["relocked", "not_relocked"]
+)
+def test_free_releases_an_abandoned_lookups_unfull_chunk(
+    lookup_module, relocks_the_tail: bool
+) -> None:
+    """The connector abandons a lookup whose start the engine no longer
+    covers and looks the request up again from token 0. The next free names
+    the abandoned lookup's range as an extra range ending at its hit; the free
+    releases that range's chunks and tail whether or not the re-lookup locked
+    them again, each on the L1 that holds it."""
+    module, storage_manager, hasher = lookup_module
+    tokens = list(range(3 * CHUNK_SIZE + 5))
+    chunks = _chunk_keys(hasher, tokens, 3)
+    # Without chunk 0 in LMCache the re-lookup misses from its first chunk.
+    _write(storage_manager, chunks if relocks_the_tail else chunks[1:], False)
+    _write(storage_manager, _unfull_keys(hasher, tokens, len(tokens)), True)
+
+    covered = CHUNK_SIZE
+    abandoned_hit = _lookup(module, tokens, len(tokens), "r1", start=covered)
+    assert abandoned_hit == len(tokens)
+    hit = _lookup(module, tokens, len(tokens), "r1")
+    assert hit == (len(tokens) if relocks_the_tail else 0)
+
+    module.free_lookup_locks(
+        _key(tokens, 0, hit, "r1"),
+        tp_size=1,
+        extra_ranges=((covered, abandoned_hit),),
+    )
+    # Read once: with every lock gone the tail is deleted.
+    assert _lookup(module, tokens, len(tokens), "r2", start=covered) == (3 * CHUNK_SIZE)
+
+
+def test_free_releases_the_unfull_chunk_of_a_full_hit_held_back(lookup_module):
+    """A full-prompt hit the connector reports only up to its full chunks
+    frees the rest, the tail alone, as an extra range."""
+    module, storage_manager, hasher = lookup_module
+    tokens = list(range(3 * CHUNK_SIZE + 5))
+    _write(storage_manager, _chunk_keys(hasher, tokens, 3), is_temporary=False)
+    _write(storage_manager, _unfull_keys(hasher, tokens, len(tokens)), True)
+    assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
+
+    full_chunks = 3 * CHUNK_SIZE
+    module.free_lookup_locks(
+        _key(tokens, 0, full_chunks, "r1"),
+        tp_size=1,
+        extra_ranges=((full_chunks, len(tokens)),),
+    )
+    assert _lookup(module, tokens, len(tokens), "r2") == full_chunks
 
 
 @pytest.mark.parametrize("store_tail", [True, False], ids=["tail_hit", "tail_miss"])
@@ -1572,8 +1627,9 @@ def _lookup(
     end: int,
     request_id: str,
     grid: int = 0,
+    start: int = 0,
 ) -> int:
-    module.lookup(_key(tokens, 0, end, request_id, grid), tp_size=1)
+    module.lookup(_key(tokens, start, end, request_id, grid), tp_size=1)
     hits = module.wait_prefetch_status(request_id, timeout=5.0)
     assert hits is not None
     return hits

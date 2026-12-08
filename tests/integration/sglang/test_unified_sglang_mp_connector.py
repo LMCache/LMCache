@@ -1474,6 +1474,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector = _new_connector()
         connector._lookup_leader = True
         connector.kv_world_size = 2
+        connector.chunk_size = 4
         connector._req_client = Mock()
         connector._req_client.free_lookup_locks.return_value = _Future(True)
         connector._track_control_future = Mock()
@@ -1496,6 +1497,39 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.assertEqual(lookup.lock_start, 4)
         self.assertTrue(lookup.locks_held)
         self.assertIs(connector._lookups["request"], lookup)
+
+    def test_free_lookup_locks_sends_whole_chunks_of_a_mid_chunk_range(self):
+        """The server releases an unfull chunk at any unaligned end, and the
+        lookup locked none: a release ending inside a chunk sends only the
+        whole chunks below it, and the next release starts where it ended."""
+        connector = _new_connector()
+        connector._lookup_leader = True
+        connector.kv_world_size = 1
+        connector.chunk_size = 4
+        connector._req_client = Mock()
+        connector._track_control_future = Mock()
+        connector._create_key = Mock(return_value="prefix-key")
+        lookup = LMCacheLookupOperation(
+            request_id="request",
+            token_ids=list(range(8)),
+            local_hit_tokens=6,
+            cache_salt="",
+            total_hit_tokens=8,
+            locks_held=True,
+        )
+        connector._lookups = {lookup.request_id: lookup}
+
+        connector.free_lookup_locks("request", start=0, end=6)
+        connector._create_key.assert_called_once_with(
+            lookup, start=0, end=4, worker_id=None
+        )
+        self.assertEqual(lookup.lock_start, 6)
+
+        # Inside one chunk: nothing whole to release.
+        connector._create_key.reset_mock()
+        connector.free_lookup_locks("request", start=6, end=7)
+        connector._create_key.assert_not_called()
+        self.assertEqual(lookup.lock_start, 7)
 
     def test_complete_load_relies_on_retrieve_to_release_read_locks(self):
         connector = _new_connector()

@@ -1056,9 +1056,9 @@ class LMCacheMPSchedulerAdapter:
         Or use this when a request is cancelled or aborted after lookup but
         before retrieve to avoid holding read locks until TTL expiry.
 
-        When ``start`` or ``end`` is not aligned to the chunk size, the
-        entire chunk containing start boundary is freed but not end boundary.
-        It is caller's responsibility to properly align the boundaries.
+        When ``start`` is not aligned to the chunk size, the entire chunk
+        containing it is freed. ``end`` may be unaligned only at a lookup's
+        hit boundary, which also frees the unfull chunk ending there.
 
         Args:
             packed_token_ids: Packed token IDs for the key (same as used

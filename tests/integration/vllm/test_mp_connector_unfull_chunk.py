@@ -340,6 +340,24 @@ def test_unfull_hit_overlapping_a_vllm_hit_loads_the_rest_of_the_tail():
     assert tracker.unfull_chunk_boundaries == {TAIL_BOUNDARY}
 
 
+def test_free_before_a_tail_retrieve_stops_at_the_tails_chunk():
+    """vLLM holds 288 tokens, inside the tail's chunk [256, 336). The
+    retrieve loads the tail and releases its lock, so the free sent once vLLM
+    allocates ends at that chunk's start: the server releases an unfull chunk
+    at any unaligned end, and 288 is not the lookup's hit boundary."""
+    connector, scheduler_adapter = _connector(lookup_hit=TAIL_BOUNDARY)
+    request = _request()
+    need, _ = connector.get_num_new_matched_tokens(request, 288)
+    assert need == TAIL_BOUNDARY - 288
+
+    blocks = list(range(-(-TAIL_BOUNDARY // GRID)))
+    connector.update_state_after_alloc(
+        request, MagicMock(get_block_ids=lambda: (blocks,)), need
+    )
+    kwargs = scheduler_adapter.free_lookup_locks.call_args.kwargs
+    assert (kwargs["start"], kwargs["end"]) == (0, 2 * CHUNK)
+
+
 def test_retrieve_of_a_tail_vllm_partly_holds_skips_vllms_tokens():
     tracker = _tracker()
     tracker.num_vllm_hit_tokens = 288
