@@ -17,9 +17,10 @@ releasing a request at any point is a walk over its maps.
 
 # Standard
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 import enum
 import itertools
@@ -78,6 +79,10 @@ logger = init_logger(__name__)
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
 
+# Max times smaller requests may bypass an oversized head request (one larger
+# than the inflight watermark budget) so it cannot be starved indefinitely.
+_MAX_OVERSIZED_HEAD_BYPASS = 4
+
 PrefetchRequestId = int
 
 # Helper functions
@@ -112,6 +117,18 @@ def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
     return sum(
         len(group.keys)
         * get_size_bytes(group.layout_desc.shapes, group.layout_desc.dtypes)
+        for group in key_groups
+    )
+
+
+def _get_physical_load_bytes(
+    key_groups: list[GroupedObjectKeys],
+    l1_manager: L1ManagerInterface,
+) -> int:
+    """Return the allocator-aligned physical L1 bytes needed in ``l1_manager``
+    if every cell in ``key_groups`` is loaded from L2."""
+    return sum(
+        len(group.keys) * l1_manager.get_object_physical_size(group.layout_desc)
         for group in key_groups
     )
 
@@ -300,34 +317,22 @@ def _reserve_l1_cells(
     retain: dict[ObjectKey, bool],
     tag: str,
     allow_resident: bool,
+    *,
+    eviction_requester: Callable[[int, float], bool] | None = None,
 ) -> tuple[Bitmap2D, dict[ObjectKey, "MemoryObj"], int]:
     """Reserve a staging buffer in one L1 manager for every cell in ``cells``.
 
-    Each row is reserved with its own key group's layout.
-
-    Args:
-        l1_manager: The manager to reserve in.
-        key_groups: The request's rows; row ``i`` of ``cells`` selects keys
-            from ``key_groups[i]``.
-        cells: The cells to reserve.
-        retain: Whether each key in ``cells`` stays resident after the
-            reader is done.
-        tag: The writer tag for the reservations.
-        allow_resident: Also stage keys already resident in ``l1_manager``;
-            admission then read-locks the resident copy. Pass ``True`` only
-            for an L1 the request may read, as the lock pass covers only
-            those: a resident key there landed after the lock pass.
-
-    Returns:
-        The tuple of (L1 reserve result, reserved objects, failed count).
-        The failed count is the number of cells that were not reserved for
-        any reason.
+    Each row is reserved with its own key group's layout. If an allocation fails
+    with ``OUT_OF_MEMORY`` and ``eviction_requester`` is provided, trigger an
+    on-demand eviction pass and retry the OOM rows once before giving up.
     """
     success = cells.zeros_like()
     objs: dict[ObjectKey, "MemoryObj"] = {}
     failed_count = 0
     oom_keys: list[ObjectKey] = []
     contended_keys: list[ObjectKey] = []
+    oom_rows: list[tuple[int, GroupedObjectKeys, list[int], list[ObjectKey]]] = []
+
     for row_id, (group, row) in enumerate(zip(key_groups, cells, strict=True)):
         cols = row.get_indices_list()
         if not cols:
@@ -340,20 +345,116 @@ def _reserve_l1_cells(
             tag=tag,
             allow_resident=allow_resident,
         )
+        row_oom_cols: list[int] = []
+        row_oom_keys: list[ObjectKey] = []
         for col, key in zip(cols, keys, strict=True):
             error, mem_obj = results[key]
             if error != L1Error.SUCCESS or mem_obj is None:
-                failed_count += 1
                 if error == L1Error.OUT_OF_MEMORY:
-                    oom_keys.append(key)
-                elif error == L1Error.KEY_NOT_WRITABLE:
-                    contended_keys.append(key)
+                    row_oom_cols.append(col)
+                    row_oom_keys.append(key)
+                else:
+                    failed_count += 1
+                    if error == L1Error.KEY_NOT_WRITABLE:
+                        contended_keys.append(key)
                 logger.debug(
                     "reserve_write failed for %s in row %d: %s", key, row_id, error
                 )
                 continue
             success[row_id].set(col)
             objs[key] = mem_obj
+        if row_oom_keys:
+            oom_rows.append((row_id, group, row_oom_cols, row_oom_keys))
+
+    if oom_rows and eviction_requester is not None:
+        needed_bytes = sum(
+            len(r_keys) * l1_manager.get_object_physical_size(group.layout_desc)
+            for _row_id, group, _r_cols, r_keys in oom_rows
+        )
+        used_bytes, total_bytes = l1_manager.get_memory_usage()
+        capacity_bytes = max(total_bytes, l1_manager.get_capacity_bytes())
+        non_evictable = l1_manager.get_non_evictable_bytes()
+        free_bytes = max(0, total_bytes - used_bytes)
+        if needed_bytes > capacity_bytes - non_evictable:
+            logger.warning(
+                "%s: skipping on-demand L1 eviction for %d OOM rows: "
+                "needed_bytes=%d exceeds unpinned capacity "
+                "(capacity=%d, non_evictable=%d).",
+                tag,
+                len(oom_rows),
+                needed_bytes,
+                capacity_bytes,
+                non_evictable,
+            )
+            for _row_id, _group, _r_cols, r_keys in oom_rows:
+                failed_count += len(r_keys)
+                oom_keys.extend(r_keys)
+        else:
+            target_free = (
+                needed_bytes
+                if free_bytes < needed_bytes
+                else min(total_bytes, free_bytes + needed_bytes)
+            )
+            reclaimed = eviction_requester(target_free, 0.05)
+            logger.debug(
+                "%s: retrying %d OOM rows (%d bytes, target_free=%d) after "
+                "on-demand L1 eviction (free_bytes=%d, completed=%s).",
+                tag,
+                len(oom_rows),
+                needed_bytes,
+                target_free,
+                free_bytes,
+                reclaimed,
+            )
+            retry_rows = oom_rows
+            oom_rows = []
+            for row_id, group, r_cols, r_keys in retry_rows:
+                results = l1_manager.reserve_write(
+                    keys=r_keys,
+                    is_temporary=[not retain[key] for key in r_keys],
+                    layout_desc=group.layout_desc,
+                    tag=tag,
+                    allow_resident=allow_resident,
+                )
+                row_retry_oom = 0
+                row_retry_contended = 0
+                for col, key in zip(r_cols, r_keys, strict=True):
+                    error, mem_obj = results[key]
+                    if error != L1Error.SUCCESS or mem_obj is None:
+                        failed_count += 1
+                        if error == L1Error.OUT_OF_MEMORY:
+                            oom_keys.append(key)
+                            row_retry_oom += 1
+                        elif error == L1Error.KEY_NOT_WRITABLE:
+                            contended_keys.append(key)
+                            row_retry_contended += 1
+                        logger.debug(
+                            "reserve_write retry failed for %s in row %d: %s",
+                            key,
+                            row_id,
+                            error,
+                        )
+                        continue
+                    success[row_id].set(col)
+                    objs[key] = mem_obj
+                if row_retry_oom or row_retry_contended:
+                    post_used, post_total = l1_manager.get_memory_usage()
+                    logger.warning(
+                        "%s: reserve_write retry still failed in row %d "
+                        "(oom=%d, contended=%d, failed_count=%d, "
+                        "used_bytes=%d/%d).",
+                        tag,
+                        row_id,
+                        row_retry_oom,
+                        row_retry_contended,
+                        failed_count,
+                        post_used,
+                        post_total,
+                    )
+    else:
+        for _row_id, _group, _r_cols, r_keys in oom_rows:
+            failed_count += len(r_keys)
+            oom_keys.extend(r_keys)
 
     event_bus = get_event_bus()
     if oom_keys:
@@ -491,9 +592,14 @@ class InFlightPrefetchRequest:
     # the plan trims anything; reported as found_cells at finish.
     found_cells: Bitmap2D = field(init=False)
 
+    backfill: "_TrackedBackfill | None" = None
+
     # private fields
     _flattened_keys: list[ObjectKey] = field(init=False, repr=False)
     _max_load_bytes: int = field(init=False, repr=False)
+    _physical_bytes_by_l1: dict[int, int] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         # Populate the flattened key list
@@ -512,10 +618,19 @@ class InFlightPrefetchRequest:
         """Return a flattened list of all keys in the request"""
         return self._flattened_keys
 
-    def get_max_load_bytes(self) -> int:
-        """Return the L1 staging bytes the request needs if every cell is
-        loaded from L2."""
-        return self._max_load_bytes
+    def get_max_load_bytes(self, l1_manager: L1ManagerInterface | None = None) -> int:
+        """Return worst-case load bytes, aligned for the given L1 allocator.
+
+        Without an allocator, return the logical size of all requested cells.
+        """
+        if l1_manager is None:
+            return self._max_load_bytes
+        owner = l1_manager.l1_manager_id
+        if owner not in self._physical_bytes_by_l1:
+            self._physical_bytes_by_l1[owner] = _get_physical_load_bytes(
+                self.key_groups, l1_manager
+            )
+        return self._physical_bytes_by_l1[owner]
 
     @property
     def phase(self) -> PrefetchPhase:
@@ -534,11 +649,34 @@ class InFlightPrefetchRequest:
         return not self.inflight_load_tasks
 
 
+@dataclass
+class _TrackedBackfill:
+    """Tracks one request admitted via backfill ahead of a blocked head."""
+
+    reserved_bytes_by_l1: dict[int, int]
+    # None while in flight; after finishing under LOCK, maps l1_idx -> keys
+    # still potentially read-locked in that L1.
+    locked_keys_by_l1: dict[int, set[ObjectKey]] | None = None
+
+
+@dataclass
+class _HeadBackfillState:
+    """Per-head backfill bypass count and outstanding backfilled requests."""
+
+    bypass_count: int = 0
+    backfills: dict[PrefetchRequestId, _TrackedBackfill] = field(default_factory=dict)
+
+
 class _AdmissionWakeListener(L1ManagerListener):
     """Wake blocked prefetches after L1 readers, writers or eviction free capacity."""
 
-    def __init__(self, wake: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        wake: Callable[[], None],
+        on_keys_deleted: Callable[[list[ObjectKey]], None] | None = None,
+    ) -> None:
         self._wake = wake
+        self._on_keys_deleted = on_keys_deleted
 
     def on_l1_keys_read_finished(self, keys: list[ObjectKey]) -> None:
         if keys:
@@ -546,6 +684,8 @@ class _AdmissionWakeListener(L1ManagerListener):
 
     def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
         if keys:
+            if self._on_keys_deleted is not None:
+                self._on_keys_deleted(keys)
             self._wake()
 
     def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
@@ -615,6 +755,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        eviction_requesters: Mapping[int, Callable[[int, float], bool]] | None = None,
     ) -> None:
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
@@ -638,6 +779,15 @@ class PrefetchController(StorageControllerInterface):
         }
 
         self._inflight_watermark = inflight_watermark
+        self._eviction_requesters: dict[int, Callable[[int, float], bool]] = (
+            dict(eviction_requesters) if eviction_requesters is not None else {}
+        )
+        # Per-blocked-head backfill bypass count and outstanding backfilled
+        # requests (keyed by head request ID so priority switches preserve
+        # each queue head's accounting).
+        self._head_backfill_states: dict[PrefetchRequestId, _HeadBackfillState] = {}
+        self._deleted_keys_lock = threading.Lock()
+        self._deleted_keys_by_l1: dict[int, set[ObjectKey]] = {}
 
         # Adapters being removed: adapter id -> event set once detached.
         self._draining: dict[int, threading.Event] = {}
@@ -723,7 +873,13 @@ class PrefetchController(StorageControllerInterface):
                 ),
             )
 
-        self._admission_listener = _AdmissionWakeListener(self._wake_pending_admission)
+        self._admission_listeners: dict[int, _AdmissionWakeListener] = {
+            l1_idx: _AdmissionWakeListener(
+                self._wake_pending_admission,
+                on_keys_deleted=partial(self._record_deleted_keys, l1_idx),
+            )
+            for l1_idx in self._l1_managers
+        }
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
             target=self._prefetch_loop,
@@ -934,20 +1090,30 @@ class PrefetchController(StorageControllerInterface):
     # Lifecycle
     # =========================================================================
 
+    def _record_deleted_keys(self, l1_idx: int, keys: list[ObjectKey]) -> None:
+        if not self._head_backfill_states:
+            return
+        with self._deleted_keys_lock:
+            self._deleted_keys_by_l1.setdefault(l1_idx, set()).update(keys)
+
     def _wake_pending_admission(self) -> None:
         # A blocked head stays in the queue until admitted. New requests wake
         # the loop themselves, so a release with empty queues needs no syscall.
         if self._high_priority_queue or self._pending_queue:
-            self._submission_efd.notify()
+            try:
+                self._submission_efd.notify()
+            except Exception:
+                logger.exception("Failed notifying prefetch submission eventfd")
 
     def start(self) -> None:
         """Start the background prefetch loop thread."""
         logger.info("Starting PrefetchController...")
         # Roll back registrations if a later manager or thread startup fails.
         with ExitStack() as rollback:
-            for manager in self._l1_managers.values():
-                manager.register_listener(self._admission_listener)
-                rollback.callback(manager.unregister_listener, self._admission_listener)
+            for l1_idx, manager in self._l1_managers.items():
+                listener = self._admission_listeners[l1_idx]
+                manager.register_listener(listener)
+                rollback.callback(manager.unregister_listener, listener)
             self._thread.start()
             rollback.pop_all()
 
@@ -961,8 +1127,8 @@ class PrefetchController(StorageControllerInterface):
         self._stop_flag.set()
         self._submission_efd.notify()
         self._thread.join()
-        for manager in self._l1_managers.values():
-            manager.unregister_listener(self._admission_listener)
+        for l1_idx, manager in self._l1_managers.items():
+            manager.unregister_listener(self._admission_listeners[l1_idx])
         self._cleanup_in_flight_requests()
         self._submission_efd.close()
         self._adapter_ctrl_efd.close()
@@ -1217,51 +1383,249 @@ class PrefetchController(StorageControllerInterface):
             else:
                 self._pending_queue.append(item)
 
+    def _admit_request(
+        self,
+        request_id: PrefetchRequestId,
+        spec: PrefetchTaskSpec,
+        backfill: _TrackedBackfill | None = None,
+    ) -> None:
+        try:
+            self._start_lookup_phase(request_id, spec, backfill)
+        except Exception:
+            logger.exception("Failed starting prefetch request %d", request_id)
+            request = self._in_flight_requests.get(request_id)
+            if request is not None:
+                self._abort_request(request)
+
+    def _prune_and_sum_head_backfills(
+        self, head_id: PrefetchRequestId
+    ) -> dict[int, int]:
+        """Drop stale head states and released backfill locks across all
+        tracked heads, then return outstanding backfill physical bytes per L1
+        for ``head_id``."""
+        active_heads = {
+            q[0][0] for q in (self._high_priority_queue, self._pending_queue) if q
+        }
+        for tracked_head_id in list(self._head_backfill_states):
+            if tracked_head_id not in active_heads:
+                del self._head_backfill_states[tracked_head_id]
+        if not self._head_backfill_states:
+            with self._deleted_keys_lock:
+                self._deleted_keys_by_l1.clear()
+            return {}
+        with self._deleted_keys_lock:
+            deleted_by_l1 = self._deleted_keys_by_l1
+            self._deleted_keys_by_l1 = {}
+        for state in self._head_backfill_states.values():
+            for req_id, tracked in list(state.backfills.items()):
+                if tracked.locked_keys_by_l1 is None:
+                    if req_id not in self._in_flight_requests:
+                        del state.backfills[req_id]
+                    continue
+                for l1_idx, keys in list(tracked.locked_keys_by_l1.items()):
+                    deleted = deleted_by_l1.get(l1_idx)
+                    if deleted:
+                        keys.difference_update(deleted)
+                    l1_mgr = self._l1_managers[l1_idx]
+                    released = {k for k in keys if l1_mgr.is_key_evictable(k)}
+                    if released:
+                        keys.difference_update(released)
+                    if not keys:
+                        del tracked.locked_keys_by_l1[l1_idx]
+                if not tracked.locked_keys_by_l1:
+                    del state.backfills[req_id]
+        head_state = self._head_backfill_states.get(head_id)
+        if head_state is None:
+            return {}
+        totals: dict[int, int] = defaultdict(int)
+        for tracked in head_state.backfills.values():
+            for l1_idx, phy_bytes in tracked.reserved_bytes_by_l1.items():
+                totals[l1_idx] += phy_bytes
+        return totals
+
+    def _try_backfill_request(
+        self,
+        queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]],
+    ) -> bool:
+        """Admit a smaller request behind a blocked head without starving head.
+
+        When the head fits within the inflight watermark, the aggregate aligned
+        physical bytes of all currently outstanding backfills (in-flight or
+        still read-locked) must stay within ``watermark_bytes - head_bytes`` on
+        every target L1, so the head still starts immediately once the current
+        blocker finishes.
+        When the head itself exceeds the watermark (requires idle L1), backfill
+        is bounded by ``_MAX_OVERSIZED_HEAD_BYPASS`` to prevent starvation.
+        Per-head state is keyed by ``head_id`` so switching between HIGH and
+        NORMAL queues never resets a waiting NORMAL head's accounting.
+        """
+        if len(queue) < 2:
+            return False
+        head_id, head_spec = queue[0]
+        state = self._head_backfill_states.setdefault(head_id, _HeadBackfillState())
+
+        target_l1_indices = {
+            self._l2_affinity[adapter_idx]
+            for adapter_idx in self._l2_adapters
+            if adapter_idx not in self._draining
+        }
+        head_phy_by_l1: dict[int, int] = {}
+        slack_by_l1: dict[int, float] = {}
+        head_fits_watermark = True
+        for l1_idx in target_l1_indices:
+            l1_mgr = self._l1_managers[l1_idx]
+            _used, total_bytes = l1_mgr.get_memory_usage()
+            if total_bytes == 0:
+                continue
+            head_phy = _get_physical_load_bytes(head_spec.key_groups, l1_mgr)
+            head_phy_by_l1[l1_idx] = head_phy
+            budget = self._inflight_watermark * total_bytes
+            if head_phy > budget:
+                head_fits_watermark = False
+            slack_by_l1[l1_idx] = budget - head_phy
+
+        head_bytes = (
+            max(head_phy_by_l1.values())
+            if head_phy_by_l1
+            else _get_max_load_bytes(head_spec.key_groups)
+        )
+        if not head_fits_watermark and (
+            state.bypass_count >= _MAX_OVERSIZED_HEAD_BYPASS
+        ):
+            logger.debug(
+                "Prefetch backfill paused behind oversized head=%d "
+                "(head_bytes=%d, bypass_count=%d/%d).",
+                head_id,
+                head_bytes,
+                state.bypass_count,
+                _MAX_OVERSIZED_HEAD_BYPASS,
+            )
+            return False
+
+        outstanding_by_l1 = self._prune_and_sum_head_backfills(head_id)
+        for idx in range(1, len(queue)):
+            cand_id, cand_spec = queue[idx]
+            cand_phy_by_l1 = {
+                l1_idx: _get_physical_load_bytes(
+                    cand_spec.key_groups, self._l1_managers[l1_idx]
+                )
+                for l1_idx in head_phy_by_l1
+            }
+            cand_bytes = (
+                max(cand_phy_by_l1.values())
+                if cand_phy_by_l1
+                else _get_max_load_bytes(cand_spec.key_groups)
+            )
+            if cand_bytes >= head_bytes:
+                continue
+            if head_fits_watermark and any(
+                outstanding_by_l1.get(l1_idx, 0) + cand_phy_by_l1[l1_idx] > slack
+                for l1_idx, slack in slack_by_l1.items()
+            ):
+                logger.debug(
+                    "Prefetch backfill skipped candidate=%d (cand_bytes=%d): "
+                    "exceeds remaining aggregate slack for head=%d.",
+                    cand_id,
+                    cand_bytes,
+                    head_id,
+                )
+                continue
+            if not self._can_admit_new_prefetch(cand_spec):
+                continue
+            del queue[idx]
+            state.bypass_count += 1
+            backfill = _TrackedBackfill(reserved_bytes_by_l1=cand_phy_by_l1)
+            state.backfills[cand_id] = backfill
+            logger.debug(
+                "Backfilling prefetch candidate=%d (cand_bytes=%d) ahead of "
+                "blocked head=%d (head_bytes=%d, bypass_count=%d/%d).",
+                cand_id,
+                cand_bytes,
+                head_id,
+                head_bytes,
+                state.bypass_count,
+                _MAX_OVERSIZED_HEAD_BYPASS,
+            )
+            self._admit_request(cand_id, cand_spec, backfill)
+            return True
+        return False
+
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits.
+        waits. When the head of a queue is blocked, smaller requests behind it
+        in the same queue may backfill without starving the head.
         """
         while self._high_priority_queue or self._pending_queue:
             queue = self._high_priority_queue or self._pending_queue
-            if not self._can_admit_new_prefetch(queue[0][1]):
+            head_id, head_spec = queue[0]
+            if self._can_admit_new_prefetch(head_spec):
+                queue.popleft()
+                self._head_backfill_states.pop(head_id, None)
+                if not self._head_backfill_states:
+                    with self._deleted_keys_lock:
+                        self._deleted_keys_by_l1.clear()
+                self._admit_request(head_id, head_spec)
+                continue
+            if not self._try_backfill_request(queue):
                 return
-            request_id, spec = queue.popleft()
-            try:
-                self._start_lookup_phase(request_id, spec)
-            except Exception:
-                logger.exception("Failed starting prefetch request %d", request_id)
-                request = self._in_flight_requests.get(request_id)
-                if request is not None:
-                    self._abort_request(request)
+
+    def _fits_after_eviction(
+        self,
+        spec: PrefetchTaskSpec,
+        target_l1_manager: L1ManagerInterface,
+        capacity_after_lookups: int,
+    ) -> bool:
+        """Check whether missing cells fit once lookup protects its L1 hits."""
+        allowed_l1s = [
+            mgr
+            for mgr in self._l1_managers.values()
+            if _tags_allowed(mgr.get_memory_tags(), spec.allowed_l1_memory_tags)
+        ]
+        target_allowed = _tags_allowed(
+            target_l1_manager.get_memory_tags(), spec.allowed_l1_memory_tags
+        )
+        other_sources = [mgr for mgr in allowed_l1s if mgr is not target_l1_manager]
+        target_hits: set[ObjectKey] = set()
+        missing_bytes = 0
+        for group in spec.key_groups:
+            obj_phy = target_l1_manager.get_object_physical_size(group.layout_desc)
+            for key in group.keys:
+                if target_allowed and target_l1_manager.is_key_resident(key):
+                    target_hits.add(key)
+                elif not any(mgr.is_key_resident(key) for mgr in other_sources):
+                    missing_bytes += obj_phy
+        if missing_bytes == 0:
+            return True
+        pinned_bytes = target_l1_manager.get_non_evictable_bytes(target_hits)
+        return missing_bytes + pinned_bytes <= capacity_after_lookups
 
     def _can_admit_new_prefetch(self, spec: PrefetchTaskSpec) -> bool:
         """Return whether the pending request ``spec`` may start now.
 
-        The request can be admitted when both of the following conditions
-        are met:
+        The request can be admitted when, for every target L1 manager (sized in
+        that allocator's aligned physical bytes):
 
         1. staging bytes + lookup bytes + prefetch-locked bytes + request bytes
            <= ``inflight_watermark`` * capacity.
-        2. free bytes - lookup bytes >= request bytes.
+        2. Either free bytes - lookup bytes >= request bytes (fast path), or
+           when on-demand L1 eviction is wired for that L1, the keys missing
+           from every allowed L1 fit within non-evictable headroom
+           (``total_bytes - non_evictable_bytes - lookup_bytes``). Entirely
+           resident L1 lookups need zero staging bytes and pass without waiting
+           on unrelated read locks.
 
         With no request in flight and no prefetch-locked bytes, ``spec`` is admitted
         regardless, so a request that can never fit does not block the
         queue.
 
         Args:
-            spec: The request at the head of the pending queue.
+            spec: The request being checked for admission.
 
         Returns:
             True if ``spec`` may start.
         """
-        request_bytes = _get_max_load_bytes(spec.key_groups)
-        lookup_bytes = sum(
-            request.get_max_load_bytes()
-            for request in self._in_flight_requests.values()
-            if request.phase == PrefetchPhase.LOOKUP
-        )
         target_l1_indices = {
             self._l2_affinity[adapter_idx]
             for adapter_idx in self._l2_adapters
@@ -1273,17 +1637,53 @@ class PrefetchController(StorageControllerInterface):
             used_bytes, total_bytes = l1_manager.get_memory_usage()
             if total_bytes == 0:
                 continue  # a shadow L1: views cost no local bytes
-            locked_bytes = max(
-                0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
+            staging_bytes, locked_bytes = l1_manager.get_prefetch_admission_usage(
+                spec.held_bytes
             )
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
-            held_bytes = (
-                l1_manager.get_staging_memory_usage() + lookup_bytes + locked_bytes
+            request_bytes = _get_physical_load_bytes(spec.key_groups, l1_manager)
+            lookup_bytes = sum(
+                request.get_max_load_bytes(l1_manager)
+                for request in self._in_flight_requests.values()
+                if request.phase == PrefetchPhase.LOOKUP
             )
-            if held_bytes + request_bytes > self._inflight_watermark * total_bytes:
+            held_bytes = staging_bytes + lookup_bytes + locked_bytes
+            watermark_bytes = self._inflight_watermark * total_bytes
+            if held_bytes + request_bytes > watermark_bytes:
+                logger.debug(
+                    "Prefetch admission deferred on L1 %d (inflight_watermark): "
+                    "held_bytes=%d + request_bytes=%d > watermark_bytes=%.0f.",
+                    l1_idx,
+                    held_bytes,
+                    request_bytes,
+                    watermark_bytes,
+                )
                 return False
-            if total_bytes - used_bytes - lookup_bytes < request_bytes:
+            # Fast path: free physical bytes already fit the aligned request,
+            # avoiding lock-table and resident-key scans on the hot path.
+            available_bytes = total_bytes - used_bytes - lookup_bytes
+            if available_bytes >= request_bytes:
+                continue
+            if l1_idx in self._eviction_requesters:
+                if not self._fits_after_eviction(
+                    spec, l1_manager, total_bytes - lookup_bytes
+                ):
+                    logger.debug(
+                        "Prefetch admission deferred on L1 %d: insufficient "
+                        "capacity after protecting resident hits.",
+                        l1_idx,
+                    )
+                    return False
+            else:
+                logger.debug(
+                    "Prefetch admission deferred on L1 %d "
+                    "(free_bytes deficit): available_bytes=%d < "
+                    "request_bytes=%d.",
+                    l1_idx,
+                    available_bytes,
+                    request_bytes,
+                )
                 return False
         return True
 
@@ -1295,9 +1695,11 @@ class PrefetchController(StorageControllerInterface):
         self,
         request_id: PrefetchRequestId,
         spec: PrefetchTaskSpec,
+        backfill: _TrackedBackfill | None = None,
     ) -> None:
         """Create the in-flight prefetch request and start the lookup phase"""
         request = _build_request(request_id, spec)
+        request.backfill = backfill
         self._in_flight_requests[request_id] = request
         flattened_keys = request.get_flattened_keys()
         self._lock_l1_keys(request)
@@ -1524,6 +1926,7 @@ class PrefetchController(StorageControllerInterface):
                 allow_resident=_tags_allowed(
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ),
+                eviction_requester=self._eviction_requesters.get(l1_idx),
             )
             l1_reserved_keys[l1_idx] = success
             reserved_objs.update(objs)
@@ -1846,7 +2249,7 @@ class PrefetchController(StorageControllerInterface):
             l2_hit_cells = hit_cells.zeros_like()
         l1_hit_cells = hit_cells - l2_hit_cells
 
-        self._publish_result(
+        published = self._publish_result(
             request,
             PrefetchResult(
                 hit_cells=hit_cells.to_list(),
@@ -1862,6 +2265,16 @@ class PrefetchController(StorageControllerInterface):
                 else {},
             ),
         )
+        if (
+            request.backfill is not None
+            and published
+            and request.lock_mode == PrefetchLockMode.LOCK
+        ):
+            request.backfill.locked_keys_by_l1 = {
+                idx: set(_gather_keys(request.key_groups, locked))
+                for idx, locked in states.l1_locked_keys.items()
+                if locked.popcount()
+            }
         logger.debug(
             "Prefetch request %d completed: %d hit cells (%d from L1, %d from L2)",
             request.request_id,
@@ -1872,7 +2285,7 @@ class PrefetchController(StorageControllerInterface):
 
     def _publish_result(
         self, request: InFlightPrefetchRequest, result: PrefetchResult
-    ) -> None:
+    ) -> bool:
         """Store the request's result and wake any waiter.
 
         If the request was abandoned, nothing is stored and, under ``LOCK``,
@@ -1882,6 +2295,9 @@ class PrefetchController(StorageControllerInterface):
         Args:
             request: The request whose result is ready.
             result: The result to publish.
+
+        Returns:
+            ``True`` if the result was published, ``False`` if abandoned.
         """
         with self._prefetch_results_lock:
             abandoned = request.request_id not in self._requests_awaiting_result
@@ -1894,6 +2310,7 @@ class PrefetchController(StorageControllerInterface):
         # keys _finish_request already released.
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
             self._release_all_locks(request)
+        return not abandoned
 
     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
         """Give up on a request after an error: return everything it holds,

@@ -124,7 +124,9 @@ include every configured manager, a shadow L1 of borrowed views among them
 (`StorageManagerConfig.write_policy`, default `"default"`; there is no CLI
 flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
-group in its selected manager. A key its L1 cannot allocate is omitted from
+group in its selected manager (triggering on-demand L1 eviction with a single
+OOM-subset retry when free bytes fall short, even below `trigger_watermark`).
+A key its L1 still cannot allocate is omitted from
 the result: there is no overflow to another L1. The default policy sends every
 key to the first L1 in placement order. See
 `l1_manager/l1-manager-types.md` for the policy registry.
