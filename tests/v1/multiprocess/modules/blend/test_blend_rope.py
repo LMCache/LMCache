@@ -456,3 +456,102 @@ def test_native_plan_fp8_key_bf16_cache():
         torch.testing.assert_close(
             got.to(torch.float32), ref.to(torch.float32), atol=0.07, rtol=0.07
         )
+
+
+@_gpu
+def test_native_plan_fp8_latent_window():
+    """A per-tensor fp8 MLA latent through the native plan: uint8 rows of
+    e4m3 bits with the rope dims trailing the content. Only the window is
+    dequant-rotate-requanted; the content bytes are staged verbatim."""
+    cuda_ops = _cuda_ops()
+    if not hasattr(cuda_ops, "execute_cb_retrieve_plan_flat"):
+        pytest.skip("cuda_ops build lacks execute_cb_retrieve_plan_flat")
+    torch.manual_seed(3)
+    device = torch.device(torch_device_type)
+    nl, spc, max_pos = 2, 8, 4096
+    n_chunks = 2
+
+    cache_bf16, _ = _cos_sin_cache(max_pos, _ROPE, device)
+    host_u8 = [
+        torch.randn(1, nl, spc, _HIDDEN, dtype=_DTYPE, device=device)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .cpu()
+        .pin_memory()
+        for _ in range(n_chunks)
+    ]
+    slots = [
+        torch.zeros(1, nl, spc, _HIDDEN, dtype=torch.uint8, device=device)
+        for _ in range(n_chunks)
+    ]
+    old_sts, cur_sts = [128, 512], [640, 96]
+
+    try:
+        spec = cuda_ops.CBGroupSpec(
+            paged_kv_ptrs=0,
+            temp_buffer_ptrs=[s.data_ptr() for s in slots],
+            num_layers=nl,
+            slot_tokens=spc,
+            hidden_elems=_HIDDEN,
+            element_size=1,
+            engine_kv_format=lmcache_native.EngineKVFormat.NL_X_NB_BS_HS,
+            page_buffer_size=1,
+            block_size=1,
+            head_size=_ROPE,
+            slot_mapping_base=0,
+            slot_mapping_capacity=0,
+            cos_sin_cache=cache_bf16.data_ptr(),
+            rot_dim=_ROPE,
+            rope_num_kv_heads=1,
+            rope_head_stride=_HIDDEN,
+            key_scalar_type=24,  # at::ScalarType::Float8_e4m3fn
+            cache_scalar_type=15,  # at::ScalarType::BFloat16
+            is_neox=False,
+            rope_base_offset=_CONTENT,  # bytes: one per fp8 element
+        )
+    except TypeError:
+        pytest.skip("cuda_ops build predates the fp8 / offset CBGroupSpec fields")
+
+    chunk_bytes = nl * spc * _HIDDEN
+    staging = [
+        (slots[i].data_ptr(), host_u8[i].data_ptr(), chunk_bytes, 0)
+        for i in range(n_chunks)
+    ]
+    ropes = [(0, i, old_sts[i], cur_sts[i]) for i in range(n_chunks)]
+    step_offsets = [(len(staging), len(ropes), 0)]
+    cuda_ops.execute_cb_retrieve_plan_flat(
+        device,
+        1 << 26,
+        [spec],
+        np.asarray(staging, dtype=np.int64),
+        np.asarray(ropes, dtype=np.int64),
+        np.zeros((0, 4), dtype=np.int64),
+        np.asarray(step_offsets, dtype=np.int64),
+    )
+    torch_dev.synchronize()
+
+    for i in range(n_chunks):
+        rows = host_u8[i][0].reshape(nl * spc, _HIDDEN).to(device)
+        ramp = torch.arange(spc, device=device).repeat(nl)
+        ref = _reference_rerope_fp8(
+            rows[:, _CONTENT:].contiguous(),
+            old_sts[i] + ramp,
+            cur_sts[i] + ramp,
+            cache_bf16,
+            1,
+            _ROPE,
+        )
+        got = slots[i][0].reshape(nl * spc, _HIDDEN)
+        assert torch.equal(got[:, :_CONTENT], rows[:, :_CONTENT]), (
+            f"chunk {i}: content bytes changed"
+        )
+        assert not torch.equal(got[:, _CONTENT:], rows[:, _CONTENT:]), (
+            f"chunk {i}: rope window was not rotated"
+        )
+        # One e4m3 quantization step of slack for round-to-nearest-even ties.
+        torch.testing.assert_close(
+            got[:, _CONTENT:].contiguous().view(torch.float8_e4m3fn).to(torch.float32),
+            ref.to(torch.float32),
+            atol=0.07,
+            rtol=0.07,
+        )
