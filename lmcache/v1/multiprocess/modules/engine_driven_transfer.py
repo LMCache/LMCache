@@ -2,7 +2,7 @@
 """Engine-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 import threading
@@ -93,7 +93,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "engine_driven_transfer"
-    _liveness_targets: Sequence[InstanceLivenessTarget] = ()
+    _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -113,8 +113,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
         # Guards _engine_driven_contexts and _strategies together (the reaper
-        # mutates them off the MQ main loop). Leaf lock, never held with
-        # _pending_shm_lock.
+        # mutates them outside the request handlers). Leaf lock, never held
+        # with _pending_shm_lock.
         self._lock = threading.Lock()
         # Reserved keys of each pending SHM store, mapped to their L1 owner.
         self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, int]] = {}
@@ -651,6 +651,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 registered group or names a chunk outside the key's range.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
         group_keys = self._group_keys_for(entry, key)
         if skipped_chunks:
             if group_keys is None or len(skipped_chunks) != len(group_keys):
@@ -675,7 +678,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             group_keys=group_keys,
             skipped_chunks=skipped_chunks,
         )
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         session.extras["store_start_time"] = time.perf_counter()
         self._start_transfer(
             key,
@@ -723,8 +726,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
         last_page = chunk_count == 0
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         st = None
         result = False
         try:
@@ -816,6 +822,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
         chunk_size = entry.chunk_size
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
         total = (key.end - key.start) // chunk_size
@@ -867,7 +876,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     key, instance_id, chunk_start, end, window_keys, window_firsts
                 )
             raise
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         if chunk_start == 0:
             session.extras["retrieve_start_time"] = time.perf_counter()
             if response.success:
@@ -964,7 +973,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             Whether the transfer is recorded as successful.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         st = session.extras.pop("retrieve_start_time", None)
         with self._lock:
             unread = self._unread_retrieve_pages.pop(

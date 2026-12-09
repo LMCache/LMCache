@@ -88,8 +88,11 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
             --index-strategy unsafe-best-match ; \
     fi && \
     python3 -c 'import torch; print("TORCH=", torch.__version__, "HIP=", torch.version.hip)' && \
+    . tools/ensure_rust.sh && \
     BUILD_WITH_HIP=1 CXX=hipcc python3 setup.py bdist_wheel --dist-dir=dist_lmcache && \
-    uv pip install ./dist_lmcache/*.whl --verbose
+    uv pip install ./dist_lmcache/*.whl --verbose && \
+    uv pip install -r requirements/valkey.txt && \
+    python3 -c 'from glide_sync import GlideClient'
 
 WORKDIR /workspace
 ENTRYPOINT ["/opt/venv/bin/vllm", "serve"]
@@ -118,8 +121,11 @@ RUN . /opt/venv/bin/activate && \
     git clone --depth 1 -b ${LMCACHE_RELEASE_VERSION} \
         https://github.com/LMCache/LMCache.git /tmp/lmcache && \
     cd /tmp/lmcache && \
+    { [ ! -f tools/ensure_rust.sh ] || . tools/ensure_rust.sh; } && \
     uv pip install -r requirements/build.txt && \
     BUILD_WITH_HIP=1 CXX=hipcc uv pip install --no-build-isolation . --verbose && \
+    uv pip install -r requirements/valkey.txt && \
+    python3 -c 'from glide_sync import GlideClient' && \
     rm -rf /tmp/lmcache
 
 WORKDIR /workspace
