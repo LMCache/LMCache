@@ -210,8 +210,16 @@ STORE [kC, B)                         blocks: ceil(B / T)        one object per 
   stores run in order on the server.
 - **Pinning**: a boundary-state block is not in the request's block table and
   vLLM would free it once the request moves on. The connector pins it
-  (`BlockPool.touch`) when it queues the store and unpins it when the request
-  shows up in `finished_sending`. One block per Mamba group per request.
+  (`BlockPool.touch`) when it queues the store, through the scheduler
+  adapter's `StorePins`, and the store carries the pin's id
+  (`LoadStoreOp.pin_id`). Each worker reports the id once its store ended,
+  in the connector's worker metadata (`LMCacheMPWorkerMetadata.ended_pins`,
+  summed over the workers by `aggregate()`), and the block is unpinned once
+  every worker has reported it: one to a few steps after the store, not
+  after the request's decode. Whatever a request still pins is unpinned when
+  it shows up in `finished_sending`. The detached Mamba checkpoint a
+  full-chunk store reads in place of its table slot is pinned and released
+  the same way.
 - Each tail is stored once (`tracker.unfull_chunk_boundaries`), and not at
   all if the request's own lookup already hit it.
 - Blocks below `B` must not change after the store is sent. Attention rows

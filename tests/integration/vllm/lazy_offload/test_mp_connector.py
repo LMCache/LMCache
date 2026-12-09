@@ -41,6 +41,7 @@ from lmcache.integration.vllm.lmcache_mp_metrics import (  # noqa: E402
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     LoadStoreOp,
+    StorePins,
 )
 from lmcache.v1.common.token_codec import (  # noqa: E402
     pack_token_ids,
@@ -126,6 +127,7 @@ class _FakeSchedulerAdapter:
         self.lmcache_tokens_per_chunk = TOKENS_PER_BLOCK
         self.lookup_requests: list[str] = []
         self.cleaned_up_lookups: list[str] = []
+        self.store_pins = StorePins(num_workers=1)
 
     def end_session(self, request_id: str) -> None:
         """Record one LMCache session teardown."""

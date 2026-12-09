@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``StorePins``: the GPU blocks the scheduler pins for stores to read, held
+until every worker reported the store's end, against vLLM's own block pool."""
+
+# Third Party
+import pytest
+
+pytest.importorskip("vllm", reason="StorePins pins blocks of vLLM's BlockPool")
+
+# Third Party
+from vllm.v1.core.block_pool import BlockPool  # noqa: E402
+
+# First Party
+from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
+    LMCacheMPWorkerMetadata,
+)
+from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
+    StorePins,
+)
+
+NUM_WORKERS = 8
+
+
+def _pins_and_blocks(num_blocks: int) -> tuple[StorePins, BlockPool, list[int]]:
+    """A ``StorePins`` bound to a real pool, and ``num_blocks`` blocks that
+    vLLM allocated (each held once by vLLM)."""
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    pins = StorePins(num_workers=NUM_WORKERS)
+    pins.bind_block_pool(pool)
+    block_ids = [block.block_id for block in pool.get_new_blocks(num_blocks)]
+    return pins, pool, block_ids
+
+
+def _ref_counts(pool: BlockPool, block_ids: list[int]) -> list[int]:
+    return [pool.blocks[block_id].ref_cnt for block_id in block_ids]
+
+
+def _drop_vllm_refs(pool: BlockPool, block_ids: list[int]) -> None:
+    """vLLM lets go of the blocks, as align-mode Mamba does with old states."""
+    pool.free_blocks([pool.blocks[block_id] for block_id in block_ids])
+
+
+def test_pin_holds_blocks_until_every_worker_reported_the_store():
+    pins, pool, block_ids = _pins_and_blocks(2)
+    num_free = pool.get_num_free_blocks()
+
+    pin_id = pins.pin("req-0", block_ids)
+    _drop_vllm_refs(pool, block_ids)
+
+    assert pin_id is not None
+    assert _ref_counts(pool, block_ids) == [1, 1]
+    # The reports come over several steps; the last worker's frees the blocks.
+    pins.on_stores_ended({pin_id: NUM_WORKERS - 1})
+    assert _ref_counts(pool, block_ids) == [1, 1]
+    assert pins.has_pins("req-0")
+    pins.on_stores_ended({pin_id: 1})
+    assert _ref_counts(pool, block_ids) == [0, 0]
+    assert pool.get_num_free_blocks() == num_free + 2
+    assert not pins.has_pins("req-0")
+
+
+@pytest.mark.parametrize("bind_pool", [True, False])
+def test_nothing_is_pinned_without_blocks_or_pool(bind_pool: bool):
+    pins, pool, block_ids = _pins_and_blocks(1)
+    if not bind_pool:
+        pins = StorePins(num_workers=NUM_WORKERS)
+
+    assert pins.pin("req-0", []) is None
+    if not bind_pool:
+        assert pins.pin("req-0", block_ids) is None
+    assert not pins.has_pins("req-0")
+    assert _ref_counts(pool, block_ids) == [1]
+
+
+def test_pins_of_one_request_end_independently():
+    """A request preempted between two stores of the same boundary holds two
+    pins; each goes when its own store has ended everywhere."""
+    pins, pool, block_ids = _pins_and_blocks(2)
+    first = pins.pin("req-0", block_ids[:1])
+    second = pins.pin("req-0", block_ids[1:])
+    _drop_vllm_refs(pool, block_ids)
+    assert first is not None and second is not None and first != second
+
+    pins.on_stores_ended({first: NUM_WORKERS, second: NUM_WORKERS - 1})
+
+    assert _ref_counts(pool, block_ids) == [0, 1]
+    assert pins.has_pins("req-0")
+
+
+def test_release_request_frees_only_its_pins_and_late_reports_are_ignored():
+    pins, pool, block_ids = _pins_and_blocks(3)
+    early = pins.pin("req-0", block_ids[:1])
+    late = pins.pin("req-0", block_ids[1:2])
+    other = pins.pin("req-1", block_ids[2:])
+    _drop_vllm_refs(pool, block_ids)
+    assert early is not None and late is not None and other is not None
+    pins.on_stores_ended({early: NUM_WORKERS, late: 3})
+
+    pins.release_request("req-0")
+    # Reports of the released pin arrive after the backstop.
+    pins.on_stores_ended({late: NUM_WORKERS - 3})
+    pins.release_request("req-0")
+
+    assert _ref_counts(pool, block_ids) == [0, 0, 1]
+    assert not pins.has_pins("req-0")
+    assert pins.has_pins("req-1")
+
+
+def test_worker_metadata_sums_ended_pins_over_workers():
+    metas = [
+        LMCacheMPWorkerMetadata(completed_store_requests={}, ended_pins={3: 1}),
+        LMCacheMPWorkerMetadata(completed_store_requests={}),
+        LMCacheMPWorkerMetadata(completed_store_requests={}, ended_pins={3: 1, 4: 1}),
+    ]
+
+    merged = metas[0].aggregate(metas[1]).aggregate(metas[2])
+
+    assert isinstance(merged, LMCacheMPWorkerMetadata)
+    assert merged.ended_pins == {3: 2, 4: 1}
+    assert metas[0].ended_pins == {3: 1}

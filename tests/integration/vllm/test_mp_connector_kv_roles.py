@@ -48,7 +48,10 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPConnectorMetadata,
 )
 from lmcache.integration.vllm.utils import mm_hash_to_token_values  # noqa: E402
-from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
+from lmcache.integration.vllm.vllm_multi_process_adapter import (
+    LoadStoreOp,
+    StorePins,
+)
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
@@ -144,7 +147,9 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(
         KVConnectorBase_V1, "on_kv_cache_ready", MagicMock(), raising=False
     )
-    scheduler = MagicMock(lmcache_tokens_per_chunk=4)
+    scheduler = MagicMock(
+        lmcache_tokens_per_chunk=4, store_pins=StorePins(num_workers=1)
+    )
     scheduler.check_lookup_result.return_value = 0
     scheduler.report_request_snapshot.return_value = True
     transfer = MagicMock()

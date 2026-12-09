@@ -754,10 +754,14 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             breaks the request's stored-prefix chain so later chunks are not
             stored unreachable. ``aggregate()`` unions the sets: one rank's
             failure breaks the chain even when the other ranks succeeded.
+        ended_pins: Pins whose store ended on this worker, as
+            ``{pin_id: 1}``; ``aggregate()`` sums the counts per pin. Unlike
+            the fields above, it is filled without lazy offload too.
     """
 
     completed_store_requests: dict[str, int]
     failed_store_requests: set[str] = field(default_factory=set)
+    ended_pins: dict[int, int] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -768,16 +772,20 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             other: The report of another rank, for the same scheduler step.
 
         Returns:
-            A new metadata whose completion counts are summed per request,
-            and whose failed-request sets are unioned.
+            A new metadata whose completion counts are summed per request
+            and per pin, and whose failed-request sets are unioned.
         """
         assert isinstance(other, LMCacheMPWorkerMetadata)
         merged = dict(self.completed_store_requests)
         for k, v in other.completed_store_requests.items():
             merged[k] = merged.get(k, 0) + v
+        ended_pins = dict(self.ended_pins)
+        for pin_id, count in other.ended_pins.items():
+            ended_pins[pin_id] = ended_pins.get(pin_id, 0) + count
         return LMCacheMPWorkerMetadata(
             completed_store_requests=merged,
             failed_store_requests=(
                 self.failed_store_requests | other.failed_store_requests
             ),
+            ended_pins=ended_pins,
         )
