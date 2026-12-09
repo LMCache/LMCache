@@ -106,3 +106,24 @@ def test_core_device_import_gate(
         assert result.returncode == 1, result.stdout + result.stderr
         assert relative in result.stdout
         assert expected_target in result.stdout
+
+
+def test_core_device_import_gate_rejects_scalar_target(checkout: Path) -> None:
+    path = checkout / _RULES
+    rules = yaml.safe_load(path.read_text(encoding="utf-8"))
+    importer = "lmcache.v1.server_common.assemble"
+    rules["core_device_assembly"][importer] = "lmcache.v1.platform.devices.sample.backend"
+    path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(_CHECKER), "--root", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert (
+        f"core_device_assembly targets for {importer!r} must be a list of strings"
+        in result.stderr
+    )

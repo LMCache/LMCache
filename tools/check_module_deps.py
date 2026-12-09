@@ -66,7 +66,7 @@ def load_rules(path: Path) -> Rules:
 
     Raises:
         OSError: If the file cannot be read.
-        ValueError: If an exception line is not ``"<a> -> <b>"``.
+        ValueError: If an exception line or ``core_device_assembly`` is invalid.
     """
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     packages = [
@@ -78,6 +78,21 @@ def load_rules(path: Path) -> Rules:
         if not arrow:
             raise ValueError(f"exception {line!r} is not '<a> -> <b>'")
         exceptions.append((importer.strip(), target.strip()))
+    core_device_assembly = data.get("core_device_assembly", {})
+    if not isinstance(core_device_assembly, dict):
+        raise ValueError(f"{path}: core_device_assembly must be a mapping")
+    for importer, targets in core_device_assembly.items():
+        if not isinstance(importer, str):
+            raise ValueError(
+                f"{path}: core_device_assembly importer {importer!r} must be a string"
+            )
+        if not isinstance(targets, list) or not all(
+            isinstance(target, str) for target in targets
+        ):
+            raise ValueError(
+                f"{path}: core_device_assembly targets for {importer!r} "
+                "must be a list of strings"
+            )
     return Rules(
         default=data["default"],
         packages=sorted(packages, key=lambda item: -len(item[0])),
@@ -85,7 +100,7 @@ def load_rules(path: Path) -> Rules:
         outside=data["outside"],
         allowed=data["allowed"],
         exceptions=exceptions,
-        core_device_assembly=data.get("core_device_assembly", {}),
+        core_device_assembly=core_device_assembly,
     )
 
 
