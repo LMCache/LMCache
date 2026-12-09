@@ -21,6 +21,7 @@ pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 # Third Party
 from vllm.config import KVTransferConfig, VllmConfig  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
+    KVConnectorBase_V1,
     KVConnectorRole,
 )
 from vllm.v1.core.sched.output import SchedulerOutput  # noqa: E402
@@ -300,6 +301,10 @@ def test_option_requires_the_lmcache_driven_transfer_mode(
     """Only the lmcache-driven server store skips the chunks the scheduler
     does not keep, so an engine-driven worker refuses the option."""
     transfer = MagicMock(spec=LMCacheDrivenTransferContext if lmcache_driven else None)
+    # Register through the readiness hook on every vLLM, also one without it.
+    monkeypatch.setattr(
+        KVConnectorBase_V1, "on_kv_cache_ready", MagicMock(), raising=False
+    )
     monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda config: {})
     monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", MagicMock())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: CHUNK)
@@ -316,11 +321,12 @@ def test_option_requires_the_lmcache_driven_transfer_mode(
 
     worker = LMCacheMPConnector(_config(8), KVConnectorRole.WORKER)
     try:
+        worker.register_kv_caches(kv_caches)
         if lmcache_driven:
-            worker.register_kv_caches(kv_caches)
+            worker.on_kv_cache_ready()
         else:
             with pytest.raises(ValueError, match="sparse_state_every_n_chunks"):
-                worker.register_kv_caches(kv_caches)
+                worker.on_kv_cache_ready()
     finally:
         worker.shutdown()
 
@@ -328,5 +334,6 @@ def test_option_requires_the_lmcache_driven_transfer_mode(
     plain = LMCacheMPConnector(_config(0), KVConnectorRole.WORKER)
     try:
         plain.register_kv_caches(kv_caches)
+        plain.on_kv_cache_ready()
     finally:
         plain.shutdown()
