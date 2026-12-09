@@ -20,6 +20,7 @@ pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 # Third Party
 from vllm.config import KVTransferConfig, VllmConfig  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
+    KVConnectorBase_V1,
     KVConnectorRole,
 )
 from vllm.v1 import kv_cache_interface  # noqa: E402
@@ -498,6 +499,10 @@ def _schedule(
 @pytest.fixture
 def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Stub transport, telemetry and GPU resources, keeping connector logic real."""
+    # Register through the readiness hook on every vLLM, also one without it.
+    monkeypatch.setattr(
+        KVConnectorBase_V1, "on_kv_cache_ready", MagicMock(), raising=False
+    )
     scheduler = MagicMock(lmcache_tokens_per_chunk=CHUNK)
     scheduler.check_lookup_result.return_value = 0
     transfer = MagicMock()
@@ -553,6 +558,7 @@ def connectors(
     scheduler._windowed_group_tokens = {0: CHUNK}
     scheduler.bind_gpu_block_pool(mock_io.pool)
     worker.register_kv_caches(mock_io.kv_caches)
+    worker.on_kv_cache_ready()
     try:
         yield scheduler, worker
     finally:
