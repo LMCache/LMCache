@@ -1006,6 +1006,51 @@ class TestPortableFileNames:
         finally:
             adpt.close()
 
+    # Valid salts (<= 128 chars) whose encoded form exceeds the 128-char
+    # cache_salt limit of ObjectKeyIdentity.
+    _SALTS_LONGER_ONCE_ENCODED = [
+        "租户" * 10,
+        "dynamo-cache-salt:" + "a" * 109,
+    ]
+
+    @pytest.mark.parametrize("salt", _SALTS_LONGER_ONCE_ENCODED)
+    def test_salt_longer_than_128_once_encoded_gets_a_valid_name(
+        self, salt: str
+    ) -> None:
+        for model_name in ("test_model", "m" * 150):
+            key = create_object_key(1, model_name=model_name, cache_salt=salt)
+            name = _object_key_to_filename(key)
+            assert name.endswith(".bin")
+            assert not self._REJECTED & set(name)
+            assert len(name.encode()) + TMP_SUFFIX_LEN <= FS_NAME_MAX_BYTES
+        assert name.startswith(FS_LONG_NAME_PREFIX)
+
+    @pytest.mark.parametrize("salt", _SALTS_LONGER_ONCE_ENCODED)
+    def test_salt_longer_than_128_once_encoded_stores_and_looks_up(
+        self, tmp_path: Path, salt: str
+    ) -> None:
+        """The lookup must complete for a stored key and for one that only
+        reaches the on-disk check."""
+        buffer = torch.empty(
+            PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8, device="cpu"
+        )
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        stored = create_object_key(1, cache_salt=salt)
+        absent = create_object_key(2, cache_salt=salt)
+        try:
+            store_and_wait(adpt, [stored], [create_memory_obj(buffer, page_index=0)])
+            assert len(list_data_files(tmp_path)) == 1
+            task_id = adpt.submit_lookup_and_lock_task(
+                [stored, absent], {0: _EMPTY_LAYOUT}
+            )
+            assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd())
+            bitmap = adpt.query_lookup_and_lock_result(task_id)
+            assert bitmap is not None
+            assert bitmap.test(0) and not bitmap.test(1)
+            adpt.submit_unlock([stored])
+        finally:
+            adpt.close()
+
 
 # =============================================================================
 # Eviction / Delete Interface Tests

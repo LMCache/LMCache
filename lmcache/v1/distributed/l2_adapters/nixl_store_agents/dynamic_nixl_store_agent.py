@@ -8,7 +8,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 import asyncio
-import dataclasses
 import hashlib
 import os
 import uuid
@@ -25,7 +24,7 @@ from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.key_codec import (
     FS_LONG_NAME_PREFIX,
     FS_NAME_MAX_BYTES,
-    format_storage_key,
+    encode_tags,
 )
 
 #: Salt characters kept verbatim in a file name. Every other character is
@@ -73,13 +72,16 @@ def _object_key_to_filename(key: ObjectKey) -> str:
     Returns:
         A deterministic object name that is safe to use as a file name.
     """
+    # The encoded salt goes into the name string, not back into the key:
+    # ObjectKeyIdentity caps cache_salt at 128 chars, and encoding lengthens it.
     encoded_salt = _encode_salt(key.cache_salt)
-    if encoded_salt != key.cache_salt:
-        key = dataclasses.replace(
-            key, identity=dataclasses.replace(key.identity, cache_salt=encoded_salt)
-        )
-    name = format_storage_key(
-        key, "{model}_{rank}_{group}_{hash}{suffix}.bin", model_separator="--"
+    token = encode_tags(key.identity.tags)
+    suffix = f"@{encoded_salt}" if encoded_salt else ""
+    if token:
+        suffix = f"@{encoded_salt}@{token}"
+    name = (
+        f"{key.model_name.replace('/', '--')}_{key.kv_rank:08x}_"
+        f"{key.object_group_id:x}_{key.chunk_hash.hex()}{suffix}.bin"
     )
     if len(name.encode("utf-8")) + TMP_SUFFIX_LEN <= FS_NAME_MAX_BYTES:
         return name
