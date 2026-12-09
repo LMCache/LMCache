@@ -46,20 +46,20 @@ including lazy and type-only imports.
 Which packages make up each part, and where the files the diagram does not draw
 belong, is in `tools/module_deps.yaml`.
 
-## Device implementation imports in Core
+## Device implementation imports from Core
 
-Server Core imports the platform's contracts and factories, such as
-`BaseCacheContext`, `create_cache_context`, and `device_ops`. The
-`check-module-deps` pre-commit hook rejects direct imports of the concrete device
-packages listed in `device_implementations`. The list also covers the legacy GPU
-copy and GDS modules used by the original MP DMA paths. Device implementation
-modules can share lower-level implementation code.
+The `check-core-device-imports` pre-commit hook checks the server part for
+direct imports of `lmcache.v1.platform.devices` and the native operations
+modules classified as platform in the rules file. A newly added device under
+`platform.devices` is covered automatically. Core uses the public platform
+interfaces and factories, including `device_ops` and `create_cache_context`.
 
-Only named assembly entry points may import concrete modules listed for them in
-`core_device_entry_points`. Entries match the importer and target exactly.
-`legacy_core_device_imports` records the three imports already present in the
-older MP DMA implementation so the gate can land independently of the migration.
-Remove those entries after the DMA assembly migration lands.
+An assembly entry point that needs a concrete import must declare the exact
+importing module and exact target in `core_device_assembly` in
+`tools/module_deps.yaml`. This check uses the same import scanner as the
+dependency graph, including its limits for dynamic imports. Device-specific
+code outside the implementation namespaces follows the normal dependency
+graph until it is moved behind the platform boundary.
 
 ## What counts as an import
 

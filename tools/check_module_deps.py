@@ -5,8 +5,7 @@ The rules file is the only source of the dependency tree; this script reads it
 and reports every import between parts that no chain of ``allowed`` arrows
 permits and no ``exceptions`` line covers. It also fails on an exception that
 matches nothing, on arrows that form a cycle, and when
-docs/design/MODULE_DEPENDENCIES.md disagrees with ``allowed``. The same
-import scan also checks that server Core uses platform interfaces and factories.
+docs/design/MODULE_DEPENDENCIES.md disagrees with ``allowed``.
 
 Import statements count wherever they are, including ``TYPE_CHECKING`` blocks
 and function bodies, as do attribute chains such as ``lmcache.v1.client.x``.
@@ -44,9 +43,7 @@ class Rules:
             directly.
         exceptions: ``(importer, target)`` pairs; each side is a part name or a
             package.
-        device_implementations: Package prefixes for concrete device code.
-        core_device_entry_points: Exact imports allowed at assembly boundaries.
-        legacy_core_device_imports: Exact imports pending removal from Core.
+        core_device_assembly: Exact import edges allowed at assembly entry points.
     """
 
     default: str
@@ -55,9 +52,7 @@ class Rules:
     outside: list[str]
     allowed: dict[str, list[str]]
     exceptions: list[tuple[str, str]]
-    device_implementations: list[str]
-    core_device_entry_points: dict[str, list[str]]
-    legacy_core_device_imports: dict[str, list[str]]
+    core_device_assembly: dict[str, list[str]]
 
 
 def load_rules(path: Path) -> Rules:
@@ -90,9 +85,7 @@ def load_rules(path: Path) -> Rules:
         outside=data["outside"],
         allowed=data["allowed"],
         exceptions=exceptions,
-        device_implementations=data["device_implementations"],
-        core_device_entry_points=data["core_device_entry_points"],
-        legacy_core_device_imports=data["legacy_core_device_imports"],
+        core_device_assembly=data.get("core_device_assembly", {}),
     )
 
 
@@ -230,7 +223,7 @@ def _attribute_chain(node: ast.Attribute) -> str:
     return ".".join([value.id, *reversed(parts)])
 
 
-def _imports(
+def module_imports(
     module: str, path: Path, modules: set[str], rules: Rules
 ) -> list[tuple[int, str]]:
     """Return ``(line, imported module)`` for every import in one module."""
@@ -274,7 +267,7 @@ def _imports(
     return found
 
 
-def _collect_modules(root: Path) -> dict[str, Path]:
+def collect_modules(root: Path) -> dict[str, Path]:
     modules = {}
     for path in sorted((root / "lmcache").rglob("*.py")):
         parts = list(path.relative_to(root).with_suffix("").parts)
@@ -303,10 +296,6 @@ def _reachable(allowed: dict[str, list[str]]) -> dict[str, set[str]]:
     return reach
 
 
-def _is_device_implementation(module: str, rules: Rules) -> bool:
-    return any(_within(module, package) for package in rules.device_implementations)
-
-
 def check(root: Path, rules: Rules) -> tuple[list[str], list[str]]:
     """Find imports that break the tree, and exceptions that match nothing.
 
@@ -324,7 +313,7 @@ def check(root: Path, rules: Rules) -> tuple[list[str], list[str]]:
     Raises:
         SyntaxError: If a module under ``root/lmcache`` cannot be parsed.
     """
-    modules = _collect_modules(root)
+    modules = collect_modules(root)
     reachable = _reachable(rules.allowed)
     violations: list[str] = []
     used: set[tuple[str, str]] = set()
@@ -332,22 +321,7 @@ def check(root: Path, rules: Rules) -> tuple[list[str], list[str]]:
         source = part_of(module, rules)
         if source is None:
             continue
-        is_core = source == "server" and not _is_device_implementation(module, rules)
-        allowed_device_imports = {
-            *rules.core_device_entry_points.get(module, []),
-            *rules.legacy_core_device_imports.get(module, []),
-        }
-        for line, target in dict.fromkeys(_imports(module, path, set(modules), rules)):
-            location = f"{path.relative_to(root).as_posix()}:{line}"
-            if (
-                is_core
-                and _is_device_implementation(target, rules)
-                and target not in allowed_device_imports
-            ):
-                violations.append(
-                    f"{location}: Core imports a device implementation "
-                    f"({module} -> {target})"
-                )
+        for line, target in module_imports(module, path, set(modules), rules):
             target_part = part_of(target, rules)
             if target_part is None or target_part == source:
                 continue
@@ -362,6 +336,7 @@ def check(root: Path, rules: Rules) -> tuple[list[str], list[str]]:
             if covering:
                 used.update(covering)
                 continue
+            location = f"{path.relative_to(root).as_posix()}:{line}"
             violations.append(
                 f"{location}: {source} -> {target_part} ({module} -> {target})"
             )
