@@ -270,7 +270,7 @@ def normalize_and_discover_per_layer_formats(
     Returns:
         ``(normalized_kv_caches, engine_kv_formats)``: the canonical KV cache
         structure and one format per layer (length equals the layer count),
-        ready for :func:`lmcache.v1.kv_layer_groups.group_layers_by_identity`.
+        ready for :func:`lmcache.v1.common.kv_layer_groups.group_layers_by_identity`.
     """
 
     # Detect the whole structure once. A format that isn't a per-layer list (a
@@ -532,8 +532,8 @@ def _pick_layout_probe_tensor(
     #   tensor packing all layers along dim-1; indexing dim-0
     #   (= NB) would yield a per-block slice, so return the whole
     #   tensor (its ``stride(0)`` is the authoritative per-NB step).
-    # - SGL MHA: outer list is K/V (length 2), inner list is
-    #   per-layer; K & V share shape/stride by construction.
+    # - K/V-list formats: outer list is K/V (length 2), inner list is
+    #   per-layer; K and V share shape/stride by construction.
     # - Other formats: ``kv_caches`` is already a per-layer list.
     if lmcache_native.is_cross_layer(engine_kv_format):
         if not isinstance(kv_caches, torch.Tensor):
@@ -871,6 +871,11 @@ def _get_head_size_view(
         raise ValueError(f"k/v shape mismatch after decode: {k.shape} vs {v.shape}")
 
     return k.view(nb * bs, nh * hs), v.view(nb * bs, nh * hs)
+
+
+def cdiv(a: int, b: int) -> int:
+    """Ceiling division."""
+    return -(a // -b)
 
 
 def round_down(x: int, y: int) -> int:

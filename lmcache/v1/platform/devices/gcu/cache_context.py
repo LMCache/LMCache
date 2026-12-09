@@ -27,6 +27,7 @@ from lmcache import torch_dev
 from lmcache.v1.common.buffer_registration import BufferRegistration
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.group_view import engine_group_layer_indices
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import (
     LayoutHints,
@@ -34,7 +35,6 @@ from lmcache.v1.common.utils import (
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.stub_cpu_device import StubStream
@@ -420,6 +420,7 @@ class GcuCacheContext(BaseCacheContext):
         process's GPUs for the process lifetime.
         """
         self.cuda_stream_.synchronize()
+        self.close_dma_contexts()
         if self._buffer_registration is not None:
             with torch_dev.stream(self.cuda_stream_):
                 self._buffer_registration.deregister(self._temp_buffer.buffer)
@@ -540,3 +541,7 @@ class GcuCacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)
