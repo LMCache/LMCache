@@ -59,6 +59,7 @@ Available Commands
      - Show detailed status of a running LMCache service.
    * - :doc:`fsck`
      - Check an FS L2 cache directory for integrity problems (read-only).
+       Requires the full install.
    * - :doc:`ping`
      - Liveness check for LMCache or vLLM servers.
    * - :doc:`query`

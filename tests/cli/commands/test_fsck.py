@@ -4,6 +4,8 @@
 # Standard
 import argparse
 import json
+import subprocess
+import sys
 
 # Third Party
 import pytest
@@ -102,3 +104,27 @@ def test_invalid_tmp_dir_is_a_usage_error(tmp_path, capsys, tmp_dir):
 
     assert _run(_args(tmp_path, tmp_dir=tmp_dir)) == 2
     assert "tmp_dir" in capsys.readouterr().err
+
+
+_PROBE = """
+import sys
+
+sys.modules["torch"] = None
+
+from lmcache.cli.main import main
+main(sys.argv[1:])
+"""
+
+
+def test_command_loads_without_torch():
+    """CLI discovery must not pull the decoder runtime into every command."""
+    result = subprocess.run(
+        [sys.executable, "-c", _PROBE, "fsck", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    assert "--tmp-dir" in result.stdout

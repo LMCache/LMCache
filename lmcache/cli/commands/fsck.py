@@ -7,18 +7,22 @@ Usage::
     lmcache fsck /mnt/cache --tmp-dir staging --workers 8
 """
 
+# Future
+from __future__ import annotations
+
 # Standard
 from pathlib import Path
+from typing import TYPE_CHECKING
 import argparse
 import json
 import sys
 
 # First Party
 from lmcache.cli.commands.base import BaseCommand, positive_int
-from lmcache.v1.distributed.l2_adapters.fs_integrity import (
-    FsckReport,
-    scan_fs_directory,
-)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.fs_integrity import FsckReport
 
 EXIT_PROBLEMS = 1
 EXIT_USAGE = 2
@@ -106,6 +110,20 @@ class FsckCommand(BaseCommand):
         )
 
     def execute(self, args: argparse.Namespace) -> None:
+        try:
+            # First Party
+            from lmcache.v1.distributed.l2_adapters.fs_integrity import (
+                scan_fs_directory,
+            )
+        except ImportError as exc:
+            print(
+                f"The 'lmcache fsck' command requires the full LMCache package: {exc}",
+                "Install it with: pip install lmcache",
+                sep="\n",
+                file=sys.stderr,
+            )
+            sys.exit(EXIT_USAGE)
+
         try:
             report = scan_fs_directory(
                 args.path, tmp_dir=args.tmp_dir, workers=args.workers
