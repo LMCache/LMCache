@@ -17,7 +17,10 @@ from lmcache.v1.platform.torch_ops._kv_format import (
     _blocked_scale_views,
     _format_spec,
 )
-from lmcache.v1.platform.torch_ops._tensor_from_ptr import _tensor_from_ptr
+from lmcache.v1.platform.torch_ops._tensor_from_ptr import (
+    _device_of_ptr,
+    _tensor_from_ptr,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -250,10 +253,11 @@ def _normalize_lmcache_objects(
 ) -> list[torch.Tensor]:
     """Normalize LMCache object inputs to chunk tensors.
 
-    Accepts either a list of chunk tensors or a ``list[int]`` of raw CPU pointers.
+    Accepts either a list of chunk tensors or a ``list[int]`` of raw pointers.
     When a pointer list is provided *shape_desc*, *lmcache_chunk_size*,
     *format_spec*, and *dtype* must be supplied so the tensors can be
-    reconstructed via :func:`_tensor_from_ptr` on the CPU.
+    reconstructed via :func:`_tensor_from_ptr`. GPU staging buffers and host
+    objects can both supply raw pointers, so resolve each pointer's residency.
     """
     if not isinstance(lmcache_objects_ptrs, list):
         raise TypeError(
@@ -265,7 +269,6 @@ def _normalize_lmcache_objects(
     if isinstance(lmcache_objects_ptrs[0], torch.Tensor):
         return lmcache_objects_ptrs  # type: ignore[return-value]
     if isinstance(lmcache_objects_ptrs[0], int):
-        # Pointer mode: reconstruct chunk tensors (always on CPU).
         if (
             shape_desc is None
             or lmcache_chunk_size is None
@@ -289,7 +292,7 @@ def _normalize_lmcache_objects(
         else:
             chunk_shape = (2, nl, chunk_tokens, nh * hs)
         return [
-            _tensor_from_ptr(ptr, chunk_shape, dtype, "cpu")
+            _tensor_from_ptr(ptr, chunk_shape, dtype, _device_of_ptr(ptr))
             for ptr in lmcache_objects_ptrs
         ]
     raise TypeError(
@@ -317,7 +320,8 @@ def multi_layer_block_kv_transfer(
 
     Args:
         paged_buffer_ptrs_tensor: Paged buffer pointers or tensors.
-        lmcache_objects_ptrs: LMCache object pointers or chunk tensors.
+        lmcache_objects_ptrs: LMCache chunk tensors or raw host pointers.
+            For NVIDIA CUDA transfers, raw device pointers are also supported.
         block_ids: Ordered engine block IDs for the transfer.
         device: Target device for the transfer.
         direction: Transfer direction (H2D or D2H).
