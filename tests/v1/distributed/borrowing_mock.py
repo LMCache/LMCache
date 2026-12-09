@@ -30,7 +30,9 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterConfigBase,
 )
 from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
 from tests.v1.multiprocess.transport_test_utils import (
     lookup_ack,
     lookup_result,

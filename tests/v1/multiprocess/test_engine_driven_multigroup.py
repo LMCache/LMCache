@@ -49,7 +49,9 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     engine_driven_service_pb2 as engine_driven_pb,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
 from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,

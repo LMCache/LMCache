@@ -23,7 +23,9 @@ from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     lmcache_driven_service_pb2 as lmcache_driven_pb,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
 
 if TYPE_CHECKING:
     # Third Party

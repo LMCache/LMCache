@@ -65,7 +65,9 @@ from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     lmcache_driven_service_pb2 as lmcache_driven_pb,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
 from lmcache.v1.transport.grpc.messages import (
     cache_key_from_proto,
     engine_group_info_from_proto,

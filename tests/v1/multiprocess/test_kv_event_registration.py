@@ -29,7 +29,9 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
 from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import (
     engine_group_info_to_proto,

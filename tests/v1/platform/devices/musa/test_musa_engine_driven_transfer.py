@@ -12,8 +12,8 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client.engine_driven_service_pb2 import (
-    RegisterKvCacheEngineDrivenContextResponse,
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
 )
 from tests.v1.multiprocess.test_engine_driven_transfer import (
     _default_key,
@@ -51,7 +51,9 @@ def test_musa_data_context_keeps_layout_validation_device_agnostic(
         lambda *_args, **_kwargs: MagicMock(),
     )
     future = MagicMock()
-    future.result.return_value = RegisterKvCacheEngineDrivenContextResponse()
+    future.result.return_value = (
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    )
     req_client = MagicMock()
     req_client.register_kv_cache_engine_driven_context.return_value = future
     ctx = EngineDrivenTransferContext(1, req_client)
@@ -90,7 +92,9 @@ def test_musa_data_context_store_uses_device_agnostic_gather(
 
     captured_kwargs: dict[str, Any] = {}
     future = MagicMock()
-    future.result.return_value = RegisterKvCacheEngineDrivenContextResponse()
+    future.result.return_value = (
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    )
     monkeypatch.setattr(
         worker_transfer,
         "compute_kv_layout",
@@ -166,7 +170,9 @@ def test_musa_data_context_retrieve_uses_device_agnostic_scatter(
 
     captured_kwargs: dict[str, Any] = {}
     future = MagicMock()
-    future.result.return_value = RegisterKvCacheEngineDrivenContextResponse()
+    future.result.return_value = (
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    )
     monkeypatch.setattr(
         worker_transfer,
         "compute_kv_layout",

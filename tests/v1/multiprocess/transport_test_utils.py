@@ -27,8 +27,12 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
 from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.descriptors import client_method_name, iter_methods
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto

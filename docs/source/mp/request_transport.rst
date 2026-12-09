@@ -83,10 +83,13 @@ servers live under ``lmcache/v1/multiprocess/transport/grpc_impl``. Both take
 endpoint parsing, the client-ID metadata key and the protobuf schemas from
 ``lmcache/v1/transport/grpc``. The schemas in
 ``lmcache/v1/transport/grpc/protos`` define service methods, message fields
-and streaming directions. Package builds generate their Python bindings
-under ``lmcache/v1/transport/grpc/_proto_gen``. ``GrpcMultiprocessClient`` binds one method per RPC from the generated
-descriptors. Engine-module handlers
-receive and return the generated protobuf messages.
+and streaming directions, grouped by server and then by caller:
+``cache_server/client/`` for the engine and SDK APIs and ``cache_server/p2p/``
+for traffic between cache servers. Package builds generate their Python
+bindings under ``lmcache/v1/transport/grpc/_proto_gen`` with the same layout.
+``GrpcMultiprocessClient`` binds one method per RPC from the generated
+descriptors. Engine-module handlers receive and return the generated protobuf
+messages.
 
 After changing a schema, regenerate and validate all bindings with:
 

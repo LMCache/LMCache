@@ -461,7 +461,9 @@ def _start_cache_server(
             from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
                 build_grpc_request_server,
             )
-            from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
+            from lmcache.v1.transport.grpc._proto_gen.cache_server import (
+                p2p as p2p_services,
+            )
 
             p2p_server = build_grpc_request_server(
                 modules_for_service(components.modules, "p2p"),
@@ -476,7 +478,7 @@ def _start_cache_server(
         InitializeL1Usage(event_bus, ctx.storage_manager)
 
         server: RequestServer = create_request_server(
-            modules_for_service(components.modules, "worker"),
+            modules_for_service(components.modules, "client"),
             mp_config,
         )
         startup_resources.callback(server.close)

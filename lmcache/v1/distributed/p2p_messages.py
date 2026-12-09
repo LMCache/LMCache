@@ -10,7 +10,9 @@ from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
 
 
 def _dtype_from_name(name: str) -> torch.dtype:

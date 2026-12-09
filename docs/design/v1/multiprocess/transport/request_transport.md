@@ -125,11 +125,11 @@ not from "ordered RPC" machinery.
 | `grpc+unix` | gRPC over a Unix socket |
 
 The servers use generated descriptors to register services and select unary
-or server-streaming dispatch. Schemas in `protos/cache_server/client/` serve the engine
-and SDK APIs. Schemas in `protos/cache_server/p2p/` serve cache-server traffic. The
-generated packages mirror these directories, and each listener registers
-services from its package. Dispatch passes each request to its engine-module
-handler with the declared scheduling policy.
+or server-streaming dispatch. Schemas in `protos/cache_server/client/` serve
+the engine and SDK APIs. Schemas in `protos/cache_server/p2p/` serve
+cache-server traffic. The generated packages mirror these directories, and each
+listener registers services from its package. Dispatch passes each request to
+its engine-module handler with the declared scheduling policy.
 
 The server follows the same boundary. `server.py` builds transport-neutral
 engine modules and passes them to `create_request_server()`, which returns the

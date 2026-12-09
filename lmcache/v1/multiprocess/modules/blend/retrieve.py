@@ -52,7 +52,9 @@ from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
 )
 from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
 from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)

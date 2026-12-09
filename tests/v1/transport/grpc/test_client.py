@@ -11,8 +11,8 @@ import pytest
 
 # First Party
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
 from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
+from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
 from lmcache.v1.transport.grpc.client import (
     GrpcMultiprocessClient,
 )
@@ -25,7 +25,7 @@ from tests.import_utils import repo_path
 
 
 @pytest.mark.parametrize(
-    "service_package", [client_services, p2p_services], ids=["worker", "peer"]
+    "service_package", [client_services, p2p_services], ids=["client", "p2p"]
 )
 def test_every_generated_method_is_callable_by_name(
     service_package: ModuleType,

@@ -9,7 +9,9 @@ from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 TOKEN_IDS = (11, 22, 33)

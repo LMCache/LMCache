@@ -35,8 +35,12 @@ from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
 from lmcache.v1.transport.grpc.messages import (
     cache_key_from_proto,
     device_ipc_to_proto,

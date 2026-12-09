@@ -66,7 +66,9 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaContex
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 from tests.v1.multiprocess.transport_test_utils import (
     free_locks_request,

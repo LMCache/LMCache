@@ -34,17 +34,19 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     P2PL2AdapterConfig,
     PeerL2AdapterBase,
 )
-from lmcache.v1.transport.errors import (
-    MPRequestError,
-    MPServerUnavailableError,
-)
 from lmcache.v1.distributed.p2p_messages import (
     memory_layout_desc_from_proto,
     memory_layout_desc_to_proto,
     object_key_to_proto,
 )
+from lmcache.v1.transport.errors import (
+    MPRequestError,
+    MPServerUnavailableError,
+)
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
 from tests.v1.multiprocess.transport_test_utils import (
     commit_reply,
     lookup_ack,

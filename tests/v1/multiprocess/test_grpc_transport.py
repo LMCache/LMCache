@@ -64,9 +64,11 @@ from lmcache.v1.transport.errors import (
 )
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
 from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     engine_driven_service_pb2 as engine_driven_pb,
 )
@@ -76,7 +78,9 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     lmcache_driven_service_pb2 as lmcache_driven_pb,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )

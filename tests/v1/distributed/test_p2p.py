@@ -55,13 +55,15 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
-    p2p_service_pb2_grpc,
-)
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2_grpc,
 )
 from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from tests.v1.multiprocess.transport_test_utils import (
@@ -329,7 +331,7 @@ def test_independent_peer_channel(
     peer_port = engine.mq_port
     assert peer_port > 0 and peer_port != config.port
     peer_url = f"grpc://127.0.0.1:{peer_port}"
-    worker = create_request_server(modules_for_service(modules, "worker"), config)
+    worker = create_request_server(modules_for_service(modules, "client"), config)
     worker.start()
     worker_client = GrpcMultiprocessClient(
         f"{worker_transport}://127.0.0.1:{config.port}", api_key="secret"
@@ -356,7 +358,7 @@ def test_independent_peer_channel(
         with pytest.raises(MPRequestError, match="UNAUTHENTICATED"):
             peer_query(unauthorized, 41)
         peer_server.close(wait=True)
-        # Closing P2P leaves worker RPCs alive and releases the peer listener.
+        # Closing P2P leaves client RPCs alive and releases the peer listener.
         assert (
             worker_client.noop(management_pb.NoopRequest()).result(5).message
             == "worker"

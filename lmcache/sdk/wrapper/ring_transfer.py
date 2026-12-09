@@ -35,7 +35,9 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto, event_result_future
 from lmcache.v1.transport.qstore import QRingInfo
 

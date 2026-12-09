@@ -24,7 +24,9 @@ from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.kv_format.types import DiscoverableKVCache
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )

@@ -15,7 +15,7 @@ from google.protobuf.message import Message
 from google.protobuf.message_factory import GetMessageClass
 
 # First Party
-from lmcache.v1.transport.grpc._proto_gen.cache_server import client
+from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
 
 
 @dataclass(frozen=True)
@@ -40,12 +40,12 @@ def message_class(descriptor: object) -> type[Message]:
 
 @lru_cache(maxsize=None)
 def get_service_bindings(
-    *, service_package: ModuleType = client
+    *, service_package: ModuleType = client_services
 ) -> dict[str, ServiceBinding]:
     """Load gRPC services generated from the selected listener's directory.
 
     Args:
-        service_package: Generated Python package for the listener.
+        service_package: Generated Python package for one caller of a server.
 
     Returns:
         Generated service bindings keyed by service name.
@@ -76,7 +76,7 @@ def get_service_bindings(
 
 def iter_methods(
     *,
-    service_package: ModuleType = client,
+    service_package: ModuleType = client_services,
 ) -> list[tuple[ServiceBinding, MethodDescriptor]]:
     """Return the listener's generated RPC methods in descriptor order."""
     return [

@@ -851,7 +851,7 @@ def test_blend_store_overrides_transfer_handler(
         port = sock.getsockname()[1]
     url = request_server_url(transport, port)
     server = create_request_server(
-        modules_for_service(modules, "worker"), request_server_config(transport, url)
+        modules_for_service(modules, "client"), request_server_config(transport, url)
     )
     key = IPCCacheServerKey.from_token_ids("model", 1, 0, [1], end=1)
     try:

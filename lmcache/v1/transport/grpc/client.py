@@ -17,7 +17,7 @@ import grpc
 # First Party
 from lmcache.v1.transport.auth import load_request_client_api_key
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.grpc._proto_gen.cache_server import client
+from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
 from lmcache.v1.transport.grpc.auth import GrpcClientAuthenticationInterceptor
 from lmcache.v1.transport.grpc.descriptors import client_method_name, iter_methods
 from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY, parse_grpc_target
@@ -48,7 +48,7 @@ class GrpcMultiprocessClient:
         server_url: str,
         api_key: str | None = None,
         *,
-        service_package: ModuleType = client,
+        service_package: ModuleType = client_services,
     ) -> None:
         server_url = server_url.strip()
         scheme, sep, target = server_url.partition("://")

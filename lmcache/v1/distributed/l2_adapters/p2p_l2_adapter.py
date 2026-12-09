@@ -74,7 +74,9 @@ from lmcache.v1.transport.errors import (
 )
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
 from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 

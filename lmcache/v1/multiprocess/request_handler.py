@@ -7,10 +7,6 @@ from enum import Enum, auto
 from typing import Any, Callable, TypeVar
 import inspect
 
-# Third Party
-
-# First Party
-
 F = TypeVar("F", bound=Callable[..., Any])
 
 _HANDLER_OPTIONS_ATTR = "__lmcache_request_handler_options__"

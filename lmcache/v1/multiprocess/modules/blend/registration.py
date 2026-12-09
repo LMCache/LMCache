@@ -24,7 +24,9 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
 )
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
 
 logger = init_logger(__name__)
 

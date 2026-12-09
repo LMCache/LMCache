@@ -77,8 +77,6 @@ from lmcache.v1.memory_management import (  # noqa: E402
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient  # noqa: E402
-from tests.v1.multiprocess.transport_test_utils import peer_reserve  # noqa: E402
 from lmcache.v1.multiprocess.config import (  # noqa: E402
     CoordinatorConfig,
     MPServerConfig,
@@ -92,8 +90,12 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services  # noqa: E402
+from lmcache.v1.transport.grpc._proto_gen.cache_server import (  # noqa: E402
+    p2p as p2p_services,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient  # noqa: E402
 from tests.v1.distributed.utils import single_row_spec  # noqa: E402
+from tests.v1.multiprocess.transport_test_utils import peer_reserve  # noqa: E402
 
 _PAGE = 4096
 _NUM_KEYS = 3

@@ -41,26 +41,22 @@ import torch  # noqa: F401 -- initialize torch before native LMCache imports
 from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 from lmcache.v1.common.custom_types import RequestSnapshot, RequestSnapshotEntry
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
-    ReportRequestSnapshotRequest,
-)
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
-    RequestSnapshot as RequestSnapshotProto,
-)
-from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
-    RequestSnapshotEntry as RequestSnapshotEntryProto,
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
 )
 
 
-def request_snapshot_to_proto(snapshot: RequestSnapshot) -> RequestSnapshotProto:
+def request_snapshot_to_proto(
+    snapshot: RequestSnapshot,
+) -> management_pb.RequestSnapshot:
     """Encode a snapshot the way the vLLM adapter does."""
-    return RequestSnapshotProto(
+    return management_pb.RequestSnapshot(
         scheduler_id=snapshot.scheduler_id,
         sequence=snapshot.sequence,
         model_name=snapshot.model_name,
         scheduling_policy=snapshot.scheduling_policy,
         requests=[
-            RequestSnapshotEntryProto(
+            management_pb.RequestSnapshotEntry(
                 request_id=entry.request_id,
                 token_ids=entry.token_ids,
                 priority=entry.priority,
@@ -176,7 +172,7 @@ def measure(
                     report_steps.append(step)
                     started = time.perf_counter_ns()
                     for _ in range(workload.servers):
-                        payload = ReportRequestSnapshotRequest(
+                        payload = management_pb.ReportRequestSnapshotRequest(
                             snapshot=request_snapshot_to_proto(snapshot)
                         ).SerializeToString()
                         encoded_bytes += len(payload)
