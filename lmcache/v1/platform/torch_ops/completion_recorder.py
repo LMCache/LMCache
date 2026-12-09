@@ -34,6 +34,9 @@ def _wait_for_stream(stream_ptr: int) -> None:
     Args:
         stream_ptr: Raw CUDA/HIP stream handle, or ``0`` for the legacy default
             stream when the caller did not resolve one.
+
+    Raises:
+        RuntimeError: The runtime reports a failed stream synchronization.
     """
     if not torch.cuda.is_available() or not torch.cuda.is_initialized():
         return
@@ -43,10 +46,12 @@ def _wait_for_stream(stream_ptr: int) -> None:
             synchronize: Any = getattr(libcudart, "cudaStreamSynchronize", None)
             if synchronize is None:
                 synchronize = getattr(libcudart, "hipStreamSynchronize", None)
-            if (
-                synchronize is not None
-                and synchronize(ctypes.c_void_p(stream_ptr)) == 0
-            ):
+            if synchronize is not None:
+                error = synchronize(ctypes.c_void_p(stream_ptr))
+                if error != 0:
+                    raise RuntimeError(
+                        f"Stream synchronization failed with error code {error}"
+                    )
                 return
     # No stream handle, or no runtime entry point to wait on it: fall back to
     # the device so the completion can never be published early.
@@ -63,6 +68,9 @@ def record_completion_on_stream(
             caller did not resolve one.
         kind: Dispatch key identifying the handler (e.g. "finish_write").
         payload: Opaque msgpack-encoded bytes forwarded to the handler.
+
+    Raises:
+        RuntimeError: Stream synchronization fails; no completion is published.
     """
     _wait_for_stream(cuda_stream_ptr)
     with _completion_lock:
