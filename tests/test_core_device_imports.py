@@ -2,6 +2,7 @@
 """Exercise the standalone Core device import gate."""
 
 # Standard
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 import subprocess
 import sys
@@ -147,13 +148,14 @@ def test_core_device_import_gate_rejects_namespace_package(
 
 
 @pytest.mark.parametrize("allow_backend", [False, True])
+@pytest.mark.parametrize("suffix", [".so", ".pyd", ".abi3.so", EXTENSION_SUFFIXES[0]])
 def test_core_device_import_gate_resolves_compiled_backend(
-    checkout: Path, allow_backend: bool
+    checkout: Path, allow_backend: bool, suffix: str
 ) -> None:
     sample = checkout / "lmcache/v1/platform/devices/sample"
     (sample / "__init__.py").unlink()
     (sample / "backend.py").unlink()
-    (sample / "backend.so").touch()
+    (sample / f"backend{suffix}").touch()
 
     if not allow_backend:
         rules_path = checkout / _RULES
@@ -179,6 +181,34 @@ def test_core_device_import_gate_resolves_compiled_backend(
     if not allow_backend:
         target = "lmcache.v1.platform.devices.sample.backend"
         assert f"{relative}:1: Core imports {target}. Use" in result.stdout
+
+
+def test_core_device_import_gate_ignores_dotted_shared_library(checkout: Path) -> None:
+    sample = checkout / "lmcache/v1/platform/devices/sample"
+    (sample / "backend.py").unlink()
+    (sample / "backend.helper.so").touch()
+    (sample / "__init__.py").write_text("backend = object()\n", encoding="utf-8")
+
+    rules_path = checkout / _RULES
+    rules = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
+    importer = "lmcache.v1.server_common.assemble"
+    rules["core_device_assembly"][importer] = ["lmcache.v1.platform.devices.sample"]
+    rules_path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+
+    path = checkout / "lmcache/v1/server_common/assemble.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "from lmcache.v1.platform.devices.sample import backend\n", encoding="utf-8"
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(_CHECKER), "--root", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_core_device_import_gate_rejects_scalar_target(checkout: Path) -> None:

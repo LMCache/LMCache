@@ -2,6 +2,7 @@
 """Keep server Core on the public platform interface and factory boundary."""
 
 # Standard
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 import argparse
 import sys
@@ -17,6 +18,7 @@ from check_module_deps import (
 )
 
 _DEVICE_PACKAGE = "lmcache.v1.platform.devices"
+_EXTENSION_SUFFIXES = {".so", ".pyd", ".abi3.so", *EXTENSION_SUFFIXES}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,8 +36,9 @@ def main(argv: list[str] | None = None) -> int:
             if path.is_dir():
                 known_modules.add(".".join(path.relative_to(args.root).parts))
             elif path.suffix in (".so", ".pyd") and path.is_file():
-                # The filename can include an ABI tag after the module name.
-                module_name = path.name.split(".", 1)[0]
+                module_name, dot, suffix = path.name.partition(".")
+                if not module_name or dot + suffix not in _EXTENSION_SUFFIXES:
+                    continue
                 module_path = path.with_name(module_name).relative_to(args.root)
                 known_modules.add(".".join(module_path.parts))
     implementations = (_DEVICE_PACKAGE, *rules.core_device_native_modules)
