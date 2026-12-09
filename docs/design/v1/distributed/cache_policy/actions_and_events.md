@@ -113,12 +113,18 @@ single schema and one row format for recording and replay.
 
 | `kind` | `keys` | `location` |
 |---|---|---|
-| `WRITE_REQUESTED` | keys the engine is about to write | `L0` |
-| `WRITTEN` | keys now held | where |
-| `FOUND` | keys a lookup found and read-locked | where |
-| `LOOKUP_PROBED` | the requested keys | none |
-| `PRESSURE` | none | the location over its watermark |
-| `ACCESSED`, `REMOVED` | keys | where |
+| `WRITE_STARTED` | keys the engine is about to write | `L0` |
+| `KEYS_STORED` | keys now held | where |
+| `READ_RESERVED` | keys a lookup found and read-locked | where |
+| `LOOKUP_COMPLETED` | the requested keys | none |
+| `WATERMARK_EXCEEDED` | none | the location over its watermark |
+| `KEYS_ACCESSED` | keys that were read | where |
+| `KEYS_EVICTED` | keys removed by an eviction | where |
+| `KEYS_DELETED` | keys removed by a delete request or a move | where |
+
+Names follow the vocabulary of `L1ManagerListener` and the observability
+`EventType` (`read.reserved`, `keys.stored`, `keys.evicted`, `keys.deleted`),
+so a kind maps to the existing callback or event that will deliver it.
 
 These are the kinds the write, store, load and eviction decisions need. More
 kinds (lookup requests, locks, pins, action results, configuration changes)

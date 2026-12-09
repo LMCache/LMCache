@@ -22,26 +22,29 @@ class EventKind(enum.Enum):
     further kind is added together with the code that delivers it.
     """
 
-    WRITE_REQUESTED = enum.auto()
-    """The engine is about to write new keys."""
+    WRITE_STARTED = enum.auto()
+    """The engine is about to write new keys; no location is reserved yet."""
 
-    WRITTEN = enum.auto()
+    KEYS_STORED = enum.auto()
     """Keys are now held at a location."""
 
-    FOUND = enum.auto()
-    """A lookup found and read-locked keys at a location."""
+    READ_RESERVED = enum.auto()
+    """A lookup found keys at a location and holds read locks on them."""
 
-    LOOKUP_PROBED = enum.auto()
+    LOOKUP_COMPLETED = enum.auto()
     """A lookup has probed every location for the requested keys."""
 
-    PRESSURE = enum.auto()
-    """A location is over its eviction watermark."""
+    WATERMARK_EXCEEDED = enum.auto()
+    """A location's usage is over its eviction watermark."""
 
-    ACCESSED = enum.auto()
+    KEYS_ACCESSED = enum.auto()
     """Keys were read at a location."""
 
-    REMOVED = enum.auto()
-    """Keys left a location."""
+    KEYS_EVICTED = enum.auto()
+    """Keys left a location because an eviction removed them."""
+
+    KEYS_DELETED = enum.auto()
+    """Keys left a location because a delete request or a move removed them."""
 
 
 @dataclass(frozen=True)
