@@ -66,7 +66,7 @@ def _scheduler(
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: CHUNK)
     scheduler = AtomMPSchedulerAdapter(
         server_url="tcp://127.0.0.1:5555",
-        context=MagicMock(name="zmq_context"),
+        context=None,
         model_name="m",
         block_size=CHUNK,
         parallel_config=AtomMPParallelConfig(1, 0, 1),

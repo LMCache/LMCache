@@ -245,3 +245,10 @@ def test_context_keeps_submission_until_completion_and_closes_in_order(
         "close_handle",
         "close_driver",
     ]
+
+
+def test_a_backend_has_no_aligned_streams_unless_it_says_so() -> None:
+    backend = OtherBackend()
+    assert not backend.supports_aligned_streams()
+    with pytest.raises(NotImplementedError):
+        backend.register_aligned_stream(7)
