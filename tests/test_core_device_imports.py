@@ -118,6 +118,26 @@ def test_core_device_import_gate(
         assert expected_target in result.stdout
 
 
+def test_core_device_import_gate_rejects_namespace_package(checkout: Path) -> None:
+    (checkout / "lmcache/v1/platform/devices/__init__.py").unlink()
+    relative = "lmcache/v1/distributed/worker.py"
+    path = checkout / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("from ..platform import devices\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(_CHECKER), "--root", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (
+        f"{relative}:1: Core imports lmcache.v1.platform.devices." in result.stdout
+    )
+
+
 def test_core_device_import_gate_rejects_scalar_target(checkout: Path) -> None:
     path = checkout / _RULES
     rules = yaml.safe_load(path.read_text(encoding="utf-8"))
