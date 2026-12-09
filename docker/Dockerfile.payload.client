@@ -1,15 +1,8 @@
-# LMCache client payload image for the operator's code-payload injection.
-#
-# Same webhook contract as docker/Dockerfile.payload (tree under /payload,
-# ENTRYPOINT copies it into $SHARED_DIR, no command override), but the tree is
-# the lmcache-client wheel instead of the full lmcache package from a vLLM
-# image: only what the vLLM/SGLang connectors import, plus grpcio, which stock
-# engine images may lack. Being first on PYTHONPATH, both override the engine
-# image's own copies.
+# LMCache client payload image: the lmcache-client wheel plus grpcio, installed
+# under /payload. The ENTRYPOINT copies that tree into $SHARED_DIR.
 #
 # The wheel's native extension is built for one Python minor, CPU arch and the
-# torch pinned in pyproject_client.toml, so the image is too: the engine image
-# must match all three.
+# torch pinned in pyproject_client.toml, so the image is too.
 #
 # Build from PyPI:
 #   docker build -f docker/Dockerfile.payload.client \
@@ -30,15 +23,15 @@ FROM scratch AS client-wheels
 #################### INSTALL ####################
 FROM --platform=$BUILDPLATFORM python:3.12-slim AS install
 
-# Python minor of the engine image the payload is injected into.
+# Python minor to install the wheel and grpcio for.
 ARG PYTHON_VERSION=3.12
 # Client requirement (pin the version) or wheel path under /wheels.
 ARG LMCACHE_CLIENT=lmcache-client
 ARG TARGETARCH
 
 # Cross-installs for the target platform, so the build stage runs natively.
-# Only lmcache-client and grpcio: the other client dependencies (torch, numpy,
-# protobuf, ...) come from the engine image.
+# Only lmcache-client and grpcio; the other client dependencies (torch, numpy,
+# protobuf, ...) are not included.
 RUN --mount=type=bind,from=client-wheels,target=/wheels \
     set -eux; \
     case "${TARGETARCH}" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac; \

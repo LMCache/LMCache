@@ -1041,10 +1041,9 @@ jobs:
                 docker buildx imagetools inspect "lmcache/standalone:${LATEST_TAG}"
 
     # Client payload (docker/Dockerfile.payload.client): the lmcache-client
-    # wheel just published plus grpcio, for payload injection into stock engine
-    # images. One image per Python minor, for stable and RC releases; RCs do
-    # not move latest-py<minor>. Separate from publish-image so a failure here
-    # never blocks the other images.
+    # wheel just published plus grpcio. One image per Python minor, for stable
+    # and RC releases; RCs do not move latest-py<minor>. Separate from
+    # publish-image so a failure here never blocks the other images.
     publish-image-client-payload:
         name: Build client payload image (py${{ matrix.python }}, ${{ matrix.arch }})
         if: |
@@ -1115,8 +1114,8 @@ jobs:
                   --file docker/Dockerfile.payload.client .
 
             # Run the ENTRYPOINT copy, then import grpcio from the copy to check
-            # that it matches the Python minor. Engine images provide
-            # typing_extensions.
+            # that it matches the Python minor. grpcio needs typing_extensions,
+            # which the image does not include.
             - name: Smoke test lmcache/lmcache-client-payload
               run: |
                 test "$(docker image inspect --format '{{.Architecture}}' "${IMAGE}")" = "${{ matrix.arch }}"
