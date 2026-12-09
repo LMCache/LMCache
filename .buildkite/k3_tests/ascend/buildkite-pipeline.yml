@@ -1,0 +1,21 @@
+# Paste this into the Ascend910B Buildkite pipeline's "Steps" editor.
+# $$ is required: Buildkite turns it into $ before the agent shell runs.
+#
+# This step clones LMCache dev and runs that copy of the bootstrap.
+# It does not execute shell scripts from the pull request checkout: a pull
+# request can replace any script in the checkout, so this command cannot be a
+# single `bash .buildkite/...` invocation the way the other lanes are.
+# The repository URL and branch are literals. Update the steps editor after
+# this file is on dev.
+
+agents:
+  queue: "Ascend910B"
+
+steps:
+  - label: ":pipeline: Upload pipeline"
+    command: |
+      set -euo pipefail
+      work="$$(mktemp -d)"
+      trap 'rm -rf "$$work"' EXIT
+      git clone --quiet --depth 1 --branch dev https://github.com/LMCache/LMCache.git "$$work/src"
+      bash "$$work/src/.buildkite/k3_tests/ascend/trusted-bootstrap.sh"
