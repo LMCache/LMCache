@@ -2,12 +2,13 @@
 """Independent peer control RPCs, serialization, authentication and lifecycle."""
 
 # Standard
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from concurrent import futures
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import argparse
 import threading
 
@@ -17,9 +18,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
-from lmcache.v1.distributed import p2p as p2p_mod
 from lmcache.v1.distributed import p2p_messages
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
@@ -28,7 +27,11 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
+from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
+    P2PL2Adapter,
+    P2PL2AdapterConfig,
+)
 from lmcache.v1.mp_observability.config import ObservabilityConfig
 from lmcache.v1.multiprocess import server as server_module
 from lmcache.v1.multiprocess.config import (
@@ -60,7 +63,17 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
-from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+from tests.v1.multiprocess.transport_test_utils import (
+    lookup_ack,
+    lookup_addresses,
+    peer_finish_write,
+    peer_lookup,
+    peer_query,
+    peer_reserve,
+    peer_unlock,
+    requires_pygrpc_native,
+)
 
 
 def test_run_cache_server_closes_built_p2p_server_on_startup_failure(
@@ -318,31 +331,30 @@ def test_independent_peer_channel(
     peer_url = f"grpc://127.0.0.1:{peer_port}"
     worker = create_request_server(modules_for_service(modules, "worker"), config)
     worker.start()
-    worker_client = RequestClientFactory.create(
+    worker_client = GrpcMultiprocessClient(
         f"{worker_transport}://127.0.0.1:{config.port}", api_key="secret"
     )
-    client = P2PClient(peer_url, api_key="secret")
-    unauthorized = P2PClient(peer_url, api_key="wrong")
+    client = GrpcMultiprocessClient(
+        peer_url, api_key="secret", service_package=p2p_services
+    )
+    unauthorized = GrpcMultiprocessClient(
+        peer_url, api_key="wrong", service_package=p2p_services
+    )
     try:
         assert (
             worker_client.noop(management_pb.NoopRequest()).result(5).message
             == "worker"
         )
-        assert client.p2p_lookup_and_lock(keys, layouts).result(5) == 41
-        assert client.p2p_query_lookup_results(0).result(5) is None
-        assert client.p2p_query_lookup_results(41).result(5) == addresses
-        assert client.p2p_unlock_objects(keys).result(5) is None
+        assert peer_lookup(client, keys, layouts) == 41
+        assert peer_query(client, 0) is None
+        assert peer_query(client, 41) == addresses
+        peer_unlock(client, keys)
         assert unlocked == keys
         write_keys = [ObjectKey(b"a", "model", 0), ObjectKey(b"b", "model", 0)]
-        assert client.p2p_reserve_write(write_keys, layouts[0]).result(5) == (
-            write_addresses
-        )
-        assert client.p2p_finish_write(write_keys, [True, False]).result(5) == [
-            False,
-            True,
-        ]
+        assert peer_reserve(client, write_keys, layouts[0]) == write_addresses
+        assert peer_finish_write(client, write_keys, [True, False]) == [False, True]
         with pytest.raises(MPRequestError, match="UNAUTHENTICATED"):
-            unauthorized.p2p_query_lookup_results(41).result(5)
+            peer_query(unauthorized, 41)
         peer_server.close(wait=True)
         # Closing P2P leaves worker RPCs alive and releases the peer listener.
         assert (
@@ -399,11 +411,46 @@ def peer_port(unused_tcp_port_factory: Callable[[], int]) -> int:
     return unused_tcp_port_factory()
 
 
+class _RecordingClient:
+    """Wraps the adapter's peer client and keeps each call's future."""
+
+    def __init__(self, client: GrpcMultiprocessClient) -> None:
+        self._client = client
+        self.futures: dict[str, list[Any]] = defaultdict(list)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        method = getattr(self._client, name)
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            future = method(*args, **kwargs)
+            self.futures[name].append(future)
+            return future
+
+        return call
+
+
 @pytest.fixture
-def client(peer_port: int) -> Iterator[P2PClient]:
-    client = P2PClient(f"grpc://127.0.0.1:{peer_port}")
-    yield client
-    client.close()
+def adapter(peer_port: int) -> Iterator[tuple[P2PL2Adapter, _RecordingClient]]:
+    """A P2P adapter whose peer calls go over real gRPC to ``peer_port``."""
+    clients: list[_RecordingClient] = []
+
+    def build(*args: Any, **kwargs: Any) -> _RecordingClient:
+        clients.append(_RecordingClient(GrpcMultiprocessClient(*args, **kwargs)))
+        return clients[-1]
+
+    with (
+        patch.object(p2p_mod, "GrpcMultiprocessClient", side_effect=build),
+        patch.object(p2p_mod, "get_transfer_channel_context"),
+        patch.object(p2p_mod, "PeriodicEventNotifier"),
+    ):
+        adapter = P2PL2Adapter(
+            P2PL2AdapterConfig(f"grpc://127.0.0.1:{peer_port}", "peer:7600")
+        )
+    yield adapter, clients[0]
+    adapter.close()
 
 
 @pytest.fixture
@@ -423,51 +470,64 @@ def peer(peer_port: int) -> Iterator[tuple[_FakePeer, Callable[[], None]]]:
     server.stop(None)
 
 
-def test_lookup_does_not_wait_for_a_down_peer(client: P2PClient) -> None:
+def _send_lookup(adapter: tuple[P2PL2Adapter, _RecordingClient]) -> Any:
+    """Submit a lookup through the adapter and return its RPC future."""
+    p2p_adapter, client = adapter
+    p2p_adapter.submit_lookup_and_lock_task(_KEYS, _LAYOUTS)
+    return client.futures["p2p_lookup_and_lock"][-1]
+
+
+def test_lookup_does_not_wait_for_a_down_peer(
+    adapter: tuple[P2PL2Adapter, _RecordingClient],
+) -> None:
     with pytest.raises(MPServerUnavailableError):
-        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+        _send_lookup(adapter).result(5)
 
 
 def test_lookup_fails_at_the_deadline(
     short_deadline: float,
-    client: P2PClient,
+    adapter: tuple[P2PL2Adapter, _RecordingClient],
     peer: tuple[_FakePeer, Callable[[], None]],
 ) -> None:
     fake, start_peer = peer
     fake.lookups.clear()
     start_peer()
     with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
-        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+        _send_lookup(adapter).result(5)
 
 
 def test_query_waits_for_the_peer(
     short_deadline: float,
-    client: P2PClient,
+    adapter: tuple[P2PL2Adapter, _RecordingClient],
     peer: tuple[_FakePeer, Callable[[], None]],
 ) -> None:
     """Keep a query pending on a failed connection until the peer comes up."""
     # Establish that the channel sees a connection failure before queuing the query.
     with pytest.raises(MPServerUnavailableError, match="UNAVAILABLE"):
-        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+        _send_lookup(adapter).result(5)
 
+    p2p_adapter, client = adapter
     _, start_peer = peer
-    query = client.p2p_query_lookup_results(7)
+    with p2p_adapter._lookup_lock:
+        p2p_adapter._submit_query(0, 7)
+    query = client.futures["p2p_query_lookup_results"][-1]
     assert not query.wait(2 * short_deadline)
     start_peer()
-    assert query.result(5) == []
+    assert lookup_addresses(query.result(5)) == []
 
 
 def test_probe_completes_once_the_peer_acks_a_lookup(
-    client: P2PClient, peer: tuple[_FakePeer, Callable[[], None]]
+    adapter: tuple[P2PL2Adapter, _RecordingClient],
+    peer: tuple[_FakePeer, Callable[[], None]],
 ) -> None:
     fake, start_peer = peer
     fake.queries.clear()
     start_peer()
-    assert client.probe().result(5) is None
+    assert adapter[0]._send_probe().result(5) == lookup_ack(7)
 
 
 def test_probe_fails_at_the_deadline_against_a_down_peer(
-    short_deadline: float, client: P2PClient
+    short_deadline: float, adapter: tuple[P2PL2Adapter, _RecordingClient]
 ) -> None:
     with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
-        client.probe().result(5)
+        adapter[0]._send_probe().result(5)

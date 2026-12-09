@@ -22,7 +22,6 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
@@ -68,6 +67,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from tests.v1.multiprocess.transport_test_utils import (
     in_process_client,
     requires_pygrpc_native,
@@ -411,7 +411,7 @@ def test_registration_probe_detects_reaped_context_on_live_server(
     server: Any = create_request_server([management], config)
     url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url)
+    client = GrpcMultiprocessClient(url)
     registration = (
         "register_kv_cache_engine_driven_context"
         if engine_driven
@@ -472,7 +472,7 @@ def test_worker_set_cleanup_preserves_other_registrations(
     management = ManagementModule(ctx, registration_targets=build.registration_targets)
     server: Any = create_request_server([engine, management], config)
     server.start()
-    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     workers = []
     caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
     try:
@@ -1127,7 +1127,7 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
     server: Any = create_request_server([management, module], config)
     url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url)
+    client = GrpcMultiprocessClient(url)
     streams = []
     pool = ThreadPoolExecutor(max_workers=3)
     try:

@@ -11,8 +11,6 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -25,6 +23,7 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 # Configuration constants
 SERVER_HOST = "localhost"
@@ -323,7 +322,7 @@ def client(
     Fixture that provides a request client for each test function.
     """
     server_url = f"{request_transport}://{SERVER_HOST}:{SERVER_PORT}"
-    client = RequestClientFactory.create(server_url)
+    client = GrpcMultiprocessClient(server_url)
     yield client
     # Client cleanup
     client.close()

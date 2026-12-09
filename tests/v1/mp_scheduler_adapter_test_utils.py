@@ -99,7 +99,7 @@ def make_scheduler_adapter(
         The adapter, with one TP rank and one pipeline stage.
     """
     monkeypatch.setattr(
-        adapter_module.RequestClientFactory, "create", lambda url, **_: clients[url]
+        adapter_module, "GrpcMultiprocessClient", lambda url, **_: clients[url]
     )
     monkeypatch.setattr(adapter_module, "HeartbeatThread", _NoopHeartbeatThread)
     return LMCacheMPSchedulerAdapter(

@@ -22,7 +22,6 @@ from lmcache.v1.client.transfer_context.base import (
     compute_kv_layout,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
 )
@@ -51,6 +50,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     engine_driven_service_pb2 as engine_driven_pb,
 )
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     encode_grouped_tensors,
@@ -730,7 +730,7 @@ def test_single_compressed_group_worker_server_roundtrip(
         MPServerConfig(host="127.0.0.1", port=unused_tcp_port, transport="grpc"),
     )
     server.start()
-    client = RequestClientFactory.create(f"grpc://127.0.0.1:{unused_tcp_port}")
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{unused_tcp_port}")
     worker = EngineDrivenTransferContext(1, client)
     source = {
         "layer_0": torch.arange(

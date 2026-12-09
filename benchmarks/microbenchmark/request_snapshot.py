@@ -40,11 +40,36 @@ import torch  # noqa: F401 -- initialize torch before native LMCache imports
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
-from lmcache.v1.client.transport.grpc_impl.client import request_snapshot_to_proto
 from lmcache.v1.common.custom_types import RequestSnapshot, RequestSnapshotEntry
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
     ReportRequestSnapshotRequest,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
+    RequestSnapshot as RequestSnapshotProto,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
+    RequestSnapshotEntry as RequestSnapshotEntryProto,
+)
+
+
+def request_snapshot_to_proto(snapshot: RequestSnapshot) -> RequestSnapshotProto:
+    """Encode a snapshot the way the vLLM adapter does."""
+    return RequestSnapshotProto(
+        scheduler_id=snapshot.scheduler_id,
+        sequence=snapshot.sequence,
+        model_name=snapshot.model_name,
+        scheduling_policy=snapshot.scheduling_policy,
+        requests=[
+            RequestSnapshotEntryProto(
+                request_id=entry.request_id,
+                token_ids=entry.token_ids,
+                priority=entry.priority,
+                arrival_time=entry.arrival_time,
+                status=entry.status,
+            )
+            for entry in snapshot.requests
+        ],
+    )
 
 
 def connector_config(mode: str, interval_ms: int) -> VllmConfig:

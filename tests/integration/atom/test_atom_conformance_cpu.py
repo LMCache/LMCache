@@ -42,13 +42,13 @@ from lmcache.integration.atom.transfer import (
     AtomTransferRequest,
     transfer_spec_from_atom,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import create_transfer_context
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.platform import torch_device_type
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 _CHUNK_TOKENS = 256
@@ -260,7 +260,7 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
         _fake_atom_request(tokens), chunk_tokens=_CHUNK_TOKENS
     )
     with _Server() as server:
-        client = RequestClientFactory.create(server.rpc_url)
+        client = GrpcMultiprocessClient(server.rpc_url)
         kv_caches = {
             "latent": torch.randn((16, _CHUNK_TOKENS, 16), dtype=torch.float16)
         }

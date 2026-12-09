@@ -14,10 +14,10 @@ import pytest
 
 # First Party
 from lmcache.integration.vllm.mp_lookup_state import LookupState
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 TOKENS_PER_CHUNK = 64

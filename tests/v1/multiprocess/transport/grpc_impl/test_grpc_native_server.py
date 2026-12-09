@@ -26,7 +26,6 @@ import psutil
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.native_server import (
@@ -52,6 +51,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
 )

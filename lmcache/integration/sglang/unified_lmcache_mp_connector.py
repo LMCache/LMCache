@@ -121,9 +121,7 @@ class UnifiedLMCacheMPConnector:
         try:
             # First Party
             from lmcache.v1.client.client_config import load_mp_client_config
-            from lmcache.v1.client.transport.factory import (
-                RequestClientFactory,
-            )
+            from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
         except ImportError as exc:
             raise ImportError(
                 "LMCacheUnifiedRadixCache requires the `lmcache` package and "
@@ -322,7 +320,7 @@ class UnifiedLMCacheMPConnector:
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
         ) = self._build_engine_group_info_specs()
-        self._req_client = RequestClientFactory.create(self.server_url)
+        self._req_client = GrpcMultiprocessClient(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
         self._registered = False

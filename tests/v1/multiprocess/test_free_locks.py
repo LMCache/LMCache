@@ -12,7 +12,6 @@ import pytest
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
@@ -30,6 +29,7 @@ from lmcache.v1.multiprocess.request_handler import (
     request_handler,
 )
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 # Test helpers
@@ -80,7 +80,7 @@ def test_free_locks_request_transport(request_transport: RequestTransport) -> No
         15571,
     )
     server = start_lookup_request_server(request_transport, server_url, handler)
-    client = RequestClientFactory.create(server_url)
+    client = GrpcMultiprocessClient(server_url)
     try:
         assert (
             client.free_lookup_locks(free_locks_request(key, 1, ((256, 512),))).result(

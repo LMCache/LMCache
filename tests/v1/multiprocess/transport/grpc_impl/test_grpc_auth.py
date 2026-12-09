@@ -10,7 +10,6 @@ import grpc
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.grpc_impl import create_request_client
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
@@ -33,6 +32,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 _SUBSCRIBE = kv_event_pb.SubscribeKvEventsRequest(
@@ -122,7 +122,7 @@ def test_grpc_authentication_accepts_unary_and_streaming_requests(
     """The client interceptor injects credentials for both RPC cardinalities."""
     calls = _Calls()
     server = _start_server(["current", "next"], calls, server_class)
-    client = create_request_client(
+    client = GrpcMultiprocessClient(
         f"grpc://127.0.0.1:{server.bound_port}", api_key=client_key
     )
     try:
@@ -145,7 +145,7 @@ def test_grpc_authentication_rejects_before_dispatch(
     """Missing and incorrect metadata never reaches unary or stream handlers."""
     calls = _Calls()
     server = _start_server(["secret"], calls, server_class)
-    client = create_request_client(
+    client = GrpcMultiprocessClient(
         f"grpc://127.0.0.1:{server.bound_port}", api_key=client_key
     )
     try:
@@ -170,7 +170,7 @@ def test_grpc_authentication_disabled_preserves_compatibility(
     """A server without keys accepts an existing unauthenticated client."""
     calls = _Calls()
     server = _start_server([], calls, server_class)
-    client = create_request_client(f"grpc://127.0.0.1:{server.bound_port}")
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         assert (
             client.noop(management_pb.NoopRequest()).result(timeout=3).message == "ok"

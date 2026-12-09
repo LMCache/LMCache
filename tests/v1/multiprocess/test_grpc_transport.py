@@ -25,10 +25,6 @@ from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.transport.grpc_impl.client import (
-    GrpcMultiprocessClient,
-)
 from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
     IPCCacheServerKey,
@@ -84,6 +80,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.descriptors import (
     client_method_name,
     get_service_bindings,
@@ -304,7 +301,7 @@ def grpc_client(
     )
     server = build_grpc_request_server([modules], config)
     server.start()
-    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         yield client, calls
     finally:
@@ -361,10 +358,10 @@ class ServerImportBlocker(importlib.abc.MetaPathFinder):
 
 
 sys.meta_path.insert(0, ServerImportBlocker())
-from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 for url in ("grpc://127.0.0.1:1", "grpc+unix:///tmp/lmcache-boundary.sock"):
-    RequestClientFactory.create(url, api_key="boundary-test").close()
+    GrpcMultiprocessClient(url, api_key="boundary-test").close()
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -379,7 +376,7 @@ banned = (
     "cachetools",
     "lmcache.v1.distributed.utils",
     "lmcache.v1.transport.futures",
-    "lmcache.v1.client.transport.grpc_impl.client",
+    "lmcache.v1.transport.grpc.client",
 )
 
 
@@ -569,7 +566,7 @@ def test_tcp_alias_preserves_caller_context() -> None:
         server.add_modules([Health()])
         server.start()
         url = f"tcp://127.0.0.1:{server.bound_port}"
-        with closing(RequestClientFactory.create(url)) as client:
+        with closing(GrpcMultiprocessClient(url)) as client:
             assert client.ping(management_pb.PingRequest()).result(timeout=5).ok
 
 

@@ -35,7 +35,6 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _query_checksum,
     _send_lookup,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     KVLayerGroupInfo,
@@ -58,6 +57,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     lmcache_driven_service_pb2 as lmcache_driven_pb,
 )
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 
 def _make_shape_desc(
@@ -822,7 +822,7 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
     config = MPServerConfig(host="127.0.0.1", port=0, grpc_server_mode="sync")
     server = build_grpc_request_server([cast(EngineModule, Lookup())], config)
     server.start()
-    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         assert _send_lookup(client, key)
         assert (
@@ -942,7 +942,7 @@ class TestClientMultiWorker:
             client_module, "create_transfer_context", lambda *a, **kw: context
         )
         monkeypatch.setattr(torch_dev, "is_available", lambda: True)
-        monkeypatch.setattr(RequestClientFactory, "create", MagicMock())
+        monkeypatch.setattr(client_module, "GrpcMultiprocessClient", MagicMock())
         monkeypatch.setattr(client_module, "_get_chunk_size", lambda client: 2)
         monkeypatch.setattr(
             client_module,
@@ -1029,7 +1029,9 @@ class TestClientMultiWorker:
         )
         register.side_effect = [registered, timed_out]
         unregister.return_value = ready
-        monkeypatch.setattr(RequestClientFactory, "create", lambda *a, **kw: transport)
+        monkeypatch.setattr(
+            client_module, "GrpcMultiprocessClient", lambda *a, **kw: transport
+        )
         monkeypatch.setattr(client_module, "_get_chunk_size", lambda client: 16)
         monkeypatch.setattr(client_module, "KVCacheBuffers", fake_allocate)
         monkeypatch.setattr(worker_transfer, "get_event_ipc_backend", MagicMock())
@@ -1200,8 +1202,8 @@ class TestClientMultiWorker:
 
         monkeypatch.setattr(client_module, "KVCacheBuffers", fake_allocate)
         monkeypatch.setattr(
-            RequestClientFactory,
-            "create",
+            client_module,
+            "GrpcMultiprocessClient",
             lambda *_args, **_kwargs: FakeClient(),
         )
         monkeypatch.setattr(client_module, "_get_chunk_size", lambda _client: 16)
@@ -1479,7 +1481,9 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
     transport.unregister_kv_cache.return_value = ready
     transport.store.return_value = raw_future
     transport.retrieve.return_value = raw_future
-    monkeypatch.setattr(RequestClientFactory, "create", lambda *a, **kw: transport)
+    monkeypatch.setattr(
+        client_module, "GrpcMultiprocessClient", lambda *a, **kw: transport
+    )
     monkeypatch.setattr(client_module, "_get_chunk_size", lambda client: 2)
     monkeypatch.setattr(
         worker_transfer, "get_event_ipc_backend", lambda device: backend

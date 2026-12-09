@@ -15,11 +15,11 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache
 

@@ -31,7 +31,6 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     ParallelStrategy,
     get_lmcache_chunk_size,
 )
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
@@ -61,6 +60,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.descriptors import client_method_name, iter_methods
 
 # Test helpers
@@ -415,14 +415,14 @@ def _patch_transfer_context_factory(
     return contexts
 
 
-def _patch_request_client_factory(
+def _patch_request_client(
     monkeypatch: pytest.MonkeyPatch,
     client: MagicMock | FakeRequestClient,
 ) -> None:
-    """Make the transport-neutral factory return the supplied client double."""
-    factory = MagicMock(name="request_client_factory")
-    factory.create.return_value = client
-    monkeypatch.setattr(adapter_mod, "RequestClientFactory", factory)
+    """Make the adapter construct the supplied client double."""
+    monkeypatch.setattr(
+        adapter_mod, "GrpcMultiprocessClient", MagicMock(return_value=client)
+    )
 
 
 def _return_future_from_request_methods(
@@ -457,7 +457,7 @@ def fake_adapter(monkeypatch):
     ``(adapter, req_client, future)``; ``future.result()`` defaults to succeed.
     ``HeartbeatThread`` is replaced by ``FakeHeartbeatThread``."""
     req_client = MagicMock(name="req_client", spec=_client_spec())
-    _patch_request_client_factory(monkeypatch, req_client)
+    _patch_request_client(monkeypatch, req_client)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
     future = MagicMock(name="future")
@@ -516,8 +516,8 @@ def snapshot_scheduler(
     for client in clients.values():
         client.report_request_snapshot.return_value.query.return_value = False
     monkeypatch.setattr(
-        adapter_mod.RequestClientFactory,
-        "create",
+        adapter_mod,
+        "GrpcMultiprocessClient",
         lambda url, **kwargs: clients[url],
     )
     adapter = LMCacheMPSchedulerAdapter(
@@ -689,7 +689,7 @@ def test_scheduler_adapter_does_not_autostart(monkeypatch) -> None:
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", maybe_start)
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    _patch_request_client_factory(monkeypatch, FakeRequestClient())
+    _patch_request_client(monkeypatch, FakeRequestClient())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
     LMCacheMPSchedulerAdapter(
@@ -716,8 +716,8 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
         client.lookup.return_value = MagicMock(name="lookup_future")
 
     monkeypatch.setattr(
-        adapter_mod.RequestClientFactory,
-        "create",
+        adapter_mod,
+        "GrpcMultiprocessClient",
         lambda server_url, **_kwargs: clients[server_url],
     )
     monkeypatch.setattr(
@@ -764,7 +764,7 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
     client = MagicMock(name="req_client", spec=_client_spec())
     client.lookup.return_value = MagicMock(name="lookup_future")
     monkeypatch.setattr(
-        adapter_mod.RequestClientFactory, "create", lambda *_args, **_kwargs: client
+        adapter_mod, "GrpcMultiprocessClient", lambda *_args, **_kwargs: client
     )
     get_chunk_size = MagicMock(return_value=256)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", get_chunk_size)
@@ -813,9 +813,7 @@ def test_worker_zero_autostarts_before_request_client(monkeypatch) -> None:
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", fake_maybe_start)
     wait_for_server = MagicMock(name="wait_for_mp_server_from_url")
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    monkeypatch.setattr(
-        adapter_mod.RequestClientFactory, "create", RecordingRequestClient
-    )
+    monkeypatch.setattr(adapter_mod, "GrpcMultiprocessClient", RecordingRequestClient)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
@@ -851,9 +849,7 @@ def test_nonzero_worker_waits_before_request_client(monkeypatch) -> None:
     monkeypatch.setattr(
         adapter_mod, "wait_for_mp_server_from_url", fake_wait_for_server
     )
-    monkeypatch.setattr(
-        adapter_mod.RequestClientFactory, "create", RecordingRequestClient
-    )
+    monkeypatch.setattr(adapter_mod, "GrpcMultiprocessClient", RecordingRequestClient)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
@@ -878,7 +874,7 @@ def test_legacy_worker_adapter_does_not_autostart(monkeypatch) -> None:
 
     monkeypatch.setattr(adapter_mod, "maybe_start_mp_server_from_url", maybe_start)
     monkeypatch.setattr(adapter_mod, "wait_for_mp_server_from_url", wait_for_server)
-    _patch_request_client_factory(monkeypatch, FakeRequestClient())
+    _patch_request_client(monkeypatch, FakeRequestClient())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
@@ -913,7 +909,7 @@ def test_worker_adapter_does_not_shutdown_autostarted_server_on_init_failure(
         "wait_for_mp_server_from_url",
         MagicMock(name="wait_for_mp_server_from_url"),
     )
-    _patch_request_client_factory(monkeypatch, fake_client)
+    _patch_request_client(monkeypatch, fake_client)
     monkeypatch.setattr(
         adapter_mod,
         "get_lmcache_chunk_size",
@@ -1964,7 +1960,7 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
             pass
 
     req_client = MagicMock(name="req_client", spec=_client_spec())
-    _patch_request_client_factory(monkeypatch, req_client)
+    _patch_request_client(monkeypatch, req_client)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
     future = MagicMock(name="future")

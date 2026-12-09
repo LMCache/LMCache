@@ -23,7 +23,6 @@ import torch
 
 # First Party
 from lmcache import device_ops  # noqa: F401
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import (
@@ -61,6 +60,7 @@ from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     lmcache_driven_service_pb2 as lmcache_driven_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import block_ids_to_proto, cache_key_to_proto
 from tests.v1.multiprocess.transport_test_utils import (
     REQUEST_TRANSPORTS,
@@ -856,7 +856,7 @@ def test_blend_store_overrides_transfer_handler(
     key = IPCCacheServerKey.from_token_ids("model", 1, 0, [1], end=1)
     try:
         server.start()
-        client = RequestClientFactory.create(url)
+        client = GrpcMultiprocessClient(url)
         try:
             reply = client.store(_store_request(key)).result(timeout=5)
             assert (reply.result.event_ipc_handle, reply.result.success) == (

@@ -61,7 +61,6 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (  # noqa: E402
     P2PL2Adapter,
     P2PL2AdapterConfig,
 )
-from lmcache.v1.distributed.p2p import P2PClient  # noqa: E402
 from lmcache.v1.distributed.storage_manager import (  # noqa: E402
     StorageManager,
     l1_owners_of,
@@ -78,6 +77,8 @@ from lmcache.v1.memory_management import (  # noqa: E402
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient  # noqa: E402
+from tests.v1.multiprocess.transport_test_utils import peer_reserve  # noqa: E402
 from lmcache.v1.multiprocess.config import (  # noqa: E402
     CoordinatorConfig,
     MPServerConfig,
@@ -451,9 +452,11 @@ def test_p2p_store_takes_over_an_abandoned_reservation_after_the_write_ttl() -> 
     key = _key(0)
     with _p2p_pair(write_enabled=True, peer_write_ttl_seconds=1) as pair:
         # Another writer reserves the key on the peer and never finishes.
-        other_writer = P2PClient(pair.peer_mq_url)
+        other_writer = GrpcMultiprocessClient(
+            pair.peer_mq_url, service_package=p2p_services
+        )
         try:
-            (address,) = other_writer.p2p_reserve_write([key], _LAYOUT).result(5)
+            (address,) = peer_reserve(other_writer, [key], _LAYOUT)
         finally:
             other_writer.close()
         assert address.is_valid()
@@ -572,16 +575,13 @@ def test_a_real_peer_answers_the_probe_without_locking() -> None:
     peer and takes no read lock, while a lookup of the same resident key
     does."""
     keys = [_key(0)]
-    with _peer_side() as peer:
-        reserved = peer.sm.reserve_write(keys, _LAYOUT)
-        peer.sm.finish_write(list(reserved), l1_owners_of(reserved))
-        client = P2PClient(peer.mq_url)
-        try:
-            assert client.probe().result(5) is None
-            assert peer.l1.report_status()["read_locked_count"] == 0
+    with _p2p_pair() as pair:
+        reserved = pair.peer_sm.reserve_write(keys, _LAYOUT)
+        pair.peer_sm.finish_write(list(reserved), l1_owners_of(reserved))
+        pair.adapter._send_probe().result(5)
+        assert pair.peer_l1.report_status()["read_locked_count"] == 0
 
-            task_id = client.p2p_lookup_and_lock(keys, {0: _LAYOUT}).result(5)
-            assert _poll(lambda: client.p2p_query_lookup_results(task_id).result(5))
-            assert peer.l1.report_status()["read_locked_count"] == 1
-        finally:
-            client.close()
+        task_id = pair.adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        bitmap = _poll(lambda: pair.adapter.query_lookup_and_lock_result(task_id))
+        assert bitmap is not None and bitmap.test(0)
+        assert pair.peer_l1.report_status()["read_locked_count"] == 1

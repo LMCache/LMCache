@@ -19,7 +19,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import List, Optional, Tuple
 import os
 import time
 
@@ -36,7 +36,6 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.common.logging import init_logger
@@ -52,17 +51,13 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import (
     block_ids_to_proto,
     cache_key_to_proto,
     device_ipc_to_proto,
     event_result_future,
 )
-
-if TYPE_CHECKING:
-    # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
-
 
 logger = init_logger(__name__)
 
@@ -127,7 +122,7 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         # request_id -> (all_tokens, num_matched, num_computed, cached).
         self._pending: dict = {}
 
-        self._req_client: GrpcMultiprocessClient = RequestClientFactory.create(
+        self._req_client: GrpcMultiprocessClient = GrpcMultiprocessClient(
             _get_server_url(self._llm_args),
         )
         self._mq_timeout = float(
@@ -344,7 +339,7 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
         super().__init__(llm_args)
         self._block_size: int = self._llm_args.kv_cache_config.tokens_per_block
 
-        self._req_client: GrpcMultiprocessClient = RequestClientFactory.create(
+        self._req_client: GrpcMultiprocessClient = GrpcMultiprocessClient(
             _get_server_url(self._llm_args),
         )
         self._mq_timeout = float(

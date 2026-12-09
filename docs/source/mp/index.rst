@@ -567,8 +567,8 @@ Key Source Files
      - MPCacheServerContext (shared state passed to every EngineModule)
    * - ``lmcache/v1/multiprocess/engine_module.py``
      - Transport-neutral ``EngineModule`` protocol
-   * - ``lmcache/v1/client/transport/grpc_impl/client.py``
-     - Worker and SDK methods backed by generated gRPC stubs
+   * - ``lmcache/v1/transport/grpc/client.py``
+     - Client with one method per RPC of a generated service package
    * - ``lmcache/v1/multiprocess/transport/base.py``
      - ``RequestServer`` interface
    * - ``lmcache/v1/multiprocess/transport/server_factory.py``

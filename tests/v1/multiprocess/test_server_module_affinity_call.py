@@ -11,7 +11,6 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleRouter,
@@ -27,6 +26,7 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -157,7 +157,7 @@ def test_affinity_call_holds_back_later_affinity_requests(
     server: Any = create_request_server([plugin, router], config)
     url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url)
+    client = GrpcMultiprocessClient(url)
     try:
         affinity_thread = client.noop(management_pb.NoopRequest()).result(5).message
         assert "affinity" in affinity_thread

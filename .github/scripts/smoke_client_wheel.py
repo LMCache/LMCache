@@ -13,12 +13,12 @@ import torch  # noqa: F401 -- the native extension needs torch loaded first
 # it whenever it resolves LMCacheMPConnector by name (e.g. MultiConnector stats).
 from lmcache.integration.vllm.utils import mla_enabled  # noqa: F401
 from lmcache.utils import init_logger
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import BlockAllocationRecord
 from lmcache.v1.common.logging import init_logger as common_init_logger
 from lmcache.v1.multiprocess.custom_types import (
     BlockAllocationRecord as OldPathBlockAllocationRecord,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 import lmcache
 import lmcache.lmcache_native  # noqa: F401 -- lmcache/__init__.py hides a failed load
 import lmcache.sdk  # noqa: F401 -- the SDK ships too, with its own imports
@@ -67,7 +67,7 @@ def main() -> None:
     assert init_logger is common_init_logger
     assert OldPathBlockAllocationRecord is BlockAllocationRecord
     for url in ("grpc://127.0.0.1:1", "tcp://127.0.0.1:1"):
-        RequestClientFactory.create(url).close()
+        GrpcMultiprocessClient(url).close()
     print("Client wheel smoke passed:", distribution.version, lmcache.__file__)
 
 

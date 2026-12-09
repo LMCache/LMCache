@@ -152,8 +152,8 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         clients = [Client() for _ in range(count)]
         urls = {f"tcp://test-{index}": client for index, client in enumerate(clients)}
         monkeypatch.setattr(
-            adapter_module.RequestClientFactory,
-            "create",
+            adapter_module,
+            "GrpcMultiprocessClient",
             lambda url, **kwargs: urls[url],
         )
         adapter = LMCacheMPSchedulerAdapter(

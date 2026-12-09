@@ -29,8 +29,14 @@ from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2AdapterConfig,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
-from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.memory_management import BorrowedMemoryObj
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from tests.v1.multiprocess.transport_test_utils import (
+    lookup_ack,
+    lookup_result,
+    peer_client_mock,
+    request_keys,
+)
 
 PAGE = 4096
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([PAGE])], dtypes=[torch.uint8])
@@ -78,15 +84,17 @@ def _adapter(
     read_ttl_s: float = TTL,
     tc_ctx: MagicMock | None = None,
 ):
-    req_client = MagicMock(spec=P2PClient)
-    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
-    req_client.p2p_unlock_objects.return_value = _FakeFuture(None)
+    req_client = peer_client_mock()
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(lookup_ack(7))
+    req_client.p2p_unlock_objects.return_value = _FakeFuture(
+        p2p_pb.P2pUnlockObjectsResponse()
+    )
     if tc_ctx is None:
         tc_ctx = MagicMock()
         tc_ctx.get_transfer_channel_client.return_value = MagicMock()
     tc_client = tc_ctx.get_transfer_channel_client.return_value
     with (
-        patch.object(p2p_mod, "P2PClient", return_value=req_client),
+        patch.object(p2p_mod, "GrpcMultiprocessClient", return_value=req_client),
         patch(
             "lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter."
             "get_transfer_channel_context",
@@ -113,7 +121,9 @@ def _lookup(adapter, req_client, keys, addresses):
     """Run one lookup to completion and return its task id."""
     # The lookup chains its result query from the ack, so the answer must be
     # in place before the lookup is sent.
-    req_client.p2p_query_lookup_results.return_value = _FakeFuture(addresses)
+    req_client.p2p_query_lookup_results.return_value = _FakeFuture(
+        lookup_result(addresses)
+    )
     task_id = adapter.submit_lookup_and_lock_task(keys, {0: LAYOUT})
     bitmap = adapter.query_lookup_and_lock_result(task_id)
     if bitmap is None:  # the first poll may only chain the query
@@ -180,7 +190,7 @@ def test_hits_become_remote_handles_until_released() -> None:
         req_client.p2p_unlock_objects.assert_not_called()
         obj.release()
         _wait_unlocks(req_client, 1)
-        req_client.p2p_unlock_objects.assert_called_once_with([keys[0]])
+        assert _unlocked_batches(req_client) == [[keys[0]]]
         assert not obj.is_valid()
         assert adapter.get_local_borrow_count() == 0
 
@@ -195,7 +205,10 @@ def _borrow_many(adapter, req_client, count: int):
 
 
 def _unlocked_batches(req_client) -> list[list[ObjectKey]]:
-    return [call.args[0] for call in req_client.p2p_unlock_objects.call_args_list]
+    return [
+        request_keys(call.args[0])
+        for call in req_client.p2p_unlock_objects.call_args_list
+    ]
 
 
 def test_leases_ending_during_an_unlock_share_the_next_rpc() -> None:
@@ -227,7 +240,10 @@ def test_close_sends_the_unlocks_still_queued() -> None:
     with _adapter() as (adapter, req_client, _tc_ctx, _tc_client):
         keys, objs = _borrow_many(adapter, req_client, 2)
         first = _PendingFuture()
-        req_client.p2p_unlock_objects.side_effect = [first, _FakeFuture(None)]
+        req_client.p2p_unlock_objects.side_effect = [
+            first,
+            _FakeFuture(p2p_pb.P2pUnlockObjectsResponse()),
+        ]
         for obj in objs:
             obj.release()
         adapter.close()
@@ -246,7 +262,7 @@ def test_an_unanswered_unlock_does_not_hold_later_ones(
         keys, objs = _borrow_many(adapter, req_client, 3)
         req_client.p2p_unlock_objects.side_effect = [
             _PendingFuture(),
-            _FakeFuture(None),
+            _FakeFuture(p2p_pb.P2pUnlockObjectsResponse()),
         ]
         objs[0].release()
         objs[1].release()
@@ -264,7 +280,7 @@ def test_a_failed_unlock_send_does_not_stop_later_unlocks() -> None:
         keys, objs = _borrow_many(adapter, req_client, 2)
         req_client.p2p_unlock_objects.side_effect = [
             RuntimeError("channel closed"),
-            _FakeFuture(None),
+            _FakeFuture(p2p_pb.P2pUnlockObjectsResponse()),
         ]
         objs[0].release()
         objs[1].release()

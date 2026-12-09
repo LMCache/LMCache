@@ -96,15 +96,6 @@ class FakeRequestClient:
         self.closed = True
 
 
-class FakeRequestClientFactory:
-    """Factory double matching the public method-oriented client interface."""
-
-    @staticmethod
-    def create(server_url: str, *, api_key: str | None = None) -> FakeRequestClient:
-        """Return a recording client for the endpoint and credential."""
-        return FakeRequestClient(server_url, api_key)
-
-
 def fake_module(name: str, attrs: dict[str, object]) -> ModuleType:
     """Build a fake module for lazy-import health probe tests.
 
@@ -129,10 +120,10 @@ def patch_mp_health_modules(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setitem(
         sys.modules,
-        "lmcache.v1.client.transport.factory",
+        "lmcache.v1.transport.grpc.client",
         fake_module(
-            "lmcache.v1.client.transport.factory",
-            {"RequestClientFactory": FakeRequestClientFactory},
+            "lmcache.v1.transport.grpc.client",
+            {"GrpcMultiprocessClient": FakeRequestClient},
         ),
     )
 

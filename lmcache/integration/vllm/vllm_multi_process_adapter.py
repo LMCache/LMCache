@@ -33,7 +33,6 @@ from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     TransferContext,
@@ -71,12 +70,12 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.integration.vllm.experimental import Dispatcher
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 
 logger = init_logger(__name__)
 
@@ -660,7 +659,7 @@ class LMCacheMPSchedulerAdapter:
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
         self.req_clients: dict[str, GrpcMultiprocessClient] = {
-            url: RequestClientFactory.create(url, api_key=request_api_key)
+            url: GrpcMultiprocessClient(url, api_key=request_api_key)
             for url in self._server_urls
         }
         self._nonblocking_lookup_status = (
@@ -1470,7 +1469,7 @@ class LMCacheMPWorkerAdapter:
             )
         else:
             self._mp_transfer_mode = None
-        self.req_client = RequestClientFactory.create(
+        self.req_client = GrpcMultiprocessClient(
             server_url,
             api_key=_connector_request_api_key(extra_config),
         )

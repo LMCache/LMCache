@@ -94,7 +94,7 @@ def _store_connector(
             return_value=config,
         ),
         patch(
-            "lmcache.v1.client.transport.factory.RequestClientFactory.create",
+            "lmcache.v1.transport.grpc.client.GrpcMultiprocessClient",
             return_value=client,
         ),
         patch(
@@ -409,7 +409,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
                 return_value=config,
             ),
             patch(
-                "lmcache.v1.client.transport.factory.RequestClientFactory.create",
+                "lmcache.v1.transport.grpc.client.GrpcMultiprocessClient",
                 return_value=request_client,
             ),
             patch.object(UnifiedLMCacheMPConnector, "register_kv_cache"),

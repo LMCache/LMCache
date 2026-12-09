@@ -31,7 +31,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 
 _HELLO_TOKEN_ID = 9906

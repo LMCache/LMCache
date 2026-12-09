@@ -32,7 +32,7 @@ from lmcache.v1.transport.tensor_wire import (
 # limits; 64-256 MiB pages measured as fast as one message.
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 
 INLINE_PAGE_BYTES = 128 * 1024 * 1024

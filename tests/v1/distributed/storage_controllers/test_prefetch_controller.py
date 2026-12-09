@@ -81,11 +81,18 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
 from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
     BorrowingMockL2AdapterConfig,
 )
 from tests.v1.distributed.utils import should_use_lazy_alloc
+from tests.v1.multiprocess.transport_test_utils import (
+    lookup_ack,
+    lookup_result,
+    peer_client_mock,
+    request_keys,
+)
 
 if not torch_dev.is_available():
     pytest.skip(
@@ -2426,21 +2433,25 @@ class _PeerFuture:
 
 def _peer_client(behavior: str, num_keys: int) -> MagicMock:
     """A peer request client that ``holds`` the keys, or fails in one way."""
-    client = MagicMock()
+    client = peer_client_mock()
     failure = RuntimeError("peer failed")
     if behavior == "never_acks":
         client.p2p_lookup_and_lock.return_value = _PeerFuture(pending=True)
     elif behavior == "ack_fails":
         client.p2p_lookup_and_lock.return_value = _PeerFuture(exc=failure)
     else:
-        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=7)
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=lookup_ack(7))
     if behavior == "query_fails":
         client.p2p_query_lookup_results.return_value = _PeerFuture(exc=failure)
     else:
         client.p2p_query_lookup_results.return_value = _PeerFuture(
-            value=[TransferChannelAddress(offset=i, size=1) for i in range(num_keys)]
+            value=lookup_result(
+                [TransferChannelAddress(offset=i, size=1) for i in range(num_keys)]
+            )
         )
-    client.p2p_unlock_objects.return_value = _PeerFuture()
+    client.p2p_unlock_objects.return_value = _PeerFuture(
+        value=p2p_pb.P2pUnlockObjectsResponse()
+    )
     return client
 
 
@@ -2464,7 +2475,7 @@ def _p2p_peers(
     ]
     adapters = []
     with (
-        patch.object(p2p_mod, "P2PClient", side_effect=clients),
+        patch.object(p2p_mod, "GrpcMultiprocessClient", side_effect=clients),
         patch.object(p2p_mod, "get_transfer_channel_context", return_value=tc_ctx),
     ):
         for i in range(len(behaviors)):
@@ -2531,7 +2542,8 @@ class TestP2PPeerFailures:
             # Each answered query read-locked every key on that peer.
             locked = client.p2p_query_lookup_results.call_count * len(keys)
             unlocked = sum(
-                len(call.args[0]) for call in client.p2p_unlock_objects.call_args_list
+                len(request_keys(call.args[0]))
+                for call in client.p2p_unlock_objects.call_args_list
             )
             assert locked == num_requests * len(keys)
             assert unlocked == locked

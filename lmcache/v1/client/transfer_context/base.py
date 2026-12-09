@@ -36,7 +36,7 @@ import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
     pass
 

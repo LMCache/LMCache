@@ -13,7 +13,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 import threading
 import uuid
 
@@ -23,7 +23,6 @@ import torch
 # First Party
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
 from lmcache.v1.client.heartbeat import HeartbeatThread
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
 from lmcache.v1.common.custom_types import (
     CHUNK_HASH_BYTES,
@@ -40,12 +39,8 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto
-
-if TYPE_CHECKING:
-    # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
-
 
 logger = init_logger(__name__)
 
@@ -167,7 +162,7 @@ class AtomMPSchedulerAdapter:
         client_chunk_hashes: bool = False,
     ) -> None:
         # ``context`` is unused; ATOM still passes a ZMQ context.
-        client = RequestClientFactory.create(server_url)
+        client = GrpcMultiprocessClient(server_url)
         self._model_name = model_name
         self._parallel = parallel_config
         self._mq_timeout = mq_timeout
@@ -401,7 +396,7 @@ class AtomMPWorkerAdapter:
         client_chunk_hashes: bool = False,
     ) -> None:
         # ``context`` is unused; ATOM still passes a ZMQ context.
-        client = RequestClientFactory.create(server_url)
+        client = GrpcMultiprocessClient(server_url)
         self._model_name = model_name
         self._block_size = block_size
         self._parallel = parallel_config

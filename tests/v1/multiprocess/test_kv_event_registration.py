@@ -13,7 +13,6 @@ import msgspec
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import EngineType, KVEventProfile
@@ -31,6 +30,7 @@ from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import (
     engine_group_info_to_proto,
     event_profile_from_proto,
@@ -300,7 +300,7 @@ def test_registration_errors_reach_client_and_leave_server_usable(
     server: Any = create_request_server([module, cast(Any, RejectingModule())], config)
     url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url)
+    client = GrpcMultiprocessClient(url)
     try:
         assert _register(client, _request()) == PROFILE
         with pytest.raises(MPRequestError) as error:
@@ -356,7 +356,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
             )
         port = server.add_insecure_port("127.0.0.1:0")
         server.start()
-        client = RequestClientFactory.create(f"grpc://127.0.0.1:{port}")
+        client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")
         try:
             fields: dict[str, Any] = dict(
                 instance_id=1,

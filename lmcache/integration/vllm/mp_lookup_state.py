@@ -23,7 +23,7 @@ from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 
 logger = init_logger(__name__)

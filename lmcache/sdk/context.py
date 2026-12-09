@@ -8,7 +8,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 import time
 import uuid
 
@@ -23,17 +23,12 @@ from lmcache.sdk.wrapper.ring_transfer import (
     RingSDKTransferWrapper,
     SDKObjectLayout,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.messages import cache_key_to_proto
-
-if TYPE_CHECKING:
-    # First Party
-    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
-
 
 logger = init_logger(__name__)
 
@@ -169,7 +164,7 @@ class LMCacheSDKContext:
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
-        self._req_client: GrpcMultiprocessClient = RequestClientFactory.create(url)
+        self._req_client: GrpcMultiprocessClient = GrpcMultiprocessClient(url)
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)

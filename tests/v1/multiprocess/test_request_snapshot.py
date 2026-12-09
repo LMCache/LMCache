@@ -11,7 +11,6 @@ import socket
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.multiprocess.custom_types import RequestSnapshot, RequestSnapshotEntry
@@ -21,6 +20,7 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 # Test helpers
 from tests.v1.multiprocess.transport_test_utils import (
@@ -90,7 +90,7 @@ def test_request_snapshot_reaches_subscriber(
     )
     bus.start()
     server.start()
-    client = RequestClientFactory.create(url)
+    client = GrpcMultiprocessClient(url)
     try:
         snapshot = RequestSnapshot("scheduler-a", 3, "model", "priority", requests)
         assert client.report_request_snapshot(_request(snapshot)).result(timeout=5) == (

@@ -7,9 +7,7 @@ defined in `lmcache/v1/transport/grpc/protos/`. The build generates the Python
 message classes and gRPC stubs from these schemas.
 
 ```text
-MP integration / SDK / benchmark
-              |
-     RequestClientFactory
+MP integration / SDK / benchmark / P2P adapter
               |
      GrpcMultiprocessClient
               |
@@ -20,8 +18,9 @@ MP integration / SDK / benchmark
      @request_handler -> engine module
 ```
 
-The client constructs generated requests with named fields and returns Python
-values to callers through `MessagingFuture` or `MessagingStream`. Server
+Callers construct generated requests. `GrpcMultiprocessClient` binds one
+method per RPC of a generated package and returns the replies through
+`MessagingFuture` or `MessagingStream`. Server
 handlers receive generated requests and return generated responses (or streams
 of responses). They convert domain values where the operation uses them.
 `@request_handler` carries scheduling
@@ -118,7 +117,7 @@ not from "ordered RPC" machinery.
 
 ## Transport implementations
 
-`RequestClientFactory` selects an implementation by endpoint scheme:
+`GrpcMultiprocessClient` accepts these endpoint schemes:
 
 | Scheme | Implementation |
 |---|---|

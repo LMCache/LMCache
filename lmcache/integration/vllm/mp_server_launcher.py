@@ -42,7 +42,7 @@ _POLL_INTERVAL_SECONDS = 0.5
 _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
-def _load_mp_health_dependencies() -> "_RequestClientFactory":
+def _load_mp_health_dependencies() -> "_RequestClientClass":
     """Load health probe dependencies when a probe is executed.
 
     The request client modules may require torch through transitive imports,
@@ -51,12 +51,12 @@ def _load_mp_health_dependencies() -> "_RequestClientFactory":
     without torch.
 
     Returns:
-        The transport client factory used to send a PING request.
+        The request client class used to send a PING request.
     """
     # First Party
-    from lmcache.v1.client.transport.factory import RequestClientFactory
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
-    return cast(_RequestClientFactory, RequestClientFactory)
+    return cast(_RequestClientClass, GrpcMultiprocessClient)
 
 
 def _build_autostart_config_from_url(
@@ -253,8 +253,8 @@ class _RequestClient(Protocol):
         """Close the request client."""
 
 
-class _RequestClientFactory(Protocol):
-    def create(
+class _RequestClientClass(Protocol):
+    def __call__(
         self,
         server_url: str,
         *,
@@ -544,13 +544,13 @@ def is_mp_server_healthy(
     """
     client: _RequestClient | None = None
     try:
-        factory = _load_mp_health_dependencies()
+        client_class = _load_mp_health_dependencies()
         # First Party
         from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
             management_service_pb2 as management_pb,
         )
 
-        client = factory.create(server_url, api_key=api_key)
+        client = client_class(server_url, api_key=api_key)
         future = client.ping(management_pb.PingRequest())
         return bool(future.result(timeout=timeout).ok)
     except Exception:

@@ -59,7 +59,11 @@ from lmcache.v1.distributed.l2_adapters.config import (
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
-from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
+from lmcache.v1.distributed.p2p_messages import (
+    memory_layout_desc_to_proto,
+    object_key_to_proto,
+    transfer_address_from_proto,
+)
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
@@ -69,11 +73,27 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 
 logger = init_logger(__name__)
 
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+LOOKUP_RPC_TIMEOUT_S = 3.0
+
+
+def _unlock_request(keys: list[ObjectKey]) -> p2p_pb.P2pUnlockObjectsRequest:
+    return p2p_pb.P2pUnlockObjectsRequest(keys=[object_key_to_proto(k) for k in keys])
+
+
+def _finish_write_request(
+    keys: list[ObjectKey], succeeded: list[bool]
+) -> p2p_pb.P2pFinishWriteRequest:
+    return p2p_pb.P2pFinishWriteRequest(
+        keys=[object_key_to_proto(k) for k in keys], succeeded=succeeded
+    )
 
 
 @dataclass
@@ -106,12 +126,12 @@ class _StoreTask:
     keys: list[ObjectKey]
     objects: list[MemoryObj]
     deadline: float
-    reserve_future: MessagingFuture[list[TransferChannelAddress]]
+    reserve_future: MessagingFuture[p2p_pb.P2pReserveWriteResponse]
     reserved_keys: list[ObjectKey] = field(default_factory=list)
     """ Keys the peer reserved a buffer for, in request order. """
     write_task_id: int | None = None
     """ Transfer-channel task writing ``reserved_keys``; set once submitted. """
-    commit_future: MessagingFuture[list[bool]] | None = None
+    commit_future: MessagingFuture[p2p_pb.P2pFinishWriteResponse] | None = None
     """ Set once the peer was asked to commit a fully written task. """
 
 
@@ -265,7 +285,7 @@ class _PeerHealth:
     """
 
     def __init__(
-        self, peer_url: str, send_probe: Callable[[], MessagingFuture[None]]
+        self, peer_url: str, send_probe: Callable[[], MessagingFuture[Any]]
     ) -> None:
         self._peer_url = peer_url
         self._send_probe = send_probe
@@ -302,7 +322,7 @@ class _PeerHealth:
         with self._lock:
             self._closed = True
 
-    def observe(self, future: MessagingFuture[int]) -> None:
+    def observe(self, future: MessagingFuture[Any]) -> None:
         """Mark the peer if a lookup ack failed because it is unreachable.
 
         Args:
@@ -327,7 +347,7 @@ class _PeerHealth:
                 self._peer_url,
             )
 
-    def _on_probe_done(self, future: MessagingFuture[None]) -> None:
+    def _on_probe_done(self, future: MessagingFuture[Any]) -> None:
         """End the probe; an answered one clears the mark.
 
         Args:
@@ -388,13 +408,11 @@ class PeerL2AdapterBase(L2AdapterInterface):
         self._closed = False
 
         with ExitStack() as resources:
-            self._req_client: P2PClient = P2PClient(
-                config.peer_mq_server_url,
+            self._req_client = GrpcMultiprocessClient(
+                config.peer_mq_server_url, service_package=p2p
             )
             resources.callback(self._req_client.close)
-            self._health = _PeerHealth(
-                config.peer_mq_server_url, self._req_client.probe
-            )
+            self._health = _PeerHealth(config.peer_mq_server_url, self._send_probe)
             # Runs before the client closes (LIFO).
             resources.callback(self._health.close)
             self._store_efd = create_event_notifier()
@@ -490,7 +508,17 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 task.failed = True
                 self._lookup_efd.notify()
                 return task_id
-            future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+            future = self._req_client.p2p_lookup_and_lock(
+                p2p_pb.P2pLookupAndLockRequest(
+                    keys=[object_key_to_proto(k) for k in keys],
+                    group_layout_descs={
+                        group: memory_layout_desc_to_proto(layout)
+                        for group, layout in group_layout_descs.items()
+                    },
+                ),
+                timeout=LOOKUP_RPC_TIMEOUT_S,
+                wait_for_ready=False,
+            )
             # Before _on_lookup_ack, which logs a failure only while healthy.
             future.add_done_callback(self._health.observe)
             future.add_done_callback(lambda fut: self._on_lookup_ack(task_id, fut))
@@ -538,7 +566,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         if not keys:
             return
-        self._req_client.p2p_unlock_objects(keys)
+        self._req_client.p2p_unlock_objects(_unlock_request(keys))
 
     # --------------------
     # Lifecycle / status
@@ -608,7 +636,17 @@ class PeerL2AdapterBase(L2AdapterInterface):
         with its RPC resources, so teardown can be retried.
         """
 
-    def _on_lookup_ack(self, task_id: L2TaskId, future: MessagingFuture[int]) -> None:
+    def _send_probe(self) -> MessagingFuture[p2p_pb.P2pLookupAndLockResponse]:
+        """Check that the peer answers a lookup of no keys."""
+        return self._req_client.p2p_lookup_and_lock(
+            p2p_pb.P2pLookupAndLockRequest(), timeout=LOOKUP_RPC_TIMEOUT_S
+        )
+
+    def _on_lookup_ack(
+        self,
+        task_id: L2TaskId,
+        future: MessagingFuture[p2p_pb.P2pLookupAndLockResponse],
+    ) -> None:
         """Record the peer task id and chain the result query.
 
         Runs when ``p2p_lookup_and_lock`` completes: on the gRPC channel's
@@ -619,7 +657,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
             future: The completed ``p2p_lookup_and_lock`` future.
         """
         try:
-            remote_task_id = future.result()
+            remote_task_id = int(future.result().task_id)
         # Any transport or server error must become a miss now: an error that
         # escapes the callback is only logged, leaving the task pending until
         # its ack deadline.
@@ -648,13 +686,15 @@ class PeerL2AdapterBase(L2AdapterInterface):
             task_id: The local lookup task id.
             remote_task_id: The peer's task id for the lookup.
         """
-        future = self._req_client.p2p_query_lookup_results(remote_task_id)
+        future = self._req_client.p2p_query_lookup_results(
+            p2p_pb.P2pQueryLookupResultsRequest(task_id=remote_task_id)
+        )
         future.add_done_callback(lambda fut: self._on_query_result(task_id, fut))
 
     def _on_query_result(
         self,
         task_id: L2TaskId,
-        future: MessagingFuture[list[TransferChannelAddress] | None],
+        future: MessagingFuture[p2p_pb.P2pQueryLookupResultsResponse],
     ) -> None:
         """Store the lookup addresses and signal the lookup event fd.
 
@@ -668,8 +708,14 @@ class PeerL2AdapterBase(L2AdapterInterface):
             future: The completed ``p2p_query_lookup_results`` future.
         """
         error: Exception | None = None
+        addresses: list[TransferChannelAddress] | None = None
         try:
-            addresses = future.result()
+            reply = future.result()
+            if reply.HasField("addresses"):
+                addresses = [
+                    transfer_address_from_proto(item)
+                    for item in reply.addresses.addresses
+                ]
         # Same as the ack: an error here must not escape the client thread.
         except Exception as exc:
             addresses, error = None, exc
@@ -956,7 +1002,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         self._reservations.clear()
         if keys:
             try:
-                self._req_client.p2p_unlock_objects(keys).result(
+                self._req_client.p2p_unlock_objects(_unlock_request(keys)).result(
                     timeout=LOOKUP_RPC_TIMEOUT_S
                 )
             except Exception:
@@ -1036,7 +1082,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
                 return
             self._unlock_sent_at = time.monotonic()
         try:
-            future = self._req_client.p2p_unlock_objects(keys)
+            future = self._req_client.p2p_unlock_objects(_unlock_request(keys))
         except Exception:
             logger.exception("Peer unlock failed; the owner's TTL reclaims it")
             with self._borrow_lock:
@@ -1145,7 +1191,12 @@ class P2PL2Adapter(PeerL2AdapterBase):
             layout_desc = MemoryLayoutDesc(
                 shapes=objects[0].get_shapes(), dtypes=objects[0].get_dtypes()
             )
-            reserve_future = self._req_client.p2p_reserve_write(keys, layout_desc)
+            reserve_future = self._req_client.p2p_reserve_write(
+                p2p_pb.P2pReserveWriteRequest(
+                    keys=[object_key_to_proto(k) for k in keys],
+                    layout_desc=memory_layout_desc_to_proto(layout_desc),
+                )
+            )
             self._store_tasks[task_id] = _StoreTask(
                 keys=keys,
                 objects=objects,
@@ -1316,7 +1367,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         self,
         task_id: L2TaskId,
         keys: list[ObjectKey],
-        reserve_future: MessagingFuture[list[TransferChannelAddress]],
+        reserve_future: MessagingFuture[p2p_pb.P2pReserveWriteResponse],
     ) -> None:
         """Start a store's transfer as soon as the peer answered its reservation.
 
@@ -1350,7 +1401,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
     def _discard_late_reservation(
         self,
         keys: list[ObjectKey],
-        reserve_future: MessagingFuture[list[TransferChannelAddress]],
+        reserve_future: MessagingFuture[p2p_pb.P2pReserveWriteResponse],
     ) -> None:
         """Tell the peer to drop the buffers of a reservation nobody will use.
 
@@ -1359,7 +1410,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
             reserve_future: The reservation, answered after its store failed.
         """
         try:
-            addresses = reserve_future.result()
+            addresses = [
+                transfer_address_from_proto(item)
+                for item in reserve_future.result().addresses
+            ]
         except REQUEST_FAILURES:
             # The request itself failed, so the peer reserved nothing.
             return
@@ -1367,9 +1421,13 @@ class P2PL2Adapter(PeerL2AdapterBase):
             key for key, addr in zip(keys, addresses, strict=True) if addr.is_valid()
         ]
         if reserved:
-            self._req_client.p2p_finish_write(reserved, [False] * len(reserved))
+            self._req_client.p2p_finish_write(
+                _finish_write_request(reserved, [False] * len(reserved))
+            )
 
-    def _on_commit_answered(self, commit_future: MessagingFuture[list[bool]]) -> None:
+    def _on_commit_answered(
+        self, commit_future: MessagingFuture[p2p_pb.P2pFinishWriteResponse]
+    ) -> None:
         """Wake the store loop to collect a store whose commit was answered.
 
         Args:
@@ -1398,7 +1456,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
     def _start_transfer(
         self,
         task: _StoreTask,
-        reserve_future: MessagingFuture[list[TransferChannelAddress]],
+        reserve_future: MessagingFuture[p2p_pb.P2pReserveWriteResponse],
     ) -> L2StoreResult | None:
         """Write the task's objects into the buffers the peer reserved.
 
@@ -1411,7 +1469,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
             else None: the transfer is in flight.
         """
         try:
-            addresses = reserve_future.result()
+            addresses = [
+                transfer_address_from_proto(item)
+                for item in reserve_future.result().addresses
+            ]
         except REQUEST_FAILURES:
             logger.exception(
                 "P2P store to %s failed: the reservation request failed",
@@ -1449,14 +1510,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
             expired = self._fail_store_if_expired(task, now, "transfer")
             if expired is not None:
                 self._req_client.p2p_finish_write(
-                    task.reserved_keys, [False] * len(task.reserved_keys)
+                    _finish_write_request(
+                        task.reserved_keys, [False] * len(task.reserved_keys)
+                    )
                 )
             return expired
 
         # The peer keeps the keys that were written and drops the rest, but
         # the task only succeeds if every one of its keys made it.
         future = self._req_client.p2p_finish_write(
-            task.reserved_keys, result.succeeded_mask
+            _finish_write_request(task.reserved_keys, result.succeeded_mask)
         )
         if len(task.reserved_keys) < len(task.keys) or not all(result.succeeded_mask):
             logger.debug(
@@ -1473,14 +1536,14 @@ class P2PL2Adapter(PeerL2AdapterBase):
     def _check_commit(
         self,
         task: _StoreTask,
-        commit_future: MessagingFuture[list[bool]],
+        commit_future: MessagingFuture[p2p_pb.P2pFinishWriteResponse],
         now: float,
     ) -> L2StoreResult | None:
         """Once the peer answered the commit, report the store's result."""
         if not commit_future.query():
             return self._fail_store_if_expired(task, now, "commit")
         try:
-            committed = commit_future.result()
+            committed = list(commit_future.result().committed)
         except REQUEST_FAILURES:
             logger.exception(
                 "P2P store to %s failed: the commit request failed",

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Client for the generated gRPC services of one listener."""
+"""Client for the generated gRPC services of one package."""
 
 # Future
 from __future__ import annotations
@@ -15,6 +15,7 @@ from google.protobuf.message import Message
 import grpc
 
 # First Party
+from lmcache.v1.transport.auth import load_request_client_api_key
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.grpc._proto_gen.cache_server import client
 from lmcache.v1.transport.grpc.auth import GrpcClientAuthenticationInterceptor
@@ -22,16 +23,24 @@ from lmcache.v1.transport.grpc.descriptors import client_method_name, iter_metho
 from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY, parse_grpc_target
 from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
 
-RpcCall = Callable[[Message], Any]
+RpcCall = Callable[..., Any]
 
 
 class GrpcMultiprocessClient:
-    """Call a listener's RPCs with the generated request and reply messages.
+    """Call the RPCs of a generated service package with its messages.
 
     Each RPC is an attribute named after the method in snake case, so
     ``LookupService.Lookup`` is ``client.lookup(request)``. A unary call
     returns a ``MessagingFuture`` of the reply and a server-streaming call a
-    ``MessagingStream`` of replies.
+    ``MessagingStream`` of replies. Both take optional ``timeout`` and
+    ``wait_for_ready`` keyword arguments for the gRPC call.
+
+    Args:
+        server_url: ``grpc://host:port``, ``grpc+unix:///path`` or a bare
+            ``host:port``. ``tcp://`` is read as ``grpc://``.
+        api_key: Credential to send. The shared environment sources are used
+            when omitted.
+        service_package: Generated package whose services this client calls.
     """
 
     def __init__(
@@ -41,9 +50,14 @@ class GrpcMultiprocessClient:
         *,
         service_package: ModuleType = client,
     ) -> None:
+        server_url = server_url.strip()
+        scheme, sep, target = server_url.partition("://")
+        if sep and scheme.lower() == "tcp":
+            server_url = f"grpc://{target}"
         channel: grpc.Channel = grpc.insecure_channel(
             parse_grpc_target(server_url), options=GRPC_CHANNEL_OPTIONS
         )
+        api_key = load_request_client_api_key(api_key)
         if api_key is not None:
             channel = grpc.intercept_channel(
                 channel, GrpcClientAuthenticationInterceptor(api_key)
@@ -66,8 +80,8 @@ class GrpcMultiprocessClient:
         if method is None:
             raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
         if isinstance(method, grpc.UnaryStreamMultiCallable):
-            return lambda request: self._stream(method, request)
-        return lambda request: self._unary(method, request)
+            return lambda request, **options: self._stream(method, request, **options)
+        return lambda request, **options: self._unary(method, request, **options)
 
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) | set(self._methods))
@@ -77,10 +91,19 @@ class GrpcMultiprocessClient:
         self._channel.close()
 
     def _unary(
-        self, method: grpc.UnaryUnaryMultiCallable, request: Message
+        self,
+        method: grpc.UnaryUnaryMultiCallable,
+        request: Message,
+        timeout: float | None = None,
+        wait_for_ready: bool = True,
     ) -> MessagingFuture[Any]:
         future: MessagingFuture[Any] = MessagingFuture()
-        call = method.future(request, metadata=self._metadata, wait_for_ready=True)
+        call = method.future(
+            request,
+            timeout=timeout,
+            metadata=self._metadata,
+            wait_for_ready=wait_for_ready,
+        )
 
         def on_done(grpc_future: grpc.Future[Any]) -> None:
             try:
@@ -98,9 +121,18 @@ class GrpcMultiprocessClient:
         return future
 
     def _stream(
-        self, method: grpc.UnaryStreamMultiCallable, request: Message
+        self,
+        method: grpc.UnaryStreamMultiCallable,
+        request: Message,
+        timeout: float | None = None,
+        wait_for_ready: bool = True,
     ) -> MessagingStream[Any]:
-        call = method(request, metadata=self._metadata, wait_for_ready=True)
+        call = method(
+            request,
+            timeout=timeout,
+            metadata=self._metadata,
+            wait_for_ready=wait_for_ready,
+        )
 
         def read(_closed: threading.Event) -> Any:
             try:

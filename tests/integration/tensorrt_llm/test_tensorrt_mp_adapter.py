@@ -144,8 +144,8 @@ def test_lookup_uses_block_aligned_server_chunk_size(
         lookup_pb.QueryPrefetchStatusResponse(chunk_count=0)
     )
     monkeypatch.setattr(
-        module.RequestClientFactory,
-        "create",
+        module,
+        "GrpcMultiprocessClient",
         MagicMock(return_value=client),
     )
     llm_args = SimpleNamespace(
@@ -294,7 +294,7 @@ def test_retrieve_covers_only_the_locked_range(
     )
     client.retrieve.return_value = retrieved
     monkeypatch.setattr(
-        module.RequestClientFactory, "create", MagicMock(return_value=client)
+        module, "GrpcMultiprocessClient", MagicMock(return_value=client)
     )
     monkeypatch.setattr(module, "RawCudaIPCWrapper", MagicMock())
     monkeypatch.setattr(

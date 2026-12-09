@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for multiprocess client endpoints and server transport selection."""
+"""Tests for multiprocess server transport selection."""
 
 # Standard
 from pathlib import Path
@@ -11,8 +11,6 @@ import grpc
 import pytest
 
 # First Party
-from lmcache.v1.client.transport import grpc_impl
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_module import EngineModule
 from lmcache.v1.multiprocess.transport.grpc_impl.native_server import (
@@ -34,61 +32,6 @@ def clear_key_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Do not inherit credentials from the test runner's environment."""
     for variable in KEY_ENV_VARS:
         monkeypatch.delenv(variable, raising=False)
-
-
-@pytest.mark.parametrize(
-    ("server_url", "normalized_url"),
-    [
-        ("localhost:5555", "grpc://localhost:5555"),
-        ("grpc://localhost:5555", "grpc://localhost:5555"),
-        ("tcp://localhost:5555", "grpc://localhost:5555"),
-        ("TCP://localhost:5555", "grpc://localhost:5555"),
-        ("GRPC+UNIX:///tmp/lmcache.sock", "grpc+unix:///tmp/lmcache.sock"),
-    ],
-)
-def test_factory_normalizes_grpc_endpoint(
-    monkeypatch: pytest.MonkeyPatch,
-    server_url: str,
-    normalized_url: str,
-) -> None:
-    client = MagicMock(name="grpc_request_client")
-    create = MagicMock(return_value=client)
-    monkeypatch.setattr(grpc_impl, "create_request_client", create)
-
-    result = RequestClientFactory.create(server_url)
-
-    assert result is client
-    create.assert_called_once_with(normalized_url, api_key=None)
-
-
-def test_factory_passes_explicit_grpc_api_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Programmatic gRPC clients can provide a request credential."""
-    client = MagicMock(name="grpc_request_client")
-    create = MagicMock(return_value=client)
-    monkeypatch.setattr(grpc_impl, "create_request_client", create)
-
-    result = RequestClientFactory.create("grpc://localhost:5555", api_key="secret")
-
-    assert result is client
-    create.assert_called_once_with("grpc://localhost:5555", api_key="secret")
-
-
-@pytest.mark.parametrize(
-    "server_url",
-    [
-        "",
-        "grpc://",
-        "tcp://",
-        "http://localhost:5555",
-        "ipc:///tmp/lmcache.sock",
-        "inproc://lmcache",
-    ],
-)
-def test_factory_rejects_invalid_or_unsupported_urls(server_url: str) -> None:
-    with pytest.raises(ValueError):
-        RequestClientFactory.create(server_url)
 
 
 def test_request_server_factory_selects_grpc_server(

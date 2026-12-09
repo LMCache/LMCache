@@ -3,7 +3,7 @@
 
 # Standard
 from collections.abc import Callable, Sequence
-from typing import Optional, cast
+from typing import Any, Optional, cast
 from unittest.mock import MagicMock, patch
 import threading
 
@@ -30,6 +30,12 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterConfigBase,
 )
 from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
+from tests.v1.multiprocess.transport_test_utils import (
+    lookup_ack,
+    lookup_result,
+    request_keys,
+)
 
 
 class BorrowingMockL2AdapterConfig(PeerL2AdapterConfigBase):
@@ -89,34 +95,35 @@ class _FakeOwner:
         self._next_task = 0
 
     def p2p_lookup_and_lock(
-        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+        self, request: p2p_pb.P2pLookupAndLockRequest, **_options: Any
     ) -> _Future:
         task_id = self._next_task
         self._next_task += 1
-        self._lookups[task_id] = keys
-        return _Future(task_id)
+        self._lookups[task_id] = request_keys(request)
+        return _Future(lookup_ack(task_id))
 
-    def p2p_query_lookup_results(self, task_id: int) -> _Future:
+    def p2p_query_lookup_results(
+        self, request: p2p_pb.P2pQueryLookupResultsRequest, **_options: Any
+    ) -> _Future:
         addresses = []
-        for i, key in enumerate(self._lookups.pop(task_id)):
+        for i, key in enumerate(self._lookups.pop(request.task_id)):
             obj = self.objects.get(key)
             if obj is None:
                 addresses.append(TransferChannelAddress(offset=-1, size=0))
             else:
                 self.locks[key] = self.locks.get(key, 0) + 1
                 addresses.append(TransferChannelAddress(offset=i, size=obj.get_size()))
-        return _Future(addresses)
+        return _Future(lookup_result(addresses))
 
-    def p2p_unlock_objects(self, keys: list[ObjectKey]) -> _Future:
-        for key in keys:
+    def p2p_unlock_objects(
+        self, request: p2p_pb.P2pUnlockObjectsRequest, **_options: Any
+    ) -> _Future:
+        for key in request_keys(request):
             if self.locks.get(key, 0) > 1:
                 self.locks[key] -= 1
             else:
                 self.locks.pop(key, None)
-        return _Future(None)
-
-    def probe(self) -> _Future:
-        return _Future(None)
+        return _Future(p2p_pb.P2pUnlockObjectsResponse())
 
     def close(self) -> None:
         pass
@@ -144,7 +151,7 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
         # lookups of the same key outstanding at once.
         self.hold_lookups = False
         with (
-            patch.object(p2p_mod, "P2PClient", return_value=self._owner),
+            patch.object(p2p_mod, "GrpcMultiprocessClient", return_value=self._owner),
             patch.object(p2p_mod, "PeriodicEventNotifier") as notifier,
         ):
             notifier.get.return_value = MagicMock()

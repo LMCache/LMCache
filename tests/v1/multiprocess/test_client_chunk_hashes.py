@@ -70,9 +70,9 @@ def _scheduler(
     done: MessagingFuture[None] = MessagingFuture()
     done.set_result(None)
     client.lookup.return_value = done
-    factory = MagicMock(name="request_client_factory")
-    factory.create.return_value = client
-    monkeypatch.setattr(atom_adapter, "RequestClientFactory", factory)
+    monkeypatch.setattr(
+        atom_adapter, "GrpcMultiprocessClient", MagicMock(return_value=client)
+    )
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: CHUNK)
     scheduler = AtomMPSchedulerAdapter(
         server_url="tcp://127.0.0.1:5555",

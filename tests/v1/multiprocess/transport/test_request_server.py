@@ -13,8 +13,6 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import EngineModule
 from lmcache.v1.multiprocess.request_handler import request_handler
@@ -22,6 +20,7 @@ from lmcache.v1.multiprocess.transport.server_factory import create_request_serv
 from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
     management_service_pb2 as management_pb,
 )
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 # Test helpers
 from tests.v1.multiprocess.transport_test_utils import (
@@ -88,7 +87,7 @@ def test_serialized_handlers_run_one_at_a_time(
     server.start()
     clients: list[GrpcMultiprocessClient] = []
     try:
-        clients = [RequestClientFactory.create(server_url) for _ in range(worker_count)]
+        clients = [GrpcMultiprocessClient(server_url) for _ in range(worker_count)]
         barrier = threading.Barrier(worker_count)
 
         def call_noop(client: GrpcMultiprocessClient) -> str:
