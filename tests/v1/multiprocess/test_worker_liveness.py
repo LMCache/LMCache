@@ -467,6 +467,34 @@ def test_worker_set_cleanup_preserves_other_registrations(
         engine.close()
 
 
+def test_lmcache_driven_worker_set_unregister_drops_mirrored_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module built by create() fans set cleanup out to the liveness targets."""
+    monkeypatch.setattr(gpu_mod, "DeviceHostFuncDispatcher", MagicMock())
+    # create() derives the fd channel path from the port; "" disables it.
+    monkeypatch.setattr(gpu_mod, "fd_channel_path", lambda port: "")
+    build = ModuleBuildContext(
+        MagicMock(),
+        MPServerConfig(supported_transfer_mode="lmcache_driven"),
+        CoordinatorConfig(),
+    )
+    module = LMCacheDrivenTransferModule.create(build)
+    assert isinstance(module, LMCacheDrivenTransferModule)
+    mirror = _FakeTarget()
+    build.liveness_targets.append(mirror)
+    for instance_id, set_id in ((1, "p1"), (2, "p1"), (3, "p2")):
+        module._cache_contexts[instance_id] = ContextEntry(
+            MagicMock(), "m", 1, chunk_size=256, worker_set_id=set_id
+        )
+    try:
+        module.unregister_kv_cache(worker_set_id="p1")
+        assert mirror.dropped == [1, 2]
+        assert set(module._cache_contexts) == {3}
+    finally:
+        module.close()
+
+
 def test_management_clear_defaults_to_non_force() -> None:
     ctx = MagicMock()
     mgmt = ManagementModule(ctx)
