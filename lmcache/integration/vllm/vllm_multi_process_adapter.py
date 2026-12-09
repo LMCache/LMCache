@@ -949,6 +949,29 @@ class LMCacheMPSchedulerAdapter:
             self._mark_lookup_timed_out(url)
         return lookup.get_result()
 
+    def lookup_store_start(self, request_id: str) -> int | None:
+        """
+        Return where the store of a looked-up request has to start.
+
+        A lookup that skips the prefix vLLM's prefix cache covers neither
+        locks nor loads that prefix, so its hit does not show whether LMCache
+        has those chunks. Each server reports the first covered chunk it
+        holds in no tier.
+
+        Args:
+            request_id: The ID of the lookup request submitted in
+                `maybe_submit_lookup_request`
+
+        Returns:
+            The start token of the first covered chunk a server lacks, or
+            None when every server holds the covered prefix, the lookup
+            started at token 0, or the request has no lookup.
+        """
+        lookup = self._lookups.get(request_id)
+        if lookup is None:
+            return None
+        return lookup.get_store_start()
+
     def num_blocks_per_chunk(self) -> int:
         """
         Returns:

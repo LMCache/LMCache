@@ -69,6 +69,16 @@ token 0. Only full-attention groups are judged: a sliding-window or
 recurrent-state group keeps just its trailing chunks, so its older chunks are
 absent by design. A model without a full-attention group gets `None`.
 
+The vLLM connector starts the request's store at the reported token instead
+of at the hit (`LookupState.get_store_start`, the lowest report when there
+are several servers). With `None` the store starts at the hit. The store
+then offers every chunk from the reported one up, because the tracker keeps
+one stored-token mark per request: L1 refuses the chunks it holds, and a
+chunk that only L2 holds is copied into L1 again. Below the boundary vLLM
+gives a sliding-window group the null block for the blocks outside its
+window, and the store skips those chunks for that group
+([sparse_null_policy.md](sparse_null_policy.md)).
+
 The answer is a snapshot. A chunk evicted after the probe stays missing until
 a later covered lookup finds it; a chunk stored after the probe is offered
 once more and refused by L1. A chunk that L1 still holds after its L2 store

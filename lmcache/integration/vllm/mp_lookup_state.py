@@ -66,6 +66,10 @@ class _Server:
     hit_tokens: int = 0
     """Final hit token count, set in RESOLVED."""
 
+    store_start: int | None = None
+    """Start token of the first engine-covered chunk the server holds in no
+    tier, from its LOOKUP reply; None when it reported none."""
+
 
 class LookupState:
     """One request's lookup on every LMCache server, from LOOKUP to the
@@ -292,6 +296,26 @@ class LookupState:
         with self._lock:
             return self._result
 
+    def get_store_start(self) -> int | None:
+        """Return where the store of this request has to start.
+
+        A lookup that skips an engine-covered prefix has each server report
+        the first covered chunk it holds in no tier. The engine stores to
+        every server, so the lowest report decides.
+
+        Returns:
+            The lowest start token a server reported, or None when no server
+            reported one. Every LOOKUP reply has been handled once
+            ``get_result`` returns a hit.
+        """
+        with self._lock:
+            reported = [
+                server.store_start
+                for server in self._servers.values()
+                if server.store_start is not None
+            ]
+        return min(reported, default=None)
+
     def _handle_completed_rpcs(self) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Handle every in-flight RPC that has completed; caller holds the lock."""
         sent_queries: list[tuple[str, _QueryPrefetchStatusFuture]] = []
@@ -322,6 +346,8 @@ class LookupState:
                 url,
                 future.exception_,
             )
+        else:
+            server.store_start = future.result(timeout=0)
 
         return [self._send_query_prefetch_status(url, server)]
 

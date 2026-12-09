@@ -234,6 +234,7 @@ def _shrink_connector(covered_chunks: int = 4):
     adapter.lmcache_tokens_per_chunk = CHUNK_SIZE
     adapter.maybe_submit_lookup_request.return_value = False
     adapter.check_lookup_result.return_value = 6 * CHUNK_SIZE
+    adapter.lookup_store_start.return_value = None
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector.request_trackers = {}
     connector.scheduler_adapter = adapter
@@ -295,6 +296,38 @@ def test_no_shrink_when_apc_hit_still_covers_the_boundary():
     assert tracker.need_full_lookup is False
     assert tracker.pending_free_ranges == []
     assert tracker.apc_covered_tokens == 4 * CHUNK_SIZE
+
+
+@requires_vllm
+def test_store_starts_at_the_first_covered_chunk_the_cache_lacks():
+    """The hit counts the covered prefix whether or not the cache has it."""
+    connector, adapter, request, tracker = _shrink_connector()
+    adapter.lookup_store_start.return_value = 2 * CHUNK_SIZE
+
+    connector.get_num_new_matched_tokens(request, 4 * CHUNK_SIZE)
+
+    adapter.lookup_store_start.assert_called_once_with(request.request_id)
+    assert tracker.num_lmcache_hit_tokens == 6 * CHUNK_SIZE
+    assert tracker.num_stored_tokens == 2 * CHUNK_SIZE
+
+
+@requires_vllm
+def test_store_starts_at_the_hit_when_the_cache_holds_the_covered_prefix():
+    connector, adapter, request, tracker = _shrink_connector()
+
+    connector.get_num_new_matched_tokens(request, 4 * CHUNK_SIZE)
+
+    assert tracker.num_stored_tokens == 6 * CHUNK_SIZE
+
+
+@requires_vllm
+def test_store_start_is_not_asked_for_without_a_covered_prefix():
+    connector, adapter, request, tracker = _shrink_connector(covered_chunks=0)
+
+    connector.get_num_new_matched_tokens(request, 0)
+
+    adapter.lookup_store_start.assert_not_called()
+    assert tracker.num_stored_tokens == 6 * CHUNK_SIZE
 
 
 @requires_vllm

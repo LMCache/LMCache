@@ -1672,6 +1672,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # (``skip_first_n_tokens``), as it does for a full chunk.
         full_chunk_tokens = ret - ret % self.scheduler_adapter.lmcache_tokens_per_chunk
         tracker.num_stored_tokens = full_chunk_tokens
+        if tracker.apc_covered_tokens > 0:
+            # The hit counts the prefix vLLM's prefix cache covers without
+            # checking that LMCache has it. Store from the first covered
+            # chunk LMCache lacks, or the chunk stays missing while vLLM
+            # caches the prefix.
+            store_start = self.scheduler_adapter.lookup_store_start(request.request_id)
+            if store_start is not None:
+                tracker.num_stored_tokens = min(full_chunk_tokens, store_start)
         tracker.num_lmcache_hit_tokens = ret
         if ret != full_chunk_tokens:
             tracker.unfull_chunk_boundaries.add(ret)

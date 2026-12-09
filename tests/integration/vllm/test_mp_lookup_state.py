@@ -230,6 +230,30 @@ def test_unequal_hits_take_the_minimum_and_free_the_excess_tail_once() -> None:
     assert not low.frees
 
 
+def test_store_start_is_the_lowest_a_server_reports() -> None:
+    state, clients = make_state(3)
+    state.submit()
+    assert state.get_store_start() is None
+    for client, store_start in zip(clients, (192, None, 128), strict=True):
+        client.lookups[0].set_result(store_start)
+        client.queries[0].set_result(4 * TOKENS_PER_CHUNK)
+
+    assert state.get_result() == 4 * TOKENS_PER_CHUNK
+    assert state.get_store_start() == 128
+
+
+def test_store_start_is_none_when_no_server_reports_one() -> None:
+    state, (acked, failed) = make_state(2)
+    state.submit()
+    acked.lookups[0].set_result(None)
+    failed.lookups[0].set_exception(RuntimeError("send failed"))
+    for client in (acked, failed):
+        client.queries[0].set_result(4 * TOKENS_PER_CHUNK)
+
+    assert state.get_result() == 4 * TOKENS_PER_CHUNK
+    assert state.get_store_start() is None
+
+
 def test_reply_handled_at_check_is_not_handled_again_by_its_callback() -> None:
     state, (high, low) = make_state(2)
     silent = [SilentFuture(), SilentFuture()]
