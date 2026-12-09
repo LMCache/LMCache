@@ -59,10 +59,25 @@ def test_dtype_is_part_of_identity() -> None:
     assert _substitute(fp16) != _substitute(fp16.view(torch.bfloat16))
 
 
-def test_mixed_mode_keeps_real_token_ids() -> None:
-    mask = [True, True, False, False, True]
-    a = _substitute(_embeds(0, num_tokens=5), mask, [11, 12, 0, 0, 13])
-    b = _substitute(_embeds(1, num_tokens=5), mask, [11, 12, 0, 0, 13])
-    assert (a[0], a[1], a[4]) == (11, 12, 13)
-    assert a[2:4] != [0, 0]
-    assert a[2:4] != b[2:4]
+def test_mixed_group_is_substituted_whole() -> None:
+    tokens = list(range(100, 132))
+    mask = [True] * 32
+    mask[20] = False
+    embeds = _embeds(0)
+    other = embeds.clone()
+    other[20, 3] += 1.0
+    a = _substitute(embeds, mask, tokens)
+    b = _substitute(other, mask, tokens)
+    assert a[:16] == b[:16] == tokens[:16]
+    assert all(x != y for x, y in zip(a[16:], b[16:], strict=True))
+
+
+def test_mixed_group_covers_its_real_token_ids() -> None:
+    tokens = list(range(100, 132))
+    mask = [True] * 32
+    mask[20] = False
+    changed = [*tokens]
+    changed[17] += 1
+    a = _substitute(_embeds(0), mask, tokens)
+    b = _substitute(_embeds(0), mask, changed)
+    assert all(x != y for x, y in zip(a[16:], b[16:], strict=True))

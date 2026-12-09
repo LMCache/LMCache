@@ -20,8 +20,6 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestTracker,
 )
 
-pytestmark = pytest.mark.no_shared_allocator
-
 
 class _FakeRequest:
     """Duck-typed vLLM Request, built the way vLLM builds prompt-embeds ones."""
@@ -84,18 +82,19 @@ def test_same_embeds_produce_same_keys() -> None:
     assert tracker_a.get_token_ids(0, 8) == tracker_b.get_token_ids(0, 8)
 
 
-def test_mixed_mode_keeps_real_token_ids() -> None:
-    prompt = [11, 12, 999, 999, 13]
-    mask = [True, True, False, False, True]
+def test_mixed_mode_keeps_real_token_ids_outside_embeds_groups() -> None:
+    prompt = [*range(100, 116), 11, 999, 13]
+    mask = [*[True] * 16, True, False, True]
     tracker_a = LMCacheMPRequestTracker(
-        _FakeRequest(_embeds(0, num_tokens=5), prompt, mask)
+        _FakeRequest(_embeds(0, num_tokens=19), prompt, mask)
     )
     tracker_b = LMCacheMPRequestTracker(
-        _FakeRequest(_embeds(1, num_tokens=5), prompt, mask)
+        _FakeRequest(_embeds(1, num_tokens=19), prompt, mask)
     )
-    ids_a = tracker_a.get_token_ids(0, 5)
-    assert (ids_a[0], ids_a[1], ids_a[4]) == (11, 12, 13)
-    assert ids_a[2:4] != tracker_b.get_token_ids(2, 4)
+    ids_a = tracker_a.get_token_ids(0, 19)
+    ids_b = tracker_b.get_token_ids(0, 19)
+    assert ids_a[:16] == ids_b[:16] == prompt[:16]
+    assert all(x != y for x, y in zip(ids_a[16:], ids_b[16:], strict=True))
 
 
 def test_decode_tokens_appended_unchanged() -> None:

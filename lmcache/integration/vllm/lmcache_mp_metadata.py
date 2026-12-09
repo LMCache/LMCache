@@ -183,9 +183,11 @@ class LMCacheMPRequestTracker:
         mm_hashes, mm_positions = extract_mm_features(request)
         prompt_embeds = getattr(request, "prompt_embeds", None)
         if (mm_hashes and mm_positions) or prompt_embeds is not None:
-            prompt_ids = _make_token_ids_tensor(
-                request.all_token_ids[: self.num_prompt_tokens]
-            )
+            prompt_token_ids = request.prompt_token_ids
+            if prompt_token_ids is None:
+                # Embeddings only: every position is substituted below.
+                prompt_token_ids = [0] * self.num_prompt_tokens
+            prompt_ids = _make_token_ids_tensor(prompt_token_ids)
             if mm_hashes and mm_positions:
                 apply_mm_hashes_to_token_ids(prompt_ids, mm_hashes, mm_positions)
             if prompt_embeds is not None:

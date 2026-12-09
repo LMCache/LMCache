@@ -337,7 +337,10 @@ def apply_prompt_embeds_to_token_ids(
     digest is spread over its group with :func:`mm_hash_to_token_values`.
     One changed row changes every substituted value in its group, and
     prompts sharing an embeddings prefix keep the same values for the
-    groups they share.
+    groups they share. In mixed mode a group holding any embeddings
+    position is substituted whole, its real token IDs digested with the
+    rows, so a lone embedding still gets the full digest rather than one
+    31-bit value. Groups of real token IDs only are left alone.
 
     Args:
         token_ids: 1-D tensor of prompt token IDs to modify in-place, one per
@@ -356,19 +359,20 @@ def apply_prompt_embeds_to_token_ids(
     values = token_ids.tolist()
     for start in range(0, len(rows), _EMBEDS_GROUP_ROWS):
         end = min(start + _EMBEDS_GROUP_ROWS, len(rows))
-        positions = [
-            i
-            for i in range(start, end)
-            if prompt_is_token_ids is None or not prompt_is_token_ids[i]
-        ]
-        if not positions:
+        is_token = (
+            [False] * (end - start)
+            if prompt_is_token_ids is None
+            else prompt_is_token_ids[start:end]
+        )
+        if all(is_token):
             continue
-        digest = hashlib.sha256(dtype_tag)
-        for i in positions:
-            digest.update(rows[i])
-        group_values = mm_hash_to_token_values(digest.hexdigest(), end - start)
-        for i in positions:
-            values[i] = group_values[i - start]
+        digest = hashlib.sha256(dtype_tag + bytes(is_token))
+        for i in range(start, end):
+            if is_token[i - start]:
+                digest.update(values[i].to_bytes(8, byteorder="big"))
+            else:
+                digest.update(rows[i])
+        values[start:end] = mm_hash_to_token_values(digest.hexdigest(), end - start)
     token_ids.copy_(torch.tensor(values, dtype=token_ids.dtype))
     return token_ids
 

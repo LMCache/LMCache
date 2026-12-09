@@ -58,7 +58,12 @@ positions (with the dtype) and fills those positions with the
 prompt start, so prompts sharing an embeddings prefix share the keys of the
 chunks they have in common. With a chunk size that is not a multiple of 16,
 a group straddling a chunk boundary only costs reuse of that chunk.
-Mixed-mode positions holding real token IDs keep them. MP connector only.
+In mixed mode a group with any embeddings position is substituted whole
+(its real token IDs are digested with the rows), so a lone embedding in a
+chunk carries the full digest, not one 31-bit value; groups of real token
+IDs only keep them. Only a one-position last group is left with a single
+value, and that position is the final prompt token, which vLLM recomputes
+on a full hit. MP connector only.
 
 ## History
 
