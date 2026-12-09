@@ -380,6 +380,10 @@ def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
                 load()
             assert context.get_transfer_channel_client.call_count == 1
 
+            clock["now"] = 1.1
+            load()
+            tc_client.submit_read.assert_called_once()
+            assert adapter.report_status()["is_healthy"] is True
         finally:
             adapter.close()
 
