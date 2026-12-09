@@ -56,16 +56,20 @@ impl ObjectKeyIdentity {
         let mut encoded_tags = BTreeMap::new();
         if let Some(tags) = tags {
             for (name, value) in tags {
-                match (name.downcast::<PyString>(), value.downcast::<PyString>()) {
-                    (Ok(name), Ok(value)) if name.is_truthy()? => {
-                        encoded_tags.insert(encode_string(name)?, encode_string(value)?);
-                    }
-                    _ => {
-                        return Err(PyValueError::new_err(
-                            "tags require non-empty string names and string values",
-                        ));
-                    }
+                let (Ok(name), Ok(value)) =
+                    (name.downcast::<PyString>(), value.downcast::<PyString>())
+                else {
+                    return Err(PyValueError::new_err(
+                        "tags require non-empty string names and string values",
+                    ));
+                };
+                let name = encode_string(name)?;
+                if name.is_empty() {
+                    return Err(PyValueError::new_err(
+                        "tags require non-empty string names and string values",
+                    ));
                 }
+                encoded_tags.insert(name, encode_string(value)?);
             }
         }
         Ok(Self {

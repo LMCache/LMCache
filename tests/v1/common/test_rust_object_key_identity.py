@@ -39,3 +39,12 @@ def test_exported_fields_and_pickle() -> None:
     assert restored.object_group_id == 2
     assert restored.cache_salt == "salt"
     assert restored.tags == {"tenant": "a"}
+
+
+def test_rejects_truthy_empty_tag_name() -> None:
+    class TruthyString(str):
+        def __bool__(self) -> bool:
+            return True
+
+    with pytest.raises(ValueError, match="tags require non-empty string names"):
+        native.ObjectKeyIdentity(b"chunk", 7, "model", tags={TruthyString(""): "a"})
