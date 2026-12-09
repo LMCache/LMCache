@@ -49,7 +49,9 @@ Pin(keys, location, pinned=True, ttl_s=None)
 
 `Move` carries keys from `src` to `dst`. `keep_src=True` leaves the source
 copy in place; `keep_src=False` drops it once `dst` holds the keys, and only
-for the keys that arrived. `Delete` removes keys from a location. `Pin` keeps
+for the keys that arrived. `Delete` removes keys from a location;
+`Move(keys, src, None, keep_src=False)` means the same, for a policy that
+computes the destination and may find none. `Pin` keeps
 keys resident, or releases them with `pinned=False`.
 
 Every action has an `id`, assigned on construction, that its `ActionResult`
@@ -82,12 +84,14 @@ Design choices:
   move loses nothing and a policy cannot order the two halves wrongly.
 - **`keep_src` has no default.** Most operations are copies; a default of
   `False` would delete a source whenever the flag is forgotten.
-- **`Delete` is its own type.** A delete has no destination, so it is not a
-  move with an empty field: controllers, logs and results name it directly,
-  and a `Move` always has both ends.
-- **The engine's copy cannot be dropped.** `Move` raises `ValueError` for a
-  source in `L0` with `keep_src=False`, and `Delete` for a location in `L0`:
-  the engine owns its KV cache.
+- **`Delete` is its own type, and a `Move` may also have no destination.**
+  Controllers, logs and results can name a delete directly, while a policy
+  that picks a destination per key ("demote, or drop when nothing has room")
+  returns `Move` either way. An executor treats the two the same.
+- **Invalid actions cannot be built.** `Move` raises `ValueError` for
+  `dst=None` with `keep_src=True` (it would do nothing) and for a source in
+  `L0` with `keep_src=False`; `Delete` raises for a location in `L0`. The
+  engine owns its KV cache.
 
 `KeySet` is `list[ObjectKey]` or `list[GroupedObjectKeys]`. The grouped form
 is the shape lookups already use: one row per object group, one column per

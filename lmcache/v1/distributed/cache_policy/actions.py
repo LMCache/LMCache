@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Actions a cache policy returns.
 
-A policy decides; a controller executes. Every decision is expressed with two
-three action types: ``Move`` carries keys from one location to another,
-``Delete`` removes them from a location, and ``Pin`` keeps them resident.
-``Copy`` and ``Unpin`` are shorthand constructors for a ``Move`` and a ``Pin``.
+A policy decides; a controller executes. Every decision is expressed with
+three action types: ``Move`` carries keys from one location to another (or
+deletes them when it has no destination), ``Delete`` removes them from a
+location, and ``Pin`` keeps them resident. ``Copy`` and ``Unpin`` are
+shorthand constructors for a ``Move`` and a ``Pin``.
 """
 
 # Standard
@@ -52,7 +53,7 @@ class Location:
 
 @dataclass(frozen=True)
 class Move:
-    """Carry keys from ``src`` to ``dst``.
+    """Carry keys from ``src`` to ``dst``, or delete them at ``src``.
 
     The source copy is dropped only after the destination holds the keys, and
     only for the keys that arrived.
@@ -60,23 +61,27 @@ class Move:
     Attributes:
         keys: The keys to move.
         src: Where the keys are read from.
-        dst: Where the keys are written to.
+        dst: Where the keys are written to. ``None`` deletes the keys at
+            ``src``, the same as a ``Delete``.
         keep_src: ``True`` leaves the source copy in place (a copy); ``False``
             drops it once ``dst`` holds the keys.
         id: Identifier of this action. A new one is assigned when omitted.
 
     Raises:
-        ValueError: If ``src`` is in ``L0`` while ``keep_src`` is ``False``
-            (the engine owns its KV cache).
+        ValueError: If ``dst`` is ``None`` while ``keep_src`` is ``True`` (the
+            action would do nothing), or if ``src`` is in ``L0`` while
+            ``keep_src`` is ``False`` (the engine owns its KV cache).
     """
 
     keys: KeySet
     src: Location
-    dst: Location
+    dst: Location | None
     keep_src: bool
     id: ActionId = field(default_factory=lambda: new_action_id())
 
     def __post_init__(self) -> None:
+        if self.dst is None and self.keep_src:
+            raise ValueError("Move without a destination must drop its source")
         if self.src.tier is Tier.L0 and not self.keep_src:
             raise ValueError("Move out of L0 must keep its source")
 
