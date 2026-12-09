@@ -126,6 +126,7 @@ def test_core_dma_imports_must_go_through_platform_interfaces(
             "from lmcache import device_ops\n"
             "from lmcache.v1.platform.cache_context import create_cache_context\n"
             "from lmcache.v1.platform.base.cache_context import BaseCacheContext\n"
+            "import lmcache.v1.gpu_connector._gds_backends\n"
         ),
         "lmcache/v1/server_common/dma_contexts.py": (
             "from lmcache.v1.gpu_connector.gds_context import live_gds_contexts\n"
@@ -140,6 +141,7 @@ def test_core_dma_imports_must_go_through_platform_interfaces(
         "lmcache/v1/platform/base/cache_context.py": "",
         "lmcache/v1/gpu_connector/gpu_ops.py": "",
         "lmcache/v1/gpu_connector/gds_context.py": "",
+        "lmcache/v1/gpu_connector/_gds_backends.py": "",
     }
     for name, source in sources.items():
         path = tmp_path / name
@@ -170,6 +172,10 @@ def test_core_dma_imports_must_go_through_platform_interfaces(
         (
             "lmcache/v1/multiprocess/core.py:5",
             "lmcache.v1.platform.devices.cuda.cache_context",
+        ),
+        (
+            "lmcache/v1/multiprocess/core.py:9",
+            "lmcache.v1.gpu_connector._gds_backends",
         ),
         (
             "lmcache/v1/server_common/dma_contexts.py:3",

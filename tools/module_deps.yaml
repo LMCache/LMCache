@@ -48,6 +48,7 @@ device_implementations:
   - lmcache.v1.gpu_connector.gpu_ops
   - lmcache.v1.gpu_connector.gds_context
   - lmcache.v1.gpu_connector.gds_backends
+  - lmcache.v1.gpu_connector._gds_backends
 
 # Exact module-to-module imports at known implementation boundaries.
 core_device_entry_points:
