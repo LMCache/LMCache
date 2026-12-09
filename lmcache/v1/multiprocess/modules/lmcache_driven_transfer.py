@@ -5,7 +5,6 @@
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Sequence
 import threading
 import time
@@ -210,28 +209,6 @@ def _registered_device_shares_host_dram(
         return None
 
 
-def _sample_daemon_mem_available() -> dict[str, int | str] | None:
-    """Read the kernel's node availability estimate at status request time."""
-    try:
-        with open("/proc/meminfo", encoding="ascii") as meminfo:
-            for line in meminfo:
-                fields = line.split()
-                if (
-                    len(fields) == 3
-                    and fields[0] == "MemAvailable:"
-                    and fields[1].isdecimal()
-                    and fields[2] == "kB"
-                ):
-                    return {
-                        "bytes": int(fields[1]) * 1024,
-                        "source": "/proc/meminfo MemAvailable",
-                        "sampled_at": datetime.now(timezone.utc).isoformat(),
-                    }
-    except OSError:
-        pass  # procfs may be unavailable in the daemon's namespace.
-    return None
-
-
 @dataclass
 class ContextEntry:
     """Registered cache context metadata for a single worker instance.
@@ -259,7 +236,6 @@ class ContextEntry:
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
         shares_host_dram: Whether the registered device shares host DRAM capacity.
-        engine_kv_capacity_bytes: Worker-reported backing capacity of this registration.
         shard_geometry: Non-default shard geometry in kernel group order.
     """
 
@@ -274,7 +250,6 @@ class ContextEntry:
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
     shares_host_dram: bool | None = None
-    engine_kv_capacity_bytes: int | None = None
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -551,8 +526,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         Returns:
             Registered instance IDs, KV layouts and per-device host DRAM
-            capabilities. Includes a timestamped daemon MemAvailable sample
-            when a shared device is registered and procfs provides it.
+            capabilities.
         """
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
@@ -566,20 +540,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "kv_cache_layout": ctx.report_status(),
                 "device": str(ctx.device),
                 "shares_host_dram": entry.shares_host_dram,
-                "engine_kv_capacity_bytes": entry.engine_kv_capacity_bytes,
             }
 
-        status: dict = {
+        return {
             "registered_gpu_ids": registered_gpu_ids,
             "cache_context_meta": cache_context_meta,
         }
-        if any(
-            meta["shares_host_dram"] is True for meta in cache_context_meta.values()
-        ):
-            sample = _sample_daemon_mem_available()
-            if sample is not None:
-                status["daemon_mem_available"] = sample
-        return status
 
     def close(self) -> None:
         """Release GPU resources owned by this module."""
@@ -608,7 +574,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
-        engine_kv_capacity_bytes: int | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -630,8 +595,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
-            engine_kv_capacity_bytes: Worker-observed unique backing capacity for
-                the registered KV tensors, or None when unknown.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -795,7 +758,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
                 shares_host_dram=shares_host_dram,
-                engine_kv_capacity_bytes=engine_kv_capacity_bytes,
             )
 
         logger.info(

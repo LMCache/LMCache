@@ -7,6 +7,7 @@ from __future__ import annotations
 # Standard
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 import argparse
 import shutil
@@ -81,6 +82,28 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _sample_daemon_mem_available() -> dict[str, int | str] | None:
+    """Read the kernel's node availability estimate at status request time."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as meminfo:
+            for line in meminfo:
+                fields = line.split()
+                if (
+                    len(fields) == 3
+                    and fields[0] == "MemAvailable:"
+                    and fields[1].isdecimal()
+                    and fields[2] == "kB"
+                ):
+                    return {
+                        "bytes": int(fields[1]) * 1024,
+                        "source": "/proc/meminfo MemAvailable",
+                        "sampled_at": datetime.now(timezone.utc).isoformat(),
+                    }
+    except (OSError, ValueError):
+        return None  # procfs may be unavailable or malformed.
+    return None
+
+
 class MPCacheServer:
     """Compositor that assembles pluggable engine modules.
 
@@ -123,7 +146,8 @@ class MPCacheServer:
 
         Returns:
             Combined status from the storage manager, engine metadata,
-            and each module's ``report_status()`` output.
+            and each module's ``report_status()`` output, including a timestamped
+            node MemAvailable estimate when the daemon can read it.
         """
         sm = self._context.storage_manager.report_status()
         status: dict = {
@@ -136,6 +160,9 @@ class MPCacheServer:
         }
         for module in self._modules:
             status.update(module.report_status())
+        sample = _sample_daemon_mem_available()
+        if sample is not None:
+            status["daemon_mem_available"] = sample
         return status
 
     def close(self) -> None:

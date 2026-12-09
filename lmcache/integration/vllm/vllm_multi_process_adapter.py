@@ -24,7 +24,7 @@ from lmcache.integration.vllm.mp_server_launcher import (
     maybe_start_mp_server_from_url,
     wait_for_mp_server_from_url,
 )
-from lmcache.integration.vllm.utils import measured_kv_capacity_bytes, vllm_layout_hints
+from lmcache.integration.vllm.utils import vllm_layout_hints
 from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
@@ -33,7 +33,6 @@ from lmcache.v1.client.kv_event_subscriber import (
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
-    LMCacheDrivenTransferContext,
     TransferContext,
     create_transfer_context,
 )
@@ -69,9 +68,6 @@ from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
 if TYPE_CHECKING:
-    # Third Party
-    from vllm.v1.kv_cache_interface import KVCacheConfig
-
     # First Party
     from lmcache.integration.vllm.experimental import Dispatcher
 
@@ -1452,7 +1448,6 @@ class LMCacheMPWorkerAdapter:
 
         # Registered kv caches from vLLM
         self.kv_caches: dict[str, torch.Tensor] = {}
-        self._kv_cache_config: KVCacheConfig | None = None
         self._layout_hints: "LayoutHints | None" = None
         self.engine_group_infos: list[EngineGroupInfo] = []
         # Transport context for transfer operations.
@@ -1610,7 +1605,6 @@ class LMCacheMPWorkerAdapter:
         kv_caches: dict[str, torch.Tensor],
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         layout_hints: "LayoutHints | None" = None,
-        kv_cache_config: "KVCacheConfig | None" = None,
     ) -> None:
         """
         Register the kv caches with LMCache server.
@@ -1619,7 +1613,6 @@ class LMCacheMPWorkerAdapter:
             kv_caches: A dict of kv caches to register. The keys are the
                 layer names and the values are the corresponding tensors.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
-            kv_cache_config: Worker allocation plan for backing capacity reporting.
             layout_hints: Engine layout hints forwarded to the server; built
                 here from the ambient vLLM config when not provided.
 
@@ -1641,7 +1634,6 @@ class LMCacheMPWorkerAdapter:
                     f"multiple of engine group {info.engine_group_id} "
                     f"tokens_per_block {info.tokens_per_block}"
                 )
-        self._kv_cache_config = kv_cache_config
         self.kv_caches = kv_caches
         self.engine_group_infos = list(engine_group_infos)
         # Reused when heartbeat recovery re-registers.
@@ -1756,12 +1748,6 @@ class LMCacheMPWorkerAdapter:
         self.kv_caches = kv_caches
         transfer_ctx = self._create_transfer_context(kv_caches)
         layout_hints = self._layout_hints
-        # Extension transfer contexts may implement the original register signature.
-        capacity_fields: dict[str, int] = {}
-        if type(transfer_ctx) is LMCacheDrivenTransferContext:
-            capacity = measured_kv_capacity_bytes(self._kv_cache_config, kv_caches)
-            if capacity is not None:
-                capacity_fields["engine_kv_capacity_bytes"] = capacity
         try:
             # Register before publishing: a context becomes visible to the
             # transfer paths only once its transport exists, so a store
@@ -1777,7 +1763,6 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
-                **capacity_fields,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the

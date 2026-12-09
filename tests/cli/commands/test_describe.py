@@ -779,7 +779,6 @@ def test_remote_shared_dram_budget(
         **SAMPLE_STATUS["cache_context_meta"]["0"],
         "device": "cuda:1",
         "shares_host_dram": True,
-        "engine_kv_capacity_bytes": 6 << 30,
     }
     l1 = {
         **_l1_status(576 << 20, 4 << 30, 1),
@@ -811,9 +810,7 @@ def test_remote_shared_dram_budget(
         assert budget == {
             "device": "cuda:1",
             "mem_available_bytes": 60 << 30,
-            "sampled_at": "2026-12-08T12:00:00+00:00",
             "source": "/proc/meminfo MemAvailable",
-            "engine_kv_capacity_bytes": None,
             "l1_configured_bytes": 12 << 30,
             "l1_allocator_bytes": 4 << 30,
             "l1_used_bytes": 576 << 20,
@@ -822,8 +819,56 @@ def test_remote_shared_dram_budget(
         assert budget is None
 
 
-@pytest.mark.parametrize("pool_bytes", [6 << 30, None])
-def test_eviction_updates_usage_only(pool_bytes: int | None) -> None:
+@pytest.mark.parametrize(
+    "missing", ["shares_host_dram", "device", "residency", "memory_configured_bytes"]
+)
+def test_shared_dram_budget_with_missing_status_field(missing: str) -> None:
+    meta = {
+        **SAMPLE_STATUS["cache_context_meta"]["0"],
+        "device": "cuda:0",
+        "shares_host_dram": True,
+    }
+    manager = {**_SINGLE_L1, "residency": "local"}
+    (meta if missing in meta else manager).pop(missing)
+    status = {
+        **SAMPLE_STATUS,
+        "cache_context_meta": {"0": meta},
+        "storage_manager": {
+            **SAMPLE_STATUS["storage_manager"],
+            "l1_managers": {"_default": manager},
+        },
+        "daemon_mem_available": None,
+    }
+    with _StubServer(b"", json_routes={"/status": status}) as server:
+        report = _describe_json(server.url)
+    assert report["health"] == "OK"
+    if missing == "memory_configured_bytes":
+        budget = report["shared_dram_budget"]
+        assert budget["l1_configured_bytes"] is None
+        assert budget["mem_available_bytes"] is None
+        assert budget["source"] is None
+        assert budget["l1_allocator_bytes"] == manager["memory_total_bytes"]
+    else:
+        assert "shared_dram_budget" not in report
+
+
+@pytest.mark.parametrize("other_backend", ["dram", "devdax"])
+def test_shared_dram_terminal_and_json(
+    other_backend: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Keep terminal quantities readable and preserve exact bytes in JSON."""
+    local = {
+        **_l1_status(576 << 20, 4 << 30, 1),
+        "residency": "local",
+        "memory_configured_bytes": (12 << 30) + 1,
+    }
+    other = {
+        **_l1_status(256 << 20, 1 << 30, 1),
+        "backend": other_backend,
+        "residency": "local",
+    }
+    available = (96 << 30) + (512 << 20) + 3
     status = {
         **MULTI_L1_STATUS,
         "cache_context_meta": {
@@ -831,7 +876,55 @@ def test_eviction_updates_usage_only(pool_bytes: int | None) -> None:
                 **SAMPLE_STATUS["cache_context_meta"]["0"],
                 "device": "cuda:0",
                 "shares_host_dram": True,
-                "engine_kv_capacity_bytes": pool_bytes,
+            }
+        },
+        "storage_manager": {
+            **MULTI_L1_STATUS["storage_manager"],
+            "l1_managers": {"hot": local, "warm": other},
+        },
+        "daemon_mem_available": {
+            "bytes": available,
+            "source": "/proc/meminfo MemAvailable",
+        },
+    }
+    with _StubServer(b"", json_routes={"/status": status}) as server:
+        DescribeCommand().execute(
+            Namespace(target="kvcache", url=server.url, format="terminal", output=None)
+        )
+        report = capsys.readouterr().out
+        budget = _describe_json(server.url)["shared_dram_budget"]
+    assert any(line.strip("- ") == "Shared DRAM" for line in report.splitlines())
+    rows = report.split(" Shared DRAM ")[1].split("Cache hits (since server start)")[0]
+    fields = dict(line.split(":", 1) for line in rows.splitlines() if ":" in line)
+    fields = {k: v.strip() for k, v in fields.items()}
+    assert fields["Device sharing host DRAM"] == "cuda:0"
+    assert fields["Node MemAvailable estimate (GB)"] == "96.50"
+    assert fields["Daemon sample source"] == "/proc/meminfo MemAvailable"
+    assert budget["mem_available_bytes"] == available
+    if other_backend == "dram":
+        assert fields["Local DRAM L1 configured size (GB)"] == "13.00"
+        assert "Local DRAM L1 allocator capacity (GB)" not in fields
+        assert "Local DRAM L1 usage (GB)" not in fields
+        assert budget["l1_configured_bytes"] == (13 << 30) + 1
+        assert budget["l1_allocator_bytes"] == 5 << 30
+        assert budget["l1_used_bytes"] == 832 << 20
+    else:
+        assert fields["Local DRAM L1 configured size (GB)"] == "12.00"
+        assert fields["Local DRAM L1 allocator capacity (GB)"] == "4.00"
+        assert fields["Local DRAM L1 usage (GB)"] == "0.56"
+        assert budget["l1_configured_bytes"] == (12 << 30) + 1
+        assert budget["l1_allocator_bytes"] == 4 << 30
+        assert budget["l1_used_bytes"] == 576 << 20
+
+
+def test_eviction_updates_usage_only() -> None:
+    status = {
+        **MULTI_L1_STATUS,
+        "cache_context_meta": {
+            "0": {
+                **SAMPLE_STATUS["cache_context_meta"]["0"],
+                "device": "cuda:0",
+                "shares_host_dram": True,
             }
         },
     }
@@ -849,7 +942,6 @@ def test_eviction_updates_usage_only(pool_bytes: int | None) -> None:
         warm["memory_used_bytes"] = used
         with _StubServer(b"", json_routes={"/status": status}) as server:
             budget = _describe_json(server.url)["shared_dram_budget"]
-        assert budget["engine_kv_capacity_bytes"] == pool_bytes
         assert budget["l1_used_bytes"] == 256 + used
         assert budget["l1_configured_bytes"] == 5120
         assert budget["l1_allocator_bytes"] == 3072

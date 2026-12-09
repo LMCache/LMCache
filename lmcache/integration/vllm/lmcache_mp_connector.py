@@ -2489,7 +2489,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self.worker_adapter.register_kv_caches(
             kv_caches,
-            kv_cache_config=kv_cache_config,
             engine_group_infos=engine_group_infos,
             layout_hints=layout_hints,
         )

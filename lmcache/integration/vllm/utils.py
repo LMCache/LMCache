@@ -9,7 +9,6 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import PlaceholderRange
-    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 # Third Party
@@ -29,79 +28,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 ENGINE_NAME = "vllm-instance"
-
-
-def measured_kv_capacity_bytes(
-    config: "KVCacheConfig | None", caches: Mapping[str, torch.Tensor]
-) -> int | None:
-    """Measure this worker's KV backing when its final allocation plan agrees.
-
-    Args:
-        config: vLLM worker allocation descriptors, or None on older engines.
-        caches: Registered layer tensors after final sizing.
-
-    Returns:
-        Unique CUDA storage bytes, or None for incomplete, mixed-device, or
-        unrecognized layouts. Views sharing a storage count once. Storage
-        lengths are checked against vLLM's dedicated allocation sizes.
-    """
-    descriptors = getattr(config, "kv_cache_tensors", None)
-    if not descriptors or not caches:
-        return None
-
-    covered: set[str] = set()
-    intervals: set[tuple[int, int]] = set()
-    device = None
-    modern = hasattr(descriptors[0], "layers")
-    for descriptor in descriptors:
-        names = getattr(descriptor, "layers" if modern else "shared_by", ())
-        expected_size = getattr(descriptor, "size", None)
-        if (
-            not isinstance(names, (list, tuple))
-            or not names
-            or not isinstance(expected_size, int)
-            or getattr(descriptor, "host_resident", False)
-        ):
-            return None
-        backing = None
-        for name in names:
-            tensor = caches.get(name)
-            if (
-                name in covered
-                or type(tensor) is not torch.Tensor
-                or tensor.device.type != "cuda"
-                or tensor.layout != torch.strided
-            ):
-                return None
-            covered.add(name)
-            if device is None:
-                device = tensor.device
-            elif tensor.device != device:
-                return None
-            try:
-                storage = tensor.untyped_storage()
-                size = storage.nbytes()
-                start = storage.data_ptr()
-            except RuntimeError:
-                # Storage metadata may be inaccessible for wrapped CUDA memory.
-                return None
-            if not start or size <= 0 or size != expected_size:
-                return None
-            interval = (start, start + size)
-            if backing is not None and interval != backing:
-                return None
-            backing = interval
-            intervals.add(interval)
-
-    if covered != caches.keys() or (modern and len(intervals) != 1):
-        return None
-    end = total = 0
-    for start, stop in sorted(intervals):
-        if start < end:
-            return None
-        total += stop - start
-        end = stop
-    return total
 
 
 def is_false(value: str) -> bool:

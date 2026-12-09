@@ -263,11 +263,11 @@ class KVCacheDescriber:
         self.base_url = base_url
         self.hit_totals = hit_totals
 
-    def describe(self) -> None:
-        """Run all section builders and emit."""
+    def describe(self, *, terminal: bool = True) -> None:
+        """Emit the report, using human-readable capacity units in terminal mode."""
         self.add_overview()
         self.add_l1_storage()
-        self.add_shared_dram_budget()
+        self.add_shared_dram_budget(terminal=terminal)
         self.add_cache_hits()
         self.add_models()
         self.add_l2_adapters()
@@ -320,8 +320,8 @@ class KVCacheDescriber:
             for tag, manager in managers.items():
                 self._add_l1_section(tag, manager, evictions[tag])
 
-    def add_shared_dram_budget(self) -> None:
-        """Report the daemon's node estimate and local DRAM L1 budget in bytes."""
+    def add_shared_dram_budget(self, *, terminal: bool) -> None:
+        """Report local DRAM sizes in GB for the terminal or exact bytes for JSON."""
         contexts = self.data.get("cache_context_meta", {})
         if not contexts or self.data.get("registered_non_cuda_instance_ids"):
             return
@@ -343,42 +343,40 @@ class KVCacheDescriber:
         if not dram:
             return
 
-        sec = self.metrics.add_section("shared_dram_budget", "Shared DRAM budget")
-        sec.add("device", "Daemon device", device)
-        sample = self.data.get("daemon_mem_available", {})
-        sec.add(
-            "mem_available_bytes",
-            "Node MemAvailable estimate (bytes)",
-            sample.get("bytes"),
-        )
+        sec = self.metrics.add_section("shared_dram_budget", "Shared DRAM")
+        sec.add("device", "Device sharing host DRAM", device)
+
+        def add_size(key: str, label: str, size: int | None) -> None:
+            if terminal:
+                gb = size / 1024**3 if isinstance(size, int) else None
+                sec.add(f"{key}_gb", f"{label} (GB)", gb)
+            else:
+                sec.add(f"{key}_bytes", f"{label} (bytes)", size)
+
+        sample = self.data.get("daemon_mem_available")
+        if not isinstance(sample, dict):
+            sample = {}
+        add_size("mem_available", "Node MemAvailable estimate", sample.get("bytes"))
         sec.add("source", "Daemon sample source", sample.get("source"))
-        sec.add("sampled_at", "Sampled at", sample.get("sampled_at"))
-        # Worker-local byte counts cannot identify shared pools across registrations.
-        pool_bytes = (
-            next(iter(contexts.values())).get("engine_kv_capacity_bytes")
-            if len(contexts) == 1
-            else None
-        )
-        sec.add(
-            "engine_kv_capacity_bytes", "Engine KV pool capacity (bytes)", pool_bytes
-        )
-        for key, label, field in (
-            (
-                "l1_configured_bytes",
-                "L1 configured limit (bytes)",
-                "memory_configured_bytes",
-            ),
-            (
-                "l1_allocator_bytes",
-                "L1 current allocator capacity (bytes)",
-                "memory_total_bytes",
-            ),
-            ("l1_used_bytes", "L1 current usage (bytes)", "memory_used_bytes"),
-        ):
-            total = (
+
+        def total(field: str) -> int | None:
+            return (
                 sum(m[field] for m in dram) if all(field in m for m in dram) else None
             )
-            sec.add(key, label, total)
+
+        add_size(
+            "l1_configured",
+            "Local DRAM L1 configured size",
+            total("memory_configured_bytes"),
+        )
+        # The overview already shows allocator capacity and usage for all L1s.
+        if not terminal or len(dram) != len(managers):
+            add_size(
+                "l1_allocator",
+                "Local DRAM L1 allocator capacity",
+                total("memory_total_bytes"),
+            )
+            add_size("l1_used", "Local DRAM L1 usage", total("memory_used_bytes"))
 
     def add_cache_hits(self) -> None:
         """Lookup hit counts and rates since the server started.
@@ -713,7 +711,9 @@ class DescribeCommand(BaseCommand):
 
         hit_totals = fetch_metric_totals(f"{base_url}/metrics", HIT_COUNTER_NAMES)
         metrics = self.create_metrics("LMCache KV Cache Service", args, width=50)
-        KVCacheDescriber(metrics, data, base_url, hit_totals).describe()
+        KVCacheDescriber(metrics, data, base_url, hit_totals).describe(
+            terminal=(getattr(args, "format", None) or "terminal") == "terminal"
+        )
 
     def _describe_engine(self, args: argparse.Namespace) -> None:
         base_url = normalize_url(args.url)

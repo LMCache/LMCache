@@ -268,16 +268,22 @@ L2 adapters are collected into lists for easy programmatic access:
      }
    }
 
-Shared DRAM budget
-------------------
+Shared DRAM
+-----------
 
-On a confirmed shared-memory CUDA device, such as a GB10, this section
-shows how much local DRAM L1 can grow to, its current allocator capacity,
-and how much of that capacity is in use. The server reads the Linux
-``MemAvailable`` estimate on its own node. A container's allocation limit
-may be lower. For a supported vLLM worker, engine KV pool capacity reports
-the total bytes in its unique KV backing buffers. It appears as ``N/A`` when a worker
-cannot establish that total or when several registrations may alias a pool.
+When all KV registrations use the same CUDA device and that device shares host
+DRAM with a local DRAM L1, the terminal shows the device, the serving node's
+``MemAvailable`` estimate and source, and the local DRAM L1 configured size.
+On these systems the GPU and the local L1 draw from the same physical memory.
+As in the overview, the terminal divides bytes by 1024³ and labels the result GB.
+When other L1 tiers are present the section also shows capacity and usage
+for the local DRAM L1 managers. In an all-local-DRAM deployment those totals
+are already visible in the overview.
+
+The daemon samples ``MemAvailable`` even for a remote client. A container may
+have a lower allocation limit. An unavailable sample displays as ``N/A``.
+JSON output includes exact byte counts for availability, configured size,
+allocator capacity and usage.
 
 Engine KV Shape Abbreviations
 -----------------------------

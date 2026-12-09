@@ -416,12 +416,11 @@ Prometheus metrics for time-series data — see :doc:`observability/index`).
 A registered cache context exposes its daemon-local ``device`` and
 ``shares_host_dram``. The latter is true for confirmed shared physical
 capacity, false for confirmed separate memory and null for unknown topology.
-A worker can also report ``engine_kv_capacity_bytes`` for the backing of its
-registered KV pool. Missing or unknown capacity is distinct from zero.
-When a registration shares host DRAM, the optional ``daemon_mem_available``
-object reports Linux ``MemAvailable`` in ``bytes``, with its ``source`` and
-UTC ``sampled_at`` timestamp. L1 entries identify their ``residency`` so clients
-can distinguish a local allocator from a peer's shadow L1.
+On each status request, the daemon reads Linux ``MemAvailable`` from its own
+``/proc/meminfo``. When available, ``daemon_mem_available`` contains the node
+estimate in ``bytes``, its ``source`` and a UTC ``sampled_at`` timestamp.
+L1 entries include ``residency`` to distinguish a local allocator from a
+peer's shadow L1.
 
 **Response** (``200 OK``):
 
