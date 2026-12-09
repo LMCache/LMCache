@@ -1,31 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GPU DMA engine: objects held in host memory (DRAM, DevDAX)."""
+"""Shared device copy path for objects held in host memory (DRAM, DevDAX)."""
 
 # Standard
-from typing import Sequence
+from typing import Callable, Sequence
 
 # Third Party
 import torch
 
 # First Party
-from lmcache.v1.gpu_connector.gpu_ops import (
-    lmcache_memcpy_async_d2h,
-    lmcache_memcpy_async_h2d,
-)
-from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import (
+from lmcache.v1.common.memory_management import MemoryObj
+from lmcache.v1.platform.base.base_dma import DMAContext, DMAEngine
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.dma_types import (
     BulkyTransfer,
     UnfullChunkBulkyTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
-from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
+from lmcache.v1.platform.dma.direct_copy import (
     batch_memcpy_available,
     direct_transfer_supported,
     run_direct_transfer,
     run_unfull_chunk_direct_transfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
-from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
+from lmcache.v1.platform.dma.host_copy import (
+    lmcache_memcpy_async_d2h,
+    lmcache_memcpy_async_h2d,
+)
+from lmcache.v1.platform.dma.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
 )
@@ -62,6 +62,17 @@ class GpuDmaEngine(DMAEngine):
 class GpuDmaContext(DMAContext):
     """Host memory is addressable, so a run or an unfull-chunk object can
     skip the staged path."""
+
+    def __init__(
+        self,
+        engine: DMAEngine,
+        cache_context: BaseCacheContext,
+        *,
+        phase_timing_enabled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Keep the caller's native transfer timing policy with this context."""
+        super().__init__(engine, cache_context)
+        self._phase_timing_enabled = phase_timing_enabled
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
         """Move the run by the direct copy if usable, else the native plan.
@@ -102,6 +113,7 @@ class GpuDmaContext(DMAContext):
                 transfer.skip_first_n_tokens,
                 transfer.direction,
                 transfer_key=transfer.transfer_key,
+                phase_timing_enabled=self._phase_timing_enabled,
                 chunk_range=transfer.chunk_range,
             )
             return True

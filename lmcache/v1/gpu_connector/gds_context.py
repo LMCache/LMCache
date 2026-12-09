@@ -24,11 +24,10 @@ import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector._gds_backends import create_backend
 from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, GDSHandle, Submission
-from lmcache.v1.memory_management import GDSMemoryObject
 from lmcache.v1.platform import stream as platform_stream
+from lmcache.v1.platform.gds_types import GdsL1Config, GDSMemoryObject
 
 logger = init_logger(__name__)
 

@@ -30,15 +30,9 @@ from lmcache.v1.common.group_view import EngineGroupInfo  # noqa: E402
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
     DeferredBlockIds,
-    build_dma_contexts,
     direct_transfer_supported,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
-)
-from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
-    gpu_dma as gpu_dma_module,
-)
-from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
     transfer_unfull_chunk,
     trim_unfull_chunk_block_ids,
 )
@@ -48,6 +42,8 @@ from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
 )
+from lmcache.v1.platform.dma import host_dma as gpu_dma_module  # noqa: E402
+from lmcache.v1.server_common.dma_contexts import build_dma_contexts  # noqa: E402
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
     LazyMemoryAllocator,
 )

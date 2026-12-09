@@ -22,7 +22,7 @@ Scope: retrieve for every engine; store for GPU DMA and NVMe DMA.
 consecutive chunks of one engine.
 
 ```python
-# lmcache/v1/multiprocess/object_group_transfer/api.py
+# lmcache/v1/platform/base/dma_types.py
 BulkyTransfer(memory_objs, object_group_id, chunk_range, skip_first_n_tokens,
               direction, batch_size, transfer_key, block_ids_gpu, block_ids_host)
 StepTransfer(memory_objs, block_ids, staging_regions, launch_kernels, direction)
@@ -38,7 +38,7 @@ One `DMAContext` per engine, with the same lifecycle as the owning cache
 context: built once for it and closed with it.
 
 ```python
-# lmcache/v1/multiprocess/object_group_transfer/dma_context.py
+# lmcache/v1/platform/base/base_dma.py
 class DMAContext(ABC):
     def __init__(self, engine, cache_context): ...
 
@@ -69,18 +69,24 @@ GPU DMA and NIC DMA stage in the cache context's slots and queue on its one
 stream. NVMe DMA stages in slots of its own, registered with the GDS slab;
 see [NVMe DMA](#nvme-dma-overlapped-aligned-io).
 
-`register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
-whatever its `_create_cache_context` hook returned, so an override of the
-hook needs no change. Code that creates a cache context itself calls it
-before the first transfer; a second call raises. The cache context holds the
-contexts (`attach_dma_contexts`, `dma_context(kind)`) and its `close` closes
-them first (`close_dma_contexts`). `lmcache/v1/platform` cannot import the
-transfer package, so it sees them as `AttachedDMA` objects that only need
-`close`.
+Both MP and qstore registration call
+`server_common.dma_contexts.build_dma_contexts` once after constructing the
+device cache context. The assembler applies the device's
+`create_device_dma_contexts` hook, fills the shared host and peer paths, and
+attaches the result. If construction fails before attachment, the assembler
+closes the contexts it built. The cache context owns and closes attached paths
+before releasing its KV mappings.
 
-`dma_context.py` also holds `RetrieveDMAContexts` and
-`retrieve_dma_contexts`, which note the contexts one retrieve used and flush
-them.
+| Path | Implementation |
+|---|---|
+| Host copies and device transfer plans | `platform/dma/`, using the platform's `device_ops` |
+| NVMe DMA and GDS staging | `platform/devices/cuda/gds_dma.py`, also used when another accelerator has a live GDS slab |
+| Peer DMA placeholder | `distributed/transfer_channel/impl/nic_dma.py` |
+
+The MP scheduler still chooses a path from each object's L1 tags. It looks up
+the attached context by path and submits the transfer through the shared DMA
+interface. `multiprocess/object_group_transfer/dma_context.py` tracks the
+contexts used by a retrieve and flushes them together.
 
 ## Adding resources to an engine
 

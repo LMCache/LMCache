@@ -46,7 +46,6 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.object_group_transfer import (
-    build_dma_contexts,
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
@@ -54,6 +53,7 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.cache_context import create_cache_context
+from lmcache.v1.server_common.dma_contexts import build_dma_contexts
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
 )

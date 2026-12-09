@@ -11,11 +11,14 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.platform.base.base_dma import TransferEngine
 from lmcache.v1.platform.base.dma_resources import SlotStaging
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
 from lmcache.v1.platform.posix_shm import shm_unlink
+from lmcache.v1.server_common.dma_contexts import build_dma_contexts
 
 CHUNK = 16
 
@@ -33,6 +36,16 @@ def context() -> Iterator[CPUCacheContext]:
         cache_context.close()
         for wrapper in wrappers:
             shm_unlink(wrapper.shm_name)
+
+
+def test_cpu_context_does_not_build_nvme_dma_without_a_gds_backend(context):
+    tags = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+    build_dma_contexts(context, lambda owner: tags)
+
+    context.dma_context(TransferEngine.GPU_DMA)
+    context.dma_context(TransferEngine.NIC_DMA)
+    with pytest.raises(LookupError, match="No DMA context"):
+        context.dma_context(TransferEngine.NVME_DMA)
 
 
 def test_dma_staging_holds_what_the_contexts_own_slots_hold(context):

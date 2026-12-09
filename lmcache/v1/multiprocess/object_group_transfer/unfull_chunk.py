@@ -12,17 +12,17 @@ import torch
 from lmcache import device_ops
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import (
-    StagingBuffer,
-    StepTransfer,
-    UnfullChunkBulkyTransfer,
-)
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     maybe_execute_unfull_chunk_transfer,
     run_step,
     select_engine,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.dma_types import (
+    StagingBuffer,
+    StepTransfer,
+    UnfullChunkBulkyTransfer,
+)
 import lmcache.lmcache_native as lmcache_native
 
 

@@ -8,7 +8,7 @@ default: server
 # package.
 parts:
   common: [lmcache.v1.common, lmcache.lmcache_native, lmcache._version]
-  platform: [lmcache.v1.platform, lmcache.cuda_ops, lmcache.musa_ops, lmcache.npu_ops, lmcache.xpu_ops]
+  platform: [lmcache.v1.platform, lmcache.v1.gpu_connector.gds_backends, lmcache.cuda_ops, lmcache.musa_ops, lmcache.npu_ops, lmcache.xpu_ops]
   transport: [lmcache.v1.transport]
   client: [lmcache.v1.client]
   sdk: [lmcache.sdk]
@@ -16,6 +16,8 @@ parts:
 
 # Single modules, placed without their submodules.
 modules:
+  lmcache.v1.gpu_connector.gds_context: platform
+  lmcache.v1.gpu_connector._gds_backends: platform
   lmcache: platform     # re-exports platform values and runs on every import
   lmcache.v1: common    # runs before every part under lmcache.v1
 

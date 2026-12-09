@@ -14,12 +14,11 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import (
+from lmcache.v1.platform.base.base_dma import DMAContext, DMAEngine
+from lmcache.v1.platform.base.dma_types import (
     BulkyTransfer,
     StepTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 
 

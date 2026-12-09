@@ -12,6 +12,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.transfer_channel.impl.nic_dma import NicDmaEngine
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     MemoryObj,
@@ -19,12 +20,9 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
-    gpu_dma,
     transfer_kv_per_object_group,
 )
-from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    DMAContext,
     retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
@@ -32,10 +30,12 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     select_engine,
     split_into_runs,
-    stage,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
+from lmcache.v1.platform.base.base_dma import DMAContext
+from lmcache.v1.platform.base.dma_types import StepTransfer
+from lmcache.v1.platform.devices.cuda.gds_dma import NvmeDmaEngine
+from lmcache.v1.platform.dma import host_dma
+from lmcache.v1.platform.dma.host_dma import GpuDmaEngine
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
@@ -56,7 +56,7 @@ _TAGS_BY_L1 = {
 
 def _cache_context() -> MagicMock:
     """A cache context whose storage manager has L1 managers 1 to 6."""
-    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__)
+    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__, include_gds=True)
 
 
 def _owned_by(l1_manager_id: int | None) -> MemoryObj:
@@ -119,10 +119,10 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
     )
     obj.set_l1_manager(5)
     plans: list[tuple[int, int]] = []
-    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
-    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)
+    monkeypatch.setattr(host_dma, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(host_dma, "native_plan_available", lambda: True)
     monkeypatch.setattr(
-        gpu_dma,
+        host_dma,
         "run_object_group_transfer_plan",
         lambda *a, **k: plans.append(k["chunk_range"]),
     )
@@ -142,8 +142,7 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
 
 def test_staging_an_object_a_peer_owns_is_not_implemented():
     with pytest.raises(NotImplementedError):
-        stage(
-            NIC,
+        NicDmaEngine().stage(
             [_peer()],
             [MagicMock()],
             lmcache_native.TransferDirection.H2D,
@@ -337,10 +336,10 @@ def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
     """Run the dispatcher with the copy paths stubbed and no direct copy;
     return each run's path and chunk range, in call order."""
     calls: list[tuple[str, tuple[int, int]]] = []
-    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
-    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)
+    monkeypatch.setattr(host_dma, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(host_dma, "native_plan_available", lambda: True)
     monkeypatch.setattr(
-        gpu_dma,
+        host_dma,
         "run_object_group_transfer_plan",
         lambda *a, **k: calls.append(("plan", k["chunk_range"])),
     )
@@ -384,8 +383,8 @@ def test_each_run_goes_to_its_engine_in_chunk_order(monkeypatch):
 
 def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
     calls: list[tuple[str, tuple[int, int]]] = []
-    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
-    monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: False)
+    monkeypatch.setattr(host_dma, "batch_memcpy_available", lambda: False)
+    monkeypatch.setattr(host_dma, "native_plan_available", lambda: False)
     monkeypatch.setattr(
         dispatch,
         "run_staged_loop",

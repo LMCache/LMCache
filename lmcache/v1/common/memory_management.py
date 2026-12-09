@@ -396,7 +396,15 @@ class MemoryObj(metaclass=abc.ABCMeta):
         raise NotImplementedError
 
 
+# Chunk size shared by the lazy pinned allocator and native transfer plans.
+LAZY_PIN_CHUNK_SIZE = 1 << 26
+
+
 class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
+    def dma_pin_chunk_size(self) -> int:
+        """Return the lazy registration chunk size, or zero for direct copies."""
+        return 0
+
     @abc.abstractmethod
     def allocate(
         self,

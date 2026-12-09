@@ -16,6 +16,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.memory_management import MemoryObj
 from lmcache.v1.gpu_connector.gds_context import (
     GDSContext,
     GdsIOError,
@@ -25,21 +26,17 @@ from lmcache.v1.gpu_connector.gds_context import (
     live_gds_contexts,
     register_gds_gpu_buffer,
 )
-from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import (
+from lmcache.v1.platform import stream as platform_stream
+from lmcache.v1.platform import torch_dev
+from lmcache.v1.platform.base.base_dma import DMAContext, DMAEngine, UnconfirmedDMAError
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.dma_resources import SlotStaging
+from lmcache.v1.platform.base.dma_types import (
     BulkyTransfer,
     StepTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    DMAContext,
-    UnconfirmedDMAError,
-)
-from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
-from lmcache.v1.platform import stream as platform_stream
-from lmcache.v1.platform import torch_dev
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.platform.base.dma_resources import SlotStaging
+from lmcache.v1.platform.dma.staged_copy import run_staged_loop
+from lmcache.v1.platform.gds_types import GDSMemoryObject
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)

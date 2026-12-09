@@ -7,22 +7,11 @@ transfer engine its object selects. See
 """
 
 # First Party
-from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
-    direct_transfer_supported,
-    run_direct_transfer,
-)
 from lmcache.v1.multiprocess.object_group_transfer.dispatch import (
     transfer_kv_per_object_group,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     retrieve_dma_contexts,
-)
-from lmcache.v1.multiprocess.object_group_transfer.engines import (
-    build_dma_contexts,
-)
-from lmcache.v1.multiprocess.object_group_transfer.planning import (
-    batched_iteration_with_skip,
-    downsample_and_stage_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.unfull_chunk import (
     DeferredBlockIds,
@@ -33,11 +22,18 @@ from lmcache.v1.multiprocess.object_group_transfer.unfull_chunk import (
     transfer_unfull_chunk,
     trim_unfull_chunk_block_ids,
 )
+from lmcache.v1.platform.dma.direct_copy import (
+    direct_transfer_supported,
+    run_direct_transfer,
+)
+from lmcache.v1.platform.dma.planning import (
+    batched_iteration_with_skip,
+    downsample_and_stage_block_ids,
+)
 
 __all__ = [
     "DeferredBlockIds",
     "batched_iteration_with_skip",
-    "build_dma_contexts",
     "direct_transfer_supported",
     "downsample_and_stage_block_ids",
     "get_unfull_chunk_layout_desc",

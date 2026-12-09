@@ -1,58 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Transfer engines: which one moves an object, decided from its L1 type.
-
-An engine only moves bytes between objects and staging regions; what the
-regions hold (a full chunk, an unfull chunk) is the caller's business.
-"""
+"""Select transfer paths from L1 memory tags and schedule them."""
 
 # Standard
-from contextlib import ExitStack
-from typing import Callable, Hashable, Sequence, cast
-import enum
-
-# Third Party
-import torch
+from typing import Sequence, cast
 
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import (
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    current_dma_contexts,
+)
+from lmcache.v1.platform.base.base_dma import DMAContext, TransferEngine
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.dma_types import (
     BulkyTransfer,
     StepTransfer,
     UnfullChunkBulkyTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    DMAContext,
-    current_dma_contexts,
-)
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
-    GpuDmaContext,
-    GpuDmaEngine,
-)
-from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
-    NicDmaContext,
-    NicDmaEngine,
-)
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
-    NvmeDmaContext,
-    NvmeDmaEngine,
-)
-from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
-import lmcache.lmcache_native as lmcache_native
-
-
-class TransferEngine(enum.Enum):
-    """How an L1 object's bytes travel to or from GPU memory."""
-
-    GPU_DMA = "gpu_dma"
-    """Host memory (DRAM, DevDAX): a host/GPU copy."""
-    NVME_DMA = "nvme_dma"
-    """Storage-backed object: a file read or write against GPU memory."""
-    NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory. Not
-    implemented yet."""
-
+from lmcache.v1.server_common.dma_contexts import L1TagLookup
 
 # Where an L1's bytes are decides the engine, not the object's class.
 ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
@@ -63,19 +28,6 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
 }
-
-
-class _L1TagLookup:
-    """The storage manager's L1 tag lookup, held with the DMA contexts."""
-
-    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
-        self.get_l1_memory_tags = get_l1_memory_tags
-
-    def close(self) -> None:
-        """Nothing to release."""
-
-
-_L1_TAG_LOOKUP = "l1_tag_lookup"
 
 
 def select_engine(
@@ -98,77 +50,8 @@ def select_engine(
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
-    lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
+    lookup = cast(L1TagLookup, cache_context.dma_context(L1TagLookup))
     return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
-
-
-_ENGINES: dict[TransferEngine, DMAEngine] = {
-    TransferEngine.GPU_DMA: GpuDmaEngine(),
-    TransferEngine.NVME_DMA: NvmeDmaEngine(),
-    TransferEngine.NIC_DMA: NicDmaEngine(),
-}
-
-
-def stage(
-    engine: TransferEngine,
-    memory_objs: Sequence[MemoryObj],
-    buffers: Sequence[torch.Tensor],
-    direction: "lmcache_native.TransferDirection",
-) -> None:
-    """Move objects to or from their staging regions with ``engine``.
-
-    On return the copies are queued on the stream ahead of anything queued
-    later.
-
-    Args:
-        engine: The engine of every object in ``memory_objs``.
-        memory_objs: The objects.
-        buffers: One staging region per object.
-        direction: H2D fills the regions, D2H fills the objects.
-
-    Raises:
-        ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
-    """
-    _ENGINES[engine].stage(memory_objs, buffers, direction)
-
-
-DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
-    TransferEngine.GPU_DMA: GpuDmaContext,
-    TransferEngine.NVME_DMA: NvmeDmaContext,
-    TransferEngine.NIC_DMA: NicDmaContext,
-}
-"""Each engine's context class."""
-
-
-def build_dma_contexts(
-    cache_context: BaseCacheContext,
-    get_l1_memory_tags: Callable[[int], MemoryTags],
-) -> None:
-    """Build and attach one context per engine.
-
-    Call once, before the first transfer. register_kv_cache does, for
-    whatever cache context its hook returns.
-
-    Args:
-        cache_context: A cache context without DMA contexts.
-        get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
-            storage manager; select_engine asks it.
-
-    Raises:
-        RuntimeError: If contexts are attached already; what this call
-            built is closed.
-    """
-    contexts: dict[Hashable, AttachedDMA] = {
-        _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
-    }
-    with ExitStack() as rollback:
-        for engine, context_type in DMA_CONTEXT_TYPES.items():
-            context = context_type(_ENGINES[engine], cache_context)
-            contexts[engine] = context
-            rollback.callback(context.close)
-        cache_context.attach_dma_contexts(contexts)
-        rollback.pop_all()
 
 
 def get_dma_context(
