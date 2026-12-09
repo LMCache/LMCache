@@ -1337,16 +1337,18 @@ class P2PL2Adapter(PeerL2AdapterBase):
     def report_status(self) -> dict[str, Any]:
         """Return peer endpoints and the in-flight task counts.
 
-        Unhealthy from the first failed transfer-channel handshake until one
-        succeeds. A peer that was never contacted counts as healthy.
+        Unhealthy while lookups to the peer are skipped, and from the first
+        failed transfer-channel handshake until one succeeds. A peer that was
+        never contacted and is still answering lookups counts as healthy.
         """
         with self._tc_state_lock:
             handshake_failures = self._tc_handshake_failures
         with self._store_lock:
             in_flight_stores = len(self._store_tasks)
+        status = super().report_status()
         return {
-            **super().report_status(),
-            "is_healthy": handshake_failures == 0,
+            **status,
+            "is_healthy": status["is_healthy"] and handshake_failures == 0,
             "handshake_failures": handshake_failures,
             "type": "P2PL2Adapter",
             "peer_transfer_channel_server_url": (
