@@ -5,6 +5,11 @@ The ``lmcache fsck`` command checks an FS L2 cache directory without modifying
 it. It answers "is this cache directory healthy?" for the FS adapters, whose
 files are opaque once the process that wrote them is gone.
 
+.. note::
+
+   This command requires the full ``lmcache`` install. The lightweight
+   ``lmcache-cli`` wheel does not ship the object-key decoder it uses.
+
 .. code-block:: bash
 
    lmcache fsck /mnt/lmcache-l2
