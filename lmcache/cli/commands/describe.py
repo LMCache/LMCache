@@ -280,8 +280,7 @@ class KVCacheDescriber:
     def describe(self, *, terminal: bool = True) -> None:
         """Emit the report, using human-readable capacity units in terminal mode."""
         self.add_overview()
-        self.add_l1_storage()
-        self.add_shared_dram_budget(terminal=terminal)
+        self.add_l1_storage(terminal=terminal)
         self.add_cache_hits()
         self.add_models()
         self.add_l2_adapters()
@@ -296,7 +295,7 @@ class KVCacheDescriber:
         self.metrics.add("engine_type", "Engine type", self.data.get("engine_type"))
         self.metrics.add("chunk_size", "Chunk size", self.data.get("chunk_size"))
 
-    def add_l1_storage(self) -> None:
+    def add_l1_storage(self, *, terminal: bool = True) -> None:
         """L1 totals across all L1s, plus one section per L1 when there are several.
 
         Reads the per-tag ``l1_managers`` and ``l1_eviction_controllers`` maps,
@@ -334,8 +333,13 @@ class KVCacheDescriber:
             for tag, manager in managers.items():
                 self._add_l1_section(tag, manager, evictions[tag])
 
-    def add_shared_dram_budget(self, *, terminal: bool) -> None:
-        """Report local DRAM sizes in GB for the terminal or exact bytes for JSON."""
+        if managers:
+            self._add_shared_dram_budget(managers, used, total, terminal=terminal)
+
+    def _add_shared_dram_budget(
+        self, managers: dict[str, dict], used: int, capacity: int, *, terminal: bool
+    ) -> None:
+        """Reuse the L1 overview totals when every manager owns local DRAM."""
         contexts = self.data.get("cache_context_meta", {})
         if not contexts or self.data.get("registered_non_cuda_instance_ids"):
             return
@@ -348,7 +352,6 @@ class KVCacheDescriber:
         if not isinstance(device, str) or not re.fullmatch(r"cuda:[0-9]+", device):
             return
 
-        managers = safe_get(self.data, "storage_manager", "l1_managers") or {}
         dram = [
             m
             for m in managers.values()
@@ -367,30 +370,36 @@ class KVCacheDescriber:
             else:
                 sec.add(f"{key}_bytes", f"{label} (bytes)", size)
 
-        sample = self.data.get("daemon_mem_available")
-        if not isinstance(sample, dict):
-            sample = {}
-        add_size("mem_available", "Node MemAvailable estimate", sample.get("bytes"))
-        sec.add("source", "Daemon sample source", sample.get("source"))
-
-        def total(field: str) -> int | None:
-            return (
-                sum(m[field] for m in dram) if all(field in m for m in dram) else None
-            )
-
+        sample = self.data.get("daemon_mem_available", {})
         add_size(
-            "l1_configured",
-            "Local DRAM L1 configured size",
-            total("memory_configured_bytes"),
+            "mem_available", "Node MemAvailable estimate", safe_get(sample, "bytes")
         )
-        # The overview already shows allocator capacity and usage for all L1s.
-        if not terminal or len(dram) != len(managers):
-            add_size(
-                "l1_allocator",
-                "Local DRAM L1 allocator capacity",
-                total("memory_total_bytes"),
-            )
-            add_size("l1_used", "Local DRAM L1 usage", total("memory_used_bytes"))
+        sec.add("source", "Daemon sample source", safe_get(sample, "source"))
+
+        all_local = len(dram) == len(managers)
+
+        def local_value(field: str, aggregate: int | None) -> int | None:
+            if all_local and aggregate is not None:
+                return aggregate
+            if len(dram) == 1:
+                return dram[0].get(field)
+            try:
+                return sum(m[field] for m in dram)
+            except (KeyError, TypeError):
+                return None
+
+        by_backend = safe_get(
+            self.data, "storage_manager", "l1_capacity_bytes_by_backend"
+        )
+        configured = local_value(
+            "memory_configured_bytes", safe_get(by_backend, "dram")
+        )
+        add_size("l1_configured", "Local DRAM L1 configured size", configured)
+        if not terminal or not all_local:
+            local_capacity = local_value("memory_total_bytes", capacity)
+            local_used = local_value("memory_used_bytes", used)
+            add_size("l1_allocator", "Local DRAM L1 allocator capacity", local_capacity)
+            add_size("l1_used", "Local DRAM L1 usage", local_used)
 
     def add_cache_hits(self) -> None:
         """Lookup hit counts and rates since the server started.

@@ -819,7 +819,14 @@ def test_remote_shared_dram_budget(
 
 
 @pytest.mark.parametrize(
-    "missing", ["shares_host_dram", "device", "residency", "memory_configured_bytes"]
+    "missing",
+    [
+        "shares_host_dram",
+        "device",
+        "residency",
+        "memory_configured_bytes",
+        "both_configured_fields",
+    ],
 )
 def test_shared_dram_budget_with_missing_status_field(missing: str) -> None:
     meta = {
@@ -828,7 +835,10 @@ def test_shared_dram_budget_with_missing_status_field(missing: str) -> None:
         "shares_host_dram": True,
     }
     manager = {**_SINGLE_L1, "residency": "local"}
-    (meta if missing in meta else manager).pop(missing)
+    if missing == "both_configured_fields":
+        del manager["memory_configured_bytes"]
+    else:
+        (meta if missing in meta else manager).pop(missing)
     status = {
         **SAMPLE_STATUS,
         "cache_context_meta": {"0": meta},
@@ -838,12 +848,19 @@ def test_shared_dram_budget_with_missing_status_field(missing: str) -> None:
         },
         "daemon_mem_available": None,
     }
+    if missing == "both_configured_fields":
+        del status["storage_manager"]["l1_capacity_bytes_by_backend"]
     with _StubServer(b"", json_routes={"/status": status}) as server:
         report = _describe_json(server.url)
     assert report["health"] == "OK"
-    if missing == "memory_configured_bytes":
+    if missing in ("memory_configured_bytes", "both_configured_fields"):
         budget = report["shared_dram_budget"]
-        assert budget["l1_configured_bytes"] is None
+        expected = (
+            _SINGLE_L1["memory_configured_bytes"]
+            if missing == "memory_configured_bytes"
+            else None
+        )
+        assert budget["l1_configured_bytes"] == expected
         assert budget["mem_available_bytes"] is None
         assert budget["source"] is None
         assert budget["l1_allocator_bytes"] == manager["memory_total_bytes"]
@@ -880,6 +897,12 @@ def test_shared_dram_terminal_and_json(
         "storage_manager": {
             **MULTI_L1_STATUS["storage_manager"],
             "l1_managers": {"hot": local, "warm": other},
+            "l1_usage": [832 << 20, 5 << 30],
+            "l1_capacity_bytes_by_backend": (
+                {"dram": (13 << 30) + 1}
+                if other_backend == "dram"
+                else {"dram": (12 << 30) + 1, "devdax": 1 << 30}
+            ),
         },
         "daemon_mem_available": {
             "bytes": available,
@@ -916,7 +939,8 @@ def test_shared_dram_terminal_and_json(
         assert budget["l1_used_bytes"] == 576 << 20
 
 
-def test_eviction_updates_usage_only() -> None:
+@pytest.mark.parametrize("mixed", [False, True], ids=["all-local", "mixed-tiers"])
+def test_eviction_updates_usage_only(mixed: bool) -> None:
     status = {
         **MULTI_L1_STATUS,
         "cache_context_meta": {
@@ -936,9 +960,25 @@ def test_eviction_updates_usage_only() -> None:
     status["storage_manager"] = {
         **MULTI_L1_STATUS["storage_manager"],
         "l1_managers": {"hot": hot, "warm": warm},
+        "l1_capacity_bytes_by_backend": {"dram": 5120},
     }
+    storage = status["storage_manager"]
+    if mixed:
+        storage["l1_managers"]["peer"] = {
+            **_l1_status(512, 8192, 1),
+            "backend": "devdax",
+            "residency": "local",
+        }
+        storage["l1_capacity_bytes_by_backend"]["devdax"] = 8192
+    else:
+        # The daemon still reports the configured DRAM total.
+        del hot["memory_configured_bytes"]
     for used in (512, 128):
         warm["memory_used_bytes"] = used
+        storage["l1_usage"] = [
+            256 + used + (512 if mixed else 0),
+            3072 + (8192 if mixed else 0),
+        ]
         with _StubServer(b"", json_routes={"/status": status}) as server:
             budget = _describe_json(server.url)["shared_dram_budget"]
         assert budget["l1_used_bytes"] == 256 + used
