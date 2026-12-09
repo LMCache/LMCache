@@ -97,9 +97,9 @@ already queried is left unchanged, and the call returns an empty map.
 ## Admission
 
 Pending requests start while L1 has room for their loads, not up to a fixed
-count. `_can_admit_new_prefetch(spec)` admits the request at the head of the
-queue when, for every L1 manager that receives loads from a non-draining L2
-adapter, both conditions hold:
+count. `_can_admit_new_prefetch(spec)` admits a queued request when, for every
+L1 manager that receives loads from a non-draining L2 adapter, both conditions
+hold:
 
 ```
 (1) staging_bytes + lookup_bytes + prefetch_locked_bytes + request_bytes

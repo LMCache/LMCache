@@ -1264,7 +1264,7 @@ class PrefetchController(StorageControllerInterface):
         queue.
 
         Args:
-            spec: The request at the head of the pending queue.
+            spec: The queued request being considered.
 
         Returns:
             True if ``spec`` may start.
