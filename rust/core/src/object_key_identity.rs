@@ -69,7 +69,9 @@ impl ObjectKeyIdentity {
                         "tags require non-empty string names and string values",
                     ));
                 }
-                encoded_tags.insert(name, encode_string(value)?);
+                if encoded_tags.insert(name, encode_string(value)?).is_some() {
+                    return Err(PyValueError::new_err("duplicate encoded tag name"));
+                }
             }
         }
         Ok(Self {

@@ -48,3 +48,16 @@ def test_rejects_truthy_empty_tag_name() -> None:
 
     with pytest.raises(ValueError, match="tags require non-empty string names"):
         native.ObjectKeyIdentity(b"chunk", 7, "model", tags={TruthyString(""): "a"})
+
+
+def test_rejects_duplicate_encoded_tag_names() -> None:
+    class IdentityString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    tags = {IdentityString("tenant"): "a", IdentityString("tenant"): "b"}
+    assert len(tags) == 2
+    with pytest.raises(ValueError, match="duplicate encoded tag name"):
+        native.ObjectKeyIdentity(b"chunk", 7, "model", tags=tags)
