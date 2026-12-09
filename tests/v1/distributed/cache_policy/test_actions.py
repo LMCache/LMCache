@@ -79,9 +79,27 @@ def test_every_action_gets_its_own_id() -> None:
     assert len(set(ids)) == len(ids)
 
 
-def test_move_out_of_the_engine_must_keep_its_source() -> None:
+@pytest.mark.parametrize(
+    ("src", "dst", "keep_src"),
+    [
+        pytest.param(L1, None, True, id="no-destination-and-keeps-its-source"),
+        pytest.param(L0, L1, False, id="move-out-of-the-engine"),
+        pytest.param(L0, None, False, id="delete-in-the-engine"),
+    ],
+)
+def test_move_rejects_combinations_no_executor_can_run(
+    src: Location, dst: Location | None, keep_src: bool
+) -> None:
     with pytest.raises(ValueError):
-        Move(_keys(), L0, L1, keep_src=False)
+        Move(_keys(), src, dst, keep_src=keep_src)
+
+
+def test_move_without_a_destination_deletes_at_its_source() -> None:
+    keys = _keys()
+
+    action = Move(keys, L1, None, keep_src=False)
+
+    assert (action.keys, action.src, action.dst) == (keys, L1, None)
 
 
 def test_an_action_keeps_the_id_it_is_given() -> None:
