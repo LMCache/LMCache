@@ -112,9 +112,12 @@ class Tier(str, enum.Enum):
 
     Subclasses ``str`` so it validates from / compares equal to the bare wire
     value (``Tier.L2 == "l2"``) and serializes as that value. ``ALL`` is only
-    valid for operations that explicitly support multiple tiers.
+    valid for operations that explicitly support multiple tiers. ``L0`` is the
+    inference engine's own memory: cache policy actions name it as a source or
+    destination, and no storage operation addresses it.
     """
 
+    L0 = "l0"
     L1 = "l1"
     L2 = "l2"
     ALL = "all"
