@@ -107,6 +107,10 @@ def _handshake_backoff_s(failures: int) -> float:
     return min(_HANDSHAKE_BACKOFF_INITIAL_S * 2**exponent, _HANDSHAKE_BACKOFF_MAX_S)
 
 
+class HandshakeBackedOffError(RuntimeError):
+    """The next handshake attempt is still deferred after earlier failures."""
+
+
 @dataclass
 class _LookupTask:
     keys: list[ObjectKey]
@@ -1257,6 +1261,20 @@ class P2PL2Adapter(PeerL2AdapterBase):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
+        """Read each key from the peer into its object.
+
+        A key without a usable remote address, or a peer whose transfer channel
+        cannot be reached, yields a task whose result is a miss for every key.
+        The lookup may still hit while the handshake to the peer is backed off,
+        and only this adapter's keys miss.
+
+        Args:
+            keys: Keys to read, each with an address from a prior lookup.
+            objects: The local objects to read into, one per key.
+
+        Returns:
+            The load task id.
+        """
         task_id = self._next_task_id
         self._next_task_id += 1
 
@@ -1275,7 +1293,22 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 return task_id
             remote_addresses.append(addr)
 
-        context, client = self._ensure_transfer_channel()
+        try:
+            context, client = self._ensure_transfer_channel()
+        except (HandshakeBackedOffError, TimeoutError, OSError):
+            # A miss for this peer alone: the prefetch loop treats a raised
+            # error as a failure of the whole request and discards the hits
+            # of every other peer.
+            logger.warning(
+                "P2P load task %d cannot reach the transfer channel of %s; "
+                "treating as a failure",
+                task_id,
+                self._config.peer_transfer_channel_server_url,
+            )
+            self._load_tasks[task_id] = _LoadTask(
+                keys=keys, read_task_id=-1, deadline=0.0, failed=True
+            )
+            return task_id
         local_addresses = context.get_transfer_channel_address(
             [(obj.shm_offset, obj.shm_byte_length) for obj in objects]
         )
@@ -1593,9 +1626,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
         connect timeout again for every request.
 
         Raises:
-            RuntimeError: If the adapter is already closed, the transfer
-                channel context has not been initialized yet, or the handshake
-                is backed off after a failure.
+            RuntimeError: If the adapter is already closed or the transfer
+                channel context has not been initialized yet.
+            HandshakeBackedOffError: If the handshake is backed off after a
+                failure.
             TimeoutError, OSError: If the handshake fails.
         """
         context = self._tc_context
@@ -1615,7 +1649,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 failures = self._tc_handshake_failures
                 retry_at = self._tc_retry_at
             if retry_at > time.monotonic():
-                raise RuntimeError(
+                raise HandshakeBackedOffError(
                     f"P2P transfer channel handshake to "
                     f"{self._config.peer_transfer_channel_server_url} failed "
                     f"{failures} time(s); retry is backed off"

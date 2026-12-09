@@ -23,12 +23,16 @@ from lmcache.v1.common.transfer_channel.api import (
     TransferChannelTransferResult,
 )
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchTaskSpec,
 )
+from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.l1_manager import create_l1_manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     P2PL2Adapter,
@@ -36,6 +40,16 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterBase,
 )
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    PrefetchController,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    BufferOnlyPrefetchPolicy,
+)
+from lmcache.v1.distributed.storage_controllers.utils import (
+    L1ManagerDescriptor,
+    L2AdapterDescriptor,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.transport.errors import (
     MPRequestError,
@@ -357,7 +371,8 @@ def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
         lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
         lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
         assert lookup_result is not None and lookup_result.test(0)
-        adapter.submit_load_task(keys, objects)
+        # Each failed attempt is a miss for this request, not an error.
+        assert_miss(adapter, adapter.submit_load_task(keys, objects))
 
     with (
         patch.object(p2p_mod, "P2PClient", return_value=client),
@@ -370,14 +385,12 @@ def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
         try:
             assert adapter.report_status()["is_healthy"] is True
 
-            with pytest.raises(TimeoutError, match="connect timed out"):
-                load()
+            load()
             status = adapter.report_status()
             assert status["is_healthy"] is False
             assert status["handshake_failures"] == 1
 
-            with pytest.raises(RuntimeError, match="backed off"):
-                load()
+            load()
             assert context.get_transfer_channel_client.call_count == 1
 
             clock["now"] = 1.1
@@ -388,14 +401,21 @@ def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
             adapter.close()
 
 
-def _load_once(adapter: P2PL2Adapter, client: MagicMock) -> None:
-    """Look up one key on ``client`` and start its load, which handshakes."""
+def _load_once(adapter: P2PL2Adapter, client: MagicMock) -> int:
+    """Look up one key on ``client``, start its load and return the task id."""
     keys = [_key(0)]
     lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
     lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
     assert lookup_result is not None and lookup_result.test(0)
     objects = cast(list[MemoryObj], [MagicMock(shm_offset=0, shm_byte_length=10)])
-    adapter.submit_load_task(keys, objects)
+    return adapter.submit_load_task(keys, objects)
+
+
+def assert_miss(adapter: P2PL2Adapter, task_id: int) -> None:
+    """Assert that load task ``task_id`` finished as a miss for every key."""
+    bitmap = adapter.query_load_result(task_id)
+    assert bitmap is not None
+    assert bitmap.popcount() == 0
 
 
 def _peer_whose_transfer_channel_is_down() -> MagicMock:
@@ -432,18 +452,15 @@ def test_long_handshake_failure_streak_keeps_backing_off() -> None:
             for _ in range(1025):
                 # Past the deadline set by the previous failure.
                 clock["now"] += 60.0
-                with pytest.raises(TimeoutError, match="connect timed out"):
-                    _load_once(adapter, client)
+                assert_miss(adapter, _load_once(adapter, client))
             assert adapter.report_status()["handshake_failures"] == 1025
 
             clock["now"] += 5.0
-            with pytest.raises(RuntimeError, match="backed off"):
-                _load_once(adapter, client)
+            assert_miss(adapter, _load_once(adapter, client))
             assert context.get_transfer_channel_client.call_count == 1025
 
             clock["now"] += 26.0
-            with pytest.raises(TimeoutError, match="connect timed out"):
-                _load_once(adapter, client)
+            assert_miss(adapter, _load_once(adapter, client))
             assert context.get_transfer_channel_client.call_count == 1026
             assert adapter.report_status()["handshake_failures"] == 1026
         finally:
@@ -463,13 +480,9 @@ def test_status_does_not_wait_for_a_stalled_handshake() -> None:
     context = MagicMock()
     context.get_transfer_channel_client.side_effect = stall_handshake
     client = _peer_whose_transfer_channel_is_down()
-    load_errors: list[Exception] = []
 
     def load() -> None:
-        try:
-            _load_once(adapter, client)
-        except (TimeoutError, RuntimeError) as exc:
-            load_errors.append(exc)
+        _load_once(adapter, client)
 
     status: dict = {}
 
@@ -498,12 +511,136 @@ def test_status_does_not_wait_for_a_stalled_handshake() -> None:
             release.set()
             loader.join(timeout=30.0)
             assert not loader.is_alive()
-            assert len(load_errors) == 1 and isinstance(load_errors[0], TimeoutError)
             assert adapter.report_status()["is_healthy"] is False
             assert adapter.report_status()["handshake_failures"] == 1
         finally:
             release.set()
             adapter.close()
+
+
+@pytest.mark.parametrize(
+    "handshake_error",
+    [TimeoutError("connect timed out"), OSError("connection refused")],
+    ids=["timeout", "oserror"],
+)
+def test_failed_handshake_is_a_miss_not_an_error(handshake_error: Exception) -> None:
+    """A load whose handshake fails finishes as a miss instead of raising."""
+    context = MagicMock()
+    context.get_transfer_channel_client.side_effect = handshake_error
+    client = _peer_whose_transfer_channel_is_down()
+
+    with (
+        patch.object(p2p_mod, "P2PClient", return_value=client),
+        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+    ):
+        periodic.get.return_value = MagicMock()
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            assert_miss(adapter, _load_once(adapter, client))
+            # The lookup hit, so the key stays locked until the load result
+            # is read; the read itself is never submitted.
+            client.p2p_query_lookup_results.assert_called_once()
+        finally:
+            adapter.close()
+
+
+def test_peer_in_backoff_does_not_discard_healthy_peer_hits() -> None:
+    """A request keeps the hits of a healthy peer while another peer's
+    handshake is backed off; only the failing peer's keys miss."""
+    keys = [_key(0), _key(1)]
+    hit = TransferChannelAddress(offset=100, size=204_800)
+    miss = TransferChannelAddress(offset=-1, size=0)
+    down_peer = MagicMock(spec=P2PClient)
+    down_peer.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    down_peer.p2p_query_lookup_results.return_value = _FakeFuture([miss, hit])
+    healthy_peer = MagicMock(spec=P2PClient)
+    healthy_peer.p2p_lookup_and_lock.return_value = _FakeFuture(8)
+    healthy_peer.p2p_query_lookup_results.return_value = _FakeFuture([hit, miss])
+
+    context = MagicMock()
+    healthy_tc_client = MagicMock()
+    healthy_tc_client.submit_read.return_value = 55
+    healthy_tc_client.query_status.return_value = TransferChannelTransferResult(
+        finished=True, succeeded_mask=[True]
+    )
+
+    def handshake(url: str) -> MagicMock:
+        if url == "healthy:7600":
+            return healthy_tc_client
+        raise TimeoutError("connect timed out")
+
+    context.get_transfer_channel_client.side_effect = handshake
+    l1_config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False)
+    )
+    l1_manager = create_l1_manager(l1_config)
+
+    # The real periodic notifier is left in place: its wakeups are what make
+    # the prefetch loop poll the adapters.
+    with (
+        patch.object(p2p_mod, "P2PClient", side_effect=[down_peer, healthy_peer]),
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+    ):
+        # The failing peer is the first adapter, so its failure precedes the
+        # healthy peer's load in the prefetch loop.
+        adapter_configs = [
+            P2PL2AdapterConfig(f"grpc://{name}:9555", f"{name}:7600")
+            for name in ["down", "healthy"]
+        ]
+        adapters = [P2PL2Adapter(config) for config in adapter_configs]
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager],
+            l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=l1_config)],
+            l2_adapters=adapters,
+            adapter_descriptors=[
+                L2AdapterDescriptor(index=index, config=config)
+                for index, config in enumerate(adapter_configs)
+            ],
+            policy=BufferOnlyPrefetchPolicy(),
+        )
+        try:
+            ctrl.start()
+            layout = MemoryLayoutDesc(
+                shapes=[torch.Size([100, 2, 512])], dtypes=[torch.bfloat16]
+            )
+            for _ in range(2):
+                # The first request fails the handshake, the second one is
+                # answered from the backoff window.
+                request_id = ctrl.submit_prefetch_request(
+                    PrefetchTaskSpec(
+                        key_groups=[
+                            GroupedObjectKeys(
+                                keys=keys, object_group_id=0, layout_desc=layout
+                            )
+                        ],
+                    )
+                )
+                assert ctrl.wait_prefetch_result(request_id, timeout=30.0)
+                result = ctrl.query_prefetch_result(request_id)
+                assert result is not None
+                for cells in (result.hit_cells, result.l2_hit_cells):
+                    assert len(cells) == 1
+                    assert cells[0].test(0) is True
+                    assert cells[0].test(1) is False
+                # The result holds key 0 read-locked, as for a real caller.
+                l1_manager.finish_read([keys[0]])
+
+            # The failing peer is attempted once only: the second request was
+            # backed off. The healthy peer's client is reused.
+            handshakes = context.get_transfer_channel_client.call_args_list
+            assert [c.args for c in handshakes] == [
+                ("down:7600",),
+                ("healthy:7600",),
+            ]
+            assert healthy_tc_client.submit_read.call_count == 2
+            # The failing peer is still looked up during the backoff window.
+            assert down_peer.p2p_lookup_and_lock.call_count == 2
+        finally:
+            ctrl.stop()
+            for adapter in adapters:
+                adapter.close()
+            l1_manager.close()
 
 
 def test_missing_periodic_notifier_unwinds_before_the_region_hook() -> None:
