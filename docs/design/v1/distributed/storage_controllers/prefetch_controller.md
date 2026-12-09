@@ -90,9 +90,14 @@ is read-locked its row's `num_kv_readers` times for the caller.
 `abandon_prefetch_request` is thread-safe and gives up a request whose result
 nobody will query. A finished request loses its result, and the call returns
 the read locks it retained (key to L1 manager id) for the caller to release. A
-request still in progress publishes no result when it finishes and releases
-its own locks then; the call returns an empty map. A request whose result was
-already queried is left unchanged, and the call returns an empty map.
+request still waiting in the queue is dropped when it reaches the head, before
+the admission check, so it never looks anything up and does not hold up the
+requests behind it. The call wakes the loop for this, so the drop does not
+wait for the poll timeout. A request already started, or one the loop is
+admitting at that moment, publishes no result when it finishes and releases
+its own locks then. In both cases the call returns an empty map. A request
+whose result was already queried is left unchanged, and the call returns an
+empty map.
 
 ## Admission
 
@@ -314,7 +319,8 @@ with a real `DramL1Manager` and `MockL2Adapter`:
 - `TestAbandonPrefetchRequest` — abandoning a finished request hands its
   read locks to the caller and drops its result; abandoning one still loading
   hands over nothing, and the request releases its locks and publishes no
-  result when it finishes.
+  result when it finishes; one abandoned while queued looks up nothing in L2,
+  and the request behind it starts without waiting for the poll timeout.
 - `TestLockModeAndRetention` — `NO_LOCK` releases every L1 lock at finish and
   leaves loaded objects permanent; `"skip_l1"` deletes loaded keys after the
   retrieve, `"default"` keeps them.
