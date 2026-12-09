@@ -6,7 +6,7 @@ Configuration for distributed storage manager
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Literal, TypeVar, cast
 import argparse
 import json
 import math
@@ -869,7 +869,7 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     for l1 in by_tag.values():
         if l1.gds_l1_config is not None and l1.memory_config.devdax_path:
             raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
-    # A device range belongs to exactly one owner, an L1 or a dax L2 adapter;
+    # A device range belongs to exactly one owner, an L1 or an L2 adapter;
     # reject the overlap here, before the mapping fails deep inside startup.
     l1_devices = {
         (c.memory_config.devdax_path, c.memory_config.devdax_offset_in_bytes)
@@ -878,15 +878,14 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     }
     for adapter_config in config.l2_adapter_config.adapters:
         device_config = unwrap_l2_adapter_config(adapter_config)
-        if get_type_name_for_config(device_config) != "dax":
-            continue
-        for device in cast(Any, device_config).devices:
-            if (device.device_path, device.offset_bytes) in l1_devices:
+        for device_range in device_config.get_device_ranges():
+            if (device_range.device_path, device_range.offset_bytes) in l1_devices:
+                adapter_type = get_type_name_for_config(device_config)
                 raise ValueError(
-                    f"Device-DAX range {device.device_path}@{device.offset_bytes} "
-                    "is both an L1 and a dax L2 adapter device. Hybrid DRAM + "
-                    "Device-DAX overflow is gone: give the DAX L1 its own "
-                    "--l1-manager entry and keep the adapter on another range."
+                    f"Device range {device_range.device_path}"
+                    f"@{device_range.offset_bytes} is both an L1 and a "
+                    f"{adapter_type} L2 adapter device. Configure the adapter "
+                    "to use a different device range."
                 )
 
 
