@@ -273,8 +273,14 @@ def test_delete_l1_keys_reaches_the_unfull_chunk_l1(manager: StorageManager):
 
 
 def test_l1_usage_counts_the_unfull_chunk_l1(manager: StorageManager):
+    """Compared with the L1s' own totals, not the configured sizes: a host
+    that pins memory may round a pool up."""
+    peer, tail_l1 = _l1s(manager)
     used_before, total = manager.get_l1_usage()
-    assert total == 32 * MiB
+    _, peer_total = peer.get_memory_usage()
+    _, tail_total = tail_l1.get_memory_usage()
+    assert tail_total >= 16 * MiB
+    assert total == peer_total + tail_total
     _write(manager, [_key(1, tail=True)])
     used_after, _ = manager.get_l1_usage()
     assert used_after > used_before
