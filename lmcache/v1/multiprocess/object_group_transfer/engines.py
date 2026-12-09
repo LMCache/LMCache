@@ -18,10 +18,10 @@ from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTag
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
-    DMAEngine,
     StepTransfer,
     UnfullChunkBulkyTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     current_dma_contexts,

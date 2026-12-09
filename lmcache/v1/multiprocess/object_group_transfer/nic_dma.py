@@ -16,9 +16,9 @@ import torch
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
-    DMAEngine,
     StepTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 

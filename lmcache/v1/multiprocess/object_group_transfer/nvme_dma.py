@@ -28,9 +28,9 @@ from lmcache.v1.gpu_connector.gds_context import (
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
-    DMAEngine,
     StepTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     UnconfirmedDMAError,

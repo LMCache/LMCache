@@ -17,11 +17,11 @@ from typing import TYPE_CHECKING, Callable
 # First Party
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
-    DMAEngine,
     StagingBuffer,
     StepTransfer,
     UnfullChunkBulkyTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
