@@ -14,7 +14,7 @@ literal or an f-string with a literal prefix inside one part.
 """
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import argparse
 import ast
@@ -44,6 +44,7 @@ class Rules:
         exceptions: ``(importer, target)`` pairs; each side is a part name or a
             package.
         core_device_assembly: Exact import edges allowed at assembly entry points.
+        core_device_native_modules: Native device modules checked by the Core gate.
     """
 
     default: str
@@ -53,6 +54,7 @@ class Rules:
     allowed: dict[str, list[str]]
     exceptions: list[tuple[str, str]]
     core_device_assembly: dict[str, list[str]]
+    core_device_native_modules: list[str] = field(default_factory=list)
 
 
 def load_rules(path: Path) -> Rules:
@@ -66,7 +68,7 @@ def load_rules(path: Path) -> Rules:
 
     Raises:
         OSError: If the file cannot be read.
-        ValueError: If an exception line or ``core_device_assembly`` is invalid.
+        ValueError: If an exception line or a Core device rule is invalid.
     """
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     packages = [
@@ -93,6 +95,11 @@ def load_rules(path: Path) -> Rules:
                 f"{path}: core_device_assembly targets for {importer!r} "
                 "must be a list of strings"
             )
+    core_device_native_modules = data.get("core_device_native_modules", [])
+    if not isinstance(core_device_native_modules, list) or not all(
+        isinstance(module, str) for module in core_device_native_modules
+    ):
+        raise ValueError(f"{path}: core_device_native_modules must be a list of strings")
     return Rules(
         default=data["default"],
         packages=sorted(packages, key=lambda item: -len(item[0])),
@@ -101,6 +108,7 @@ def load_rules(path: Path) -> Rules:
         allowed=data["allowed"],
         exceptions=exceptions,
         core_device_assembly=core_device_assembly,
+        core_device_native_modules=core_device_native_modules,
     )
 
 

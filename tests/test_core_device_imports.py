@@ -19,6 +19,11 @@ _CHECKER = _REPO / "tools/check_core_device_imports.py"
 def checkout(tmp_path: Path) -> Path:
     rules = yaml.safe_load((_REPO / _RULES).read_text(encoding="utf-8"))
     rules["parts"]["platform"].append("lmcache.sample_ops")
+    rules["modules"]["lmcache.sample_module_ops"] = "platform"
+    rules["modules"]["lmcache.device_ops"] = "platform"
+    rules["core_device_native_modules"].extend(
+        ["lmcache.sample_ops", "lmcache.sample_module_ops"]
+    )
     rules["core_device_assembly"] = {
         "lmcache.v1.server_common.assemble": [
             "lmcache.v1.platform.devices.sample.backend"
@@ -55,6 +60,11 @@ def checkout(tmp_path: Path) -> Path:
             "multiprocess/worker",
             "from lmcache import sample_ops",
             "lmcache.sample_ops",
+        ),
+        (
+            "multiprocess/worker",
+            "from lmcache import sample_module_ops",
+            "lmcache.sample_module_ops",
         ),
         (
             "multiprocess/worker",

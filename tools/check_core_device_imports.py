@@ -26,13 +26,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     rules = load_rules(args.root / RULES)
     modules = collect_modules(args.root)
-    known_modules = set(modules)
-    native_ops = {
-        name
-        for name, part in rules.packages
-        if part == "platform" and name.endswith("_ops")
-    }
-    implementations = (_DEVICE_PACKAGE, *sorted(native_ops))
+    known_modules = set(modules).union(rules.core_device_native_modules)
+    implementations = (_DEVICE_PACKAGE, *rules.core_device_native_modules)
     failed = False
     for module, path in modules.items():
         if part_of(module, rules) != "server":
