@@ -64,7 +64,10 @@ class _CBRopeState:
         return self.head_size
 
     def rot_for_group(
-        self, engine_group_idx: int, dtype: "torch.dtype | None" = None
+        self,
+        engine_group_idx: int,
+        dtype: "torch.dtype | None" = None,
+        hidden_dim: "int | None" = None,
     ) -> "tuple[int, int] | None":
         """The rotation window for one kernel group.
 
@@ -74,8 +77,10 @@ class _CBRopeState:
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. Legacy registrations (empty ``group_rot``) get ``(0, head_size)``
-        with no dtype-based skip.
+        rows. The exception is a per-tensor fp8 MLA latent (uint8 under a
+        declared fp8 ``kv_quant``): its ``hidden_dim``-wide row is the one the
+        window ends, which an index row is not. Legacy registrations (empty
+        ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
             ``(offset_elems, width_elems)``, or ``None`` when the group's
@@ -93,7 +98,16 @@ class _CBRopeState:
         if not self.group_rot:
             return (0, self.head_size)
         if dtype is not None and not dtype.is_floating_point:
-            return None
+            rot = None
+            if (
+                dtype == torch.uint8
+                and self.kv_quant in _FP8_FLAVOR_TO_AT_SCALAR
+                and engine_group_idx < len(self.group_rot)
+            ):
+                rot = self.group_rot[engine_group_idx]
+            if rot is None or rot[0] <= 0 or rot[0] + rot[1] != hidden_dim:
+                return None
+            return rot
         if engine_group_idx >= len(self.group_rot):
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "

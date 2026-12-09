@@ -2,7 +2,7 @@
 """Device-DAX L1 manager with runtime arena hot-plug."""
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     L1BackendType,
     MemoryResidency,
@@ -13,7 +13,7 @@ from lmcache.v1.distributed.config import DevDaxL1ManagerConfig, L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import DevDaxL1MemoryManager
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxArenaStatus,
     DevDaxRemoveMode,
