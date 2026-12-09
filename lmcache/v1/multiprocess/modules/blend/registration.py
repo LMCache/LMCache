@@ -59,8 +59,9 @@ class RegistrationMixin:
         head_size: int,
         is_neox_style: bool,
         group_to_cache: list[int],
-        # Annotation must equal the protocol payload class exactly (mq.py
-        # same_type check); direct callers may still pass tuples/None entries.
+        # Annotation must equal the RPC payload type exactly (handler validation
+        # in request_handler.py); direct callers may still pass tuples/None
+        # entries.
         group_rot: list[list[int]] = _EMPTY_GROUP_ROT,
         group_head_size: list[int] = _EMPTY_GROUP_HEAD_SIZE,
         kv_quant: str = "",
