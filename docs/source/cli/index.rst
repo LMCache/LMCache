@@ -91,6 +91,45 @@ The terminal output uses human-readable labels (e.g. ``"Round trip time
 (ms)"``), while JSON uses machine-readable keys (e.g.
 ``"round_trip_time_ms"``).
 
+.. _cli-authentication:
+
+Authentication
+--------------
+
+When the MP server or coordinator is started with an API key, every route
+except its liveness check answers ``401`` without one. Every command that
+calls those services sends the key: as ``Authorization: Bearer <key>`` on
+HTTP requests, and as request-transport credentials on RPCs:
+
+* ``describe kvcache``, ``kvcache``, ``quota``, and ``query coordinator``;
+* ``bench engine`` and ``bench quality run``, on their requests to
+  ``--lmcache-url`` and ``--capture-blend-metrics``;
+* ``bench server``, on its RPCs to ``--rpc-url`` and its checksum queries
+  to ``--url``;
+* ``trace replay-events``, to ``--coordinator-url``.
+
+The key is read from, in order:
+
+1. ``--api-key-file PATH`` — a file holding one key.
+2. ``LMCACHE_API_KEY_FILE`` or ``LMCACHE_API_KEY`` — the same variables the
+   server and coordinator read, so one exported key serves both.
+
+.. code-block:: bash
+
+   export LMCACHE_API_KEY_FILE=/etc/lmcache/api-key
+   lmcache describe kvcache --url http://localhost:8080
+   lmcache quota list --url http://localhost:8080 --api-key-file ./api-key
+
+There is no flag that takes the key itself, so it stays out of shell history
+and process listings. Without a key, nothing is sent and an unauthenticated
+server works as before. A ``401`` names both ways to supply the key; an
+unreadable key file exits ``2`` before any request is sent.
+
+The key is never sent to an inference engine. ``describe engine``,
+``query engine``, and ``ping`` do not take ``--api-key-file``;
+``bench engine`` and ``bench quality run`` send it only to the LMCache URL
+above (``bench engine`` reads ``OPENAI_API_KEY`` for vLLM).
+
 Adding New Commands
 -------------------
 
