@@ -43,6 +43,8 @@ from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
 
+_DELETE_TIMEOUT_SECONDS = 30.0
+
 
 @cache
 def _cached_ubyte_array_type(num_bytes: int) -> "type[ctypes.Array[ctypes.c_ubyte]]":
@@ -176,12 +178,18 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._load_efd = create_event_notifier()
 
         # Pending ops: native future_id →
-        #   (op_type, task_id, num_keys, keys_for_locking)
-        # keys_for_locking is only set for lookup ops so
-        # we can apply locks
+        #   (op_type, task_id, num_keys, op_keys, result_indices)
+        # result_indices maps lookup results back to the original batch when
+        # keys overlapping an earlier delete are omitted from the native call.
         self._pending_ops: dict[
             int,
-            tuple[str, L2TaskId, int, list[ObjectKey] | None],
+            tuple[
+                str,
+                L2TaskId,
+                int,
+                list[ObjectKey] | None,
+                list[int] | None,
+            ],
         ] = {}
 
         # Completed results (same pattern as MockL2Adapter)
@@ -191,12 +199,20 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
         # Client-side lock tracking (refcount per key)
         self._locked_keys: dict[ObjectKey, int] = defaultdict(int)
+        # Lookup submissions that have not reached the demux completion path.
+        # Delete checks this separately from completed lookup locks so a key
+        # stays protected across the entire submit-to-completion window.
+        self._pending_lookup_keys: dict[ObjectKey, int] = defaultdict(int)
 
         # Delete capability detection
         self._has_delete = callable(getattr(native_client, "submit_batch_delete", None))
 
         # Pending delete events for synchronous delete() calls
         self._pending_delete_events: dict[L2TaskId, threading.Event] = {}
+        # Delete submissions that have not reached the demux completion path.
+        # A later lookup reports these keys as misses so it cannot acquire a
+        # stale lock before an earlier backend delete finishes.
+        self._pending_delete_keys: set[ObjectKey] = set()
 
         # Per-key size tracking. ``_key_sizes`` lets us look up byte sizes
         # at delete time (the native completion only carries booleans, not
@@ -265,6 +281,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 task_id,
                 len(keys),
                 None,
+                None,
             )
             self._pending_store_sizes[future_id] = (list(keys), per_key_sizes)
 
@@ -287,16 +304,49 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         group_layout_descs: dict[int, MemoryLayoutDesc],
     ) -> L2TaskId:
-        key_strings = [_object_key_to_string(k) for k in keys]
+        """Submit an existence lookup and lock keys reported as present.
+
+        Keys covered by an earlier in-flight delete are resolved as misses
+        without querying the backend. Other keys in the same batch are still
+        queried and mapped to their original bitmap positions.
+
+        Args:
+            keys: Object keys to look up and lock.
+            group_layout_descs: Per-object-group layout hints. Native
+                connectors currently ignore these hints.
+
+        Returns:
+            The task ID used to query the eventual lookup bitmap.
+
+        Raises:
+            Exception: Propagates errors raised when the native connector
+                rejects the lookup submission.
+        """
+        lookup_keys = list(keys)
 
         with self._lock:
             task_id = self._get_next_task_id()
+            result_indices = [
+                i
+                for i, key in enumerate(lookup_keys)
+                if key not in self._pending_delete_keys
+            ]
+            submitted_keys = [lookup_keys[i] for i in result_indices]
+            if not submitted_keys:
+                self._completed_lookups[task_id] = Bitmap(len(lookup_keys))
+                self._lookup_efd.notify()
+                return task_id
+
+            key_strings = [_object_key_to_string(k) for k in submitted_keys]
             future_id = int(self._client.submit_batch_exists(key_strings))
+            for key in submitted_keys:
+                self._pending_lookup_keys[key] += 1
             self._pending_ops[future_id] = (
                 self._OP_LOOKUP,
                 task_id,
-                len(keys),
-                list(keys),
+                len(lookup_keys),
+                submitted_keys,
+                result_indices,
             )
 
         return task_id
@@ -337,6 +387,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 task_id,
                 len(keys),
                 list(keys),
+                None,
             )
 
         return task_id
@@ -352,16 +403,33 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete a batch of keys from the remote backend.
 
-        Skips any key currently locked via ``_locked_keys`` so eviction does
-        not drop objects held for an in-flight load.
+        Keys with a pending lookup, completed lookup lock, or earlier pending
+        delete are skipped. Protecting both lookup states prevents deletion
+        from lookup submission until the matching ``submit_unlock`` for a
+        found key. A later lookup treats keys submitted for deletion as misses
+        until the native completion arrives.
 
         Submits a batch delete to the native connector and blocks
         until the demux thread signals completion (up to 30s timeout).
         Fires ``_notify_keys_deleted`` on success so eviction policy
         tracking stays in sync.
 
-        No-op if the connector does not expose ``submit_batch_delete``,
-        if the key list is empty, or if every key is currently locked.
+        No-op if the connector does not expose ``submit_batch_delete``, if the
+        key list is empty, or if every key is protected by an overlapping
+        lookup or delete.
+
+        Args:
+            keys: Object keys requested for deletion.
+
+        Raises:
+            Exception: Propagates errors raised when the native connector
+                rejects the delete submission.
+
+        Note:
+            A request that exceeds the caller's 30-second wait remains
+            registered until its required native completion arrives. Its keys
+            continue to resolve as misses; releasing them earlier would allow
+            a late delete to invalidate a newly acquired lookup lock.
         """
         if not keys or not self._has_delete:
             return
@@ -369,32 +437,40 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         done_event = threading.Event()
 
         with self._lock:
-            deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
+            deletable = [
+                key
+                for key in keys
+                if self._pending_lookup_keys.get(key, 0) == 0
+                and self._locked_keys.get(key, 0) == 0
+                and key not in self._pending_delete_keys
+            ]
             if not deletable:
                 return
             key_strings = [_object_key_to_string(k) for k in deletable]
             task_id = self._get_next_task_id()
             future_id = int(self._client.submit_batch_delete(key_strings))
+            self._pending_delete_keys.update(deletable)
             self._pending_ops[future_id] = (
                 self._OP_DELETE,
                 task_id,
                 len(deletable),
                 deletable,
+                None,
             )
             self._pending_delete_events[task_id] = done_event
 
         # Block until demux thread signals completion
-        if not done_event.wait(timeout=30.0):
+        if not done_event.wait(timeout=_DELETE_TIMEOUT_SECONDS):
             with self._lock:
+                # Keep the pending op and its per-key quarantine until the
+                # connector's required completion arrives. Dropping either
+                # here would reopen the delete-before-lookup race if the
+                # backend completes after this caller returns.
                 self._pending_delete_events.pop(task_id, None)
-                # Note: _pending_ops entry may already be consumed
-                # by the demux thread; pop is safe either way.
-                for fid, entry in list(self._pending_ops.items()):
-                    if entry[1] == task_id:
-                        self._pending_ops.pop(fid, None)
-                        break
             logger.warning(
-                "delete() timed out after 30s for %d keys",
+                "delete() timed out after %gs for %d keys; "
+                "overlapping lookups will miss until completion",
+                _DELETE_TIMEOUT_SECONDS,
                 len(deletable),
             )
             return
@@ -460,6 +536,14 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._next_task_id += 1
         return task_id
 
+    def _release_pending_lookup_key(self, key: ObjectKey) -> None:
+        """Release one pending lookup refcount while holding ``self._lock``."""
+        count = self._pending_lookup_keys.get(key, 0)
+        if count <= 1:
+            self._pending_lookup_keys.pop(key, None)
+        else:
+            self._pending_lookup_keys[key] = count - 1
+
     def _demux_loop(self) -> None:
         """Background thread that polls the native
         connector's eventfd, drains completions, and
@@ -516,7 +600,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                         op_type,
                         task_id,
                         num_keys,
-                        lookup_keys,
+                        op_keys,
+                        result_indices,
                     ) = entry
 
                     if op_type == self._OP_STORE:
@@ -545,12 +630,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
                     elif op_type == self._OP_LOOKUP:
                         bitmap = Bitmap(num_keys)
-                        if ok and result_bools is not None:
-                            for i, found in enumerate(result_bools):
-                                if found:
-                                    bitmap.set(i)
-                                    if lookup_keys is not None:
-                                        self._locked_keys[lookup_keys[i]] += 1
+                        if op_keys is not None and result_indices is not None:
+                            for key in op_keys:
+                                self._release_pending_lookup_key(key)
+                            if ok and result_bools is not None:
+                                for result_index, key, found in zip(
+                                    result_indices, op_keys, result_bools, strict=True
+                                ):
+                                    if found:
+                                        bitmap.set(result_index)
+                                        self._locked_keys[key] += 1
                         self._completed_lookups[task_id] = bitmap
                         self._lookup_efd.notify()
 
@@ -561,25 +650,26 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                             for i, loaded in enumerate(result_bools):
                                 if loaded:
                                     bitmap.set(i)
-                                    if lookup_keys is not None:
-                                        loaded_keys.append(lookup_keys[i])
+                                    if op_keys is not None:
+                                        loaded_keys.append(op_keys[i])
                         elif ok:
                             # Fallback for connectors that
                             # do not report per-key results
                             for i in range(num_keys):
                                 bitmap.set(i)
-                            if lookup_keys is not None:
-                                loaded_keys.extend(lookup_keys)
+                            if op_keys is not None:
+                                loaded_keys.extend(op_keys)
                         keys_accessed.extend(loaded_keys)
                         self._completed_loads[task_id] = bitmap
                         self._load_efd.notify()
 
                     elif op_type == self._OP_DELETE:
-                        if result_bools is not None and lookup_keys is not None:
-                            for i, deleted in enumerate(result_bools):
+                        if op_keys is not None:
+                            self._pending_delete_keys.difference_update(op_keys)
+                        if result_bools is not None and op_keys is not None:
+                            for key, deleted in zip(op_keys, result_bools, strict=True):
                                 if not deleted:
                                     continue
-                                key = lookup_keys[i]
                                 # A key stored before this process started
                                 # has no recorded size: report it with size
                                 # 0, since it was never added to the byte
