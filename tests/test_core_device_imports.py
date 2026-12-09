@@ -280,6 +280,38 @@ def test_core_device_import_gate_ignores_dotted_shared_library(checkout: Path) -
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("allow_package", [False, True])
+def test_core_device_import_gate_prefers_package_attribute(
+    checkout: Path, allow_package: bool
+) -> None:
+    sample = checkout / "lmcache/v1/platform/devices/sample"
+    (sample / "__init__.py").write_text("backend = object()\n", encoding="utf-8")
+
+    package = "lmcache.v1.platform.devices.sample"
+    importer = "lmcache.v1.server_common.assemble"
+    if allow_package:
+        rules_path = checkout / _RULES
+        rules = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
+        rules["core_device_assembly"][importer] = [package]
+        rules_path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+
+    relative = "lmcache/v1/server_common/assemble.py"
+    path = checkout / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"from {package} import backend\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(_CHECKER), "--root", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == (0 if allow_package else 1), result.stdout + result.stderr
+    if not allow_package:
+        assert f"{relative}:1: Core imports {package}. Use" in result.stdout
+
+
 def test_core_device_import_gate_rejects_scalar_target(checkout: Path) -> None:
     path = checkout / _RULES
     rules = yaml.safe_load(path.read_text(encoding="utf-8"))

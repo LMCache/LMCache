@@ -14,6 +14,7 @@ literal or an f-string with a literal prefix inside one part.
 """
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 import argparse
@@ -247,9 +248,14 @@ def _attribute_chain(node: ast.Attribute) -> str:
 
 
 def module_imports(
-    module: str, path: Path, modules: set[str], rules: Rules
+    module: str,
+    path: Path,
+    modules: set[str],
+    rules: Rules,
+    *,
+    package_bindings: Callable[[str], set[str]] | None = None,
 ) -> list[tuple[int, str]]:
-    """Return ``(line, imported module)`` for every import in one module."""
+    """Return import edges, using known initializer bindings when supplied."""
     tree = ast.parse(path.read_bytes(), str(path))
     is_package = path.name == "__init__.py"
     package = module if is_package else module.rpartition(".")[0]
@@ -273,6 +279,10 @@ def module_imports(
                 listed = full in modules or any(
                     full == package for package, _ in rules.packages
                 )
+                # A package attribute takes precedence over a same-named child.
+                # Imports from the initializer itself can run before it is bound.
+                if listed and package_bindings is not None and base != module:
+                    listed = alias.name not in package_bindings(base)
                 found.append((node.lineno, full if listed else base))
         elif isinstance(node, ast.Call) and _is_import_call(
             node, importlib_names, import_functions
