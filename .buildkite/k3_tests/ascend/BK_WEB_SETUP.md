@@ -3,7 +3,7 @@
 **Steps editor**: paste the contents of `buildkite-pipeline.yml` after that file is on `dev`.
 
 **GitHub trigger settings**:
-- Filter: `build.pull_request.labels includes "npu" || build.pull_request.labels includes "full"`
+- Filter: `(build.pull_request.labels includes "npu" || build.pull_request.labels includes "full") && build.pull_request.draft != true`
 - Rebuild on PR label change: Yes
 - Skip queued / cancel running branch builds: Yes
 

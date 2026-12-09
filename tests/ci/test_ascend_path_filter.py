@@ -96,8 +96,9 @@ def _load_ascend_module(
 def test_trigger_condition_matches_bk_web_setup() -> None:
     """filter.sh and BK_WEB_SETUP.md stay aligned with the vendor trigger rule."""
     expected = (
-        'build.pull_request.labels includes "npu" '
-        '|| build.pull_request.labels includes "full"'
+        '(build.pull_request.labels includes "npu" '
+        '|| build.pull_request.labels includes "full") '
+        "&& build.pull_request.draft != true"
     )
     filter_text = (ASCEND_DIR / "filter.sh").read_text(encoding="utf-8")
     setup_text = (ASCEND_DIR / "BK_WEB_SETUP.md").read_text(encoding="utf-8")
@@ -198,8 +199,12 @@ def test_trusted_root_ignores_poisoned_checkout_filter(tmp_path: Path) -> None:
     assert "not loading the job checkout" in res_missing.stderr
 
 
-def test_trusted_bootstrap_refuses_execution_from_job_checkout() -> None:
-    script = ASCEND_DIR / "trusted-bootstrap.sh"
+@pytest.mark.parametrize(
+    "script_name",
+    ["trusted-bootstrap.sh", "setup-env.sh", "run-unit-tests.sh", "run-e2e.sh"],
+)
+def test_ascend_scripts_refuse_execution_from_job_checkout(script_name: str) -> None:
+    script = ASCEND_DIR / script_name
     res = subprocess.run(
         ["bash", str(script)],
         capture_output=True,

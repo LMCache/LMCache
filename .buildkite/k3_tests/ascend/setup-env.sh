@@ -7,6 +7,16 @@ set +x
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${BUILDKITE_BUILD_CHECKOUT_PATH:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
+if [[ -n "${BUILDKITE_BUILD_CHECKOUT_PATH:-}" ]]; then
+    _script_real="$(readlink -f "${SCRIPT_DIR}")"
+    _checkout_real="$(readlink -f "${BUILDKITE_BUILD_CHECKOUT_PATH}")"
+    case "${_script_real}" in
+        "${_checkout_real}"|"${_checkout_real}"/*)
+            echo "[ascend-ci] ERROR: refusing to run Ascend CI scripts from the job checkout" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
@@ -54,8 +64,6 @@ trap cleanup_inner EXIT
 PLUGIN_ROOT="${LMCACHE_ASCEND_CHECKOUT_PATH:-${XDG_CACHE_HOME:-${HOME}/.cache}/lmcache-ascend-ci}"
 if [[ -n "${LMCACHE_ASCEND_CHECKOUT_PATH:-}" ]]; then
     [[ -d "${PLUGIN_ROOT}" ]] || fail "pre-provisioned LMCache-Ascend checkout is missing"
-    cp -a "${PLUGIN_ROOT}" "${WORK_DIR}/LMCache-Ascend"
-    PLUGIN_DIR="${WORK_DIR}/LMCache-Ascend"
 else
     if [[ ! -d "${PLUGIN_ROOT}/.git" ]]; then
         mkdir -p "$(dirname "${PLUGIN_ROOT}")"
@@ -68,11 +76,14 @@ else
         || fail "git fetch LMCache-Ascend failed"
     git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" checkout -q -f --detach FETCH_HEAD \
         || fail "git checkout LMCache-Ascend failed"
-    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule update --init --recursive --depth 1 \
-        || git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule update --init --recursive \
+    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" clean -ffd -q || true
+    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule update --init --force --recursive --depth 1 \
+        || git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule update --init --force --recursive \
         || fail "LMCache-Ascend submodule init failed"
-    PLUGIN_DIR="${PLUGIN_ROOT}"
+    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule foreach --recursive 'git clean -ffd -q' >/dev/null 2>&1 || true
 fi
+cp -a "${PLUGIN_ROOT}" "${WORK_DIR}/LMCache-Ascend"
+PLUGIN_DIR="${WORK_DIR}/LMCache-Ascend"
 
 git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || fail "LMCache checkout is not a git work tree"
@@ -87,6 +98,9 @@ export NO_PROXY="127.0.0.1,localhost,${NO_PROXY:-}"
 export LMCACHE_TRACK_USAGE=false
 export PYTHONHASHSEED=0
 unset NO_NATIVE_EXT NO_CUDA_EXT
+# Test steps do not invoke buildkite-agent; scrub agent tokens before running PR code.
+unset BUILDKITE_AGENT_ACCESS_TOKEN BUILDKITE_AGENT_ENDPOINT \
+    BUILDKITE_COMMAND_EVAL BUILDKITE_PLUGINS_ENABLED BUILDKITE_SCRIPT_PATH
 
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:${ASCEND_HOME_PATH}/$(uname -i)-linux/devlib"
 for _inc in "${ASCEND_HOME_PATH}"/*/pkg_inc /usr/local/Ascend/cann-*/aarch64-linux/pkg_inc; do

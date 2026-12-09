@@ -6,6 +6,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${BUILDKITE_BUILD_CHECKOUT_PATH:-}" ]]; then
+    _script_real="$(readlink -f "${SCRIPT_DIR}")"
+    _checkout_real="$(readlink -f "${BUILDKITE_BUILD_CHECKOUT_PATH}")"
+    case "${_script_real}" in
+        "${_checkout_real}"|"${_checkout_real}"/*)
+            echo "[ascend-ci] ERROR: refusing to run Ascend CI scripts from the job checkout" >&2
+            exit 1
+            ;;
+    esac
+fi
 _e2e_npus="$(python3 "${SCRIPT_DIR}/pick_free_npus.py" "${ASCEND_RT_VISIBLE_DEVICES:-}")"
 export ASCEND_RT_VISIBLE_DEVICES="${_e2e_npus}"
 IFS=',' read -ra npus <<< "${ASCEND_RT_VISIBLE_DEVICES}"
@@ -39,7 +49,18 @@ ASCEND_RT_VISIBLE_DEVICES="${NPU_LMCACHE}" \
     python -m vllm.entrypoints.cli.main serve "${MODEL}" \
     "${VLLM_ARGS[@]}" --port 8000 --kv-transfer-config "${KV}" > "${LOG_DIR}/e2e-vllm-lmcache.log" 2>&1 &
 LMCACHE_VLLM_PID=$!
-trap 'kill ${LMCACHE_PID} ${BASELINE_PID} ${LMCACHE_VLLM_PID} 2>/dev/null || true; cleanup_inner' EXIT
+
+cleanup_e2e() {
+    kill "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}" 2>/dev/null || true
+    wait "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}" 2>/dev/null || true
+    local f
+    for f in "${LOG_DIR}"/e2e-*.log; do
+        [[ -f "${f}" ]] || continue
+        redact_addresses < "${f}" > "${f}.tmp" && mv -f "${f}.tmp" "${f}" || rm -f "${f}.tmp"
+    done
+    cleanup_inner
+}
+trap cleanup_e2e EXIT
 
 wait_ready() {
     local url="$1" pid="$2" i
@@ -57,7 +78,7 @@ if ! (wait_ready "http://127.0.0.1:7555/healthcheck" "${LMCACHE_PID}" \
     && wait_ready "http://127.0.0.1:8000/v1/models" "${LMCACHE_VLLM_PID}"); then
     for f in e2e-lmcache.log e2e-vllm-baseline.log e2e-vllm-lmcache.log; do
         echo "--- ${f}" >&2
-        tail -n 40 "${LOG_DIR}/${f}" >&2 || true
+        tail -n 40 "${LOG_DIR}/${f}" 2>/dev/null | redact_addresses >&2 || true
     done
     fail "Ascend vLLM e2e failed to become ready"
 fi

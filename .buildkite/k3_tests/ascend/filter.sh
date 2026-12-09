@@ -3,7 +3,7 @@
 # The common path filter reads this file to keep trigger metadata colocated
 # with the device-specific pipeline configuration.
 FILTER_DEVICE="ascend"
-FILTER_TRIGGER_CONDITION='build.pull_request.labels includes "npu" || build.pull_request.labels includes "full"'
+FILTER_TRIGGER_CONDITION='(build.pull_request.labels includes "npu" || build.pull_request.labels includes "full") && build.pull_request.draft != true'
 
 _path_filter_ascend_should_skip() {
     local changed_file="$1"
