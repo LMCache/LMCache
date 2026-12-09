@@ -364,6 +364,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
+        inline_only: Use inline KV transfer even if the server has a SHM pool.
     """
 
     instance_id: int
@@ -378,6 +379,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    inline_only: bool = False
 
 
 @dataclass
