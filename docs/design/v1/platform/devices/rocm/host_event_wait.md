@@ -96,8 +96,27 @@ tensor-parallel engine run each step together. Data-parallel replicas and
 separate engines sharing one server run independent steps, so there a transfer
 can wait behind another client's pending event. Neither was measured.
 
+## Event reuse
+
+The backend takes `max_event_records` from `RocmDeviceSpec` (31), like the
+default ROCm backend, so a server with the host wait still reuses events with
+workers that agreed to it (see "Event reuse" in
+`../../base/event_ipc_abstraction.md`). The host poll is as safe with reused
+events as the stream wait:
+
+- An event is recorded again only towards a peer that keeps its import of it.
+  Querying a kept import reports the event's latest record, and recording
+  again only moves the event later on the same stream, so the poll may wait
+  for a later record, never return before the one the handle was sent for.
+- On ROCm 7.2, importing a handle anew after its event was recorded again can
+  report an older record as complete, for a query as for a stream wait. That
+  case does not arise: a peer that did not agree gets a new event per
+  operation.
+- The stream wait the poll falls back to at the timeout stays within the 31
+  records the HIP stream wait allows.
+
 ## Removal
 
 Delete `devices/rocm/event_ipc.py`, the `event_ipc_backend` override in
-`devices/rocm/__init__.py`, and this document once a ROCm release no longer
+`devices/rocm/__init__.py` (keep `ipc_event_max_records`), and this document once a ROCm release no longer
 slows the producer while a peer process waits on its pending event.

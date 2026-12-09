@@ -30,6 +30,20 @@ class RocmDeviceSpec(CudaDeviceSpec):
         return "rocm"
 
     @property
+    def ipc_event_max_records(self) -> int | None:
+        """Records one interprocess event may take while importers track it.
+
+        HIP keeps 32 signal slots per interprocess event, and the stream wait
+        on an imported event indexes them without wrapping (ROCm 7.2), so an
+        event that a peer stream may wait on is recorded at most 31 times.
+        Each interprocess event gets a shared-memory name of its own (process
+        ID and a per-process counter), so a handle never stands for another
+        event later. The host event wait polls the same imported events and
+        keeps this limit for its stream-wait fallback.
+        """
+        return 31
+
+    @property
     def event_ipc_backend(self) -> EventIPCBackend:
         """Return the ROCm event IPC backend.
 
@@ -68,7 +82,9 @@ class RocmDeviceSpec(CudaDeviceSpec):
         import torch
 
         backend = RocmHostWaitEventIPCBackend(
-            event_module=torch.cuda, device_type=self.device_type
+            event_module=torch.cuda,
+            device_type=self.device_type,
+            max_event_records=self.ipc_event_max_records,
         )
         self._event_backend_cache = backend
         logger.info(

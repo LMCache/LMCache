@@ -61,8 +61,11 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
+    CachedImportEventBackend,
     EventIPCBackend,
+    EventRecordPool,
     get_event_ipc_backend,
+    supports_event_reuse,
 )
 from lmcache.v1.platform.base.ipc_wrapper import KVCache, set_fd_resolver
 from lmcache.v1.platform.cache_context import create_cache_context
@@ -213,11 +216,16 @@ class ContextEntry:
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window (timeout vs registration grace).
             Latched only by PING, never by traffic.
-        event_backend: Cached event backend selected for this context's device.
+        event_backend: Event backend selected for this context's device.
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
         shard_geometry: Non-default shard geometry in kernel group order.
+        completion_events: Completion events of this instance's transfers,
+            recorded on its stream (created from ``event_backend``). One new
+            event per transfer until the worker agrees to reuse
+            (:meth:`LMCacheDrivenTransferModule.negotiate_event_reuse`).
+        reuses_events: Whether the worker agreed to event reuse.
     """
 
     cache_context: BaseCacheContext
@@ -230,6 +238,26 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+    completion_events: EventRecordPool | None = None
+    reuses_events: bool = False
+
+    def __post_init__(self) -> None:
+        if self.completion_events is None and self.event_backend is not None:
+            self.completion_events = EventRecordPool(
+                self.event_backend,
+                self.cache_context.device,
+                _COMPLETION_EVENT_SLOTS,
+                reuse=False,
+            )
+
+
+# Completion events per instance. One is recorded again after this many later
+# transfers of the instance; a worker still waiting on the earlier one then
+# waits for the later transfer on the same stream.
+_COMPLETION_EVENT_SLOTS = 512
+# Producer-event imports kept per instance: a worker that reuses its events
+# sends far fewer distinct handles than this.
+_PRODUCER_IMPORT_CACHE = 64
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -742,6 +770,45 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         return event_profile
 
     @request_handler()
+    def negotiate_event_reuse(self, instance_id: int, reuse_events: bool) -> bool:
+        """Reuse IPC events with a registered worker that offers it.
+
+        A worker that offers reuse keeps the completion events it imports, so
+        the server may record them again, and may record its producer events
+        again, so the server keeps their imports. Both happen only where the
+        device's interprocess events track later records. Workers that never
+        send this request keep one event per operation.
+
+        Args:
+            instance_id: The GPU instance ID (such as PID).
+            reuse_events: Whether the worker offers reuse.
+
+        Returns:
+            Whether events are reused for this instance from now on.
+        """
+        entry = self.get_and_touch_context_entry(instance_id)
+        if entry is None or not reuse_events:
+            return False
+        if entry.reuses_events:
+            # A recovering worker that re-registered the same instance: its
+            # earlier transfers may still be in flight, so keep their imports.
+            return True
+        device = entry.cache_context.device
+        event_backend = get_event_ipc_backend(device)
+        if not supports_event_reuse(event_backend):
+            return False
+        event_backend = CachedImportEventBackend(event_backend, _PRODUCER_IMPORT_CACHE)
+        # SERIALIZED like REGISTER, and the worker sends no transfer before
+        # the answer, so no transfer of this instance sees the swap.
+        entry.reuses_events = True
+        entry.event_backend = event_backend
+        entry.completion_events = EventRecordPool(
+            event_backend, device, _COMPLETION_EVENT_SLOTS
+        )
+        logger.info("Reusing IPC events for GPU ID %d", instance_id)
+        return True
+
+    @request_handler()
     def unregister_kv_cache(
         self, instance_id: int | None = None, worker_set_id: str | None = None
     ) -> None:
@@ -880,7 +947,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         model_name = entry.model_name
         chunk_size = entry.chunk_size
         event_backend = entry.event_backend
-        if event_backend is None:
+        completions = entry.completion_events
+        if event_backend is None or completions is None:
             raise RuntimeError("Registered cache context has no event backend")
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
@@ -913,7 +981,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             torch_dev.device(cache_context.device),
             torch_dev.stream(cache_context.stream),
         ):
-            event = event_backend.create_event(cache_context.device)
+            event = completions.acquire(cache_context.stream)
 
             # Fail closed: every LMCache group must have block IDs covering all
             # chunks. A short list (e.g. a caller/protocol bug) would otherwise
@@ -937,11 +1005,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     blocks_per_chunk,
                 )
                 event_backend.record_event(event, cache_context.stream)
-                return (
-                    event_backend.export_event(event, cache_context.device),
-                    False,
-                    [],
-                )
+                return completions.export(event), False, []
 
             # Chunks whose block ids are all the null block (e.g. align-mode
             # Mamba chunks holding no real state) carry no valid KV and must not
@@ -1161,7 +1225,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 and all(unfull_obj_keys[g] in all_dict for g in mask_gids)
             )
         return (
-            event_backend.export_event(event, cache_context.device),
+            completions.export(event),
             store_succeeded,
             stored_mask,
         )
@@ -1266,7 +1330,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         model_name = entry.model_name
         chunk_size = entry.chunk_size
         event_backend = entry.event_backend
-        if event_backend is None:
+        completions = entry.completion_events
+        if event_backend is None or completions is None:
             raise RuntimeError("Registered cache context has no event backend")
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
@@ -1322,7 +1387,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             torch_dev.device(cache_context.device),
             torch_dev.stream(cache_context.stream),
         ):
-            event = event_backend.create_event(cache_context.device)
+            event = completions.acquire(cache_context.stream)
 
             # Fail closed: a short block-id list would drive the transfer
             # kernel to write out-of-bounds GPU memory. Checked on the raw
@@ -1344,7 +1409,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     blocks_per_chunk,
                 )
                 event_backend.record_event(event, cache_context.stream)
-                return event_backend.export_event(event, cache_context.device), False
+                return completions.export(event), False
 
             # Cut and stage all block_ids to GPU once before the transfer
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
@@ -1496,7 +1561,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
 
         return (
-            event_backend.export_event(event, cache_context.device),
+            completions.export(event),
             retrieve_succeeded,
         )
 
