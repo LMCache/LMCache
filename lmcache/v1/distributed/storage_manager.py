@@ -657,6 +657,24 @@ class StorageManager:
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
         )
+        return self.unexpired_read_locks(handle, l1_owners)
+
+    def unexpired_read_locks(
+        self, handle: PrefetchHandle, l1_owners: dict[ObjectKey, int]
+    ) -> dict[ObjectKey, int]:
+        """Keep the read locks of a prefetch that are still its own to release.
+
+        Args:
+            handle: The prefetch that took the locks.
+            l1_owners: Its read locks, as key to the id of the L1 manager
+                holding it.
+
+        Returns:
+            The locks of ``l1_owners`` whose L1 manager's read-lock TTL has
+            not passed since the prefetch was submitted. An older lock has
+            expired or been extended by other readers, and releasing it could
+            take a later reader's lock.
+        """
         task_age = time.monotonic() - handle.submit_time
         return {
             key: owner

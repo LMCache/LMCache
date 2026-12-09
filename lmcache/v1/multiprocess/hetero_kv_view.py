@@ -10,6 +10,7 @@ retrieve which source objects to read.
 """
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import threading
 import time
@@ -22,6 +23,7 @@ from lmcache.v1.distributed.api import (
     PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
+    ReadPlan,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -68,8 +70,8 @@ class HeteroKVView:
 
     Same contract as :meth:`StorageManager.submit_prefetch_task`,
     :meth:`StorageManager.query_prefetch_status`,
-    :meth:`StorageManager.wait_prefetch_status` and
-    :meth:`StorageManager.abandon_prefetch_task`, so a caller
+    :meth:`StorageManager.wait_prefetch_status` and (with the locks handed
+    to a callback) :meth:`StorageManager.abandon_prefetch_task`, so a caller
     swaps it in for the storage manager without other changes. A prefetch
     that has a plan (see :meth:`plan`) runs in two stages, moved on by the
     caller's queries and waits: once its own prefetch is done, the chunks it
@@ -202,40 +204,54 @@ class HeteroKVView:
                 return False
             self._sm.wait_prefetch_status(stage, min(remaining, _WAIT_SLICE_S))
 
-    def abandon_prefetch_task(self, handle: PrefetchHandle) -> dict[ObjectKey, int]:
+    def abandon_prefetch_task(
+        self,
+        handle: PrefetchHandle,
+        release: Callable[[dict[ObjectKey, int], ReadPlan], None],
+    ) -> None:
         """Give up a prefetch submitted through this view whose status nobody
         will query.
 
-        :meth:`StorageManager.abandon_prefetch_task` on the prefetch's own
-        stage, and on its cross-TP stage while that has no merged result:
-        a running cross-TP stage releases its locks when it finishes, a
-        finished one the view releases here. Locks the view already took
-        (the own stage's once its result was taken, and a merged result's)
-        are not handed back: they expire with the read-lock TTL.
+        Like :meth:`StorageManager.abandon_prefetch_task`, but the locks the
+        caller must release are handed to ``release`` with the read plan of
+        the keys they serve, since a qualifying prefetch's locks are released
+        by its plan. A stage still in progress releases its own locks, as on
+        the storage manager; the cross-TP stage's locks, which no plan serves
+        yet, the view releases itself.
 
         Args:
             handle: The prefetch.
-
-        Returns:
-            The own stage's read locks the caller must release, as key to the
-            id of the L1 manager holding it.
+            release: Called with the read locks the caller must release (key
+                to the id of the L1 manager holding it) and their read plan;
+                not called when there are none.
         """
         with self._running_lock:
             lookup = self._running.pop(handle.prefetch_request_id, None)
         if lookup is None:
-            return self._sm.abandon_prefetch_task(handle)
+            l1_owners = self._sm.abandon_prefetch_task(handle)
+            if l1_owners:
+                release(l1_owners, {})
+            return
         # A query or wait that found the lookup before the pop may still
         # take its lock: the flag stops it from taking the own stage's
         # result or submitting a cross-TP stage nobody would abandon.
         with lookup.lock:
             lookup.abandoned = True
-            if lookup.cross_handle is not None and lookup.result is None:
+            if lookup.result is not None:
+                held, read_plan = lookup.result.l1_owners, lookup.result.read_plan
+            elif lookup.first is None:
+                held, read_plan = self._sm.abandon_prefetch_task(handle), {}
+            else:
                 assert lookup.cross_spec is not None
+                assert lookup.cross_handle is not None
                 self._release_cross_tp(
                     lookup.cross_spec,
                     self._sm.abandon_prefetch_task(lookup.cross_handle),
                 )
-            return self._sm.abandon_prefetch_task(handle)
+                held, read_plan = lookup.first.l1_owners, {}
+            l1_owners = self._sm.unexpired_read_locks(handle, held)
+        if l1_owners:
+            release(l1_owners, read_plan)
 
     def _lookup(self, handle: PrefetchHandle) -> _Lookup | None:
         """The running prefetch with a plan for ``handle``, if any."""

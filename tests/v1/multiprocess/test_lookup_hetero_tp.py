@@ -43,6 +43,7 @@ from lmcache.v1.distributed.api import (
     PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
+    ReadPlan,
     RowSegment,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -653,10 +654,12 @@ def test_a_poll_racing_the_abandon_moves_the_lookup_no_further(
     monkeypatch.setattr(sm, "abandon_prefetch_task", abandon_after_the_poll)
     submits = len(calls)
 
-    owners = view.abandon_prefetch_task(handle)
+    released: list[dict[ObjectKey, int]] = []
+    view.abandon_prefetch_task(handle, lambda owners, _plan: released.append(owners))
     poll.join(TIMEOUT)
 
     assert len(calls) == submits
+    [owners] = released
     assert set(owners) == set(dst_keys)
 
 
@@ -686,6 +689,86 @@ def test_ended_request_abandons_its_cross_tp_stage(
         assert time.monotonic() < deadline, "the cross-TP prefetch never finished"
         time.sleep(0.005)
     assert controller.report_status()["completed_results_count"] == 0
+
+
+@pytest.mark.parametrize("stage", ["own", "cross_tp"])
+def test_ended_request_releases_every_lock_of_its_unconsumed_cross_tp_lookup(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """A request that ends while its lookup is still in its own or its
+    cross-TP stage, never consumed, leaves no lock behind: neither on the B
+    objects its own prefetch hit nor on the A objects of the cross-TP hit."""
+    module = make_module(2, 1, 2)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 2)
+    dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
+    submitted, release = _hold_prefetch(monkeypatch, sm, nth=1 if stage == "own" else 2)
+
+    module.lookup(_lookup_key(1), 1)
+    _poll_until(module, submitted)
+    module.end_session("req")
+    release.set()
+
+    _wait_unlocked(sm, src_keys + dst_keys)
+
+
+def test_ended_request_releases_the_locks_of_its_merged_unconsumed_result(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request that ends after its cross-TP lookup merged a result nobody
+    took releases, through the result's read plan, every lock it holds: the
+    source objects read for several keys once per read."""
+    module = make_module(2, 1, 2)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 2)
+    dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
+    # The wait merges the result; the query that would take it answers
+    # nothing, as if the request ended first.
+    query = module.query_prefetch_status
+    monkeypatch.setattr(module, "query_prefetch_status", lambda _request_id: None)
+    module.lookup(_lookup_key(1), 1)
+    assert module.wait_prefetch_status("req", TIMEOUT) is None
+    monkeypatch.setattr(module, "query_prefetch_status", query)
+
+    module.end_session("req")
+
+    _wait_unlocked(sm, src_keys + dst_keys)
+
+
+def test_abandoned_finished_cross_tp_prefetch_hands_back_its_merged_locks(
+    mp_ctx: MPCacheServerContext,
+    make_module: ModuleFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cross-TP prefetch that finished but whose result was never taken
+    hands back, when abandoned, every lock it holds with the read plan of
+    the keys they serve."""
+    module = make_module(2, 1, 2)
+    sm = mp_ctx.storage_manager
+    src_keys = _store(mp_ctx, 2, 2)
+    dst_keys = _store(mp_ctx, 2, 1, num_chunks=1)
+    # The spec a lookup submits, taken from one that is then dropped.
+    calls = _spy_submits(monkeypatch, sm)
+    module.lookup(_lookup_key(1, request_id="probe"), 1)
+    module.end_session("probe")
+    spec = calls[0][0]
+    view = HeteroKVView(sm, mp_ctx.layout_desc_registry, 2)
+    handle = view.submit_prefetch_task(spec)
+    assert view.wait_prefetch_status(handle, TIMEOUT)
+    released: list[tuple[dict[ObjectKey, int], ReadPlan]] = []
+
+    view.abandon_prefetch_task(
+        handle, lambda owners, plan: released.append((owners, plan))
+    )
+
+    [(owners, plan)] = released
+    assert set(plan) == set(_keys(mp_ctx, 1)[1:])
+    assert set(owners) == set(dst_keys) | set(src_keys[2:])
 
 
 def _same_tp_spec(windows: list[int], **kwargs: object) -> PrefetchTaskSpec:

@@ -17,6 +17,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
+    ReadPlan,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
     read_plan_source_keys,
@@ -1227,14 +1228,23 @@ class LookupModule(DiscoverableModule):
             job = self._prefetch_jobs.pop(session.request_id, None)
         if job is None:
             return
-        l1_owners = self._prefetch.abandon_prefetch_task(job.handle)
-        if not l1_owners:
-            return
-        if session.lookup_ipc_key is None:
-            raise ValueError(f"Session {session.request_id} has no lookup key")
-        finish_lookup_read(
-            self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
-        )
+        lookup_key = session.lookup_ipc_key
+
+        def release(l1_owners: dict[ObjectKey, int], read_plan: ReadPlan) -> None:
+            if lookup_key is None:
+                raise ValueError(f"Session {session.request_id} has no lookup key")
+            # A key read from other objects holds their locks, once per read.
+            sources = {s.src_key for segs in read_plan.values() for s in segs}
+            keys = [k for k in l1_owners if k not in sources]
+            keys.extend(read_plan_source_keys(list(read_plan), read_plan))
+            finish_lookup_read(
+                self._ctx,
+                lookup_key,
+                [k for k in keys if k in l1_owners],
+                l1_owners,
+            )
+
+        self._prefetch.abandon_prefetch_task(job.handle, release)
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

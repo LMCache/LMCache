@@ -90,12 +90,9 @@ result needs no further locking. The read plan's consumers release them
 ([Read plan](#read-plan)); the view adds two cases:
 
 - **A request that ends** with its lookup unconsumed abandons it through
-  the view (`abandon_prefetch_task`), which hands back the same-TP stage's
-  locks as the storage manager does, while that stage runs, and abandons a
-  cross-TP stage that has no merged result: a running one releases its
-  locks when it finishes, a finished one the view releases. The same-TP
-  stage's locks once the view took its result, and a merged result's,
-  wait for the read-lock TTL.
+  the view (`abandon_prefetch_task`), which hands back the locks the lookup
+  holds with their read plan: the merged result's, or the same-TP stage's
+  while the cross-TP stage runs, whose own locks the view releases itself.
 - **A failure** in the cross-TP stage, including while folding its result
   (which the storage manager hands out once), is logged, its locks are
   released and the same-TP stage answers.
