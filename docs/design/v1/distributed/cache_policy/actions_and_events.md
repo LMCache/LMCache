@@ -16,7 +16,7 @@ Today each policy interface returns its own type: a write policy returns
 drop, a prefetch policy two bitmap maps, an eviction policy
 `EvictionAction`s. They all answer the same question, "what happens to these
 keys", so a decision that spans two of them (evict to L2, drop from L1
-without storing) cannot be expressed. One action type removes the gap, and
+without storing) cannot be expressed. One set of actions removes the gap, and
 one event type gives every policy the same input.
 
 ## Locations
@@ -39,37 +39,40 @@ stored in `L0`.
 
 ## Actions
 
-Two types cover every decision.
+Three types cover every decision.
 
 ```python
-Move(id, keys, src, dst, keep_src)
-Pin(id, keys, location, pinned=True, ttl_s=None)
+Move(keys, src, dst, keep_src)
+Delete(keys, location)
+Pin(keys, location, pinned=True, ttl_s=None)
 ```
 
 `Move` carries keys from `src` to `dst`. `keep_src=True` leaves the source
 copy in place; `keep_src=False` drops it once `dst` holds the keys, and only
-for the keys that arrived. `dst=None` deletes the keys at `src`.
+for the keys that arrived. `Delete` removes keys from a location. `Pin` keeps
+keys resident, or releases them with `pinned=False`.
 
-Policies usually write the shorthand, which builds a `Move` or `Pin` with a
-new id:
+Every action has an `id`, assigned on construction, that its `ActionResult`
+refers to. Pass `id=` to rebuild a recorded action with its original id.
+
+Two shorthand functions cover the common cases:
 
 | Shorthand | Builds |
 |---|---|
-| `Copy(keys, src, dst)` | `Move(..., keep_src=True)` |
-| `Delete(keys, location)` | `Move(..., src=location, dst=None, keep_src=False)` |
-| `Unpin(keys, location)` | `Pin(..., pinned=False)` |
+| `Copy(keys, src, dst)` | `Move(keys, src, dst, keep_src=True)` |
+| `Unpin(keys, location)` | `Pin(keys, location, pinned=False)` |
 
 How today's operations read:
 
 ```python
 L0, L1, L2 = Location(Tier.L0), Location(Tier.L1), Location(Tier.L2)
 
-Copy(keys, L0, L1)                          # engine write
-Copy(keys, L1, L2)                          # offload, L1 keeps the keys
-Move(new_action_id(), keys, L1, L2, keep_src=False)  # offload, L1 drops the keys (skip_l1)
-Copy(keys, L2, L1)                          # load
-Copy(keys, L1, L0)                          # serve
-Delete(keys, L1)                            # evict
+Copy(keys, L0, L1)                    # engine write
+Copy(keys, L1, L2)                    # offload, L1 keeps the keys
+Move(keys, L1, L2, keep_src=False)    # offload, L1 drops the keys (skip_l1)
+Copy(keys, L2, L1)                    # load
+Copy(keys, L1, L0)                    # serve
+Delete(keys, L1)                      # evict
 ```
 
 Design choices:
@@ -79,11 +82,12 @@ Design choices:
   move loses nothing and a policy cannot order the two halves wrongly.
 - **`keep_src` has no default.** Most operations are copies; a default of
   `False` would delete a source whenever the flag is forgotten.
-- **`Copy` and `Delete` are functions, not types.** Policies read naturally,
-  while executors, records and replay handle only `Move` and `Pin`.
-- **Invalid moves cannot be built.** `Move` raises `ValueError` for
-  `dst=None` with `keep_src=True` (it would do nothing) and for a source in
-  `L0` with `keep_src=False` (the engine owns its KV cache).
+- **`Delete` is its own type.** A delete has no destination, so it is not a
+  move with an empty field: controllers, logs and results name it directly,
+  and a `Move` always has both ends.
+- **The engine's copy cannot be dropped.** `Move` raises `ValueError` for a
+  source in `L0` with `keep_src=False`, and `Delete` for a location in `L0`:
+  the engine owns its KV cache.
 
 `KeySet` is `list[ObjectKey]` or `list[GroupedObjectKeys]`. The grouped form
 is the shape lookups already use: one row per object group, one column per
