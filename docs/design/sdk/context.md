@@ -103,6 +103,10 @@ in L1, copies the pieces in, and commits). Query tensors are read-only.
 
 - **`connect(url, http_url, model_name, timeout=60.0)`** — open the request client, fetch config,
   run the handshake; returns an `LMCacheSDKContext`.
+- **`ctx.lookup(tokens, cache_salt="")`** → chunk-aligned cached prefix length, with `0` for a
+  cache miss or an input shorter than one chunk. A timeout while submitting the lookup or waiting
+  for its result raises `LMCacheSDKError`. When an RPC wait times out, the SDK error retains the
+  original timeout as its cause.
 - **`ctx.retrieve(tokens, cache_salt="")`** → contiguous CPU `[2, num_layers, hit_tokens,
   hidden_dim]` for the cached prefix, or `None` (empty/sub-chunk input, or nothing cached).
 - **`ctx.store(kv, tokens, cache_salt="")`** → `bool`. `kv` is `[2, L, T, D]`; `len(tokens)`

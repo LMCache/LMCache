@@ -496,6 +496,9 @@ class LMCacheSDKContext:
             cache_salt: Optional cache salt string for the lookup.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+
+        Raises:
+            LMCacheSDKError: If waiting for the LOOKUP acknowledgment times out.
         """
         if request_id in self._pending_lookups:
             # Skip if there is already a lookup request
@@ -515,12 +518,11 @@ class LMCacheSDKContext:
         future = self._req_client.lookup(key, self._world_size)
         try:
             future.result(timeout=self._mq_timeout)
-        except TimeoutError:
-            logger.warning(
-                "LOOKUP request timed out after %ss.",
-                self._mq_timeout,
-            )
-            return
+        except TimeoutError as err:
+            raise LMCacheSDKError(
+                f"LOOKUP request timed out after {self._mq_timeout}s "
+                f"for request_id={request_id}"
+            ) from err
         self._pending_lookups.add(request_id)
 
     def check_lookup_result(self, request_id: str) -> int | None:
@@ -533,8 +535,11 @@ class LMCacheSDKContext:
             request_id: The request ID of the LOOKUP to check.
 
         Returns:
-            The number of prefetched tokens if the LOOKUP is finished,
-            0 if not finished, or None if the request ID is not found.
+            The number of prefetched tokens when finished, 0 for an unknown
+            request ID, or None while the prefetch is still in progress.
+
+        Raises:
+            LMCacheSDKError: If waiting for the prefetch status RPC times out.
         """
         if request_id not in self._pending_lookups:
             # No job — either unhealthy at submit time or already cleaned up.
@@ -549,12 +554,11 @@ class LMCacheSDKContext:
             result = self._req_client.query_prefetch_status(request_id).result(
                 timeout=self._mq_timeout
             )
-        except TimeoutError:
-            logger.warning(
-                "QUERY_PREFETCH_STATUS timed out after %ss.",
-                self._mq_timeout,
-            )
-            return 0
+        except TimeoutError as err:
+            raise LMCacheSDKError(
+                f"QUERY_PREFETCH_STATUS timed out after {self._mq_timeout}s "
+                f"for request_id={request_id}"
+            ) from err
 
         if result is None:
             return None
@@ -571,32 +575,32 @@ class LMCacheSDKContext:
         request_configs: dict[str, object] | None = None,
         total_tokens: int | None = None,
     ) -> int:
-        self.maybe_submit_lookup_request(
-            request_id,
-            token_ids=list(tokens[:total_tokens]),
-            cache_salt=cache_salt,
-            request_configs=request_configs,
-        )
+        """Submit a lookup and wait for its hit length before transferring data.
 
-        start_time = time.time()
-        num_prefetched_tokens = self.check_lookup_result(request_id)
-        while num_prefetched_tokens is None:
-            if time.time() - start_time > self.mq_timeout:
-                # Put end_session here because wait_for_lookup can also hit
-                # mq_timeout. Too much try/finally in retrieve().
-                self.end_session(request_id)
-                raise LMCacheSDKError(
-                    f"LOOKUP request timed out after {self.mq_timeout}s "
-                    f"for request_id={request_id}"
-                )
-            logger.info(
-                "Waiting for LOOKUP result for request_id=%s...",
+        Args:
+            request_id: Unique ID for the lookup and subsequent transfer.
+            tokens: Token sequence to look up.
+            cache_salt: Optional cache salt for the lookup.
+            request_configs: Optional LMCache request configs for the IPC key.
+            total_tokens: Optional upper bound on the prefix to look up.
+
+        Returns:
+            The prefetched prefix length in tokens. The caller owns the session.
+
+        Raises:
+            LMCacheSDKError: If the lookup times out. The SDK ends the session.
+        """
+        try:
+            self.maybe_submit_lookup_request(
                 request_id,
+                token_ids=list(tokens[:total_tokens]),
+                cache_salt=cache_salt,
+                request_configs=request_configs,
             )
-            time.sleep(0.01)
-            num_prefetched_tokens = self.check_lookup_result(request_id)
-
-        return num_prefetched_tokens
+            return self._await_lookup_result(request_id)
+        except LMCacheSDKError:
+            self.end_session(request_id)
+            raise
 
     def end_session(self, request_id: str, block_ids: list[int] | None = None) -> None:
         """End a session and clean up associated resources on the server.
@@ -628,11 +632,10 @@ class LMCacheSDKContext:
         Raises:
             LMCacheSDKError: If the LOOKUP does not complete within mq_timeout.
         """
-        start_time = time.time()
+        start_time = time.monotonic()
         result = self.check_lookup_result(request_id)
         while result is None:
-            if time.time() - start_time > self.mq_timeout:
-                self.end_session(request_id)
+            if time.monotonic() - start_time > self.mq_timeout:
                 raise LMCacheSDKError(
                     f"LOOKUP request timed out after {self.mq_timeout}s "
                     f"for request_id={request_id}"
@@ -653,16 +656,17 @@ class LMCacheSDKContext:
             The cached prefix length in tokens; 0 when nothing is cached.
 
         Raises:
-            LMCacheSDKError: If the LOOKUP does not complete within mq_timeout.
+            LMCacheSDKError: If submitting the lookup or waiting for its result
+                times out. RPC wait timeouts are preserved as the cause.
         """
         total_tokens = (len(tokens) // self.chunk_size) * self.chunk_size
         if total_tokens == 0:
             return 0
         request_id = f"lookup-{uuid.uuid4().hex}"
-        self.maybe_submit_lookup_request(
-            request_id, list(tokens[:total_tokens]), cache_salt
-        )
         try:
+            self.maybe_submit_lookup_request(
+                request_id, list(tokens[:total_tokens]), cache_salt
+            )
             return self._await_lookup_result(request_id)
         finally:
             self.end_session(request_id)
