@@ -47,14 +47,19 @@ def _store_connector(
     client: Mock | None = None,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
+    kv_groups: list[SGLangKVComponentGroup] | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
-    adapter.resolve_registered_groups.return_value = [
-        SGLangKVComponentGroup(
-            "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
-        )
-    ]
+    adapter.resolve_registered_groups.return_value = (
+        kv_groups
+        if kv_groups is not None
+        else [
+            SGLangKVComponentGroup(
+                "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
+            )
+        ]
+    )
     adapter.is_mla_enabled.return_value = False
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
@@ -1656,6 +1661,33 @@ class TestSGLangRecovery:
         )
 
 
+@pytest.mark.parametrize("tensor_count", [27, 72])
+def test_uniform_kv_dtype_matches_vllm_in_lookup_and_store_keys(
+    tensor_count: int,
+) -> None:
+    """Repeated BF16 tensors must use the same object identity tag as vLLM."""
+    group = SGLangKVComponentGroup(
+        "full",
+        tuple(torch.empty(32, 2, 3, dtype=torch.bfloat16) for _ in range(tensor_count)),
+        tokens_per_block=4,
+        slots_per_block=4,
+    )
+    client = Mock()
+    with _store_connector(client=client, kv_groups=[group]) as (connector, transfer, _):
+        connector.submit_lookup(
+            "lookup", list(range(8)), local_hit_tokens=0, cache_salt=""
+        )
+        _submit_store(connector, 8, request_id="store")
+
+    lookup_key = client.lookup.call_args.args[0]
+    store_key = transfer.submit_store.call_args.args[1]
+    for key in (lookup_key, store_key):
+        objects = ipc_key_to_object_keys(
+            key, [bytes(32)], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )
+        assert dict(objects[0][0].identity.tags) == {"kv_dtype": "bf16"}
+
+
 def _group(*dtypes: torch.dtype) -> SimpleNamespace:
     return SimpleNamespace(
         kv_tensors=[SimpleNamespace(dtype=dtype) for dtype in dtypes]
@@ -1699,10 +1731,11 @@ def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> No
         _groups_kv_dtype_tag,
     )
 
-    all_bf16 = [_group(*([torch.bfloat16] * 72))]
-    last_f16 = [_group(*([torch.bfloat16] * 71), torch.float16)]
+    prefix = [torch.float16, *([torch.bfloat16] * 70)]
+    last_bf16 = [_group(*prefix, torch.bfloat16)]
+    last_f16 = [_group(*prefix, torch.float16)]
 
-    signature = _groups_kv_dtype_tag(all_bf16)
+    signature = _groups_kv_dtype_tag(last_bf16)
     changed = _groups_kv_dtype_tag(last_f16)
 
     assert len(signature) <= 256
@@ -1710,7 +1743,7 @@ def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> No
     assert len(changed) <= 256
     assert changed.startswith("sha256:")
     assert signature != changed
-    assert signature == _groups_kv_dtype_tag(all_bf16)
+    assert signature == _groups_kv_dtype_tag(last_bf16)
 
 
 class TestSGLangModelRevision(unittest.TestCase):

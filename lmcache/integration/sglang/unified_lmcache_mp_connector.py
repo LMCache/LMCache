@@ -77,13 +77,17 @@ _DTYPE_TAG_DIGEST_PREFIX = "sha256:"
 def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
     """Return the per-group dtype signature for the identity tag.
 
-    Groups are separated by ``;`` and tensors by ``,`` in registration order.
-    A signature over ``_MAX_DTYPE_TAG_LEN`` becomes its SHA-256 digest.
+    A uniform cache uses the same single dtype code as vLLM. For mixed
+    dtypes, groups are separated by ``;`` and tensors by ``,`` in registration
+    order. A signature over ``_MAX_DTYPE_TAG_LEN`` becomes its SHA-256 digest.
     """
     group_codes: list[list[str]] = [
         [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
         for group in groups
     ]
+    distinct_codes = {code for codes in group_codes for code in codes}
+    if len(distinct_codes) == 1:
+        return distinct_codes.pop()
     readable = ";".join(",".join(codes) for codes in group_codes)
     if len(readable) <= _MAX_DTYPE_TAG_LEN:
         return readable
