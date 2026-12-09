@@ -216,7 +216,7 @@ def test_a_retrieve_is_answered_when_its_last_context_reports(
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     response = harness.retrieve()
-    assert not response.done()
+    assert not response.query()
     assert not set(_COMPLETION) & set(harness.order)
     late[0](succeeded)
     assert response.result() == (b"completion-handle", succeeded)
@@ -247,7 +247,7 @@ def test_closing_an_entry_fails_its_pending_retrieve_first(harness) -> None:
     harness.state.flush = late.append
     harness.handed_off.append(_step())
     response = harness.retrieve()
-    assert not response.done()
+    assert not response.query()
     harness.entry.close()
     assert response.result() == (b"completion-handle", False)
     assert harness.order[-4:] == [*_COMPLETION, "close"]

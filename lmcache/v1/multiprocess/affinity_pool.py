@@ -25,6 +25,7 @@ import threading
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.multiprocess.deferred import Deferred
+from lmcache.v1.transport.futures import MessagingFuture
 
 logger = init_logger(__name__)
 
@@ -34,13 +35,12 @@ T = TypeVar("T")
 _SHUTDOWN = object()
 
 
-def _complete_from(target: "Future[T]", source: Deferred[T]) -> None:
+def _complete_from(target: "Future[T]", source: MessagingFuture[T]) -> None:
     """Give target the result or exception source was answered with."""
-    exc = source.exception()
-    if exc is not None:
-        target.set_exception(exc)
-    else:
+    try:
         target.set_result(source.result())
+    except Exception as exc:
+        target.set_exception(exc)
 
 
 @dataclass
@@ -67,7 +67,7 @@ class _Resume:
     """Queued when a held key's Deferred completes."""
 
     key: int
-    deferred: Deferred[Any]
+    deferred: MessagingFuture[Any]
 
 
 class AffinityThreadPool:
@@ -133,13 +133,13 @@ class AffinityThreadPool:
                 return
             if not isinstance(result, Deferred):
                 task.future.set_result(result)
-            elif result.done():
+            elif result.query():
                 _complete_from(task.future, result)
             else:
                 held[task.key] = _HeldKey(task.future)
                 key = task.key
 
-                def resume(done: Deferred[Any]) -> None:
+                def resume(done: MessagingFuture[Any]) -> None:
                     q.put(_Resume(key, done))
 
                 result.add_done_callback(resume)

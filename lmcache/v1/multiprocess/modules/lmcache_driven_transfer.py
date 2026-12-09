@@ -375,7 +375,7 @@ class ContextEntry:
             self._pending_retrieves = [
                 pending
                 for pending in self._pending_retrieves
-                if not pending.response.done()
+                if not pending.response.query()
             ]
             self._pending_retrieves.append(completion)
 

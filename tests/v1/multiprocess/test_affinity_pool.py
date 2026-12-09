@@ -339,7 +339,7 @@ def test_deferreds_answered_from_other_threads_keep_a_key_in_order():
     to_answer: queue.Queue[tuple[Deferred[int], int]] = queue.Queue()
 
     def task(index: int) -> Deferred[int]:
-        assert all(previous.done() for previous in deferreds)
+        assert all(previous.query() for previous in deferreds)
         deferred: Deferred[int] = Deferred()
         deferreds.append(deferred)
         to_answer.put((deferred, index))
