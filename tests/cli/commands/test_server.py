@@ -29,9 +29,9 @@ _FailingImport = Callable[[str, ImportError], AbstractContextManager[None]]
 def _cannot_import_binding() -> ImportError:
     return ImportError(
         "cannot import name 'p2p_service_pb2' from "
-        "'lmcache.v1.transport.grpc._proto_gen.peer'",
-        name="lmcache.v1.transport.grpc._proto_gen.peer",
-        path="lmcache/v1/transport/grpc/_proto_gen/peer/__init__.py",
+        "'lmcache.v1.transport.grpc._proto_gen.cache_server.p2p'",
+        name="lmcache.v1.transport.grpc._proto_gen.cache_server.p2p",
+        path="lmcache/v1/transport/grpc/_proto_gen/cache_server/p2p/__init__.py",
     )
 
 
@@ -410,12 +410,12 @@ class TestServerCommandExecute:
             "from lmcache.cli.commands import base\n"
             f"base.__file__ = {base.__file__!r}\n"
             "import lmcache.v1.transport.grpc._proto_gen as transport\n"
-            "import lmcache.v1.transport.grpc._proto_gen.peer as peer\n"
-            "import lmcache.v1.transport.grpc._proto_gen.worker as worker\n"
+            "from lmcache.v1.transport.grpc._proto_gen.cache_server "
+            "import client, p2p\n"
             "import lmcache.v1.memory_orchestrator._proto_gen as orchestrator\n"
             f"transport.__path__ = [{str(empty)!r}]\n"
-            f"peer.__path__ = [{str(empty)!r}]\n"
-            f"worker.__path__ = [{str(empty)!r}]\n"
+            f"p2p.__path__ = [{str(empty)!r}]\n"
+            f"client.__path__ = [{str(empty)!r}]\n"
             f"orchestrator.__path__ = [{str(empty)!r}]\n"
             "from lmcache.cli.main import main\n"
             "main(['server'])\n"

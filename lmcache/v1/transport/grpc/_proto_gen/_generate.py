@@ -62,7 +62,7 @@ def _patch_generated_file(path: Path, module_packages: dict[str, str]) -> None:
     Args:
         path: A generated Python module or type stub.
         module_packages: Protobuf module names relative to a ``protos``
-            directory, such as ``worker.lookup_service_pb2``, mapped to the
+            directory, such as ``cache_server.client.lookup_service_pb2``, mapped to the
             Python package that holds them.
     """
 
