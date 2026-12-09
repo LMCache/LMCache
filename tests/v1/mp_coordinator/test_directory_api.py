@@ -441,9 +441,9 @@ def test_list_keys_by_chunk_hash_gives_each_key_of_that_hash_with_its_placements
         assert data["total"] == 6
         held_at = {
             (
-                ObjectKey.WorldSizeFromKVRank(row["key"]["kv_rank"]),
+                row["world_size"],
                 row["key"]["object_group_id"],
-                row["key"]["kv_rank"] & 0xFF,
+                row["rank"],
                 row["key"]["cache_salt"],
             ): {(p["instance_id"], p["tier"]) for p in row["placements"]}
             for row in data["keys"]
@@ -505,12 +505,12 @@ def _stored_at_two_world_sizes() -> list[dict]:
 
 def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
     """A chunk's keys on every rank, object group and world size are one
-    row, listing each place any of them is held once per world size --
-    keys of one chunk may sit in different places, such as each node's
-    ranks; the same hash for another tenant is another chunk. A placement's
-    world size says which setup an instance can prefetch the chunk at, and
-    the row's hash and those world sizes name every copy in the chunk-hash
-    form, one request per world size."""
+    row, each key with its world size, rank and own placements -- keys of
+    one chunk may sit in different places, such as each node's ranks; the
+    same hash for another tenant is another chunk. A key's world size says
+    which setup the instances holding it can prefetch the chunk at, and the
+    row's hash and those world sizes name every copy in the chunk-hash form,
+    one request per world size."""
     with _client() as client:
         _post_events(client, _stored_at_two_world_sizes())
 
@@ -523,24 +523,11 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
         assert aa["model_name"] == MODEL
         assert aa["tags"] == {}
         assert aa["num_tokens"] == 2
-        places = {
-            (p["instance_id"], p["tier"], p["backend"], p["world_size"], p["shared"])
-            for p in aa["placements"]
-        }
-        assert len(aa["placements"]) == len(places) == 4
-        assert places == {
-            ("node-a", "l1", "dram", 1, False),
-            ("node-a", "l1", "dram", 2, False),
-            ("node-a", "l2", "fs", 1, False),
-            ("node-b", "l1", "dram", 2, False),
-        }
-        assert all(len(p) == 5 for p in aa["placements"])
+        assert "placements" not in aa
         held_at = {
-            (
-                ObjectKey.WorldSizeFromKVRank(k["key"]["kv_rank"]),
-                k["key"]["object_group_id"],
-                k["key"]["kv_rank"] & 0xFF,
-            ): {(p["instance_id"], p["tier"]) for p in k["placements"]}
+            (k["world_size"], k["key"]["object_group_id"], k["rank"]): {
+                (p["instance_id"], p["tier"]) for p in k["placements"]
+            }
             for k in aa["keys"]
         }
         assert len(aa["keys"]) == len(held_at) == 5
@@ -553,7 +540,7 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
         }
         copies = [
             result
-            for world_size in sorted({p["world_size"] for p in aa["placements"]})
+            for world_size in sorted({k["world_size"] for k in aa["keys"]})
             for result in client.post(
                 "/directory/lookup",
                 json={
@@ -576,10 +563,8 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
         assert l2["total"] == 1
         [row] = l2["chunks"]
         assert row["chunk_hash_hex"] == "aa"
-        assert [(p["backend"], p["world_size"]) for p in row["placements"]] == [
-            ("fs", 1)
-        ]
         [key] = row["keys"]
+        assert key["world_size"] == 1
         assert [p["backend"] for p in key["placements"]] == ["fs"]
 
         pages = [
@@ -590,7 +575,7 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
         assert [len(page["chunks"]) for page in pages] == [1, 1, 1]
         first = pages[0]["chunks"][0]
         assert (first["chunk_hash_hex"], first["cache_salt"]) == ("aa", "")
-        assert len(first["placements"]) == 4
+        assert len(first["keys"]) == 5
         assert client.get("/directory/chunks", params={"limit": 0}).status_code == 422
 
 
@@ -693,6 +678,11 @@ def test_lookup_by_chunk_hash_without_a_world_size_reports_each_stored_one():
         assert sorted(r["key"]["kv_rank"] for r in body["results"]) == sorted(
             key["kv_rank"] for key in stored
         )
+        assert sorted((r["world_size"], r["rank"]) for r in body["results"]) == [
+            (1, 0),
+            (2, 0),
+            (2, 1),
+        ]
 
 
 def test_lookup_and_listing_report_access_counts():

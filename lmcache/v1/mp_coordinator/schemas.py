@@ -23,6 +23,7 @@ from pydantic import (
     PlainSerializer,
     StringConstraints,
     WithJsonSchema,
+    computed_field,
     field_validator,
     model_validator,
 )
@@ -625,7 +626,36 @@ class CacheContentRequest(BaseModel):
         return self
 
 
-class DirectoryKeyPlacements(BaseModel):
+class DirectoryKeyRow(BaseModel):
+    """A directory reply's row for one key, with its parallel setup decoded.
+
+    ``world_size`` and ``rank`` are read from ``key.kv_rank`` so a caller
+    need not unpack it; ``key`` stays as stored, to send back in the keys
+    form.
+
+    Attributes:
+        key: The key.
+        placements: The key's placements; every one holds this key's bytes,
+            so all share its world size.
+    """
+
+    key: EncodedObjectKey
+    placements: list[Placement] = Field(default_factory=list)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def world_size(self) -> int:
+        """World size (TP x PP) of the setup that stored the key."""
+        return ObjectKey.WorldSizeFromKVRank(self.key.kv_rank)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def rank(self) -> int:
+        """Global rank, within ``world_size``, whose share the key holds."""
+        return ObjectKey.GlobalRankFromKVRank(self.key.kv_rank)
+
+
+class DirectoryKeyPlacements(DirectoryKeyRow):
     """Placements, token ids, and access count for one resolved key.
 
     Attributes:
@@ -637,8 +667,6 @@ class DirectoryKeyPlacements(BaseModel):
             creation.
     """
 
-    key: EncodedObjectKey
-    placements: list[Placement] = Field(default_factory=list)
     token_ids: list[int] = Field(default_factory=list)
     access_count: int = 0
 
@@ -658,7 +686,7 @@ class DirectoryLookupResponse(BaseModel):
     results: list[DirectoryKeyPlacements] = Field(default_factory=list)
 
 
-class DirectoryKeyInfo(BaseModel):
+class DirectoryKeyInfo(DirectoryKeyRow):
     """One listed directory key.
 
     Attributes:
@@ -669,8 +697,6 @@ class DirectoryKeyInfo(BaseModel):
             creation.
     """
 
-    key: EncodedObjectKey
-    placements: list[Placement] = Field(default_factory=list)
     num_tokens: int = 0
     access_count: int = 0
 
@@ -687,41 +713,6 @@ class DirectoryListResponse(BaseModel):
     keys: list[DirectoryKeyInfo] = Field(default_factory=list)
 
 
-class DirectoryChunkPlacement(BaseModel):
-    """A place holding some of a listed chunk's keys at one world size. A
-    chunk's keys may be spread over several places, such as each node
-    holding its own ranks' shares, so a place need not hold the whole chunk.
-
-    Attributes:
-        instance_id: The emitter that reported the placement.
-        tier: Tier the bytes live on (``l1`` or ``l2``).
-        backend: Backend within the tier.
-        world_size: World size of the keys held here: the setup the
-            instance stored them for, and so the ``world_size`` a prefetch
-            of the chunk on it uses.
-        shared: ``True`` when the backend is a fleet-shared pool.
-    """
-
-    instance_id: str
-    tier: Tier
-    backend: str
-    world_size: int
-    shared: bool = False
-
-
-class DirectoryChunkKey(BaseModel):
-    """One key of a listed chunk and where that key is held.
-
-    Attributes:
-        key: The key: one rank's share of one object group at one world
-            size.
-        placements: The key's placements that matched the listing filters.
-    """
-
-    key: EncodedObjectKey
-    placements: list[Placement] = Field(default_factory=list)
-
-
 class DirectoryChunkInfo(BaseModel):
     """One listed directory chunk.
 
@@ -731,11 +722,12 @@ class DirectoryChunkInfo(BaseModel):
         model_name: Model the chunk was stored for.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the chunk was stored.
-        placements: Each place any of its keys is held that matched the
-            listing filters, once per instance, tier, backend and world
-            size.
-        keys: The chunk's keys with a matching placement, each with its
-            own placements, to tell which key is held where.
+        keys: The chunk's keys with a matching placement -- one per rank,
+            object group and world size -- each with its world size, rank
+            and matching placements. A chunk's keys may be spread, such as
+            each node holding its own ranks' shares, so this tells which
+            key is held where; a key's world size is the one a prefetch of
+            the chunk on an instance holding it uses.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
             keys -- roughly how often the chunk was read in its busiest
@@ -750,8 +742,7 @@ class DirectoryChunkInfo(BaseModel):
     model_name: str
     cache_salt: str = ""
     tags: dict[str, str] = Field(default_factory=dict)
-    placements: list[DirectoryChunkPlacement] = Field(default_factory=list)
-    keys: list[DirectoryChunkKey] = Field(default_factory=list)
+    keys: list[DirectoryKeyRow] = Field(default_factory=list)
     num_tokens: int = 0
     access_count: int = 0
 

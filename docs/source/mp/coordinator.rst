@@ -1057,6 +1057,8 @@ List cached keys and their placements, one page at a time.
               "shared": false
             }
           ],
+          "world_size": 1,
+          "rank": 0,
           "num_tokens": 256,
           "access_count": 7
         }
@@ -1065,7 +1067,10 @@ List cached keys and their placements, one page at a time.
 
 ``total`` counts every key with at least one placement matching the filters;
 ``keys`` is the requested page of them, each with **only its matching
-placements**. ``num_tokens`` reports how many token ids the directory knows for
+placements**. ``world_size`` and ``rank`` (global rank) are decoded from the
+key's ``kv_rank``, so callers need not unpack it; every placement of a key holds
+that key's bytes and so shares its world size. ``key`` is left as stored, to
+send back in the ``keys`` form. ``num_tokens`` reports how many token ids the directory knows for
 the key's chunk (``0`` = unknown) -- fetch the actual tokens via
 ``POST /directory/lookup``, which exists precisely so listing pages stay
 small. ``access_count`` is the number of ``access`` events applied to the key
@@ -1113,22 +1118,6 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
           "model_name": "meta-llama/Llama-3.1-8B-Instruct",
           "cache_salt": "",
           "tags": {},
-          "placements": [
-            {
-              "instance_id": "server-1",
-              "tier": "l1",
-              "backend": "dram",
-              "world_size": 1,
-              "shared": false
-            },
-            {
-              "instance_id": "server-2",
-              "tier": "l1",
-              "backend": "dram",
-              "world_size": 2,
-              "shared": false
-            }
-          ],
           "keys": [
             {
               "key": {
@@ -1147,7 +1136,9 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
                   "size_bytes": 1048576,
                   "shared": false
                 }
-              ]
+              ],
+              "world_size": 1,
+              "rank": 0
             }
           ],
           "num_tokens": 256,
@@ -1158,16 +1149,15 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
 
 ``total`` counts every chunk with at least one placement matching the filters,
 and ``chunks`` is the requested page; a page holds whole chunks, so a chunk's
-keys are never split across pages. ``placements`` lists each place any of the
-chunk's keys is held, once per instance, tier, backend and world size, counting
-only **matching** placements. A placement's ``world_size`` is the setup that
-instance stored the keys for, so it is the ``world_size`` a prefetch of the
-chunk on that instance uses (or the one a prefetch without ``world_size``
-infers). A chunk's keys may be spread over several places -- with tensor
-parallelism across nodes, each node holds its own ranks' shares -- so a listed
-place need not hold the whole chunk. ``keys`` says which key is where: each of
-the chunk's keys with a matching placement (one per rank, object group and world
-size), with its own matching placements. ``num_tokens`` is as for
+keys are never split across pages. ``keys`` lists each of the chunk's keys with
+a matching placement (one per rank, object group and world size), each with
+``world_size``, ``rank`` and its **matching** placements, as
+``GET /directory/keys`` reports them. A chunk's keys may be spread over several
+places -- with tensor parallelism across nodes, each node holds its own ranks'
+shares -- so this says which key is where. A key's ``world_size`` is the setup
+the instances holding it stored it for, so it is the ``world_size`` a prefetch
+of the chunk on those instances uses (or the one a prefetch without
+``world_size`` infers). ``num_tokens`` is as for
 ``GET /directory/keys``. ``access_count`` is the highest count of any one of the
 chunk's keys, a rough measure of how often the chunk was read in its busiest
 setup. The keys are counted separately and can differ: other world sizes serve
@@ -1285,6 +1275,8 @@ world size the chunk is stored at):
             {"instance_id": "server-1", "incarnation": 1770000000, "tier": "l1",
              "backend": "dram", "size_bytes": 8388608, "shared": false}
           ],
+          "world_size": 1,
+          "rank": 0,
           "token_ids": [15496, 11, 995],
           "access_count": 7
         }
@@ -1295,7 +1287,8 @@ world size the chunk is stored at):
 the number of keys requested; chunk-hash form: the distinct hashes);
 ``results`` has one entry per resolved key, in request order (tokens and
 chunk-hash forms: ``chunks`` x the per-rank fan-out, in every object group the
-directory holds). ``placements``
+directory holds). ``world_size`` and ``rank`` are decoded from the key's
+``kv_rank``, as in ``GET /directory/keys``. ``placements``
 is empty for keys the directory does not know; ``token_ids`` is empty when the
 directory has no tokens for the key's chunk (never stored with token reporting
 on, or not yet re-reported after an event gap). ``access_count`` is the number
