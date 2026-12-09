@@ -16,9 +16,11 @@ import torch
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.utils import get_size_bytes as get_size_bytes
 from lmcache.v1.common.kv_format.types import KVLayoutName
 from lmcache.v1.common.logging import init_logger
+
+# Kept for LMCache_inprocess and LMCache-Ascend, which import it from this module.
+from lmcache.v1.common.utils import get_size_bytes as get_size_bytes
 
 if TYPE_CHECKING:
     # First Party
@@ -37,6 +39,8 @@ def vllm_layout_hints(vllm_config: "VllmConfig | None" = None) -> "LayoutHints":
     """Build layout_hints dict by querying vLLM at runtime."""
     hints: dict[str, str] = {}
     kv_layout = try_get_vllm_kv_cache_layout(vllm_config)
+    if kv_layout is None and torch_device_type == "cpu":
+        kv_layout = "HND"
     if kv_layout is not None:
         hints["kv_layout"] = kv_layout
     return hints  # type: ignore[return-value]
@@ -128,9 +132,14 @@ def extract_request_configs_from_sampling_params(
 ) -> dict[str, Any] | None:
     """Extract LMCache request configs from a vLLM sampling-params object.
 
-    Only ``lmcache.*`` entries from ``extra_args["kv_transfer_params"]`` are
-    forwarded. Other transfer params are transport-only metadata and must not
-    participate in LMCache key derivation.
+    Forward ``lmcache.*`` entries from ``extra_args["kv_transfer_params"]``,
+    excluding the connector-owned ``lmcache.hint.*`` namespace.
+
+    Args:
+        sampling_params: A vLLM sampling-params object.
+
+    Returns:
+        A new dict of request configs, or None if no entries qualify.
     """
     extra_args = getattr(sampling_params, "extra_args", None)
     if not isinstance(extra_args, Mapping):
@@ -142,7 +151,9 @@ def extract_request_configs_from_sampling_params(
     request_configs = {
         key: value
         for key, value in kv_transfer_params.items()
-        if isinstance(key, str) and key.startswith("lmcache.")
+        if isinstance(key, str)
+        and key.startswith("lmcache.")
+        and not key.startswith("lmcache.hint.")
     }
     return request_configs or None
 
@@ -381,7 +392,7 @@ def calculate_draft_layers(vllm_config: "VllmConfig") -> int:
                 logger.info("EAGLE detected %d extra layer(s)", num_draft_layers)
             except Exception:
                 logger.info(
-                    "EAGLE detected, but failed to get the number of extra layers"
+                    "EAGLE detected, but failed to get the number of extra layers, "
                     "falling back to 1"
                 )
                 num_draft_layers = 1

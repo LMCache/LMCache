@@ -122,6 +122,8 @@ Listing Options
      - Description
    * - ``--url``
      - Required MP HTTP server URL. A bare host/port is normalized to HTTP.
+   * - ``--api-key-file PATH``
+     - API key file for an authenticated server. See :ref:`cli-authentication`.
    * - ``--adapter``
      - L2 adapter type name; defaults to the primary adapter.
    * - ``--model-name``
@@ -142,9 +144,11 @@ Listing Exit Codes
 
 A successful page, including an empty one, exits 0. HTTP, connection, and
 JSON decoding errors exit 1 and are reported on stderr even with ``--quiet``.
-HTTP errors include the server's ``detail`` when available. If the adapter
-does not support listing, the message is ``HTTP 503 from <url>: <detail>``.
-Failed requests produce no report. Invalid arguments exit 2.
+HTTP 401 gives instructions for configuring the API key. Other HTTP errors
+include the server's ``detail`` when available. If the adapter does not
+support listing, the message is ``HTTP 503 from <url>: <detail>``.
+Failed requests produce no report. Invalid arguments or API key configuration
+exit 2.
 
 clear
 -----
@@ -205,6 +209,10 @@ Options
    * - ``--url``
      - Yes
      - URL of the LMCache MP HTTP server (e.g. ``http://localhost:8080``).
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--format``
      - No
      - Output format: ``terminal`` (default) or ``json``.
@@ -227,8 +235,10 @@ Exit Codes
    * - ``0``
      - Success.
    * - ``1``
-     - Error (connection failure, server error, bad arguments). The server's
+     - Error (connection failure or server error). The server's
        reason is reported on stderr when the error response carries one.
+   * - ``2``
+     - Invalid arguments or API key configuration.
 
 Common Patterns
 ---------------

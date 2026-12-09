@@ -7,7 +7,13 @@ import sys
 
 # First Party
 from lmcache.cli.commands.base import BaseCommand
-from lmcache.cli.http import CLIHTTPError, fetch_json, normalize_url
+from lmcache.cli.http import (
+    CLIHTTPError,
+    add_api_key_file_arg,
+    fetch_json,
+    lmcache_auth_headers,
+    normalize_url,
+)
 
 
 class ClearCommand(BaseCommand):
@@ -25,11 +31,17 @@ class ClearCommand(BaseCommand):
             required=True,
             help="Target MP HTTP endpoint (e.g. http://localhost:8080).",
         )
+        add_api_key_file_arg(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
         url = f"{normalize_url(args.url)}/cache/clear"
         try:
-            fetch_json(url, method="POST", data={"tier": "l1"})
+            fetch_json(
+                url,
+                headers=lmcache_auth_headers(args),
+                method="POST",
+                data={"tier": "l1"},
+            )
         except CLIHTTPError as exc:
             print(str(exc), file=sys.stderr)
             raise SystemExit(1) from exc

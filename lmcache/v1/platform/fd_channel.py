@@ -355,8 +355,8 @@ def fd_channel_path_for_url(server_url: str) -> str:
 
     Returns:
         :func:`fd_channel_path` of the URL's port, or ``""`` when the URL
-        names no port (``ipc://``, ``inproc://``, ``grpc+unix://``), for
-        which no channel path is defined.
+        names no port (such as ``grpc+unix://``), for which no channel path is
+        defined.
     """
     url = server_url.strip()
     if "://" not in url:

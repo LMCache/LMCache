@@ -127,7 +127,11 @@ def _rerotate_k_cache(
     num_tokens = k_flat.shape[0]
     k = k_flat.view(num_tokens, -1, head_size)
 
-    partial_factor = getattr(config, "partial_rotary_factor", 1.0)
+    rope_parameters = getattr(config, "rope_parameters", None) or {}
+    partial_factor = rope_parameters.get(
+        "partial_rotary_factor",
+        getattr(config, "partial_rotary_factor", 1.0),
+    )
     rotary_dim = int(head_size * partial_factor)
     if rotary_dim % 2 != 0:
         raise ValueError(f"rotary_dim must be even, got {rotary_dim}")

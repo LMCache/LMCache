@@ -9,7 +9,13 @@ import urllib.parse
 
 # First Party
 from lmcache.cli.commands.base import BaseCommand, positive_int
-from lmcache.cli.http import CLIHTTPError, fetch_json, normalize_url
+from lmcache.cli.http import (
+    CLIHTTPError,
+    add_api_key_file_arg,
+    fetch_json,
+    lmcache_auth_headers,
+    normalize_url,
+)
 
 # Object-key fields rendered as table columns, in display order. Every
 # column doubles as a JSON field, so the JSON rows carry the full wire key.
@@ -87,6 +93,7 @@ class ListCommand(BaseCommand):
             required=True,
             help="Target MP HTTP endpoint (e.g. http://localhost:8080).",
         )
+        add_api_key_file_arg(parser)
         parser.add_argument(
             "--adapter",
             help="L2 adapter type name (default: the server's primary adapter).",
@@ -110,7 +117,8 @@ class ListCommand(BaseCommand):
             args: Parsed listing and output options.
 
         Raises:
-            SystemExit: With exit code 1 if fetching the page fails.
+            SystemExit: With exit code 1 if fetching the page fails, or 2
+                if an API key is configured but cannot be loaded.
         """
         params: dict[str, str] = {"tier": "l2", "page_size": str(args.page_size)}
         for name in ("adapter", "model_name", "page_token"):
@@ -121,7 +129,11 @@ class ListCommand(BaseCommand):
             f"{normalize_url(args.url)}/cache/objects?{urllib.parse.urlencode(params)}"
         )
         try:
-            result = fetch_json(url, report_503_as_unhealthy=False)
+            result = fetch_json(
+                url,
+                headers=lmcache_auth_headers(args),
+                report_503_as_unhealthy=False,
+            )
             metrics = self.create_metrics("L2 Cache Objects", args)
             metrics.add("adapter", "Adapter", result.get("adapter"))
             metrics.add("shared", "Shared", result.get("shared"))
