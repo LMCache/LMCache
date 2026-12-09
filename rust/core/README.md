@@ -10,7 +10,7 @@ the LMCache Python test dependencies installed:
 ```sh
 (
     set -e
-    cargo build --locked --manifest-path rust/core/Cargo.toml
+    cargo build --locked --manifest-path rust/core/Cargo.toml --target-dir rust/core/target
     case "$(uname -s)" in
         Darwin) library=liblmcache_rust_core.dylib ;;
         Linux) library=liblmcache_rust_core.so ;;
