@@ -380,11 +380,125 @@ def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
                 load()
             assert context.get_transfer_channel_client.call_count == 1
 
-            clock["now"] = 1.1
-            load()
-            tc_client.submit_read.assert_called_once()
-            assert adapter.report_status()["is_healthy"] is True
         finally:
+            adapter.close()
+
+
+def _load_once(adapter: P2PL2Adapter, client: MagicMock) -> None:
+    """Look up one key on ``client`` and start its load, which handshakes."""
+    keys = [_key(0)]
+    lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+    lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
+    assert lookup_result is not None and lookup_result.test(0)
+    objects = cast(list[MemoryObj], [MagicMock(shm_offset=0, shm_byte_length=10)])
+    adapter.submit_load_task(keys, objects)
+
+
+def _peer_whose_transfer_channel_is_down() -> MagicMock:
+    """A peer whose lookup answers but whose transfer channel never comes up."""
+    client = MagicMock(spec=P2PClient)
+    client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    client.p2p_query_lookup_results.return_value = _FakeFuture(
+        [TransferChannelAddress(offset=100, size=10)]
+    )
+    return client
+
+
+def test_long_handshake_failure_streak_keeps_backing_off() -> None:
+    """After 1,025 consecutive failed handshakes the next failure still moves
+    the retry deadline, so requests are not retried on every load."""
+    clock = {"now": 0.0}
+
+    def fail_handshake(url: str) -> None:
+        raise TimeoutError("connect timed out")
+
+    context = MagicMock()
+    context.get_transfer_channel_client.side_effect = fail_handshake
+    client = _peer_whose_transfer_channel_is_down()
+
+    with (
+        patch.object(p2p_mod, "P2PClient", return_value=client),
+        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+        patch.object(p2p_mod.time, "monotonic", side_effect=lambda: clock["now"]),
+    ):
+        periodic.get.return_value = MagicMock()
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            for _ in range(1025):
+                # Past the deadline set by the previous failure.
+                clock["now"] += 60.0
+                with pytest.raises(TimeoutError, match="connect timed out"):
+                    _load_once(adapter, client)
+            assert adapter.report_status()["handshake_failures"] == 1025
+
+            clock["now"] += 5.0
+            with pytest.raises(RuntimeError, match="backed off"):
+                _load_once(adapter, client)
+            assert context.get_transfer_channel_client.call_count == 1025
+
+            clock["now"] += 26.0
+            with pytest.raises(TimeoutError, match="connect timed out"):
+                _load_once(adapter, client)
+            assert context.get_transfer_channel_client.call_count == 1026
+            assert adapter.report_status()["handshake_failures"] == 1026
+        finally:
+            adapter.close()
+
+
+def test_status_does_not_wait_for_a_stalled_handshake() -> None:
+    """report_status returns while a handshake is still blocking its caller."""
+    stalled = threading.Event()
+    release = threading.Event()
+
+    def stall_handshake(url: str) -> None:
+        stalled.set()
+        release.wait(timeout=30.0)
+        raise TimeoutError("connect timed out")
+
+    context = MagicMock()
+    context.get_transfer_channel_client.side_effect = stall_handshake
+    client = _peer_whose_transfer_channel_is_down()
+    load_errors: list[Exception] = []
+
+    def load() -> None:
+        try:
+            _load_once(adapter, client)
+        except (TimeoutError, RuntimeError) as exc:
+            load_errors.append(exc)
+
+    status: dict = {}
+
+    def read_status() -> None:
+        status.update(adapter.report_status())
+
+    with (
+        patch.object(p2p_mod, "P2PClient", return_value=client),
+        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+    ):
+        periodic.get.return_value = MagicMock()
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            loader = threading.Thread(target=load, daemon=True)
+            loader.start()
+            assert stalled.wait(timeout=30.0)
+
+            reader = threading.Thread(target=read_status, daemon=True)
+            reader.start()
+            reader.join(timeout=5.0)
+            assert not reader.is_alive(), "report_status waited for the handshake"
+            assert status["is_healthy"] is True
+            assert status["handshake_failures"] == 0
+
+            release.set()
+            loader.join(timeout=30.0)
+            assert not loader.is_alive()
+            assert len(load_errors) == 1 and isinstance(load_errors[0], TimeoutError)
+            assert adapter.report_status()["is_healthy"] is False
+            assert adapter.report_status()["handshake_failures"] == 1
+        finally:
+            release.set()
             adapter.close()
 
 

@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, cast
 import functools
 import itertools
+import math
 import threading
 import time
 
@@ -85,6 +86,25 @@ _PERIODIC_NOTIFIER_INTERVAL_MS = 5
 # that gets a hit on this peer stalls the single prefetch loop thread again.
 _HANDSHAKE_BACKOFF_INITIAL_S = 1.0
 _HANDSHAKE_BACKOFF_MAX_S = 30.0
+_HANDSHAKE_BACKOFF_MAX_EXPONENT = math.ceil(
+    math.log2(_HANDSHAKE_BACKOFF_MAX_S / _HANDSHAKE_BACKOFF_INITIAL_S)
+)
+
+
+def _handshake_backoff_s(failures: int) -> float:
+    """Return the delay before the handshake that follows ``failures`` misses.
+
+    The exponent is capped first: ``2 ** n`` overflows a float after 1,024
+    consecutive failures, which would skip the retry deadline entirely.
+
+    Args:
+        failures: Consecutive failed handshakes so far, at least 1.
+
+    Returns:
+        The delay in seconds, at most ``_HANDSHAKE_BACKOFF_MAX_S``.
+    """
+    exponent = min(failures - 1, _HANDSHAKE_BACKOFF_MAX_EXPONENT)
+    return min(_HANDSHAKE_BACKOFF_INITIAL_S * 2**exponent, _HANDSHAKE_BACKOFF_MAX_S)
 
 
 @dataclass
@@ -1081,11 +1101,14 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # store loop thread and the request client's receive thread.
         self._store_tasks: dict[L2TaskId, _StoreTask] = {}
         self._store_lock = threading.Lock()
+        # Held across the handshake, which blocks for the connect timeout.
         self._tc_lock = threading.Lock()
         self._tc_context: TransferChannelContext | None = None
         self._tc_client: TransferChannelClient | None = None
         # Consecutive handshake failures and the monotonic time before which
-        # the next handshake is skipped. Guarded by _tc_lock.
+        # the next handshake is skipped. Guarded by _tc_state_lock, which is
+        # never held across a handshake so report_status does not wait on it.
+        self._tc_state_lock = threading.Lock()
         self._tc_handshake_failures = 0
         self._tc_retry_at = 0.0
         super().__init__(config)
@@ -1317,7 +1340,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         Unhealthy from the first failed transfer-channel handshake until one
         succeeds. A peer that was never contacted counts as healthy.
         """
-        with self._tc_lock:
+        with self._tc_state_lock:
             handshake_failures = self._tc_handshake_failures
         with self._store_lock:
             in_flight_stores = len(self._store_tasks)
@@ -1586,11 +1609,14 @@ class P2PL2Adapter(PeerL2AdapterBase):
             client = self._tc_client
             if context is not None and client is not None:
                 return context, client
-            if self._tc_retry_at > time.monotonic():
+            with self._tc_state_lock:
+                failures = self._tc_handshake_failures
+                retry_at = self._tc_retry_at
+            if retry_at > time.monotonic():
                 raise RuntimeError(
                     f"P2P transfer channel handshake to "
                     f"{self._config.peer_transfer_channel_server_url} failed "
-                    f"{self._tc_handshake_failures} time(s); retry is backed off"
+                    f"{failures} time(s); retry is backed off"
                 )
             context = get_transfer_channel_context()
             try:
@@ -1598,15 +1624,15 @@ class P2PL2Adapter(PeerL2AdapterBase):
                     self._config.peer_transfer_channel_server_url
                 )
             except (RuntimeError, TimeoutError, OSError):
-                self._tc_handshake_failures += 1
-                self._tc_retry_at = time.monotonic() + min(
-                    _HANDSHAKE_BACKOFF_INITIAL_S
-                    * 2 ** (self._tc_handshake_failures - 1),
-                    _HANDSHAKE_BACKOFF_MAX_S,
-                )
+                with self._tc_state_lock:
+                    self._tc_handshake_failures += 1
+                    self._tc_retry_at = time.monotonic() + _handshake_backoff_s(
+                        self._tc_handshake_failures
+                    )
                 raise
-            self._tc_handshake_failures = 0
-            self._tc_retry_at = 0.0
+            with self._tc_state_lock:
+                self._tc_handshake_failures = 0
+                self._tc_retry_at = 0.0
             self._tc_context = context
             self._tc_client = client
             return context, client
