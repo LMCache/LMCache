@@ -735,7 +735,9 @@ class TestKernelAndObjectGroups:
             tensors,
             engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=64)],
         )
-        assert manager.get_subchunk_sw_size_tokens(0) == 256
+        # The window size stays the token count.
+        assert manager.get_subchunk_sw_size_tokens(0) == 64
+        assert manager.get_subchunk_sw_transfer_tokens(0) == 256
         assert manager.get_slots_per_chunk_in_sw(0) == 256
         # The hit window stays one chunk.
         assert manager.get_kernel_group_window_chunks(0) == 1
@@ -750,10 +752,24 @@ class TestKernelAndObjectGroups:
                 EngineGroupInfo(0, (0,), tokens_per_block=64, sw_size_tokens=100)
             ],
         )
-        assert manager.get_subchunk_sw_size_tokens(0) == 128
+        assert manager.get_subchunk_sw_size_tokens(0) == 100
+        assert manager.get_subchunk_sw_transfer_tokens(0) == 128
         assert manager.get_slots_per_chunk_in_sw(0) == 64
         assert manager.calculate_num_blocks(0, 128) == 2
         assert manager.get_kernel_group_window_chunks(0) == 1
+
+    def test_block_aligned_window_transfers_the_window(self):
+        # Every window that registered before the rounding is block-aligned,
+        # so the transferred tokens equal the window size (e.g. a 4-token
+        # window over 4-token blocks).
+        tensors = [torch.randn(2, 32, 4, 8, 64, dtype=torch.float16)]
+        manager = _build_manager(
+            tensors,
+            engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=4)],
+        )
+        assert manager.get_subchunk_sw_size_tokens(0) == 4
+        assert manager.get_subchunk_sw_transfer_tokens(0) == 4
+        assert manager.get_slots_per_chunk_in_sw(0) == 4
 
     def test_subchunk_sw_size_tokens(self):
         # lmcache chunk size is 256 (default), 32-slot blocks. Sub-chunk

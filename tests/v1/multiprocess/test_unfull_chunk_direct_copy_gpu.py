@@ -156,7 +156,7 @@ def _written_mask(
     for position, kernel_group_id in enumerate(kernel_group_ids):
         shape, dtype = layout.shapes[position], layout.dtypes[position]
         blocks = ctx.calculate_num_blocks(
-            min(_CHUNK, manager.get_subchunk_sw_size_tokens(kernel_group_id)),
+            min(_CHUNK, manager.get_subchunk_sw_transfer_tokens(kernel_group_id)),
             kernel_group_id,
         )
         region = torch.zeros(shape.numel() * dtype.itemsize, dtype=torch.bool)

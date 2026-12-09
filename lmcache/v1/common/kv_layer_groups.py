@@ -563,7 +563,7 @@ class KVLayerGroupsManager:
             kernel_group_idx: 0-based kernel group index.
         """
         group = self._kernel_groups[kernel_group_idx]
-        sw_size = self.get_subchunk_sw_size_tokens(kernel_group_idx)
+        sw_size = self.get_subchunk_sw_transfer_tokens(kernel_group_idx)
         return group.calculate_slots(sw_size)
 
     def enable_full_sw_kv(self) -> None:
@@ -596,7 +596,22 @@ class KVLayerGroupsManager:
             return self._lmcache_tokens_per_chunk
         if sw_size_tokens == -1 or sw_size_tokens >= self._lmcache_tokens_per_chunk:
             return self._lmcache_tokens_per_chunk
-        # Whole blocks; chunk ends are block-aligned.
+        return sw_size_tokens
+
+    def get_subchunk_sw_transfer_tokens(self, kernel_group_idx: int) -> int:
+        """Return the tokens of each chunk that a kernel group transfers.
+
+        Transfers move whole blocks, so this is
+        :meth:`get_subchunk_sw_size_tokens` rounded up to whole blocks. Both
+        are equal when the window is a multiple of ``tokens_per_block``.
+
+        Args:
+            kernel_group_idx: 0-based kernel group index.
+
+        Returns:
+            The transferred tokens per chunk, at most the chunk size.
+        """
+        sw_size_tokens = self.get_subchunk_sw_size_tokens(kernel_group_idx)
         tokens_per_block = self._kernel_groups[kernel_group_idx].tokens_per_block
         if tokens_per_block > 0:
             sw_size_tokens = -(-sw_size_tokens // tokens_per_block) * tokens_per_block
@@ -743,7 +758,7 @@ class KVLayerGroupsManager:
         tokens block detected from the serving engine.
 
         Sub-chunk sliding windows are rounded up to whole blocks by
-        :meth:`get_subchunk_sw_size_tokens`.
+        :meth:`get_subchunk_sw_transfer_tokens`.
 
         Raises:
             ValueError: If one of the following conditions is met:

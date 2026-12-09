@@ -1036,7 +1036,7 @@ class EngineDrivenTransferContext(TransferContext):
                 # Sliding-window groups store only the trailing window of each
                 # chunk; for full attention the window is the whole chunk and
                 # everything below collapses to full-coverage behaviour.
-                window_tokens = manager.get_subchunk_sw_size_tokens(gid)
+                window_tokens = manager.get_subchunk_sw_transfer_tokens(gid)
                 window_slots = kernel_group.calculate_slots(window_tokens)
                 # Trailing chunks this group needs for a hit; the server sizes
                 # lookup/prefetch and the retrieve by it (-1 = full prefix).

@@ -1548,7 +1548,9 @@ class _StubCacheContext:
                 )
                 for _ in windows
             ],
-            get_subchunk_sw_size_tokens=lambda group: min(CHUNK_SIZE, windows[group]),
+            get_subchunk_sw_transfer_tokens=lambda group: min(
+                CHUNK_SIZE, windows[group]
+            ),
         )
 
     def calculate_num_blocks(self, num_tokens: int, kernel_group_idx: int) -> int:
