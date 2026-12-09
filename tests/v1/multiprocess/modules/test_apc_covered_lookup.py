@@ -23,6 +23,7 @@ import threading
 import pytest
 
 # First Party
+from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
@@ -121,6 +122,33 @@ def test_touch_cached_keys_hits_both_tiers():
     l1.touch_keys.assert_called_once_with(keys)
     l2_a.submit_touch.assert_called_once_with(keys)
     l2_b.submit_touch.assert_called_once_with(keys)
+
+
+def test_held_keys_merges_l1_and_the_adapters_that_can_tell():
+    """A key is held when L1 keeps it or an L2 adapter reports it.
+
+    An adapter that cannot tell (``None``) adds nothing.
+    """
+    # First Party
+    from lmcache.v1.distributed.storage_manager import StorageManager
+
+    keys = [
+        ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0)
+        for i in range(4)
+    ]
+    sm = StorageManager.__new__(StorageManager)
+    l1 = MagicMock()
+    l1.holds_key.side_effect = lambda key: key == keys[0]
+    l2_reporting, l2_silent = MagicMock(), MagicMock()
+    l2_reporting.held_keys.return_value = [False, True, False, False]
+    l2_silent.held_keys.return_value = None
+    sm._adapters_lock = threading.Lock()
+    sm._l1_managers_by_id = {0: l1}
+    sm._l2_adapters = {0: l2_reporting, 1: l2_silent}
+    sm._adapter_descriptors = {0: MagicMock(), 1: MagicMock()}
+    sm._closing_adapters = set()
+
+    assert sm.held_keys(keys) == [True, True, False, False]
 
 
 def test_submit_sends_key_start_and_reports_whether_it_sent(
@@ -297,6 +325,7 @@ def _lookup_ctx(n_chunks: int) -> MagicMock:
         DEFAULT_SHARD_REPLICATION_DESC
     )
     ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
+    ctx.storage_manager.held_keys.return_value = [True] * n_chunks
     return ctx
 
 
@@ -339,6 +368,79 @@ def test_server_honors_the_lookup_key_start():
     plain_ctx = _lookup_ctx(4)
     LookupModule(plain_ctx).lookup(_make_key(4), 1)
     plain_ctx.storage_manager.touch_cached_keys.assert_not_called()
+
+
+def test_covered_lookup_reports_the_first_chunk_no_tier_holds():
+    """The reply names where the engine's store has to start.
+
+    Chunk 1 of the three covered chunks is held nowhere, so the store starts
+    there although chunk 2 is held.
+    """
+    # First Party
+    from lmcache.v1.multiprocess.modules.lookup import LookupModule
+
+    ctx = _lookup_ctx(4)
+    ctx.storage_manager.held_keys.return_value = [True, False, True]
+
+    assert LookupModule(ctx).lookup(_make_key(4, start_chunks=3), 1) == CHUNK_SIZE
+    (asked,), _ = ctx.storage_manager.held_keys.call_args
+    assert [key.chunk_hash for key in asked] == [bytes([i]) * 4 for i in range(3)]
+
+
+def test_covered_lookup_reports_nothing_when_every_chunk_is_held():
+    # First Party
+    from lmcache.v1.multiprocess.modules.lookup import LookupModule
+
+    ctx = _lookup_ctx(4)
+    ctx.storage_manager.held_keys.return_value = [True, True]
+    assert LookupModule(ctx).lookup(_make_key(4, start_chunks=2), 1) is None
+
+
+def test_all_covered_lookup_reports_the_first_chunk_no_tier_holds():
+    # First Party
+    from lmcache.v1.multiprocess.modules.lookup import LookupModule
+
+    ctx = _lookup_ctx(4)
+    ctx.storage_manager.held_keys.return_value = [True, True, False, True]
+    assert LookupModule(ctx).lookup(_make_key(4, start_chunks=4), 1) == 2 * CHUNK_SIZE
+    ctx.storage_manager.submit_prefetch_task.assert_not_called()
+
+
+def test_lookup_from_token_zero_asks_for_no_held_keys():
+    # First Party
+    from lmcache.v1.multiprocess.modules.lookup import LookupModule
+
+    ctx = _lookup_ctx(4)
+    assert LookupModule(ctx).lookup(_make_key(4), 1) is None
+    ctx.storage_manager.held_keys.assert_not_called()
+
+
+def test_covered_lookup_judges_only_full_attention_groups():
+    """A sliding-window group keeps only its trailing chunks, so its older
+    chunks are no hole; the full-attention group alone decides."""
+    # First Party
+    from lmcache.v1.multiprocess.modules.lookup import LookupModule
+
+    ctx = _lookup_ctx(4)
+    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+        num_chunks_in_sw=[1, -1]
+    )
+    ctx.layout_desc_registry.find_group_layout_descs.return_value = {
+        0: MagicMock(),
+        1: MagicMock(),
+    }
+    ctx.storage_manager.held_keys.return_value = [True, False]
+
+    assert LookupModule(ctx).lookup(_make_key(4, start_chunks=2), 1) == CHUNK_SIZE
+    (asked,), _ = ctx.storage_manager.held_keys.call_args
+    assert [key.object_group_id for key in asked] == [1, 1]
+
+    windowed = _lookup_ctx(4)
+    windowed.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+        num_chunks_in_sw=[1]
+    )
+    assert LookupModule(windowed).lookup(_make_key(4, start_chunks=2), 1) is None
+    windowed.storage_manager.held_keys.assert_not_called()
 
 
 def test_end_session_refreshes_both_tiers():

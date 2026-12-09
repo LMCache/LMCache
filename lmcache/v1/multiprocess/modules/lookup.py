@@ -17,6 +17,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
+    ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
@@ -350,7 +351,7 @@ class LookupModule(DiscoverableModule):
         self,
         key: IPCCacheServerKey,
         tp_size: int,
-    ) -> None:
+    ) -> int | None:
         """Submit a prefix lookup.
 
         Hashes the key, submits a prefetch task to the storage manager,
@@ -364,6 +365,12 @@ class LookupModule(DiscoverableModule):
         Args:
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
+
+        Returns:
+            The token at which the engine has to start its store of this
+            request when that is below ``key.start``: the start of the first
+            engine-covered chunk that no tier holds. None when every covered
+            chunk is held, or when the lookup covers nothing.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes while cache events
@@ -397,7 +404,7 @@ class LookupModule(DiscoverableModule):
                 token_hasher=self._ctx.default_token_hasher,
                 early_exit_reason="no_gpu_context",
             )
-            return
+            return None
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
             model_name, world_size
@@ -414,7 +421,7 @@ class LookupModule(DiscoverableModule):
                 token_hasher=token_hasher,
                 early_exit_reason="empty_chunk_hashes",
             )
-            return
+            return None
 
         # Chunk-aligned tokens submitted for lookup; the full-chunk prefetch
         # and the load policy work on these.
@@ -484,7 +491,7 @@ class LookupModule(DiscoverableModule):
                 token_hasher=token_hasher,
                 early_exit_reason="no_group_layout_descs",
             )
-            return
+            return None
 
         if not self._load_policy.should_load(
             KVLoadContext(
@@ -508,12 +515,13 @@ class LookupModule(DiscoverableModule):
                 engine_covered_chunks=start_chunk,
                 early_exit_reason="load_policy_recompute",
             )
-            return
+            return None
 
         # Keep the covered prefix's recency without locking or prefetching
         # it. After the load policy, so a declined lookup leaves no trace.
         # Chunk-major, so LRU eviction drops trailing chunks of every group
         # rather than a whole object group (see _chunk_major_object_keys).
+        store_start: int | None = None
         if start_chunk:
             self._ctx.storage_manager.touch_cached_keys(
                 _chunk_major_object_keys(
@@ -525,6 +533,13 @@ class LookupModule(DiscoverableModule):
                     ),
                     start_chunk,
                 )
+            )
+            store_start = self._first_unheld_covered_token(
+                key,
+                chunk_hashes[:start_chunk],
+                attn_desc,
+                shard_replication_desc,
+                chunk_size,
             )
 
         # Prefetch only [start, end); status offsets hits back to absolute.
@@ -543,7 +558,7 @@ class LookupModule(DiscoverableModule):
                 engine_covered_chunks=start_chunk,
                 probe_unfull_chunk=True,
             )
-            return
+            return store_start
 
         # The prefetch can commit chunks to L1 that this server's engine never
         # stored: copies loaded from a shared L2 or a P2P peer. Bind their
@@ -613,6 +628,7 @@ class LookupModule(DiscoverableModule):
                 unfull_chunk_lookup_key=key,
             )
         )
+        return store_start
 
     @request_handler(HandlerType.BLOCKING)
     def query_prefetch_status(
@@ -854,6 +870,59 @@ class LookupModule(DiscoverableModule):
     # -----------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------
+
+    def _first_unheld_covered_token(
+        self,
+        key: IPCCacheServerKey,
+        covered_hashes: list[bytes],
+        attn_desc: AttnWindowDesc,
+        shard_replication_desc: ShardReplicationDesc,
+        chunk_size: int,
+    ) -> int | None:
+        """Find where the engine's store of a covered prefix has to start.
+
+        The lookup neither locks nor loads the engine-covered chunks, so it
+        cannot tell from a hit whether the cache has them. An engine that
+        stored from the covered boundary would leave a covered chunk that no
+        tier holds missing for as long as it caches the prefix.
+
+        Only full-attention groups are judged. A sliding-window or
+        recurrent-state group keeps just its trailing chunks, so its older
+        chunks are absent by design.
+
+        Args:
+            key: The lookup key.
+            covered_hashes: Hashes of the engine-covered chunks, from chunk 0.
+            attn_desc: The model's attention window descriptor.
+            shard_replication_desc: The model's shard and replica layout.
+            chunk_size: Tokens per chunk.
+
+        Returns:
+            The start token of the first covered chunk with an object that
+            neither L1 nor an L2 adapter holds; None when all are held or the
+            model has no full-attention group.
+        """
+        full_attention_groups = [
+            group
+            for group, window in enumerate(attn_desc.num_chunks_in_sw)
+            if window < 0
+        ]
+        if not full_attention_groups:
+            return None
+        num_chunks = len(covered_hashes)
+        keys = _chunk_major_object_keys(
+            ipc_key_to_object_keys(
+                key, covered_hashes, full_attention_groups, shard_replication_desc
+            ),
+            num_chunks,
+        )
+        held = self._ctx.storage_manager.held_keys(keys)
+        keys_per_chunk = len(keys) // num_chunks
+        for chunk_index in range(num_chunks):
+            first = chunk_index * keys_per_chunk
+            if not all(held[first : first + keys_per_chunk]):
+                return chunk_index * chunk_size
+        return None
 
     def _all_object_keys(
         self,

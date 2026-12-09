@@ -25,7 +25,7 @@ def test_rpc_types_come_from_request_client_annotations() -> None:
     lookup = get_rpc_spec("lookup")
     assert len(lookup.payload_types) == 2
     assert lookup.payload_types[1] is int
-    assert lookup.response_type is type(None)
+    assert lookup.response_type == int | None
 
     query = get_rpc_spec("query_prefetch_status")
     assert query.payload_types == (str,)

@@ -1021,6 +1021,25 @@ class BaseL1Manager(L1ManagerInterface):
             not staged.write_lock.is_locked() for staged in list(per_tag.values())
         )
 
+    def holds_key(self, key: ObjectKey) -> bool:
+        """Check if L1 keeps a committed object for the key.
+
+        A temporary object does not count: L1 deletes it when its read
+        finishes and never offers it to L2. A staged write does not count
+        either, because it can still be aborted.
+
+        This method does NOT acquire the global L1Manager lock, so the
+        answer can be stale by the time the caller acts on it.
+
+        Args:
+            key: The object key to check.
+
+        Returns:
+            True if the key has a resident object that is not temporary.
+        """
+        entry = self._objects.get(key, None)
+        return entry is not None and not entry.is_temporary
+
     def get_memory_usage(self) -> tuple[int, int]:
         """Get the current memory usage of L1 cache.
 

@@ -18,8 +18,9 @@ from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
 
+_LookupFuture = MessagingFuture[int | None]
 _QueryPrefetchStatusFuture = MessagingFuture[int | None]
-_RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
+_RpcFuture = _LookupFuture | _QueryPrefetchStatusFuture
 
 
 class _Phase(enum.Enum):
@@ -136,7 +137,7 @@ class LookupState:
     def submit(self) -> None:
         """Send LOOKUP to every server."""
         deadline = time.monotonic() + self._timeout
-        sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
+        sent_lookups: list[tuple[str, _LookupFuture]] = []
         with self._lock:
             for url, server in self._servers.items():
                 future = server.client.lookup(self._key, self._tp_size)
@@ -176,7 +177,7 @@ class LookupState:
                 return url
         return None
 
-    def on_lookup_finished(self, url: str, future: MessagingFuture[None]) -> None:
+    def on_lookup_finished(self, url: str, future: _LookupFuture) -> None:
         """Handle a completed LOOKUP by querying that server's prefetch status.
 
         A failed LOOKUP is logged and still followed by a QUERY_PREFETCH_STATUS.
