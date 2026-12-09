@@ -223,6 +223,35 @@ def test_core_device_import_gate_resolves_declared_unbuilt_backend(
     assert f"{relative}:1: Core imports {target}. Use" in result.stdout
 
 
+def test_core_device_import_gate_rejects_unbuilt_device_packages(tmp_path: Path) -> None:
+    rules = yaml.safe_load((_REPO / _RULES).read_text(encoding="utf-8"))
+    devices = "lmcache.v1.platform.devices"
+    rules["core_device_native_modules"].append(f"{devices}.vendor.backend")
+    rules_path = tmp_path / _RULES
+    rules_path.parent.mkdir(parents=True)
+    rules_path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+
+    relative = "lmcache/v1/distributed/worker.py"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "from lmcache.v1.platform import devices\n"
+        "from lmcache.v1.platform.devices import vendor\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(_CHECKER), "--root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{relative}:1: Core imports {devices}. Use" in result.stdout
+    assert f"{relative}:2: Core imports {devices}.vendor. Use" in result.stdout
+
+
 def test_core_device_import_gate_ignores_dotted_shared_library(checkout: Path) -> None:
     sample = checkout / "lmcache/v1/platform/devices/sample"
     (sample / "backend.py").unlink()

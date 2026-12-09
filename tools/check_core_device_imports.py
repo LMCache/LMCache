@@ -34,6 +34,11 @@ def main(argv: list[str] | None = None) -> int:
     rules = load_rules(args.root / RULES)
     modules = collect_modules(args.root)
     known_modules = set(modules).union(rules.core_device_native_modules)
+    for native_module in rules.core_device_native_modules:
+        parent = native_module.rpartition(".")[0]
+        while parent == _DEVICE_PACKAGE or parent.startswith(_DEVICE_PACKAGE + "."):
+            known_modules.add(parent)
+            parent = parent.rpartition(".")[0]
     device_root = args.root.joinpath(*_DEVICE_PACKAGE.split("."))
     if device_root.is_dir():
         known_modules.add(_DEVICE_PACKAGE)
