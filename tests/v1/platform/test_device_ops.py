@@ -91,6 +91,11 @@ def test_base_class_declares_every_op_as_instance_method() -> None:
         )
 
 
+def test_preopen_ipc_mapping_defaults_to_storage_import() -> None:
+    """A backend without native preopen lets PyTorch import storage directly."""
+    assert DeviceOps().preopen_ipc_mapping(0, b"handle") is None
+
+
 def test_base_class_has_python_fallback_types() -> None:
     """DeviceOps exposes the shared/native types it owns."""
     assert DeviceOps.PageBufferShapeDesc is PageBufferShapeDesc
@@ -284,8 +289,13 @@ def test_cuda_device_ops_loads_cuda_ops(
     def calculate_cdf(*_args: object) -> str:
         return "cuda-native"
 
+    def block_kernel(*_args: object) -> None:
+        raise AssertionError("block kernel must not run in this test")
+
     native = ModuleType("lmcache.cuda_ops")
     native.calculate_cdf = calculate_cdf  # type: ignore[attr-defined]
+    # Required export of every supported build.
+    native.multi_layer_block_kv_transfer = block_kernel  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", native)
     monkeypatch.setattr(lmcache, "cuda_ops", native, raising=False)
 

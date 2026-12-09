@@ -160,7 +160,7 @@ mixed-device configurations by raising an error.
 
 | Context | What is transferred | Who performs copy work | Completion style |
 |---|---|---|---|
-| LMCacheDrivenTransferContext | Device handle/reference | Server pulls/pushes via IPC | Async MQ future |
+| LMCacheDrivenTransferContext | Device handle/reference | Server pulls/pushes via IPC | Async request future |
 | EngineDrivenTransferContext | Actual CPU chunk data | Worker gather/scatter + transport commit | Synchronous worker-side flow |
 | AsyncEngineDrivenTransferContext | Actual CPU chunk data | Worker gather/scatter (copy stream) + background commit | Async future (resolved in background thread) |
 
@@ -219,13 +219,20 @@ It also computes `shm_pool_info` once from `StorageManagerConfig`:
 - `lmcache/v1/client/transfer_context/base.py`: `EngineDrivenContext`, `gather_paged_kv_to_cpu`, `scatter_cpu_to_paged_kv`, `compute_kv_layout`
 - `lmcache/v1/client/transfer_context/inline.py`:
   `EngineDrivenContextInline` using the safe inline tensor codec
-- `lmcache/v1/client/transfer_context/tensor_wire.py`: versioned tensor
+- `lmcache/v1/common/transfer_context.py`: `EngineDrivenContextMetadata`
+  and `ShmSlotDescriptor`, shared by workers and the server
+- `lmcache/v1/transport/tensor_wire.py`: versioned tensor
   metadata and raw-byte encoding with strict layout validation
 - `lmcache/v1/client/transfer_context/shm.py`: `EngineDrivenContextShm`
 
+The server imports transfer metadata from `common` and tensor codecs from
+`transport`, without loading worker contexts. Consumers use these shared modules
+directly; the old client tensor-codec module and package-level metadata exports
+are removed.
+
 ## 3. Protocol & Data Flow
 
-### 3.1 MQ Request Types Used by Engine-Driven Path
+### 3.1 Request Types Used by Engine-Driven Path
 
 The engine-driven path uses five request types:
 
@@ -284,9 +291,8 @@ and payloads from the previous untyped protocol are rejected without a fallback.
 This wire change is intentionally fail closed, so workers and servers must upgrade
 together.
 
-A transfer larger than 128 MiB of tensor data is sent as pages, because gRPC
-cannot carry a message over 2 GiB and ZMQ's MessagePack framing cannot carry
-bytes over 4 GiB. `commit_store` and `prepare_retrieve` take `chunk_start` and
+A transfer larger than 128 MiB of tensor data is sent as pages to stay within
+transport message size limits. `commit_store` and `prepare_retrieve` take `chunk_start` and
 `chunk_count`, chunk positions within the key; `chunk_count = 0` means through
 the last chunk, so `0, 0` is the whole range and a transfer that fits in one
 page is a single request as before. The worker cuts the positions into

@@ -34,7 +34,7 @@ GRPC_SERVER_OPTIONS = (
     ("grpc.max_send_message_length", -1),
     ("grpc.max_receive_message_length", -1),
     # gRPC binds with SO_REUSEPORT by default, so a second server on the same
-    # port would start and split the clients instead of failing like ZMQ does.
+    # port would start and split the clients instead of failing.
     ("grpc.so_reuseport", 0),
 )
 

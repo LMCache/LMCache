@@ -39,7 +39,7 @@ Optional debugging overrides:
 | `TEST_SELECTOR` | unset | Pass a pytest `-k` selector to the selected suite |
 | `MUSA_CI_IMAGE` | pinned MUSA full-test image | Override the pre-provisioned TorchMUSA container image |
 | `MUSA_CI_PYTHON` | `python3` | Override the Python executable inside the MUSA image |
-| `MUSA_CI_ZMQ_PORT` | `6555` | Override the MP server ZMQ port |
+| `MUSA_CI_REQUEST_PORT` | `6555` | Override the MP server gRPC port |
 | `MUSA_CI_HTTP_PORT` | `7555` | Override the MP server HTTP port |
 
 ## GitHub trigger settings
