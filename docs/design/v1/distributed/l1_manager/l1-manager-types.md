@@ -155,7 +155,7 @@ there is no Device-DAX L1 or more than one). See
 
 ## Tests
 
-`tests/v1/distributed/test_l1_manager_factory.py` (medium per config,
+`tests/v1/distributed/l1_manager/test_l1_manager_factory.py` (medium per config,
 placement order, GDS + DAX rejected, overlapping DAX ranges rejected with the
 earlier managers closed), `test_l1_interface.py` (contract against
 `DramL1Manager`; the medium-specific names are absent from the interface),
