@@ -5,7 +5,7 @@
 from collections.abc import Sequence
 from types import SimpleNamespace, UnionType
 from typing import Union, cast, get_args, get_origin, get_type_hints
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 # Third Party
 import pytest
@@ -223,7 +223,8 @@ def test_unfull_chunk_accepts_align_mode_mamba_with_draft_tokens(
 
     (r_meta,), _ = metadata.add_request_metadata.call_args
     assert (r_meta.op.start, r_meta.op.end) == (2 * CHUNK, TAIL_BOUNDARY)
-    pool.touch.assert_called_once_with(["boundary-state-block"])
+    # Once for the request's boundary-state pin, once for the STORE's pin.
+    assert pool.touch.call_args_list == [call(["boundary-state-block"])] * 2
 
 
 def test_exact_tail_waits_for_the_whole_prompt():
