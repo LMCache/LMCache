@@ -133,7 +133,11 @@ def _query_vllm_layout_hints(vllm_config: "VllmConfig | None") -> "LayoutHints":
         return hints
     # The legacy query can report NHD as a default without an override.
     if kv_layout == "NHD" and os.environ.get("VLLM_KV_CACHE_LAYOUT") != "NHD":
-        return {"kv_layout": "NHD", "kv_layout_is_fallback": True}
+        hints = {"kv_layout": "NHD", "kv_layout_is_fallback": True}
+        if torch_device_type == "npu":
+            # Legacy vLLM-Ascend uses NHD for separate K/V planes.
+            hints["split_kv_layout"] = "NHD"
+        return hints
     return {"kv_layout": kv_layout}
 
 
