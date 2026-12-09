@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Interprocess event reuse on ROCm.
+"""Interprocess event reuse, for the devices that opt in.
 
-``hipIpcOpenEventHandle`` can block for seconds, and without reuse a consumer
-pays it on every transfer: producers create one interprocess event per
-transfer. Here a producer records its transfers on a small set of long-lived
-events, and a consumer keeps the events it imported from one peer, so each
-handle is opened once per registration.
+Opening an interprocess event handle can be slow (``hipIpcOpenEventHandle``
+can block for seconds on ROCm), and without reuse a consumer pays it on every
+transfer: producers create one interprocess event per transfer. Here a
+producer records its transfers on a small set of long-lived events, and a
+consumer keeps the events it imported from one peer, so each handle is opened
+once per registration.
+
+A device opts in by returning :class:`ReusingEventIPCBackend` from
+``DeviceSpec.event_ipc_backend``. The imports must stay valid when the
+producer records the event again, and a destroyed event's handle bytes must
+not come back for a live one.
 
 Producer side (:class:`ReusingEventIPCBackend`): ``create_event`` hands out an
 event whose last record has finished. The event leaves the pool there and

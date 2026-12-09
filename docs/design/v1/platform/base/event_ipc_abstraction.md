@@ -107,12 +107,13 @@ The concrete backend owns their types and ABI details.
 
 ```text
 lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
+lmcache/v1/platform/base/event_reuse.py   # opt-in event pool and per-peer imports
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
 lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
 lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
+lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm opt-in host event wait
 lmcache/v1/platform/devices/musa/event_ipc.py    # MUSA capability gate and adapter
 lmcache/v1/platform/devices/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
-lmcache/v1/platform/devices/rocm/event_reuse.py  # ROCm event pool and per-peer imports
 ```
 
 ### Default backend
@@ -136,6 +137,16 @@ backend before the multiprocess handle path can use them. This prevents an
 unsupported or misspelled device type from silently selecting the active
 accelerator's event implementation.
 
+### ROCm backend
+
+ROCm uses `ReusingEventIPCBackend` by default (see [Event reuse](#event-reuse))
+and the CUDA selection under isolated IPC. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
+set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
+waits for the event on the host instead of queueing a stream wait, and falls
+back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
+a kernel that holds a compute unit; from 7.14 on it is a command-processor
+barrier. See `../devices/rocm/host_event_wait.md`.
+
 ### MUSA backend
 
 `MusaEventIPCBackend` lives under `lmcache/v1/platform/devices/musa/`. It first checks
@@ -155,19 +166,20 @@ and backend do. If the opt-in MUSA event API is unavailable,
 server-side block transfer are separate capabilities and are not required to
 validate the standalone event backend.
 
-### Event reuse on ROCm
+### Event reuse
 
-`ReusingEventIPCBackend` (`lmcache/v1/platform/devices/rocm/event_reuse.py`)
-lets a consumer open each IPC handle once instead of once per transfer. Other
-devices keep one event per transfer.
+`ReusingEventIPCBackend` (`lmcache/v1/platform/base/event_reuse.py`) lets a
+consumer open each IPC handle once instead of once per transfer. A device opts
+in by returning it from `DeviceSpec.event_ipc_backend`. ROCm does, with and
+without the host event wait. Other devices keep one event per transfer.
 
 - Producer: `create_event` hands out a pooled event whose last record has
   finished. The event leaves the pool there and returns in `record_event`, so
   an event that was handed out and not recorded yet is never handed to a second
   transfer. An event that is never recorded does not return to the pool.
 - Consumer: `peer_event_ipc_backend(backend)` returns the backend one
-  registration of one peer uses. For ROCm it is a view that keeps the events
-  imported from that peer. The server asks for one per registered instance and
+  registration of one peer uses. For a reusing backend it is a view that keeps
+  the events imported from that peer. The server asks for one per registered instance and
   the engine for one per `register()`, so the imports of an unregistered or
   restarted peer are dropped with its registration and are never served to the
   next one. Backends without per-peer state are returned unchanged.

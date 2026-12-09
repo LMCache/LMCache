@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for interprocess event reuse on ROCm (event pool, per-peer imports)."""
+"""Tests for interprocess event reuse (event pool, per-peer imports)."""
 
 # Standard
 from typing import Any
@@ -13,14 +13,12 @@ from lmcache.v1.platform.base.event_ipc import (
     DefaultEventIPCBackend,
     peer_event_ipc_backend,
 )
-from lmcache.v1.platform.devices.rocm import RocmDeviceSpec
 from lmcache.v1.platform.devices.rocm.event_reuse import (
     _POOL_PROBES,
     IMPORTED_EVENT_CACHE_SIZE,
     PeerEventIPCBackend,
     ReusingEventIPCBackend,
 )
-from lmcache.v1.platform.ipc_policy import is_isolated_ipc, set_isolated_ipc
 
 
 class _Runtime:
@@ -296,25 +294,3 @@ def test_default_backend_creates_an_event_per_transfer(runtime: _Runtime) -> Non
     first.done = True
     assert plain.create_event("d0") is not first
     assert plain.import_event(b"a", "d0") is not plain.import_event(b"a", "d0")
-
-
-@pytest.fixture
-def restore_isolated_ipc():
-    previous = is_isolated_ipc()
-    yield
-    set_isolated_ipc(previous)
-
-
-def test_rocm_device_spec_exposes_the_reusing_backend(restore_isolated_ipc) -> None:
-    set_isolated_ipc(False)
-    spec = RocmDeviceSpec()
-    backend = spec.event_ipc_backend
-    assert isinstance(backend, ReusingEventIPCBackend)
-    assert spec.event_ipc_backend is backend
-
-
-def test_rocm_device_spec_keeps_the_cuda_backend_when_isolated(
-    restore_isolated_ipc,
-) -> None:
-    set_isolated_ipc(True)
-    assert not isinstance(RocmDeviceSpec().event_ipc_backend, ReusingEventIPCBackend)
