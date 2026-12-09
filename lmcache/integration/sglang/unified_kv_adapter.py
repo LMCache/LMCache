@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard
+from collections import defaultdict
 from typing import Any, Optional
 
 # Third Party
@@ -16,6 +17,55 @@ import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
+
+_STATE_DTYPE_ROLES = {
+    "conv": "mamba",
+    "temporal": "ssm",
+    "ple_short_conv": "ple.conv",
+    "ple_ngram": "ple.ngram",
+}
+
+
+def _attention_cache_dtypes(
+    pool: Any, tensors: tuple[torch.Tensor, ...], role: str
+) -> tuple[tuple[str, tuple[torch.dtype, ...]], ...]:
+    # Plain FP8 pools can expose raw byte views for indexing. Packed MLA and
+    # scaled MHA carry additional data and cannot use the plain FP8 tag.
+    pool_dtype = getattr(pool, "dtype", None)
+    plain_fp8 = (
+        pool_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)
+        and getattr(pool, "store_dtype", None) == torch.uint8
+        and not getattr(pool, "dsa_kv_cache_store_fp8", False)
+    )
+    if getattr(pool, "kv_buffer", None) is not None:
+        mla_dtypes = tuple(
+            pool_dtype if plain_fp8 and tensor.dtype == torch.uint8 else tensor.dtype
+            for tensor in tensors
+        )
+        return ((role, mla_dtypes),)
+
+    # vLLM describes K and V with one layer spec. SGLang allocates them
+    # separately, so count the dtype only once when the two agree.
+    scales = tensors[len(pool.k_buffer) + len(pool.v_buffer) :]
+    keys = tuple(
+        pool_dtype
+        if plain_fp8 and not scales and tensor.dtype == torch.uint8
+        else tensor.dtype
+        for tensor in pool.k_buffer
+    )
+    values = tuple(
+        pool_dtype
+        if plain_fp8 and not scales and tensor.dtype == torch.uint8
+        else tensor.dtype
+        for tensor in pool.v_buffer
+    )
+    if values == keys:
+        dtypes = [(role, keys)]
+    else:
+        dtypes = [(f"{role}.k", keys), (f"{role}.v", values)]
+    if scales:
+        dtypes.append((f"{role}.scale", tuple(tensor.dtype for tensor in scales)))
+    return tuple(dtypes)
 
 
 class SGLangUnifiedKVAdapter:
@@ -83,6 +133,9 @@ class SGLangUnifiedKVAdapter:
                 tensors, tensor_rows_per_block = self._resolve_pool_tensors(
                     component_pool
                 )
+                attention_dtypes = _attention_cache_dtypes(
+                    component_pool, tensors, "attention"
+                )
                 dsa_tensors, dsa_rows_per_block = self._resolve_dsa_indexer_tensors(
                     component_pool
                 )
@@ -105,6 +158,16 @@ class SGLangUnifiedKVAdapter:
                         slots_per_block=self.page_size,
                         tensor_rows_per_block=tensor_rows_per_block,
                         recurrent_state=False,
+                        cache_dtypes=(
+                            *attention_dtypes,
+                            (
+                                "indexer",
+                                tuple(
+                                    tensor.dtype
+                                    for tensor in (*dsa_tensors, *qsa_tensors)
+                                ),
+                            ),
+                        ),
                     )
                 )
             elif component_type is ComponentType.SWA:
@@ -126,22 +189,26 @@ class SGLangUnifiedKVAdapter:
                         slots_per_block=self.page_size,
                         tensor_rows_per_block=tensor_rows_per_block,
                         recurrent_state=False,
+                        cache_dtypes=_attention_cache_dtypes(
+                            component_pool, tensors, "swa"
+                        ),
                     )
                 )
             elif component_type is ComponentType.MAMBA:
                 mamba_pool = self.req_to_token_pool.mamba_pool
                 checkpoint_grid = self.mamba_component.mamba_checkpoint_grid
+                tensors, cache_dtypes = self._resolve_mamba_pool_tensors(mamba_pool)
                 groups.append(
                     SGLangKVComponentGroup(
                         name=component_type.name.lower(),
                         kv_tensors=tuple(
-                            tensor.view(tensor.shape[0], 1, -1)
-                            for tensor in self._resolve_mamba_pool_tensors(mamba_pool)
+                            tensor.view(tensor.shape[0], 1, -1) for tensor in tensors
                         ),
                         sliding_window_size=checkpoint_grid,
                         tokens_per_block=checkpoint_grid,
                         slots_per_block=1,
                         recurrent_state=True,
+                        cache_dtypes=cache_dtypes,
                     )
                 )
             else:
@@ -487,7 +554,11 @@ class SGLangUnifiedKVAdapter:
             )
         return tensors
 
-    def _resolve_dsv4_full_page_tensors(self, kv_pool) -> tuple[torch.Tensor, ...]:
+    def _resolve_dsv4_full_page_tensors(
+        self, kv_pool: Any
+    ) -> tuple[
+        tuple[torch.Tensor, ...], tuple[tuple[str, tuple[torch.dtype, ...]], ...]
+    ]:
         """Resolve DS V4-family sidecars that share FULL block IDs."""
         if getattr(kv_pool, "_unified_kv", False):
             raise NotImplementedError(
@@ -504,6 +575,7 @@ class SGLangUnifiedKVAdapter:
         full_block_count = full_size // self.page_size + 1
 
         tensors: list[torch.Tensor] = []
+        dtypes: dict[str, list[torch.dtype]] = defaultdict(list)
         # Preserve V4's existing wire order, then append V4.1 source pools.
         for ratio in (4, 128, 1, 2):
             compressed_pool = kv_pool.kv_pools.get(ratio)
@@ -516,6 +588,7 @@ class SGLangUnifiedKVAdapter:
                     )
                 for tensor in compressed_pool.kv_buffer:
                     if tensor.numel() > 0:
+                        dtypes["attention"].append(tensor.dtype)
                         tensors.append(
                             self._fold_dsv4_full_page_rows(
                                 f"C{ratio}",
@@ -538,6 +611,7 @@ class SGLangUnifiedKVAdapter:
             rows_per_full_block = slots_per_full_block // indexer_pool.page_size
             for tensor in indexer_pool.contiguous_page_row_buffers():
                 if tensor.numel() > 0:
+                    dtypes["indexer"].append(tensor.dtype)
                     tensors.append(
                         self._fold_dsv4_full_page_rows(
                             f"C{ratio} indexer",
@@ -552,7 +626,7 @@ class SGLangUnifiedKVAdapter:
             raise NotImplementedError(
                 "DeepSeek V4 pool has no locally owned compressed/indexer buffers"
             )
-        return resolved
+        return resolved, tuple((role, tuple(codes)) for role, codes in dtypes.items())
 
     def _fold_dsv4_full_page_rows(
         self,
@@ -644,7 +718,7 @@ class SGLangUnifiedKVAdapter:
                 f"LMCache DeepSeek V4 expects FULL/SWA tree components, got {names}"
             )
 
-        full_tensors = self._resolve_dsv4_full_page_tensors(kv_pool)
+        full_tensors, full_dtypes = self._resolve_dsv4_full_page_tensors(kv_pool)
         swa_tensors = self._resolve_dsv4_swa_page_tensors(kv_pool)
         return [
             SGLangKVComponentGroup(
@@ -654,6 +728,7 @@ class SGLangUnifiedKVAdapter:
                 tokens_per_block=self.page_size,
                 slots_per_block=self.page_size,
                 tensor_rows_per_block=(1,) * len(full_tensors),
+                cache_dtypes=full_dtypes,
             ),
             SGLangKVComponentGroup(
                 name="swa",
@@ -665,7 +740,11 @@ class SGLangUnifiedKVAdapter:
             ),
         ]
 
-    def _resolve_mamba_pool_tensors(self, mamba_pool) -> tuple[torch.Tensor, ...]:
+    def _resolve_mamba_pool_tensors(
+        self, mamba_pool: Any
+    ) -> tuple[
+        tuple[torch.Tensor, ...], tuple[tuple[str, tuple[torch.dtype, ...]], ...]
+    ]:
         """Expose Mamba state as zero-copy LMCache tensors."""
         unified_buffer = getattr(mamba_pool, "_unified_buffer", None)
         sub_pool_name = getattr(mamba_pool, "_sub_pool_name", None)
@@ -675,12 +754,22 @@ class SGLangUnifiedKVAdapter:
                     "LMCache requires the unified Mamba pool to start at its "
                     "backing buffer base"
                 )
-            entry_bytes = unified_buffer.mamba_spec(sub_pool_name).entry_bytes()
+            spec = unified_buffer.mamba_spec(sub_pool_name)
+            entry_bytes = spec.entry_bytes()
             num_slots = mamba_pool._max_size + 1
             raw = unified_buffer._raw[: num_slots * entry_bytes]
-            return (raw.view(num_slots, 1, entry_bytes),)
+            # The slot tensor is a byte view of typed recurrent state.
+            dtypes = [("mamba", (spec.conv_dtype,) * len(spec.conv_state_shapes))]
+            if all(spec.temporal_state_shape):
+                dtypes.append(("ssm", (spec.temporal_dtype,)))
+            dtypes.extend(
+                (_STATE_DTYPE_ROLES.get(part.name, f"mamba.{part.name}"), (part.dtype,))
+                for part in spec.extra_parts
+            )
+            return (raw.view(num_slots, 1, entry_bytes),), tuple(dtypes)
 
         tensors: list[torch.Tensor] = []
+        state_dtypes: dict[str, list[torch.dtype]] = defaultdict(list)
         for (
             field,
             layer_tensor,
@@ -696,4 +785,8 @@ class SGLangUnifiedKVAdapter:
                     f"Mamba layer {layer_id}"
                 )
             tensors.append(layer_tensor)
-        return tuple(tensors)
+            role = _STATE_DTYPE_ROLES.get(field, f"mamba.{field}")
+            state_dtypes[role].append(layer_tensor.dtype)
+        return tuple(tensors), tuple(
+            (role, tuple(dtypes)) for role, dtypes in state_dtypes.items()
+        )

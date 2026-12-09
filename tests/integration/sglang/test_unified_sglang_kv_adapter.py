@@ -256,12 +256,24 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
 
     def test_resolve_registered_groups_maps_unified_mamba_buffer(self) -> None:
         """Unified Mamba storage is exposed as a zero-copy slot tensor."""
-        full = torch.empty(8, 1, 4)
+        # First Party
+        from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+            _groups_kv_dtype_tag,
+        )
+
+        full = torch.empty(8, 1, 4, dtype=torch.bfloat16)
         raw = torch.arange(5 * 12, dtype=torch.uint8)
         unified_buffer = SimpleNamespace(
             _raw=raw,
             anchor_bytes=lambda name: 0,
-            mamba_spec=lambda name: SimpleNamespace(entry_bytes=lambda: 12),
+            mamba_spec=lambda name: SimpleNamespace(
+                entry_bytes=lambda: 12,
+                conv_state_shapes=((2,),),
+                conv_dtype=torch.bfloat16,
+                temporal_state_shape=(2,),
+                temporal_dtype=torch.float32,
+                extra_parts=(),
+            ),
         )
         mamba_pool = SimpleNamespace(
             _unified_buffer=unified_buffer,
@@ -279,6 +291,11 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
         mamba_tensor = groups[1].kv_tensors[0]
         self.assertEqual(tuple(mamba_tensor.shape), (5, 1, 12))
         self.assertEqual(mamba_tensor.data_ptr(), raw.data_ptr())
+
+        self.assertEqual(
+            _groups_kv_dtype_tag(groups),
+            "bf16|mamba:bf16|ssm:f32",
+        )
 
     def test_device_indices_by_group_translates_mamba_checkpoints(self) -> None:
         """Physical block IDs are generated in each component address space."""
@@ -453,6 +470,11 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
 
     def test_resolve_registered_groups_keeps_qsa_indexer_in_full_group(self) -> None:
         """QSA compressed-K indexers stay in FULL with compressed row geometry."""
+        # First Party
+        from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+            _groups_kv_dtype_tag,
+        )
+
         for indexer_dtype in (torch.bfloat16, torch.float8_e4m3fn):
             with self.subTest(indexer_dtype=indexer_dtype):
                 full_k = [
@@ -463,6 +485,7 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
                 ]
                 qsa_k = [torch.zeros((8, 1, 16), dtype=indexer_dtype) for _ in range(2)]
                 conv = torch.zeros((5, 4, 8), dtype=torch.bfloat16)
+                temporal = torch.zeros((5, 2, 4, 4), dtype=torch.float32)
                 kv_pool = SimpleNamespace(
                     full_kv_pool=SimpleNamespace(
                         k_buffer=full_k,
@@ -476,8 +499,9 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
                 mamba_pool = SimpleNamespace(
                     _unified_buffer=None,
                     _sub_pool_name=None,
-                    _iter_transfer_state_entries=lambda conv=conv: iter(
-                        [("conv", conv, 1, 0)]
+                    _iter_transfer_state_entries=lambda conv=conv,
+                    temporal=temporal: iter(
+                        [("conv", conv, 1, 0), ("temporal", temporal, 0, 0)]
                     ),
                 )
                 adapter = self._make_adapter(
@@ -498,6 +522,61 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
                 self.assertEqual(
                     groups[0].tensor_rows_per_block, (16, 16, 16, 16, 4, 4)
                 )
+
+                indexer = "bf16" if indexer_dtype == torch.bfloat16 else "f8e4m3"
+                self.assertEqual(
+                    _groups_kv_dtype_tag(groups),
+                    f"bf16|mamba:bf16|ssm:f32|indexer:{indexer}",
+                )
+
+    def test_tag_keeps_ple_state_separate_from_gdn(self) -> None:
+        # First Party
+        from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+            _groups_kv_dtype_tag,
+        )
+
+        entries = [
+            ("conv", torch.empty(8, 4, dtype=torch.bfloat16), 1, 0),
+            ("temporal", torch.empty(8, 4, dtype=torch.float32), 0, 0),
+            ("ple_short_conv", torch.empty(8, 2, dtype=torch.bfloat16), None, 0),
+            ("ple_ngram", torch.empty(8, 2, dtype=torch.int64), None, -1),
+        ]
+        adapter = self._make_adapter(
+            kv_pool=SimpleNamespace(
+                kv_buffer=[torch.empty(32, 1, 16, dtype=torch.bfloat16)]
+            ),
+            tree_components=(_ComponentType.FULL, _ComponentType.MAMBA),
+            mamba_pool=SimpleNamespace(
+                _iter_transfer_state_entries=lambda: iter(entries)
+            ),
+        )
+        self.assertEqual(
+            _groups_kv_dtype_tag(adapter.resolve_registered_groups()),
+            "bf16|mamba:bf16|ssm:f32|ple.conv:bf16|ple.ngram:int64",
+        )
+
+    def test_attention_tag_uses_fp8_dtype_for_plain_byte_views(self) -> None:
+        """SGLang uses uint8 backing for FP8 even when the KV is not packed."""
+        # First Party
+        from lmcache.integration.sglang.unified_lmcache_mp_connector import (
+            _groups_kv_dtype_tag,
+        )
+
+        kv = torch.empty(32, 2, 16, dtype=torch.uint8)
+        for dtype, expected in (
+            (torch.float8_e4m3fn, "f8e4m3"),
+            (torch.float8_e5m2, "f8e5m2"),
+        ):
+            with self.subTest(dtype=dtype):
+                pool = SimpleNamespace(
+                    k_buffer=[kv], v_buffer=[kv], dtype=dtype, store_dtype=torch.uint8
+                )
+                adapter = self._make_adapter(
+                    kv_pool=pool, tree_components=(_ComponentType.FULL,), page_size=16
+                )
+                groups = adapter.resolve_registered_groups()
+                self.assertEqual(groups[0].kv_tensors[0].dtype, torch.uint8)
+                self.assertEqual(_groups_kv_dtype_tag(groups), expected)
 
     def test_resolve_registered_groups_registers_mha_scale_buffers(self) -> None:
         """FP4, NVFP4, and MXFP8 scale buffers fold into zero-copy page-native uint8."""

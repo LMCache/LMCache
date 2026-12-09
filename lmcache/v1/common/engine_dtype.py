@@ -6,7 +6,10 @@ the dtype it actually writes through the request tags.
 """
 
 # Standard
+from collections.abc import Mapping, Sequence
 from typing import Any
+import hashlib
+import json
 
 #: Request-configuration key that turns into an identity tag. It is part of the
 #: object name, so the value stays short.
@@ -42,3 +45,42 @@ def kv_dtype_tag_code(dtype: Any) -> str:
     if name in _MODEL_DTYPE_CODES:
         return _MODEL_DTYPE_CODES[name]
     return _ENGINE_DTYPE_CODES.get(name, name)
+
+
+def kv_dtype_tag(cache_dtypes: Mapping[str, Sequence[Any]]) -> str:
+    """Encode the actual dtypes of the KV cache groups for an object key.
+
+    Args:
+        cache_dtypes: Stable cache roles mapped to dtypes in layer/plane order.
+            Engines use the same role names even if their allocation groups
+            differ. An empty role has no effect.
+
+    Returns:
+        An empty string for no dtypes, one short code for a uniform typed cache, or
+        a role-qualified signature for a mixed cache. Signatures longer than
+        256 characters are replaced with a SHA-256 digest.
+    """
+    roles = {
+        role: [kv_dtype_tag_code(dtype) for dtype in dtypes]
+        for role, dtypes in cache_dtypes.items()
+        if dtypes
+    }
+    distinct = {code for codes in roles.values() for code in codes}
+    if len(distinct) <= 1 and distinct != {"uint8"}:
+        return next(iter(distinct), "")
+
+    # Keep vLLM's spelling and order for the main KV, convolution and SSM.
+    order = dict.fromkeys(("attention", "mamba", "ssm", *sorted(roles)))
+    groups = [
+        (role, codes[:1] if len(set(codes)) == 1 and codes[0] != "uint8" else codes)
+        for role in order
+        if (codes := roles.get(role))
+    ]
+    readable = "|".join(
+        ",".join(codes) if role == "attention" else f"{role}:{','.join(codes)}"
+        for role, codes in groups
+    )
+    if len(readable) <= 256:
+        return readable
+    payload = json.dumps(groups, ensure_ascii=False, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"

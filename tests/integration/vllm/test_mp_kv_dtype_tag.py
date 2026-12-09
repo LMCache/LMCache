@@ -17,6 +17,7 @@ import importlib.util
 
 # Third Party
 import pytest
+import torch
 
 requires_vllm = pytest.mark.skipif(
     importlib.util.find_spec("vllm") is None, reason="requires vLLM"
@@ -45,12 +46,15 @@ def _config(
     )
 
 
-def _dtype_tag(config: SimpleNamespace) -> str:
+def _dtype_tag(
+    config: SimpleNamespace, groups: list[SimpleNamespace] | None = None
+) -> str:
     """Resolve the tag through the real helper."""
     # First Party
     from lmcache.integration.vllm.lmcache_mp_connector import _kv_dtype_tag
 
-    return _kv_dtype_tag(config)  # type: ignore[arg-type]
+    specs = SimpleNamespace(kv_cache_groups=groups) if groups is not None else None
+    return _kv_dtype_tag(config, specs)  # type: ignore[arg-type]
 
 
 def _apply(tag: str, configs: dict[str, object] | None) -> dict[str, object] | None:
@@ -154,3 +158,83 @@ def test_skip_layer_order_does_not_change_the_tag():
 def test_skips_with_auto_do_not_change_the_tag():
     """With ``auto`` every layer already uses the model dtype."""
     assert _dtype_tag(_config(skip_layers=["3"])) == "bf16"
+
+
+@requires_vllm
+def test_mixed_tag_uses_resolved_attention_indexer_and_state_dtypes() -> None:
+    # Third Party
+    from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
+
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=16, dtype=torch.bfloat16
+    )
+    # Old and new vLLM group metadata are both accepted by the connector.
+    indexer = SimpleNamespace(dtype=torch.float8_e4m3fn, cache_role="indexer")
+    scratch = SimpleNamespace(dtype=torch.float64, prefix_cacheable=False)
+    # In newer vLLM, the circular-buffer manager declares that its group is
+    # scratch. The leaf spec still describes ordinary BF16 storage.
+    raw_indexer = SimpleNamespace(dtype=torch.bfloat16)
+    state = MambaSpec(
+        block_size=16,
+        shapes=((4, 8), (2, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    groups = [
+        SimpleNamespace(
+            kv_cache_specs={"layers.2.attn": attention, "layers.0.attn": attention}
+        ),
+        SimpleNamespace(kv_cache_spec=indexer, layer_names=["layers.0.indexer"]),
+        SimpleNamespace(kv_cache_spec=state, layer_names=["layers.1.gdn"]),
+        SimpleNamespace(kv_cache_specs={"layers.0.raw_ring": scratch}),
+        SimpleNamespace(
+            kv_cache_specs={"layers.0.indexer.raw_key_cache": raw_indexer},
+            enable_kv_transfer=True,
+            prefix_cacheable=False,
+        ),
+    ]
+    expected = "bf16|mamba:bf16|ssm:f32|indexer:f8e4m3"
+    assert _dtype_tag(_config(dtype="torch.float16"), groups) == expected
+    assert _dtype_tag(_config(), groups[::-1]) == expected
+
+    # PLE short convolution has its own prefix-cache spec. vLLM reconstructs
+    # the n-gram history from request tokens instead of caching it.
+    ple = MambaSpec(
+        block_size=16,
+        shapes=((4, 8),),
+        dtypes=(torch.bfloat16,),
+    )
+    groups.append(SimpleNamespace(kv_cache_specs={"layers.1.ple.short_conv": ple}))
+    assert _dtype_tag(_config(), groups) == expected + "|ple.conv:bf16"
+
+
+@requires_vllm
+def test_resolved_tag_orders_mixed_attention_dtypes_by_layer() -> None:
+    groups = [
+        SimpleNamespace(
+            kv_cache_specs={
+                "layers.10.attn": SimpleNamespace(dtype=torch.float8_e4m3fn),
+                "layers.0.attn": SimpleNamespace(dtype=torch.float8_e4m3fn),
+            }
+        ),
+        SimpleNamespace(
+            kv_cache_specs={"layers.2.attn": SimpleNamespace(dtype=torch.bfloat16)}
+        ),
+    ]
+    assert _dtype_tag(_config(), groups) == "f8e4m3,bf16,f8e4m3"
+
+
+@requires_vllm
+@pytest.mark.parametrize(
+    ("declared", "storage_dtype", "expected"),
+    [
+        ("bfloat16", torch.bfloat16, "bf16"),
+        ("fp8_ds_mla", torch.uint8, "uint8+fp8_ds_mla"),
+        ("nvfp4_ds_mla", torch.uint8, "uint8+nvfp4_ds_mla"),
+    ],
+)
+def test_resolved_tag_preserves_packed_layouts(
+    declared: str, storage_dtype: torch.dtype, expected: str
+) -> None:
+    spec = SimpleNamespace(dtype=storage_dtype, cache_dtype_str=declared)
+    groups = [SimpleNamespace(kv_cache_specs={"layers.0.attn": spec})]
+    assert _dtype_tag(_config(), groups) == expected
