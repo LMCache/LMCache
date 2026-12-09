@@ -8,6 +8,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 import asyncio
+import dataclasses
+import hashlib
 import os
 import uuid
 
@@ -20,15 +22,50 @@ from nixl._api import nixlBind
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.distributed.key_codec import format_storage_key
+from lmcache.v1.distributed.key_codec import (
+    FS_LONG_NAME_PREFIX,
+    FS_NAME_MAX_BYTES,
+    format_storage_key,
+)
+
+#: Salt characters kept verbatim in a file name. Every other character is
+#: percent-encoded, because some NAS exports (for example VAST, which applies
+#: SMB naming rules to NFS) reject ``: | " * < > ? \`` with EINVAL, and
+#: Dynamo's salt is ``dynamo-cache-salt:<id>``.
+_PORTABLE_SALT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+)
+
+#: Length of the ``.tmp.<uuid4 hex>`` suffix a store writes before its rename.
+#: The temporary name must fit in NAME_MAX too.
+TMP_SUFFIX_LEN = len(".tmp.") + 32
+
+
+def _encode_salt(salt: str) -> str:
+    """Return ``salt`` with every non-portable character percent-encoded.
+
+    ``%`` itself is encoded, so the mapping is injective, and a salt made only
+    of portable characters is returned unchanged (its file name is unchanged).
+    """
+    if all(c in _PORTABLE_SALT_CHARS for c in salt):
+        return salt
+    return "".join(
+        c
+        if c in _PORTABLE_SALT_CHARS
+        else "".join(f"%{b:02X}" for b in c.encode("utf-8"))
+        for c in salt
+    )
 
 
 def _object_key_to_filename(key: ObjectKey) -> str:
     """Derive a deterministic storage object name from an object key.
 
     A non-empty ``cache_salt`` is appended as a trailing ``@``-delimited
-    field, matching the S3 and filesystem L2 adapters. An empty salt retains
-    the exact legacy filename.
+    field, matching the S3 and filesystem L2 adapters. An empty salt, or one
+    made only of ``[A-Za-z0-9._-]``, retains the exact legacy filename; other
+    salt characters are percent-encoded (see ``_encode_salt``). A name whose
+    temporary form would exceed NAME_MAX becomes ``l-<sha256>.bin``, like the
+    filesystem adapter's fallback; such a name is not reversible.
 
     Args:
         key: Key identifying the stored cache object.
@@ -36,8 +73,18 @@ def _object_key_to_filename(key: ObjectKey) -> str:
     Returns:
         A deterministic object name that is safe to use as a file name.
     """
-    return format_storage_key(
+    encoded_salt = _encode_salt(key.cache_salt)
+    if encoded_salt != key.cache_salt:
+        key = dataclasses.replace(
+            key, identity=dataclasses.replace(key.identity, cache_salt=encoded_salt)
+        )
+    name = format_storage_key(
         key, "{model}_{rank}_{group}_{hash}{suffix}.bin", model_separator="--"
+    )
+    if len(name.encode("utf-8")) + TMP_SUFFIX_LEN <= FS_NAME_MAX_BYTES:
+        return name
+    return (
+        f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode('utf-8')).hexdigest()}.bin"
     )
 
 

@@ -8,6 +8,7 @@ persist, secondary lookup, and capacity management.
 
 # Standard
 from pathlib import Path
+import errno
 import inspect
 import os
 import select
@@ -28,8 +29,14 @@ from lmcache.v1.distributed.internal_api import (  # noqa: E402
     L1MemoryDesc,
     L2AdapterListener,
 )
+from lmcache.v1.distributed.key_codec import (  # noqa: E402
+    FS_LONG_NAME_PREFIX,
+    FS_NAME_MAX_BYTES,
+    encode_tags,
+)
 from lmcache.v1.distributed.l2_adapters.config import PersistConfig  # noqa: E402
 from lmcache.v1.distributed.l2_adapters.nixl_store_agents.dynamic_nixl_store_agent import (  # noqa: E402, E501
+    TMP_SUFFIX_LEN,
     DynamicNixlStorageAgent,
     _object_key_to_filename,
     _object_key_to_relpath,
@@ -873,6 +880,133 @@ class TestCacheSaltIsolation:
             adpt.close()
 
 
+class TestPortableFileNames:
+    """File names must be valid on NAS exports that apply SMB naming rules."""
+
+    # Characters such exports reject with EINVAL (seen on a VAST NFSv3 export).
+    _REJECTED = set(':|"*<>?\\')
+
+    def test_portable_salt_keeps_its_name(self) -> None:
+        key = create_object_key(0x834EBC79, cache_salt="tenant-a.1_x")
+        assert (
+            _object_key_to_filename(key)
+            == "test_model_00000000_0_834ebc79@tenant-a.1_x.bin"
+        )
+
+    @pytest.mark.parametrize(
+        ("salt", "encoded"),
+        [
+            ("dynamo-cache-salt:t1", "dynamo-cache-salt%3At1"),
+            ("a%3Ab", "a%253Ab"),
+            ("a b~c", "a%20b%7Ec"),
+            ("\u00e9t\u00e9?", "%C3%A9t%C3%A9%3F"),
+        ],
+    )
+    def test_non_portable_salt_is_percent_encoded(
+        self, salt: str, encoded: str
+    ) -> None:
+        name = _object_key_to_filename(create_object_key(0x834EBC79, cache_salt=salt))
+        assert name == f"test_model_00000000_0_834ebc79@{encoded}.bin"
+        assert not self._REJECTED & set(name)
+
+    def test_encoding_is_injective(self) -> None:
+        salts = ["a:b", "a%3Ab", "a%253Ab", "a?b", "a%3Fb", "a:b:", "a::b"]
+        names = {
+            _object_key_to_filename(create_object_key(1, cache_salt=s)) for s in salts
+        }
+        assert len(names) == len(salts)
+
+    def test_tagged_keys_keep_salt_before_tags(self) -> None:
+        """Tags stay last, so an unsalted tagged key cannot collide with a
+        salted key whose salt spells the tag token."""
+        tags = {"chunk_size": "256"}
+        token = encode_tags(tags)
+        tagged = ObjectKey(
+            chunk_hash=ObjectKey.IntHash2Bytes(1),
+            model_name="test_model",
+            kv_rank=0,
+            cache_salt="a:b",
+            tags=tags,
+        )
+        assert _object_key_to_filename(tagged).endswith(f"@a%3Ab@{token}.bin")
+        unsalted_tagged = ObjectKey(
+            chunk_hash=ObjectKey.IntHash2Bytes(1),
+            model_name="test_model",
+            kv_rank=0,
+            tags=tags,
+        )
+        salted_as_token = create_object_key(1, cache_salt=token)
+        assert _object_key_to_filename(unsalted_tagged) != _object_key_to_filename(
+            salted_as_token
+        )
+
+    def test_name_too_long_for_the_temp_file_is_hashed(self) -> None:
+        key = create_object_key(1, model_name="m" * 150, cache_salt=":" * 30)
+        name = _object_key_to_filename(key)
+        assert name.startswith(FS_LONG_NAME_PREFIX) and name.endswith(".bin")
+        assert len(name.encode()) + TMP_SUFFIX_LEN <= FS_NAME_MAX_BYTES
+        other = create_object_key(1, model_name="m" * 150, cache_salt=":" * 31)
+        assert _object_key_to_filename(other) != name
+
+    @pytest.mark.parametrize("shard_dirs", [False, True], ids=["flat", "sharded"])
+    def test_store_load_on_an_export_that_rejects_colons(
+        self, tmp_path: Path, shard_dirs: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Dynamo-salted and an over-long key round-trip where ``:`` is refused."""
+        real_open = os.open
+        rejected = self._REJECTED
+
+        def smb_open(path, flags, *args, **kwargs):
+            if rejected & set(os.path.basename(os.fsdecode(path))):
+                raise OSError(errno.EINVAL, "Invalid argument", path)
+            if len(os.path.basename(os.fsencode(path))) > FS_NAME_MAX_BYTES:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", smb_open)
+        buffer = torch.empty(
+            PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8, device="cpu"
+        )
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer, shard_dirs=shard_dirs)
+        keys = [
+            create_object_key(1, cache_salt="dynamo-cache-salt:tenant:acme-42"),
+            create_object_key(2, model_name="m" * 200, cache_salt="t"),
+        ]
+        try:
+            store_and_wait(
+                adpt,
+                keys,
+                [
+                    create_memory_obj(buffer, page_index=0, fill_value=5.0),
+                    create_memory_obj(buffer, page_index=1, fill_value=6.0),
+                ],
+            )
+            assert len(list_data_files(tmp_path)) == 2
+            # Usage is reported by the raw salt, not by the file name.
+            assert dict(adpt.get_usage().bytes_by_cache_salt) == {
+                "dynamo-cache-salt:tenant:acme-42": PAGE_SIZE,
+                "t": PAGE_SIZE,
+            }
+            load_objects: list[MemoryObj] = [
+                create_memory_obj(buffer, page_index=2, fill_value=0.0),
+                create_memory_obj(buffer, page_index=3, fill_value=0.0),
+            ]
+            load_task = adpt.submit_load_task(keys, load_objects)
+            assert wait_for_event_fd(adpt.get_load_event_fd())
+            bitmap = adpt.query_load_result(load_task)
+            assert bitmap is not None and bitmap.test(0) and bitmap.test(1)
+            assert torch.all(
+                buffer[2 * PAGE_SIZE : 3 * PAGE_SIZE].view(torch.float32) == 5.0
+            )
+            assert torch.all(
+                buffer[3 * PAGE_SIZE : 4 * PAGE_SIZE].view(torch.float32) == 6.0
+            )
+            adpt.delete(keys)
+            assert list_data_files(tmp_path) == []
+        finally:
+            adpt.close()
+
+
 # =============================================================================
 # Eviction / Delete Interface Tests
 # =============================================================================
@@ -1295,12 +1429,37 @@ class TestPersistAndSecondaryLookup:
         adpt, _, _ = create_adapter_for_path(
             tmp_path, buffer, persist_enabled=True, shared=shared
         )
-        temp_file = tmp_path / f"{_object_key_to_filename(create_object_key(1))}.tmp.0"
+        temp_name = f"{_object_key_to_filename(create_object_key(1))}.tmp.{'0' * 32}"
+        temp_file = tmp_path / temp_name
         temp_file.write_bytes(b"\0" * PAGE_SIZE)
 
         adpt.close()
 
         assert temp_file.exists() == shared
+
+    def test_close_keeps_data_files_whose_name_contains_tmp(self, tmp_path: Path):
+        """Only ``.tmp.<uuid4 hex>`` names are temp files: a committed file whose
+        salt contains ``.tmp.`` must survive close()."""
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer, persist_enabled=True)
+        keys = [create_object_key(1, cache_salt="x.tmp.y"), create_object_key(2)]
+        store_and_wait(
+            adpt,
+            keys,
+            [
+                create_memory_obj(buffer, page_index=0),
+                create_memory_obj(buffer, page_index=1),
+            ],
+        )
+        leftover = tmp_path / f"{_object_key_to_filename(keys[1])}.tmp.{'a' * 32}"
+        leftover.write_bytes(b"\0" * PAGE_SIZE)
+
+        adpt.close()
+
+        assert not leftover.exists()
+        assert list_data_files(tmp_path) == sorted(
+            _object_key_to_filename(k) for k in keys
+        )
 
     def test_shared_close_keeps_peer_inflight_store(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
