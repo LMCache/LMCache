@@ -18,11 +18,12 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 
 
-class NicDmaEngine:
+class NicDmaEngine(DMAEngine):
     """Placeholder for staging objects a peer owns."""
 
     def stage(
