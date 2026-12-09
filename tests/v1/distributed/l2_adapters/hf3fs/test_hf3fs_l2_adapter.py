@@ -121,6 +121,23 @@ def create_object_key(chunk_id: int, model_name: str = "test_model") -> ObjectKe
     )
 
 
+def create_tagged_object_key(
+    chunk_id: int, lora: str, model_name: str = "test_model"
+) -> ObjectKey:
+    """Create an ObjectKey carrying an identity tag.
+
+    A request config with ``lmcache.tag.*`` produces such a key, and its
+    storage name gains a sixth ``@``-separated identity-tags field - the
+    shape the startup scan used to reject.
+    """
+    return ObjectKey(
+        chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
+        model_name=model_name,
+        kv_rank=0,
+        tags={"lmcache.tag.lora": lora},
+    )
+
+
 def create_memory_obj(size: int = 1024, fill_value: float = 1.0) -> TensorMemoryObj:
     """Create a TensorMemoryObj for testing."""
     raw_data = torch.empty(size, dtype=torch.float32)
@@ -811,16 +828,28 @@ class _MockHf3fsClient:
     scan data comes back from ``get_existing_keys_with_sizes``), so the
     demux thread simply polls an inert pipe, as in the real adapter when
     no operations are submitted.
+
+    Callers describe pre-existing files as ``ObjectKey``s, but the client
+    contract returns undecoded storage names, so the fake encodes them with
+    the same codec that produced the real filenames. Handing the keys back
+    unchanged would keep the fake from ever disagreeing with the codec - and
+    such a disagreement is exactly how every tagged key once disappeared from
+    the startup scan.
     """
 
     def __init__(self, existing: list[tuple[ObjectKey, int]] | None = None) -> None:
-        self._existing = list(existing or [])
+        # First Party
+        from lmcache.v1.distributed.key_codec import encode_storage_key
+
+        self._existing: list[tuple[str, int]] = [
+            (encode_storage_key(key), size) for key, size in (existing or [])
+        ]
         self._r, self._w = os.pipe()
 
     def event_fd(self) -> int:
         return self._r
 
-    def get_existing_keys_with_sizes(self) -> list[tuple[ObjectKey, int]]:
+    def get_existing_keys_with_sizes(self) -> list[tuple[str, int]]:
         return list(self._existing)
 
     def close(self) -> None:
@@ -912,6 +941,55 @@ class TestHf3fsHydration:
             listener = _RecordingListener()
             adapter.register_listener(listener)
             assert listener.stored == []
+        finally:
+            adapter.close()
+
+    def test_tagged_and_untagged_keys_coexist(self) -> None:
+        """Same hash, different identity tags: three keys, never fewer.
+
+        ``lmcache.tag.*`` request configs append an identity-tags field to
+        the storage name, so a tagged key and an untagged one can share
+        model, rank, group and chunk hash. All three variants here (untagged,
+        tagged with an empty salt, tagged with a salt) must be seeded
+        separately: collapsing them would under-count usage and leave a
+        reclaimable file unknown to the eviction policy.
+        """
+        plain = create_object_key(9500)
+        tagged = ObjectKey(
+            chunk_hash=plain.chunk_hash,
+            model_name=plain.model_name,
+            kv_rank=0,
+            tags={"lmcache.tag.lora": "adapter-a"},
+        )
+        salted_tagged = ObjectKey(
+            chunk_hash=plain.chunk_hash,
+            model_name=plain.model_name,
+            kv_rank=0,
+            cache_salt="s1",
+            tags={"lmcache.tag.lora": "adapter-b"},
+        )
+        keys = [plain, tagged, salted_tagged]
+        sizes = [4096, 8192, 2048]
+
+        _client, adapter = self._make_adapter(
+            list(zip(keys, sizes, strict=True)),
+        )
+        try:
+            assert adapter.get_usage().total_bytes_used == sum(sizes)
+
+            listener = _RecordingListener()
+            adapter.register_listener(listener)
+            assert len(listener.stored) == 1
+            seeded = listener.stored[0]
+            assert len(set(seeded)) == 3, "identities collapsed into one another"
+            # Tags are a mapping, so compare them as sorted item tuples.
+            assert sorted(
+                tuple(sorted(key.identity.tags.items())) for key in seeded
+            ) == [
+                (),
+                (("lmcache.tag.lora", "adapter-a"),),
+                (("lmcache.tag.lora", "adapter-b"),),
+            ]
         finally:
             adapter.close()
 
@@ -1911,3 +1989,48 @@ class TestHf3fsEviction:
         # dependent, so only the surviving count is asserted.
         assert adapter.get_usage().total_bytes_used == 4 * _OBJ_BYTES
         assert self._count_exists(adapter, keys) == 4
+
+    def test_hydrated_tagged_keys_are_charged_and_reclaimable(
+        self,
+        hf3fs_test_mount_point,
+        hf3fs_test_base_path,
+        make_collecting_client,
+        make_capacity_adapter,
+        make_eviction_state,
+    ):
+        """Tagged keys are charged at startup and really reclaimable.
+
+        A request carrying an ``lmcache.tag.*`` config stores under a storage
+        name with a sixth, identity-tags field. Such a file must (a) be
+        charged during the startup scan like any other, and (b) be deletable
+        under the key the scan recovered for it. An implementation that keeps
+        the file but strips the tags field when rebuilding the key looks
+        harmless and is not: the delete is then aimed at a different path, so
+        eviction reports success while the volume keeps growing.
+
+        Only tagged keys are seeded, so whichever victims LRU picks are
+        tagged victims, and the surviving count pins "the file left 3FS"
+        rather than "the policy forgot about it".
+        """
+        test_dir = hf3fs_test_base_path
+        keys = [create_tagged_object_key(6200 + i, f"adapter-{i}") for i in range(4)]
+        self._seed_data_files(test_dir, keys, _OBJ_BYTES)
+
+        client = make_collecting_client(hf3fs_test_mount_point, test_dir)
+        adapter = make_capacity_adapter(client, 1024 * 1024)
+
+        # (a) every tagged file counts: 4 x 4 KiB, not the zero such a
+        # volume used to report.
+        assert adapter.get_usage().total_bytes_used == 4 * _OBJ_BYTES
+
+        # (b) they also take part in eviction and leave the backend.
+        state, controller = make_eviction_state(adapter)
+        assert adapter.get_usage().usage_fraction > 0.01
+        controller._check_and_evict(state)
+
+        used_after = adapter.get_usage().total_bytes_used
+        surviving = self._count_exists(adapter, keys)
+        assert 0 < used_after < 4 * _OBJ_BYTES, "eviction did not reclaim"
+        assert surviving < len(keys), "tagged file survived the delete"
+        # Accounting and the volume must still agree.
+        assert used_after == surviving * _OBJ_BYTES

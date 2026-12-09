@@ -158,8 +158,10 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
   /// (i.e. the caller needs usage accounting for eviction). Empty
   /// otherwise. Safe to call after construction; the scan is performed
   /// once, before worker threads start. The key is the wire key (as
-  /// produced by ``keys.h::filename_to_key``); the pybind layer decodes it
-  /// back to an ObjectKey.
+  /// produced by ``keys.h::filename_to_key``) and is returned undecoded:
+  /// turning it back into an ObjectKey is the job of the Python codec in
+  /// ``lmcache.v1.distributed.key_codec``, which owns that format
+  /// (cache_salt and the identity-tags field of tagged keys included).
   const std::vector<std::pair<std::string, uint64_t>>&
   existing_keys_with_sizes() const {
     return existing_keys_with_sizes_;
@@ -205,11 +207,14 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
   const bool collect_file_sizes_;
   std::vector<std::pair<std::string, uint64_t>> existing_keys_with_sizes_;
 
-  void scan_existing_keys();
-  void scan_workers_(
-      const std::vector<std::string>& base_paths,
-      std::unordered_set<std::string>& local_set,
-      std::vector<std::pair<std::string, uint64_t>>& local_sized);
+  /// Scan base_paths (or their shard subdirectories) once at construction.
+  /// @return count of ".data" files whose name cannot be reversed into a wire
+  /// key, i.e. bytes that usage accounting can never attribute to a key.
+  size_t scan_existing_keys();
+  void scan_workers_(const std::vector<std::string>& base_paths,
+                     std::unordered_set<std::string>& local_set,
+                     std::vector<std::pair<std::string, uint64_t>>& local_sized,
+                     size_t& local_skipped);
   void buffer_add_(const std::string& key);
   void buffer_remove_(const std::string& key);
   bool buffer_contains_(const std::string& key) const;

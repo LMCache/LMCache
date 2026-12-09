@@ -106,15 +106,18 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
     auto t0 = std::chrono::high_resolution_clock::now();
     // A single pass gathers key-buffer entries (when ``buffer_enabled_``)
     // and/or usage (key, size) pairs (when ``collect_file_sizes_``).
-    scan_existing_keys();
+    const size_t skipped_names = scan_existing_keys();
     auto t1 = std::chrono::high_resolution_clock::now();
     auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    // ``skipped_names`` counts .data files whose name cannot be turned back
+    // into a key -- the long-name fallback ("l-<sha256>.data") in particular.
     fprintf(stderr,
             "[LMCache HF3FS] End of scan, scanned %zu keys / %zu sized "
-            "entries from %zu base_path(s), elapsed %ld ms\n",
+            "entries from %zu base_path(s), skipped %zu undecodable name(s), "
+            "elapsed %ld ms\n",
             key_buffer_.size(), existing_keys_with_sizes_.size(),
-            base_paths_.size(), elapsed_ms);
+            base_paths_.size(), skipped_names, elapsed_ms);
   } else {
     fprintf(stderr, "[LMCache HF3FS] Startup scan disabled, skipped\n");
   }
@@ -670,10 +673,14 @@ DeleteResult Hf3fsConnector::do_single_delete_result(WorkerHf3fsConn& conn,
  * ``existing_keys_with_sizes_``.
  *
  * Called from the constructor (single-threaded, before workers start).
+ *
+ * @return the number of ".data" files whose filename could not be turned back
+ *   into a wire key (foreign files and the irreversible "l-<sha256>.data"
+ *   long-name fallback). Their bytes are not accounted.
  */
-void Hf3fsConnector::scan_existing_keys() {
+size_t Hf3fsConnector::scan_existing_keys() {
   if (base_paths_.empty()) {
-    return;
+    return 0;
   }
 
   // With sharding, the first-level shard directories are the unit of work so
@@ -693,7 +700,7 @@ void Hf3fsConnector::scan_existing_keys() {
     scan_roots = base_paths_;
   }
   if (scan_roots.empty()) {
-    return;
+    return 0;
   }
 
   int num_workers = std::min(num_workers_, static_cast<int>(scan_roots.size()));
@@ -706,6 +713,8 @@ void Hf3fsConnector::scan_existing_keys() {
   std::vector<std::unordered_set<std::string>> local_sets(num_workers);
   std::vector<std::vector<std::pair<std::string, uint64_t>>> local_sizeds(
       num_workers);
+  // Per-thread count of ".data" files whose name is not reversible to a key.
+  std::vector<size_t> local_skipped(num_workers, 0);
 
   for (int i = 0; i < num_workers; ++i) {
     // slice sizes differ by at most one.
@@ -719,7 +728,8 @@ void Hf3fsConnector::scan_existing_keys() {
         std::vector<std::string>(
             scan_roots.begin() + static_cast<std::ptrdiff_t>(start),
             scan_roots.begin() + static_cast<std::ptrdiff_t>(end)),
-        std::ref(local_sets[i]), std::ref(local_sizeds[i]));
+        std::ref(local_sets[i]), std::ref(local_sizeds[i]),
+        std::ref(local_skipped[i]));
   }
 
   for (auto& t : threads) {
@@ -743,6 +753,12 @@ void Hf3fsConnector::scan_existing_keys() {
                                        local_sizeds[i].end());
     }
   }
+
+  size_t skipped = 0;
+  for (size_t count : local_skipped) {
+    skipped += count;
+  }
+  return skipped;
 }
 
 /**
@@ -766,11 +782,14 @@ void Hf3fsConnector::scan_existing_keys() {
  * @param local_set Set to populate with recovered keys
  * @param local_sized List to populate with (key, size) pairs when usage
  *   accounting is enabled
+ * @param local_skipped Incremented for every ".data" file whose name cannot be
+ *   reversed into a wire key, so the caller can report the under-count
  */
 void Hf3fsConnector::scan_workers_(
     const std::vector<std::string>& scan_roots,
     std::unordered_set<std::string>& local_set,
-    std::vector<std::pair<std::string, uint64_t>>& local_sized) {
+    std::vector<std::pair<std::string, uint64_t>>& local_sized,
+    size_t& local_skipped) {
   std::error_code ec;
   auto scan_files = [&](const std::filesystem::path& directory) {
     std::error_code dir_ec;
@@ -796,6 +815,15 @@ void Hf3fsConnector::scan_workers_(
       // neither hidden from lookups nor unreclaimable.
       std::string recovered = filename_to_key(filename);
       if (recovered.empty()) {
+        // Count only names that look like our own data files; a foreign file
+        // dropped into a shared directory is not a name we lost. Spelled
+        // without ends_with(): this extension builds at -std=c++17.
+        const std::string ext(FILE_EXT);
+        if (filename.size() >= ext.size() &&
+            filename.compare(filename.size() - ext.size(), ext.size(), ext) ==
+                0) {
+          ++local_skipped;
+        }
         continue;
       }
 

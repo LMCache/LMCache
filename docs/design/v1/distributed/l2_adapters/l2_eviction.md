@@ -253,6 +253,13 @@ starting at zero, so a restart does not under-count a volume that already holds 
    instances must not share the same `base_paths`: usage is counted from the shared
    directory while victims are chosen per instance, so each instance would try to
    reclaim the whole pool. The constraint is documented, not enforced at startup.
+5. **Usage is a lower bound.** Two kinds of file cannot be attributed to a key and are
+   left uncharged: a `base_paths` directory that cannot be opened, and a file whose
+   name exceeded `NAME_MAX` and was replaced by the irreversible `l-<sha256>.data`
+   digest (`encode_fs_filename`). Both are announced at startup — the scan logs the
+   unopenable directory and a `skipped N undecodable name(s)` count, and the adapter
+   warns with the number of files and bytes it could not decode. Under-counting
+   under-evicts, which is the safe direction; over-counting would reclaim everything.
 
 **Note on `FSL2Adapter`:** `delete()` and the listener events are implemented, so
 the base class tracks `total_bytes_used` from the store / delete notifications.

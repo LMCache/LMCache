@@ -29,6 +29,9 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
+from lmcache.v1.distributed.key_codec import (
+    decode_storage_key,
+)
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
 )
@@ -284,6 +287,11 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
             pad_buffers_to_alignment: See
                 ``NativeConnectorL2Adapter.__init__``.
         """
+        # Declared before any base-class work so that a listener registered
+        # during construction still finds the attributes (and so that
+        # register_listener needs no getattr guard).
+        self._scanned_keys: list[ObjectKey] = []
+        self._scanned_sizes: list[int] = []
         super().__init__(
             native_client,
             memory_tags=memory_tags,
@@ -295,21 +303,63 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
         self._seed_usage_from_startup_scan()
 
     def _seed_usage_from_startup_scan(self) -> None:
-        """Charge pre-existing 3FS files to usage accounting (once)."""
+        """Charge pre-existing 3FS files to usage accounting (once).
+
+        The startup scan reports undecoded wire keys, and they are decoded
+        here with ``decode_storage_key`` - the same codec that produced them
+        on the store path.
+        """
         try:
             existing = self._client.get_existing_keys_with_sizes()
-        except Exception as e:
-            logger.warning("Hf3fs usage hydration failed to read existing keys: %s", e)
+        except AttributeError:
+            # An extension built without the startup-scan API. Usage then
+            # starts at zero, which is exactly the pre-hydration behaviour.
+            logger.warning(
+                "Hf3fs client exposes no startup scan; usage accounting starts at zero"
+            )
+            return
+        except Exception:
+            logger.exception(
+                "Hf3fs startup scan failed; usage accounting starts at zero, "
+                "so eviction under-triggers until this process rewrites "
+                "trigger_watermark worth of data"
+            )
             return
 
-        if not existing:
+        keys: list[ObjectKey] = []
+        sizes: list[int] = []
+        skipped = 0
+        skipped_bytes = 0
+        first_skipped: str | None = None
+        for wire_key, size in existing:
+            try:
+                key = decode_storage_key(wire_key)
+            except ValueError:
+                skipped += 1
+                skipped_bytes += int(size)
+                if first_skipped is None:
+                    first_skipped = wire_key
+                continue
+            keys.append(key)
+            sizes.append(int(size))
+
+        if skipped:
+            # Names that cannot be reversed (notably the irreversible
+            # "l-<sha256>.data" fallback for names over NAME_MAX) leave usage
+            # under-counted, which under-evicts.
+            logger.warning(
+                "Hf3fs startup scan: %d file(s) totalling %d byte(s) have no "
+                "recoverable key and are not charged to usage (first: %s)",
+                skipped,
+                skipped_bytes,
+                first_skipped,
+            )
+
+        if not keys:
             return
 
-        keys = [key for key, _ in existing]
-        sizes = [int(size) for _, size in existing]
-
-        self._scanned_keys: list[ObjectKey] = keys
-        self._scanned_sizes: list[int] = sizes
+        self._scanned_keys = keys
+        self._scanned_sizes = sizes
 
         # Record per-key sizes so a later ``delete()`` debits the correct
         # byte size (the native delete completion carries no sizes).
@@ -333,11 +383,10 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
                 the pre-existing keys as if they were just stored.
         """
         super().register_listener(listener)
-        keys = getattr(self, "_scanned_keys", None)
-        if not keys:
+        if not self._scanned_keys:
             return
         try:
-            listener.on_l2_keys_stored(keys, self._scanned_sizes)
+            listener.on_l2_keys_stored(self._scanned_keys, self._scanned_sizes)
         except Exception as e:
             logger.warning("Hf3fs usage hydration listener bootstrap failed: %s", e)
 

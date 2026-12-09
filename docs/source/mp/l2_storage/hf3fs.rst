@@ -88,7 +88,12 @@ The **BUILD_HF3FS** environment variable controls compilation:
   - Restarting LMCache instance will **not** silently under-count usage. HF3FS
     adapter performs a startup scan of every ``base_paths`` directory and pre-seeds
     usage accounting with the real on-disk byte size of every existing KVCache
-    files when watermark eviction is enabled.
+    file whose name still encodes its key. Two cases cannot be attributed to any
+    key and stay uncounted; both are reported on stderr at startup: the
+    ``base_paths`` directories that cannot be opened, and a file whose name was
+    replaced by the irreversible ``l-<sha256>.data`` digest because it exceeded
+    ``NAME_MAX``. Usage is therefore a lower bound, so a miss under-evicts instead
+    of over-evicting.
 
   - Multiple instances sharing the same ``base_paths`` are **prohibited** when
     watermark eviction is enabled, as this can lead to confusion in
