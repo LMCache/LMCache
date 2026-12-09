@@ -36,9 +36,6 @@ from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 
 if TYPE_CHECKING:
-    # Third Party
-    import torch
-
     # First Party
     from lmcache.v1.platform.base.cache_context import BaseCacheContext
     from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -133,7 +130,7 @@ class DeviceSpec:
             self._ops_cache = ops
         return ops
 
-    def shares_host_dram(self, device: torch.device) -> bool | None:
+    def shares_host_dram(self, device: object) -> bool | None:
         """Whether this device draws from the CPU's physical DRAM capacity.
 
         Args:

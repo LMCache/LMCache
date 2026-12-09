@@ -14,9 +14,6 @@ from lmcache.v1.platform.devices.cuda.pin_memory import CudaPinMemoryBackend
 from lmcache.v1.platform.ipc_policy import get_ipc_policy
 
 if TYPE_CHECKING:
-    # Third Party
-    import torch
-
     # First Party
     from lmcache.v1.platform.base.cache_context import BaseCacheContext
     from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -157,16 +154,16 @@ class CudaDeviceSpec(DeviceSpec):
 
         return (CudaIPCWrapper, RawCudaIPCWrapper, VmmCudaIPCWrapper)
 
-    def shares_host_dram(self, device: torch.device) -> bool | None:
+    def shares_host_dram(self, device: object) -> bool | None:
         """Check the registered CUDA device's physical memory topology."""
-        if self.backend_name != "cuda" or device.type != "cuda" or device.index is None:
+        if self.backend_name != "cuda" or getattr(device, "type", None) != "cuda":
+            return None
+        index = getattr(device, "index", None)
+        if not isinstance(index, int):
             return None
 
-        # Third Party
-        import torch
-
         try:
-            props = torch.cuda.get_device_properties(device.index)
+            props = self._get_torch_module().get_device_properties(index)
         except (AssertionError, RuntimeError):
             return None
 
