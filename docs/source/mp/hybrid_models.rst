@@ -65,6 +65,9 @@ Recipe pages for the validated hybrid-attention architectures:
    * - MiniMax-M3
      - Sparse attention + lightning indexer (mixed KV formats in one group)
      - :doc:`/recipes/minimax_m3`
+   * - Step-5-Preview
+     - Sliding-window + sparse GQA with per-region summaries (tail ring)
+     - :doc:`/recipes/step5_preview`
 
 .. toctree::
    :hidden:
@@ -83,6 +86,7 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/glm5_3
    /recipes/glm5_3_flash
    /recipes/minimax_m3
+   /recipes/step5_preview
 
 What Works
 ----------
