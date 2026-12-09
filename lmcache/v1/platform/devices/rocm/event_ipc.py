@@ -15,7 +15,7 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.platform.devices.rocm.event_reuse import ReusingEventIPCBackend
+from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
 
 logger = init_logger(__name__)
 

@@ -6,6 +6,7 @@ import pytest
 
 # First Party
 from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
 from lmcache.v1.platform.devices.cuda import CudaDeviceSpec
 from lmcache.v1.platform.devices.cuda.timeline_semaphore_event_ipc import (
     TimelineSemaphoreEventIPCBackend,
@@ -16,7 +17,6 @@ from lmcache.v1.platform.devices.rocm.event_ipc import (
     RocmHostWaitEventIPCBackend,
     is_rocm_host_event_wait_enabled,
 )
-from lmcache.v1.platform.devices.rocm.event_reuse import ReusingEventIPCBackend
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc, set_isolated_ipc
 import lmcache.v1.platform.devices.rocm as rocm
 import lmcache.v1.platform.devices.rocm.event_ipc as rocm_event_ipc

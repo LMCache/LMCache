@@ -13,7 +13,7 @@ from lmcache.v1.platform.base.event_ipc import (
     DefaultEventIPCBackend,
     peer_event_ipc_backend,
 )
-from lmcache.v1.platform.devices.rocm.event_reuse import (
+from lmcache.v1.platform.base.event_reuse import (
     _POOL_PROBES,
     IMPORTED_EVENT_CACHE_SIZE,
     PeerEventIPCBackend,
