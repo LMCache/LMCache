@@ -794,7 +794,7 @@ class TestAllocateKVCache:
 
 
 def test_lookup_and_poll_prefetch_over_grpc() -> None:
-    """A void lookup succeeds and subsequent polls use its request ID."""
+    """A lookup that names no store start succeeds; polls use its request ID."""
     key = _make_key((1, 9906, 9906), request_id="req-42")
     polls = iter((None, 5))
 
@@ -802,8 +802,8 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
         @request_handler()
         def lookup(
             self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
-        ) -> None:
-            pass
+        ) -> int | None:
+            return None
 
         @request_handler()
         def query_prefetch_status(self, request_id: str) -> int | None:

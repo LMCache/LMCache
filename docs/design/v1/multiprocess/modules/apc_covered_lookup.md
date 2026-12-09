@@ -43,6 +43,37 @@ when the lookup runs, the retrieved tail when it is read — so an L1-only
 refresh at the end would leave the prefix the older L2 entry and make the
 most-shared data the first thing L2 evicts.
 
+## Chunks the cache lacks below the boundary
+
+The lookup does not lock or load the covered prefix, so its hit says nothing
+about whether the cache has those chunks. It can lack one: the request that
+first computed the chunk was not stored, its store failed, or the chunk held
+the start of an answer and prompt-only stores never wrote it. A store that
+started at the covered boundary would leave such a chunk missing for as long
+as the engine caches the prefix, and the next engine that needs the prefix
+would recompute it.
+
+`LookupModule.lookup` therefore asks, right after the touch, which covered
+chunks a tier holds, and returns the start token of the first one that none
+holds. `StorageManager.held_keys` answers without I/O and without read locks:
+
+- an L1 manager holds a key when it keeps a committed, non-temporary object
+  (`holds_key`). A temporary object does not count: L1 deletes it after its
+  read and never offers it to L2.
+- an L2 adapter holds a key that it has stored or is writing (`held_keys`).
+  An adapter that cannot tell adds nothing, so a chunk that only such an
+  adapter holds reads as not held and can be copied again.
+
+The reply is `None` when every covered chunk is held, and for a lookup from
+token 0. Only full-attention groups are judged: a sliding-window or
+recurrent-state group keeps just its trailing chunks, so its older chunks are
+absent by design. A model without a full-attention group gets `None`.
+
+The answer is a snapshot. A chunk evicted after the probe stays missing until
+a later covered lookup finds it; a chunk stored after the probe is offered
+once more and refused by L1. A chunk that L1 still holds after its L2 store
+failed counts as held, so L2 gets it only after L1 drops it.
+
 ## The shrink race
 
 A WAITING request's APC blocks are unprotected until `allocate_slots`, so the
@@ -95,6 +126,8 @@ sequenceDiagram
     Note over C: freeze c0
     C->>L: LOOKUP(key, start=c0)
     L->>SM: touch [0,c0) in L1+L2 - no lock, no prefetch
+    L->>SM: held_keys [0,c0) - no I/O, no lock
+    L-->>C: first covered chunk no tier holds, or none
     L->>SM: reserve_read + prefetch [c0,end)
 
     S->>C: get_num_new_matched_tokens (re-poll)

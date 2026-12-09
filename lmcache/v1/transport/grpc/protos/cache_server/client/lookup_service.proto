@@ -14,7 +14,9 @@ message LookupRequest {
   optional string engine_id = 3;
 }
 
-message LookupResponse {}
+message LookupResponse {
+  optional int64 store_start = 1;
+}
 
 message QueryPrefetchStatusRequest {
   string request_id = 1;
