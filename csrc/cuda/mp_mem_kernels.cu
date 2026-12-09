@@ -71,12 +71,12 @@ void multi_layer_block_kv_transfer_templated(
 
 /**
  * Calculate the bytes the staging sections of one step move: the sum of
- * its staging copies, i.e. whole memory objects.
+ * its staging copies (whole memory objects, or column spans of them).
  */
 int64_t calculate_staging_section_bytes(const BatchStep& step) {
   int64_t bytes = 0;
   for (const auto& copy : step.staging) {
-    bytes += static_cast<int64_t>(copy.nbytes);
+    bytes += static_cast<int64_t>(copy.nbytes * copy.height);
   }
   return bytes;
 }
@@ -144,8 +144,14 @@ void execute_object_group_transfer(
 
   const auto do_staging = [&](const std::vector<StagingCopy>& staging) {
     for (const auto& copy : staging) {
-      lmcache_memcpy_async(copy.dest, copy.src, copy.nbytes, direction,
-                           copy.host_offset, host_buffer_alignment);
+      if (copy.height > 1) {
+        lmcache_memcpy_2d_async(
+            copy.dest, copy.dest_pitch, copy.src, copy.src_pitch, copy.nbytes,
+            copy.height, direction, copy.host_offset, host_buffer_alignment);
+      } else {
+        lmcache_memcpy_async(copy.dest, copy.src, copy.nbytes, direction,
+                             copy.host_offset, host_buffer_alignment);
+      }
     }
   };
 

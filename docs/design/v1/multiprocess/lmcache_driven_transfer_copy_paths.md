@@ -145,7 +145,7 @@ object fails at its first such step with `NotImplementedError`, as before
 | `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
 | `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
 | `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
-| An `AssembledChunk` (row spans of other objects); its sources must be in `(DRAM, LOCAL)` or `(CXL, LOCAL)` L1s, or no L1 | Assembled DMA | one strided H2D tensor copy per (source, kernel group) into the staging region | `kernel`, staged per batch |
+| An `AssembledChunk` (row spans of other objects); its sources must be in `(DRAM, LOCAL)` or `(CXL, LOCAL)` L1s, or no L1 | Assembled DMA | one 2-D H2D copy per (source, kernel group) into the staging region | `kernel` (native plan when every source is pinned local host memory and the backend has a strided copy, else per batch) |
 
 `select_engine` reads the owner id on the object (`get_l1_manager`), asks
 the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
@@ -277,24 +277,60 @@ ordinary chunk and the block kernel is unchanged:
 source objects --2-D H2D, span columns only--> staging slot --kernel--> paged KV
 ```
 
-PCIe moves only the reader's bytes, once. Each copy is a strided tensor
-copy, which every device supports. It is not a 2-D DMA: PyTorch first
-gathers the columns on the host into a temporary pageable buffer, so on
-CUDA each copy also costs a host copy of its bytes and waits for the stream
-before it starts. A source must have host
-bytes on this node: `AssembledDmaContext` refuses a step unless every
-source's L1 tags select GPU DMA with `LOCAL` residency
-(`engines.has_local_host_bytes`). That refuses GDS and peer-owned objects,
-and also a borrow from shared CXL
+PCIe moves only the reader's bytes, once. When the backend has a strided
+copy (`device_ops.has_strided_copy()`), a pinned source is copied by pointer
+with `device_ops.lmcache_memcpy_2d_async`, which batches the rows into one
+`cudaMemcpy2DAsync`. Like the 1-D H2D copy (`gpu_ops.lmcache_memcpy_async_h2d`),
+a source from the lazy allocator is split at its 64 MB pin chunks, a row
+that straddles two of them copied in two parts; any other pinned source (a
+shared L1, say) is copied in one piece. Every other case takes a
+non-blocking strided tensor copy, which every device supports: a pageable
+source, and every source on a backend without a strided copy, where the
+portable `lmcache_memcpy_2d_async` would go row by row. A tensor copy of a
+pinned source would first gather the columns on the CPU into pageable
+memory, which is why it is not the default. A source must have host bytes
+on this node: `AssembledDmaContext` refuses a step unless every source's L1
+tags select GPU DMA with `LOCAL` residency (`engines.has_local_host_bytes`).
+That refuses GDS and peer-owned objects, and also a borrow from shared CXL
 memory, which GPU DMA moves but which has no local tensor or pointer. A
 source whose host tensor is gone (an invalidated object) is refused too, and
 every chunk's spans are checked before any copy is queued. The lookup view
 counts a cross-TP hit by the same `has_local_host_bytes`.
 
+Measured on one H200 node (pinned host memory, 32 chunks of 256 tokens,
+every copy bit-exact), against a plain 1-D copy of the same bytes and a
+copy of the whole source objects (which a device-side gather would then cut):
+
+| Span width (TP pair) | 2-D copy | Whole sources | Bytes the whole-source copy moves |
+|---|---|---|---|
+| 1 KiB, 512 B (1->2, 2->4, 1->4, 4->2, 2->1) | 54-55 GB/s, the 1-D rate | 55 GB/s | 2-4x the 2-D copy (splitting); the same (gathering) |
+| 256 B (1->8) | 44 GB/s (Qwen3-4B), 37 GB/s (Llama-3.1-70B) | 55 GB/s | 8x the 2-D copy |
+
+At 512 B and wider the 2-D copy runs at full rate and moves the fewest
+bytes. At 256 B it is 20-33% slower per byte but moves 1/8 of the bytes, so
+it still takes about a fifth of the whole-source copy's time. Copying whole
+sources and gathering on the GPU therefore never wins on these shapes, and
+is not implemented.
+
 Assembled chunks always take the kernel path: `AssembledDmaContext` never
 takes the direct path. On the direct path each
 (kv, layer, block) entry would become one 2-D entry per source, multiplying
 entries that already cost ~0.6 us of CPU each.
+
+A run whose sources are all pinned local host memory, on a backend with a
+strided copy and the native plan, is queued by one
+`run_object_group_transfer_plan` call, like a GPU DMA run without the direct
+path. `assembled_dma.staging_copies` builds each batch's `StagingCopy`
+descriptors; a 2-D copy is one with `height > 1`, `nbytes` bytes per row and
+`src_pitch` / `dest_pitch` between rows, and the plan issues it with
+`lmcache_memcpy_2d_async` (a one-row copy with `lmcache_memcpy_async`). Any other run is staged per batch as above.
+Staging from Python costs a few native calls per batch, each releasing and
+re-taking the GIL; while gRPC and P2P threads hold it (a burst of requests),
+each re-take waits and the GPU idles. On one H200 node with Qwen3-4B,
+16K-token prompts and 64 concurrent requests, TP 1 to TP 2 (assembled) had
+a decode-side request p50 latency of 4.3-4.5 s against 3.0 s for TP 2 to TP 2;
+with the plan it is 2.6 s, and the slowest retrieve fell from 499 ms to
+68 ms.
 
 ## Problem
 

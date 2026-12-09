@@ -7,6 +7,12 @@ objects that hold its rows; this
 engine stages it by copying each span of every source row straight into the
 destination rows of the staging region, so the region holds an ordinary
 chunk for the kernel.
+
+A run of chunks whose sources are all pinned local host memory is queued by
+one native plan
+(:func:`staging_copies` for its staging): copying and launching per step
+would release and re-take the GIL a few times per chunk, and every re-take
+waits while other server threads hold it.
 """
 
 # Standard
@@ -16,15 +22,94 @@ from typing import Iterator, Sequence, cast
 import torch
 
 # First Party
+from lmcache import device_ops
 from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
 from lmcache.v1.common.assembled_chunk import AssembledChunk
+from lmcache.v1.common.ops_types import StagingCopy
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
+    native_plan_available,
+    run_object_group_transfer_plan,
+)
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 import lmcache.lmcache_native as lmcache_native
+
+
+def staging_copies(
+    chunks: Sequence[AssembledChunk],
+    buffers: Sequence[torch.Tensor],
+    is_h2d: bool,
+) -> list[StagingCopy]:
+    """Build the native plan's staging copies of one batch of chunks.
+
+    Each span of a source, merged with the spans next to it, becomes one 2-D
+    ``StagingCopy`` per kernel group. A lazy source's copies start at its
+    allocator offset, so the plan splits them at pin chunks; a source pinned
+    on its own starts at offset 0, so a source larger than a pin chunk takes
+    extra splits, which cost copies but not correctness. Call only when
+    ``device_ops.has_strided_copy()`` is True: a backend without a strided
+    copy has no 2-D ``StagingCopy``.
+
+    Args:
+        chunks: Chunks of the batch.
+        buffers: One flat staging region per chunk.
+        is_h2d: Must be True: an assembled chunk is only read.
+
+    Returns:
+        The copies, chunk by chunk.
+
+    Raises:
+        ValueError: If ``is_h2d`` is False, a region's size differs from its
+            chunk's, a chunk's spans fail :func:`_check_spans`, or a source
+            is not pinned (see :func:`is_pinned_source`).
+    """
+    if not is_h2d:
+        raise ValueError("Assembled chunks are only staged host to device")
+    _check_chunks(chunks, buffers)
+    copies: list[StagingCopy] = []
+    for chunk, buffer in zip(chunks, buffers, strict=True):
+        for obj, spans in _coalesce(chunk.parts):
+            if not is_pinned_source(obj):
+                raise ValueError("A native plan copies pinned host sources only")
+            lazy = isinstance(obj.parent(), LazyMemoryAllocator)
+            host_base = obj.meta.address if lazy else 0
+            for copy in _group_copies(obj, spans, chunk.layout):
+                src_offset, dst_offset, src_pitch, dst_pitch, width, rows = copy
+                copies.append(
+                    device_ops.StagingCopy(
+                        buffer.data_ptr() + dst_offset,
+                        obj.data_ptr + src_offset,
+                        width,
+                        host_base + src_offset,
+                        height=rows,
+                        src_pitch=src_pitch,
+                        dest_pitch=dst_pitch,
+                    )
+                )
+    return copies
+
+
+def is_pinned_source(obj: MemoryObj) -> bool:
+    """Whether a source can be copied by pointer: it comes from the lazy
+    allocator or its host tensor is pinned.
+
+    Args:
+        obj: A source of an assembled chunk.
+
+    Returns:
+        False also when the source has no host tensor.
+    """
+    raw = obj.raw_tensor
+    if raw is None:
+        return False
+    return isinstance(obj.parent(), LazyMemoryAllocator) or raw.is_pinned()
 
 
 class AssembledDmaEngine:
@@ -227,10 +312,15 @@ def _copy_spans(
 ) -> None:
     """Queue one strided copy per kernel group of ``obj`` into ``buffer``.
 
-    Each copy is a strided tensor copy, which every device supports. It is
-    not a 2-D DMA: PyTorch first gathers the columns on the host into a
-    temporary pageable buffer, so on CUDA each copy also costs a host copy
-    of its bytes and waits for the stream before it starts.
+    When the backend has a strided copy (:meth:`DeviceOps.has_strided_copy`),
+    a pinned object is copied by pointer with
+    :meth:`~lmcache.v1.platform.base.device_ops.DeviceOps.lmcache_memcpy_2d_async`:
+    an object of the lazy allocator split at its pin chunks, like
+    :func:`~lmcache.v1.gpu_connector.gpu_ops.lmcache_memcpy_async_h2d`, any
+    other in one piece. A tensor copy of strided columns would first gather
+    them on the CPU into pageable memory. Every other case takes a
+    non-blocking tensor copy, which every device supports: without a strided
+    copy the pointer copy would go row by row, one call per row.
 
     Args:
         obj: Host-memory source object.
@@ -242,39 +332,107 @@ def _copy_spans(
     The spans were checked by :func:`_check_spans`.
     """
     raw = cast(torch.Tensor, obj.raw_tensor)
-    src_bytes = raw.view(torch.uint8).reshape(-1)
-    dst_bytes = buffer.view(torch.uint8).reshape(-1)
+    lazy = isinstance(obj.parent(), LazyMemoryAllocator)
+    by_pointer = device_ops.has_strided_copy() and is_pinned_source(obj)
+    if lazy:
+        host_offset = obj.meta.address
+        host_alignment = LazyMemoryAllocator.PIN_CHUNK_SIZE
+    else:
+        # Offsets relative to the object, under an alignment no smaller than
+        # the object: no copy is split.
+        obj_bytes = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(obj.get_shapes(), obj.get_dtypes(), strict=True)
+        )
+        host_offset = 0
+        host_alignment = 1 << (obj_bytes - 1).bit_length()
+    if not by_pointer:
+        src_bytes = raw.view(torch.uint8).reshape(-1)
+        dst_bytes = buffer.view(torch.uint8).reshape(-1)
     for src_offset, dst_offset, src_pitch, dst_pitch, width, rows in _group_copies(
         obj, spans, layout
     ):
-        dst_bytes.as_strided(
-            (rows, width),
-            (dst_pitch, 1),
-            dst_bytes.storage_offset() + dst_offset,
-        ).copy_(
-            src_bytes.as_strided(
+        if by_pointer:
+            device_ops.lmcache_memcpy_2d_async(
+                buffer.data_ptr() + dst_offset,
+                dst_pitch,
+                obj.data_ptr + src_offset,
+                src_pitch,
+                width,
+                rows,
+                lmcache_native.TransferDirection.H2D,
+                host_offset + src_offset,
+                host_alignment,
+            )
+        else:
+            dst_bytes.as_strided(
                 (rows, width),
-                (src_pitch, 1),
-                src_bytes.storage_offset() + src_offset,
-            ),
-            non_blocking=True,
-        )
+                (dst_pitch, 1),
+                dst_bytes.storage_offset() + dst_offset,
+            ).copy_(
+                src_bytes.as_strided(
+                    (rows, width),
+                    (src_pitch, 1),
+                    src_bytes.storage_offset() + src_offset,
+                ),
+                non_blocking=True,
+            )
 
 
 class AssembledDmaContext(DMAContext):
-    """Assembled chunks on the cache context's stream, staged per batch."""
+    """Assembled chunks on the cache context's stream.
+
+    A run is queued as one native plan when it can be, else staged per batch.
+    """
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
-        """Take no whole-run path: the direct path would need one entry per
-        source column span.
+        """Queue the run as one native plan when every source is pinned
+        local host memory.
+
+        The plan stages each batch with :func:`staging_copies` and launches
+        its kernels within one GIL release. The direct path stays unused: it
+        would need one entry per source column span.
 
         Args:
             transfer: A run of assembled chunks.
 
         Returns:
-            False: every batch goes through run_step.
+            False if the build has no native plan or strided copy, or a
+            source is not pinned local host memory: every batch then goes
+            through run_step, which raises on a batch it stages whose source
+            is not local host memory.
+
+        Raises:
+            ValueError: On a None entry once the plan is taken, or as
+                :func:`staging_copies`; nothing is queued then.
+            LookupError: If a source's L1 is unknown to the storage manager.
         """
-        return False
+        start, end = transfer.chunk_range
+        chunks = [
+            cast(AssembledChunk, chunk)
+            for chunk in transfer.memory_objs[start:end]
+            if chunk is not None
+        ]
+        if not (
+            native_plan_available()
+            and device_ops.has_strided_copy()
+            and all(is_pinned_source(obj) for c in chunks for obj, _ in c.parts)
+            and self._reads_local_host_memory(chunks)
+        ):
+            return False
+        run_object_group_transfer_plan(
+            self._cache_context,
+            transfer.block_ids_gpu,
+            transfer.memory_objs,
+            transfer.object_group_id,
+            transfer.batch_size,
+            transfer.skip_first_n_tokens,
+            transfer.direction,
+            transfer_key=transfer.transfer_key,
+            chunk_range=transfer.chunk_range,
+            build_staging=staging_copies,
+        )
+        return True
 
     def close(self) -> None:
         """Nothing to release: it uses the cache context's stream and slots."""
