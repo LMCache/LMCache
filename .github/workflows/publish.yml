@@ -1042,8 +1042,8 @@ jobs:
 
     # Client payload (docker/Dockerfile.payload.client): the lmcache-client
     # wheel just published plus grpcio. One image per Python minor, for stable
-    # and RC releases; RCs do not move latest-py<minor>. Separate from
-    # publish-image so a failure here never blocks the other images.
+    # and RC releases. Separate from publish-image so a failure here never
+    # blocks the other images.
     publish-image-client-payload:
         name: Build client payload image (py${{ matrix.python }}, ${{ matrix.arch }})
         if: |
@@ -1153,13 +1153,17 @@ jobs:
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
+            # latest-py<minor> moves only for the repository's latest release, so
+            # RCs (pre-releases) and reruns of older releases leave it alone.
             - name: Publish lmcache/lmcache-client-payload manifest
               env:
+                GH_TOKEN: ${{ github.token }}
                 LATEST_TAG: ${{ github.ref_name }}
                 PYTHON_MINOR: ${{ matrix.python }}
               run: |
                 tags=(--tag "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}")
-                if [[ "${LATEST_TAG}" != *rc* ]]; then
+                latest_release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+                if [[ "${LATEST_TAG}" == "${latest_release}" ]]; then
                   tags+=(--tag "lmcache/lmcache-client-payload:latest-py${PYTHON_MINOR}")
                 fi
                 docker buildx imagetools create "${tags[@]}" \
