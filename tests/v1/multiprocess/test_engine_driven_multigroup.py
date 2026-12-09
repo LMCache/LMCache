@@ -263,6 +263,7 @@ def _fanout_ctx(monkeypatch) -> tuple[EngineDrivenTransferContext, list[dict]]:
             engine_kv_format=MagicMock(),
             blocks_in_chunk=2,
             blocks_per_window=1,  # sliding-window group: keeps 1 of 2 blocks/chunk
+            sliding_window=True,
             layout_desc=MagicMock(),
         ),
         worker_transfer._GroupState(
@@ -1219,6 +1220,33 @@ def test_store_multigroup_inline_leaves_out_all_null_chunks(monkeypatch) -> None
     )
     assert future.result(timeout=1) is True
     assert gathered == [] and committed == [] and prepared == []
+
+
+def test_store_multigroup_leaves_out_a_window_that_holds_a_null_block(
+    monkeypatch,
+) -> None:
+    """A sliding-window group stores each chunk's trailing window. A null
+    block before the window is never stored, so that chunk is sent; a null
+    block inside the window is, so that chunk is left out."""
+    ctx, pctx, _ = _inline_worker_ctx(monkeypatch)
+    gathered: list[dict] = []
+
+    def _fake_gather(*_a: Any, **kwargs: Any):
+        gathered.append(kwargs)
+        return [f"chunk{c}" for c in kwargs["chunk_indices"]]
+
+    monkeypatch.setattr(worker_transfer, "gather_paged_kv_to_cpu", _fake_gather)
+    monkeypatch.setattr(pctx, "prepare_store", lambda k, i: None)
+    monkeypatch.setattr(pctx, "commit_store", lambda _k, _i, _chunks: True)
+    kv = {name: torch.zeros(1) for name in ("layer_0", "layer_1", "layer_2")}
+
+    # Group 0 keeps 1 of its 2 blocks per chunk: chunk 0 is [null, 3] and
+    # keeps block 3; chunk 1 is [4, null] and keeps the null block.
+    future = ctx.submit_store(
+        "req", MagicMock(), kv, [[0, 3, 4, 0], [5, 6]], MagicMock(), 2
+    )
+    assert future.result(timeout=1) is True
+    assert [g["chunk_indices"] for g in gathered] == [[0], [0, 1]]
 
 
 def test_store_multigroup_shm_asks_server_to_skip_all_null_chunks(

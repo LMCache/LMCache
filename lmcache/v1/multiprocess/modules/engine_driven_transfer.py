@@ -640,8 +640,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             key: Cache key for the token range to store.
             instance_id: Worker instance identifier.
             skipped_chunks: Per LMCache group, the chunk positions the worker
-                will not store because every engine block in them is the null
-                block. Empty means none; otherwise one entry per registered
+                will not store because the null block stands in for all of
+                their engine blocks, or for part of a sliding-window group's
+                stored window. Empty means none; otherwise one entry per registered
                 group. Only grouped-protocol workers send it.
 
         Returns:

@@ -199,7 +199,7 @@ class EngineDrivenContext(ABC):
             key: Cache key for the token range to store.
             instance_id: Worker instance identifier.
             skipped_chunks: Per group, the chunk positions the worker will not
-                store (all-null engine blocks); the server reserves no slot for
+                store (no valid KV); the server reserves no slot for
                 them. Empty means none.
 
         Returns:
