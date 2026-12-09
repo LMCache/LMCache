@@ -14,7 +14,6 @@ import uuid
 # Third Party
 from prometheus_client import Counter, Gauge
 import torch
-import zmq
 
 # First Party
 from lmcache import torch_dev
@@ -26,41 +25,47 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.utils import (
-    CacheEvent,
-    CacheRemoveEvent,
-    CacheStoreEvent,
-    EngineType,
-    _lmcache_nvtx_annotate,
-    init_logger,
-)
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
-from lmcache.v1.client.transport.errors import REQUEST_FAILURES
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    TransferContext,
+    create_transfer_context,
+)
 from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
     BlockAllocationRecord,
+    EngineType,
     IPCCacheServerKey,
     KVEventBatch,
     KVEventRecord,
+    RequestSnapshot,
+    RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
     expand_engine_block_ids,
     is_kv_writer,
 )
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
-from lmcache.v1.common.utils import LayoutHints
-from lmcache.v1.multiprocess.transport.base import RequestClient
+from lmcache.v1.common.utils import (
+    CacheEvent,
+    CacheRemoveEvent,
+    CacheStoreEvent,
+    LayoutHints,
+    _lmcache_nvtx_annotate,
+)
 from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache.v1.platform.ipc_policy import set_ipc_policy
+from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.request_client import RequestClient
 
 if TYPE_CHECKING:
     # First Party
@@ -118,7 +123,7 @@ class ExtraConfigDefault(enum.Enum):
         obj.default = default
         return obj
 
-    # Timeout (seconds) for blocking MQ requests: initial
+    # Timeout (seconds) for blocking server requests: initial
     # chunk-size query, KV cache registration/unregistration,
     # and other synchronous operations.
     mq_timeout = 300.0
@@ -147,6 +152,7 @@ class ExtraConfigDefault(enum.Enum):
     # VMM IPC instead of legacy CUDA IPC handles; see
     # lmcache.v1.platform.ipc_policy.
     use_vmm_api = False
+    rebuild_sliding_window = False
 
 
 # Backward-compatible aliases for callers that still pass these as
@@ -260,26 +266,41 @@ def get_lmcache_chunk_size(
     req_client: RequestClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
     required_chunk_alignment: int | None = None,
+    client_minimum_chunk_size: int | None = None,
 ) -> int:
-    """
-    Helper function to get or negotiate the LMCache chunk size from the server
+    """Resolve the client effective chunk size from server and model minima.
 
     Args:
         req_client: The LMCache multiprocess request client.
         timeout: Timeout in seconds for the blocking request.
-        required_chunk_alignment: Optional model-derived chunk alignment. When
-            provided, the server rounds its configured minimum chunk size up
-            to a compatible multiple if needed.
+        required_chunk_alignment: Optional model-derived chunk alignment.
+        client_minimum_chunk_size: Optional client-configured minimum.
 
     Returns:
-        An integer representing the LMCache chunk size
+        The larger minimum rounded up to ``required_chunk_alignment``.
+
+    Raises:
+        ValueError: If a minimum or alignment is not positive.
     """
-    if required_chunk_alignment is None:
-        future = req_client.get_chunk_size()
-    else:
-        future = req_client.negotiate_chunk_size(required_chunk_alignment)
-    lmcache_tokens_per_chunk = future.result(timeout=timeout)
-    return lmcache_tokens_per_chunk
+    server_minimum = req_client.get_chunk_size().result(timeout=timeout)
+    if server_minimum <= 0:
+        raise ValueError(
+            f"LMCache server minimum chunk size must be positive, got {server_minimum}"
+        )
+    if client_minimum_chunk_size is not None and client_minimum_chunk_size <= 0:
+        raise ValueError(
+            "LMCache client minimum chunk size must be positive, got "
+            f"{client_minimum_chunk_size}"
+        )
+    alignment = 1 if required_chunk_alignment is None else required_chunk_alignment
+    if alignment <= 0:
+        raise ValueError(f"required_chunk_alignment must be positive, got {alignment}")
+    base = (
+        server_minimum
+        if client_minimum_chunk_size is None
+        else max(server_minimum, client_minimum_chunk_size)
+    )
+    return ((base + alignment - 1) // alignment) * alignment
 
 
 def _verify_recovered_chunk_size(
@@ -287,14 +308,16 @@ def _verify_recovered_chunk_size(
     expected_chunk_size: int,
     timeout: float,
     required_chunk_alignment: int | None,
+    client_minimum_chunk_size: int | None,
     server_url: str,
 ) -> bool:
-    """Re-negotiate after recovery and verify the adapter's cached size."""
+    """Re-resolve after recovery and verify the adapter's cached size."""
     try:
         recovered_chunk_size = get_lmcache_chunk_size(
             req_client,
             timeout=timeout,
             required_chunk_alignment=required_chunk_alignment,
+            client_minimum_chunk_size=client_minimum_chunk_size,
         )
     except Exception:
         logger.exception(
@@ -363,7 +386,7 @@ def _raise_server_unreachable(server_url: str, timeout: float) -> NoReturn:
         '    --kv-transfer-config \'{"kv_connector":'
         '"LMCacheMPConnector","kv_role":"kv_both",'
         '"kv_connector_extra_config":{"lmcache.mp.host":'
-        '"tcp://localhost","lmcache.mp.port":5555}}\'\n'
+        '"grpc://localhost","lmcache.mp.port":5555}}\'\n'
         "See https://docs.lmcache.ai/mp/quickstart.html for details."
     )
     logger.warning(hint)
@@ -448,7 +471,7 @@ def _normalize_adapter_init_args(
             legacy KV worker id from older vLLM MP connectors.
         legacy_block_size: The legacy vLLM block size passed positionally by
             older vLLM MP connectors.
-        mq_timeout: Timeout in seconds for synchronous message queue requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
 
     Returns:
         A tuple of normalized ``(vllm_block_size, parallel_strategy,
@@ -528,11 +551,55 @@ RetrieveResult = bool
 LookupResult = int
 
 
+# Connector extra-config key naming the file that holds the LMCache server's
+# request API key, as opposed to the key this engine accepts inbound.
+_API_KEY_FILE_KEY = "lmcache.mp.api_key_file"
+
+
+def _connector_request_api_key(extra_config: dict[str, Any] | None) -> str | None:
+    """Load the credential this connector sends to the LMCache server.
+
+    The setting exists because the inbound key and the key an engine uses to
+    call the server are different trust domains: with one shared key, every
+    engine can also authenticate to every other service. An engine that only
+    needs to read and write cache entries can therefore be given the server's
+    key alone.
+
+    Args:
+        extra_config: Connector ``kv_connector_extra_config`` mapping.
+
+    Returns:
+        The configured key, or ``None`` when the setting is absent, in which
+        case the request clients keep their environment fallback.
+
+    Raises:
+        ValueError: If the setting is not a string path, or the file does not
+            hold exactly one non-empty key.
+    """
+    if not extra_config:
+        return None
+    path = extra_config.get(_API_KEY_FILE_KEY)
+    if path is None:
+        return None
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"{_API_KEY_FILE_KEY} must be a non-empty path string")
+
+    # First Party
+    from lmcache.v1.common.security.api_key import load_api_keys_from_files
+
+    keys = load_api_keys_from_files([path])
+    if len(keys) != 1:
+        raise ValueError(
+            f"{_API_KEY_FILE_KEY} must name exactly one key file, got {len(keys)}"
+        )
+    return keys[0]
+
+
 class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
         server_urls: list[str],
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -547,7 +614,7 @@ class LMCacheMPSchedulerAdapter:
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
-            context: The ZMQ context
+            context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
@@ -556,7 +623,7 @@ class LMCacheMPSchedulerAdapter:
                 connectors pass the KV worker id here.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking server requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -564,7 +631,7 @@ class LMCacheMPSchedulerAdapter:
                 ``lmcache.mp.`` (e.g., ``lmcache.mp.mq_timeout``). When
                 provided, it overrides ``mq_timeout`` / ``heartbeat_interval``.
             required_chunk_alignment: Optional model-derived chunk alignment
-                used to bind or validate the LMCache server chunk size.
+                used to resolve the client effective chunk size.
             enable_kv_events: Subscribe to CPU events on every backing server.
         """
         (
@@ -580,13 +647,15 @@ class LMCacheMPSchedulerAdapter:
         )
         assert len(server_urls) >= 1, "At least one server url required"
         self._server_urls: list[str] = list(server_urls)
+        request_api_key = _connector_request_api_key(extra_config)
         self.req_clients: dict[str, RequestClient] = {
-            url: RequestClientFactory.create(url, context=context)
+            url: RequestClientFactory.create(url, api_key=request_api_key)
             for url in self._server_urls
         }
         self._nonblocking_lookup_status = (
             ExtraConfigDefault.nonblocking_lookup_status.default
         )
+        client_minimum_chunk_size: int | None = None
         if extra_config is not None:
             cfg = _resolve_extra_config(extra_config)
             mq_timeout = cfg[ExtraConfigDefault.mq_timeout.name]
@@ -594,8 +663,10 @@ class LMCacheMPSchedulerAdapter:
             self._nonblocking_lookup_status = cfg[
                 ExtraConfigDefault.nonblocking_lookup_status.name
             ]
+            client_minimum_chunk_size = extra_config.get("lmcache.mp.chunk_size")
         self._mq_timeout = mq_timeout
         self._required_chunk_alignment = required_chunk_alignment
+        self._client_minimum_chunk_size = client_minimum_chunk_size
 
         # Submitted lookups until cleanup_lookup_result. Each keeps its result
         # once resolved, so repeated checks return the same value after the
@@ -604,6 +675,8 @@ class LMCacheMPSchedulerAdapter:
 
         self.model_name = model_name
         self.parallel_strategy = parallel_strategy
+        self._snapshot_scheduler_id = uuid.uuid4().hex
+        self._snapshot_sequence = 0
 
         # Read chunk size from lmcache
         chunk_sizes: dict[str, int] = {}
@@ -613,6 +686,7 @@ class LMCacheMPSchedulerAdapter:
                     client,
                     timeout=self._mq_timeout,
                     required_chunk_alignment=required_chunk_alignment,
+                    client_minimum_chunk_size=client_minimum_chunk_size,
                 )
             except TimeoutError:
                 for c in self.req_clients.values():
@@ -745,6 +819,7 @@ class LMCacheMPSchedulerAdapter:
             self.lmcache_tokens_per_chunk,
             self._mq_timeout,
             self._required_chunk_alignment,
+            self._client_minimum_chunk_size,
             server_url,
         )
 
@@ -851,7 +926,7 @@ class LMCacheMPSchedulerAdapter:
         replies in flight. Returns the matched token count once every server
         has reported, or None while the prefetch is in progress.
 
-        A LOOKUP or status RPC that is not answered within the MQ timeout
+        A LOOKUP or status RPC that is not answered within ``mq_timeout``
         marks that server unhealthy and makes this return 0 from then on,
         matching the behaviour of a timed-out synchronous submit.
 
@@ -1061,6 +1136,35 @@ class LMCacheMPSchedulerAdapter:
                 os.getpid(), self.model_name, records
             )
 
+    def report_request_snapshot(
+        self,
+        requests: tuple[RequestSnapshotEntry, ...],
+        scheduling_policy: str,
+    ) -> bool:
+        """Submit a snapshot to every backing server without waiting for replies.
+
+        Args:
+            requests: Copied request records; their order is not scheduling order.
+            scheduling_policy: vLLM scheduling policy name, such as ``fcfs``.
+
+        Returns:
+            True if submitted, False if skipped because the adapter is unhealthy.
+        """
+        if not self.is_healthy:
+            return False
+
+        self._snapshot_sequence += 1
+        snapshot = RequestSnapshot(
+            scheduler_id=self._snapshot_scheduler_id,
+            sequence=self._snapshot_sequence,
+            model_name=self.model_name,
+            scheduling_policy=scheduling_policy,
+            requests=requests,
+        )
+        for client in self.req_clients.values():
+            client.report_request_snapshot(snapshot)
+        return True
+
     # Helper functions
     def _buffer_kv_events(self, events: Sequence[CacheEvent]) -> None:
         """Append events to the buffer vLLM drains and update its metrics."""
@@ -1231,7 +1335,7 @@ class LMCacheMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -1246,7 +1350,7 @@ class LMCacheMPWorkerAdapter:
 
         Args:
             server_url: LMCache multiprocess request server URL.
-            context: The ZMQ context.
+            context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
@@ -1254,7 +1358,7 @@ class LMCacheMPWorkerAdapter:
                 legacy KV worker id from older vLLM connectors.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking server requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -1262,7 +1366,7 @@ class LMCacheMPWorkerAdapter:
                 ``lmcache.mp.`` (e.g., ``lmcache.mp.mq_timeout``). When
                 provided, it overrides ``mq_timeout`` / ``heartbeat_interval``.
             required_chunk_alignment: Optional model-derived chunk alignment
-                used to bind or validate the LMCache server chunk size.
+                used to resolve the client effective chunk size.
 
         Raises:
             TypeError: If the connector argument shape is unsupported.
@@ -1280,7 +1384,12 @@ class LMCacheMPWorkerAdapter:
             legacy_block_size,
             mq_timeout,
         )
+        worker_set_id = (extra_config or {}).get("lmcache.mp.worker_set_id")
+        if worker_set_id is not None and not isinstance(worker_set_id, str):
+            raise ValueError("lmcache.mp.worker_set_id must be a string")
+        self._worker_set_id = worker_set_id
         self._mp_server_launcher = None
+        client_minimum_chunk_size: int | None = None
         if extra_config is not None:
             # Only connectors that pass the actual vLLM worker rank can elect a
             # unique local server owner.
@@ -1290,17 +1399,18 @@ class LMCacheMPWorkerAdapter:
                 self._mp_server_launcher = maybe_start_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
+                    api_key=_connector_request_api_key(extra_config),
                 )
             elif supports_autostart:
                 wait_for_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
+                    api_key=_connector_request_api_key(extra_config),
                 )
             cfg = _resolve_extra_config(extra_config)
             mq_timeout = cfg[ExtraConfigDefault.mq_timeout.name]
             heartbeat_interval = cfg[ExtraConfigDefault.heartbeat_interval.name]
+            client_minimum_chunk_size = extra_config.get("lmcache.mp.chunk_size")
             # Only treat ``mp_transfer_mode`` as an explicit override when
             # the user actually set it in extra_config; otherwise leave it
             # as ``None`` so ``create_transfer_context`` can still consult
@@ -1318,10 +1428,14 @@ class LMCacheMPWorkerAdapter:
             )
         else:
             self._mp_transfer_mode = None
-        self.req_client = RequestClientFactory.create(server_url, context=context)
+        self.req_client = RequestClientFactory.create(
+            server_url,
+            api_key=_connector_request_api_key(extra_config),
+        )
         self._mq_timeout = mq_timeout
         self._server_url = server_url
         self._required_chunk_alignment = required_chunk_alignment
+        self._client_minimum_chunk_size = client_minimum_chunk_size
 
         # Instance id for GPU worker. uuid4-derived (OS entropy) rather
         # than os.getpid() to avoid collision in containerized deployments.
@@ -1390,6 +1504,7 @@ class LMCacheMPWorkerAdapter:
                 self.req_client,
                 timeout=self._mq_timeout,
                 required_chunk_alignment=required_chunk_alignment,
+                client_minimum_chunk_size=client_minimum_chunk_size,
             )
         except TimeoutError:
             self.req_client.close()
@@ -1415,10 +1530,8 @@ class LMCacheMPWorkerAdapter:
         self._health_event = threading.Event()
         self._health_event.set()
 
-        # Heartbeat thread is created but NOT started yet.
-        # It will be lazily started on the first store or retrieve
-        # request, by which time vLLM is fully ready (model loaded,
-        # KV caches allocated, warmup & CUDA graph capture done).
+        # The connector starts heartbeat after startup-ready registration.
+        # Old vLLM and direct adapter users retain lazy start on first transfer.
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
@@ -1529,6 +1642,10 @@ class LMCacheMPWorkerAdapter:
         )
         self._send_register_kv_caches_request(kv_caches)
 
+    def start_heartbeat(self) -> None:
+        """Start heartbeat once after ready registration, without waiting for I/O."""
+        self._ensure_heartbeat_started()
+
     def unregister_kv_caches(self) -> None:
         """Drop the server's registration of the KV caches so the engine can
         release their memory.
@@ -1604,6 +1721,7 @@ class LMCacheMPWorkerAdapter:
             req_client=self.req_client,
             mode=self._mp_transfer_mode,
             fd_channel_path=fd_channel_path_for_url(self._server_url),
+            worker_set_id=self._worker_set_id,
         )
 
     def _send_register_kv_caches_request(
@@ -1693,14 +1811,9 @@ class LMCacheMPWorkerAdapter:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Lazily start the heartbeat on first store or retrieve.
+        """Start once, after readiness or on direct adapter users' first I/O.
 
-        The heartbeat starts healthy (the event was set at construction). A
-        live worker pings every interval, refreshing its server-side
-        ``last_seen``, so it is never reaped while alive -- no re-registration
-        is needed at startup, and the first store/retrieve is not gated. The
-        recover callback still re-registers on a genuine unhealthy->healthy
-        edge (server restart).
+        Registration-aware probes recover lost KV state before restoring health.
         """
         if self._heartbeat is not None:
             return
@@ -1714,8 +1827,54 @@ class LMCacheMPWorkerAdapter:
                 instance_id=self.instance_id,
             )
             heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.start()
             self._heartbeat = heartbeat
+
+    def _probe_registration(self) -> bool | None:
+        """Probe primary KV state, except while the engine has released it."""
+        with self._registration_lock:
+            context = None if self._kv_caches_released else self.transfer_ctx
+        if context is None:
+            return (
+                True
+                if send_ping(
+                    self.req_client, self._heartbeat_interval, self.instance_id
+                )
+                else None
+            )
+        registration_type = (
+            "register_kv_cache_engine_driven_context"
+            if isinstance(context, EngineDrivenTransferContext)
+            else "register_kv_cache"
+        )
+        deadline = time.monotonic() + self._heartbeat_interval
+        try:
+            probe = self.req_client.ping_registered(self.instance_id, registration_type)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            return probe.result(timeout=remaining)
+        except REQUEST_FAILURES:
+            logger.debug("Worker registration probe failed", exc_info=True)
+
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            capabilities = self.req_client.get_experimental()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            features = capabilities.result(timeout=remaining)
+        except REQUEST_FAILURES:
+            logger.debug("Worker heartbeat capability check failed", exc_info=True)
+            return None
+        if "ping_registered" in features:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
+            return True
+        return None
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
@@ -1727,9 +1886,9 @@ class LMCacheMPWorkerAdapter:
         return heartbeat is not None and heartbeat.stop_requested
 
     def _reregister_kv_caches_callback(self) -> bool:
-        """Heartbeat recover callback: re-register KV caches after the
-        server returns. Runs on the heartbeat thread, before the health
-        event is set.
+        """Re-register KV caches after an outage or missing-registration probe.
+
+        Runs on the heartbeat thread before the health event is set.
 
         Returns:
             ``True`` if nothing needs re-registering or registration
@@ -1746,6 +1905,7 @@ class LMCacheMPWorkerAdapter:
             self.lmcache_tokens_per_chunk,
             self._mq_timeout,
             self._required_chunk_alignment,
+            self._client_minimum_chunk_size,
             self._server_url,
         ):
             return False
@@ -2083,7 +2243,11 @@ class LMCacheMPWorkerAdapter:
             IDs that have not been returned before.
         """
         if self.dispatcher is not None:
-            dispatch(self.dispatcher, "reclaim")
+            dispatch(
+                self.dispatcher,
+                "reclaim",
+                finished_req_ids=finished_req_ids_from_engine,
+            )
 
         # If unhealthy, drain all pending futures immediately
         if not self.is_healthy:
@@ -2382,6 +2546,9 @@ class LMCacheMPWorkerAdapter:
         """
         if not need_flush_before_forward:
             return
+        # Preempted requests restart from scratch, so drop their query tables.
+        if self.dispatcher is not None:
+            dispatch(self.dispatcher, "handle_preemptions")
         transfer_ctx = self.transfer_ctx
         if not self.is_healthy or transfer_ctx is None:
             return

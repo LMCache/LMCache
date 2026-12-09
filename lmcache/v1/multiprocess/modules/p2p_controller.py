@@ -13,7 +13,13 @@ import httpx
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.periodic_thread import (
+    PeriodicThread,
+    ThreadLevel,
+    ThreadRunSummary,
+    create_periodic_thread,
+)
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
@@ -42,12 +48,6 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.periodic_thread import (
-    PeriodicThread,
-    ThreadLevel,
-    ThreadRunSummary,
-    create_periodic_thread,
-)
 
 logger = init_logger(__name__)
 
@@ -64,42 +64,44 @@ _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.
 _P2P_WRITE_TAG = "p2p"
 
 
-def _group_keys_by_object_group(
+def _group_keys_by_object_group_and_rank(
     keys: list[ObjectKey],
     group_layout_descs: dict[int, MemoryLayoutDesc],
 ) -> list[GroupedObjectKeys]:
-    """Bucket a flat key list into one key row per object group.
+    """Bucket a flat key list into one key row per ``(object group, kv rank)``.
 
-    Each object group becomes a single row holding its keys in request
-    order (kv ranks mixed), paired with that group's layout.
+    With ``"full"`` fetching each key is looked up on its own, so rows only
+    need equal lengths and one layout each. The requester sends one
+    equal-length row per ``(object group, kv rank)``; bucketing on both
+    fields rebuilds those rows.
 
     Args:
         keys: The keys received over RPC, in request order.
         group_layout_descs: Memory layout per object group id.
 
     Returns:
-        One :class:`GroupedObjectKeys` per object group, in first-seen order.
-        Empty when ``keys`` is empty, when the object groups received
-        different numbers of keys, or when a key's object group has no entry
-        in ``group_layout_descs``.
+        One :class:`GroupedObjectKeys` per ``(object group, kv rank)``, in
+        first-seen order, each paired with its object group's layout. Empty
+        when ``keys`` is empty, when the rows have different numbers of keys,
+        or when a key's object group has no entry in ``group_layout_descs``.
 
     Note:
-        Now we only do ``"full"`` fetching.
+        Only ``"full"`` fetching.
     """
-    by_group: dict[int, list[ObjectKey]] = {}
+    by_row: dict[tuple[int, int], list[ObjectKey]] = {}
     for key in keys:
-        by_group.setdefault(key.object_group_id, []).append(key)
-    group_sizes = {gid: len(group_keys) for gid, group_keys in by_group.items()}
-    if len(set(group_sizes.values())) > 1:
+        by_row.setdefault((key.object_group_id, key.kv_rank), []).append(key)
+    row_sizes = {row: len(row_keys) for row, row_keys in by_row.items()}
+    if len(set(row_sizes.values())) > 1:
         logger.error(
-            "P2P lookup: object groups received different numbers of keys "
-            "(%s); treating all %d keys as misses",
-            group_sizes,
+            "P2P lookup: (object group, kv rank) rows received different "
+            "numbers of keys (%s); treating all %d keys as misses",
+            row_sizes,
             len(keys),
         )
         return []
     rows: list[GroupedObjectKeys] = []
-    for object_group_id, group_keys in by_group.items():
+    for (object_group_id, _), row_keys in by_row.items():
         layout_desc = group_layout_descs.get(object_group_id)
         if layout_desc is None:
             logger.error(
@@ -112,7 +114,7 @@ def _group_keys_by_object_group(
             return []
         rows.append(
             GroupedObjectKeys(
-                keys=group_keys,
+                keys=row_keys,
                 object_group_id=object_group_id,
                 layout_desc=layout_desc,
             )
@@ -159,7 +161,7 @@ class _P2PLookupJob:
 
     key_groups: list[GroupedObjectKeys]
     """ The same keys as submitted to the storage manager, one row per
-    object group; the status result is one bitmap per row """
+    (object group, kv rank); the status result is one bitmap per row """
 
     submitted_at: float
     """ ``time.monotonic()`` when the lookup was submitted; a job older than
@@ -335,7 +337,7 @@ class P2PController(DiscoverableModule):
             task_id = self._next_task_id
             self._next_task_id += 1
 
-        key_groups = _group_keys_by_object_group(keys, group_layout_descs)
+        key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
         if key_groups:
             # NOTE: only objects already resident in the local DRAM L1 (the L1
             # registered with the transfer channel) are locked, from no other
@@ -780,6 +782,9 @@ class P2PController(DiscoverableModule):
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
             lookup_timeout_s=self._p2p_config.lookup_timeout,
             load_timeout_s=self._p2p_config.load_timeout,
+            write_enabled=self._p2p_config.enable_write,
+            store_timeout_s=self._p2p_config.store_timeout,
+            write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)

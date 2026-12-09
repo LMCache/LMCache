@@ -331,12 +331,16 @@ Verification
 Start LMCache server.  The worker below uses the engine-driven
 transfer path, which the server only loads when
 ``--supported-transfer-mode`` is ``engine_driven`` or ``auto`` (the
-default is ``lmcache_driven``):
+default is ``lmcache_driven``).  ``--shm-name`` together with
+``--no-l1-use-lazy`` gives the engine-driven path a shared-memory pool;
+without them KV chunks are serialised through the request channel, which
+is much slower (see :ref:`mp-transfer-mode`):
 
 .. code-block:: bash
 
     lmcache server --l1-size-gb 10 --eviction-policy LRU --port 5555 \
-        --supported-transfer-mode engine_driven
+        --supported-transfer-mode engine_driven \
+        --shm-name lmcache_pool --no-l1-use-lazy
 
 Run vLLM with MP connector. If you want a specific torch device category, set
 ``DEVICE_TYPE``. Backends that share one device type are selected automatically
@@ -354,7 +358,7 @@ when exactly one reports available. If multiple backends report available, set
             "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
-                "lmcache.mp.host": "tcp://localhost",
+                "lmcache.mp.host": "grpc://localhost",
                 "lmcache.mp.port": "5555",
                 "lmcache.mp.mp_transfer_mode": "engine_driven"
             }
@@ -509,6 +513,14 @@ checks — both must succeed, otherwise the factory raises
    :attr:`~lmcache.v1.platform.base.device_spec.DeviceSpec.ipc_wrapper_cls`.
    :func:`~lmcache.v1.platform.resolve_kv_wrapper_factory` reads that
    binding off the registered spec — no separate registry / auto-scan.
+   The wrapper names its MessagePack descriptor in ``wire_type``: a
+   ``msgspec.Struct`` subclass of
+   :class:`~lmcache.v1.platform.base.ipc_wire.IPCData` with a unique
+   ``tag``, defined in your device package. Only wire types of registered
+   wrappers decode on the receiving side. If the exporting process can
+   choose among several wrappers, also override
+   :attr:`~lmcache.v1.platform.base.device_spec.DeviceSpec.ipc_wrapper_types`
+   to list all of them.
 2. ``DeviceSpec.is_lmcache_driven_available()`` must return ``True``
    (the base-class default is ``False``; a device with the complete
    handle-transfer stack overrides it to ``True``).
@@ -525,6 +537,36 @@ that hook; the default ``DeviceSpec.create_cache_context`` raises
 ``NotImplementedError`` so a missing override surfaces loudly instead
 of silently falling back.  The cache context itself manages the KV
 cache layout and pointers used for IPC transfer.
+
+The KV and Q-ring server factories pass their default ``ObjectGroupTransfer``
+callback as the keyword-only ``object_group_transfer`` constructor argument.
+Custom contexts must accept and forward it to ``BaseCacheContext.__init__``
+when using the default full-chunk transfer implementation. A custom
+``LMCacheDrivenTransferModule._create_cache_context`` override must supply the
+callback when constructing such a context. ``transfer_object_group`` remains
+the device override point. The callback defaults to ``None`` for layout-only
+contexts; invoking the base transfer method without it raises ``RuntimeError``.
+Transfer completion and storage commit remain the caller's responsibility.
+
+Storage registration is supplied separately by the server through
+``create_cache_context(..., buffer_registration=...)``. The factory builds
+the context with the existing ``DeviceSpec`` arguments, then invokes
+``BaseCacheContext.register_staging_buffer``. A device with a registerable
+staging allocation overrides this hook, registers on its transfer stream,
+and retains the supplied ``common.buffer_registration.BufferRegistration``
+implementation only after success. Its ``close`` drains the stream and
+deregisters before releasing the allocation. The default hook is a no-op.
+If registration fails, the factory closes the context before propagating
+the error. Direct CUDA/MUSA context construction does not implicitly
+register with GDS; custom server factories using GDS must supply the adapter
+or invoke the registration hook before submitting transfers.
+
+The LMCache-driven transfer path also keeps one DMA context per transfer
+engine on the cache context; ``register_kv_cache`` builds them. A cache
+context's ``close`` must call ``self.close_dma_contexts()`` before it
+releases the KV mappings. Optionally override ``create_dma_stream(self)`` to
+return a new stream on the device; an engine that wants a stream of its own
+asks for one there, and without the override it gets the context's stream.
 
 Host-side pinning via ``pin_memory_backend`` is *optional* and only
 affects staging-buffer performance; it is not required to enable
@@ -665,7 +707,7 @@ References
    * - Torch ops baseline
      - ``lmcache/v1/platform/torch_ops.py``
    * - Ops types and enums
-     - ``lmcache/v1/platform/ops_types.py``
+     - ``lmcache/v1/common/ops_types.py``
    * - Event IPC base
      - ``lmcache/v1/platform/base/event_ipc.py``
    * - Backend loading (``resolve_device_ops`` / ``_detect_device``)

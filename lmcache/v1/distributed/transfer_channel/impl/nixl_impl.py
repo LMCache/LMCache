@@ -14,7 +14,8 @@ import msgspec
 import zmq
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_channel.api import (
     TransferChannelAddress,
     TransferChannelTransferResult,
@@ -28,7 +29,6 @@ from lmcache.v1.distributed.transfer_channel.abstract import (
 from lmcache.v1.distributed.transfer_channel.factory import (
     register_transfer_channel_factory,
 )
-from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
 
 if TYPE_CHECKING:
     # Third Party
@@ -191,6 +191,34 @@ class NixlTransferChannelClient(TransferChannelClient):
             finished=True, succeeded_mask=[False] * len(remote_addresses)
         )
 
+    def cancel(self, task_id: int) -> bool:
+        """Try to stop a task; see the base class.
+
+        Releasing an active nixl transfer asks nixl to cancel it, and raises
+        while it cannot be cancelled yet.
+
+        Args:
+            task_id: The ID of the transfer task to stop.
+
+        Returns:
+            True once the transfer is stopped and released; False while it is
+            still running.
+
+        Raises:
+            KeyError: ``task_id`` is unknown or was already reported finished.
+        """
+        with self._lock:
+            if task_id not in self._tasks:
+                raise KeyError(f"Unknown transfer task id: {task_id}")
+            handle = self._tasks[task_id][0]
+        try:
+            self._ctx.agent.release_xfer_handle(handle)
+        except Exception:  # noqa: BLE001 - nixl raises while the transfer runs
+            return False
+        with self._lock:
+            self._tasks.pop(task_id, None)
+        return True
+
     def close(self) -> None:
         """
         Close the transfer channel, releasing any pending tasks and the remote handle.
@@ -268,9 +296,9 @@ class NixlTransferChannelServer(TransferChannelServer):
     """
     Note:
         The server uses a ZMQ REP socket for the metadata handshake.
-        It's not using LMCache MQ because we think that's an overkill
+        It's not using the LMCache request transport because we think that's an overkill
         and we don't want to register the transfer-channel specific
-        functions into the global LMCache MQ.
+        functions into the global LMCache request transport.
     """
 
     def __init__(

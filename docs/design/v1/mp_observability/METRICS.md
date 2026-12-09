@@ -27,8 +27,8 @@ registered separately from this transport setup and use the
 When `ObservabilityConfig.grpc_metrics_enabled` resolves to true,
 `init_otel_metrics()` also registers gRPC Python's official OpenTelemetry
 observability plugin with the same `MeterProvider`. The MP server resolves the
-default (`None`) from the request transport: enabled for gRPC, disabled for
-ZMQ. These metrics come from gRPC Core rather than the LMCache EventBus and
+default (`None`) from the request transport: enabled for gRPC, the default
+transport. These metrics come from gRPC Core rather than the LMCache EventBus and
 therefore use the upstream `grpc.*` namespace instead of the `lmcache_mp.*`
 prefix. The integration depends on `grpcio-observability`, which upstream
 currently distributes for Linux.
@@ -152,7 +152,7 @@ the timeout rate per class.
 
 **What it answers:** how often are operations timing out, and of which kind?
 Should stay near zero in healthy operation; a rising rate signals an
-overloaded or stuck MQ/transfer/adapter path.
+overloaded or stuck request/transfer/adapter path.
 
 ---
 
@@ -295,8 +295,7 @@ sum(rate(lmcache_mp_lookup_early_exit_requests_total[5m])) by (reason)
 > context matches, empty `chunk_hashes`) contribute `0` tokens to all four
 > token counters, `0` keys to both key counters, and `+1` to `lookups` and `lookup_early_exit{reason}`, and
 > abandoned lookups (client never polls `query_prefetch_status`)
-> contribute to neither.  See
-> [L1_L2_HIT_RATE_PLAN.md](L1_L2_HIT_RATE_PLAN.md) for the full rationale.
+> contribute to neither.
 
 ---
 

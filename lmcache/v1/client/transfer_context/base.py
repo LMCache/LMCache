@@ -2,7 +2,6 @@
 """Non-GPU context abstractions and utilities for multiprocess transport.
 
 This module provides:
-- ``EngineDrivenContextMetadata``: layout metadata dataclass for non-CUDA workers.
 - ``EngineDrivenContext``: abstract base class with a two-phase prepare/commit
   interface for CPU-side KV data transfer. Concrete implementations each decide
   *how* data is serialised and transported.
@@ -17,12 +16,9 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import lru_cache
 from typing import TYPE_CHECKING
-import inspect
 import threading
 import time
 
@@ -30,14 +26,13 @@ import time
 import torch
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.utils import EngineType
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.api import MemoryLayoutDesc
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import LayoutHints
-from lmcache.v1.distributed.api import MemoryLayoutDesc
-from lmcache.v1.multiprocess.transport.base import RequestClient
 from lmcache.v1.platform import resolve_device_ops
-from lmcache.v1.platform.native_block_transfer import transfer_with_address_kernel
+from lmcache.v1.transport.request_client import RequestClient
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
@@ -47,50 +42,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-@lru_cache(maxsize=None)
-def _detect_block_transfer_accepts_tensor(transfer_fn: Callable[..., None]) -> bool:
-    """Inspect the selected transfer op, caching capabilities per callable.
-
-    Tensor-capable ops receive tensor lists directly. Native pointer-only ops
-    (including uninspectable pybind functions) need pointer conversion and
-    pinned host buffers. A process may use both CPU and accelerator ops.
-    """
-    try:
-        # TODO: Replace annotation inspection with an explicit ops capability.
-        sig = inspect.signature(transfer_fn)
-        param = sig.parameters.get("lmcache_objects_ptrs")
-        if param is not None and param.annotation is not inspect.Parameter.empty:
-            return "Tensor" in str(param.annotation)
-    except (ValueError, TypeError):
-        pass
-    return False
-
-
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class EngineDrivenContextMetadata:
-    """Non-GPU context layout metadata for non-CUDA workers.
-
-    Attributes:
-        layout_desc: Memory layout descriptor used to interpret chunk payloads
-            (group 0's layout for multi-group workers).
-        block_size: Number of tokens per paged block.
-        use_mla: Whether the worker KV format is MLA.
-        group_layouts: Per-LMCache-group layouts for multi-group (hybrid-KV)
-            workers, in protocol group order. ``None`` means single-group.
-        group_windows: Per-group trailing-chunk windows parallel to
-            ``group_layouts`` (``-1`` = full attention). A retrieve serves
-            only each group's in-window suffix. ``None`` means every group is
-            full attention.
-    """
-
-    layout_desc: MemoryLayoutDesc
-    block_size: int
-    use_mla: bool
-    group_layouts: "list[MemoryLayoutDesc] | None" = None
-    group_windows: "list[int] | None" = None
 
 
 class ContextClosedError(RuntimeError):
@@ -113,7 +65,7 @@ class EngineDrivenContext(ABC):
     Args:
         metadata: Layout metadata describing the chunk format.
         req_client: Transport-neutral client used for server requests.
-        mq_timeout: Timeout in seconds for blocking MQ requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
     """
 
     def __init__(
@@ -273,8 +225,13 @@ class EngineDrivenContext(ABC):
         )
 
     @abstractmethod
-    def commit_retrieve(self, key: IPCCacheServerKey, instance_id: int) -> bool:
-        """Commit retrieve. Inline: no-op. Shm: release read locks."""
+    def commit_retrieve(
+        self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
+    ) -> bool:
+        """Commit retrieve. Inline: no-op. Shm: release read locks.
+
+        ``failed`` tells the server the worker did not get or apply the data.
+        """
         ...
 
     @abstractmethod
@@ -300,7 +257,7 @@ def create_engine_driven_context(
     Args:
         metadata: Layout metadata for the non-GPU context.
         req_client: Transport-neutral client used for server requests.
-        mq_timeout: Timeout in seconds for blocking MQ requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
         shm_name: Shared-memory segment name. Empty values force inline mode.
         pool_size: Shared-memory pool size in bytes. Non-positive values force
             inline mode.
@@ -464,9 +421,6 @@ def gather_paged_kv_to_cpu(
     # KV tensors, not process-wide accelerator availability, select the ops.
     device = get_device(normalized)
     device_ops = resolve_device_ops(device.type)
-    accepts_tensor = _detect_block_transfer_accepts_tensor(
-        device_ops.multi_layer_block_kv_transfer
-    )
     if engine_kv_format is None:
         engine_kv_format = fmt
 
@@ -507,21 +461,20 @@ def gather_paged_kv_to_cpu(
             f"gathered chunks ({len(iter_indices)})"
         )
 
-    # The address-taking native kernel reads host chunks directly, so chunks
-    # allocated here for it are pinned; ``transfer_with_address_kernel``
-    # stages an unpinned ``out``.
-    requires_pinned = not accepts_tensor
-
     if out is None:
         # One object plane per K/V entry: MLA and fused-K/V formats
         # (kv_size == 1) store a single plane, split formats store K and V.
+        # Prefer pinned output so a DMA-capable backend can fill it in
+        # place; whether it can is the platform's call, not this layer's.
+        # A CPU peer has no DMA path, so it stays pageable.
+        prefer_pinned = device.type != "cpu"
         if get_kv_size(normalized, engine_kv_format) == 1:
             chunks = [
                 torch.empty(
                     (num_layers, window_tokens, content_size),
                     dtype=get_dtype(normalized, engine_kv_format),
                     device=torch.device("cpu"),
-                    pin_memory=requires_pinned,
+                    pin_memory=prefer_pinned,
                 )
                 for _ in iter_indices
             ]
@@ -531,7 +484,7 @@ def gather_paged_kv_to_cpu(
                     (2, num_layers, window_tokens, content_size),
                     dtype=get_dtype(normalized, engine_kv_format),
                     device=torch.device("cpu"),
-                    pin_memory=requires_pinned,
+                    pin_memory=prefer_pinned,
                 )
                 for _ in iter_indices
             ]
@@ -554,45 +507,17 @@ def gather_paged_kv_to_cpu(
         selected_block_ids.extend(chunk[-bpw:])
 
     if selected_block_ids:
-        if accepts_tensor:
-            # Python fallback: accepts tensor list directly for all params.
-            paged_arg = normalized
-            objs_arg = chunks
-            block_ids_arg = selected_block_ids
-
-            # call kernel in one shot
-            device_ops.multi_layer_block_kv_transfer(
-                paged_arg,
-                objs_arg,
-                block_ids_arg,
-                device,
-                lmcache_native.TransferDirection.D2H,
-                shape_desc,
-                window_tokens,
-                engine_kv_format,
-                0,
-            )
-
-        else:
-            # Compiled CUDA/XPU/NPU kernel: it takes addresses, so the platform
-            # helper builds them and stages an unpinned ``out`` in place.
-            transfer_with_address_kernel(
-                device_ops.multi_layer_block_kv_transfer,
-                normalized,
-                chunks,
-                selected_block_ids,
-                device,
-                lmcache_native.TransferDirection.D2H,
-                shape_desc,
-                window_tokens,
-                engine_kv_format,
-                0,
-            )
-
-    # Fast path: The async GPU copy might still be in progress.
-    # We intentionally omit synchronization here for performance.
-    # WARNING: The caller MUST explicitly synchronize the KV tensor device
-    # before consuming these chunks to ensure data validity.
+        device_ops.multi_layer_block_kv_transfer(
+            normalized,
+            chunks,
+            selected_block_ids,
+            device,
+            lmcache_native.TransferDirection.D2H,
+            shape_desc,
+            window_tokens,
+            engine_kv_format,
+            0,
+        )
 
     return chunks
 
@@ -638,6 +563,9 @@ def scatter_cpu_to_paged_kv(
             a positive multiple of the physical slots per block.
     """
     # First Party
+    from lmcache.v1.common.attn_window import (
+        recalculate_blocks_to_skip,
+    )
     from lmcache.v1.common.utils import (
         get_block_size,
         get_device,
@@ -646,13 +574,6 @@ def scatter_cpu_to_paged_kv(
         make_page_buffer_shape_desc,
         normalize_kv_and_discover_format,
         resolve_block_stride_and_log_layout,
-    )
-
-    # Local like the rest: object_group_transfer pulls in the GPU connector and
-    # distributed stack (serde needs `cryptography`), which would otherwise load
-    # for every importer of transfer_context, e.g. the ATOM integration.
-    from lmcache.v1.multiprocess.object_group_transfer import (
-        recalculate_blocks_to_skip,
     )
 
     if not chunks:
@@ -673,9 +594,6 @@ def scatter_cpu_to_paged_kv(
     )
     device = get_device(normalized)
     device_ops = resolve_device_ops(device.type)
-    accepts_tensor = _detect_block_transfer_accepts_tensor(
-        device_ops.multi_layer_block_kv_transfer
-    )
     if engine_kv_format is None:
         engine_kv_format = fmt
 
@@ -734,40 +652,14 @@ def scatter_cpu_to_paged_kv(
     if not selected_block_ids:
         return
 
-    if accepts_tensor:
-        # Python fallback: accepts tensor list directly for all params.
-        paged_arg = normalized
-        objs_arg = chunks
-        block_ids_arg = selected_block_ids
-
-        device_ops.multi_layer_block_kv_transfer(
-            paged_arg,
-            objs_arg,
-            block_ids_arg,
-            device,
-            lmcache_native.TransferDirection.H2D,
-            shape_desc,
-            window_tokens,
-            engine_kv_format,
-            skip_prefix_window,
-        )
-    else:
-        # Compiled CUDA/XPU/NPU kernel: it takes addresses, so the platform
-        # helper builds them; it pins unpinned chunks into temporaries and
-        # synchronizes before returning, so they outlive the async reads.
-        transfer_with_address_kernel(
-            device_ops.multi_layer_block_kv_transfer,
-            normalized,
-            chunks,
-            selected_block_ids,
-            device,
-            lmcache_native.TransferDirection.H2D,
-            shape_desc,
-            window_tokens,
-            engine_kv_format,
-            skip_prefix_window,
-        )
-    # Fast path: The async GPU copy might still be in progress.
-    # We intentionally omit synchronization here for performance.
-    # WARNING: The caller MUST explicitly synchronize the KV tensor device
-    # before consuming these chunks to ensure data validity.
+    device_ops.multi_layer_block_kv_transfer(
+        normalized,
+        chunks,
+        selected_block_ids,
+        device,
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        window_tokens,
+        engine_kv_format,
+        skip_prefix_window,
+    )
