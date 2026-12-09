@@ -996,12 +996,8 @@ class LookupModule(DiscoverableModule):
         # hit prefix, sliding-window groups only its in-window suffix).
         # The unfull chunk's owners join the full chunks', so a retrieve and
         # free_lookup_locks release it on the L1 that holds its locks.
-        session = (
-            self._ctx.session_manager.get(job.request_id)
-            if job.early_exit_reason == "no_gpu_context"
-            else self._ctx.session_manager.get_or_create(
-                job.request_id, job.token_hasher
-            )
+        session = self._ctx.session_manager.get_or_create(
+            job.request_id, job.token_hasher
         )
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
             self._lock_unfull_chunk(
@@ -1010,12 +1006,11 @@ class LookupModule(DiscoverableModule):
             if job.unfull_chunk_lookup_key is not None
             else (0, 0, {})
         )
-        if session is not None:
-            session.record_prefetch_result(
-                found_count,
-                tuple(range(job.attn_desc.num_object_groups)),
-                {**result.l1_owners, **unfull_chunk_owners},
-            )
+        session.record_prefetch_result(
+            found_count,
+            tuple(range(job.attn_desc.num_object_groups)),
+            {**result.l1_owners, **unfull_chunk_owners},
+        )
 
         chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size

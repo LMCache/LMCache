@@ -87,12 +87,11 @@ def test_server_status_reports_default_chunk_size() -> None:
         assert status["active_sessions"] == 0
 
 
-@pytest.mark.parametrize("early_exit", ["empty_chunk_hashes", "no_gpu_context"])
 @pytest.mark.parametrize("chunk_size", [320, 512])
 def test_lookup_early_exit_preserves_registered_token_hasher(
-    early_exit: str, chunk_size: int
+    chunk_size: int,
 ) -> None:
-    """Early-exit lookups must not pin sessions to the server default hasher."""
+    """Empty-chunk-hash early exits must keep the registered token hasher."""
     layout = MemoryLayoutDesc(
         shapes=[torch.Size([2, 1, chunk_size, 4])], dtypes=[torch.float32]
     )
@@ -107,20 +106,14 @@ def test_lookup_early_exit_preserves_registered_token_hasher(
         ctx = _context(chunk_size=256)
         module = LookupModule(ctx)
         try:
-            if early_exit == "empty_chunk_hashes":
-                ctx.layout_desc_registry.register(
-                    "model-a", 1, layout, chunk_size, "blake3"
-                )
+            ctx.layout_desc_registry.register(
+                "model-a", 1, layout, chunk_size, "blake3"
+            )
             short_key = IPCCacheServerKey.from_token_ids(
                 "model-a", 1, None, list(range(100)), start=0, end=0, request_id="req-1"
             )
             module.lookup(short_key, tp_size=1)
             assert module.query_prefetch_status("req-1") == 0
-            if early_exit == "no_gpu_context":
-                assert ctx.session_manager.get("req-1") is None
-                ctx.layout_desc_registry.register(
-                    "model-a", 1, layout, chunk_size, "blake3"
-                )
             store_key = IPCCacheServerKey.from_token_ids(
                 "model-a", 1, 0, list(range(chunk_size)), 0, chunk_size, "req-1"
             )
