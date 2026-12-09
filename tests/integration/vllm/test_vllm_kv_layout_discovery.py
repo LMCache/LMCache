@@ -213,6 +213,25 @@ class TestVllmLayoutHints:
         assert hints["kv_layout"] == "NHD"
         assert hints.get("kv_layout_is_fallback", False) == (not explicit_nhd)
 
+    def test_legacy_programmatic_nhd_override_allows_split_kv(self, monkeypatch):
+        # First Party
+        from lmcache.v1.common.kv_format.detectors.vllm import VLLM_Detector
+        import lmcache.lmcache_native as lmcache_native
+
+        monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cuda")
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends.utils",
+            get_kv_cache_layout=lambda: "NHD",
+            _KV_CACHE_LAYOUT_OVERRIDE="NHD",
+        )
+        config = SimpleNamespace(cache_config=LegacyCacheConfig())
+        k = torch.empty(2, 4, 8, 16)
+        v = torch.empty_like(k)
+        engine_format, _ = VLLM_Detector().discover([[k, v]], vllm_layout_hints(config))
+        assert engine_format == lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS
+
     def test_unresolved_layout_raises_through_hints(self):
         with pytest.raises(ValueError, match="resolved"):
             vllm_layout_hints(make_unresolved_vllm_config())

@@ -114,25 +114,27 @@ def _query_vllm_layout_hints(vllm_config: "VllmConfig | None") -> "LayoutHints":
 
     try:
         # Third Party
-        from vllm.v1.attention.backends.utils import (  # type: ignore[import-untyped]
-            get_kv_cache_layout,
-        )
+        from vllm.v1.attention.backends import utils  # type: ignore[import-untyped]
     except Exception:
         logger.error("Could not query the KV cache layout from this vLLM version")
         return {}
 
-    kv_layout = translate_vllm_kv_cache_layout(get_kv_cache_layout())
+    kv_layout = translate_vllm_kv_cache_layout(utils.get_kv_cache_layout())
+    # The legacy getter reports NHD for both defaults and explicit selections.
+    explicit_nhd = (
+        getattr(utils, "_KV_CACHE_LAYOUT_OVERRIDE", None) == "NHD"
+        or os.environ.get("VLLM_KV_CACHE_LAYOUT") == "NHD"
+    )
     # Legacy vLLM could report NHD on CPU even though the CPU attention backend
     # physically allocated [B, H, N, C] (HND). Post-vllm#51718 layouts are
     # returned from CacheConfig above, so normalize only this legacy fallback.
     # vllm-neuron and vllm-mlu likewise allocate [2, NB, NH, BS, HS].
     if torch_device_type in ("cpu", "neuron", "mlu") and kv_layout == "NHD":
         hints: LayoutHints = {"kv_layout": "HND", "kv_layout_is_fallback": True}
-        if os.environ.get("VLLM_KV_CACHE_LAYOUT") == "NHD":
+        if explicit_nhd:
             hints["split_kv_layout"] = "NHD"
         return hints
-    # The legacy query can report NHD as a default without an override.
-    if kv_layout == "NHD" and os.environ.get("VLLM_KV_CACHE_LAYOUT") != "NHD":
+    if kv_layout == "NHD" and not explicit_nhd:
         hints = {"kv_layout": "NHD", "kv_layout_is_fallback": True}
         if torch_device_type == "npu":
             # Legacy vLLM-Ascend uses NHD for separate K/V planes.
