@@ -33,6 +33,11 @@ def main(argv: list[str] | None = None) -> int:
         for path in device_root.rglob("*"):
             if path.is_dir():
                 known_modules.add(".".join(path.relative_to(args.root).parts))
+            elif path.suffix in (".so", ".pyd") and path.is_file():
+                # The filename can include an ABI tag after the module name.
+                module_name = path.name.split(".", 1)[0]
+                module_path = path.with_name(module_name).relative_to(args.root)
+                known_modules.add(".".join(module_path.parts))
     implementations = (_DEVICE_PACKAGE, *rules.core_device_native_modules)
     failed = False
     for module, path in modules.items():
