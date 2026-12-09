@@ -46,8 +46,8 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     LMCacheMPWorkerAdapter,
     LoadStoreOp,
 )
-from lmcache.v1.client.transport.errors import REQUEST_FAILURES  # noqa: E402
 from lmcache.v1.common.group_view import EngineGroupInfo  # noqa: E402
+from lmcache.v1.transport.errors import REQUEST_FAILURES  # noqa: E402
 from lmcache.v1.transport.futures import DeviceMessagingFuture  # noqa: E402
 
 pytestmark = pytest.mark.no_shared_allocator
