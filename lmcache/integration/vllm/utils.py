@@ -131,6 +131,9 @@ def _query_vllm_layout_hints(vllm_config: "VllmConfig | None") -> "LayoutHints":
         if os.environ.get("VLLM_KV_CACHE_LAYOUT") == "NHD":
             hints["split_kv_layout"] = "NHD"
         return hints
+    # The legacy query can report NHD as a default without an override.
+    if kv_layout == "NHD" and os.environ.get("VLLM_KV_CACHE_LAYOUT") != "NHD":
+        return {"kv_layout": "NHD", "kv_layout_is_fallback": True}
     return {"kv_layout": kv_layout}
 
 

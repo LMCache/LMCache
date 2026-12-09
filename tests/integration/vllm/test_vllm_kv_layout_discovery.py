@@ -196,6 +196,23 @@ class TestVllmLayoutHints:
         monkeypatch.setitem(sys.modules, "vllm.config", None)
         assert vllm_layout_hints() == expected
 
+    @pytest.mark.parametrize("explicit_nhd", (False, True))
+    def test_legacy_cuda_nhd_hint_tracks_override(self, monkeypatch, explicit_nhd):
+        monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cuda")
+        if explicit_nhd:
+            monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD")
+        else:
+            monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends.utils",
+            get_kv_cache_layout=lambda: "NHD",
+        )
+        config = SimpleNamespace(cache_config=LegacyCacheConfig())
+        hints = vllm_layout_hints(config)
+        assert hints["kv_layout"] == "NHD"
+        assert hints.get("kv_layout_is_fallback", False) == (not explicit_nhd)
+
     def test_unresolved_layout_raises_through_hints(self):
         with pytest.raises(ValueError, match="resolved"):
             vllm_layout_hints(make_unresolved_vllm_config())
