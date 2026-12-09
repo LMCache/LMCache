@@ -33,7 +33,7 @@ class _FakeRequest:
         self.request_id = "req-0"
         self.cache_salt = ""
         self.lora_request = None
-        self.mm_features = []
+        self.mm_features: list[object] = []
         self.sampling_params = None
         self.prompt_embeds = prompt_embeds
         self.prompt_token_ids = prompt_token_ids
