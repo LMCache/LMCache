@@ -26,8 +26,9 @@ EXPECTED_TOTAL_INPUT_TOKENS=$((NUM_PROMPTS * RANDOM_INPUT_LEN))
 EXPECTED_COMPLETED=$NUM_PROMPTS
 MAX_SLOWDOWN_PERCENT="${MAX_SLOWDOWN_PERCENT:-5}"
 
-# Reproducible seed
-RANDOM_SEED="${RANDOM_SEED:-$(date +%s)}"
+# Reproducible seed for deterministic benchmarking across CI retries.
+# Can be overridden via RANDOM_SEED environment variable for debugging.
+RANDOM_SEED="${RANDOM_SEED:-42}"
 
 # Output directory
 VLLM_BENCH_DIR="$RESULTS_DIR/vllm_bench"
