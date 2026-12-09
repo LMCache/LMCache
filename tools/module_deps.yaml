@@ -36,3 +36,35 @@ allowed:
 # Imports that break the tree today, as "<part or package> -> <part or package>".
 # Delete a line once nothing matches it; the check fails on a stale line.
 exceptions: []
+
+# Core (the server part) uses platform contracts and factories. These packages
+# contain concrete device code, including older paths that predate platform.
+device_implementations:
+  - lmcache.v1.platform.devices
+  - lmcache.cuda_ops
+  - lmcache.musa_ops
+  - lmcache.npu_ops
+  - lmcache.xpu_ops
+  - lmcache.v1.gpu_connector.gpu_ops
+  - lmcache.v1.gpu_connector.gds_context
+  - lmcache.v1.gpu_connector.gds_backends
+
+# Exact module-to-module imports at known implementation boundaries.
+core_device_entry_points:
+  lmcache.v1.distributed.l1_manager.gds:
+    - lmcache.v1.gpu_connector.gds_context  # opens and closes the GDS slab
+  lmcache.v1.gpu_connector._gds_backends:
+    - lmcache.v1.gpu_connector.gds_backends  # discovers and constructs GDS backends
+    - lmcache.v1.gpu_connector.gds_backends.base
+  lmcache.v1.server_common.dma_contexts:
+    - lmcache.v1.gpu_connector.gds_context  # checks whether a GDS slab is active
+    - lmcache.v1.platform.devices.cuda.gds_dma  # assembles device and transport paths
+
+# Existing DMA imports on dev. Remove these entries when #7330 lands.
+legacy_core_device_imports:
+  lmcache.v1.multiprocess.object_group_transfer.gpu_dma:
+    - lmcache.v1.gpu_connector.gpu_ops
+  lmcache.v1.multiprocess.object_group_transfer.nvme_dma:
+    - lmcache.v1.gpu_connector.gds_context
+  lmcache.v1.multiprocess.object_group_transfer.staged_copy:
+    - lmcache.v1.gpu_connector.gpu_ops

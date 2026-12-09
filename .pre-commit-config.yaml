@@ -26,7 +26,7 @@ repos:
     types: [python]
     files: ^tests/
   - id: check-module-deps
-    name: Check module dependency directions
+    name: Check module and device dependency boundaries
     entry: python tools/check_module_deps.py
     language: python
     additional_dependencies: ['pyyaml']

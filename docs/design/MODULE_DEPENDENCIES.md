@@ -46,6 +46,21 @@ including lazy and type-only imports.
 Which packages make up each part, and where the files the diagram does not draw
 belong, is in `tools/module_deps.yaml`.
 
+## Device implementation imports in Core
+
+Server Core imports the platform's contracts and factories, such as
+`BaseCacheContext`, `create_cache_context`, and `device_ops`. The
+`check-module-deps` pre-commit hook rejects direct imports of the concrete device
+packages listed in `device_implementations`. The list also covers the legacy GPU
+copy and GDS modules used by the original MP DMA paths. Device implementation
+modules can share lower-level implementation code.
+
+Only named assembly entry points may import concrete modules listed for them in
+`core_device_entry_points`. Entries match the importer and target exactly.
+`legacy_core_device_imports` records the three imports already present in the
+older MP DMA implementation so the gate can land independently of the migration.
+Remove those entries after the DMA assembly migration lands.
+
 ## What counts as an import
 
 - Every `import` and `from ... import`, including relative imports, imports

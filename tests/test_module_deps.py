@@ -105,3 +105,74 @@ def test_cycles_in_arrows_fail_but_excepted_cycles_pass() -> None:
 
 def test_repo_follows_the_rules() -> None:
     assert _deps.main(["--root", str(_REPO)]) == 0
+
+
+def test_core_dma_imports_must_go_through_platform_interfaces(
+    tmp_path: Path,
+) -> None:
+    sources = {
+        "lmcache/v1/multiprocess/object_group_transfer/host_transfer.py": (
+            "from lmcache.v1.gpu_connector.gpu_ops import lmcache_memcpy_async_h2d\n"
+        ),
+        "lmcache/v1/multiprocess/object_group_transfer/storage_transfer.py": (
+            "from lmcache.v1.gpu_connector.gds_context import get_l1_gds_context\n"
+        ),
+        "lmcache/v1/multiprocess/core.py": (
+            "from lmcache.v1.platform import devices\n"
+            "from lmcache.v1.platform.devices.cuda import cache_context\n"
+            "from lmcache import cuda_ops\n"
+            "from importlib import import_module\n"
+            "import_module('lmcache.v1.platform.devices.cuda.cache_context')\n"
+            "from lmcache import device_ops\n"
+            "from lmcache.v1.platform.cache_context import create_cache_context\n"
+            "from lmcache.v1.platform.base.cache_context import BaseCacheContext\n"
+        ),
+        "lmcache/v1/server_common/dma_contexts.py": (
+            "from lmcache.v1.gpu_connector.gds_context import live_gds_contexts\n"
+            "from lmcache.v1.platform.devices.cuda.gds_dma import NvmeDmaContext\n"
+            "from lmcache.v1.platform.devices.cuda.cache_context import "
+            "GPUCacheContext\n"
+        ),
+        "lmcache/v1/platform/devices/__init__.py": "",
+        "lmcache/v1/platform/devices/cuda/cache_context.py": "",
+        "lmcache/v1/platform/devices/cuda/gds_dma.py": "",
+        "lmcache/v1/platform/cache_context.py": "",
+        "lmcache/v1/platform/base/cache_context.py": "",
+        "lmcache/v1/gpu_connector/gpu_ops.py": "",
+        "lmcache/v1/gpu_connector/gds_context.py": "",
+    }
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    rules = _deps.load_rules(_REPO / _deps.RULES)
+
+    violations, _ = _deps.check(tmp_path, rules)
+
+    assert {
+        (line.split(": ", 1)[0], line.rsplit(" -> ", 1)[1].removesuffix(")"))
+        for line in violations
+    } == {
+        (
+            "lmcache/v1/multiprocess/object_group_transfer/host_transfer.py:1",
+            "lmcache.v1.gpu_connector.gpu_ops",
+        ),
+        (
+            "lmcache/v1/multiprocess/object_group_transfer/storage_transfer.py:1",
+            "lmcache.v1.gpu_connector.gds_context",
+        ),
+        ("lmcache/v1/multiprocess/core.py:1", "lmcache.v1.platform.devices"),
+        (
+            "lmcache/v1/multiprocess/core.py:2",
+            "lmcache.v1.platform.devices.cuda.cache_context",
+        ),
+        ("lmcache/v1/multiprocess/core.py:3", "lmcache.cuda_ops"),
+        (
+            "lmcache/v1/multiprocess/core.py:5",
+            "lmcache.v1.platform.devices.cuda.cache_context",
+        ),
+        (
+            "lmcache/v1/server_common/dma_contexts.py:3",
+            "lmcache.v1.platform.devices.cuda.cache_context",
+        ),
+    }
