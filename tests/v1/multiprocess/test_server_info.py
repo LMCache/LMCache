@@ -150,7 +150,7 @@ def test_auto_rejects_a_cpu_server_that_loads_only_lmcache_driven(
     server_device: Callable[[str], None], serve: Serve
 ) -> None:
     server_device("cpu")
-    client = serve("zmq", [_management("lmcache_driven")])
+    client = serve("grpc", [_management("lmcache_driven")])
 
     with pytest.raises(ValueError, match="--supported-transfer-mode auto"):
         resolve_mp_transfer_mode("cuda", client)
@@ -160,15 +160,14 @@ def test_auto_rejects_a_cpu_server_that_loads_only_lmcache_driven(
 def test_auto_keeps_the_device_default_against_a_server_without_the_rpc(
     serve: Serve, transport: RequestTransport
 ) -> None:
-    # A server that predates get_server_info: ZMQ answers operation_not_enabled
-    # and gRPC UNIMPLEMENTED.
+    # A server that predates get_server_info answers UNIMPLEMENTED.
     client = serve(transport, [])
 
     assert resolve_mp_transfer_mode("cuda", client) is LMCACHE_DRIVEN
 
 
 def test_auto_keeps_the_device_default_when_the_server_never_answers() -> None:
-    # Older ZMQ servers leave an unknown operation unanswered.
+    # A server that leaves the call unanswered.
     client = _answering(error=TimeoutError("Future result not available"))
 
     assert resolve_mp_transfer_mode("cuda", client) is LMCACHE_DRIVEN

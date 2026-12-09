@@ -166,7 +166,7 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     ]
     ctx = MagicMock()
     ctx.get_read_owners.return_value = None
-    ctx.chunk_size = 128
+    ctx.default_chunk_size = 128
     ctx.null_block_id = 0
     ctx.resolve_obj_keys.return_value = obj_keys
     ctx.layout_desc_registry.get_chunk_size.return_value = 256
@@ -220,7 +220,7 @@ def _make_checkpoint_module(
     context.transfer_object_group = entry.cache_context.transfer_object_group
     entry.cache_context = context
     entry.chunk_size = 2
-    module.context.chunk_size = 1
+    module.context.default_chunk_size = 1
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
     module.context.session_manager.get.return_value = None
@@ -601,6 +601,29 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     assert (["g0c0"], False) in reserved and (["g0u"], False) in reserved
     assert [group for group, _, _ in unfull_transfers] == [0, 1]
     assert unfull_transfers[0][1:] == ([[5, 5], [6, 6], [7, 7]], [1, 1, 1])
+
+
+def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
+    monkeypatch,
+):
+    """Under the ``skip_l1`` store policy nothing would free a tail from L1, so
+    the tail is not written; the full chunks of the same store still are."""
+    module, reserved, unfull_transfers = _make_unfull_store_module(
+        monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]]
+    )
+    module.context.stores_unfull_chunks = False
+
+    _handle, ok, mask = module.store_with_chunk_mask(
+        _unfull_key(request_configs=None),
+        1,
+        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        b"producer",
+    )
+
+    assert ok and mask == [True, False]
+    assert (["g0c0"], False) in reserved
+    assert all(keys not in (["g0u"], ["g1u"]) for keys, _ in reserved)
+    assert unfull_transfers == []
 
 
 def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):

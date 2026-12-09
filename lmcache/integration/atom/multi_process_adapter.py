@@ -16,7 +16,6 @@ import uuid
 
 # Third Party
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
@@ -50,9 +49,23 @@ class _IpcEvent(Protocol):
     def wait(self, stream: object | None = None) -> None: ...
 
 
-def _get_chunk_size(client: RequestClient, timeout: float) -> int:
-    """Read the server's configured token chunk size."""
-    return int(client.get_chunk_size().result(timeout))
+def _get_chunk_size(
+    client: RequestClient, timeout: float, required_alignment: int
+) -> int:
+    """Resolve the server minimum to the ATOM block alignment.
+
+    Args:
+        client: MP request client used to read the server minimum.
+        timeout: Maximum seconds to wait for the response.
+        required_alignment: ATOM block size in tokens.
+
+    Returns:
+        The server minimum rounded up to ``required_alignment``.
+    """
+    server_minimum = client.get_chunk_size().result(timeout)
+    return (
+        (server_minimum + required_alignment - 1) // required_alignment
+    ) * required_alignment
 
 
 def _caller_chunk_hashes(
@@ -64,7 +77,7 @@ def _caller_chunk_hashes(
         chunk_hashes: ``lmcache_chunk_hashes`` of the prompt's complete
             chunks in ``[0, end)``, concatenated.
         end: End token index of the key being built.
-        chunk_size: The server's chunk size.
+        chunk_size: The adapter's effective chunk size.
         enabled: Whether the adapter was built with ``client_chunk_hashes``.
 
     Returns:
@@ -116,6 +129,7 @@ class AtomMPTransferSpec:
     start: int = 0
     end: int = 0
     chunk_hashes: bytes | None = None
+    cache_salt: str = ""
 
 
 class AtomMPSchedulerAdapter:
@@ -128,7 +142,7 @@ class AtomMPSchedulerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -141,7 +155,9 @@ class AtomMPSchedulerAdapter:
         self._parallel = parallel_config
         self._mq_timeout = mq_timeout
         try:
-            self.lmcache_tokens_per_chunk = _get_chunk_size(client, mq_timeout)
+            self.lmcache_tokens_per_chunk = _get_chunk_size(
+                client, mq_timeout, block_size
+            )
             if self.lmcache_tokens_per_chunk % block_size:
                 raise ValueError(
                     "LMCache chunk size must be divisible by ATOM block size, got "
@@ -173,6 +189,7 @@ class AtomMPSchedulerAdapter:
         request_id: str,
         token_ids: Sequence[int],
         chunk_hashes: bytes | None = None,
+        cache_salt: str = "",
     ) -> None:
         """Submit a lookup once for ``request_id``.
 
@@ -209,6 +226,7 @@ class AtomMPSchedulerAdapter:
             request_id=request_id,
             worker_id=None,
             chunk_hashes=chunk_hashes,
+            cache_salt=cache_salt,
         )
         self._client.lookup(key, self._parallel.tp_size).result(
             timeout=self._mq_timeout
@@ -237,6 +255,7 @@ class AtomMPSchedulerAdapter:
         end: int,
         request_id: str,
         chunk_hashes: bytes | None = None,
+        cache_salt: str = "",
     ) -> None:
         """Release lookup locks for an ATOM token range.
 
@@ -260,6 +279,7 @@ class AtomMPSchedulerAdapter:
             request_id=request_id,
             worker_id=None,
             chunk_hashes=chunk_hashes,
+            cache_salt=cache_salt,
         )
         self._client.free_lookup_locks(key, self._parallel.tp_size)
 
@@ -292,6 +312,7 @@ class AtomMPSchedulerAdapter:
         request_id: str,
         worker_id: int | None,
         chunk_hashes: bytes | None = None,
+        cache_salt: str = "",
     ) -> IPCCacheServerKey:
         if chunk_hashes is not None:
             return IPCCacheServerKey.from_chunk_hashes(
@@ -309,6 +330,7 @@ class AtomMPSchedulerAdapter:
                 start=start,
                 end=end,
                 request_id=request_id,
+                cache_salt=cache_salt,
             )
         if self._hash_cache is not None:
             return IPCCacheServerKey.from_chunk_hashes(
@@ -319,6 +341,7 @@ class AtomMPSchedulerAdapter:
                 start=start,
                 end=end,
                 request_id=request_id,
+                cache_salt=cache_salt,
             )
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
@@ -328,6 +351,7 @@ class AtomMPSchedulerAdapter:
             start=start,
             end=end,
             request_id=request_id,
+            cache_salt=cache_salt,
         )
 
 
@@ -341,7 +365,7 @@ class AtomMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -360,7 +384,9 @@ class AtomMPWorkerAdapter:
         self._transfer_mode = transfer_mode
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         try:
-            self.lmcache_tokens_per_chunk = _get_chunk_size(client, mq_timeout)
+            self.lmcache_tokens_per_chunk = _get_chunk_size(
+                client, mq_timeout, block_size
+            )
             if self.lmcache_tokens_per_chunk % block_size:
                 raise ValueError(
                     "LMCache chunk size must be divisible by ATOM block size, got "
@@ -868,6 +894,7 @@ class AtomMPWorkerAdapter:
                 start=spec.start,
                 end=spec.end,
                 request_id=request_id,
+                cache_salt=spec.cache_salt,
             )
         if self._hash_cache is not None:
             return IPCCacheServerKey.from_chunk_hashes(
@@ -880,6 +907,7 @@ class AtomMPWorkerAdapter:
                 start=spec.start,
                 end=spec.end,
                 request_id=request_id,
+                cache_salt=spec.cache_salt,
             )
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
@@ -889,4 +917,5 @@ class AtomMPWorkerAdapter:
             start=spec.start,
             end=spec.end,
             request_id=request_id,
+            cache_salt=spec.cache_salt,
         )

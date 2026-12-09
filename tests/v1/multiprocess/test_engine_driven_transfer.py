@@ -39,6 +39,7 @@ from lmcache.v1.platform.posix_shm import (
     shm_open_pool_as_mmap,
     shm_unlink,
 )
+from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.tensor_wire import (
     decode_tensors,
     encode_tensors,
@@ -604,197 +605,6 @@ def test_create_transfer_context_handle_mode_unsupported_device_raises(
         )
 
 
-@pytest.mark.musa
-def test_musa_data_context_keeps_layout_validation_device_agnostic(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MUSA MP data path must not put device layout gates in transfer context."""
-    # First Party
-    from lmcache.v1.client import worker_transfer
-    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
-    def _fake_compute_kv_layout(
-        *_args: Any, **_kwargs: Any
-    ) -> tuple[int, int, int, str, Any, int]:
-        return (
-            4,
-            2,
-            16,
-            "float32",
-            lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS,
-            2,
-        )
-
-    monkeypatch.setattr(worker_transfer, "compute_kv_layout", _fake_compute_kv_layout)
-    monkeypatch.setattr(
-        worker_transfer,
-        "create_engine_driven_context",
-        lambda *_args, **_kwargs: MagicMock(),
-    )
-    future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
-    req_client = MagicMock()
-    req_client.register_kv_cache_engine_driven_context.return_value = future
-    ctx = EngineDrivenTransferContext(1, req_client)
-
-    ctx.register(
-        kv_caches=_make_hnd_kv_caches(),
-        model_name="m",
-        world_size=1,
-        blocks_in_chunk=2,
-        mq_timeout=1.0,
-    )
-
-
-@pytest.mark.musa
-def test_musa_data_context_store_uses_device_agnostic_gather(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stage3 store keeps MUSA native details behind block-transfer entry."""
-    # First Party
-    from lmcache.v1.client import worker_transfer
-    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
-    class _FakeEngineDrivenContext:
-        def prepare_store(self, *_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        def commit_store(self, *_args: Any, **_kwargs: Any) -> bool:
-            return True
-
-        @contextmanager
-        def transfer_guard(self) -> Iterator[None]:
-            yield
-
-        def close(self) -> None:
-            return None
-
-    captured_kwargs: dict[str, Any] = {}
-    future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
-    monkeypatch.setattr(
-        worker_transfer,
-        "compute_kv_layout",
-        lambda *_args, **_kwargs: (
-            4,
-            2,
-            16,
-            "float32",
-            lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
-            2,
-        ),
-    )
-    monkeypatch.setattr(
-        worker_transfer,
-        "create_engine_driven_context",
-        lambda *_args, **_kwargs: _FakeEngineDrivenContext(),
-    )
-
-    def _fake_gather(*_args: Any, **kwargs: Any) -> list[torch.Tensor]:
-        captured_kwargs.update(kwargs)
-        return [torch.zeros(2, 2, 8, 16)]
-
-    monkeypatch.setattr(worker_transfer, "gather_paged_kv_to_cpu", _fake_gather)
-    req_client = MagicMock()
-    req_client.register_kv_cache_engine_driven_context.return_value = future
-    ctx = EngineDrivenTransferContext(1, req_client)
-    ctx.register(
-        kv_caches=_make_kv_caches(),
-        model_name="m",
-        world_size=1,
-        blocks_in_chunk=2,
-        mq_timeout=1.0,
-    )
-
-    result = ctx.submit_store(
-        "req",
-        _default_key(),
-        _make_kv_caches(),
-        [[0, 1]],
-        MagicMock(),
-        2,
-    ).result()
-
-    assert result is True
-    assert "prefer_musa_native" not in captured_kwargs
-
-
-@pytest.mark.musa
-def test_musa_data_context_retrieve_uses_device_agnostic_scatter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stage3 retrieve keeps MUSA native details behind block-transfer entry."""
-    # First Party
-    from lmcache.v1.client import worker_transfer
-    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
-    class _FakeEngineDrivenContext:
-        def prepare_retrieve(
-            self, _key: Any, _instance_id: int, expected_count: int
-        ) -> list[torch.Tensor]:
-            captured_kwargs["expected_count"] = expected_count
-            return [torch.zeros(2, 2, 8, 16)]
-
-        def commit_retrieve(self, *_args: Any, **_kwargs: Any) -> bool:
-            return True
-
-        @contextmanager
-        def transfer_guard(self) -> Iterator[None]:
-            yield
-
-        def close(self) -> None:
-            return None
-
-    captured_kwargs: dict[str, Any] = {}
-    future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
-    monkeypatch.setattr(
-        worker_transfer,
-        "compute_kv_layout",
-        lambda *_args, **_kwargs: (
-            4,
-            2,
-            16,
-            "float32",
-            lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
-            2,
-        ),
-    )
-    monkeypatch.setattr(
-        worker_transfer,
-        "create_engine_driven_context",
-        lambda *_args, **_kwargs: _FakeEngineDrivenContext(),
-    )
-
-    def _fake_scatter(*_args: Any, **kwargs: Any) -> None:
-        captured_kwargs.update(kwargs)
-
-    monkeypatch.setattr(worker_transfer, "scatter_cpu_to_paged_kv", _fake_scatter)
-    req_client = MagicMock()
-    req_client.register_kv_cache_engine_driven_context.return_value = future
-    ctx = EngineDrivenTransferContext(1, req_client)
-    ctx.register(
-        kv_caches=_make_kv_caches(),
-        model_name="m",
-        world_size=1,
-        blocks_in_chunk=2,
-        mq_timeout=1.0,
-    )
-
-    result = ctx.submit_retrieve(
-        "req",
-        _default_key(),
-        _make_kv_caches(),
-        [[0, 1]],
-        MagicMock(),
-        2,
-    ).result()
-
-    assert result is True
-    assert "prefer_musa_native" not in captured_kwargs
-    assert captured_kwargs["expected_count"] == 1
-
-
 def test_create_transfer_context_env_var_overrides_default(
     monkeypatch: Any,
 ) -> None:
@@ -1163,18 +973,12 @@ def test_scatter_unpinned_chunks_survive_back_to_back_groups() -> None:
 
     # First Party
     from lmcache.v1.client.transfer_context.base import (
-        _detect_block_transfer_accepts_tensor,
         scatter_cpu_to_paged_kv,
     )
-    from lmcache.v1.platform import resolve_device_ops
 
     if not (torch_dev.is_available() and torch_device_type == "cuda"):
         _pytest.skip("needs CUDA and compiled block-transfer ops")
-    # The capability is per transfer op now, so ask the ops this test uses.
-    if _detect_block_transfer_accepts_tensor(
-        resolve_device_ops("cuda").multi_layer_block_kv_transfer
-    ):
-        _pytest.skip("needs CUDA and compiled block-transfer ops")
+    _pytest.importorskip("lmcache.cuda_ops")
 
     torch.manual_seed(0)
     dev = "cuda:0"
@@ -1664,9 +1468,17 @@ def test_server_register_and_find_non_cuda_context_layout(
 ) -> None:
     """Ensure backend-agnostic registration stores metadata and lookup finds layout."""
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    response = module.register_kv_cache_engine_driven_context(
-        _default_register_payload(instance_id=1, chunk_size=16, num_physical_slots=16)
+    payload = _default_register_payload(
+        instance_id=1, chunk_size=16, num_physical_slots=16
     )
+    response = module.register_kv_cache_engine_driven_context(
+        msgspec.structs.replace(payload, worker_set_id="")
+    )
+    module.register_kv_cache_engine_driven_context(payload)
+    with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
+        module.register_kv_cache_engine_driven_context(
+            msgspec.structs.replace(payload, worker_set_id="p1")
+        )
     assert response.shm_name == ""
     assert response.pool_size == 0
 

@@ -18,9 +18,9 @@ MP integration / SDK / benchmark
               |
               v
          RequestClient     -- typed RPC contract
-          /       \
-         v         v
-  ZMQ adapter   gRPC adapter
+              |
+              v
+         gRPC adapter
 ```
 
 ## Shared RPC contract
@@ -28,28 +28,19 @@ MP integration / SDK / benchmark
 Methods marked with `@rpc_method` on `RequestClient` are the Python source of
 truth. The method name is the stable operation name, its parameters define the
 ordered payload types, and `MessagingFuture[T]` defines the response type.
-`get_rpc_specs()` discovers these contracts at startup. The ZMQ server's
-sockets, polling and worker-pool dispatch stay in `zmq_impl/mq.py`; the msgspec
-codec both sides use is in `lmcache/v1/transport/zmq/codec.py`. The ZMQ client is in
-`lmcache/v1/client/transport/zmq_impl/`: `mq_client.py` holds
-`MessageQueueClient`, and `polling_loop.py` the loop all clients share.
+`get_rpc_specs()` discovers these contracts at startup.
 
 Business modules use `@request_handler` only for scheduling. The operation
 defaults to the handler name; `operation=` is for legacy method names.
 Discovery validates handler annotations against the shared contract before
-either server starts.
+the server starts.
 
-A request whose server goes away before answering fails with a `TimeoutError`
-on both transports. ZMQ can't tell a lost server from a slow one, so the
-future times out. The gRPC client sees the connection close and raises
-`MPServerUnavailableError` from `lmcache/v1/transport/errors.py`, which is both a
-`TimeoutError` and a `ConnectionError`, so callers written for ZMQ handle it
-and event streams still end with a `ConnectionError`. When a gRPC server
+The gRPC client detects a closed connection and raises `MPServerUnavailableError`
+from `lmcache/v1/transport/errors.py`. This is both a `TimeoutError` and a
+`ConnectionError`, so existing timeout handlers still work and event streams
+still end with a `ConnectionError`. When a gRPC server
 answers with any other error status, the client raises `MPRequestError` with
-the status code and message instead of grpcio's own error. ZMQ blocking-handler
-failures also produce error frames. On the serialized path only an explicit
-`InvalidRequestError` rejection produces an error reply; other handler failures
-retain their log-and-timeout behavior, including stream-opening failures.
+the status code and message instead of grpcio's own error.
 
 ## KV-event registration contract
 
@@ -83,29 +74,24 @@ The two `None` callers do not compare the response because it cannot differ.
 means a handler validated and refused a request without changing state. It is
 independent of operation names. All three gRPC unary servers map it to
 `INVALID_ARGUMENT`, preserving the reason as details; other exceptions keep
-their current mappings. ZMQ uses its existing error envelope and code
-`invalid_argument`. Its client prefixes the reason with the operation name.
-Both surfaces raise `MPRequestError`. ZMQ payload-count mismatches also raise
-the typed rejection so an old request gets an answer instead of timing out.
-The uppercase/lowercase code split is intentional here: existing ZMQ codes
-are unchanged. Outages keep the existing gRPC `MPServerUnavailableError` and
-ZMQ local `LMCacheTimeoutError` behavior described above.
+their current mappings. The gRPC client raises `MPRequestError` with that status
+and reason.
 
 With `event_profile=None`, gRPC omits the optional request field and returns
-an empty response, preserving both wire byte strings. ZMQ always sends one
-extra request payload frame; caching behavior is identical, but request bytes
-are not. Its `None` success response still has no payload frame. QStore keeps
+an empty response, preserving both wire byte strings. QStore keeps
 its seven-field request and empty response under separate message types, with
 unchanged wire bytes.
 
-| Worker / server | gRPC | ZMQ |
-| --- | --- | --- |
-| Older / newer | Works: absent profile decodes to `None` | Explicit payload-count rejection |
-| Newer / older | Accepted, but returned profile is absent | Older server cannot reply; worker times out |
+Here “older” and “newer” refer to support for the registration profile.
+
+| Worker / server | gRPC |
+| --- | --- |
+| Older / newer | Works: absent profile decodes to `None` |
+| Newer / older | Accepted, but returned profile is absent |
 
 Returning the accepted profile lets a future caller detect an older gRPC
 server that ignored it; that comparison arrives with the first profile sender.
-This adds no handshake or fallback. Upgrade ZMQ deployments together.
+This adds no handshake or fallback.
 
 ## Client affinity
 
@@ -128,12 +114,8 @@ Nor is the client's send order preserved end to end, and that is expected:
 - The sync gRPC server runs unary calls on `grpc_server_workers` threads.
   The submit lock serializes submission, not arrival, so concurrent calls
   from one client can be enqueued in thread-scheduling order.
-- ZMQ is FIFO only within one live DEALER/ROUTER connection. The ROUTER
-  fair-queues across clients; a reconnect replaces the connection, leaving
-  no order across that boundary, and the key is the ZMQ identity of that
-  connection, not a vLLM instance, so later requests may get another worker.
-- Responses are matched by `request_uid` and returned as handlers finish,
-  so replies can arrive out of order too.
+- Responses are returned as handlers finish, so replies can arrive out of
+  order too.
 
 Once enqueued, a client's tasks still run one at a time, in enqueue order --
 which need not be the order the client sent them. A handler needing a specific
@@ -146,8 +128,8 @@ not from "ordered RPC" machinery.
 
 | Scheme | Implementation |
 |---|---|
-| no scheme, `grpc`, `grpc+unix` | gRPC |
-| `tcp`, `ipc`, `inproc` | ZMQ (deprecated) |
+| no scheme, `grpc`, `tcp` | gRPC over TCP |
+| `grpc+unix` | gRPC over a Unix socket |
 
 The gRPC adapter discovers generated service methods from protobuf descriptors.
 Each snake-case descriptor method must match one shared RPC operation. Its
@@ -155,15 +137,9 @@ codec combines the protobuf message schema with the Python payload and response
 types. Types needing a non-structural representation register an explicit
 message codec under `lmcache/v1/transport/grpc/codecs/`.
 
-The ZMQ adapter installs client methods from the same RPC specifications. IDs
-1–33 remain frozen for compatibility with deployed clients and servers. New
-operations use their stable string name on the wire and must not be added to
-the legacy ID table. The server accepts both encodings.
-
 The server follows the same boundary. `server.py` builds transport-neutral
 engine modules and passes them to `create_request_server()`, which returns the
-`RequestServer` protocol implemented by either `MessageQueueServer` or
-`GrpcMultiprocessServer`. Shared runtime code starts and closes only that
+`RequestServer` protocol. Shared runtime code starts and closes only that
 protocol; concrete server classes are accessed only inside their transport
 packages and implementation-level tests.
 
@@ -217,7 +193,7 @@ rejection is `INVALID_ARGUMENT`, another unary handler exception is `UNKNOWN`
 request is `INTERNAL`, and calls still running at shutdown get `UNAVAILABLE`.
 A cancelled server-streaming call closes the handler's `MessagingStream`.
 An error while reading a server-streaming handler's stream ends the stream
-normally on all three servers, as on ZMQ, so the KV event subscriber
+normally on all three servers, so the KV event subscriber
 resubscribes.
 Like grpcio servers it accepts gzip requests, answers uncompressed, and ends
 a call with `DEADLINE_EXCEEDED` once its `grpc-timeout` passes.
@@ -268,7 +244,7 @@ An ordinary RPC requires three changes:
 2. Add the protobuf request, response, and service method.
 3. Add a same-named `@request_handler` method to a business module.
 
-No request enum, Python protocol-definition registry, manual ZMQ client method,
+No request enum, Python protocol-definition registry,
 or gRPC service registration list is required. Add a custom gRPC message codec
 only when the structural codec cannot represent the Python type.
 
@@ -287,7 +263,7 @@ The CPU/L1 channel reuses the event bus and the existing vLLM publisher:
 ```text
 MP_TOKENS + L1 write/eviction -> KVEventModule's bounded log
     -> subscribe_kv_events(instance, model, cursor, limit)
-    -> ZMQ / gRPC push -> MP scheduler buffer -> vLLM -> router
+    -> server stream -> MP scheduler buffer -> vLLM -> router
 ```
 
 The scheduler subscribes once per configured server. Completed server writes are the store source;
@@ -301,11 +277,10 @@ Disconnects reopen the subscription; disabled channels and terminal failures
 withdraw CPU placements without falling back to worker stores. The buffer gauge and generated, drained, batch and resync counters
 expose delivery progress.
 
-Both transports use `MessagingStream` and the same bounded replay log. Readers
+The server serves `MessagingStream` from the bounded replay log. Readers
 wait on a condition notified by event-bus callbacks, including dropped events.
-gRPC uses a server stream; ZMQ retains the request ID and grants one batch of
-credit per acknowledgment. Slow subscribers do not create unbounded server
-queues; if the shared log overruns their cursor, they receive a loss marker.
+Slow subscribers do not create unbounded server queues; if the shared log
+overruns their cursor, they receive a loss marker.
 Stream readers do not occupy the ordinary request executor. Cancellation,
 server shutdown and the existing worker reaper release subscriptions.
 
@@ -320,7 +295,7 @@ worker metadata or TP aggregation. Reception and heartbeat start at scheduler
 construction when events are enabled. Idle publication also requires vLLM to
 drain its connector while idle; moving reception alone does not provide it.
 
-Both transports advertise `kv_event_stream`. Enable the event
+The server advertises `kv_event_stream`. Enable the event
 bus and vLLM KV events, and match hash algorithms and chunk sizes. The scheduler
 subscribes automatically when vLLM events are enabled. See
 `docs/source/mp/configuration.rst` for the server's log-size/disable control.

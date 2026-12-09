@@ -12,7 +12,7 @@ import os
 import uuid
 
 # First Party
-from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
@@ -53,8 +53,8 @@ class _DeprecatedStoreTrue(argparse.Action):
 class MPServerConfig:
     """Configuration for the multiprocess cache server."""
 
-    transport: Literal["zmq", "grpc"] = "grpc"
-    """Request transport exposed by the cache server. ZMQ is deprecated."""
+    transport: Literal["grpc"] = "grpc"
+    """Request transport exposed by the cache server."""
 
     host: str = "localhost"
     """Request server host."""
@@ -63,8 +63,8 @@ class MPServerConfig:
     """Request server port."""
 
     chunk_size: int = 256
-    """Minimum chunk size for KV cache operations. vLLM connector startup may
-    negotiate this upward to satisfy model-specific KV geometry."""
+    """Minimum chunk size for KV cache operations. Clients may resolve a larger
+    model-specific effective size before registration."""
 
     max_workers: int = 1
     """Base number of worker threads. Sets default for both GPU and CPU pools."""
@@ -326,6 +326,12 @@ class HTTPFrontendConfig:
     http_port: int = 8080
     """HTTP server port."""
 
+    http_log_level: str = "info"
+    """uvicorn log level, one of ``HTTP_LOG_LEVELS``."""
+
+    http_access_log: bool = True
+    """Whether uvicorn logs one line per HTTP request."""
+
 
 DEFAULT_HTTP_FRONTEND_CONFIG = HTTPFrontendConfig()
 
@@ -444,10 +450,9 @@ def add_mp_server_args(
     )
     mp_group.add_argument(
         "--transport",
-        choices=("zmq", "grpc"),
+        choices=("grpc",),
         default="grpc",
-        help="Request transport exposed by the cache server. Default is grpc. "
-        "zmq is deprecated and will be removed in a future release.",
+        help="Request transport exposed by the cache server. Only grpc is supported.",
     )
     mp_group.add_argument(
         "--host",
@@ -465,8 +470,8 @@ def add_mp_server_args(
         "--chunk-size",
         type=int,
         default=256,
-        help="Minimum chunk size for KV cache operations. The vLLM connector "
-        "may negotiate this upward to satisfy model-specific KV geometry. "
+        help="Minimum chunk size for KV cache operations. Clients may resolve "
+        "a larger model-specific size before registration. "
         "Default is 256.",
     )
     mp_group.add_argument(
@@ -882,6 +887,24 @@ def add_http_frontend_args(
         default=8080,
         help="Port to bind the HTTP server. Default is 8080.",
     )
+    http_group.add_argument(
+        "--http-log-level",
+        choices=HTTP_LOG_LEVELS,
+        default="info",
+        help=(
+            "Log level of the HTTP server (uvicorn), including its access "
+            "log. LMCACHE_LOG_LEVEL does not affect it. Default is info."
+        ),
+    )
+    http_group.add_argument(
+        "--http-access-log",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Log one line per HTTP request, including polled endpoints such "
+            "as /metrics and health probes. Default is on."
+        ),
+    )
     return parser
 
 
@@ -900,6 +923,8 @@ def parse_args_to_http_frontend_config(
     return HTTPFrontendConfig(
         http_host=args.http_host,
         http_port=args.http_port,
+        http_log_level=args.http_log_level,
+        http_access_log=args.http_access_log,
     )
 
 
