@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable
 # First Party
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
+    DMAEngine,
     StagingBuffer,
     StepTransfer,
     UnfullChunkBulkyTransfer,
@@ -26,10 +27,7 @@ import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.multiprocess.object_group_transfer.engines import (
-        DMAEngine,
-        TransferEngine,
-    )
+    from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
 
 
 class UnconfirmedDMAError(RuntimeError):
@@ -52,7 +50,7 @@ class DMAContext(ABC):
 
     def __init__(
         self,
-        engine: "DMAEngine",
+        engine: DMAEngine,
         cache_context: BaseCacheContext,
     ) -> None:
         """

@@ -16,13 +16,14 @@ import torch
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
+    DMAEngine,
     StepTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
 import lmcache.lmcache_native as lmcache_native
 
 
-class NicDmaEngine:
+class NicDmaEngine(DMAEngine):
     """Placeholder for staging objects a peer owns."""
 
     def stage(
