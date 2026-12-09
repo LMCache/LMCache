@@ -218,3 +218,88 @@ def test_deserialize_raises_on_missing_tensor() -> None:
     dst = _FakeMemoryObj(tensor=None)
     with pytest.raises(ValueError):
         deserializer.deserialize(src, dst, _TEST_KEY)  # type: ignore[arg-type]
+
+
+# =============================================================================
+# Hybrid recurrent-state (Mamba / GDN) passthrough
+# =============================================================================
+
+
+class _MultiTensorRecurrentObj:
+    """Stand-in mimicking a multi-tensor ``TensorMemoryObj`` for SGLang Mamba
+    state where ``.tensor`` would raise ``RuntimeError`` on reshape."""
+
+    def __init__(
+        self,
+        raw_data: torch.Tensor,
+        shapes: list[torch.Size],
+        dtypes: list[torch.dtype],
+    ) -> None:
+        self.raw_data = raw_data
+        self._shapes = shapes
+        self._dtypes = dtypes
+        self._size = sum(
+            s.numel() * d.itemsize for s, d in zip(shapes, dtypes, strict=False)
+        )
+
+    def get_shapes(self) -> list[torch.Size]:
+        return self._shapes
+
+    def get_dtypes(self) -> list[torch.dtype]:
+        return self._dtypes
+
+    def get_size(self) -> int:
+        return self._size
+
+    @property
+    def tensor(self) -> torch.Tensor:
+        raise RuntimeError(
+            f"shape '{list(self._shapes[0])}' is invalid for multi-tensor buffer"
+        )
+
+
+def test_fp8_recurrent_state_multi_tensor_passthrough_is_bit_exact() -> None:
+    """Multi-tensor Mamba conv (BF16) + SSM (FP32) state passes through verbatim
+    without touching ``.tensor`` or casting FP32 SSM state to unscaled FP8."""
+    shapes = [torch.Size([1, 4, 1, 64]), torch.Size([1, 4, 1, 256])]
+    dtypes = [torch.bfloat16, torch.float32]
+    layout = MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+
+    conv = torch.randn(shapes[0], dtype=dtypes[0])
+    ssm = torch.randn(shapes[1], dtype=dtypes[1]) * 1e-4  # underflows unscaled fp8
+    raw = torch.cat([conv.view(torch.uint8).flatten(), ssm.view(torch.uint8).flatten()])
+    expected_bytes = raw.numel()
+
+    serializer = Fp8QuantizationSerializer()
+    assert serializer.estimate_serialized_size(layout) == expected_bytes
+
+    src = _MultiTensorRecurrentObj(raw.clone(), shapes, dtypes)
+    temp = _FakeMemoryObj(tensor=torch.zeros(expected_bytes, dtype=torch.uint8))
+    written = serializer.serialize(src, temp, _TEST_KEY)  # type: ignore[arg-type]
+    assert written == expected_bytes
+
+    dst = _MultiTensorRecurrentObj(torch.zeros_like(raw), shapes, dtypes)
+    Fp8QuantizationDeserializer().deserialize(temp, dst, _TEST_KEY)  # type: ignore[arg-type]
+    assert torch.equal(dst.raw_data, raw)
+
+
+def test_fp8_single_slot_fp32_recurrent_state_skips_fp8_cast() -> None:
+    """Single-tensor 4-D recurrent state (num_tokens == 1) is preserved verbatim."""
+    shapes = [torch.Size([1, 4, 1, 256])]
+    dtypes = [torch.float32]
+    layout = MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+
+    ssm = torch.randn(shapes[0], dtype=torch.float32) * 1e-4
+    raw = ssm.view(torch.uint8).flatten()
+    expected_bytes = raw.numel()
+
+    serializer = Fp8QuantizationSerializer()
+    assert serializer.estimate_serialized_size(layout) == expected_bytes
+
+    src = _MultiTensorRecurrentObj(raw.clone(), shapes, dtypes)
+    temp = _FakeMemoryObj(tensor=torch.zeros(expected_bytes, dtype=torch.uint8))
+    assert serializer.serialize(src, temp, _TEST_KEY) == expected_bytes  # type: ignore[arg-type]
+
+    dst = _MultiTensorRecurrentObj(torch.zeros_like(raw), shapes, dtypes)
+    Fp8QuantizationDeserializer().deserialize(temp, dst, _TEST_KEY)  # type: ignore[arg-type]
+    assert torch.equal(dst.raw_data, raw)
