@@ -152,6 +152,13 @@ the compression group that is still open:
 - Qwen3.8-Flash-Next's QSA compressor ring (`CircularBufferSpec`).
 - GLM-5.3-Flash's kpool tail (`KpoolTailSpec`, `block_size = index_kpool`).
 
+On ROCm, DeepSeek-V4 can also rebuild its SWA and compressor state after a
+prefix hit. `lmcache.mp.rebuild_sliding_window` defaults to false. When enabled,
+`requests_sliding_window_replay()` asks vLLM to use its bounded replay path.
+vLLM checks its own replay settings and marks the rebuilt groups as
+non-prefix-cacheable. LMCache uses the same group filter for these groups, and
+vLLM rebuilds the window after loading the remaining KV.
+
 LMCache treats a scratch group as covering no tokens. `is_scratch_spec`
 (`kv_cache_groups.py`) reads `prefix_cacheable`, falling back to
 `participates_in_prefix_caching` only when the newer marker is absent. Specs

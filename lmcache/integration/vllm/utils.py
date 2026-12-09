@@ -392,7 +392,7 @@ def calculate_draft_layers(vllm_config: "VllmConfig") -> int:
                 logger.info("EAGLE detected %d extra layer(s)", num_draft_layers)
             except Exception:
                 logger.info(
-                    "EAGLE detected, but failed to get the number of extra layers"
+                    "EAGLE detected, but failed to get the number of extra layers, "
                     "falling back to 1"
                 )
                 num_draft_layers = 1
