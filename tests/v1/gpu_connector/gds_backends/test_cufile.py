@@ -208,3 +208,16 @@ def test_io_submission_error_propagates(bindings: Mock, backend: CuFileBackend) 
     bindings.libcufile.cuFileReadAsync.return_value = _Error(err=5, cu_err=700)
     with pytest.raises(RuntimeError, match="cuFileReadAsync"):
         handle.read_async(0x1000, 4096, 0, 0, 7)
+
+
+def test_an_aligned_stream_promises_page_aligned_inputs(
+    bindings: Mock, backend: CuFileBackend
+) -> None:
+    """cuFile's page-aligned flag (0x8) on top of the fixed-parameter flags."""
+    assert backend.supports_aligned_streams()
+    backend.register_stream(7)
+    backend.register_aligned_stream(9)
+    flags = [
+        call.args[1] for call in bindings.libcufile.cuFileStreamRegister.call_args_list
+    ]
+    assert flags == [0x7, 0xF]

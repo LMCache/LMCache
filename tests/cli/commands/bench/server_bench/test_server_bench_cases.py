@@ -2,7 +2,7 @@
 """Contract tests for built-in server-bench cases."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 import threading
@@ -176,6 +176,7 @@ def run_bench(
             block_ids: list[int],
             blocks_per_chunk: int,
             instance_id: int,
+            headers: Mapping[str, str],
         ) -> dict[str, list[str]] | None:
             if fault == "http_unavailable":
                 return None
@@ -214,7 +215,7 @@ def run_bench(
         messages: list[str] = []
         client = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-receiver-checksums",
+                rpc_url="grpc+unix:///tmp/test-receiver-checksums",
                 http_url=http_url,
                 mode="cpu",
                 transfer_mode=mode,

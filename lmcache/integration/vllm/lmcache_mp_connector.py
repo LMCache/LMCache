@@ -94,6 +94,10 @@ from lmcache.integration.vllm.utils import (
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.custom_types import RequestSnapshotEntry
+from lmcache.v1.common.engine_dtype import (
+    KV_DTYPE_TAG_NAME,
+    kv_dtype_tag_code,
+)
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
 from lmcache.v1.common.utils import CacheRemoveEvent
 
@@ -151,6 +155,39 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 # Request-config key whose value becomes ``ObjectKeyIdentity.tags["revision"]``.
 # See ``get_request_tags`` in ``lmcache.v1.distributed.api``.
 _REVISION_TAG_KEY = "lmcache.tag.revision"
+
+_KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
+
+
+def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
+    """Return the KV dtype signature this engine tags its objects with.
+
+    ``cache_dtype`` wins when it is set; ``auto`` means the model dtype.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    cache_dtype = getattr(cache_config, "cache_dtype", None)
+    model_dtype = getattr(getattr(vllm_config, "model_config", None), "dtype", None)
+    if cache_dtype in (None, "", "auto"):
+        code = kv_dtype_tag_code(model_dtype)
+    else:
+        code = kv_dtype_tag_code(cache_dtype)
+    parts = [code]
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    if cache_dtype not in (None, "", "auto") and skip_layers:
+        # Skipped layers stay in the model dtype, so the set changes the bytes.
+        skip_spec = ",".join(sorted({str(item).strip() for item in skip_layers}))
+        auto_code = kv_dtype_tag_code(model_dtype)
+        parts.append(f"skip:{skip_spec}|auto:{auto_code}")
+    # Mamba groups are not described by an explicit cache_dtype.
+    mamba_dtype = getattr(cache_config, "mamba_cache_dtype", None)
+    if mamba_dtype not in (None, "", "auto"):
+        parts.append(f"mamba:{kv_dtype_tag_code(mamba_dtype)}")
+    ssm_dtype = getattr(cache_config, "mamba_ssm_cache_dtype", None)
+    if ssm_dtype not in (None, "", "auto"):
+        parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
+    return "|".join(parts)
+
+
 _MAX_LCM_EXPANSION_FACTOR = 4
 _USE_VMM_API_KEY = "lmcache.mp.use_vmm_api"
 
@@ -606,7 +643,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
-    - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
+    - lmcache.mp.mq_timeout: timeout (seconds) for blocking server requests.
     - lmcache.mp.chunk_size: optional client-side minimum chunk size.
     - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
@@ -697,6 +734,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Identity tag sent with every request; empty when the engine pinned no
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
+        self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
@@ -1923,7 +1961,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 self.scheduler_adapter.end_session(request_id)
             return False, (return_params or None)
 
-        # A request preempted after an unfull-chunk store may store nothing
+        # A request preempted after a boundary-state store may store nothing
         # after it resumes. Its boundary-state blocks stay pinned until it is
         # reported in finished_sending, so it still delays.
         delay_free = (
@@ -1991,6 +2029,26 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return False
 
         return self._lazy_offload_manager.has_inflight_store_work()
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Request vLLM's bounded sliding-window replay.
+
+        Args:
+            kv_transfer_config: The active connector configuration.
+
+        Returns:
+            Whether the user opted in via ``lmcache.mp.rebuild_sliding_window``.
+            vLLM decides whether replay is supported by the model and runtime.
+        """
+        return bool(
+            resolve_extra_config_value(
+                kv_transfer_config.kv_connector_extra_config,
+                ExtraConfigDefault.rebuild_sliding_window,
+            )
+        )
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:
@@ -2104,8 +2162,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         scheduler_output: SchedulerOutput,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-
         for new_request in scheduler_output.scheduled_new_reqs:
             request_tracker = self._get_request_tracker(new_request.req_id)
 
@@ -2127,32 +2183,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-                request_tracker,
-                lmcache_tokens_per_chunk,
-                self._group_tokens_per_block,
-                save_decode_cache=self._save_decode_cache,
-                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
-            )
-            if r_meta is not None:
-                # In lazy_offload mode, add to pending queue instead of immediate store
-                if self.lazy_offload:
-                    self._lazy_offload_manager.add_store_candidate(r_meta)
-                else:
-                    metadata.add_request_metadata(r_meta)
-                    request_tracker.store_scheduled = True
-            if self._save_unfull_chunk:
-                self._add_unfull_chunk_stores(
-                    scheduler_output, request_tracker, metadata
-                )
+            self._add_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _process_cached_requests(
         self,
         scheduler_output: SchedulerOutput,
         metadata: LMCacheMPConnectorMetadata,
     ) -> None:
-        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-
         cached_reqs = scheduler_output.scheduled_cached_reqs
         # vLLM MRV2 readmits resumed requests as full new requests.
         resumed_ids = getattr(cached_reqs, "resumed_req_ids", ())
@@ -2186,25 +2223,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._can_store:
                 continue
 
-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
-                request_tracker,
-                lmcache_tokens_per_chunk,
-                self._group_tokens_per_block,
-                save_decode_cache=self._save_decode_cache,
-                num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
-            )
-
-            if r_meta is not None:
-                # In lazy_offload mode, add to pending queue instead of immediate store
-                if self.lazy_offload:
-                    self._lazy_offload_manager.add_store_candidate(r_meta)
-                else:
-                    metadata.add_request_metadata(r_meta)
-                    request_tracker.store_scheduled = True
-            if self._save_unfull_chunk:
-                self._add_unfull_chunk_stores(
-                    scheduler_output, request_tracker, metadata
-                )
+            self._add_chunk_stores(scheduler_output, request_tracker, metadata)
 
     def _report_block_allocation_deltas(
         self,
@@ -2305,6 +2324,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     self.scheduler_adapter.end_session(session_id)
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
+            self._apply_kv_dtype_tag(new_tracker)
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 
@@ -2333,6 +2353,28 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 revision_tag,
             )
         configs[_REVISION_TAG_KEY] = revision_tag
+        tracker.request_configs = configs
+
+    def _apply_kv_dtype_tag(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Send the engine's KV cache dtype as an ``lmcache.tag.kv_dtype`` tag.
+
+        The engine value wins over a caller-supplied one, so a request cannot
+        store objects under a dtype the engine does not write.
+        """
+        dtype_tag = getattr(self, "_kv_dtype_tag", "")
+        if not dtype_tag:
+            return
+        configs = dict(getattr(tracker, "request_configs", None) or {})
+        configured = configs.get(_KV_DTYPE_TAG_KEY)
+        if configured is not None and configured != dtype_tag:
+            logger.warning(
+                "Request %s sets %s=%r, overriding it with the engine KV dtype %r",
+                tracker.request_id,
+                _KV_DTYPE_TAG_KEY,
+                configured,
+                dtype_tag,
+            )
+        configs[_KV_DTYPE_TAG_KEY] = dtype_tag
         tracker.request_configs = configs
 
     def _cleanup_request_tracker(self, request_id: str) -> None:
@@ -2377,6 +2419,60 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             for tokens_per_block in self._group_tokens_per_block
         )
 
+    def _add_chunk_stores(
+        self,
+        scheduler_output: SchedulerOutput,
+        request_tracker: LMCacheMPRequestTracker,
+        metadata: LMCacheMPConnectorMetadata,
+    ) -> None:
+        lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+        r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+            request_tracker,
+            lmcache_tokens_per_chunk,
+            self._group_tokens_per_block,
+            save_decode_cache=self._save_decode_cache,
+            num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+        )
+        if r_meta is not None:
+            used_blocks: list[int] = []
+            block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+            offloads = getattr(block_state, "boundary_state_offloads", {})
+            if offloads and self._boundary_state_groups and self._gpu_block_pool:
+                # The offered checkpoint can replace a mid-block input
+                # state that still occupies the request-table slot.
+                for group, block_id, boundary in offloads.get(
+                    request_tracker.request_id, ()
+                ):
+                    if (
+                        group not in self._boundary_state_groups
+                        or not r_meta.op.start < boundary <= r_meta.op.end
+                        or boundary % lmcache_tokens_per_chunk
+                        or not block_id
+                    ):
+                        continue
+                    span = self._group_tokens_per_block[group]
+                    index = (boundary - r_meta.op.start) // span - 1
+                    if r_meta.op.block_ids[group][index] != block_id:
+                        r_meta.op.block_ids[group][index] = block_id
+                        used_blocks.append(block_id)
+            if self.lazy_offload:
+                # In lazy_offload mode, add to pending queue instead of immediate store
+                self._lazy_offload_manager.add_store_candidate(r_meta)
+            else:
+                self._pin_boundary_state_blocks(request_tracker.request_id, used_blocks)
+                metadata.add_request_metadata(r_meta)
+                request_tracker.store_scheduled = True
+
+        if self._save_unfull_chunk:
+            self._add_unfull_chunk_stores(scheduler_output, request_tracker, metadata)
+
+    def _pin_boundary_state_blocks(self, request_id: str, block_ids: list[int]) -> None:
+        if block_ids and (pool := self._gpu_block_pool) is not None:
+            pool.touch([pool.blocks[block_id] for block_id in block_ids])
+            self._pinned_boundary_state_blocks.setdefault(request_id, []).extend(
+                block_ids
+            )
+
     def _add_unfull_chunk_stores(
         self,
         scheduler_output: SchedulerOutput,
@@ -2418,18 +2514,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._boundary_state_groups,
             num_speculative_tokens=self._num_speculative_tokens,
         ):
-            if pool is not None and boundary_state_block_ids:
-                pool.touch(
-                    [pool.blocks[block_id] for block_id in boundary_state_block_ids]
-                )
-                self._pinned_boundary_state_blocks.setdefault(
-                    tracker.request_id, []
-                ).extend(boundary_state_block_ids)
+            self._pin_boundary_state_blocks(
+                tracker.request_id, boundary_state_block_ids
+            )
             metadata.add_request_metadata(r_meta)
             tracker.store_scheduled = True
 
     def _release_boundary_state_blocks(self, request_id: str) -> None:
-        """Unpin the boundary-state blocks a request's unfull-chunk stores read.
+        """Unpin the boundary-state blocks a request's stores read.
 
         Args:
             request_id: The request whose stores finished.
