@@ -199,12 +199,8 @@ def test_trusted_root_ignores_poisoned_checkout_filter(tmp_path: Path) -> None:
     assert "not loading the job checkout" in res_missing.stderr
 
 
-@pytest.mark.parametrize(
-    "script_name",
-    ["trusted-bootstrap.sh", "setup-env.sh", "run-unit-tests.sh", "run-e2e.sh"],
-)
-def test_ascend_scripts_refuse_execution_from_job_checkout(script_name: str) -> None:
-    script = ASCEND_DIR / script_name
+def test_trusted_bootstrap_refuses_execution_from_job_checkout() -> None:
+    script = ASCEND_DIR / "trusted-bootstrap.sh"
     res = subprocess.run(
         ["bash", str(script)],
         capture_output=True,

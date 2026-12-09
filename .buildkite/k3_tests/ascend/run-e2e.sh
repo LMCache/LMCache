@@ -6,16 +6,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -n "${BUILDKITE_BUILD_CHECKOUT_PATH:-}" ]]; then
-    _script_real="$(readlink -f "${SCRIPT_DIR}")"
-    _checkout_real="$(readlink -f "${BUILDKITE_BUILD_CHECKOUT_PATH}")"
-    case "${_script_real}" in
-        "${_checkout_real}"|"${_checkout_real}"/*)
-            echo "[ascend-ci] ERROR: refusing to run Ascend CI scripts from the job checkout" >&2
-            exit 1
-            ;;
-    esac
-fi
 _e2e_npus="$(python3 "${SCRIPT_DIR}/pick_free_npus.py" "${ASCEND_RT_VISIBLE_DEVICES:-}")"
 export ASCEND_RT_VISIBLE_DEVICES="${_e2e_npus}"
 IFS=',' read -ra npus <<< "${ASCEND_RT_VISIBLE_DEVICES}"

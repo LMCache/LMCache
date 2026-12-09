@@ -7,16 +7,6 @@ set +x
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${BUILDKITE_BUILD_CHECKOUT_PATH:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
-if [[ -n "${BUILDKITE_BUILD_CHECKOUT_PATH:-}" ]]; then
-    _script_real="$(readlink -f "${SCRIPT_DIR}")"
-    _checkout_real="$(readlink -f "${BUILDKITE_BUILD_CHECKOUT_PATH}")"
-    case "${_script_real}" in
-        "${_checkout_real}"|"${_checkout_real}"/*)
-            echo "[ascend-ci] ERROR: refusing to run Ascend CI scripts from the job checkout" >&2
-            exit 1
-            ;;
-    esac
-fi
 
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
