@@ -7,7 +7,7 @@ Distributed multi-tier storage manager for MP mode
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Iterator, Optional, cast
+from typing import Iterator, Optional, cast
 import threading
 import time
 
@@ -44,10 +44,7 @@ from lmcache.v1.distributed.internal_api import (
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
-from lmcache.v1.distributed.l2_adapters.config import (
-    L2AdapterConfigBase,
-    get_type_name_for_config,
-)
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2DeviceOwner,
     L2ReconfigurableAdapter,
@@ -77,11 +74,6 @@ from lmcache.v1.distributed.storage_controllers.utils import (
 from lmcache.v1.distributed.storage_controllers.write_policy import (
     create_write_policy,
 )
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaState,
-    DevDaxArenaStatus,
-    DevDaxRemoveMode,
-)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -92,6 +84,11 @@ from lmcache.v1.mp_observability.trace.decorator import (
     publish_call_event,
 )
 from lmcache.v1.platform import HAS_EVENTFD
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaState,
+    DevDaxArenaStatus,
+    DevDaxRemoveMode,
+)
 
 logger = init_logger(__name__)
 
@@ -192,7 +189,7 @@ class StorageManager:
             cleanup.callback(PeriodicEventNotifier.shutdown)
 
             for ac in config.l2_adapter_config.adapters:
-                self._check_dax_devices_unowned(ac)
+                self._check_l2_device_ranges_unowned(ac)
                 adapter_id, adapter, descriptor = self._build_l2_adapter(ac)
                 cleanup.callback(adapter.close)
                 self._l2_adapters[adapter_id] = adapter
@@ -772,6 +769,23 @@ class StorageManager:
         """
         return list(self._l1_managers)
 
+    def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
+        """Return the memory tags of the L1 manager with the given id.
+
+        Args:
+            l1_manager_id: The owner id on a memory object
+                (``MemoryObj.get_l1_manager``).
+
+        Returns:
+            The L1 manager's memory tags.
+
+        Raises:
+            LookupError: No L1 manager of this storage manager has that id.
+        """
+        if l1_manager_id not in self._l1_managers_by_id:
+            raise LookupError(f"No L1 manager has id {l1_manager_id}")
+        return self._l1_managers_by_id[l1_manager_id].get_memory_tags()
+
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.
 
@@ -1200,7 +1214,7 @@ class StorageManager:
                     "Device-DAX arena); remove the additional Device-DAX "
                     "regions before adding it"
                 )
-            self._check_dax_devices_unowned(config)
+            self._check_l2_device_ranges_unowned(config)
             adapter_id, adapter, descriptor = self._build_l2_adapter(config)
             for listener in self._registered_l2_listeners:
                 adapter.register_listener(listener)
@@ -1708,8 +1722,8 @@ class StorageManager:
 
         return None
 
-    def _check_dax_devices_unowned(self, config: L2AdapterConfigBase) -> None:
-        """Reject a dax adapter config whose device range is already mapped.
+    def _check_l2_device_ranges_unowned(self, config: L2AdapterConfigBase) -> None:
+        """Reject an L2 adapter config whose device range is already mapped.
 
         Runs before the adapter constructor maps anything. The caller holds
         ``_lifecycle_lock`` or runs single-threaded in ``__init__``.
@@ -1718,15 +1732,15 @@ class StorageManager:
             ValueError: If L1 or another L2 adapter maps an overlapping range.
         """
         device_config = unwrap_l2_adapter_config(config)
-        if get_type_name_for_config(device_config) != "dax":
-            return
-        for device in cast(Any, device_config).devices:
+        for device_range in device_config.get_device_ranges():
             owners = self._device_owner_names(
-                device.device_path, device.offset_bytes, device.max_dax_size_bytes
+                device_range.device_path,
+                device_range.offset_bytes,
+                device_range.size_bytes,
             )
             if owners:
                 raise ValueError(
-                    f"device {device.device_path} is already mapped by "
+                    f"device {device_range.device_path} is already mapped by "
                     f"{', '.join(owners)}"
                 )
 

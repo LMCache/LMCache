@@ -15,8 +15,10 @@ import enum
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
+from lmcache.v1.common.identity import validate_identity_tags as validate_identity_tags
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.frozen_dict import freeze_dict
 
 if TYPE_CHECKING:
     # First Party
@@ -192,13 +194,6 @@ class MemoryTags:
     """Where the bytes reside relative to this host."""
 
 
-def validate_identity_tags(tags: Mapping[str, str]) -> None:
-    """Validate identity tag names and values."""
-    for name, value in tags.items():
-        if not isinstance(name, str) or not name or not isinstance(value, str):
-            raise ValueError("tags require non-empty string names and string values")
-
-
 def get_request_tags(
     request_configs: Mapping[str, object] | None,
 ) -> Mapping[str, str]:
@@ -242,28 +237,21 @@ def _get_object_identity_tags(
     return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
 
 
-@dataclass(frozen=True)
-class ObjectKeyIdentity:
-    """Matching fields shared by local objects and internal wire messages."""
+L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
+"""``extra_attributes`` flag on a key whose object is read from L1 only, so
+the store controller never sends it to an L2 adapter."""
 
-    chunk_hash: bytes
-    kv_rank: int
-    model_name: str
-    object_group_id: int = 0
-    cache_salt: str = ""
-    tags: Mapping[str, str] = field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        if "@" in self.model_name:
-            raise ValueError("model_name must not contain '@'")
-        if self.object_group_id < 0:
-            raise ValueError("object_group_id must be >= 0")
-        if any(char in self.cache_salt for char in "@/\\\x00"):
-            raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
-        if len(self.cache_salt) > 128:
-            raise ValueError("cache_salt exceeds max length 128")
-        validate_identity_tags(self.tags)
-        object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+def is_l1_only(key: "ObjectKey") -> bool:
+    """Return whether ``key``'s object must never be stored to L2.
+
+    Args:
+        key: The object key to check.
+
+    Returns:
+        True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
+    """
+    return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
 
 
 @dataclass(frozen=True, init=False)

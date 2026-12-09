@@ -969,11 +969,32 @@ class DeleteRequest(CacheContentRequest):
             ``all`` (both). ``l1`` never touches L2 and vice versa.
         force: When True, delete even locked/pinned keys -- bypasses L1
             locks/pins on the node and the coordinator's L2 pin filter.
+        optional_tags: Override the configured optional tag names for the
+            tokens form, the only form that takes them. An empty list
+            requests exact matching.
     """
 
     instance_id: str
     tier: Tier = Tier.ALL
     force: bool = False
+    optional_tags: list[Annotated[str, StringConstraints(min_length=1)]] = Field(
+        default_factory=list
+    )
+
+    @property
+    def optional_tags_override(self) -> list[str] | None:
+        """Return the supplied list, or None when the field was omitted."""
+        if "optional_tags" not in self.model_fields_set:
+            return None
+        return self.optional_tags
+
+    @model_validator(mode="after")
+    def _validate_optional_tags_form(self) -> "DeleteRequest":
+        """Reject optional tags outside the tokens form: keys and chunk
+        hashes name their tags exactly."""
+        if not self.token_ids and self.optional_tags_override is not None:
+            raise ValueError("optional_tags is only supported with token_ids")
+        return self
 
 
 class DeleteResponse(BaseModel):

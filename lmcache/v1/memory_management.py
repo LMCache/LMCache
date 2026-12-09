@@ -21,9 +21,9 @@ from lmcache.v1.common.memory_management import (
 from lmcache.v1.common.memory_management import MemoryFormat as MemoryFormat
 from lmcache.v1.common.memory_management import MemoryObj as MemoryObj
 from lmcache.v1.common.memory_management import MemoryObjMetadata as MemoryObjMetadata
+from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.platform import current_device_spec as current_device_spec  # noqa: F401
-from lmcache.v1.system_detection import NUMAMapping
 
 logger = init_logger(__name__)
 
@@ -260,6 +260,23 @@ def _free_cpu_memory(
     resolved.free(buffer.data_ptr())
 
 
+def pinned_pool_segment_bytes(size: int) -> Optional[int]:
+    """Return the span no object of a pinned CPU pool may cross.
+
+    A pool too large for one host registration is registered in consecutive
+    ranges, and a host<->device transfer has to stay inside one of them.
+
+    Args:
+        size: Size in bytes of a pool allocated by ``_allocate_cpu_memory``.
+
+    Returns:
+        The length in bytes of those ranges, counted from the start of the
+        pool, or ``None`` when the pool is registered as a whole.
+    """
+    span = device_ops.pinned_registration_span(size)
+    return span if span < size else None
+
+
 def _allocate_gpu_memory(
     size: int,
     device: str,
@@ -403,9 +420,9 @@ class TensorMemoryObj(MemoryObj):
             self.meta.ref_count -= 1
             if self.meta.ref_count < 0:
                 logger.warning(
-                    "Ref count of MemoryObj %s"
-                    "is negative: %s."
-                    "Double free occurred somewhere."
+                    "Ref count of MemoryObj %s "
+                    "is negative: %s. "
+                    "Double free occurred somewhere. "
                     "Setting ref count back to 0 as a hack but please find the bug.",
                     self.meta.address,
                     self.meta.ref_count,
@@ -439,7 +456,7 @@ class TensorMemoryObj(MemoryObj):
             if self.meta.pin_count <= 0 and self.meta.ref_count <= 0:
                 if self.parent_allocator is None:
                     logger.error(
-                        "Parent allocator is None when trying to free MemoryObj."
+                        "Parent allocator is None when trying to free MemoryObj. "
                         "This could cause memory leak"
                     )
                 else:
@@ -447,9 +464,9 @@ class TensorMemoryObj(MemoryObj):
 
             if self.meta.pin_count < 0:
                 logger.warning(
-                    "Pin count of MemoryObj %s"
-                    "is negative: %s."
-                    "Double unpin occurred somewhere."
+                    "Pin count of MemoryObj %s "
+                    "is negative: %s. "
+                    "Double unpin occurred somewhere. "
                     "Setting pin count back to 0 as a hack but please find the bug.",
                     self.meta.address,
                     self.meta.pin_count,
@@ -611,9 +628,9 @@ class BytesBufferMemoryObj(MemoryObj):
         self.metadata.pin_count -= 1
         if self.metadata.pin_count < 0:
             logger.warning(
-                "Pin count of MemoryObj %s"
-                "is negative: %s."
-                "Double unpin occurred somewhere."
+                "Pin count of MemoryObj %s "
+                "is negative: %s. "
+                "Double unpin occurred somewhere. "
                 "Setting pin count back to 0 as a hack but please find the bug.",
                 self.meta.address,
                 self.meta.pin_count,
@@ -1100,24 +1117,46 @@ class AddressManager:
 
     Core assumptions:
     - The allocated size should be aligned with ALIGN_BYTES.
+
+    Segments:
+    - With ``segment_bytes`` set, no allocated block crosses a multiple of it,
+      so a request larger than one segment always fails. This is for memory
+      registered with a device in separate ranges, where a host<->device
+      transfer has to stay inside one range.
     """
 
     ALIGN_BYTES = 4096
 
-    def __init__(self, size: int, align_bytes: int = ALIGN_BYTES):
+    def __init__(
+        self,
+        size: int,
+        align_bytes: int = ALIGN_BYTES,
+        segment_bytes: Optional[int] = None,
+    ):
         """
         Initializes the AddressManager with a given size.
 
         Args:
             size: The initial size of the virtual address space.
             align_bytes: The alignment requirement for allocations.
+            segment_bytes: If set, the address space is divided at every
+                multiple of this many bytes and no block crosses a division.
+
+        Raises:
+            ValueError: If segment_bytes is not a positive multiple of
+                align_bytes.
         """
+        if segment_bytes is not None and (
+            segment_bytes <= 0 or segment_bytes % align_bytes != 0
+        ):
+            raise ValueError("segment_bytes must be a positive multiple of align_bytes")
         self._size = size
         self._align = align_bytes
+        self._segment = segment_bytes
 
         # Current implementation: explicit list
         self._explicit_list: SortedList[FreeBlock] = SortedList(key=lambda x: x.start)
-        self._explicit_list.add(FreeBlock(start=0, size=size))
+        self._explicit_list.update(self._split_at_segments(0, size))
 
         # thread safe lock
         self._lock = threading.Lock()
@@ -1141,13 +1180,33 @@ class AddressManager:
         self, curr_block: FreeBlock, prev_block: FreeBlock
     ) -> bool:
         """Hook: Check if curr_block can merge with prev_block."""
-        return prev_block.can_be_coalesced(curr_block)
+        return prev_block.can_be_coalesced(curr_block) and not self._starts_segment(
+            curr_block.start
+        )
 
     def _can_merge_with_succ(
         self, curr_block: FreeBlock, succ_block: FreeBlock
     ) -> bool:
         """Hook: Check if curr_block can merge with succ_block."""
-        return curr_block.can_be_coalesced(succ_block)
+        return curr_block.can_be_coalesced(succ_block) and not self._starts_segment(
+            succ_block.start
+        )
+
+    def _starts_segment(self, address: int) -> bool:
+        """Whether a segment boundary lies at ``address``."""
+        return self._segment is not None and address % self._segment == 0
+
+    def _split_at_segments(self, start: int, size: int) -> list[FreeBlock]:
+        """Cover ``[start, start + size)`` with blocks that cross no boundary."""
+        if self._segment is None:
+            return [FreeBlock(start=start, size=size)]
+        blocks = []
+        end = start + size
+        while start < end:
+            stop = min(end, (start // self._segment + 1) * self._segment)
+            blocks.append(FreeBlock(start=start, size=stop - start))
+            start = stop
+        return blocks
 
     @_lmcache_nvtx_annotate
     def _coalesce(
@@ -1362,12 +1421,12 @@ class AddressManager:
                 with the ALIGN_BYTES
         """
         size = self.compute_aligned_size(size)
-        new_block = FreeBlock(start=self._size, size=size)
-        prev_block = self._explicit_list[-1] if len(self._explicit_list) > 0 else None
-        succ_block = None
-        coalesced = self._coalesce(new_block, prev_block, succ_block)
-        if not coalesced:
-            self._explicit_list.add(new_block)
+        for new_block in self._split_at_segments(self._size, size):
+            prev_block = (
+                self._explicit_list[-1] if len(self._explicit_list) > 0 else None
+            )
+            if not self._coalesce(new_block, prev_block, None):
+                self._explicit_list.add(new_block)
 
         self._size += size
 
@@ -1400,7 +1459,7 @@ class AddressManager:
         for prev, succ in zip(
             self._explicit_list[:-1], self._explicit_list[1:], strict=False
         ):
-            if prev.can_be_coalesced(succ):
+            if self._can_merge_with_prev(succ, prev):
                 return False
 
         # Check if total size matches
