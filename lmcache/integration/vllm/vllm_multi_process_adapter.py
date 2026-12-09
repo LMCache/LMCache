@@ -588,8 +588,7 @@ class StorePins:
         """Set the block pool whose blocks are pinned and freed.
 
         Args:
-            block_pool: The GPU block pool. Until it is set, :meth:`pin` pins
-                nothing.
+            block_pool: The GPU block pool. :meth:`pin` needs it to be set.
         """
         self._block_pool = block_pool
 
@@ -603,12 +602,17 @@ class StorePins:
                 table.
 
         Returns:
-            A new pin id, or None when nothing was pinned (no blocks, or no
-            block pool set).
+            A new pin id, or None when ``block_ids`` is empty.
+
+        Raises:
+            RuntimeError: If ``block_ids`` is not empty and no block pool is
+                set.
         """
-        pool = self._block_pool
-        if not block_ids or pool is None:
+        if not block_ids:
             return None
+        pool = self._block_pool
+        if pool is None:
+            raise RuntimeError("StorePins.pin called before bind_block_pool")
         pool.touch([pool.blocks[block_id] for block_id in block_ids])
         pin_id = self._next_pin_id
         self._next_pin_id += 1

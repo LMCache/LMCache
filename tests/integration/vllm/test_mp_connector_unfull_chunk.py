@@ -17,10 +17,14 @@ pytest.importorskip("vllm", reason="MP connector imports vLLM at module top")
 from vllm.config import KVTransferConfig, VllmConfig  # noqa: E402
 from vllm.config import cache as vllm_cache_config  # noqa: E402
 from vllm.config.cache import CacheConfig  # noqa: E402
+from vllm.distributed.kv_transfer.kv_connector.utils import (  # noqa: E402
+    KVOutputAggregator,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
     KVConnectorRole,
 )
 from vllm.v1 import kv_cache_interface  # noqa: E402
+from vllm.v1.outputs import KVConnectorOutput  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
@@ -83,6 +87,9 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     StorePins,
+)
+from tests.integration.vllm.test_mp_store_pins import (  # noqa: E402
+    aggregate_worker_reports,
 )
 
 CHUNK = 128
@@ -207,8 +214,7 @@ def test_unfull_chunk_accepts_align_mode_mamba_with_draft_tokens(
     assert connector._boundary_state_groups == [1]
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
-    connector.scheduler_adapter.store_pins.bind_block_pool(pool)
+    connector.bind_gpu_block_pool(pool)
     connector._delay_free_req_ids = set()
     tracker = _tracker(max_tokens=1)
     tracker.increase_num_scheduled_tokens(PROMPT)
@@ -530,9 +536,8 @@ def test_full_chunk_store_uses_detached_mamba_checkpoint(
     connector.lazy_offload = lazy_offload
     connector._lazy_offload_manager = MagicMock()
     pool = MagicMock(blocks={BOUNDARY_STATE_BLOCK: "boundary-state-block"})
-    connector._gpu_block_pool = pool
     connector._boundary_state_groups = [1]
-    connector.scheduler_adapter.store_pins.bind_block_pool(pool)
+    connector.bind_gpu_block_pool(pool)
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     tracker = _tracker()
     tracker.allocated_block_ids[1][1] = slot_block_id
@@ -568,7 +573,7 @@ def test_full_chunk_store_uses_detached_mamba_checkpoint(
         assert tracker.store_scheduled
         # The checkpoint goes once the store ended; the request's end later
         # frees nothing more.
-        connector.update_connector_output(_reports({store.op.pin_id: 1}))
+        connector.update_connector_output(_reports({store.op.pin_id: 1}, num_workers=1))
         pool.free_blocks.assert_called_once_with(["boundary-state-block"])
         connector.update_connector_output(MagicMock(finished_sending={"req-0"}))
         pool.free_blocks.assert_called_once_with(["boundary-state-block"])
@@ -585,9 +590,8 @@ def test_boundary_state_block_is_pinned_until_the_request_is_sent():
     connector, _ = _connector(lookup_hit=0)
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
     connector._boundary_state_groups = [1]
-    connector.scheduler_adapter.store_pins.bind_block_pool(pool)
+    connector.bind_gpu_block_pool(pool)
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._unfull_chunk_grid = GRID
     tracker = _tracker()
@@ -620,9 +624,8 @@ def test_connector_skips_the_mamba_exact_tail_under_speculative_decoding():
     connector, _ = _connector(lookup_hit=0)
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
     connector._boundary_state_groups = [1]
-    connector.scheduler_adapter.store_pins.bind_block_pool(pool)
+    connector.bind_gpu_block_pool(pool)
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._num_speculative_tokens = 2
     tracker = _tracker(max_tokens=1)
@@ -655,9 +658,8 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption(
     connector, scheduler_adapter = _connector(lookup_hit=2 * CHUNK)
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
     connector._boundary_state_groups = [1]
-    connector.scheduler_adapter.store_pins.bind_block_pool(pool)
+    connector.bind_gpu_block_pool(pool)
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._delay_free_req_ids = set()
     scheduler_output = SimpleNamespace(
@@ -685,7 +687,7 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption(
     assert not tracker.store_scheduled
     if store_ended_before_finish:
         (tail,), _ = metadata.add_request_metadata.call_args
-        connector.update_connector_output(_reports({tail.op.pin_id: 1}))
+        connector.update_connector_output(_reports({tail.op.pin_id: 1}, num_workers=1))
         pool.free_blocks.assert_called_once_with(["boundary-state-block"])
         assert connector.request_finished(request, []) == (False, None)
         return
@@ -707,8 +709,7 @@ def _pin_a_tail(num_workers: int) -> tuple[LMCacheMPConnector, MagicMock, int]:
     connector.scheduler_adapter.store_pins = StorePins(num_workers=num_workers)
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
-    connector._gpu_block_pool = pool
-    connector.scheduler_adapter.store_pins.bind_block_pool(pool)
+    connector.bind_gpu_block_pool(pool)
     connector._boundary_state_groups = [1]
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._delay_free_req_ids = set()
@@ -730,14 +731,15 @@ def _pin_a_tail(num_workers: int) -> tuple[LMCacheMPConnector, MagicMock, int]:
     return connector, pool, r_meta.op.pin_id
 
 
-def _reports(ended_pins: dict[int, int]) -> SimpleNamespace:
-    """One step's output whose workers reported ``ended_pins``."""
-    return SimpleNamespace(
-        kv_cache_events=None,
-        finished_sending=None,
-        kv_connector_worker_meta=LMCacheMPWorkerMetadata(
-            completed_store_requests={}, ended_pins=ended_pins
-        ),
+def _reports(ended_pins: dict[int, int], num_workers: int = 8) -> KVConnectorOutput:
+    """One step's output in which ``ended_pins[pin_id]`` of the
+    ``num_workers`` workers reported the pin's store ended, merged by vLLM."""
+    return aggregate_worker_reports(
+        KVOutputAggregator(expected_finished_count=num_workers),
+        [
+            [pin_id for pin_id, count in ended_pins.items() if worker < count]
+            for worker in range(num_workers)
+        ],
     )
 
 
@@ -923,6 +925,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     connector._request_snapshot_enabled = False
     connector.request_trackers = {}
     connector.scheduler_adapter = scheduler_adapter
+    connector._role = KVConnectorRole.SCHEDULER
     connector._reserve_last_token_for_lookup = True
     connector._save_unfull_chunk = True
     connector._hit_alignment_tokens = 16
