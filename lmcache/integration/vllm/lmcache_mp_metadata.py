@@ -42,6 +42,7 @@ from lmcache.v1.common.token_codec import (
 
 if TYPE_CHECKING:
     # Third Party
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.request import Request
 
     # First Party
@@ -789,3 +790,114 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             ),
             ended_pins=ended_pins,
         )
+
+
+@dataclass
+class _Pin:
+    request_id: str
+    block_ids: list[int]
+    # Workers that have not reported the store's end yet.
+    pending_workers: int
+
+
+class StorePins:
+    """Pins on vLLM blocks that stores read outside their request's block
+    table, each pin covering the blocks of one store.
+
+    Every pinned block is freed exactly once. Not thread-safe.
+    """
+
+    def __init__(self, num_workers: int) -> None:
+        """
+        Args:
+            num_workers: How many workers report the end of each pin's store.
+        """
+        self._num_workers = num_workers
+        self._block_pool: "BlockPool | None" = None
+        self._next_pin_id = 0
+        self._pins: dict[int, _Pin] = {}
+        self._pin_ids_by_request: dict[str, set[int]] = {}
+
+    def bind_block_pool(self, block_pool: "BlockPool") -> None:
+        """Set the block pool whose blocks are pinned and freed.
+
+        Args:
+            block_pool: The GPU block pool. :meth:`pin` needs it to be set.
+        """
+        self._block_pool = block_pool
+
+    def pin(self, request_id: str, block_ids: Sequence[int]) -> int | None:
+        """Hold the blocks one store of ``request_id`` reads, so they are not
+        reused until the pin is freed.
+
+        Args:
+            request_id: The request the store belongs to.
+            block_ids: The blocks the store reads outside the request's block
+                table.
+
+        Returns:
+            A new pin id, or None when ``block_ids`` is empty.
+
+        Raises:
+            RuntimeError: If ``block_ids`` is not empty and no block pool is
+                set.
+        """
+        if not block_ids:
+            return None
+        pool = self._block_pool
+        if pool is None:
+            raise RuntimeError("StorePins.pin called before bind_block_pool")
+        pool.touch([pool.blocks[block_id] for block_id in block_ids])
+        pin_id = self._next_pin_id
+        self._next_pin_id += 1
+        self._pins[pin_id] = _Pin(request_id, list(block_ids), self._num_workers)
+        self._pin_ids_by_request.setdefault(request_id, set()).add(pin_id)
+        return pin_id
+
+    def on_stores_ended(self, ended: dict[int, int]) -> None:
+        """Count workers' reports that a pin's store ended, and free each pin
+        once ``num_workers`` reports for it have been counted.
+
+        Args:
+            ended: ``{pin_id: number of workers}`` reporting since the last
+                call. Ids of pins already freed are ignored.
+        """
+        for pin_id, count in ended.items():
+            pin = self._pins.get(pin_id)
+            if pin is None:
+                continue
+            pin.pending_workers -= count
+            if pin.pending_workers <= 0:
+                self._free(pin_id)
+
+    def release_request(self, request_id: str) -> None:
+        """Free every pin of ``request_id``, reported or not. No-op for a
+        request without pins.
+
+        Args:
+            request_id: A request none of whose stores reads its pinned blocks
+                any more.
+        """
+        for pin_id in list(self._pin_ids_by_request.get(request_id, ())):
+            self._free(pin_id)
+
+    def has_pins(self, request_id: str) -> bool:
+        """Return whether ``request_id`` has a pin not yet freed.
+
+        Args:
+            request_id: The request to check.
+
+        Returns:
+            True while any pin of the request is held.
+        """
+        return request_id in self._pin_ids_by_request
+
+    def _free(self, pin_id: int) -> None:
+        pin = self._pins.pop(pin_id)
+        pin_ids = self._pin_ids_by_request[pin.request_id]
+        pin_ids.discard(pin_id)
+        if not pin_ids:
+            del self._pin_ids_by_request[pin.request_id]
+        pool = self._block_pool
+        assert pool is not None
+        pool.free_blocks([pool.blocks[block_id] for block_id in pin.block_ids])

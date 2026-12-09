@@ -80,6 +80,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
     LMCacheMPWorkerMetadata,
+    StorePins,
 )
 from lmcache.integration.vllm.lmcache_mp_metrics import (
     LMCacheMPConnectorStats,
@@ -955,6 +956,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # GPU block pool reference
             self._gpu_block_pool: "BlockPool | None" = None
+            # Blocks held for stores to read; every worker reports each
+            # store's end, so a pin waits for all of vLLM's workers.
+            self._store_pins = StorePins(parallel_strategy.vllm_world_size)
         elif self.role == KVConnectorRole.WORKER:
             # Node routing: a worker connects only to its local LMCache server.
             # Global ranks are assigned to nodes in contiguous blocks:
@@ -1468,7 +1472,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if self.role == KVConnectorRole.SCHEDULER:
             logger.info("Bind GPU block pool in LMCacheMPConnector scheduler")
             self._gpu_block_pool = gpu_block_pool
-            self.scheduler_adapter.store_pins.bind_block_pool(gpu_block_pool)
+            self._store_pins.bind_block_pool(gpu_block_pool)
             if self.lazy_offload:
                 self._lazy_offload_manager.bind_block_pool(gpu_block_pool)
 
@@ -1873,7 +1877,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
         """
-        store_pins = self.scheduler_adapter.store_pins
+        store_pins = self._store_pins
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, LMCacheMPWorkerMetadata):
             store_pins.on_stores_ended(meta.ended_pins)
@@ -1969,9 +1973,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # after it resumes. Blocks still pinned (their store has not ended on
         # every worker) are released at the latest when it is reported in
         # finished_sending, so it still delays.
-        delay_free = delay_free or self.scheduler_adapter.store_pins.has_pins(
-            request.request_id
-        )
+        delay_free = delay_free or self._store_pins.has_pins(request.request_id)
 
         # Notify LMCache to end the session for this request
         self.scheduler_adapter.end_session(request.request_id)
@@ -2464,7 +2466,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 # In lazy_offload mode, add to pending queue instead of immediate store
                 self._lazy_offload_manager.add_store_candidate(r_meta)
             else:
-                r_meta.op.pin_id = self.scheduler_adapter.store_pins.pin(
+                r_meta.op.pin_id = self._store_pins.pin(
                     request_tracker.request_id, used_blocks
                 )
                 metadata.add_request_metadata(r_meta)
@@ -2514,7 +2516,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._boundary_state_groups,
             num_speculative_tokens=self._num_speculative_tokens,
         ):
-            r_meta.op.pin_id = self.scheduler_adapter.store_pins.pin(
+            r_meta.op.pin_id = self._store_pins.pin(
                 tracker.request_id, boundary_state_block_ids
             )
             metadata.add_request_metadata(r_meta)

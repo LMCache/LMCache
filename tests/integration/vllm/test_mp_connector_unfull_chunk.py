@@ -84,8 +84,6 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
     LMCacheMPWorkerMetadata,
-)
-from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     StorePins,
 )
 from tests.integration.vllm.test_mp_store_pins import (  # noqa: E402
@@ -706,7 +704,7 @@ def _pin_a_tail(num_workers: int) -> tuple[LMCacheMPConnector, MagicMock, int]:
     """Queue a tail store that pins its boundary-state block; return the
     connector, the pool and the pin's id."""
     connector, _ = _connector(lookup_hit=0)
-    connector.scheduler_adapter.store_pins = StorePins(num_workers=num_workers)
+    connector._store_pins = StorePins(num_workers=num_workers)
     pool = MagicMock()
     pool.blocks = {BOUNDARY_STATE_BLOCK: "boundary-state-block"}
     connector.bind_gpu_block_pool(pool)
@@ -763,6 +761,39 @@ def test_tail_pin_is_released_once_every_worker_stored_the_tail():
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
+def test_scheduler_pins_wait_for_every_vllm_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scheduler built for eight workers frees a tail's pinned block only
+    once all eight reported its store."""
+    connector = _construct_scheduler(
+        monkeypatch, num_speculative_tokens=0, mamba_cache_mode="align", world_size=8
+    )
+    pool = MagicMock(blocks={BOUNDARY_STATE_BLOCK: "boundary-state-block"})
+    connector.bind_gpu_block_pool(pool)
+    tracker = _tracker()
+    tracker.increase_num_scheduled_tokens(PROMPT)
+    metadata = MagicMock()
+    connector._add_unfull_chunk_stores(
+        SimpleNamespace(
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={
+                    "req-0": [(1, BOUNDARY_STATE_BLOCK, TAIL_BOUNDARY)]
+                }
+            )
+        ),
+        tracker,
+        metadata,
+    )
+    (r_meta,), _ = metadata.add_request_metadata.call_args
+    pool.touch.assert_called_once_with(["boundary-state-block"])
+
+    connector.update_connector_output(_reports({r_meta.op.pin_id: 7}))
+    pool.free_blocks.assert_not_called()
+    connector.update_connector_output(_reports({r_meta.op.pin_id: 1}))
+    pool.free_blocks.assert_called_once_with(["boundary-state-block"])
+
+
 def test_pin_outlives_an_aborted_request_until_it_is_sent():
     """A request aborted while a worker is still storing its tail keeps its
     blocks until it is reported sent; the last report, arriving later, frees
@@ -806,16 +837,16 @@ def _construct_scheduler(
     monkeypatch: pytest.MonkeyPatch,
     num_speculative_tokens: int,
     mamba_cache_mode: str | None = None,
+    world_size: int = 1,
 ) -> LMCacheMPConnector:
     """Build a scheduler connector with ``save_unfull_chunk`` through
-    ``__init__``; with ``mamba_cache_mode``, the model is an attention + Mamba
-    hybrid in that mode."""
+    ``__init__``, for ``world_size`` tensor-parallel workers; with
+    ``mamba_cache_mode``, the model is an attention + Mamba hybrid in that
+    mode."""
     monkeypatch.setattr(
         connector_mod,
         "LMCacheMPSchedulerAdapter",
-        lambda **kwargs: MagicMock(
-            lmcache_tokens_per_chunk=CHUNK, store_pins=StorePins(num_workers=1)
-        ),
+        lambda **kwargs: MagicMock(lmcache_tokens_per_chunk=CHUNK),
     )
     monkeypatch.setattr(connector_mod, "print_banner_once", MagicMock())
     monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda config: {})
@@ -889,9 +920,9 @@ def _construct_scheduler(
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model="test-model", use_mla=False),
         parallel_config=SimpleNamespace(
-            world_size=1,
+            world_size=world_size,
             rank=0,
-            tensor_parallel_size=1,
+            tensor_parallel_size=world_size,
             pipeline_parallel_size=1,
             decode_context_parallel_size=1,
         ),
@@ -919,13 +950,13 @@ def _construct_scheduler(
 def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = CHUNK
-    scheduler_adapter.store_pins = StorePins(num_workers=1)
     scheduler_adapter.check_lookup_result.return_value = lookup_hit
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector._request_snapshot_enabled = False
     connector.request_trackers = {}
     connector.scheduler_adapter = scheduler_adapter
     connector._role = KVConnectorRole.SCHEDULER
+    connector._store_pins = StorePins(num_workers=1)
     connector._reserve_last_token_for_lookup = True
     connector._save_unfull_chunk = True
     connector._hit_alignment_tokens = 16

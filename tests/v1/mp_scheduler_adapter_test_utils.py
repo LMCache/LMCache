@@ -75,7 +75,6 @@ def make_scheduler_adapter(
     clients: dict[str, MagicMock],
     vllm_block_size: int,
     model_name: str = "test_model",
-    vllm_world_size: int = 1,
 ) -> LMCacheMPSchedulerAdapter:
     """Construct a scheduler adapter backed by ``clients``.
 
@@ -85,11 +84,9 @@ def make_scheduler_adapter(
         clients: Request client of every server, keyed by server URL.
         vllm_block_size: vLLM block size; must divide the servers' chunk size.
         model_name: Model name carried in every key.
-        vllm_world_size: Number of vLLM workers, all TP ranks of one pipeline
-            stage.
 
     Returns:
-        The adapter, seen from TP rank 0.
+        The adapter, with one TP rank and one pipeline stage.
     """
     monkeypatch.setattr(
         adapter_module.RequestClientFactory, "create", lambda url, **_: clients[url]
@@ -101,9 +98,9 @@ def make_scheduler_adapter(
         model_name,
         vllm_block_size,
         ParallelStrategy(
-            vllm_world_size=vllm_world_size,
+            vllm_world_size=1,
             vllm_worker_id=0,
-            tp_size=vllm_world_size,
+            tp_size=1,
             pp_size=1,
             n_servers=len(clients),
         ),

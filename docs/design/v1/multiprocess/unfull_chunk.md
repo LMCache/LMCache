@@ -210,9 +210,9 @@ STORE [kC, B)                         blocks: ceil(B / T)        one object per 
   stores run in order on the server.
 - **Pinning**: a boundary-state block is not in the request's block table and
   vLLM would free it once the request moves on. The connector pins it
-  (`BlockPool.touch`) when it queues the store, through the scheduler
-  adapter's `StorePins`, and the store carries the pin's id
-  (`LoadStoreOp.pin_id`). Each worker reports the id once its store ended,
+  (`BlockPool.touch`) when it queues the store, through its own
+  `StorePins` (in `lmcache_mp_metadata.py`, so the adapter stays free of
+  vLLM types), and the store carries the pin's id (`LoadStoreOp.pin_id`). Each worker reports the id once its store ended,
   in the connector's worker metadata (`LMCacheMPWorkerMetadata.ended_pins`,
   summed over the workers by `aggregate()`), and the block is unpinned once
   every worker has reported it: one to a few steps after the store, not
