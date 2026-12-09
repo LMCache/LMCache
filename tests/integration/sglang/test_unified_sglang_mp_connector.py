@@ -1795,6 +1795,7 @@ class TestSGLangModelRevision(unittest.TestCase):
 
                 lookup_key = cache_key_from_proto(client.lookup.call_args.args[0].key)
                 store_key = transfer.submit_store.call_args.args[1]
+                assert lookup_key.request_configs is not None
                 self.assertEqual(
                     lookup_key.request_configs["lmcache.hint.engine_computed_tokens"], 4
                 )

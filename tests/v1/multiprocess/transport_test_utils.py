@@ -271,7 +271,7 @@ def commit_reply(committed: list[bool]) -> p2p_pb.P2pFinishWriteResponse:
     return p2p_pb.P2pFinishWriteResponse(committed=committed)
 
 
-def request_keys(request: object) -> list[ObjectKey]:
+def request_keys(request: Any) -> list[ObjectKey]:
     """The object keys a peer request carries."""
     return [object_key_from_proto(key) for key in request.keys]
 
