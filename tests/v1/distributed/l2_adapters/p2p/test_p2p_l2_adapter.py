@@ -1334,6 +1334,47 @@ def test_store_past_its_deadline_fails(stuck_step: str):
             req_client.p2p_finish_write.assert_called_once_with(keys, [True, True])
 
 
+@pytest.mark.parametrize(
+    "handshake_error",
+    [TimeoutError("connect timed out"), OSError("connection refused")],
+    ids=["timeout", "oserror"],
+)
+def test_store_whose_handshake_fails_releases_the_reservation(
+    handshake_error: Exception,
+):
+    """A store whose handshake fails fails at once and hands the peer's
+    reserved buffers back, both on the first store and on one that is backed
+    off."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True) as (
+        adapter,
+        req_client,
+        tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        req_client.p2p_reserve_write.return_value = _answered(
+            [_PEER_BUFFERS[0], _NOT_RESERVED]
+        )
+        req_client.p2p_finish_write.return_value = _answered(True)
+        tc_ctx.get_transfer_channel_client.side_effect = handshake_error
+
+        for _ in range(2):
+            task_id = adapter.submit_store_task(keys, _store_objects(2))
+            # The failure wakes the store loop instead of waiting for the
+            # store's deadline.
+            assert _store_fd_signaled(adapter) is True
+            result = _poll_store_result(adapter, task_id)
+            assert result.is_successful() is False
+            assert result.bytes_transferred() == 0
+
+        # The second store was backed off, so the peer was tried once.
+        tc_ctx.get_transfer_channel_client.assert_called_once()
+        tc_client.submit_write.assert_not_called()
+        handed_back = req_client.p2p_finish_write.call_args_list
+        assert [c.args for c in handed_back] == [([keys[0]], [False])] * 2
+
+
 def test_reservation_answered_after_the_deadline_is_handed_back():
     with _adapter(write_enabled=True, store_timeout_s=0.01) as (
         adapter,

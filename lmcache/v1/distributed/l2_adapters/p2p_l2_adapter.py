@@ -1493,8 +1493,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
             reserve_future: The answered reservation request.
 
         Returns:
-            A failure when the request failed or the peer reserved nothing,
-            else None: the transfer is in flight.
+            A failure when the request failed, the peer reserved nothing, or
+            the transfer channel of the peer cannot be reached, else None:
+            the transfer is in flight.
         """
         try:
             addresses = reserve_future.result()
@@ -1520,7 +1521,22 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
 
-        context, client = self._ensure_transfer_channel()
+        try:
+            context, client = self._ensure_transfer_channel()
+        except (HandshakeBackedOffError, TimeoutError, OSError):
+            # The peer already reserved buffers for these keys, so hand them
+            # back. Otherwise the store only fails at its deadline and the peer
+            # holds the reservation until its TTL.
+            logger.warning(
+                "P2P store to %s failed: cannot reach the transfer channel; "
+                "releasing the reservation",
+                self._config.peer_mq_server_url,
+            )
+            self._req_client.p2p_finish_write(
+                task.reserved_keys, [False] * len(task.reserved_keys)
+            )
+            return L2StoreResult(False, 0)
+
         task.write_task_id = client.submit_write(
             context.get_transfer_channel_address(local_extents),
             remote_addresses,
