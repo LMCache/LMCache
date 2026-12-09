@@ -25,13 +25,22 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.config import EvictionConfig
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.serde import SerdeConfig
 
 logger = init_logger(__name__)
 
 T = TypeVar("T", bound="L2AdapterConfigBase")
+
+
+@dataclass(frozen=True)
+class L2DeviceRange:
+    """A device byte range an L2 adapter config will map."""
+
+    device_path: str
+    offset_bytes: int
+    size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -373,6 +382,14 @@ class L2AdapterConfigBase(ABC):
         """
         ...
 
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Return the device ranges this adapter will map at construction."""
+        return ()
+
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether this configuration requires L1 to have one memory region."""
+        return False
+
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
         """
         Return the L1 memory tags this adapter can use for its buffers.
@@ -447,8 +464,8 @@ def add_l2_adapters_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         type=str,
         metavar="JSON",
         help='Adapter spec as JSON with a "type" field and adapter-specific configs'
-        ', e.g. \'{"type":"fs","base_path":"/data"}\'.'
-        "Repeat for multiple adapters."
+        ', e.g. \'{"type":"fs","base_path":"/data"}\'. '
+        "Repeat for multiple adapters. "
         "Supported adapters are: ["
         + ", ".join(sorted(get_registered_l2_adapter_types()))
         + "].",

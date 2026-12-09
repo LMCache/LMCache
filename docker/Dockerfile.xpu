@@ -79,6 +79,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       echo "Skipping UCX/NIXL rebuild (UPDATE_NIXL=${UPDATE_NIXL})"; \
     fi
 
+RUN if ! command -v curl >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
 COPY ./requirements/build.txt /workspace/build.txt
 
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -89,6 +94,7 @@ WORKDIR /workspace/LMCache
 
 RUN --mount=type=cache,target=/root/.cache/uv,id=uv-cache,sharing=locked \
     python3 -c 'import torch; print("TORCH=", torch.__version__)' && \
+    . tools/ensure_rust.sh && \
     BUILD_WITH_SYCL=1 python setup.py bdist_wheel --dist-dir=dist_lmcache && \
     uv pip install ./dist_lmcache/*.whl --verbose && \
     BUILD_WITH_SYCL=1 python setup.py build_ext --inplace

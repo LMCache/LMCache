@@ -2,12 +2,23 @@ name: Test
 
 on:
   workflow_call:
+    inputs:
+      python_versions:
+        description: >-
+          JSON array of Python versions for the CPU unit tests, e.g.
+          '["3.12", "3.14"]'. Empty keeps the default: 3.12 on draft PRs,
+          every supported version otherwise.
+        type: string
+        default: ""
+      force_rust:
+        description: >-
+          Run the Rust raw-block jobs even when no raw-block path changed
+          (the PR author ticked `rust` in the CI scope checklist).
+        type: boolean
+        default: false
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches:
-      - "dev"
-      - "release-**"
+  # PR runs are started by code_quality_checks.yml: on drafts directly, and
+  # after pre-commit once the PR is ready for review.
 
 env:
   LC_ALL: en_US.UTF-8
@@ -26,18 +37,62 @@ permissions:
   contents: read
 
 jobs:
+  frontend-rendering:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    name: Frontend Node and browser regressions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install pytest playwright fastapi httpx uvicorn
+          python -m playwright install --with-deps chrome
+      - name: Run Node regressions
+        run: node --test tests/lmcache_frontend/test_*.cjs
+      - name: Run browser regressions without optional dependency skips
+        run: |
+          python -c "import playwright.sync_api"
+          python -m pytest --confcutdir=tests/lmcache_frontend -q -o log_cli=false tests/lmcache_frontend/test_node_management_browser.py tests/lmcache_frontend/test_node_management_api.py
+
   changes:
-    if: github.event.pull_request.draft != true
     name: Detect changes
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
     outputs:
+      frontend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.frontend == 'true' }}
       lmcache: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.lmcache == 'true' }}
-      raw_block: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.raw_block == 'true' }}
+      raw_block: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || inputs.force_rust == true || steps.filter.outputs.raw_block == 'true' }}
       hf3fs_native: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.hf3fs_native == 'true' }}
       token_drop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.token_drop == 'true' }}
+      python_versions: ${{ steps.python.outputs.versions }}
     steps:
+      # Draft PR pushes run one representative Python; ready-for-review PRs
+      # pass the versions their author picked. Push, release and dispatch
+      # runs cover every version. Inside a reusable workflow, github.event is
+      # the caller's event.
+      - name: Select Python versions
+        id: python
+        env:
+          SELECTED: ${{ inputs.python_versions }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+        run: |
+          if [[ -n "$SELECTED" ]]; then
+            versions=$SELECTED
+          elif [[ "$DRAFT" == "true" ]]; then
+            versions='["3.12"]'
+          else
+            versions='["3.11", "3.12", "3.13", "3.14"]'
+          fi
+          echo "versions=$versions" | tee -a "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         if: github.event_name == 'push'
         with:
@@ -48,20 +103,24 @@ jobs:
         id: filter
         with:
           filters: |
+            frontend:
+              - 'lmcache/lmcache_frontend/**'
+              - 'tests/lmcache_frontend/**'
+              - '.github/workflows/test.yml'
             lmcache:
               - '**.py'
+              - '.github/deprecated-modules.toml'
               - 'pyproject.toml'
               - 'requirements/**.txt'
               - '.github/workflows/test.yml'
+              - '.github/scripts/pr-ci-scope.sh'
               - '!operator/**'
             raw_block:
               - 'rust/raw_block/**'
               - 'lmcache/v1/distributed/l2_adapters/raw_block/**'
               - 'lmcache/v1/distributed/l2_adapters/raw_block_l2_adapter.py'
               - 'lmcache/v1/multiprocess/**'
-              - 'tests/v1/distributed/raw_block/test_*.py'
-              - 'tests/v1/distributed/raw_block/test_utils.py'
-              - 'tests/v1/multiprocess/test_raw_block_l2_adapter.py'
+              - 'tests/v1/distributed/l2_adapters/raw_block/**'
               - '.github/workflows/test.yml'
             hf3fs_native:
               - 'csrc/storage_backends/*.h'
@@ -73,8 +132,8 @@ jobs:
             token_drop:
               - 'lmcache/integration/vllm/experimental/token_drop_adapter.py'
               - 'lmcache/integration/vllm/experimental/token_drop_scheduler.py'
-              - 'tests/v1/test_token_drop_allocator_adapter.py'
-              - 'tests/v1/test_token_drop_prefix_caching_publication_guard.py'
+              - 'tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py'
+              - 'tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py'
               - '.github/workflows/test.yml'
 
   test:
@@ -84,11 +143,7 @@ jobs:
     runs-on: "${{ matrix.platform }}"
     strategy:
       matrix:
-        python:
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
+        python: ${{ fromJSON(needs.changes.outputs.python_versions) }}
         platform:
           - "ubuntu-24.04"
 
@@ -120,6 +175,11 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y ffmpeg
 
+      - name: Setup Node.js for frontend regressions
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -138,7 +198,7 @@ jobs:
 
   hf3fs-native-tests:
     needs: changes
-    if: needs.changes.outputs.hf3fs_native == 'true'
+    if: needs.changes.outputs.hf3fs_native == 'true' && github.event.pull_request.draft != true
     name: HF3FS connector native tests
     runs-on: ubuntu-24.04
 
@@ -160,7 +220,7 @@ jobs:
 
   token-drop-vllm-0251:
     needs: changes
-    if: needs.changes.outputs.token_drop == 'true'
+    if: needs.changes.outputs.token_drop == 'true' && github.event.pull_request.draft != true
     name: "Token-dropping tests (vLLM 0.25.1)"
     runs-on: ubuntu-24.04
     steps:
@@ -194,7 +254,7 @@ jobs:
           assert vllm.__version__.split("+", 1)[0] == "0.25.1", vllm.__version__
           PY
 
-          pytest -q -rs --junitxml=token-drop-tests.xml tests/v1/test_token_drop_allocator_adapter.py tests/v1/test_token_drop_prefix_caching_publication_guard.py
+          pytest -q -rs --junitxml=token-drop-tests.xml tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py
 
           python - <<'PY'
           import xml.etree.ElementTree as ET
@@ -215,7 +275,7 @@ jobs:
 
   rust-unit-tests:
     needs: changes
-    if: needs.changes.outputs.raw_block == 'true'
+    if: needs.changes.outputs.raw_block == 'true' && github.event.pull_request.draft != true
     name: Rust unit tests
     runs-on: ubuntu-24.04
 
@@ -241,7 +301,7 @@ jobs:
 
   raw-block-tests:
     needs: changes
-    if: needs.changes.outputs.raw_block == 'true'
+    if: needs.changes.outputs.raw_block == 'true' && github.event.pull_request.draft != true
     name: raw-block temp-file tests
     runs-on: ubuntu-24.04
     env:
@@ -287,14 +347,12 @@ jobs:
 
       - name: Run raw-block tests
         run: |
-          pytest -q --basetemp=.pytest-tmp/raw-block \
-            tests/v1/distributed/raw_block/test_device.py \
-            tests/v1/distributed/raw_block/test_core.py \
-            tests/v1/multiprocess/test_raw_block_l2_adapter.py
+          python -m pytest -q --basetemp=.pytest-tmp/raw-block \
+            tests/v1/distributed/l2_adapters/raw_block/
 
   grpc-native-tests:
     needs: changes
-    if: needs.changes.outputs.lmcache == 'true'
+    if: needs.changes.outputs.lmcache == 'true' && github.event.pull_request.draft != true
     name: gRPC native server tests
     runs-on: ubuntu-latest
     env:
@@ -329,7 +387,8 @@ jobs:
 
       - name: Run native, shared transport, real server and liveness tests
         run: |
-          pytest -q tests/v1/multiprocess/test_grpc_native_server.py \
+          pytest -q tests/v1/multiprocess/transport/grpc_impl/test_grpc_native_server.py \
+            tests/v1/distributed/test_p2p.py \
             tests/v1/multiprocess/test_grpc_transport.py \
-            tests/v1/multiprocess/test_grpc_real_server.py \
+            tests/v1/client/transport/grpc_impl/test_grpc_real_server.py \
             tests/v1/multiprocess/test_worker_liveness.py

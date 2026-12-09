@@ -17,14 +17,13 @@ VLLM_BASELINE_PORT="${VLLM_BASELINE_PORT:-9000}"
 CPU_BUFFER_SIZE="${CPU_BUFFER_SIZE:-80}"
 MAX_WORKERS="${MAX_WORKERS:-4}"
 MODEL="${MODEL:-Qwen/Qwen3-14B}"
-LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-zmq}"
+LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-    zmq) LMCACHE_REQUEST_SCHEME="tcp" ;;
     grpc) LMCACHE_REQUEST_SCHEME="grpc" ;;
     *)
         echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'"
-        echo "Valid values: zmq, grpc"
+        echo "Valid values: grpc"
         exit 1
         ;;
 esac

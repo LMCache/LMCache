@@ -5,12 +5,12 @@
 from typing import cast
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1ReconfigureError
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.memory_manager.l1_memory_manager import L1MemoryManager
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaStatus,
     DevDaxMemoryAllocator,
     DevDaxNotMappedError,

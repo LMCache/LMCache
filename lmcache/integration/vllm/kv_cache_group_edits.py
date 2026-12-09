@@ -42,23 +42,33 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Mapping
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 # Third Party
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheSpec,
-    KVCacheSpecKind,
-    get_kv_cache_spec_kind,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheSpecKind
 import torch
 
+try:
+    # Third Party
+    from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
+except ImportError:  # vLLM with vllm-project/vllm#61452
+    get_kv_cache_spec_kind = None  # type: ignore[assignment]
+    # Third Party
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[attr-defined]
+        get_kv_cache_kind,
+    )
+
 # First Party
-from lmcache.logging import init_logger
+from lmcache.integration.vllm.kv_cache_groups import (
+    group_layer_specs,
+    group_mamba_cache_mode,
+    group_specs,
+)
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
 )
 from lmcache.v1.common.kv_format.types import KV_LAYOUT_NAMES
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints
 
 logger = init_logger(__name__)
@@ -91,7 +101,7 @@ def _declares_slot_compression(spec: KVCacheSpec) -> bool:
     Covers ``tokens_per_state > 1`` (DeepSeek-V4 slot packing; ``compress_ratio``
     on older vLLM) and ``TQFullAttentionSpec.tq_slot_size > 0`` (TurboQuant
     slots); such groups belong to the compression path in
-    ``lmcache.v1.kv_layer_groups``.
+    ``lmcache.v1.common.kv_layer_groups``.
     """
     return (
         getattr(spec, "tokens_per_state", 1) > 1
@@ -116,12 +126,22 @@ def _tokens_per_state(spec: KVCacheSpec) -> int:
     return max(1, getattr(spec, "compress_ratio", 1))
 
 
-def _leaf_specs(spec: KVCacheSpec) -> list[KVCacheSpec]:
-    """Return a group spec's leaf specs, unwrapping ``UniformTypeKVCacheSpecs``."""
-    inner = getattr(spec, "kv_cache_specs", None)
-    if isinstance(inner, dict):
-        return list(inner.values())
-    return [spec]
+def _layer_kind(group: Any, spec: KVCacheSpec) -> KVCacheSpecKind:
+    """Return the kind of one layer in a vLLM KV cache group.
+
+    The kind comes from the group's manager config on vLLM with
+    vllm-project/vllm#61452, and from the spec class before it.
+    """
+    if get_kv_cache_spec_kind is None:
+        return get_kv_cache_kind(group.manager_config, [spec])
+    return get_kv_cache_spec_kind(spec)
+
+
+def _spec_kind(spec: KVCacheSpec, kind: KVCacheSpecKind | None) -> KVCacheSpecKind:
+    if kind is not None:
+        return kind
+    assert get_kv_cache_spec_kind is not None, "pass the layer kind on this vLLM"
+    return get_kv_cache_spec_kind(spec)
 
 
 def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
@@ -131,12 +151,12 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
 
     - ``CrossAttentionSpec`` (encoder-decoder caches).
     - Mamba groups with ``mamba_cache_mode`` other than ``"align"`` or
-      ``"all"``: the remaining mode (``"none"``) keeps no reusable per-block
-      state snapshots.
+      ``"all"``: the remaining mode (``"none"``, which is vLLM prefix caching
+      off) keeps no reusable per-block state snapshots.
 
     Specs declaring slot compression (``compress_ratio > 1`` /
     ``tq_slot_size > 0``, e.g. DeepSeek-V4) are NOT rejected: they are served
-    by the compression path in ``lmcache.v1.kv_layer_groups`` and merely
+    by the compression path in ``lmcache.v1.common.kv_layer_groups`` and merely
     skipped by the edits here (see ``_declares_slot_compression``).
 
     Args:
@@ -150,17 +170,20 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
         return
     unsupported: list[str] = []
     for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
-        for spec in _leaf_specs(group.kv_cache_spec):
-            kind = get_kv_cache_spec_kind(spec)
+        for spec in group_specs(group):
+            kind = _layer_kind(group, spec)
+            mamba_cache_mode = group_mamba_cache_mode(group, spec)
             if kind == KVCacheSpecKind.CROSS_ATTENTION:
                 unsupported.append(f"group {group_idx}: CrossAttentionSpec")
-            elif kind == KVCacheSpecKind.MAMBA and getattr(
-                spec, "mamba_cache_mode", "none"
-            ) not in ("align", "all"):
+            elif kind == KVCacheSpecKind.MAMBA and mamba_cache_mode not in (
+                "align",
+                "all",
+            ):
                 unsupported.append(
                     f"group {group_idx}: MambaSpec with mamba_cache_mode="
-                    f"'{getattr(spec, 'mamba_cache_mode', 'none')}' "
-                    f"(only 'align' and 'all' keep reusable state snapshots)"
+                    f"'{mamba_cache_mode}' "
+                    f"(only 'align' and 'all' keep reusable state snapshots; "
+                    f"enable vLLM prefix caching)"
                 )
     if unsupported:
         raise ValueError(
@@ -198,13 +221,16 @@ def _synthetic_attention_page_view(
     num_blocks: int,
     block_size: int,
     page_size_bytes: int,
+    layout_hints: LayoutHints,
 ) -> torch.Tensor:
     """Re-view ``base`` as one opaque logical page per block.
 
     The result is ``(num_blocks, 2, block_size, 1, head_size)`` in ``base``'s
     dtype, starting at ``base``'s storage offset. Axis 1 holds two equal byte
     slabs of the page, not semantic K and V. A list of these tensors detects
-    as ``NL_X_NB_TWO_BS_NH_HS`` (format 2).
+    as ``NL_X_NB_TWO_BS_NH_HS`` (format 2). Under an HND or BLHNC hint the
+    block_size and head axes swap, so the detector reads them right. With one
+    head both orders cover the same bytes.
 
     Raises:
         ValueError: If the page does not factor into the synthetic shape.
@@ -216,6 +242,8 @@ def _synthetic_attention_page_view(
         (elems_per_page, 1),
         storage_offset=int(base.storage_offset()),
     )
+    if layout_hints.get("kv_layout") in ("HND", "BLHNC"):
+        return flat.view(num_blocks, 2, num_heads, block_size, head_size)
     return flat.reshape(num_blocks, 2, block_size, num_heads, head_size)
 
 
@@ -235,6 +263,7 @@ class KVCacheGroupEdit(ABC):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         """Return whether this rule applies to the layer's registered cache.
 
@@ -245,6 +274,8 @@ class KVCacheGroupEdit(ABC):
             manager_block_size: Logical block width used by the group's block
                 manager. It can differ from the leaf spec's kernel page
                 width.
+            kind: The layer's kind; read from the spec when omitted, which
+                needs vLLM before vllm-project/vllm#61452.
         """
 
     @abstractmethod
@@ -293,11 +324,12 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         _manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         # Conv's per-block stride must be the full page. A slice-sized stride
         # passes through; apply re-strides only the packed layout.
         return (
-            get_kv_cache_spec_kind(spec) == KVCacheSpecKind.MAMBA
+            _spec_kind(spec, kind) == KVCacheSpecKind.MAMBA
             and isinstance(kv_cache, list)
             and bool(kv_cache)
             and kv_cache[0].stride(0) * kv_cache[0].element_size()
@@ -308,7 +340,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
         _manager_block_size: int,
     ) -> torch.Tensor:
         # vLLM lays out one padded page per block as (conv | ssm | pad). The
@@ -333,6 +365,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
             int(conv_state.shape[0]),
             int(spec.block_size),
             int(spec.page_size_bytes),
+            layout_hints,
         )
 
 
@@ -390,9 +423,10 @@ class _MambaSlicePlaneEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         _manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         if (
-            get_kv_cache_spec_kind(spec) != KVCacheSpecKind.MAMBA
+            _spec_kind(spec, kind) != KVCacheSpecKind.MAMBA
             or not isinstance(kv_cache, list)
             or not kv_cache
             or not all(isinstance(state, torch.Tensor) for state in kv_cache)
@@ -478,11 +512,12 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         _manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         return (
             # Standard-paged attention only; MLA layouts and declared slot
             # compression (DeepSeek) belong to other transfer paths.
-            get_kv_cache_spec_kind(spec) in _SUBPAGEABLE_ATTENTION_KINDS
+            _spec_kind(spec, kind) in _SUBPAGEABLE_ATTENTION_KINDS
             and not _declares_slot_compression(spec)
             # A rank-5 or rank-4 layout whose block dim disagrees with the
             # scheduler block-id unit, i.e. the backend re-paged the tensor at
@@ -496,7 +531,7 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
         _manager_block_size: int,
     ) -> torch.Tensor:
         """Re-view ``kv_cache`` at logical-block granularity.
@@ -575,13 +610,9 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                     f"count {num_kernel_pages}"
                 )
         else:
-            # Rank 5 deliberately keeps the stricter logical-order guard.
-            # Extending the rank-4 memory-order normalization to rank 5 would
-            # let a permuted tensor (vLLM <= 0.25.x under HND) re-view
-            # successfully and then be misread downstream: the edited view is
-            # NHD-shaped, so the HND detector branch reads its block size from
-            # the synthetic ``num_heads`` axis and resolves 1. Failing loudly
-            # here is strictly better than that silent corruption.
+            # Rank 5 keeps the stricter logical-order guard: a permuted rank-5
+            # tensor (vLLM <= 0.25.x under HND) fails loudly, not re-viewed
+            # without coverage.
             ordered = kv_cache
             if not ordered.is_contiguous():
                 raise ValueError(
@@ -594,6 +625,7 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
             num_kernel_pages // ratio,
             logical_block_size,
             int(spec.page_size_bytes),
+            layout_hints,
         )
 
 
@@ -615,12 +647,13 @@ class _MambaUnifiedViewEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         _manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         """
         Matches the mamba kv cache with unified layout.
         """
         return (
-            get_kv_cache_spec_kind(spec) == KVCacheSpecKind.MAMBA
+            _spec_kind(spec, kind) == KVCacheSpecKind.MAMBA
             and isinstance(kv_cache, torch.Tensor)
             and kv_cache.ndim == 4
         )
@@ -773,10 +806,11 @@ class _SubpagedMLAAttentionViewEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         target_states = manager_block_size // _tokens_per_state(spec)
         return (
-            get_kv_cache_spec_kind(spec) == KVCacheSpecKind.MLA_ATTENTION
+            _spec_kind(spec, kind) == KVCacheSpecKind.MLA_ATTENTION
             and isinstance(kv_cache, torch.Tensor)
             and kv_cache.ndim in (3, 4)
             and (
@@ -904,6 +938,7 @@ def _subpaged_plane_pair_ratio(
     spec: KVCacheSpec,
     k_plane: torch.Tensor,
     v_plane: torch.Tensor,
+    kind: KVCacheSpecKind | None = None,
 ) -> int | None:
     """Return the logical/kernel block ratio for a sub-paged rank-4 pair.
 
@@ -911,8 +946,8 @@ def _subpaged_plane_pair_ratio(
     kernel block evenly divides the scheduler block, or K/V differ in dtype
     or device.
     """
-    if get_kv_cache_spec_kind(
-        spec
+    if _spec_kind(
+        spec, kind
     ) not in _SUBPAGEABLE_ATTENTION_KINDS or _declares_slot_compression(spec):
         return None
     if k_plane.ndim != 4 or v_plane.ndim != 4 or k_plane.shape != v_plane.shape:
@@ -1008,12 +1043,13 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         _manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         planes = _attention_kv_plane_pair(kv_cache)
         if planes is None:
             return False
         k_plane, v_plane = planes
-        ratio = _subpaged_plane_pair_ratio(spec, k_plane, v_plane)
+        ratio = _subpaged_plane_pair_ratio(spec, k_plane, v_plane, kind)
         if ratio is None:
             return False
         return _is_interleaved_kernel_kv_pair(
@@ -1027,7 +1063,7 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
         _manager_block_size: int,
     ) -> torch.Tensor:
         """Re-view interleaved kernel pages at logical-block granularity.
@@ -1069,6 +1105,7 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
             num_kernel_pages // ratio,
             logical_block_size,
             page_size_bytes,
+            layout_hints,
         )
 
 
@@ -1098,12 +1135,13 @@ class _SubpagedAttentionContiguousPlaneViewEdit(KVCacheGroupEdit):
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
         _manager_block_size: int,
+        kind: KVCacheSpecKind | None = None,
     ) -> bool:
         planes = _attention_kv_plane_pair(kv_cache)
         if planes is None:
             return False
         k_plane, v_plane = planes
-        ratio = _subpaged_plane_pair_ratio(spec, k_plane, v_plane)
+        ratio = _subpaged_plane_pair_ratio(spec, k_plane, v_plane, kind)
         if ratio is None:
             return False
         if not (k_plane.is_contiguous() and v_plane.is_contiguous()):
@@ -1215,18 +1253,24 @@ def apply_kv_cache_group_edits(
     opaque_dsa_layers: set[str] = set()
     all_dsa_layers: set[str] = set()
     for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
-        group_spec = group.kv_cache_spec
-        per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
-        manager_block_size = getattr(group_spec, "block_size", None)
-        for name in group.layer_names:
-            spec = per_layer_specs[name] if per_layer_specs else group_spec
+        # Manager-logical block width: the group on vLLM with
+        # vllm-project/vllm#61452, the uniform group spec before it, and the
+        # leaf spec as a last resort (kernel page width == logical width).
+        manager_block_size = getattr(group, "block_size", None)
+        if manager_block_size is None:
+            group_spec = getattr(group, "kv_cache_spec", None)
+            if group_spec is not None:
+                manager_block_size = getattr(group_spec, "block_size", None)
+        layer_specs = group_layer_specs(group)
+        for name, spec in layer_specs.items():
+            kind = _layer_kind(group, spec)
             block_size = manager_block_size
             if block_size is None:
                 block_size = spec.block_size
             original_cache = kv_caches[name]
             applied_edit: KVCacheGroupEdit | None = None
             for edit in _EDITS:
-                if edit.matches(spec, original_cache, block_size):
+                if edit.matches(spec, original_cache, block_size, kind):
                     edited[name] = edit.apply(
                         spec, original_cache, layout_hints, block_size
                     )
@@ -1236,7 +1280,7 @@ def apply_kv_cache_group_edits(
 
             edited_cache = edited[name]
             if (
-                get_kv_cache_spec_kind(spec) == KVCacheSpecKind.MLA_ATTENTION
+                _spec_kind(spec, kind) == KVCacheSpecKind.MLA_ATTENTION
                 and isinstance(edited_cache, torch.Tensor)
                 and edited_cache.dtype == torch.uint8
                 and edited_cache.ndim in (3, 4)
@@ -1270,7 +1314,7 @@ def apply_kv_cache_group_edits(
             "layers=%d, edits=%s",
             group_idx,
             manager_block_size,
-            len(group.layer_names),
+            len(layer_specs),
             dict(counts) if counts else "none",
         )
 
