@@ -27,7 +27,12 @@ from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
 )
 from lmcache.v1.distributed.quota_manager import QuotaManager
-from lmcache.v1.mp_coordinator.api import CacheEventBatch, CacheEventType
+from lmcache.v1.mp_coordinator.api import (
+    UNKNOWN_TOKEN_OFFSET,
+    CacheEventBatch,
+    CacheEventEntry,
+    CacheEventType,
+)
 from lmcache.v1.mp_coordinator.controllers.base import (
     Controller,
     ControllerRuntime,
@@ -127,10 +132,13 @@ class FleetEvictionController(Controller):
     def consume(self, batch: CacheEventBatch) -> None:
         """Apply one gate-admitted batch to the LRU.
 
-        Stores and accesses reach the policy as the batch's whole key
-        list, in emission order, so it can put a request's later chunks
-        nearest the LRU head: evicting a chunk strands every chunk after
-        it, since chunk hashes are prefix-chained.
+        Stores reach the policy one request at a time (see
+        :func:`_split_by_request`), accesses as the batch's whole key list
+        (their entries carry no token offsets), both in emission order. The
+        policy can then put a request's later chunks nearest the LRU head:
+        evicting a chunk strands every chunk after it, since chunk hashes
+        are prefix-chained. Of two requests stored in one batch, the
+        earlier one stays nearer the head.
 
         A delete drops the key from the LRU only once its **last** L2
         placement is gone: usage is per placement, so while another copy
@@ -145,12 +153,14 @@ class FleetEvictionController(Controller):
         """
         if batch.tier != Tier.L2:
             return
-        # One call per batch: the policy walks the keys in reverse, so a
-        # request's last chunk is the first of its chunks to be evicted.
-        keys = [entry.key.to_object_key() for entry in batch.entries]
+        # The policy walks each call's keys in reverse, so a request's last
+        # chunk is the first of its chunks to be evicted.
         if batch.event_type == CacheEventType.STORE:
-            self.on_store(keys)
-        elif batch.event_type == CacheEventType.ACCESS:
+            for keys in _split_by_request(batch.entries):
+                self.on_store(keys)
+            return
+        keys = [entry.key.to_object_key() for entry in batch.entries]
+        if batch.event_type == CacheEventType.ACCESS:
             self.on_lookup(keys)
         elif batch.event_type == CacheEventType.DELETE:
             for key in keys:
@@ -169,9 +179,8 @@ class FleetEvictionController(Controller):
         """Register stored keys in the LRU (bytes go to the usage view).
 
         Args:
-            keys: Keys in emission order, which puts a request's chunks in
-                chunk order; the policy puts the last chunk nearest the LRU
-                head.
+            keys: One request's keys in chunk order; the policy puts the
+                last chunk nearest the LRU head.
         """
         self._policy.on_keys_created(keys)
 
@@ -516,6 +525,33 @@ class FleetEvictionController(Controller):
             key_count,
             salt_count,
         )
+
+
+def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
+    """Split a store batch's keys into the requests it holds.
+
+    A request's chunks come in chunk order, so their token offsets rise; a
+    new list starts where a reported offset does not. Entries without an
+    offset stay in the current list.
+
+    Args:
+        entries: The batch's entries, in emission order.
+
+    Returns:
+        The keys, in emission order, split where a reported offset stops
+        rising.
+    """
+    requests: list[list[ObjectKey]] = []
+    last_offset = UNKNOWN_TOKEN_OFFSET
+    for entry in entries:
+        offset = entry.token_offset
+        known = offset != UNKNOWN_TOKEN_OFFSET
+        if not requests or (known and offset <= last_offset):
+            requests.append([])
+        if known:
+            last_offset = offset
+        requests[-1].append(entry.key.to_object_key())
+    return requests
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:

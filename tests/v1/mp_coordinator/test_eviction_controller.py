@@ -15,6 +15,7 @@ import pytest
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.mp_coordinator.api import (
+    UNKNOWN_TOKEN_OFFSET,
     CacheEventBatch,
     CacheEventEntry,
     CacheEventType,
@@ -87,9 +88,13 @@ def _l2_batch(
 
 
 def _prompt_batch(
-    event_type: CacheEventType, keys: list[ObjectKey], size: int = 0
+    event_type: CacheEventType,
+    keys: list[ObjectKey],
+    size: int = 0,
+    offsets: list[int] | None = None,
 ) -> CacheEventBatch:
-    """One batch carrying a prompt's chunks in emission order."""
+    """One batch carrying chunks in emission order, with ``offsets`` as
+    their token offsets when given."""
     return CacheEventBatch(
         instance_id="node-a",
         incarnation=1,
@@ -98,8 +103,12 @@ def _prompt_batch(
         tier=Tier.L2,
         backend="fs",
         entries=[
-            CacheEventEntry(key=k.to_encoded_object_key(), size_bytes=size)
-            for k in keys
+            CacheEventEntry(
+                key=k.to_encoded_object_key(), size_bytes=size, token_offset=offset
+            )
+            for k, offset in zip(
+                keys, offsets or [UNKNOWN_TOKEN_OFFSET] * len(keys), strict=True
+            )
         ],
     )
 
@@ -701,6 +710,20 @@ def test_consume_keeps_an_accessed_prompt_evictable_from_its_last_chunk():
     _broadcast(ctrl, kd, _prompt_batch(CacheEventType.STORE, chunks, 100))
     _broadcast(ctrl, kd, _prompt_batch(CacheEventType.ACCESS, chunks))
     assert ctrl.compute_eviction_plan()["a"] == [chunks[-1]]
+
+
+def test_consume_evicts_the_earlier_of_two_prompts_stored_in_one_batch():
+    """Each prompt loses its last chunk first, and the earlier prompt goes
+    before the later one."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    first = [_make_key("a", h=f"1{i}") for i in range(2)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    batch = _prompt_batch(
+        CacheEventType.STORE, first + second, 100, offsets=[0, 256, 0, 256]
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
 
 
 def test_consume_keeps_key_in_lru_while_another_placement_remains():
