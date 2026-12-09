@@ -16,8 +16,8 @@ from lmcache.v1.platform.devices.rocm.event_ipc import (
     is_rocm_host_event_wait_enabled,
 )
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc, set_isolated_ipc
+import lmcache.v1.platform.base.host_event_wait as host_event_wait
 import lmcache.v1.platform.devices.rocm as rocm
-import lmcache.v1.platform.devices.rocm.event_ipc as rocm_event_ipc
 
 
 class _Event:
@@ -104,7 +104,7 @@ def test_wait_event_falls_back_to_a_stream_wait_at_the_timeout(
     """An event that never completes ends in the default stream wait."""
     warnings: list[str] = []
     monkeypatch.setattr(
-        rocm_event_ipc.logger,
+        host_event_wait.logger,
         "warning",
         lambda msg, *args: warnings.append(msg % args),
     )

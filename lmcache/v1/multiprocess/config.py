@@ -120,6 +120,11 @@ class MPServerConfig:
     host IPC namespace or /dev/shm); see lmcache.v1.platform.ipc_policy.
     Must match the engine workers' ``lmcache.mp.isolated_ipc`` setting."""
 
+    device_host_event_wait: Literal["off", "all", "store", "retrieve"] = "off"
+    """Which producer-event waits block on the host instead of queueing a
+    stream wait: none, all, or those of STORE or RETRIEVE requests only; see
+    lmcache.v1.platform.base.host_event_wait."""
+
     runtime_plugin_config: "RuntimePluginConfig" = field(
         default_factory=lambda: RuntimePluginConfig()
     )
@@ -546,6 +551,20 @@ def add_mp_server_args(
         "lmcache.mp.isolated_ipc setting. (Default is False)",
     )
     mp_group.add_argument(
+        "--device-host-event-wait",
+        nargs="?",
+        const="all",
+        default="off",
+        choices=["off", "all", "store", "retrieve"],
+        help="Wait for the engine's producer events on the host (polling "
+        "until they complete) instead of queueing a wait on the transfer "
+        "stream, where such a pending stream wait slows the engine. Given "
+        "alone, or as 'all', every event wait does so; 'store' or "
+        "'retrieve' limits it to STORE or RETRIEVE "
+        "requests. A host wait blocks the request's worker thread until the "
+        "event completes. Ignored with --isolated-ipc. (Default is off)",
+    )
+    mp_group.add_argument(
         "--runtime-plugin-locations",
         type=str,
         nargs="*",
@@ -726,6 +745,7 @@ def parse_args_to_mp_server_config(
         enable_blend_reorder=args.enable_blend_reorder,
         supported_transfer_mode=args.supported_transfer_mode,
         isolated_ipc=args.isolated_ipc,
+        device_host_event_wait=args.device_host_event_wait,
         runtime_plugin_config=RuntimePluginConfig(
             locations=(args.runtime_plugin_locations or []),
             extra_config=plugin_extra,

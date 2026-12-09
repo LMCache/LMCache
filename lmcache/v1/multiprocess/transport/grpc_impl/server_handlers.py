@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
+import functools
 import inspect
 
 # Third Party
@@ -18,6 +19,7 @@ from lmcache.v1.multiprocess.request_handler import (
     iter_request_handlers,
     validate_handler,
 )
+from lmcache.v1.platform.base.host_event_wait import host_event_wait_operation
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding
 from lmcache.v1.transport.grpc.endpoint import CLIENT_ID_METADATA_KEY
 from lmcache.v1.transport.grpc.method_registry import (
@@ -30,6 +32,10 @@ from lmcache.v1.transport.grpc.proto_codec import (
     compile_request_decoder,
 )
 from lmcache.v1.transport.rpc import get_rpc_spec
+
+# Operations whose event waits ``--device-host-event-wait store|retrieve``
+# selects; see lmcache.v1.platform.base.host_event_wait.
+HOST_EVENT_WAIT_OPERATIONS = frozenset({"store", "retrieve"})
 
 GRPC_SERVER_OPTIONS = (
     ("grpc.max_send_message_length", -1),
@@ -116,6 +122,25 @@ def validate_method_handler(
         )
 
 
+def _tag_host_event_wait_operation(
+    operation: str, handler: Callable[..., Any]
+) -> Callable[..., Any]:
+    """Run ``handler`` with its event waits tagged with ``operation``.
+
+    Only the operations in :data:`HOST_EVENT_WAIT_OPERATIONS` are tagged; the
+    other handlers are returned unchanged.
+    """
+    if operation not in HOST_EVENT_WAIT_OPERATIONS:
+        return handler
+
+    @functools.wraps(handler)
+    def tagged(*args: Any, **kwargs: Any) -> Any:
+        with host_event_wait_operation(operation):
+            return handler(*args, **kwargs)
+
+    return tagged
+
+
 def build_service_handlers(
     binding: ServiceBinding,
     handlers_by_operation: dict[str, BoundRequestHandler],
@@ -146,7 +171,13 @@ def build_service_handlers(
             validate_method_handler(method_codec, bound_handler.handler, rpc_client)
         service_handlers[method.full_name] = GrpcRequestHandler(
             operation=method_codec.operation,
-            handler=(bound_handler.handler if bound_handler is not None else None),
+            handler=(
+                _tag_host_event_wait_operation(
+                    method_codec.operation, bound_handler.handler
+                )
+                if bound_handler is not None
+                else None
+            ),
             handler_type=(
                 bound_handler.options.handler_type
                 if bound_handler is not None

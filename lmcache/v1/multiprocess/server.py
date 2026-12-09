@@ -70,6 +70,7 @@ from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.host_event_wait import set_host_event_wait_mode
 from lmcache.v1.platform.ipc_policy import set_isolated_ipc
 
 if TYPE_CHECKING:
@@ -364,6 +365,7 @@ def _start_cache_server(
     # Before any event IPC backend is resolved (KV-cache registration), so
     # the setting is observed by every resolver in this process.
     set_isolated_ipc(mp_config.isolated_ipc)
+    set_host_event_wait_mode(mp_config.device_host_event_wait)
 
     # mp_config.instance_id is this server's single source of identity (set via
     # --instance-id, else a random UUID v4). Project it onto the OTel

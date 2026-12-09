@@ -14,20 +14,13 @@ import os
 import time
 
 # First Party
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
-
-logger = init_logger(__name__)
+from lmcache.v1.platform.base.host_event_wait import (
+    HOST_EVENT_WAIT_TIMEOUT_S,
+    wait_event_on_host,
+)
 
 ENV_ROCM_HOST_EVENT_WAIT = "LMCACHE_ROCM_HOST_EVENT_WAIT"
-
-# An engine step is well under a second, so an event still pending after this
-# long has a stuck or dead producer. The poll blocks the caller's thread, so it
-# is bounded rather than left to wait for such an event.
-HOST_EVENT_WAIT_TIMEOUT_S = 10.0
-
-_POLL_MIN_S = 50e-6
-_POLL_MAX_S = 1e-3
 
 
 def is_rocm_host_event_wait_enabled() -> bool:
@@ -82,16 +75,12 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
             event: Backend-native event to wait for.
             stream: Stream whose later work must run after ``event``.
         """
-        deadline = self._clock() + self._timeout_s
-        delay = _POLL_MIN_S
-        while not self.query_event(event):
-            if self._clock() >= deadline:
-                logger.warning(
-                    "Event still pending after %.0f s on the host; queueing a "
-                    "stream wait for it instead",
-                    self._timeout_s,
-                )
-                super().wait_event(event, stream)
-                return
-            self._sleep(delay)
-            delay = min(delay * 2, _POLL_MAX_S)
+        wait_event_on_host(
+            self.query_event,
+            super().wait_event,
+            event,
+            stream,
+            timeout_s=self._timeout_s,
+            clock=self._clock,
+            sleep=self._sleep,
+        )

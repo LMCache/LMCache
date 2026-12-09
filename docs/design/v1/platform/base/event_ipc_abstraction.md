@@ -107,6 +107,7 @@ The concrete backend owns their types and ABI details.
 
 ```text
 lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
+lmcache/v1/platform/base/host_event_wait.py  # opt-in host wait, any device
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
 lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
 lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
@@ -144,6 +145,20 @@ waits for the event on the host instead of queueing a stream wait, and falls
 back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
 a kernel that holds a compute unit; from 7.14 on it is a command-processor
 barrier. See `../devices/rocm/host_event_wait.md`.
+
+### Host event wait for any device
+
+The MP server's `--device-host-event-wait [{off,all,store,retrieve}]` gives
+every device the same host wait. The server calls
+`set_host_event_wait_mode` at startup, before any backend is resolved; from
+then on `get_event_ipc_backend` returns the device's backend wrapped in
+`HostWaitEventIPCBackend`, which delegates everything but `wait_event`. In
+`all` mode every `wait_event` polls on the host (the loop ROCm's backend
+shares, `wait_event_on_host`). In `store` / `retrieve` mode only the waits
+made while the server handles that RPC operation do: the gRPC handler binding
+runs the `store` and `retrieve` handlers inside `host_event_wait_operation`,
+so the transfer modules need no change. With the mode `off` (the default) or
+with isolated IPC, `get_event_ipc_backend` returns the backend unwrapped.
 
 ### MUSA backend
 
