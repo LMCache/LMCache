@@ -15,6 +15,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.rpc import get_rpc_spec
 from tests.v1.multiprocess.modules.event_ipc_test_utils import (
@@ -120,14 +121,27 @@ def test_worker_exports_events_through_platform_backend(
     assert all(call[-1] == device for call in backend.calls[3:])
 
 
-def test_server_store_and_retrieve_delegate_event_ordering(
+def _server_module(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Server imports, waits, records, and exports through the event backend."""
+    backend: FakeEventBackend,
+    obj_keys: tuple[str, ...] = (),
+    published: list[Any] | None = None,
+) -> tuple[Any, Any, list[tuple[str, object]], list[tuple[str, bytes]], list[int]]:
+    """Build a transfer module over fakes.
+
+    Args:
+        monkeypatch: Patches the module's device and stream helpers.
+        backend: Event backend registered for the fake cache context.
+        obj_keys: Object keys every request key resolves to.
+        published: If given, receives the type of every event published on
+            the event bus, in order.
+
+    Returns:
+        The module, a request key, the submitted stream callbacks, the held
+        imported events and the released import tokens.
+    """
     # First Party
     from lmcache.v1.multiprocess.modules import lmcache_driven_transfer
-
-    backend = FakeEventBackend()
 
     def unexpected_backend_lookup(_device: object) -> FakeEventBackend:
         raise AssertionError("server should reuse the registered event backend")
@@ -177,17 +191,21 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         held.append(event)
         return len(held) - 1
 
+    def publish(event: Any) -> None:
+        if published is not None:
+            published.append(event.event_type)
+
     server_context = SimpleNamespace(
         default_chunk_size=1,
         null_block_id=0,
         storage_manager=storage_manager,
         get_read_owners=lambda request_id: None,
         event_bus=SimpleNamespace(
-            publish=lambda event: None,
-            publish_on_stream=lambda stream, event: None,
+            publish=publish,
+            publish_on_stream=lambda stream, event: publish(event),
             has_subscribers=lambda event_type: False,
         ),
-        resolve_obj_keys=lambda key, group_ids, token_hasher: [[]],
+        resolve_obj_keys=lambda key, group_ids, token_hasher: [list(obj_keys)],
     )
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(
         cast(Any, server_context)
@@ -228,6 +246,15 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         worker_id=0,
         has_unfull_chunk=lambda chunk_size: False,
     )
+    return module, key, callbacks, held, released
+
+
+def test_server_store_and_retrieve_delegate_event_ordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Server imports, waits, records, and exports through the event backend."""
+    backend = FakeEventBackend()
+    module, key, callbacks, held, released = _server_module(monkeypatch, backend)
 
     assert module.store(key, 1, [[]], b"store-producer") == (
         b"completion-handle",
@@ -259,6 +286,52 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     for index, call in enumerate(backend.calls):
         if call[0] == "export":
             assert backend.calls[index - 1][0] == "record"
+
+
+@pytest.mark.parametrize(
+    ("operation", "callback_kinds", "events"),
+    [
+        # Fails before the store is announced, so it publishes no store event.
+        ("store", [], []),
+        # The lookup's read locks are released and the retrieve span closed.
+        (
+            "retrieve",
+            ["finish_read_by_owner"],
+            [
+                EventType.MP_RETRIEVE_SUBMITTED,
+                EventType.MP_RETRIEVE_START,
+                EventType.MP_RETRIEVE_END,
+            ],
+        ),
+    ],
+)
+def test_server_transfer_fails_alone_when_the_wait_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    callback_kinds: list[str],
+    events: list[EventType],
+) -> None:
+    """A wait that raises fails only that transfer: it returns ``False`` with
+    a recorded completion event and holds nothing."""
+
+    class _FailingWaitBackend(FakeEventBackend):
+        def wait_event(self, event: object, stream: object) -> None:
+            raise RuntimeError("event still pending")
+
+    backend = _FailingWaitBackend()
+    published: list[EventType] = []
+    module, key, callbacks, held, _ = _server_module(
+        monkeypatch, backend, obj_keys=("chunk",), published=published
+    )
+
+    reply = getattr(module, operation)(key, 1, [[0]], b"producer")
+    if operation == "retrieve":
+        reply = reply.result()
+    assert reply == (b"completion-handle", False)
+    assert held == []
+    assert [kind for kind, _ in callbacks] == callback_kinds
+    assert [call[0] for call in backend.calls][-2:] == ["record", "export"]
+    assert published == events
 
 
 def test_handle_path_has_no_musa_specific_imports_or_branches() -> None:

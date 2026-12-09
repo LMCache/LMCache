@@ -1137,10 +1137,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 cache_context, gpu_block_ids
             )
 
-            producer_event = event_backend.import_event(
-                event_ipc_handle, cache_context.device
-            )
-            event_backend.wait_event(producer_event, cache_context.stream)
+            try:
+                producer_event = event_backend.import_event(
+                    event_ipc_handle, cache_context.device
+                )
+                event_backend.wait_event(producer_event, cache_context.stream)
+            except Exception:
+                logger.exception(
+                    "Cannot store keys: waiting for the producer event failed"
+                )
+                event_backend.record_event(event, cache_context.stream)
+                return (
+                    event_backend.export_event(event, cache_context.device),
+                    False,
+                    [],
+                )
             import_token = cache_context.hold_imported_event(producer_event)
             submit_callback_to_stream(
                 cache_context.cupy_stream,
@@ -1539,16 +1550,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
                 cache_context, gpu_block_ids
             )
-            producer_event = event_backend.import_event(
-                event_ipc_handle, cache_context.device
-            )
-            event_backend.wait_event(producer_event, cache_context.stream)
-            import_token = cache_context.hold_imported_event(producer_event)
-            submit_callback_to_stream(
-                cache_context.cupy_stream,
-                "release_imported_event",
-                (instance_id, import_token),
-            )
 
             # Per object group, the prefetch only locked the in-window suffix
             # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
@@ -1592,6 +1593,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             total_bytes = 0
             retrieve_succeeded = True
             try:
+                producer_event = event_backend.import_event(
+                    event_ipc_handle, cache_context.device
+                )
+                event_backend.wait_event(producer_event, cache_context.stream)
+                import_token = cache_context.hold_imported_event(producer_event)
+                submit_callback_to_stream(
+                    cache_context.cupy_stream,
+                    "release_imported_event",
+                    (instance_id, import_token),
+                )
+
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
                         continue
