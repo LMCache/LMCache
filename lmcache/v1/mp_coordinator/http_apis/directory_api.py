@@ -26,6 +26,7 @@ from lmcache.v1.mp_coordinator.schemas import (
     BlendLookupResponse,
     BlendMatchModel,
     DirectoryChunkInfo,
+    DirectoryChunkKey,
     DirectoryChunkListResponse,
     DirectoryChunkPlacement,
     DirectoryKeyInfo,
@@ -213,6 +214,7 @@ async def list_directory_keys(
     backend: str = "",
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=1000, ge=1, le=10000),
+    chunk_hash: str = "",
 ) -> DirectoryListResponse:
     """List directory keys and their placements, one page at a time.
 
@@ -228,17 +230,31 @@ async def list_directory_keys(
             backend).
         offset: Matching keys to skip.
         limit: Maximum keys to return.
+        chunk_hash: Keep keys of this hex-encoded chunk hash, as
+            ``GET /directory/chunks`` lists it, on any rank, object group,
+            world size or tenant (empty keeps every key).
 
     Returns:
         The number of keys matching the filters plus the requested page,
         each key with its matching placements, the number of token ids
         known for its chunk, and its access count.
+
+    Raises:
+        HTTPException: 422 when ``chunk_hash`` is not hex.
     """
     directory = get_context(request).views.get(KeyDirectory)
+    try:
+        chunk_hash_bytes = bytes.fromhex(chunk_hash) if chunk_hash else None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"chunk_hash is not hex: {chunk_hash!r}"
+        ) from exc
 
     def _scan() -> DirectoryListResponse:
         """Page the directory and shape the rows for the wire."""
-        total, page = directory.list_keys(tier, instance_id, backend, offset, limit)
+        total, page = directory.list_keys(
+            tier, instance_id, backend, offset, limit, chunk_hash=chunk_hash_bytes
+        )
         token_ids = directory.get_token_ids([key.chunk_hash for key in page])
         access_counts = directory.get_access_counts(list(page))
         return DirectoryListResponse(
@@ -340,9 +356,9 @@ def _chunk_info(
 
     Returns:
         The row: the chunk's identity from its first key, each place and
-        world size any of its keys is held at once (first-seen order), and
-        the highest access count. Counts are not added, since
-        one read reaches every rank's key.
+        world size any of its keys is held at once (first-seen order), each
+        key with its own placements, and the highest access count. Counts
+        are not added, since one read reaches every rank's key.
     """
     first = next(iter(chunk))
     # ``shared`` belongs to the backend, so one place reports one value.
@@ -365,6 +381,12 @@ def _chunk_info(
                 shared=shared,
             )
             for (instance, tier, backend, world_size), shared in places.items()
+        ],
+        keys=[
+            DirectoryChunkKey(
+                key=key.to_encoded_object_key(), placements=key_placements
+            )
+            for key, key_placements in chunk.items()
         ],
         num_tokens=num_tokens,
         access_count=max(access_counts),

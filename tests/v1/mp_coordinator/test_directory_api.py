@@ -429,6 +429,48 @@ def test_list_keys_endpoint_filters_and_paginates():
         assert client.get("/directory/keys", params={"offset": -1}).status_code == 422
 
 
+def test_list_keys_by_chunk_hash_gives_each_key_of_that_hash_with_its_placements():
+    """``chunk_hash`` keeps the keys of one hash -- every rank, object group,
+    world size and tenant -- each with its own placements, so a caller sees
+    which key of a chunk is held where; the other filters still apply."""
+    with _client() as client:
+        _post_events(client, _stored_at_two_world_sizes())
+
+        data = client.get("/directory/keys", params={"chunk_hash": "aa"}).json()
+
+        assert data["total"] == 6
+        held_at = {
+            (
+                ObjectKey.WorldSizeFromKVRank(row["key"]["kv_rank"]),
+                row["key"]["object_group_id"],
+                row["key"]["kv_rank"] & 0xFF,
+                row["key"]["cache_salt"],
+            ): {(p["instance_id"], p["tier"]) for p in row["placements"]}
+            for row in data["keys"]
+        }
+        assert held_at == {
+            (2, 0, 0, ""): {("node-a", "l1")},
+            (2, 0, 1, ""): {("node-a", "l1"), ("node-b", "l1")},
+            (2, 1, 0, ""): {("node-a", "l1")},
+            (2, 1, 1, ""): {("node-a", "l1")},
+            (1, 0, 0, ""): {("node-a", "l1"), ("node-a", "l2")},
+            (1, 0, 0, "bob"): {("node-a", "l1")},
+        }
+
+        on_b = client.get(
+            "/directory/keys", params={"chunk_hash": "aa", "instance_id": "node-b"}
+        ).json()
+        assert on_b["total"] == 1
+        assert client.get("/directory/keys", params={"chunk_hash": "cc"}).json() == {
+            "total": 0,
+            "keys": [],
+        }
+        assert (
+            client.get("/directory/keys", params={"chunk_hash": "zz"}).status_code
+            == 422
+        )
+
+
 def _stored_at_two_world_sizes() -> list[dict]:
     """Chunk ``aa`` stored at TP=2 (both ranks, object groups 0 and 1) and
     at TP=1 on node-a's L1, plus once in L2, with rank 1 of TP=2 also on
@@ -493,6 +535,22 @@ def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
             ("node-b", "l1", "dram", 2, False),
         }
         assert all(len(p) == 5 for p in aa["placements"])
+        held_at = {
+            (
+                ObjectKey.WorldSizeFromKVRank(k["key"]["kv_rank"]),
+                k["key"]["object_group_id"],
+                k["key"]["kv_rank"] & 0xFF,
+            ): {(p["instance_id"], p["tier"]) for p in k["placements"]}
+            for k in aa["keys"]
+        }
+        assert len(aa["keys"]) == len(held_at) == 5
+        assert held_at == {
+            (2, 0, 0): {("node-a", "l1")},
+            (2, 0, 1): {("node-a", "l1"), ("node-b", "l1")},
+            (2, 1, 0): {("node-a", "l1")},
+            (2, 1, 1): {("node-a", "l1")},
+            (1, 0, 0): {("node-a", "l1"), ("node-a", "l2")},
+        }
         copies = [
             result
             for world_size in sorted({p["world_size"] for p in aa["placements"]})
@@ -521,6 +579,8 @@ def test_list_chunks_filters_placements_and_pages_whole_chunks():
         assert [(p["backend"], p["world_size"]) for p in row["placements"]] == [
             ("fs", 1)
         ]
+        [key] = row["keys"]
+        assert [p["backend"] for p in key["placements"]] == ["fs"]
 
         pages = [
             client.get("/directory/chunks", params={"offset": i, "limit": 1}).json()

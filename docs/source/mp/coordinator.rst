@@ -1026,6 +1026,11 @@ List cached keys and their placements, one page at a time.
    * - ``limit``
      - ``1000``
      - Maximum keys to return (1 to 10000).
+   * - ``chunk_hash``
+     - *(empty)*
+     - Keep keys of this hex chunk hash, as ``GET /directory/chunks`` lists
+       it, on any rank, object group, world size or tenant (empty keeps
+       every key).
 
 **Response** (``200 OK``):
 
@@ -1071,7 +1076,7 @@ repeat keys (snapshot semantics).
 
 - ``200``: page returned (an empty directory returns ``{"total": 0, "keys": []}``).
 - ``422``: invalid parameter (negative ``offset``, ``limit`` out of range,
-  unknown ``tier``).
+  unknown ``tier``, ``chunk_hash`` not hex).
 
 **Example:**
 
@@ -1079,6 +1084,9 @@ repeat keys (snapshot semantics).
 
     # Everything on server-1's L1:
     curl -s "http://localhost:9300/directory/keys?tier=l1&instance_id=server-1&limit=100"
+
+    # Which key of one chunk is held where:
+    curl -s "http://localhost:9300/directory/keys?chunk_hash=aa12..."
 
 ``GET /directory/chunks``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1121,6 +1129,27 @@ the ``chunk_hashes`` form of lookup, pin, delete and prefetch.
               "shared": false
             }
           ],
+          "keys": [
+            {
+              "key": {
+                "chunk_hash_hex": "aa12...",
+                "model_name": "meta-llama/Llama-3.1-8B-Instruct",
+                "kv_rank": 16777472,
+                "object_group_id": 0,
+                "cache_salt": ""
+              },
+              "placements": [
+                {
+                  "instance_id": "server-1",
+                  "incarnation": 1719000000,
+                  "tier": "l1",
+                  "backend": "dram",
+                  "size_bytes": 1048576,
+                  "shared": false
+                }
+              ]
+            }
+          ],
           "num_tokens": 256,
           "access_count": 7
         }
@@ -1136,8 +1165,9 @@ instance stored the keys for, so it is the ``world_size`` a prefetch of the
 chunk on that instance uses (or the one a prefetch without ``world_size``
 infers). A chunk's keys may be spread over several places -- with tensor
 parallelism across nodes, each node holds its own ranks' shares -- so a listed
-place need not hold the whole chunk; ``POST /directory/lookup`` with the hash
-gives each key's placements. ``num_tokens`` is as for
+place need not hold the whole chunk. ``keys`` says which key is where: each of
+the chunk's keys with a matching placement (one per rank, object group and world
+size), with its own matching placements. ``num_tokens`` is as for
 ``GET /directory/keys``. ``access_count`` is the highest count of any one of the
 chunk's keys, a rough measure of how often the chunk was read in its busiest
 setup. The keys are counted separately and can differ: other world sizes serve

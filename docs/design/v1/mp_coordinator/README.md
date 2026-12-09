@@ -35,8 +35,8 @@ shape.
 | `PUT/GET/DELETE /quota/{cache_salt}` | operator | per-tenant byte budgets |
 | `GET /quota` | operator | fleet-wide usage summary |
 | `POST /events` | mp → coordinator | fleet cache-event ingest (gate → key directory + eviction fan-out) |
-| `GET /directory/keys` | operator/tools | paginated key listing with tier/instance/backend filters |
-| `GET /directory/chunks` | operator/tools | paginated chunk listing (one row per chunk across ranks, groups and world sizes), same filters |
+| `GET /directory/keys` | operator/tools | paginated key listing with tier/instance/backend/chunk_hash filters |
+| `GET /directory/chunks` | operator/tools | paginated chunk listing (one row per chunk across ranks, groups and world sizes, each key with its placements), same filters |
 | `POST /directory/blend-lookup` | mp → coordinator | fragment lookup: cached chunks contained in a request's tokens |
 | `POST /cache/prefetches` | operator/scheduler | submit warm prefetch to a named server |
 | `GET /cache/prefetches/{instance_id}/{request_id}` | operator/scheduler | poll a warm prefetch |

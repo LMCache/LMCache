@@ -548,6 +548,7 @@ class KeyDirectory(View):
         backend: str = "",
         offset: int = 0,
         limit: int = 1000,
+        chunk_hash: bytes | None = None,
     ) -> tuple[int, dict[ObjectKey, list[Placement]]]:
         """List keys whose placements match the filters, one page at a time.
 
@@ -563,6 +564,9 @@ class KeyDirectory(View):
                 backend).
             offset: Matching keys to skip.
             limit: Maximum keys to return.
+            chunk_hash: Keep only keys of this chunk hash, of any model,
+                cache salt, tags, world size, object group and rank (None
+                keeps every key).
 
         Returns:
             ``(total, page)``: the number of keys with at least one
@@ -581,6 +585,8 @@ class KeyDirectory(View):
             total = 0
             page: dict[ObjectKey, list[Placement]] = {}
             for key, record in self._directory.items():
+                if chunk_hash is not None and key.chunk_hash != chunk_hash:
+                    continue
                 placements = [
                     p
                     for p in record.placements

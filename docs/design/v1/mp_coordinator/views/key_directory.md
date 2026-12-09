@@ -261,7 +261,8 @@ and `access_count`. Unknown keys get empty lists and `0`.
 Position-independent token matching arrives with the content index
 (M2).
 - `GET /directory/keys` — paginated listing (`offset`/`limit`) with
-`tier`/`instance_id`/`backend` filters; each row carries the key, its
+`tier`/`instance_id`/`backend` filters and a `chunk_hash` filter (one
+chunk's keys across ranks, groups, world sizes and tenants); each row carries the key, its
 matching placements, recency, `access_count`, and `num_tokens` — a
 cheap indicator of whether the chunk's tokens are known. Full token ids
 are deliberately not inlined (a page repeats each chunk across its
@@ -272,9 +273,9 @@ that need it).
 whatever their rank, object group or world size. Each row carries each
 instance/tier/backend holding any of its keys, once per world size held
 there (a chunk's keys may be spread, e.g. each node holding its own ranks,
-so a place need not hold the whole chunk -- per-key detail is
-`/directory/lookup`'s; the world size is the one a prefetch of the chunk
-on that instance uses), `num_tokens`, and the highest
+so a place need not hold the whole chunk; the world size is the one a
+prefetch of the chunk on that instance uses), its keys each with their own
+placements (which key is where), `num_tokens`, and the highest
 `access_count` of its keys -- a heuristic for how often the chunk was
 read in its busiest setup. Keys are counted apart and can differ: other
 world sizes serve other requests, a windowed group skips out-of-window

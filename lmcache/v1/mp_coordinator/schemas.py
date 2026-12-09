@@ -709,6 +709,19 @@ class DirectoryChunkPlacement(BaseModel):
     shared: bool = False
 
 
+class DirectoryChunkKey(BaseModel):
+    """One key of a listed chunk and where that key is held.
+
+    Attributes:
+        key: The key: one rank's share of one object group at one world
+            size.
+        placements: The key's placements that matched the listing filters.
+    """
+
+    key: EncodedObjectKey
+    placements: list[Placement] = Field(default_factory=list)
+
+
 class DirectoryChunkInfo(BaseModel):
     """One listed directory chunk.
 
@@ -721,6 +734,8 @@ class DirectoryChunkInfo(BaseModel):
         placements: Each place any of its keys is held that matched the
             listing filters, once per instance, tier, backend and world
             size.
+        keys: The chunk's keys with a matching placement, each with its
+            own placements, to tell which key is held where.
         num_tokens: Token ids known for the chunk (``0`` = unknown).
         access_count: The most ``ACCESS`` entries applied to any one of its
             keys -- roughly how often the chunk was read in its busiest
@@ -736,6 +751,7 @@ class DirectoryChunkInfo(BaseModel):
     cache_salt: str = ""
     tags: dict[str, str] = Field(default_factory=dict)
     placements: list[DirectoryChunkPlacement] = Field(default_factory=list)
+    keys: list[DirectoryChunkKey] = Field(default_factory=list)
     num_tokens: int = 0
     access_count: int = 0
 
