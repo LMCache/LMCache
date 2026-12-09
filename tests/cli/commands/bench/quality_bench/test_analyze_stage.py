@@ -101,7 +101,7 @@ class TestVerdict:
         monkeypatch.setattr(
             run_stage,
             "PrometheusBlendCounters",
-            lambda url: SteppingCounters(no_blending),
+            lambda url, headers: SteppingCounters(no_blending),
         )
         out = str(tmp_path / "out")
         run_both(dataset, out, "--capture-blend-metrics", METRICS_URL)
@@ -141,7 +141,9 @@ class TestVerdict:
             segmented_prefix_hit_tokens=20.0,
         )
         monkeypatch.setattr(
-            run_stage, "PrometheusBlendCounters", lambda url: SteppingCounters(step)
+            run_stage,
+            "PrometheusBlendCounters",
+            lambda url, headers: SteppingCounters(step),
         )
         out = str(tmp_path / "out")
         run_both(dataset, out, "--capture-blend-metrics", METRICS_URL)
