@@ -65,7 +65,7 @@ from lmcache.v1.memory_allocators.devdax_memory_allocator import (
 )
 from lmcache.v1.multiprocess.config import add_mp_server_args
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
-import lmcache.utils as lmcache_utils
+import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
 
@@ -581,6 +581,39 @@ def test_storage_manager_rejects_l1_add_of_l2_dax_device_alias(
         # A disjoint range of the same device is shareable between tiers.
         added = storage_manager.add_l1_devdax_device(str(l1_alias), 4096, 2 * 4096)
         assert (added.device_path, added.offset_in_bytes) == (str(l1_alias), 8192)
+    finally:
+        storage_manager.close()
+
+
+def test_close_failed_l2_dax_adapter_still_owns_its_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An L2 adapter whose close failed still maps its range, so L1 cannot
+    take that range until a retried delete closes it."""
+    primary = _make_mmap_file(tmp_path, size=4096, name="primary.bin")
+    l2_device = _make_mmap_file(tmp_path, size=4096, name="l2-device.bin")
+    storage_manager = _pure_devdax_storage_manager(primary, [_dax_l2_config(l2_device)])
+    try:
+        ((_descriptor, adapter),) = storage_manager.l2_adapters()
+        original_close = adapter.close
+        failures = [RuntimeError("teardown refused")]
+
+        def flaky_close() -> None:
+            if failures:
+                raise failures.pop()
+            original_close()
+
+        monkeypatch.setattr(adapter, "close", flaky_close)
+        with pytest.raises(RuntimeError, match="teardown refused"):
+            storage_manager.delete_l2_adapter(0)
+        assert storage_manager.l2_adapters() == []
+
+        with pytest.raises(L1ReconfigureError, match="already mapped by L2"):
+            storage_manager.add_l1_devdax_device(l2_device, 4096)
+
+        storage_manager.delete_l2_adapter(0)
+        added = storage_manager.add_l1_devdax_device(l2_device, 4096)
+        assert added.device_path == l2_device
     finally:
         storage_manager.close()
 
@@ -1267,6 +1300,9 @@ def test_remove_device_defers_unmap_while_external_views_alive(tmp_path):
     assert statuses[1].active_allocations == 0
     # Ownership persists while an external view prevents unmapping.
     assert manager.owns_range(extra, 0, 4096)
+    assert extra in Path("/proc/self/maps").read_text()
+    assert manager.remove_device(extra).state == DevDaxArenaState.DRAINING
+    assert manager.get_arena_status(extra).state == DevDaxArenaState.DRAINING
 
     # Once the view is gone, the next free retries and reaps the arena.
     del lingering_view
@@ -1277,6 +1313,10 @@ def test_remove_device_defers_unmap_while_external_views_alive(tmp_path):
     assert [status.device_path for status in manager.get_arena_statuses()] == [primary]
     # Ownership ends after the arena is actually unmapped.
     assert not manager.owns_range(extra, 0, 4096)
+    assert extra not in Path("/proc/self/maps").read_text()
+    with pytest.raises(L1ReconfigureError) as missing:
+        manager.remove_device(extra)
+    assert missing.value.status_code == 404
     manager.close()
 
 

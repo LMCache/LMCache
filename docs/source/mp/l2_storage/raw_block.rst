@@ -31,10 +31,17 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   power of two.
 - ``header_bytes``: Per-slot header reservation (default ``4096``).
 - ``meta_total_bytes``: Reserved metadata checkpoint region (default ``256MiB``).
+  The region holds two checkpoint copies, and each copy must fit the whole
+  index. A checkpoint larger than one copy is skipped, so newer entries are
+  lost on restart; the core logs a warning when a checkpoint passes 80% of a
+  copy. Changing this value changes the device layout, so the existing cache
+  is not recovered.
 - ``meta_magic`` / ``meta_version``: Metadata checkpoint identity/version knobs.
 - ``meta_checkpoint_interval_sec`` / ``meta_idle_quiet_ms`` /
   ``meta_enable_periodic`` / ``meta_verify_on_load``: Checkpoint and recovery
-  controls carried over from the legacy raw-block backend.
+  controls carried over from the legacy raw-block backend. A periodic
+  checkpoint waits for ``meta_idle_quiet_ms`` without I/O, but not for more
+  than one extra interval, so steady traffic cannot hold it off.
 - ``load_checkpoint_on_init``: Load an existing on-device metadata checkpoint
   during startup (default ``true``). Set to ``false`` to start with an empty
   in-memory index instead.
@@ -86,9 +93,11 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
 - ``raw_block`` owns on-device slot allocation, checkpointing, and recovery
   through ``RawBlockCore``. Slot reclamation is driven by the shared/global
   L2 eviction controller or explicit ``delete()`` calls.
-- POSIX restart recovery validates slot headers with an internal pool of 8
-  reader threads. Both regular ``io_uring`` and ``io_uring_cmd`` batch header
-  reads up to ``iouring_queue_depth``.
+- header recovery dispatches by the engine's ``max_batch_size``. Engines with
+  ``max_batch_size == 1`` (such as posix) validate per-slot headers with an
+  internal pool of 8 reader threads, while engines with ``max_batch_size > 1``
+  (such as io_uring including ``io_uring_cmd``) read the same headers through
+  the shared batched path in ``max_batch_size``-sized chunks.
 - ``slot_bytes``, ``header_bytes``, and ``meta_total_bytes`` must be multiples
   of ``block_align``.
 - If ``use_odirect`` or ``use_uring_cmd`` is enabled, the server's
@@ -227,6 +236,10 @@ direct-buffer I/O.
 
 **Configuration examples:**
 
+Pass these L2 options to ``lmcache server``. For a server on
+``127.0.0.1:5555``, use the MP client endpoint ``grpc://127.0.0.1:5555``.
+A bare ``127.0.0.1:5555`` also selects the default gRPC request transport.
+
 .. code-block:: bash
 
     # Basic raw_block with posix I/O
@@ -257,6 +270,34 @@ retry after completion progress or 1–100 ms exponential backoff. Permanent
 errors, or 30 seconds without submission or completion progress, mark the
 worker unhealthy and stop new native I/O. The core status exposes the failure
 reason as ``worker_error``.
+
+On an initialized MP adapter with ``io_engine="io_uring"`` and
+``use_uring_cmd=true``, a read completion with NVMe SCT 2 / SC 0x81
+confirms an Unrecovered Read Error (UECC). The status mask ignores CRD,
+More and DNR. POSIX and ordinary ``io_uring`` surface Linux errors and
+retain per-request handling.
+
+Slot quarantine requires a matching raw-block wheel with typed completion
+errors. Older wheels report failed reads as per-request misses.
+
+On a confirmed UECC while loading a cached payload, the core quarantines
+the affected data slot until the handle closes. Lookup and load miss for
+the slot's key. The worker keeps serving other slots, including successful
+keys in the same load. A later store can cache the recomputed key in a
+different slot. Each quarantined slot reduces usable capacity by one slot.
+
+For a full-attention prefix request for A, B and C, if B fails and no
+other tier supplies B, the serving caller gets only A. If A fails, the
+prefix is empty. The prefetch controller applies this rule after combining
+the available tiers. A separate request can still use healthy C.
+
+The core logs the failed byte range and raw NVMe status. The adapter's core
+status exposes ``quarantined_slot_count``, ``last_payload_uecc`` and the
+remaining ``usable_capacity_bytes``. A payload UECC alone leaves the worker
+healthy. Checkpointing continues and records the remaining indexed keys.
+The quarantine set is local to the open handle. After restart the allocator
+can reuse the slot, and an unreadable range can trigger quarantine again.
+Checkpoint and slot-header recovery reads retain their per-request handling.
 
 After a known worker failure, new prefetch tasks report failure through their
 normal task results and new stores are skipped. The adapter still publishes

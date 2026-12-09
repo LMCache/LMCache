@@ -18,9 +18,10 @@ if TYPE_CHECKING:
     import torch
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.platform import ops_types, torch_ops
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
+from lmcache.v1.common import ops_types
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
+from lmcache.v1.platform import torch_ops
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -34,8 +35,8 @@ class DeviceOps:
     safe generic implementation fail in the base class. Accelerator subclasses
     either:
 
-    - Override individual methods (e.g. MUSA overrides
-      :meth:`multi_layer_block_kv_transfer`).
+    - Override individual methods, such as
+      :meth:`multi_layer_block_kv_transfer`.
     - Call :meth:`bind_native` in :meth:`ensure_native` to bulk-rebind
       all ops the compiled extension exports.
 
@@ -221,14 +222,6 @@ class DeviceOps:
 
     def single_layer_kv_transfer(self, *args, **kwargs):
         return torch_ops.single_layer_kv_transfer(*args, **kwargs)
-
-    # ── Ops: KV reshape ──────────────────────────────────────────────
-
-    def load_and_reshape_flash(self, *args, **kwargs):
-        return torch_ops.load_and_reshape_flash(*args, **kwargs)
-
-    def reshape_and_cache_back_flash(self, *args, **kwargs):
-        return torch_ops.reshape_and_cache_back_flash(*args, **kwargs)
 
     # ── Ops: codec ───────────────────────────────────────────────────
 
