@@ -192,19 +192,13 @@ def _fold_shard_replication_desc(
     )
 
 
-def _registered_device_shares_host_dram(
-    device: torch.device, kv_caches: KVCache
-) -> bool | None:
-    """Probe a single imported device without making telemetry a prerequisite."""
+def _shares_host_dram(device: torch.device) -> bool | None:
+    """Query the device selected by the registered cache context."""
     try:
-        # CUDA IPC imports resolve the exporter's UUID to a daemon-local
-        # ordinal. A mixed-device registration has no single capacity pool.
-        if not kv_caches or len({wrapper.device_uuid for wrapper in kv_caches}) != 1:
-            return None
         spec = get_device_spec(device.type)
         return spec.shares_host_dram(device) if spec is not None else None
     except Exception:
-        # Device plugins can fail independently of the successful IPC import.
+        # An optional device plugin probe must not prevent the rest of /status.
         logger.exception("Could not query shared DRAM capability for %s", device)
         return None
 
@@ -235,7 +229,6 @@ class ContextEntry:
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
-        shares_host_dram: Whether the registered device shares host DRAM capacity.
         shard_geometry: Non-default shard geometry in kernel group order.
     """
 
@@ -249,7 +242,6 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
-    shares_host_dram: bool | None = None
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -539,7 +531,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
                 "device": str(ctx.device),
-                "shares_host_dram": entry.shares_host_dram,
+                "shares_host_dram": _shares_host_dram(ctx.device),
             }
 
         return {
@@ -742,9 +734,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             cache_context.close()
             raise
 
-        shares_host_dram = _registered_device_shares_host_dram(
-            cache_context.device, kv_caches
-        )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
@@ -757,7 +746,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
-                shares_host_dram=shares_host_dram,
             )
 
         logger.info(

@@ -2,7 +2,6 @@
 """Regression: HTTP-layer passthroughs dropped by the engine refactor."""
 
 # Standard
-from datetime import datetime, timedelta
 from unittest.mock import MagicMock, call, mock_open
 
 # Third Party
@@ -28,9 +27,10 @@ def test_report_status_samples_node_memory_on_each_request(
         monkeypatch.setattr("builtins.open", reader)
         sample = server.report_status()["daemon_mem_available"]
         reader.assert_called_once_with("/proc/meminfo", encoding="ascii")
-        assert sample["bytes"] == available_kib * 1024
-        assert sample["source"] == "/proc/meminfo MemAvailable"
-        assert datetime.fromisoformat(sample["sampled_at"]).utcoffset() == timedelta(0)
+        assert sample == {
+            "bytes": available_kib * 1024,
+            "source": "/proc/meminfo MemAvailable",
+        }
 
 
 @pytest.mark.parametrize(

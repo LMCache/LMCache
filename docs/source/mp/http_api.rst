@@ -418,7 +418,7 @@ A registered cache context exposes its daemon-local ``device`` and
 capacity, false for confirmed separate memory and null for unknown topology.
 On each status request, the daemon reads Linux ``MemAvailable`` from its own
 ``/proc/meminfo``. When available, ``daemon_mem_available`` contains the node
-estimate in ``bytes``, its ``source`` and a UTC ``sampled_at`` timestamp.
+estimate in ``bytes`` and its ``source``.
 L1 entries include ``residency`` to distinguish a local allocator from a
 peer's shadow L1.
 

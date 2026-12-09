@@ -7,7 +7,6 @@ from __future__ import annotations
 # Standard
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 import argparse
 import shutil
@@ -97,7 +96,6 @@ def _sample_daemon_mem_available() -> dict[str, int | str] | None:
                     return {
                         "bytes": int(fields[1]) * 1024,
                         "source": "/proc/meminfo MemAvailable",
-                        "sampled_at": datetime.now(timezone.utc).isoformat(),
                     }
     except (OSError, ValueError):
         return None  # procfs may be unavailable or malformed.
@@ -146,7 +144,7 @@ class MPCacheServer:
 
         Returns:
             Combined status from the storage manager, engine metadata,
-            and each module's ``report_status()`` output, including a timestamped
+            and each module's ``report_status()`` output, including the
             node MemAvailable estimate when the daemon can read it.
         """
         sm = self._context.storage_manager.report_status()

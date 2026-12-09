@@ -110,7 +110,7 @@ The optional `shared_dram_budget` section requires all active registrations to
 confirm a shared host DRAM pool on the same indexed CUDA device and at least
 one local DRAM L1. The CLI sums configured sizes, allocator capacities and
 usage separately across local DRAM L1 managers. The common daemon status
-report supplies the timestamped node memory estimate. The terminal labels the
+report supplies the node memory estimate and its source. The terminal labels the
 section **Shared DRAM** and formats sizes in GB using the overview's binary
 conversion. It adds local allocator capacity and usage when other L1 tiers
 are present. JSON retains the byte fields for every qualifying topology.

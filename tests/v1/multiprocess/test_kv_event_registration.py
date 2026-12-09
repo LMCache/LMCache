@@ -93,31 +93,23 @@ def registration(
         module.close()
 
 
-@pytest.mark.parametrize("same_device", [True, False])
-def test_registered_device_memory_status(
+@pytest.mark.parametrize("shared", [True, False, None])
+def test_status_queries_the_cache_context_device(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
     monkeypatch: pytest.MonkeyPatch,
-    same_device: bool,
+    shared: bool | None,
 ) -> None:
     module, _ = registration
     spec = MagicMock()
-    spec.shares_host_dram.return_value = True
+    spec.shares_host_dram.return_value = shared
     monkeypatch.setattr(transfer, "get_device_spec", lambda _: spec)
-    payload = list(_payload())
-    payload[1] = [
-        MagicMock(device_uuid="gpu-A"),
-        MagicMock(device_uuid="gpu-A" if same_device else "gpu-B"),
-    ]
-    module.register_kv_cache(*payload)
-    module.register_kv_cache(*payload)
-    status = module.report_status()
-    meta = status["cache_context_meta"]["1"]
+    module.register_kv_cache(*_payload())
+    spec.shares_host_dram.assert_not_called()
+
+    meta = module.report_status()["cache_context_meta"]["1"]
     assert meta["device"] == "cuda:2"
-    if same_device:
-        assert meta["shares_host_dram"] is True
-        spec.shares_host_dram.assert_called_once_with(torch.device("cuda:2"))
-    else:
-        assert meta["shares_host_dram"] is None
+    assert meta["shares_host_dram"] is shared
+    spec.shares_host_dram.assert_called_once_with(torch.device("cuda:2"))
 
     module.unregister_kv_cache(1)
     assert module.report_status()["cache_context_meta"] == {}

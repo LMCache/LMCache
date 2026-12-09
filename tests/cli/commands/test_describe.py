@@ -800,7 +800,6 @@ def test_remote_shared_dram_budget(
         },
         "daemon_mem_available": {
             "bytes": 60 << 30,
-            "sampled_at": "2026-12-08T12:00:00+00:00",
             "source": "/proc/meminfo MemAvailable",
         },
     }
