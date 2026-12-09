@@ -520,6 +520,49 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     assert [blocks for _, blocks in state.pending_stores] == [[0, 1]]
 
 
+def _fail_waits(backend: _FakeEventBackend, monkeypatch) -> None:
+    """Make every ``wait_event`` on ``backend`` raise."""
+
+    def wait_event(event: _FakeEvent, stream=None) -> None:
+        raise RuntimeError("event still pending")
+
+    monkeypatch.setattr(backend, "wait_event", wait_event)
+
+
+def test_store_q_fails_alone_when_the_wait_fails(stub_device, monkeypatch) -> None:
+    """Nothing is reserved, copied or announced, and the completion event is
+    recorded."""
+    ctx = _ctx()
+    ctx.resolve_obj_keys.return_value = [["obj-0"]]
+    monkeypatch.setattr(
+        qstore_mod, "downsample_and_stage_block_ids", lambda _c, ids: ids
+    )
+    module = _module(ctx)
+    cache_context = MagicMock()
+    cache_context.kv_layer_groups_manager.num_object_groups = 1
+    cache_context.kv_layer_groups_manager.num_kernel_groups = 1
+    cache_context.calculate_num_blocks.return_value = 2
+    module._q_contexts[1] = ContextEntry(
+        cache_context,
+        *REGISTER_ARGS,
+        TokenHasher(256),
+        time.monotonic(),
+        event_backend=stub_device,
+    )
+    _ring_state(module)
+    _fail_waits(stub_device, monkeypatch)
+
+    assert module.store_q(MagicMock(), 1, [[0, 1]], b"peer-handle") == (
+        b"event-handle",
+        False,
+    )
+    ctx.storage_manager.reserve_write.assert_not_called()
+    cache_context.transfer_object_group.assert_not_called()
+    assert stub_device.created[0].records == 1
+    cast(MagicMock, ctx.event_bus.publish).assert_not_called()
+    cast(MagicMock, ctx.event_bus.publish_on_stream).assert_not_called()
+
+
 def test_unregister_drops_the_ring_state(monkeypatch) -> None:
     _stub_registration(monkeypatch)
     module = _module()
@@ -784,6 +827,30 @@ def test_sdk_store_rejects_pieces_in_blocks_vllm_holds(
         False,
     )
     ctx.storage_manager.reserve_write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("operation", "callback_kinds"),
+    [
+        # The lookup's read locks are released.
+        ("sdk_retrieve", ["finish_read_by_owner"]),
+        ("sdk_store", []),
+    ],
+)
+def test_sdk_transfers_fail_alone_when_the_wait_fails(
+    stub_device, monkeypatch, operation, callback_kinds
+) -> None:
+    """No object is read or reserved, and the completion event is recorded."""
+    module, ctx, _, callbacks = _sdk_module(stub_device, monkeypatch)
+    _fail_waits(stub_device, monkeypatch)
+
+    assert getattr(module, operation)(
+        _sdk_key(), 1, [0], [0, 1, 2, 3, 4, 5], b"peer"
+    ) == (b"event-handle", False)
+    assert [kind for kind, _ in callbacks] == callback_kinds
+    ctx.storage_manager.unsafe_read.assert_not_called()
+    ctx.storage_manager.reserve_write.assert_not_called()
+    assert stub_device.created[0].records == 1
 
 
 @pytest.mark.parametrize("to_ring", [True, False])

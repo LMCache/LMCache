@@ -909,11 +909,6 @@ class RetrieveMixin:
                 ),
             )
 
-            vllm_event = event_backend.import_event(
-                event_ipc_handle, gpu_context.device
-            )
-            event_backend.wait_event(vllm_event, retrieve_stream)
-
             # Stage marks for the scatter_ms log line (CPU enqueue wall time):
             # fetch = prefetched read, plan = table build, exec = native enqueue.
             _stage_ms: dict[str, float] = {}
@@ -927,6 +922,10 @@ class RetrieveMixin:
                     unique_keys, l1_owners=l1_owners
                 ) as memory_objs:
                     _stage_ms["fetch"] = (time.perf_counter() - _stage_t) * 1000
+                    vllm_event = event_backend.import_event(
+                        event_ipc_handle, gpu_context.device
+                    )
+                    event_backend.wait_event(vllm_event, retrieve_stream)
                     if memory_objs is None:
                         # Read failed: close the retrieve span and end the
                         # request, else cb.retrieve leaks. Return a fresh

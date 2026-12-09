@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the opt-in ROCm host event wait and its backend selection."""
 
+# Standard
+import gc
+import sys
+import types
+import weakref
+
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
 from lmcache.v1.platform.devices.cuda.timeline_semaphore_event_ipc import (
     TimelineSemaphoreEventIPCBackend,
@@ -98,10 +105,32 @@ def test_wait_event_returns_at_once_for_a_completed_event() -> None:
     assert clock.sleeps == []
 
 
-def test_wait_event_falls_back_to_a_stream_wait_at_the_timeout(
-    monkeypatch: pytest.MonkeyPatch,
+def _set_hip_runtime_version(monkeypatch: pytest.MonkeyPatch, version: int) -> None:
+    """Make ``rocm.bindings.hip`` report ``version`` as the HIP runtime."""
+    hip = types.SimpleNamespace(
+        hipError_t=types.SimpleNamespace(hipSuccess=0),
+        hipRuntimeGetVersion=lambda: (0, version),
+    )
+    bindings = types.SimpleNamespace(hip=hip)
+    monkeypatch.setitem(sys.modules, "rocm", types.SimpleNamespace(bindings=bindings))
+    monkeypatch.setitem(sys.modules, "rocm.bindings", bindings)
+
+
+@pytest.mark.parametrize(
+    ("hip_runtime_version", "falls_back"),
+    [
+        (70_253_211, False),  # ROCm 7.2.4
+        (71_399_999, False),
+        (71_400_000, True),  # HIP 7.14
+        (71_626_361, True),  # ROCm 10.0
+    ],
+)
+def test_wait_event_at_the_timeout_depends_on_the_hip_runtime(
+    monkeypatch: pytest.MonkeyPatch, hip_runtime_version: int, falls_back: bool
 ) -> None:
-    """An event that never completes ends in the default stream wait."""
+    """From HIP 7.14 an event that never completes ends in the default stream
+    wait; before 7.14 the wait fails and queues nothing."""
+    _set_hip_runtime_version(monkeypatch, hip_runtime_version)
     warnings: list[str] = []
     monkeypatch.setattr(
         rocm_event_ipc.logger,
@@ -110,13 +139,46 @@ def test_wait_event_falls_back_to_a_stream_wait_at_the_timeout(
     )
     clock = _Clock()
     event = _Event(pending=10**9)
+    backend = _backend(clock, timeout_s=2.0)
 
-    _backend(clock, timeout_s=2.0).wait_event(event, "stream")
-
-    assert event.stream_waits == ["stream"]
+    if falls_back:
+        backend.wait_event(event, "stream")
+        assert event.stream_waits == ["stream"]
+        assert len(warnings) == 1
+    else:
+        with pytest.raises(LMCacheTimeoutError):
+            backend.wait_event(event, "stream")
+        assert event.stream_waits == []
+        assert warnings == []
     # The timeout is noticed within one poll interval.
     assert 2.0 <= clock.now < 2.0 + 2e-3
-    assert len(warnings) == 1
+
+
+def test_a_failed_wait_keeps_the_event_for_the_life_of_the_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before HIP 7.14, releasing a pending imported event blocks the releasing
+    thread until the event completes, which is never for a dead producer, so
+    the caller must not release it. A timed-out event is never released."""
+    _set_hip_runtime_version(monkeypatch, 70_253_211)
+    backend = _backend(_Clock(), timeout_s=2.0)
+    event = _Event(pending=10**9)
+    event_ref = weakref.ref(event)
+
+    with pytest.raises(LMCacheTimeoutError):
+        backend.wait_event(event, "stream")
+    del event
+    gc.collect()
+    kept = event_ref()
+    assert kept is not None
+
+    # Not even once it has completed and a later wait has failed.
+    kept.pending = 0
+    del kept
+    with pytest.raises(LMCacheTimeoutError):
+        backend.wait_event(_Event(pending=10**9), "stream")
+    gc.collect()
+    assert event_ref() is not None
 
 
 @pytest.mark.parametrize(
