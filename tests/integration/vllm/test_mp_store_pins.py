@@ -2,6 +2,9 @@
 """``StorePins``: the GPU blocks the scheduler pins for stores to read, held
 until every worker reported the store's end, against vLLM's own block pool."""
 
+# Standard
+from dataclasses import replace
+
 # Third Party
 import pytest
 
@@ -12,7 +15,11 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (  # noqa: E402
     KVOutputAggregator,
 )
 from vllm.v1.core.block_pool import BlockPool  # noqa: E402
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput  # noqa: E402
+from vllm.v1.outputs import (  # noqa: E402
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    KVConnectorOutput,
+    ModelRunnerOutput,
+)
 
 # First Party
 from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
@@ -47,10 +54,10 @@ def aggregate_worker_reports(
 ) -> KVConnectorOutput:
     """One step's connector output as vLLM's scheduler gets it: each worker's
     ``ended_pins`` report, merged by vLLM's own aggregator."""
+    # Built from vLLM's empty output, whose other fields differ by version.
     outputs: list[ModelRunnerOutput | None] = [
-        ModelRunnerOutput(
-            req_ids=[],
-            req_id_to_index={},
+        replace(
+            EMPTY_MODEL_RUNNER_OUTPUT,
             kv_connector_output=KVConnectorOutput(
                 kv_connector_worker_meta=(
                     LMCacheMPWorkerMetadata(
