@@ -152,7 +152,7 @@ the timeout rate per class.
 
 **What it answers:** how often are operations timing out, and of which kind?
 Should stay near zero in healthy operation; a rising rate signals an
-overloaded or stuck MQ/transfer/adapter path.
+overloaded or stuck request/transfer/adapter path.
 
 ---
 

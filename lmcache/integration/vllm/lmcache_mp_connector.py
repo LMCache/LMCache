@@ -94,6 +94,10 @@ from lmcache.integration.vllm.utils import (
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.custom_types import RequestSnapshotEntry
+from lmcache.v1.common.engine_dtype import (
+    KV_DTYPE_TAG_NAME,
+    kv_dtype_tag_code,
+)
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
 from lmcache.v1.common.utils import CacheRemoveEvent
 
@@ -151,6 +155,39 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 # Request-config key whose value becomes ``ObjectKeyIdentity.tags["revision"]``.
 # See ``get_request_tags`` in ``lmcache.v1.distributed.api``.
 _REVISION_TAG_KEY = "lmcache.tag.revision"
+
+_KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
+
+
+def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
+    """Return the KV dtype signature this engine tags its objects with.
+
+    ``cache_dtype`` wins when it is set; ``auto`` means the model dtype.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    cache_dtype = getattr(cache_config, "cache_dtype", None)
+    model_dtype = getattr(getattr(vllm_config, "model_config", None), "dtype", None)
+    if cache_dtype in (None, "", "auto"):
+        code = kv_dtype_tag_code(model_dtype)
+    else:
+        code = kv_dtype_tag_code(cache_dtype)
+    parts = [code]
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    if cache_dtype not in (None, "", "auto") and skip_layers:
+        # Skipped layers stay in the model dtype, so the set changes the bytes.
+        skip_spec = ",".join(sorted({str(item).strip() for item in skip_layers}))
+        auto_code = kv_dtype_tag_code(model_dtype)
+        parts.append(f"skip:{skip_spec}|auto:{auto_code}")
+    # Mamba groups are not described by an explicit cache_dtype.
+    mamba_dtype = getattr(cache_config, "mamba_cache_dtype", None)
+    if mamba_dtype not in (None, "", "auto"):
+        parts.append(f"mamba:{kv_dtype_tag_code(mamba_dtype)}")
+    ssm_dtype = getattr(cache_config, "mamba_ssm_cache_dtype", None)
+    if ssm_dtype not in (None, "", "auto"):
+        parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
+    return "|".join(parts)
+
+
 _MAX_LCM_EXPANSION_FACTOR = 4
 _USE_VMM_API_KEY = "lmcache.mp.use_vmm_api"
 
@@ -606,7 +643,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       automatically prepended.
     - lmcache.mp.port: the port of the LMCache server.
 
-    - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
+    - lmcache.mp.mq_timeout: timeout (seconds) for blocking server requests.
     - lmcache.mp.chunk_size: optional client-side minimum chunk size.
     - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
@@ -697,6 +734,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Identity tag sent with every request; empty when the engine pinned no
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
+        self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
@@ -1993,6 +2031,26 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         return self._lazy_offload_manager.has_inflight_store_work()
 
     @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Request vLLM's bounded sliding-window replay.
+
+        Args:
+            kv_transfer_config: The active connector configuration.
+
+        Returns:
+            Whether the user opted in via ``lmcache.mp.rebuild_sliding_window``.
+            vLLM decides whether replay is supported by the model and runtime.
+        """
+        return bool(
+            resolve_extra_config_value(
+                kv_transfer_config.kv_connector_extra_config,
+                ExtraConfigDefault.rebuild_sliding_window,
+            )
+        )
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:
         """Defer to vLLM; a connector preference is unsafe for now.
 
@@ -2266,6 +2324,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     self.scheduler_adapter.end_session(session_id)
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
+            self._apply_kv_dtype_tag(new_tracker)
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 
@@ -2294,6 +2353,28 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 revision_tag,
             )
         configs[_REVISION_TAG_KEY] = revision_tag
+        tracker.request_configs = configs
+
+    def _apply_kv_dtype_tag(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Send the engine's KV cache dtype as an ``lmcache.tag.kv_dtype`` tag.
+
+        The engine value wins over a caller-supplied one, so a request cannot
+        store objects under a dtype the engine does not write.
+        """
+        dtype_tag = getattr(self, "_kv_dtype_tag", "")
+        if not dtype_tag:
+            return
+        configs = dict(getattr(tracker, "request_configs", None) or {})
+        configured = configs.get(_KV_DTYPE_TAG_KEY)
+        if configured is not None and configured != dtype_tag:
+            logger.warning(
+                "Request %s sets %s=%r, overriding it with the engine KV dtype %r",
+                tracker.request_id,
+                _KV_DTYPE_TAG_KEY,
+                configured,
+                dtype_tag,
+            )
+        configs[_KV_DTYPE_TAG_KEY] = dtype_tag
         tracker.request_configs = configs
 
     def _cleanup_request_tracker(self, request_id: str) -> None:

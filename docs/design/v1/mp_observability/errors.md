@@ -9,7 +9,7 @@ any bare `raise TimeoutError(...)` / `raise asyncio.TimeoutError(...)` under
 
 ## Why
 
-Timeouts are the most common "something is stuck" failure in MP mode (MQ
+Timeouts are the most common "something is stuck" failure in MP mode (request
 round-trips, GPU transfer waits, adapter drains, NIXL handshakes). Before this,
 each site raised the built-in `TimeoutError`, which left no trace in the
 observability stack — operators only learned of a timeout if the surrounding

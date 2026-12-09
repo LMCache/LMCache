@@ -113,8 +113,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
         # Guards _engine_driven_contexts and _strategies together (the reaper
-        # mutates them off the MQ main loop). Leaf lock, never held with
-        # _pending_shm_lock.
+        # mutates them outside the request handlers). Leaf lock, never held
+        # with _pending_shm_lock.
         self._lock = threading.Lock()
         # Reserved keys of each pending SHM store, mapped to their L1 owner.
         self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, int]] = {}
