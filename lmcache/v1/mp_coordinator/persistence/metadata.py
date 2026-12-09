@@ -16,7 +16,10 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.persistence.durable_component import (
     DurableComponent,
     PersistenceType,
@@ -56,7 +59,7 @@ class MetadataStats:
     writes: dict[str, int]
 
 
-class MetadataPersister:
+class MetadataPersister(MetricSource):
     """Keeps the metadata document in step with its components.
 
     The document is the coordinator's own: its shape is checked, but the
