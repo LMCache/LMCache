@@ -16,7 +16,7 @@ same key wait for it, so tasks of one key still never overlap.
 
 # Standard
 from collections import deque
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
 import queue
@@ -34,12 +34,8 @@ T = TypeVar("T")
 _SHUTDOWN = object()
 
 
-def _complete_from(target: "Future[T]", source: "Future[T]") -> None:
-    """Give target the result or exception source finished with; a cancelled
-    source fails target with CancelledError."""
-    if source.cancelled():
-        target.set_exception(CancelledError())
-        return
+def _complete_from(target: "Future[T]", source: Deferred[T]) -> None:
+    """Give target the result or exception source was answered with."""
     exc = source.exception()
     if exc is not None:
         target.set_exception(exc)
@@ -71,7 +67,7 @@ class _Resume:
     """Queued when a held key's Deferred completes."""
 
     key: int
-    deferred: "Future[Any]"
+    deferred: Deferred[Any]
 
 
 class AffinityThreadPool:
@@ -143,7 +139,7 @@ class AffinityThreadPool:
                 held[task.key] = _HeldKey(task.future)
                 key = task.key
 
-                def resume(done: "Future[Any]") -> None:
+                def resume(done: Deferred[Any]) -> None:
                     q.put(_Resume(key, done))
 
                 result.add_done_callback(resume)

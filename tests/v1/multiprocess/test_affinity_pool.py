@@ -2,7 +2,6 @@
 """Tests for AffinityThreadPool."""
 
 # Standard
-from concurrent.futures import CancelledError
 import queue
 import threading
 import time
@@ -322,19 +321,12 @@ def test_a_waiting_task_that_defers_holds_the_key_again():
     pool.shutdown()
 
 
-@pytest.mark.parametrize(
-    "fail, expected",
-    [
-        (lambda d: d.set_exception(ValueError("late failure")), ValueError),
-        (lambda d: d.cancel(), CancelledError),
-    ],
-)
-def test_a_failed_or_cancelled_deferred_fails_the_future(fail, expected):
+def test_a_failed_deferred_fails_the_future():
     pool = AffinityThreadPool(max_workers=1)
     deferred: Deferred[int] = Deferred()
     future = pool.submit(lambda: deferred, affinity_key=0)
-    fail(deferred)
-    with pytest.raises(expected):
+    deferred.set_exception(ValueError("late failure"))
+    with pytest.raises(ValueError, match="late failure"):
         future.result(timeout=5)
     pool.shutdown()
 

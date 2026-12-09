@@ -200,7 +200,7 @@ def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, flush) -> No
     harness.state.flush = flush
     harness.handed_off.append(_step())
     response = harness.retrieve()
-    assert response.result(timeout=0) == (b"completion-handle", False)
+    assert response.result() == (b"completion-handle", False)
     assert harness.order[-3:] == _COMPLETION
     assert harness.order.count("finish_read_by_owner") == 1
     assert harness.ended[-1]["num_tokens"] == 0
@@ -219,7 +219,7 @@ def test_a_retrieve_is_answered_when_its_last_context_reports(
     assert not response.done()
     assert not set(_COMPLETION) & set(harness.order)
     late[0](succeeded)
-    assert response.result(timeout=0) == (b"completion-handle", succeeded)
+    assert response.result() == (b"completion-handle", succeeded)
     assert harness.order[-3:] == _COMPLETION
     completed = list(harness.order)
     late[0](not succeeded)
@@ -233,7 +233,7 @@ def test_an_error_while_completing_a_retrieve_becomes_the_reply(harness) -> None
     harness.state.record_error = RuntimeError("record failed")
     response = harness.retrieve()
     with pytest.raises(RuntimeError, match="record failed"):
-        response.result(timeout=0)
+        response.result()
     assert harness.order.count("finish_read_by_owner") == 1
     assert harness.ended[-1]["num_tokens"] == 0
 
@@ -249,7 +249,7 @@ def test_closing_an_entry_fails_its_pending_retrieve_first(harness) -> None:
     response = harness.retrieve()
     assert not response.done()
     harness.entry.close()
-    assert response.result(timeout=0) == (b"completion-handle", False)
+    assert response.result() == (b"completion-handle", False)
     assert harness.order[-4:] == [*_COMPLETION, "close"]
     completed = list(harness.order)
     reporter = threading.Thread(target=late[0], args=(True,))
@@ -272,18 +272,7 @@ def test_a_late_report_that_cannot_release_the_locks_still_answers(harness) -> N
     harness.state.release = fail
     late[0](True)
     with pytest.raises(RuntimeError, match="release failed"):
-        response.result(timeout=0)
-
-
-def test_a_pending_reply_cannot_be_cancelled(harness) -> None:
-    """Its holder cannot stop the retrieve from being answered."""
-    late: list[Callable[[bool], None]] = []
-    harness.state.flush = late.append
-    harness.handed_off.append(_step())
-    response = harness.retrieve()
-    assert not response.cancel()
-    late[0](True)
-    assert response.result(timeout=0) == (b"completion-handle", True)
+        response.result()
 
 
 def test_a_reaped_entry_is_not_kept_alive_by_its_pending_retrieve(
@@ -309,7 +298,7 @@ def test_a_reaped_entry_is_not_kept_alive_by_its_pending_retrieve(
     response = harness.retrieve()
     entry = weakref.ref(registered[0])
     registered.pop().close()
-    assert response.result(timeout=0) == (b"completion-handle", False)
+    assert response.result() == (b"completion-handle", False)
     assert entry() is None
     late[0](True)
 
@@ -322,7 +311,7 @@ def test_a_retrieve_whose_entry_closed_before_its_device_work_is_refused(
     an end."""
     harness.state.resolving = harness.entry.close
     response = harness.retrieve()
-    assert response.result(timeout=0) == (b"", False)
+    assert response.result() == (b"", False)
     assert harness.order == ["close"]
 
 
@@ -353,7 +342,7 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     proceed.set()
     handler.join(5)
     closer.join(5)
-    assert replies[0].result(timeout=0) == (b"completion-handle", not late)
+    assert replies[0].result() == (b"completion-handle", not late)
     assert harness.order[-4:] == [*_COMPLETION, "close"]
     for report in reports:
         report(True)
@@ -384,5 +373,5 @@ def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> No
     proceed.set()
     reporter.join(5)
     closer.join(5)
-    assert response.result(timeout=0) == (b"completion-handle", True)
+    assert response.result() == (b"completion-handle", True)
     assert harness.order[-4:] == [*_COMPLETION, "close"]

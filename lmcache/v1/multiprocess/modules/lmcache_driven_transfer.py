@@ -197,6 +197,103 @@ def _fold_shard_replication_desc(
     )
 
 
+@dataclass(eq=False)
+class _RetrieveCompletion:
+    """Completes one retrieve and answers its request, once.
+
+    Attributes:
+        cache_context: Where the retrieve's work is queued; dropped once
+            finished, so a late caller does not keep it alive.
+        event_backend: Records and exports event.
+        event: The completion event, recorded behind the last kernel.
+        read_completion: Releases the retrieve's read locks; None if it
+            holds none or must keep them.
+        event_bus: Publishes end_event.
+        end_event: MP_RETRIEVE_END; finish adds num_tokens.
+        tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
+        started_at: time.perf_counter() when the retrieve started.
+        response: The reply: (event handle, succeeded).
+    """
+
+    cache_context: BaseCacheContext | None
+    event_backend: EventIPCBackend
+    event: object
+    read_completion: L1WriteCompletion | None
+    event_bus: EventBus
+    end_event: Event
+    tokens_if_succeeded: int
+    started_at: float
+    response: Deferred[tuple[bytes, bool]] = field(default_factory=Deferred, init=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+
+    def finish(self, succeeded: bool) -> None:
+        """Complete the retrieve: record the event behind the last kernel,
+        release the read locks, publish the end event and answer.
+
+        The only place a retrieve is completed. Any thread may call it;
+        only the first call has an effect, and a later one returns once the
+        first has queued its work. It does not raise: an error becomes the
+        reply, and the read locks are released even if the event cannot be
+        recorded.
+
+        Args:
+            succeeded: Whether the blocks will hold the cached bytes.
+        """
+        # The lock covers the work queued on the stream, so a second caller
+        # (close failing the retrieve) returns only once that work is queued.
+        # The reply is set after it, so the Deferred's callbacks run unlocked.
+        with self._lock:
+            cache_context, self.cache_context = self.cache_context, None
+            if cache_context is None:
+                return
+            failure: Exception | None = None
+            handle = b""
+            num_tokens = 0
+            try:
+                with (
+                    torch_dev.device(cache_context.device),
+                    torch_dev.stream(cache_context.stream),
+                ):
+                    try:
+                        self.event_backend.record_event(
+                            self.event, cache_context.stream
+                        )
+                        handle = self.event_backend.export_event(
+                            self.event, cache_context.device
+                        )
+                    except Exception as error:
+                        logger.exception("Cannot record the completion event")
+                        failure = error
+                    if self.read_completion is not None:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream,
+                            "finish_read_by_owner",
+                            self.read_completion,
+                        )
+                    if succeeded and failure is None:
+                        num_tokens = self.tokens_if_succeeded
+                    self.end_event.metadata["num_tokens"] = num_tokens
+                    self.event_bus.publish_on_stream(
+                        cache_context.cupy_stream, self.end_event
+                    )
+            except Exception as error:
+                # Unanswered, the client's later requests would wait.
+                logger.exception("Cannot complete the retrieve")
+                failure = error
+        if failure is not None:
+            self.response.set_exception(failure)
+            return
+        if succeeded:
+            logger.info(
+                "Retrieved %d tokens in %.3f seconds",
+                num_tokens,
+                time.perf_counter() - self.started_at,
+            )
+        self.response.set_result((handle, succeeded))
+
+
 @dataclass
 class ContextEntry:
     """Registered cache context metadata for a single worker instance.
@@ -237,7 +334,7 @@ class ContextEntry:
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
     _running_retrieves: int = field(default=0, init=False, repr=False)
-    _pending_retrieves: list["_RetrieveCompletion"] = field(
+    _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
     )
     _closed: bool = field(default=False, init=False, repr=False)
@@ -267,7 +364,7 @@ class ContextEntry:
                 self._running_retrieves -= 1
                 self._retrieves_changed.notify_all()
 
-    def add_pending_retrieve(self, completion: "_RetrieveCompletion") -> None:
+    def add_pending_retrieve(self, completion: _RetrieveCompletion) -> None:
         """Have close fail a retrieve that is still pending then. Call inside
         running_retrieve.
 
@@ -302,129 +399,6 @@ class ContextEntry:
         for completion in pending:
             completion.finish(False)
         self.cache_context.close()
-
-
-@dataclass(eq=False)
-class _RetrieveCompletion:
-    """Completes one retrieve and answers its request.
-
-    Attributes:
-        device: The cache context's device.
-        stream: The cache context's stream, which the kernels are queued on.
-        cupy_stream: The same stream, for host callbacks and events.
-        event_backend: Records and exports the completion event.
-        event_bus: Publishes MP_RETRIEVE_END.
-        event: The completion event.
-        read_completion: Releases the read locks of retained_keys.
-        retained_keys: Keys whose read locks the retrieve holds.
-        prefetched_keys: Keys transferred so far; the handler appends.
-        expected_num_keys: Keys a complete retrieve transfers.
-        full_num_tokens: Tokens a complete retrieve reports.
-        session_id: The request id.
-        end_event_metadata: Static MP_RETRIEVE_END metadata.
-        started_at: time.perf_counter() when the retrieve started.
-        total_bytes: Bytes transferred; set before the flush.
-        response: The reply: (event handle, succeeded); it cannot be
-            cancelled.
-    """
-
-    device: torch.device
-    stream: Any
-    cupy_stream: Any
-    event_backend: EventIPCBackend
-    event_bus: EventBus
-    event: object
-    read_completion: L1WriteCompletion
-    retained_keys: list[ObjectKey]
-    prefetched_keys: list[ObjectKey]
-    expected_num_keys: int
-    full_num_tokens: int
-    session_id: str
-    end_event_metadata: dict[str, Any]
-    started_at: float
-    total_bytes: int = 0
-    response: Deferred[tuple[bytes, bool]] = field(default_factory=Deferred, init=False)
-    _finished: bool = field(default=False, init=False, repr=False)
-    _lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False
-    )
-
-    def __post_init__(self) -> None:
-        # Running futures cannot be cancelled, so only finish completes it.
-        self.response.set_running_or_notify_cancel()
-
-    def finish(self, succeeded: bool) -> None:
-        """Complete the retrieve: record the event behind the last kernel,
-        release the read locks, publish the end event and answer.
-
-        The only place a retrieve is completed. Any thread may call it;
-        only the first call has an effect, and a later one returns once the
-        first has queued its work. It does not raise: an error becomes the
-        reply, and the read locks are released even if the event cannot be
-        recorded.
-
-        Args:
-            succeeded: Whether the blocks will hold the cached bytes.
-        """
-        # The lock covers the work queued on the stream, so a second caller
-        # (close failing the retrieve) returns only once that work is queued.
-        # The reply is set after it, so the Deferred's callbacks run unlocked.
-        with self._lock:
-            if self._finished:
-                return
-            self._finished = True
-            failure: Exception | None = None
-            handle = b""
-            num_tokens = 0
-            try:
-                with torch_dev.device(self.device), torch_dev.stream(self.stream):
-                    try:
-                        self.event_backend.record_event(self.event, self.stream)
-                        handle = self.event_backend.export_event(
-                            self.event, self.device
-                        )
-                    except Exception as error:
-                        logger.exception("Cannot record the completion event")
-                        failure = error
-                    if self.retained_keys:
-                        submit_callback_to_stream(
-                            self.cupy_stream,
-                            "finish_read_by_owner",
-                            self.read_completion,
-                        )
-                    complete = (
-                        failure is None
-                        and succeeded
-                        and len(self.prefetched_keys) == self.expected_num_keys
-                    )
-                    num_tokens = self.full_num_tokens if complete else 0
-                    self.event_bus.publish_on_stream(
-                        self.cupy_stream,
-                        Event(
-                            event_type=EventType.MP_RETRIEVE_END,
-                            session_id=self.session_id,
-                            metadata={
-                                **self.end_event_metadata,
-                                "retrieved_count": len(self.prefetched_keys),
-                                "total_bytes": self.total_bytes,
-                                "num_tokens": num_tokens,
-                            },
-                        ),
-                    )
-            except Exception as error:
-                # Unanswered, the client's later requests would wait.
-                logger.exception("Cannot complete the retrieve")
-                failure = error
-        if failure is not None:
-            self.response.set_exception(failure)
-            return
-        if succeeded:
-            logger.info(
-                "Retrieved %d tokens in %.3f seconds",
-                num_tokens,
-                time.perf_counter() - self.started_at,
-            )
-        self.response.set_result((handle, succeeded))
 
     @property
     def chunk_size(self) -> int:
@@ -1617,30 +1591,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             total_bytes = 0
             retrieve_succeeded = True
-            completion = _RetrieveCompletion(
-                device=cache_context.device,
-                stream=cache_context.stream,
-                cupy_stream=cache_context.cupy_stream,
-                event_backend=event_backend,
-                event_bus=self._ctx.event_bus,
-                event=event,
-                read_completion=read_completion,
-                retained_keys=retained_keys,
-                prefetched_keys=prefetched_keys,
-                expected_num_keys=expected_retained,
-                full_num_tokens=num_chunks * chunk_size
-                + (key.end % chunk_size if unfull_obj_keys else 0),
-                session_id=key.request_id,
-                end_event_metadata={
-                    "device": str(cache_context.device),
-                    "engine_id": instance_id,
-                    "model_name": model_name,
-                    "cache_salt": key.cache_salt,
-                    "transfer_key": transfer_key,
-                },
-                started_at=st,
-            )
-            entry.add_pending_retrieve(completion)
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1690,16 +1640,43 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             except UnconfirmedDMAError:
                 # The copy may still run: keep the read locks, and raise so
                 # the engine gets an error, not the completion event.
-                completion.retained_keys = []
+                retained_keys = []
                 retrieve_succeeded = False
                 raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
+                completion = _RetrieveCompletion(
+                    cache_context=cache_context,
+                    event_backend=event_backend,
+                    event=event,
+                    read_completion=read_completion if retained_keys else None,
+                    event_bus=self._ctx.event_bus,
+                    end_event=Event(
+                        event_type=EventType.MP_RETRIEVE_END,
+                        session_id=key.request_id,
+                        metadata={
+                            "retrieved_count": len(prefetched_keys),
+                            "device": str(cache_context.device),
+                            "engine_id": instance_id,
+                            "model_name": model_name,
+                            "cache_salt": key.cache_salt,
+                            "total_bytes": total_bytes,
+                            "transfer_key": transfer_key,
+                        },
+                    ),
+                    tokens_if_succeeded=(
+                        num_chunks * chunk_size
+                        + (key.end % chunk_size if unfull_obj_keys else 0)
+                        if len(prefetched_keys) == expected_retained
+                        else 0
+                    ),
+                    started_at=st,
+                )
+                entry.add_pending_retrieve(completion)
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
-                completion.total_bytes = total_bytes
                 try:
                     dma_contexts.flush(retrieve_succeeded, completion.finish)
                 except Exception:
