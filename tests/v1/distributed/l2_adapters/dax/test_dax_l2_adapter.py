@@ -720,7 +720,11 @@ def test_dax_config_parses_offset_gb(tmp_path: Path) -> None:
             ],
         }
     )
-    assert [d.offset_bytes for d in config.devices] == [0, 1 << 30]
+    ranges = config.get_device_ranges()
+    assert [(r.device_path, r.offset_bytes, r.size_bytes) for r in ranges] == [
+        ("/dev/dax0.0", 0, 1 << 30),
+        ("/dev/dax0.0", 1 << 30, 1 << 30),
+    ]
 
     legacy = DaxL2AdapterConfig.from_dict(
         {
@@ -730,7 +734,7 @@ def test_dax_config_parses_offset_gb(tmp_path: Path) -> None:
             "offset_gb": 2,
         }
     )
-    assert legacy.devices[0].offset_bytes == 2 << 30
+    assert legacy.get_device_ranges()[0].offset_bytes == 2 << 30
 
     for bad in (-1, True):
         with pytest.raises(ValueError, match="offset_gb"):
