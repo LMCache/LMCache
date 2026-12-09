@@ -216,7 +216,11 @@ Recurrent-state objects are stored as a versioned frame:
 [b"LMCRS\0" (6 B) | version (1 B) | encoding (1 B) | payload]
 ```
 
-The deserializer rejects any other header with `ValueError`, which the wrapper
+`encoding` is `0` (verbatim) or `1` (opt-in `mamba_int8`: verbatim conv +
+CPU per-row-128 symmetric INT8 FP32 SSM + one FP32 scale per row, ~3.64x
+smaller). The reader dispatches on the stored encoding, so toggling
+`mamba_int8` never misreads an entry. The deserializer rejects any other
+header with `ValueError`, which the wrapper
 reports as a load miss. This invalidates entries written before the frame
 existed (FP32 recurrent state cast to one FP8 byte per element) instead of
 restoring them as corrupted state; bump the version on any layout change.

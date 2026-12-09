@@ -86,6 +86,7 @@ class TurboQuantSerdeConfig:
     skip_first_layers: int = 2
     skip_last_layers: int = 2
     cuda_device: str = ""
+    mamba_int8: bool = False
 
     def __post_init__(self) -> None:
         if self.skip_first_layers < 0 or self.skip_last_layers < 0:
@@ -579,7 +580,7 @@ class TurboQuantSerializer(RecurrentStateAware, Serializer):
                 memory for TurboQuant staging.
         """
         if self._is_recurrent_state(key):
-            return serialize_recurrent_state(src, dst)
+            return serialize_recurrent_state(src, dst, mamba_int8=self._cfg.mamba_int8)
 
         src_tensor = src.tensor
         dst_tensor = dst.tensor
@@ -706,9 +707,12 @@ class TurboQuantSerializer(RecurrentStateAware, Serializer):
     def estimate_serialized_size_for_key(
         self, layout_desc: MemoryLayoutDesc, key: ObjectKey
     ) -> int:
-        """Return the framed raw size for recurrent state, else the TQ size."""
+        """Return the framed recurrent-state size (INT8 SSM when
+        ``mamba_int8`` applies) for recurrent state, else the TQ size."""
         if self._is_recurrent_state(key):
-            return recurrent_state_frame_nbytes(layout_desc)
+            return recurrent_state_frame_nbytes(
+                layout_desc, mamba_int8=self._cfg.mamba_int8
+            )
         return self.estimate_serialized_size(layout_desc)
 
 
@@ -929,6 +933,7 @@ def _create_turboquant_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         kwargs.get("skip_last_layers", 2)  # type: ignore[call-overload]
     )
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
+    mamba_int8 = bool(kwargs.get("mamba_int8", False))
 
     cfg = TurboQuantSerdeConfig(
         preset=preset,
@@ -936,6 +941,7 @@ def _create_turboquant_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         block_size=block_size,
         skip_first_layers=skip_first_layers,
         skip_last_layers=skip_last_layers,
+        mamba_int8=mamba_int8,
     )
 
     return AsyncSerdeProcessor(

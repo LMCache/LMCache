@@ -37,10 +37,19 @@ class Fp8QuantizationSerializer(RecurrentStateAware, Serializer):
         fp8_dtype: torch fp8 dtype to use. Defaults to float8_e4m3fn
             (4-bit exponent, 3-bit mantissa, finite-only — good range
             for inference activations).
+        mamba_int8: If True, compress multi-tensor ``[conv, ssm_fp32]``
+            recurrent states using CPU per-row-128 symmetric INT8 on the FP32
+            SSM tensor while preserving conv state verbatim. Defaults to False
+            (lossless verbatim passthrough).
     """
 
-    def __init__(self, fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+    def __init__(
+        self,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        mamba_int8: bool = False,
+    ):
         self._fp8_dtype = fp8_dtype
+        self._mamba_int8 = mamba_int8
 
     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
         """Cast src tensor to fp8 and copy bytes into dst buffer.
@@ -49,7 +58,7 @@ class Fp8QuantizationSerializer(RecurrentStateAware, Serializer):
         group is declared recurrent.
         """
         if self._is_recurrent_state(key):
-            return serialize_recurrent_state(src, dst)
+            return serialize_recurrent_state(src, dst, mamba_int8=self._mamba_int8)
 
         src_tensor = src.tensor
         dst_tensor = dst.tensor
@@ -90,9 +99,12 @@ class Fp8QuantizationSerializer(RecurrentStateAware, Serializer):
     def estimate_serialized_size_for_key(
         self, layout_desc: MemoryLayoutDesc, key: ObjectKey
     ) -> int:
-        """Return the framed raw size for recurrent state, else the fp8 size."""
+        """Return the framed recurrent-state size (INT8 SSM when
+        ``mamba_int8`` applies) for recurrent state, else the fp8 size."""
         if self._is_recurrent_state(key):
-            return recurrent_state_frame_nbytes(layout_desc)
+            return recurrent_state_frame_nbytes(
+                layout_desc, mamba_int8=self._mamba_int8
+            )
         return self.estimate_serialized_size(layout_desc)
 
 
@@ -141,8 +153,9 @@ def _create_fp8_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         raise ValueError(f"Unknown torch dtype: {dtype_name!r}")
 
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
+    mamba_int8 = bool(kwargs.get("mamba_int8", False))
     return AsyncSerdeProcessor(
-        Fp8QuantizationSerializer(fp8_dtype),
+        Fp8QuantizationSerializer(fp8_dtype, mamba_int8=mamba_int8),
         Fp8QuantizationDeserializer(fp8_dtype),
         max_workers=max_workers,
     )
