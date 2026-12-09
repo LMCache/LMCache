@@ -160,6 +160,12 @@ explicit ``true``/``false`` always wins.
    event import).  Set ``spec.isolatedIPC: false`` on existing CRs **before**
    upgrading to keep the old wiring.
 
+.. warning::
+   **Upgrade note.** The operator starts engines with ``--transport grpc``
+   and writes a ``grpc://`` host into the connection ConfigMap.  Restart
+   vLLM pods after upgrading the operator so they pick up the updated
+   configuration.  See :doc:`request_transport`.
+
 Connecting vLLM
 ---------------
 
@@ -527,13 +533,13 @@ Server
      - Description
    * - ``server.port``
      - ``5555``
-     - ZMQ listening port (1024--65535).
+     - Request listening port (1024--65535).
    * - ``server.chunkSize``
      - ``256``
      - Token chunk size.
    * - ``server.maxWorkers``
      - ``1``
-     - Worker threads for ZMQ requests.
+     - Worker threads for requests.
    * - ``server.hashAlgorithm``
      - ``blake3``
      - ``builtin``, ``sha256_cbor``, or ``blake3``.
@@ -896,7 +902,7 @@ The connection ConfigMap contains:
       "kv_connector": "LMCacheMPConnector",
       "kv_role": "kv_both",
       "kv_connector_extra_config": {
-        "lmcache.mp.host": "tcp://my-cache.default.svc.cluster.local",
+        "lmcache.mp.host": "grpc://my-cache.default.svc.cluster.local",
         "lmcache.mp.port": "5555"
       }
     }

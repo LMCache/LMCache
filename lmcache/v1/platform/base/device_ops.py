@@ -11,17 +11,22 @@ kernels via :meth:`DeviceOps.bind_native`.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, ClassVar
 
-if TYPE_CHECKING:
-    # Third Party
-    import torch
+# Third Party
+import torch
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.platform import ops_types, torch_ops
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
+from lmcache.v1.common import ops_types
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
+from lmcache.v1.platform import torch_ops
 import lmcache.lmcache_native as lmcache_native
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.platform.torch_ops.ipc import IPCMapping
 
 logger = init_logger(__name__)
 
@@ -34,8 +39,8 @@ class DeviceOps:
     safe generic implementation fail in the base class. Accelerator subclasses
     either:
 
-    - Override individual methods (e.g. MUSA overrides
-      :meth:`multi_layer_block_kv_transfer`).
+    - Override individual methods, such as
+      :meth:`multi_layer_block_kv_transfer`.
     - Call :meth:`bind_native` in :meth:`ensure_native` to bulk-rebind
       all ops the compiled extension exports.
 
@@ -88,7 +93,7 @@ class DeviceOps:
         Guarded by ``_native_bound`` so it runs at most once per instance.
         """
 
-    def bind_native(self, module: object) -> None:
+    def bind_native(self, module: object, *, skip: Collection[str] = ()) -> None:
         """Rebind ops and types from a compiled native module.
 
         Walks the native module's public symbols.  For each callable or
@@ -99,7 +104,7 @@ class DeviceOps:
         bound_ops = 0
         bound_types = 0
         for name in dir(module):
-            if name.startswith("_"):
+            if name.startswith("_") or name in skip:
                 continue
             native_sym = getattr(module, name, None)
             if native_sym is None:
@@ -159,6 +164,10 @@ class DeviceOps:
 
     def free_shm_pinned_ptr(self, ptr, size=0, shm_name=""):
         return torch_ops.free_shm_pinned_ptr(ptr, size, shm_name)
+
+    def pinned_registration_span(self, size: int) -> int:
+        """Length of the ranges a pinned pool of ``size`` bytes is registered in."""
+        return torch_ops.pinned_registration_span(size)
 
     # ── Ops: KV transfer ─────────────────────────────────────────────
 
@@ -222,14 +231,6 @@ class DeviceOps:
     def single_layer_kv_transfer(self, *args, **kwargs):
         return torch_ops.single_layer_kv_transfer(*args, **kwargs)
 
-    # ── Ops: KV reshape ──────────────────────────────────────────────
-
-    def load_and_reshape_flash(self, *args, **kwargs):
-        return torch_ops.load_and_reshape_flash(*args, **kwargs)
-
-    def reshape_and_cache_back_flash(self, *args, **kwargs):
-        return torch_ops.reshape_and_cache_back_flash(*args, **kwargs)
-
     # ── Ops: codec ───────────────────────────────────────────────────
 
     def calculate_cdf(self, input_tensor, num_bins):
@@ -274,3 +275,24 @@ class DeviceOps:
 
     def rotary_embedding_k_fused_strided(self, *args, **kwargs):
         return torch_ops.rotary_embedding_k_fused_strided(*args, **kwargs)
+
+    # ── Ops: IPC mappings ────────────────────────────────────────────
+
+    def preopen_ipc_mapping(
+        self, device_index: int, handle: bytes
+    ) -> IPCMapping | None:
+        """Optionally open a temporary mapping for PyTorch storage import.
+
+        Args:
+            device_index: Receiver-local device ordinal.
+            handle: Opaque byte handle for the backend's allocation.
+
+        Returns:
+            A mapping the caller closes after storage reconstruction, or
+            ``None`` to let PyTorch open the mapping during reconstruction.
+            The default returns ``None``.
+
+        Raises:
+            RuntimeError: If a backend's implementation cannot open the mapping.
+        """
+        return None

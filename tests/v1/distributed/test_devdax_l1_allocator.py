@@ -53,19 +53,22 @@ from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
+from lmcache.v1.distributed.l2_adapters.mooncake_store_l2_adapter import (
+    MooncakeStoreL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
 from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.multiprocess.config import add_mp_server_args
+from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
-from lmcache.v1.multiprocess.config import add_mp_server_args
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
-import lmcache.utils as lmcache_utils
+import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
 
@@ -843,23 +846,19 @@ def _wrapped_in_fault_inject(inner: L2AdapterConfigBase) -> FaultInjectL2Adapter
     )
 
 
-def _type_name_nixl_unless_wrapper(config: object) -> str:
-    return (
-        "fault_inject"
-        if isinstance(config, FaultInjectL2AdapterConfig)
-        else "nixl_store"
-    )
-
-
+@pytest.mark.parametrize(
+    ("setup_config", "expected"),
+    [
+        ({"protocol": "rdma"}, "mooncake_store"),
+        ({"protocol": "tcp"}, None),
+        ({}, None),
+    ],
+)
 def test_single_region_predicate_sees_through_wrapper_configs(
-    monkeypatch: pytest.MonkeyPatch,
+    setup_config: dict[str, str], expected: str | None
 ) -> None:
-    monkeypatch.setattr(
-        "lmcache.v1.distributed.config.get_type_name_for_config",
-        _type_name_nixl_unless_wrapper,
-    )
-    wrapper = _wrapped_in_fault_inject(_mock_l2_config())
-    assert requires_single_l1_memory_region(wrapper) == "nixl_store"
+    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig(setup_config))
+    assert requires_single_l1_memory_region(wrapper) == expected
 
 
 def test_draining_arena_still_counts_as_a_region(
@@ -1300,6 +1299,9 @@ def test_remove_device_defers_unmap_while_external_views_alive(tmp_path):
     assert statuses[1].active_allocations == 0
     # Ownership persists while an external view prevents unmapping.
     assert manager.owns_range(extra, 0, 4096)
+    assert extra in Path("/proc/self/maps").read_text()
+    assert manager.remove_device(extra).state == DevDaxArenaState.DRAINING
+    assert manager.get_arena_status(extra).state == DevDaxArenaState.DRAINING
 
     # Once the view is gone, the next free retries and reaps the arena.
     del lingering_view
@@ -1310,6 +1312,10 @@ def test_remove_device_defers_unmap_while_external_views_alive(tmp_path):
     assert [status.device_path for status in manager.get_arena_statuses()] == [primary]
     # Ownership ends after the arena is actually unmapped.
     assert not manager.owns_range(extra, 0, 4096)
+    assert extra not in Path("/proc/self/maps").read_text()
+    with pytest.raises(L1ReconfigureError) as missing:
+        manager.remove_device(extra)
+    assert missing.value.status_code == 404
     manager.close()
 
 

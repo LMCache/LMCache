@@ -490,7 +490,12 @@ sizes)`. The base class handles all byte accounting.
   persistent storage) has no recorded size and was never added to the
   totals, so it is reported with size `0`. Dropping it instead would hide
   the delete from listeners and from the coordinator's cache-event stream,
-  which keeps counting the tenant's bytes.
+  which keeps counting the tenant's bytes. A key the backend reports as
+  already absent (e.g. deleted by another instance sharing the storage)
+  counts as deleted too; a key whose delete failed does not. Otherwise the
+  absent key's bytes stay in the totals, and both the local eviction LRU and
+  the coordinator, which drops a key only on its delete event, keep
+  selecting it.
 
 | Adapter | `max_capacity_bytes` source | `supports_global_eviction` |
 |---------|-----------------------------|---------------------|
@@ -850,6 +855,6 @@ The feature PR. Depends on PR1a + PR1b + PR2 + PR3 + PR4.
 | `lmcache/v1/distributed/storage_controllers/eviction_controller.py` | `QuotaManager`; per-user branch using `is_user_level` + `bytes_by_cache_salt` |
 | `lmcache/v1/distributed/storage_manager.py` | Create `QuotaManager`; wire to controller + HTTP |
 | `lmcache/v1/multiprocess/http_server.py` | Quota CRUD endpoints |
-| `tests/v1/distributed/test_isolated_lru_eviction_policy.py` (new) | Unit tests |
+| `tests/v1/distributed/eviction_policy/test_isolated_lru_eviction_policy.py` (new) | Unit tests |
 | `tests/v1/distributed/test_quota_manager.py` (new) | Unit tests |
 | `tests/v1/distributed/test_per_user_l2_eviction.py` (new) | Integration tests |
