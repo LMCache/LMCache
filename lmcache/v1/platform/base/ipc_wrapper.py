@@ -2,18 +2,16 @@
 """Base class for device IPC wrappers.
 
 :class:`DeviceIPCWrapper` is the abstract base for KV-cache IPC wrapper
-implementations.  Every concrete wrapper (e.g. :class:`~.cpu.shm.CpuShmTensorWrapper`,
-:class:`~.cuda.ipc_wrapper.CudaIPCWrapper`) subclasses it so they share
-the single msgspec ext code (1). A data-only descriptor selects the
-concrete implementation from a local allowlist.
+implementations. Every concrete wrapper subclasses it so they share the
+single msgspec ext code (1). A data-only descriptor selects the concrete
+implementation among the wrappers that registered device specs declare.
 """
 
 # Future
 from __future__ import annotations
 
 # Standard
-from typing import Any, Tuple, cast
-import importlib
+from typing import Any, Callable, ClassVar, Tuple, Union
 import threading
 
 # Third Party
@@ -22,12 +20,52 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.platform.base.ipc_wire import (
-    DTYPES,
-    WRAPPER_TYPES,
-    TensorMetadata,
-    WireIPCData,
-)
+from lmcache.v1.platform.base.ipc_wire import DTYPES, TensorMetadata
+
+# Importer-side hook resolving an export id to a POSIX fd that the exporter
+# delivered out of band (fds cannot ride the wire descriptor; see
+# DeviceIPCWrapper.fd_payload). Installed by the MP server's fd channel
+# (lmcache.v1.platform.fd_channel) or by tests; unset means fd delivery is
+# not configured in this process.
+_FD_RESOLVER: Callable[[bytes], int] | None = None
+
+
+def set_fd_resolver(resolver: Callable[[bytes], int] | None) -> None:
+    """Install the process-wide export-id -> fd resolver.
+
+    Wrappers whose handle is a process-local fd call it from ``to_tensor``
+    on the importing side. Ownership of the returned fd transfers to the
+    caller.
+
+    Args:
+        resolver: Callable mapping an export id to an open fd, or ``None``
+            to uninstall.
+    """
+    global _FD_RESOLVER
+    _FD_RESOLVER = resolver
+
+
+def resolve_fd(export_id: bytes) -> int:
+    """Resolve an export id to a POSIX fd via the installed resolver.
+
+    Args:
+        export_id: The exporting wrapper's export id.
+
+    Returns:
+        An open fd owned by the caller.
+
+    Raises:
+        RuntimeError: If no resolver is installed, or the resolver has no fd
+            for ``export_id``.
+    """
+    if _FD_RESOLVER is None:
+        raise RuntimeError(
+            "No fd resolver installed in this process: the wrapper's POSIX "
+            "fd must be delivered out of band (SCM_RIGHTS, e.g. over the MP "
+            "server's fd channel) and registered via set_fd_resolver() "
+            "before to_tensor()."
+        )
+    return _FD_RESOLVER(export_id)
 
 
 class DeviceIPCWrapper:
@@ -53,12 +91,14 @@ class DeviceIPCWrapper:
     dispatch by ``tensor.device.type`` without any if/elif chain.
     """
 
+    # The descriptor type this wrapper writes and reads; its tag must be
+    # unique among registered wrappers.
+    wire_type: ClassVar[type[msgspec.Struct]]
+
     # Interface fields populated by each concrete subclass's
     # ``__init__``.  Declared here so the base-class ``__eq__`` (and
     # type-checkers) can see them; ``handle`` is intentionally typed as
-    # ``Any`` because each backend stores a different opaque payload
-    # (``tuple`` for CUDA shared-storage IPC, ``None`` for the SHM /
-    # raw-CUDA paths that override ``to_tensor``).
+    # ``Any`` because each backend stores a different opaque payload.
     handle: Any
     dtype: torch.dtype
     shape: Tuple[int, ...]
@@ -93,7 +133,42 @@ class DeviceIPCWrapper:
 
     @classmethod
     def _get_device_index_from_uuid(cls, device_uuid: str) -> int:
-        """Get the physical device ordinal from its UUID."""
+        """Get the physical device ordinal from its UUID.
+
+        Args:
+            device_uuid: the UUID of the device to resolve, as carried in an
+                inter-process device handle received from a peer process.
+
+        Returns:
+            The physical device ordinal for ``device_uuid`` on this host.
+
+        Raises:
+            RuntimeError: if this process has no accelerator devices available
+                (e.g. a device-incapable process that received an IPC handle
+                from an accelerator worker); the message points at the two
+                supported topologies -- giving the receiving process visibility
+                of the same devices, or using ``engine_driven`` transfer so the
+                sending client does the device-side copy. Also raised if a
+                device is available but ``device_uuid`` is not among the
+                discovered devices.
+        """
+        # A device-incapable process (e.g. one started without accelerator
+        # visibility) can never resolve a peer's device IPC handle. Fail with
+        # actionable guidance instead of the generic "not found" below, which
+        # misleads operators into checking device visibility when the real fix
+        # may be the transfer mode. This layer is engine-agnostic, so the
+        # message names neither a specific engine, process role, nor config
+        # keys. See #4186.
+        if not torch_dev.is_available():
+            raise RuntimeError(
+                "This process cannot access the accelerator device "
+                f"referenced by this IPC handle (device {device_uuid}); "
+                "no accelerator devices are available. Ensure the receiving "
+                "process can see the same accelerator devices, or configure "
+                "the MP deployment to use engine_driven transfer so the "
+                "sending client performs the device-side copy."
+            )
+
         cls._discover_devices()
 
         with DeviceIPCWrapper._device_mapping_lock:
@@ -116,6 +191,20 @@ class DeviceIPCWrapper:
         """
         raise NotImplementedError
 
+    def fd_payload(self) -> tuple[bytes, int] | None:
+        """Return the fd this wrapper's handle needs delivered out of band.
+
+        Returns:
+            ``(export_id, fd)`` on the exporting side of a wrapper whose
+            handle is a process-local POSIX fd.
+
+            ``None`` (the default) when the handle rides the wire descriptor.
+
+        Note:
+            The fd stays owned by the wrapper until :meth:`close`.
+        """
+        return None
+
     def close(self) -> None:
         """Release process-local resources held for reconstruction.
 
@@ -127,9 +216,8 @@ class DeviceIPCWrapper:
     def __eq__(self, other: object) -> bool:
         # ``isinstance`` first so type-checkers can narrow ``other`` to
         # ``DeviceIPCWrapper`` before we touch its attributes; the
-        # exact-type check that follows then enforces that, e.g., a
-        # ``CudaIPCWrapper`` is never considered equal to a
-        # ``RawCudaIPCWrapper`` even though they share a base class.
+        # exact-type check that follows then keeps two different wrapper
+        # subclasses from comparing equal even though they share a base.
         if not isinstance(other, DeviceIPCWrapper):
             return False
         if type(self) is not type(other):
@@ -161,12 +249,12 @@ class DeviceIPCWrapper:
         self.storage_offset = metadata.storage_offset
         self.device_uuid = metadata.device_uuid
 
-    def to_wire(self) -> WireIPCData:
-        """Return an explicit descriptor for a supported IPC implementation."""
+    def to_wire(self) -> msgspec.Struct:
+        """Return this wrapper's descriptor, an instance of :attr:`wire_type`."""
         raise NotImplementedError
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "DeviceIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "DeviceIPCWrapper":
         """Restore a wrapper from its validated descriptor without opening it."""
         raise NotImplementedError
 
@@ -181,14 +269,14 @@ class DeviceIPCWrapper:
             Versioned descriptor bytes for both MP transports.
 
         Raises:
-            ValueError: If the wrapper is not an explicitly supported type.
+            ValueError: If no registered device spec declares the wrapper
+                for its descriptor type.
         """
+        # First Party
+        from lmcache.v1.platform._device_detect import get_ipc_wrapper_types
+
         data = obj.to_wire()
-        module, name = WRAPPER_TYPES[type(data)]
-        if (type(obj).__module__, type(obj).__name__) != (
-            f"lmcache.v1.platform.devices.{module}",
-            name,
-        ):
+        if get_ipc_wrapper_types().get(type(data)) is not type(obj):
             raise ValueError("Unsupported IPC wrapper type")
         return msgspec.msgpack.encode(data)
 
@@ -205,13 +293,13 @@ class DeviceIPCWrapper:
         Raises:
             msgspec.DecodeError: If the descriptor is malformed or unsupported.
         """
-        descriptor = msgspec.msgpack.decode(data, type=WireIPCData)
-        module, name = WRAPPER_TYPES[type(descriptor)]
-        # Module and class names come exclusively from the local allowlist.
-        wrapper_cls = cast(
-            type[DeviceIPCWrapper],
-            getattr(
-                importlib.import_module(f"lmcache.v1.platform.devices.{module}"), name
-            ),
-        )
-        return wrapper_cls.from_wire(descriptor)
+        # First Party
+        from lmcache.v1.platform._device_detect import get_ipc_wrapper_types
+
+        # Only wire types that registered device specs declare can decode.
+        wrappers = get_ipc_wrapper_types()
+        descriptor = msgspec.msgpack.decode(data, type=Union[tuple(wrappers)])
+        return wrappers[type(descriptor)].from_wire(descriptor)
+
+
+KVCache = list[DeviceIPCWrapper]

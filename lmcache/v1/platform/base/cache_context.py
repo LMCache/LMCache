@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Abstract base class for platform cache contexts.
 
-Defines the common interface shared by :class:`GPUCacheContext` and
-:class:`CPUCacheContext`.  Concrete subclasses provide
-device-specific implementations of stream / buffer / copy primitives
-while the base class owns layout-agnostic helpers (shape calculation,
-status reporting, block-ID staging).
+Defines the common interface every device cache context implements.
+Concrete subclasses provide device-specific implementations of stream /
+buffer / copy primitives while the base class owns layout-agnostic helpers
+(shape calculation, status reporting, block-ID staging).
 """
 
 # Future
@@ -21,7 +20,7 @@ import threading
 import torch
 
 # First Party
-from lmcache.v1.gpu_connector.utils import (
+from lmcache.v1.common.utils import (
     get_attention_backend,
     get_concrete_engine_kv_shape_from_shape_desc,
     get_engine_kv_shape_description,
@@ -33,23 +32,28 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     # First Party
-    from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
-    from lmcache.v1.memory_management import MemoryObj
-    from lmcache.v1.platform.ops_types import PageBufferShapeDesc
+    from lmcache.v1.common.buffer_registration import BufferRegistration
+    from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+    from lmcache.v1.common.memory_management import MemoryObj
+    from lmcache.v1.common.ops_types import PageBufferShapeDesc
+    from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 
 class BaseCacheContext(ABC):
-    """Abstract base for GPU and CPU cache contexts.
+    """Abstract base for device cache contexts.
 
     Subclasses call :meth:`__init__` after computing the common
     layout parameters and before setting up device-specific state.
-    All keyword arguments are required so the contract is explicit.
+    Layout keyword arguments are required. ``object_group_transfer`` is the
+    optional default copy callback, supplied at construction by server callers.
+    Contexts that only use layout helpers or override ``transfer_object_group``
+    do not need it.
 
     Concrete subclasses MUST set :attr:`device_type` to the
-    ``torch.device.type`` string they handle (``"cuda"``, ``"cpu"``,
-    ...). The platform-agnostic :func:`create_cache_context` factory
-    uses this attribute (via the platform registry) to pick the right
-    subclass without any ``isinstance`` / ``if-elif`` chain.
+    ``torch.device.type`` string they handle. The platform-agnostic
+    :func:`create_cache_context` factory uses this attribute (via the
+    platform registry) to pick the right subclass without any
+    ``isinstance`` / ``if-elif`` chain.
     """
 
     #: ``torch.device.type`` string the subclass handles. Concrete
@@ -65,6 +69,7 @@ class BaseCacheContext(ABC):
         kv_layer_groups_manager: KVLayerGroupsManager,
         block_ids_buffer: torch.Tensor,
         lmcache_tokens_per_chunk: int,
+        object_group_transfer: ObjectGroupTransfer | None = None,
     ) -> None:
         self.kv_caches_ = kv_caches
         self.device_ = device
@@ -72,6 +77,7 @@ class BaseCacheContext(ABC):
         self.kv_layer_groups_manager_ = kv_layer_groups_manager
         self.block_ids_buffer_ = block_ids_buffer
         self.lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
+        self._object_group_transfer = object_group_transfer
         # Imported worker events, held until the stream wait queued on each
         # has been consumed (see hold_imported_event / release_imported_event).
         self._held_imports: dict[int, object] = {}
@@ -155,6 +161,19 @@ class BaseCacheContext(ABC):
         ...
 
     @abstractmethod
+    def get_temp_staging_buffer(self, num_bytes: int) -> torch.Tensor | None:
+        """Return the start of the transfer staging buffer as one flat region.
+
+        Args:
+            num_bytes: Bytes the region must hold.
+
+        Returns:
+            A flat uint8 view of the buffer's first ``num_bytes`` bytes, or
+            None when the staging buffer is smaller than ``num_bytes``.
+        """
+        ...
+
+    @abstractmethod
     def get_kernel_group_shape_dtype(
         self,
         num_tokens: int,
@@ -171,6 +190,15 @@ class BaseCacheContext(ABC):
     # ------------------------------------------------------------------
     # Concrete -- shared implementations
     # ------------------------------------------------------------------
+
+    def register_staging_buffer(  # noqa: B027 -- optional device capability
+        self, registration: BufferRegistration
+    ) -> None:
+        """Register staging storage before transfers; no-op by default.
+
+        Overrides retain successful registrations until close drains the stream.
+        """
+        return None
 
     @property
     def device(self) -> torch.device:
@@ -380,19 +408,19 @@ class BaseCacheContext(ABC):
         """Enqueue the copy of one object group between the KV cache and
         *memory_objs*, in either direction.
 
-        The copy is defined by the staging buffers, shape descriptors and
-        KV formats this context owns, so it lives here: a subclass that
-        changes the staging layout overrides this method together with it,
-        and the two cannot disagree. The default is
-        :func:`~lmcache.v1.multiprocess.object_group_transfer.transfer_kv_per_object_group`;
-        see it for the argument semantics.
-        """
-        # First Party
-        from lmcache.v1.multiprocess.object_group_transfer import (
-            transfer_kv_per_object_group,
-        )
+        A subclass that changes the staging layout can override this method.
+        The default calls the ``object_group_transfer`` constructor callback;
+        see :class:`~lmcache.v1.platform.base.object_group_transfer.ObjectGroupTransfer`
+        for argument semantics, completion ownership and copy errors.
 
-        transfer_kv_per_object_group(
+        Raises:
+            RuntimeError: If no default transfer callback was supplied.
+        """
+        if self._object_group_transfer is None:
+            raise RuntimeError(
+                "No object-group transfer callback supplied to cache context"
+            )
+        self._object_group_transfer(
             self,
             block_ids_gpu,
             memory_objs,

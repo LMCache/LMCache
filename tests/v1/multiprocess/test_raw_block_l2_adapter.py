@@ -175,7 +175,7 @@ class _FakeFdpCore:
     def snapshot_indexed_keys(self) -> list[str]:
         return []
 
-    def register_fixed_buffer_range(self, ptr: int, size: int) -> None:
+    def register_io_buffer_range(self, ptr: int, size: int) -> None:
         self.fixed_buffer_range_calls.append((ptr, size))
         if self.fixed_buffer_registration_error is not None:
             raise self.fixed_buffer_registration_error
@@ -395,7 +395,6 @@ def test_raw_block_meta_checkpoint_placement_id_reaches_core_config() -> None:
     assert config.to_core_config().meta_checkpoint_placement_id == 7
 
 
-@pytest.mark.no_shared_allocator
 @pytest.mark.parametrize("operation", ["store", "lookup", "load"])
 def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
     operation: str,
@@ -454,7 +453,6 @@ def test_raw_block_l2_adapter_completes_failed_tasks_without_dispatch(
         adapter.close()
 
 
-@pytest.mark.no_shared_allocator
 def test_raw_block_l2_adapter_failed_store_bypasses_busy_pool() -> None:
     """New failures complete without retiring a store that is still running."""
     fake_core = _FakeFdpCore()
