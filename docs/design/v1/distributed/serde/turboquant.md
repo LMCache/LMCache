@@ -146,6 +146,13 @@ where:
 `estimate_serialized_size()` computes the number of bytes required for this
 compressed layout from `MemoryLayoutDesc`.
 
+Unused token slots in the last compressed block are zero-filled. For example,
+17 tokens with `block_size=16` occupy two blocks; the last 15 slots are zero.
+This makes the stored bytes independent of prior buffer contents without
+changing the record size or quantized values. Complete blocks need no padding
+write. The decoder ignores unused slots, including those in older records
+that contain arbitrary padding bytes.
+
 ## Compression Path
 
 `TurboQuantSerializer` launches Triton store kernels to compress each layer.

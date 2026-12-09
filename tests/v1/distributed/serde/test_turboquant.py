@@ -36,6 +36,7 @@ from lmcache.v1.distributed.serde import (
     get_registered_serde_types,
 )
 from lmcache.v1.distributed.serde.turboquant import (
+    TurboQuantDeserializer,
     TurboQuantSerdeConfig,
     TurboQuantSerializer,
 )
@@ -524,6 +525,79 @@ def test_turboquant_storage_manager_roundtrip(
 class _FakeMemoryObj:
     def __init__(self, tensor: torch.Tensor):
         self.tensor = tensor
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch_dev.is_available(),
+    reason="Requires a GPU for TurboQuant kernels",
+)
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "turboquant_k8v4",
+        "turboquant_4bit_nc",
+        "turboquant_k3v4_nc",
+        "turboquant_3bit_nc",
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [16, 17])
+@pytest.mark.parametrize("buffer_device", ["cpu", "gpu"])
+def test_turboquant_serialized_padding(
+    preset: str, num_tokens: int, buffer_device: str
+) -> None:
+    device = "cpu" if buffer_device == "cpu" else f"{torch_device_type}:0"
+    cfg = TurboQuantSerdeConfig(
+        preset=preset,
+        head_dim=128,
+        block_size=16,
+        skip_first_layers=1,
+        skip_last_layers=1,
+    )
+    shape = torch.Size([2, 4, num_tokens, 256])
+    original = torch.linspace(-1, 1, shape.numel(), device=device).reshape(shape)
+    original = original.to(torch.float16)
+    serializer = TurboQuantSerializer(cfg)
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[original.dtype])
+    n_bytes = serializer.estimate_serialized_size(layout)
+    key = _make_turboquant_object_key(0)
+    outputs = []
+    for fill in (0xAA, 0x55):
+        compressed = torch.full((n_bytes + 16,), fill, dtype=torch.uint8, device=device)
+        written = serializer.serialize(
+            cast(MemoryObj, _FakeMemoryObj(original)),
+            cast(MemoryObj, _FakeMemoryObj(compressed)),
+            key,
+        )
+        assert written == n_bytes
+        assert torch.all(compressed[n_bytes:] == fill)
+        outputs.append(compressed[:n_bytes].cpu())
+
+    assert torch.equal(outputs[0], outputs[1])
+    raw_first = original[:, :1].contiguous().view(torch.uint8).flatten().cpu()
+    raw_last = original[:, -1:].contiguous().view(torch.uint8).flatten().cpu()
+    assert torch.equal(outputs[0][: raw_first.numel()], raw_first)
+    assert torch.equal(outputs[0][-raw_last.numel() :], raw_last)
+    compressed_layers = outputs[0][raw_first.numel() : -raw_last.numel()]
+    slots = compressed_layers.reshape(2, -1, 2, cfg.slot_size_aligned)
+    assert torch.count_nonzero(slots[:, num_tokens:]) == 0
+
+    legacy = outputs[0].clone()
+    legacy_slots = legacy[raw_first.numel() : -raw_last.numel()].reshape_as(slots)
+    legacy_slots[:, num_tokens:].fill_(0x55)
+    deserializer = TurboQuantDeserializer(cfg)
+    recovered = []
+    for record in (outputs[0], legacy):
+        restored = torch.empty_like(original)
+        deserializer.deserialize(
+            cast(MemoryObj, _FakeMemoryObj(record.to(device))),
+            cast(MemoryObj, _FakeMemoryObj(restored)),
+            key,
+        )
+        recovered.append(restored)
+    assert torch.equal(recovered[0], recovered[1])
+    assert torch.equal(recovered[0][:, :1], original[:, :1])
+    assert torch.equal(recovered[0][:, -1:], original[:, -1:])
 
 
 @pytest.mark.skipif(
