@@ -65,6 +65,7 @@ jobs:
                         - '.github/workflows/pre_commit.yml'
                         - '.github/workflows/publish.yml'
                         - '.github/workflows/build_main_artifacts.yml'
+                        - '.github/workflows/build_cpu_artifacts.yml'
                         - '.github/workflows/build_cli_artifacts.yml'
                         - '.github/workflows/build_client_artifacts.yml'
                         - '.github/scripts/build_client_wheel.sh'
@@ -99,6 +100,14 @@ jobs:
         if: needs.changes.outputs.lmcache == 'true'
         name: Build main
         uses: ./.github/workflows/build_main_artifacts.yml
+
+    build-cpu:
+        needs: changes
+        if: needs.changes.outputs.lmcache == 'true'
+        name: Build CPU
+        uses: ./.github/workflows/build_cpu_artifacts.yml
+        with:
+            macos_only: true
 
     build-cli:
         needs: changes
@@ -214,6 +223,7 @@ jobs:
         # doesn't trigger a publish that fails on the missing artifact.
         if: |
             needs.build-main.result == 'success' &&
+            needs.build-cpu.result == 'success' &&
             needs.test.result == 'success' &&
             needs.code-quality.result == 'success' &&
             needs.changes.outputs.lmcache == 'true' &&
@@ -224,7 +234,7 @@ jobs:
             # see https://docs.pypi.org/trusted-publishers/
             id-token: write
         runs-on: ubuntu-24.04
-        needs: [changes, build-main, test, code-quality]
+        needs: [changes, build-main, build-cpu, test, code-quality]
 
         steps:
             - name: Harden Runner
@@ -243,6 +253,12 @@ jobs:
               uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
               with:
                   name: release-artifacts-arm64
+                  path: dist
+
+            - name: Fetch Apple Silicon CPU release artifact
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: release-cpu-artifacts-macos-arm64
                   path: dist
 
             - name: Upload to Test PyPI
@@ -332,6 +348,7 @@ jobs:
         name: Publish release to pypi.org
         if: |
             needs.build-main.result == 'success' &&
+            needs.build-cpu.result == 'success' &&
             needs.publish-nixl-pypi.result == 'success' &&
             needs.test.result == 'success' &&
             needs.code-quality.result == 'success' &&
@@ -344,7 +361,7 @@ jobs:
             contents: write
 
         runs-on: ubuntu-24.04
-        needs: [changes, build-main, test, code-quality, publish-nixl-pypi]
+        needs: [changes, build-main, build-cpu, test, code-quality, publish-nixl-pypi]
 
         steps:
             - name: Harden Runner
@@ -363,6 +380,12 @@ jobs:
               uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
               with:
                   name: release-artifacts-arm64
+                  path: dist
+
+            - name: Fetch Apple Silicon CPU release artifact
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: release-cpu-artifacts-macos-arm64
                   path: dist
 
             - name: Upload release artifacts to GitHub release

@@ -14,6 +14,7 @@ from __future__ import annotations
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -31,6 +32,10 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.engine_dtype import (
+    KV_DTYPE_TAG_NAME,
+    kv_dtype_tag_code,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -62,6 +67,29 @@ class _ImmediateFuture:
 
     def retain_reference(self, value: object) -> None:
         del value
+
+
+#: Identity tags are capped at 256 characters; a longer list is digested.
+_MAX_DTYPE_TAG_LEN = 256
+_DTYPE_TAG_DIGEST_PREFIX = "sha256:"
+
+
+def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
+    """Return the per-group dtype signature for the identity tag.
+
+    Groups are separated by ``;`` and tensors by ``,`` in registration order.
+    A signature over ``_MAX_DTYPE_TAG_LEN`` becomes its SHA-256 digest.
+    """
+    group_codes: list[list[str]] = [
+        [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
+        for group in groups
+    ]
+    readable = ";".join(",".join(codes) for codes in group_codes)
+    if len(readable) <= _MAX_DTYPE_TAG_LEN:
+        return readable
+    payload = json.dumps(group_codes, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{_DTYPE_TAG_DIGEST_PREFIX}{digest}"
 
 
 class UnifiedLMCacheMPConnector:
@@ -282,6 +310,8 @@ class UnifiedLMCacheMPConnector:
         self.device = kv_tensors[0].device
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._kv_caches = {f"kv_{i}": tensor for i, tensor in enumerate(kv_tensors)}
+        # One entry per registered group: groups can disagree on dtype.
+        self._kv_dtype_tag = _groups_kv_dtype_tag(wire_groups)
         self._kv_groups = tuple(wire_groups)
         (
             self._engine_group_info_specs,
@@ -521,16 +551,37 @@ class UnifiedLMCacheMPConnector:
             dist.all_reduce(tensor, op=op, group=self.pp_group)
 
     def register_kv_cache(self) -> None:
-        """Register SGLang KV tensors, then start heartbeat before cache I/O.
+        """Register SGLang KV tensors on every rank before starting heartbeats.
 
-        SGLang constructs this connector after model warmup and final KV sizing.
-        Failed registration propagates without starting the heartbeat.
+        Initial registration synchronizes over the scheduler's TP and PP groups.
+        The process groups' timeouts bound the wait for a missing rank.
+
+        Raises:
+            RuntimeError: A rank failed to register, synchronization failed, or
+                this connector was already registered or closed.
         """
         if self._registered:
             raise RuntimeError("LMCache KV tensors are already registered")
-        if not self._register_transfer_context():
-            raise RuntimeError("LMCache connector closed during KV registration")
-        self._registered = True
+
+        registration_error: Exception | None = None
+        try:
+            if not self._register_transfer_context():
+                raise RuntimeError("LMCache connector closed during KV registration")
+            self._registered = True
+        except Exception as exc:
+            registration_error = exc
+
+        try:
+            # An IPC import on a peer can hold the LMCache server's GIL long
+            # enough to starve heartbeats during startup.
+            if not self._sync_success(registration_error is None):
+                if registration_error is not None:
+                    raise registration_error
+                raise RuntimeError("LMCache KV registration failed on another rank")
+        except Exception:
+            self.close()
+            raise
+
         self._ensure_heartbeat_started()
 
     def _register_transfer_context(self) -> bool:
@@ -668,6 +719,12 @@ class UnifiedLMCacheMPConnector:
             request_configs = {
                 **(request_configs or {}),
                 "lmcache.tag.revision": self._model_revision,
+            }
+        dtype_tag = getattr(self, "_kv_dtype_tag", "")
+        if dtype_tag:
+            request_configs = {
+                **(request_configs or {}),
+                KV_DTYPE_TAG_NAME: dtype_tag,
             }
         return IPCCacheServerKey.from_token_ids(
             model_name=self.model_name,

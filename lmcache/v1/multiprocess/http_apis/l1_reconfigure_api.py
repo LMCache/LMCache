@@ -14,10 +14,6 @@ from pydantic import BaseModel, ConfigDict
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.error import L1ReconfigureError
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaStatus,
-    DevDaxRemoveMode,
-)
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     OFFSET_ERROR,
     SIZE_ERROR,
@@ -27,6 +23,10 @@ from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     reconfigure_error_response,
     resolve_offset_bytes,
     resolve_size_bytes,
+)
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaStatus,
+    DevDaxRemoveMode,
 )
 
 logger = init_logger(__name__)

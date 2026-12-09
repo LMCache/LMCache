@@ -16,7 +16,6 @@ import uuid
 
 # Third Party
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
@@ -143,7 +142,7 @@ class AtomMPSchedulerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -151,7 +150,8 @@ class AtomMPSchedulerAdapter:
         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
         client_chunk_hashes: bool = False,
     ) -> None:
-        client = RequestClientFactory.create(server_url, context=context)
+        # ``context`` is unused; ATOM still passes a ZMQ context.
+        client = RequestClientFactory.create(server_url)
         self._model_name = model_name
         self._parallel = parallel_config
         self._mq_timeout = mq_timeout
@@ -169,7 +169,7 @@ class AtomMPSchedulerAdapter:
                 client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM scheduler MQ client after init failure",
+                    "Failed to close ATOM scheduler request client after init failure",
                     exc_info=True,
                 )
             raise
@@ -303,7 +303,9 @@ class AtomMPSchedulerAdapter:
         try:
             self._client.close()
         except Exception:
-            logger.warning("Failed to close ATOM scheduler MQ client", exc_info=True)
+            logger.warning(
+                "Failed to close ATOM scheduler request client", exc_info=True
+            )
 
     def _create_key(
         self,
@@ -366,7 +368,7 @@ class AtomMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -376,7 +378,8 @@ class AtomMPWorkerAdapter:
         transfer_mode: str | None = None,
         client_chunk_hashes: bool = False,
     ) -> None:
-        client = RequestClientFactory.create(server_url, context=context)
+        # ``context`` is unused; ATOM still passes a ZMQ context.
+        client = RequestClientFactory.create(server_url)
         self._model_name = model_name
         self._block_size = block_size
         self._parallel = parallel_config
@@ -398,7 +401,7 @@ class AtomMPWorkerAdapter:
                 client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM worker MQ client after init failure",
+                    "Failed to close ATOM worker request client after init failure",
                     exc_info=True,
                 )
             raise
@@ -624,7 +627,7 @@ class AtomMPWorkerAdapter:
                 self._client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM worker MQ client during shutdown",
+                    "Failed to close ATOM worker request client during shutdown",
                     exc_info=True,
                 )
             finally:

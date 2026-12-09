@@ -27,7 +27,7 @@ not guarantee execution order. Raw token IDs omit cache salt and multimodal key
 transformations and do not imply stored KV. Consumers must use the existing
 cache-key path.
 
-The adapter submits through ZMQ or gRPC without waiting for a response. Reports
+The adapter submits over gRPC without waiting for a response. Reports
 can queue behind a slow receiver. The server publishes `metadata={"snapshot": snapshot}`
 to `EventType.MP_REQUEST_SNAPSHOT` subscribers via the
 [EventBus](../../v1/mp_observability/event-bus.md), without retaining a latest

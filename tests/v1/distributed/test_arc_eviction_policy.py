@@ -2,8 +2,10 @@
 """Unit tests for the MP Adaptive Replacement Cache policy."""
 
 # Standard
+from typing import cast
 import argparse
 import json
+import tracemalloc
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
@@ -80,6 +82,59 @@ class TestARCTracking:
             policy.get_eviction_actions(0.01)[0].destination
             == EvictionDestination.L2_CACHE
         )
+
+
+class TestARCVictimSelection:
+    def test_small_selection_has_bounded_temporary_memory(self) -> None:
+        """Selecting zero or one victim must not allocate a full-table snapshot."""
+        for ratio in (0.0, 1e-10):
+            policy = ARCEvictionPolicy()
+            policy.on_keys_created([_key(i) for i in range(16384)])
+
+            tracemalloc.start()
+            try:
+                actions = policy.get_eviction_actions(ratio)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            assert [key for action in actions for key in action.keys] == (
+                [_key(16383)] if ratio else []
+            )
+            # Room for the result, but not a 128 KiB tuple of every key.
+            assert peak_bytes < 32 * 1024
+
+    def test_selection_preserves_order_and_state(self) -> None:
+        """Victim order and policy state stay stable across repeated selections."""
+        for ratio in (-1.0, 0.0, 1e-10, 0.3, 1.0, 2.0):
+            for eligible_ids in (None, {0, 1, 2}, {0, 3, 6, 9}, set()):
+                policy = ARCEvictionPolicy()
+                keys = [_key(i) for i in range(10)]
+                policy.on_keys_created(keys)
+                policy.on_keys_touched([keys[9], keys[8]])
+                policy.on_keys_removed([keys[4]])
+
+                resident = policy.get_debug_state()
+                t1 = cast(list[ObjectKey], resident["t1"])
+                t2 = cast(list[ObjectKey], resident["t2"])
+                order = t1 + t2
+                eligible = (
+                    None if eligible_ids is None else {keys[i] for i in eligible_ids}
+                )
+                target = max(1, int(len(order) * min(ratio, 1.0))) if ratio > 0 else 0
+                expected = [
+                    key for key in order if eligible is None or key in eligible
+                ][:target]
+                accept = None if eligible is None else eligible.__contains__
+
+                first = policy.get_eviction_actions(ratio, key_eligible_filter=accept)
+                state = policy.get_debug_state()
+                second = policy.get_eviction_actions(ratio, key_eligible_filter=accept)
+
+                assert [key for action in first for key in action.keys] == expected
+                assert [key for action in second for key in action.keys] == expected
+                assert policy.get_debug_state() == state
+                assert policy.get_num_tracked_keys() == len(order)
 
 
 class TestARCGhostFeedback:
@@ -218,6 +273,83 @@ class TestARCMPListeners:
 
         assert action.keys == [key2]
         assert policy.get_debug_state()["b1"] == [key2]
+
+    def test_l1_listener_promotes_b1_ghost_hit_to_t2(self) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        key1, key2 = _key(1), _key(2)
+
+        listener.on_l1_keys_reserved_write([key1, key2])
+        listener.on_l1_keys_write_finished([key1, key2])
+        listener.on_l1_keys_accessed([key1])
+
+        action = policy.get_eviction_actions(0.5)[0]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+        assert action.keys == [key2]
+        assert policy.get_debug_state()["b1"] == [key2]
+
+        listener.on_l1_keys_reserved_write([key2])
+        listener.on_l1_keys_write_finished([key2])
+
+        state = policy.get_debug_state()
+        assert state["t1"] == []
+        assert state["t2"] == [key1, key2]
+        assert state["b1"] == []
+        assert state["target_t1_size"] == 1.0
+
+    def test_l1_listener_promotes_b2_ghost_hit_to_t2_and_protects_from_t1_eviction(
+        self,
+    ) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        key1, key2, key3 = _key(1), _key(2), _key(3)
+
+        listener.on_l1_keys_reserved_write([key1, key2])
+        listener.on_l1_keys_write_finished([key1, key2])
+        listener.on_l1_keys_accessed([key1])
+        listener.on_l1_keys_accessed([key2])
+
+        action = policy.get_eviction_actions(0.5)[0]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+        assert action.keys == [key1]
+        assert policy.get_debug_state()["b2"] == [key1]
+
+        listener.on_l1_keys_reserved_write([key3])
+        listener.on_l1_keys_write_finished([key3])
+
+        listener.on_l1_keys_reserved_write([key1])
+        listener.on_l1_keys_write_finished([key1])
+
+        state = policy.get_debug_state()
+        assert state["t1"] == [key3]
+        assert state["t2"] == [key2, key1]
+        assert state["b2"] == []
+
+        evict_action = policy.get_eviction_actions(1 / 3)[0]
+        assert evict_action.keys == [key3]
+        listener.on_l1_keys_deleted_by_manager(evict_action.keys)
+        assert policy.get_debug_state()["t2"] == [key2, key1]
+
+    def test_l1_finish_write_reserve_read_new_in_t1_ghost_in_t2(self) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        key1, key2, key3 = _key(1), _key(2), _key(3)
+
+        listener.on_l1_keys_reserved_write([key1, key2])
+        listener.on_l1_keys_write_finished([key1, key2])
+        listener.on_l1_keys_accessed([key1])
+
+        action = policy.get_eviction_actions(0.5)[0]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+        assert action.keys == [key2]
+
+        listener.on_l1_keys_reserved_write([key2, key3])
+        listener.on_l1_keys_finish_write_and_reserve_read([key2, key3])
+
+        state = policy.get_debug_state()
+        assert state["t1"] == [key3]
+        assert state["t2"] == [key1, key2]
+        assert state["b1"] == []
 
     def test_l2_listener_drives_arc_lifecycle(self) -> None:
         policy = ARCEvictionPolicy()

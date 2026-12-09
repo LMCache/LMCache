@@ -238,6 +238,8 @@ from pathlib import Path
 allowlist = (
     "tests/test_*.py",
     "tests/cli/**/test_*.py",
+    "tests/integration/**/test_*.py",
+    "tests/lmcache_native/test_*.py",
     "tests/v1/**/test_*.py",
 )
 excluded = {
@@ -286,13 +288,13 @@ run_pytest "${PYTEST_ARGS[@]}" \
     tests/v1/platform/devices/musa/test_musa_engine_driven_transfer.py::test_musa_data_context_retrieve_uses_device_agnostic_scatter \
     2>&1 | tee "${ARTIFACT_DIR}/pytest.log"
 
-ZMQ_PORT="${MUSA_CI_ZMQ_PORT:-6555}"
+REQUEST_PORT="${MUSA_CI_REQUEST_PORT:-6555}"
 HTTP_PORT="${MUSA_CI_HTTP_PORT:-7555}"
 
 log "Starting the LMCache multiprocess server smoke test"
 LMCACHE_DEVICE_BACKEND=musa lmcache server \
     --host 127.0.0.1 \
-    --port "${ZMQ_PORT}" \
+    --port "${REQUEST_PORT}" \
     --http-host 127.0.0.1 \
     --http-port "${HTTP_PORT}" \
     --l1-size-gb 0.25 \

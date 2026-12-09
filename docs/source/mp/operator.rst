@@ -161,12 +161,10 @@ explicit ``true``/``false`` always wins.
    upgrading to keep the old wiring.
 
 .. warning::
-   **Upgrade note.** The operator now starts engines with ``--transport grpc``
-   and writes a ``grpc://`` host into the connection ConfigMap.  vLLM pods
-   pick up that host when they start, so pods created before the upgrade keep
-   the old ``tcp://`` host and can no longer reach the restarted engine.
-   Restart the vLLM pods after upgrading the operator.  See
-   :ref:`mp-migrating-from-zmq`.
+   **Upgrade note.** The operator starts engines with ``--transport grpc``
+   and writes a ``grpc://`` host into the connection ConfigMap.  Restart
+   vLLM pods after upgrading the operator so they pick up the updated
+   configuration.  See :doc:`request_transport`.
 
 Connecting vLLM
 ---------------

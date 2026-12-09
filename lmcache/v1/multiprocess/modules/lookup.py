@@ -11,7 +11,7 @@ import time
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     ObjectKey,
@@ -77,6 +77,48 @@ def _key_chunk_hashes(
     if end is not None:
         num_complete = min(num_complete, end // hasher.chunk_size)
     return hashes[start // hasher.chunk_size : num_complete]
+
+
+def _key_unfull_chunk_hashes(
+    hasher: TokenHasher,
+    key: IPCCacheServerKey,
+    num_full_chunks: int,
+    boundaries: list[int],
+) -> list[bytes]:
+    """Hashes of the unfull chunks of ``key``'s own tokens ending at ``boundaries``.
+
+    Each unfull chunk is hashed like a full chunk, chaining from the rolling
+    hash of the ``num_full_chunks`` full chunks before it, which are hashed
+    once for all boundaries.
+
+    Args:
+        hasher: The server's token hasher.
+        key: Key carrying ``token_bytes`` up to every boundary.
+        num_full_chunks: Full chunks below every boundary.
+        boundaries: Token counts the unfull chunks reach, each inside chunk
+            ``num_full_chunks`` (above its start, below its end).
+
+    Returns:
+        One hash per boundary, in order.
+    """
+    stride = hasher.chunk_size * TOKEN_STRIDE
+    view = memoryview(key.token_bytes)
+    # Chain from the raw hash values: compute_packed_chunk_hashes returns
+    # them as bytes, which only the blake3 hasher can chain from.
+    prefix_hash = None
+    for offset in range(0, num_full_chunks * stride, stride):
+        prefix_hash = hasher.hash_packed_chunk(
+            view[offset : offset + stride], prefix_hash
+        )
+    unfull_start = num_full_chunks * stride
+    return [
+        TokenHasher.hash_to_bytes(
+            hasher.hash_packed_chunk(
+                view[unfull_start : boundary * TOKEN_STRIDE], prefix_hash
+            )
+        )
+        for boundary in boundaries
+    ]
 
 
 def _chunk_major_object_keys(
@@ -739,7 +781,9 @@ class LookupModule(DiscoverableModule):
         if key.has_unfull_chunk(chunk_size):
             unfull_obj_keys = self._all_object_keys(
                 key,
-                [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))],
+                _key_unfull_chunk_hashes(
+                    token_hasher, key, key.end // chunk_size, [key.end]
+                ),
                 chunk_size,
             )
             locked_keys = session.get_prefetch_owners()
@@ -944,7 +988,7 @@ class LookupModule(DiscoverableModule):
         session = self._ctx.session_manager.get_or_create(job.request_id)
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
             self._lock_unfull_chunk(
-                job.unfull_chunk_lookup_key, found_count, job.attn_desc, session
+                job.unfull_chunk_lookup_key, found_count, job.attn_desc
             )
             if job.unfull_chunk_lookup_key is not None
             else (0, 0, {})
@@ -1010,7 +1054,6 @@ class LookupModule(DiscoverableModule):
         key: IPCCacheServerKey,
         hit_chunks: int,
         attn_desc: AttnWindowDesc,
-        session: Session,
     ) -> tuple[int, int, dict[ObjectKey, int]]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
@@ -1022,10 +1065,9 @@ class LookupModule(DiscoverableModule):
         the hint only ``key.end``.
 
         Args:
-            key: The lookup key.
+            key: The lookup key; the unfull chunks are hashed from its tokens.
             hit_chunks: Full chunks the lookup hit.
             attn_desc: The registration's attention windows.
-            session: The request's session, for the unfull chunk's hash.
 
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
@@ -1074,10 +1116,20 @@ class LookupModule(DiscoverableModule):
                 key.model_name, key.world_size
             )
         )
-        for num_checked, boundary in enumerate(candidate_boundaries, start=1):
+        unfull_chunk_hashes = _key_unfull_chunk_hashes(
+            self._ctx.layout_desc_registry.get_token_hasher(
+                key.model_name, key.world_size
+            ),
+            key,
+            hit_chunks,
+            candidate_boundaries,
+        )
+        for num_checked, (boundary, unfull_chunk_hash) in enumerate(
+            zip(candidate_boundaries, unfull_chunk_hashes, strict=True), start=1
+        ):
             key_groups = ipc_key_to_grouped_object_keys(
                 key,
-                [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(boundary))],
+                [unfull_chunk_hash],
                 object_group_ids,
                 group_layout_descs,
                 attn_desc,
