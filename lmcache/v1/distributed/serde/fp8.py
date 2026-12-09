@@ -17,6 +17,13 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
+from lmcache.v1.distributed.serde.hybrid_utils import (
+    deserialize_raw_passthrough,
+    is_recurrent_state_layout,
+    memory_obj_is_recurrent_state,
+    raw_layout_nbytes,
+    serialize_raw_passthrough,
+)
 from lmcache.v1.memory_management import MemoryObj
 
 
@@ -34,6 +41,9 @@ class Fp8QuantizationSerializer(Serializer):
 
     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
         """Cast src tensor to fp8 and copy bytes into dst buffer (key unused)."""
+        if memory_obj_is_recurrent_state(src):
+            return serialize_raw_passthrough(src, dst)
+
         src_tensor = src.tensor
         dst_tensor = dst.tensor
         if src_tensor is None or dst_tensor is None:
@@ -56,12 +66,18 @@ class Fp8QuantizationSerializer(Serializer):
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         """Return buffer size for fp8 output: exactly 1 byte per element.
 
+        Recurrent-state objects (e.g., Mamba/GDN conv + FP32 SSM) pass through
+        verbatim at their uncompressed byte size so unscaled FP8 never
+        corrupts recurrent states.
+
         fp8 has a fixed 1:1 element-to-byte mapping, so the size is
         deterministic — no margin is needed. Inflating the estimate
         would inflate the bytes the wrapped L2 adapter persists (it
         stores the whole MemoryObj), eroding the storage savings fp8
         is meant to provide.
         """
+        if is_recurrent_state_layout(layout_desc.shapes, layout_desc.dtypes):
+            return raw_layout_nbytes(layout_desc)
         total_elements = 0
         for shape in layout_desc.shapes:
             n = 1
@@ -79,6 +95,10 @@ class Fp8QuantizationDeserializer(Deserializer):
 
     def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
         """Read fp8 bytes from src, cast to dst's dtype, copy into dst (key unused)."""
+        if memory_obj_is_recurrent_state(dst):
+            deserialize_raw_passthrough(src, dst)
+            return
+
         src_tensor = src.tensor
         dst_tensor = dst.tensor
         if src_tensor is None or dst_tensor is None:

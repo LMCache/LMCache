@@ -244,6 +244,98 @@ def test_estimate_serialized_size_rejects_bad_head_dim() -> None:
         serializer.estimate_serialized_size(layout)
 
 
+def test_estimate_serialized_size_sglang_separate_kv_matches_combined() -> None:
+    """SGLang NHD separate-K/V layout [1, 2*L, T, D] matches [2, L, T, D]."""
+    cfg = TurboQuantSerdeConfig(
+        preset="turboquant_k8v4",
+        head_dim=256,
+        block_size=16,
+        skip_first_layers=0,
+        skip_last_layers=0,
+    )
+    serializer = TurboQuantSerializer(cfg)
+
+    combined = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 10, 512, 512])],
+        dtypes=[torch.bfloat16],
+    )
+    separate = MemoryLayoutDesc(
+        shapes=[torch.Size([1, 20, 512, 512])],
+        dtypes=[torch.bfloat16],
+    )
+    assert serializer.estimate_serialized_size(
+        separate
+    ) == serializer.estimate_serialized_size(combined)
+
+
+def test_turboquant_recurrent_state_multi_tensor_passthrough() -> None:
+    """Multi-tensor Mamba/GDN recurrent state passes through TurboQuant verbatim."""
+    # First Party
+    from lmcache.v1.distributed.serde.turboquant import TurboQuantDeserializer
+
+    cfg = TurboQuantSerdeConfig(
+        preset="turboquant_k8v4",
+        head_dim=256,
+        block_size=16,
+        skip_first_layers=0,
+        skip_last_layers=0,
+    )
+    serializer = TurboQuantSerializer(cfg)
+    deserializer = TurboQuantDeserializer(cfg)
+
+    shapes = [torch.Size([1, 4, 1, 64]), torch.Size([1, 4, 1, 256])]
+    dtypes = [torch.bfloat16, torch.float32]
+    layout = MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+
+    conv = torch.randn(shapes[0], dtype=dtypes[0])
+    ssm = torch.randn(shapes[1], dtype=dtypes[1])
+    raw = torch.cat([conv.view(torch.uint8).flatten(), ssm.view(torch.uint8).flatten()])
+    expected_bytes = raw.numel()
+    assert serializer.estimate_serialized_size(layout) == expected_bytes
+
+    class _RecurrentObj:
+        def __init__(self, buf: torch.Tensor) -> None:
+            self.raw_data = buf
+
+        def get_shapes(self) -> list[torch.Size]:
+            return shapes
+
+        def get_dtypes(self) -> list[torch.dtype]:
+            return dtypes
+
+        def get_size(self) -> int:
+            return expected_bytes
+
+        @property
+        def tensor(self) -> torch.Tensor:
+            raise RuntimeError("multi-tensor view not supported")
+
+    class _BufObj:
+        def __init__(self, buf: torch.Tensor) -> None:
+            self.raw_data = buf
+            self.tensor = buf
+
+        def get_shapes(self) -> list[torch.Size]:
+            return [torch.Size([self.raw_data.numel()])]
+
+        def get_dtypes(self) -> list[torch.dtype]:
+            return [torch.uint8]
+
+        def get_size(self) -> int:
+            return self.raw_data.numel()
+
+    key = ObjectKey(chunk_hash=b"\x01" * 32, model_name="qwen36", kv_rank=0)
+    src = _RecurrentObj(raw.clone())
+    tmp = _BufObj(torch.zeros(expected_bytes, dtype=torch.uint8))
+    dst = _RecurrentObj(torch.zeros_like(raw))
+
+    assert serializer.serialize(cast(MemoryObj, src), cast(MemoryObj, tmp), key) == (
+        expected_bytes
+    )
+    deserializer.deserialize(cast(MemoryObj, tmp), cast(MemoryObj, dst), key)
+    assert torch.equal(dst.raw_data, raw)
+
+
 # =============================================================================
 # GPU E2E test: StorageManager + SerdeL2AdapterWrapper + MockL2Adapter
 # =============================================================================
