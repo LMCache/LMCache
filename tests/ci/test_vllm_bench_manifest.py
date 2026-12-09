@@ -24,29 +24,36 @@ WORKLOAD = (
     REPO_ROOT / ".buildkite/k3_tests/multiprocess/scripts/workloads/vllm/vllm-bench.sh"
 )
 STUB_FIXTURE = Path(__file__).parent / "fixtures/vllm_bench_stub.py"
+CURL_STUB_FIXTURE = Path(__file__).parent / "fixtures/vllm_bench_curl_stub.py"
 
 
 def _run_workload(tmp_path: Path, extra_env: dict[str, str] | None = None):
     """Run the workload against stub ``vllm``/``curl`` executables."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     stub_dir = tmp_path / "stubs"
     stub_dir.mkdir(parents=True)
 
     vllm_stub = stub_dir / "vllm"
     vllm_stub.write_text(
         "#!/usr/bin/env bash\n"
+        'if [ -n "$STUB_VLLM_EXIT_CODE" ]; then '
+        'exit "$STUB_VLLM_EXIT_CODE"; fi\n'
         f"shift 2\n"
         f'exec "{sys.executable}" "{STUB_FIXTURE}" "$@"\n',
         encoding="utf-8",
     )
     vllm_stub.chmod(0o755)
 
-    # Warmup requests have no server to talk to; the stub succeeds silently.
     curl_stub = stub_dir / "curl"
-    curl_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    curl_stub.write_text(
+        f'#!/usr/bin/env bash\nexec "{sys.executable}" "{CURL_STUB_FIXTURE}" "$@"\n',
+        encoding="utf-8",
+    )
     curl_stub.chmod(0o755)
 
     results_dir = tmp_path / "results"
     calls_log = tmp_path / "stub_calls.log"
+    retrieve_log = tmp_path / "lmcache.log"
 
     env = os.environ.copy()
     env.pop("RANDOM_SEED", None)
@@ -56,9 +63,11 @@ def _run_workload(tmp_path: Path, extra_env: dict[str, str] | None = None):
             "RESULTS_DIR": str(results_dir),
             "BUILD_ID": "stub",
             "LAUNCH_BASELINE": "true",
-            # The cache-hit replay talks to a live server; out of scope here.
+            # Individual tests opt into the fake replay; existing manifest
+            # tests keep this skip to avoid two unnecessary seconds each.
             "LMCACHE_MP_LAZY_OFFLOAD": "true",
             "STUB_CALLS_LOG": str(calls_log),
+            "LMCACHE_LOG_FILE": str(retrieve_log),
         }
     )
     if extra_env:
@@ -77,7 +86,11 @@ def _run_workload(tmp_path: Path, extra_env: dict[str, str] | None = None):
 
 def _read_manifest(path: Path) -> dict:
     assert path.is_file(), f"manifest missing: {path}"
-    return json.loads(path.read_text(encoding="utf-8"))
+
+    def reject_nonfinite(constant: str):
+        pytest.fail(f"non-standard JSON constant in manifest: {constant}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_nonfinite)
 
 
 def _read_calls(path: Path) -> list[dict[str, str]]:
@@ -198,6 +211,93 @@ def test_single_instance_mode_marks_baseline_comparison_disabled(tmp_path):
     assert manifest["results"]["baseline"] is None
     assert manifest["comparison"]["slowdown_percent"] is None
     assert manifest["comparison"]["comparison_error"] == "baseline_disabled"
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_output"),
+    [
+        (
+            "no_progression",
+            "Warm request should report more LMCache cached tokens",
+        ),
+        ("no_retrieve_log", "Expected LMCache log to record at least one retrieve"),
+        ("missing_stats", "missing kv_transfer_params.cached_token_stats"),
+    ],
+)
+def test_replay_failure_overwrites_stale_pass(tmp_path, failure_mode, expected_output):
+    """A replay failure must never leave a previous or current PASS behind."""
+    bench_dir = tmp_path / "results" / "vllm_bench"
+    bench_dir.mkdir(parents=True)
+    stale_manifest = bench_dir / "manifest.json"
+    stale_manifest.write_text('{"verdict": "PASS"}\n', encoding="utf-8")
+
+    env = {
+        "LMCACHE_MP_LAZY_OFFLOAD": "false",
+        "STUB_REPLAY_FAILURE_MODE": failure_mode,
+    }
+    if failure_mode == "no_progression":
+        env["STUB_WARM_LMCACHE_TOKENS"] = "0"
+
+    proc, manifest_path, _ = _run_workload(tmp_path, env)
+
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert expected_output in proc.stdout
+    manifest = _read_manifest(manifest_path)
+    assert manifest["verdict"] == "FAIL"
+    assert manifest["failure"]["stage"] == "cache_hit_replay"
+    assert manifest["failure"]["reason"] == "cache_hit_replay_failed"
+    assert manifest["results"]["baseline"]["total_token_throughput"] == 100.0
+    assert manifest["results"]["lmcache"]["total_token_throughput"] == 100.0
+
+
+def test_successful_replay_writes_pass_only_after_all_checks(tmp_path):
+    """The fake replay control confirms the failure injection is meaningful."""
+    proc, manifest_path, _ = _run_workload(
+        tmp_path, {"LMCACHE_MP_LAZY_OFFLOAD": "false"}
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    manifest = _read_manifest(manifest_path)
+    assert manifest["verdict"] == "PASS"
+    assert manifest["failure"] == {"stage": None, "reason": None}
+
+
+def test_early_benchmark_exit_writes_fail_and_discards_stale_results(tmp_path):
+    """set -e exits are finalized without stale numbers or a stale PASS."""
+    bench_dir = tmp_path / "results" / "vllm_bench"
+    bench_dir.mkdir(parents=True)
+    (bench_dir / "manifest.json").write_text('{"verdict": "PASS"}\n', encoding="utf-8")
+    (bench_dir / "baseline.json").write_text(
+        '{"total_token_throughput": 999}', encoding="utf-8"
+    )
+
+    proc, manifest_path, _ = _run_workload(tmp_path, {"STUB_VLLM_EXIT_CODE": "7"})
+
+    assert proc.returncode == 7
+    manifest = _read_manifest(manifest_path)
+    assert manifest["verdict"] == "FAIL"
+    assert manifest["failure"] == {
+        "stage": "benchmark",
+        "reason": "benchmark_command_failed",
+    }
+    assert manifest["results"]["baseline"] is None
+    assert manifest["results"]["lmcache"] is None
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("side", ["baseline", "lmcache"])
+def test_nonfinite_throughput_is_strict_json_and_explicit_error(tmp_path, side, value):
+    """Non-finite benchmark metrics become null plus a stable error code."""
+    proc, manifest_path, _ = _run_workload(
+        tmp_path, {f"STUB_{side.upper()}_THROUGHPUT": value}
+    )
+
+    assert proc.returncode != 0
+    manifest = _read_manifest(manifest_path)
+    assert manifest["verdict"] == "FAIL"
+    assert manifest["comparison"]["slowdown_percent"] is None
+    assert manifest["comparison"]["comparison_error"] == (f"invalid_{side}_throughput")
+    assert manifest["results"][side]["total_token_throughput"] is None
 
 
 def test_manifest_is_reachable_from_job_artifacts():
