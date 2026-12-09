@@ -51,8 +51,11 @@ belong, is in `tools/module_deps.yaml`.
 The `check-core-device-imports` pre-commit hook checks the server part for
 direct imports of `lmcache.v1.platform.devices` and the native operations
 modules listed in `core_device_native_modules` in `tools/module_deps.yaml`.
-A newly added device under `platform.devices` is covered automatically. Core
-uses the public platform interfaces and factories, including `device_ops` and
+New Python modules under `platform.devices` are discovered automatically. List
+build-generated device extensions by their full import name in
+`core_device_native_modules`, including extensions under `platform.devices`, so
+`from ... import ...` resolves to the extension in a clean checkout. Core uses
+the public platform interfaces and factories, including `device_ops` and
 `create_cache_context`.
 
 An assembly entry point that needs a concrete import must declare the exact
