@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``lmcache fsck`` — read-only integrity check for an FS L2 cache directory.
+
+Usage::
+
+    lmcache fsck /mnt/cache --json
+    lmcache fsck /mnt/cache --tmp-dir staging --workers 8
+"""
+
+# Standard
+from pathlib import Path
+import argparse
+import json
+import sys
+
+# First Party
+from lmcache.cli.commands.base import BaseCommand, positive_int
+from lmcache.v1.distributed.l2_adapters.fs_integrity import (
+    FsckReport,
+    scan_fs_directory,
+)
+
+EXIT_PROBLEMS = 1
+EXIT_USAGE = 2
+
+
+def render_report(report: FsckReport) -> str:
+    """Render a human-readable report.
+
+    Args:
+        report: The scan report.
+
+    Returns:
+        The report text, one line per finding.
+    """
+    lines = [f"Scanned {report.files_scanned} files under {report.root}"]
+    if report.clean:
+        lines.append("No problems found.")
+        return "\n".join(lines)
+    counts = ", ".join(
+        f"{count} {kind}" for kind, count in sorted(report.counts().items())
+    )
+    lines.append(f"Found {len(report.findings)} problems: {counts}")
+    lines.extend(
+        f"  [{item.kind}] {item.path}: {item.detail}" for item in report.findings
+    )
+    return "\n".join(lines)
+
+
+def report_payload(report: FsckReport) -> dict[str, object]:
+    """Return the JSON-safe form of a report.
+
+    Args:
+        report: The scan report.
+
+    Returns:
+        A JSON-serializable dictionary.
+    """
+    return {
+        "root": report.root,
+        "files_scanned": report.files_scanned,
+        "clean": report.clean,
+        "counts": report.counts(),
+        "findings": [
+            {"kind": item.kind, "path": item.path, "detail": item.detail}
+            for item in report.findings
+        ],
+    }
+
+
+class FsckCommand(BaseCommand):
+    """Check an FS L2 cache directory for integrity problems (read-only)."""
+
+    def name(self) -> str:
+        return "fsck"
+
+    def help(self) -> str:
+        return "Check an FS L2 cache directory for integrity problems (read-only)."
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "path",
+            metavar="PATH",
+            help="FS L2 base_path to scan.",
+        )
+        parser.add_argument(
+            "--tmp-dir",
+            default=None,
+            metavar="REL",
+            help=(
+                "Configured relative_tmp_dir; its files are reported as "
+                "staging leftovers."
+            ),
+        )
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            help="Print a machine-readable JSON report.",
+        )
+        parser.add_argument(
+            "--workers",
+            type=positive_int,
+            default=1,
+            metavar="N",
+            help="Number of scan workers (default: 1).",
+        )
+
+    def execute(self, args: argparse.Namespace) -> None:
+        try:
+            report = scan_fs_directory(
+                args.path, tmp_dir=args.tmp_dir, workers=args.workers
+            )
+        except (NotADirectoryError, ValueError) as exc:
+            print(f"fsck: {exc}", file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+
+        as_json = args.json or getattr(args, "format", None) == "json"
+        text = (
+            json.dumps(report_payload(report), indent=2)
+            if as_json
+            else render_report(report)
+        )
+        output = getattr(args, "output", None)
+        if output:
+            Path(output).write_text(text + "\n")
+        if not getattr(args, "quiet", False):
+            print(text)
+        if not report.clean:
+            sys.exit(EXIT_PROBLEMS)
