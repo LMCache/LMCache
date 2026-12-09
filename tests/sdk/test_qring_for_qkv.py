@@ -32,6 +32,15 @@ from lmcache.sdk.wrapper.ring_mapping import (
 from lmcache.sdk.wrapper.ring_transfer import RingSDKTransferWrapper, SDKObjectLayout
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
+from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
+from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc.messages import (
+    cache_key_from_proto,
+    device_ipc_to_proto,
+)
 from lmcache.v1.transport.qstore import QRingInfo
 
 CHUNK = 8
@@ -45,13 +54,14 @@ Q_WIDTH = 6
 _INSTANCE_IDS = itertools.count(1000)
 
 
-def _done(value: object) -> SimpleNamespace:
-    return SimpleNamespace(
-        result=lambda timeout=None: value,
-        to_device_future=lambda **_kw: SimpleNamespace(
-            result=lambda timeout=None: value
-        ),
-    )
+def _done(value: object) -> MessagingFuture:
+    future: MessagingFuture = MessagingFuture()
+    future.set_result(value)
+    return future
+
+
+def _moved(success: bool) -> common_pb.EventIpcHandleResult:
+    return common_pb.EventIpcHandleResult(event_ipc_handle=b"", success=success)
 
 
 @pytest.fixture(autouse=True)
@@ -91,6 +101,7 @@ class FakeServer:
         self.ring = [
             torch.zeros(NUM_RING_BLOCKS, *RING_BLOCK) for _ in range(RING_LAYERS)
         ]
+        self.wrappers = [CpuShmTensorWrapper.wrap(t) for t in self.ring]
         self.used: list[int] = []
         self.num_alloc = 1
         # Token prefix bytes through the chunk -> the chunk object's bytes
@@ -104,33 +115,45 @@ class FakeServer:
         return QRingInfo(
             instance_id=self.instance_id,
             worker_id=0,
-            q_caches=[
-                SimpleNamespace(to_tensor=lambda t=t: t)  # type: ignore[misc]
-                for t in self.ring
-            ],
+            q_caches=list(self.wrappers),
             used_blocks=list(self.used),
             num_alloc=self.num_alloc,
         )
 
-    def get_q_ring(self, model_name: str, world_size: int):
-        return _done([self.info()])
+    def get_q_ring(self, _request: qstore_pb.GetQRingRequest):
+        info = self.info()
+        ring = qstore_pb.QRingInfo(
+            instance_id=info.instance_id,
+            worker_id=info.worker_id,
+            q_caches=[device_ipc_to_proto(cache) for cache in info.q_caches],
+            used_blocks=info.used_blocks,
+            num_alloc=info.num_alloc,
+        )
+        return _done(qstore_pb.GetQRingResponse(result=[ring]))
 
-    def sdk_retrieve(self, key, instance_id, group_ids, piece_ids, _handle):
-        return _done(self._move(False, key, instance_id, group_ids, piece_ids))
+    def sdk_retrieve(self, request: qstore_pb.SDKRetrieveRequest):
+        moved = self._move(False, request)
+        return _done(qstore_pb.SDKRetrieveResponse(result=_moved(moved)))
 
-    def sdk_store(self, key, instance_id, group_ids, piece_ids, _handle):
-        return _done(self._move(True, key, instance_id, group_ids, piece_ids))
+    def sdk_store(self, request: qstore_pb.SDKStoreRequest):
+        moved = self._move(True, request)
+        return _done(qstore_pb.SDKStoreResponse(result=_moved(moved)))
 
-    def free_lookup_locks(self, key: IPCCacheServerKey, _world_size: int):
-        self.freed.append(key)
-        return _done(None)
+    def free_lookup_locks(self, request: lookup_pb.FreeLookupLocksRequest):
+        self.freed.append(cache_key_from_proto(request.key))
+        return _done(lookup_pb.FreeLookupLocksResponse())
 
     def _piece(self, piece_id: int) -> torch.Tensor:
         block, layer = divmod(piece_id, RING_LAYERS)
         return self.ring[layer][block].reshape(-1).view(torch.uint8)
 
-    def _move(self, store, key, instance_id, group_ids, piece_ids):
-        assert instance_id == self.instance_id
+    def _move(self, store, request):
+        key, group_ids, piece_ids = (
+            request.key,
+            request.object_group_ids,
+            request.piece_ids,
+        )
+        assert request.instance_id == self.instance_id
         assert not {p // RING_LAYERS for p in piece_ids} & set(self.used)
         self.calls.append((key.start, key.end))
         count = math.ceil(self.layout.num_bytes / PIECE_BYTES)
@@ -188,7 +211,9 @@ def _ranges(server: FakeServer) -> list[tuple[int, int]]:
 def test_no_registered_ring_raises():
     """connect() raises when vLLM registered no Q ring for the model."""
     server = FakeServer()
-    server.get_q_ring = lambda *_a: _done([])  # type: ignore[method-assign]
+    server.get_q_ring = lambda *_a: _done(  # type: ignore[method-assign]
+        qstore_pb.GetQRingResponse()
+    )
 
     with pytest.raises(RingStateError, match="no Q ring"):
         _mapping(server)

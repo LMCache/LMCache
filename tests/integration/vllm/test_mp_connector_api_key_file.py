@@ -20,6 +20,9 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPWorkerAdapter,
     ParallelStrategy,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 
 _KEY = "server-side-key\n"
 
@@ -41,7 +44,7 @@ class _RecordingFactory:
         client = MagicMock()
         # The adapters await a future from the server-size query, not a value.
         future = MagicMock()
-        future.result.return_value = 16
+        future.result.return_value = management_pb.GetChunkSizeResponse(chunk_size=16)
         client.get_chunk_size.return_value = future
         return client
 

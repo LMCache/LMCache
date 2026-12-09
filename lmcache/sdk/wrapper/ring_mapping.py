@@ -15,6 +15,7 @@ no ring blocks.
 from __future__ import annotations
 
 # Standard
+from typing import TYPE_CHECKING
 import dataclasses
 import threading
 import time
@@ -27,8 +28,15 @@ from lmcache import torch_dev
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto, device_ipc_from_proto
 from lmcache.v1.transport.qstore import QRingInfo
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -142,7 +150,7 @@ class RingMapping:
 
     def __init__(
         self,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         model_name: str,
         world_size: int,
         timeout: float,
@@ -154,7 +162,7 @@ class RingMapping:
         self._ring: MappedRing | None = None
 
     @property
-    def req_client(self) -> RequestClient:
+    def req_client(self) -> GrpcMultiprocessClient:
         """The client the ring is read and written through."""
         return self._req_client
 
@@ -210,9 +218,21 @@ class RingMapping:
         Raises:
             RingStateError: If no ring is registered for the model.
         """
-        rings = self._req_client.get_q_ring(self._model_name, self._world_size).result(
-            timeout=self._timeout
-        )
+        reply = self._req_client.get_q_ring(
+            qstore_pb.GetQRingRequest(
+                model_name=self._model_name, world_size=self._world_size
+            )
+        ).result(timeout=self._timeout)
+        rings = [
+            QRingInfo(
+                instance_id=ring.instance_id,
+                worker_id=ring.worker_id,
+                q_caches=[device_ipc_from_proto(cache) for cache in ring.q_caches],
+                used_blocks=list(ring.used_blocks),
+                num_alloc=ring.num_alloc,
+            )
+            for ring in reply.result
+        ]
         if not rings:
             raise RingStateError(
                 f"no Q ring is registered for {self._model_name!r}; start vLLM "
@@ -323,9 +343,11 @@ class RingMapping:
             key, token_bytes=key.token_bytes[: end * TOKEN_STRIDE], start=start, end=end
         ).no_worker_id_version()
         try:
-            self._req_client.free_lookup_locks(lock_key, key.world_size).result(
-                timeout=self._timeout
-            )
+            self._req_client.free_lookup_locks(
+                lookup_pb.FreeLookupLocksRequest(
+                    key=cache_key_to_proto(lock_key), tp_size=key.world_size
+                )
+            ).result(timeout=self._timeout)
         except TimeoutError:
             logger.warning(
                 "FREE_LOOKUP_LOCKS timed out for request_id=%s at [%d, %d)",

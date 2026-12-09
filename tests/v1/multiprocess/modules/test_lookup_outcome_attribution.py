@@ -26,6 +26,8 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 CHUNK_SIZE = 256
 
@@ -158,11 +160,11 @@ def _end_metadata(
     ctx.storage_manager.query_prefetch_status.return_value = _result(l1_rows, l2_rows)
 
     module = LookupModule(ctx)
-    module.lookup(
-        _lookup_key(world_size, start_chunks, prompt_tokens, engine_hit_tokens),
-        tp_size=1,
+    key = _lookup_key(world_size, start_chunks, prompt_tokens, engine_hit_tokens)
+    module.lookup(lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=1))
+    module.query_prefetch_status(
+        lookup_pb.QueryPrefetchStatusRequest(request_id="req-1")
     )
-    module.query_prefetch_status("req-1")
 
     for call in ctx.event_bus.publish.call_args_list:
         event = call.args[0]

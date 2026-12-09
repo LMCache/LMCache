@@ -57,9 +57,15 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import block_ids_to_proto, cache_key_to_proto
 from tests.v1.multiprocess.transport_test_utils import (
     REQUEST_TRANSPORTS,
     RequestTransport,
+    in_process_client,
     request_server_config,
     request_server_url,
 )
@@ -383,7 +389,7 @@ def _rope_registration_engine(engine_group_indices: list[int]):
         )
     )
     eng._transfer_module.get_and_touch_context_entry.return_value = entry
-    eng.cb_register_rope = BlendModule.cb_register_rope.__get__(eng)
+    eng._attach_rope = BlendModule._attach_rope.__get__(eng)
     return eng
 
 
@@ -403,7 +409,7 @@ def test_register_rope_dual_cache_round_trip():
     """Two caches + a full engine-group map register and land in rope state."""
     eng = _rope_registration_engine(engine_group_indices=[0, 1])
 
-    eng.cb_register_rope(
+    eng._attach_rope(
         instance_id=7,
         cos_sin_caches_ipc=[_unit_rope_cache_ipc(), _unit_rope_cache_ipc()],
         head_size=8,
@@ -425,16 +431,16 @@ def test_register_rope_rejects_invalid_group_to_cache():
     caches = [_unit_rope_cache_ipc(), _unit_rope_cache_ipc()]
 
     with pytest.raises(ValueError, match="outside"):
-        eng.cb_register_rope(1, caches, 8, True, group_to_cache=[0, 2])
+        eng._attach_rope(1, caches, 8, True, group_to_cache=[0, 2])
     with pytest.raises(ValueError, match="outside"):
-        eng.cb_register_rope(1, caches, 8, True, group_to_cache=[-2, 0])
+        eng._attach_rope(1, caches, 8, True, group_to_cache=[-2, 0])
     # Model has engine groups {0, 1} but the map only covers group 0.
     with pytest.raises(ValueError, match="engine groups up to index 1"):
-        eng.cb_register_rope(1, caches, 8, True, group_to_cache=[0])
+        eng._attach_rope(1, caches, 8, True, group_to_cache=[0])
     # A map referencing caches that were never sent is rejected even when the
     # cache list is empty (the NoPE form requires an empty map too).
     with pytest.raises(ValueError, match="outside"):
-        eng.cb_register_rope(1, [], 8, True, group_to_cache=[0, 0])
+        eng._attach_rope(1, [], 8, True, group_to_cache=[0, 0])
 
 
 def test_register_rope_accepts_ropeless_group_sentinel():
@@ -444,7 +450,7 @@ def test_register_rope_accepts_ropeless_group_sentinel():
     eng = _rope_registration_engine(engine_group_indices=[0, 1])
     caches = [_unit_rope_cache_ipc()]
 
-    eng.cb_register_rope(1, caches, 8, True, group_to_cache=[0, -1])
+    eng._attach_rope(1, caches, 8, True, group_to_cache=[0, -1])
 
     state = eng._cb_rope_state[1]
     assert state.cache_for_group(1) is None
@@ -458,7 +464,7 @@ def test_register_rope_accepts_nope_zero_caches():
     reports its re-RoPE skipped."""
     eng = _rope_registration_engine(engine_group_indices=[0, 1])
 
-    eng.cb_register_rope(1, [], 128, True, group_to_cache=[])
+    eng._attach_rope(1, [], 128, True, group_to_cache=[])
 
     state = eng._cb_rope_state[1]
     assert state.cos_sin_caches == []
@@ -474,7 +480,7 @@ def test_register_rope_requires_registered_instance():
     eng._transfer_module.get_and_touch_context_entry.return_value = None
 
     with pytest.raises(ValueError, match="no paged KV cache registered"):
-        eng.cb_register_rope(1, [_unit_rope_cache_ipc()], 8, True, group_to_cache=[])
+        eng._attach_rope(1, [_unit_rope_cache_ipc()], 8, True, group_to_cache=[])
 
 
 def test_union_of_local_and_fleet_matches_collapses_duplicates():
@@ -703,6 +709,15 @@ def _store_hook_key(num_chunks: int, chunk_size: int = 4):
     )
 
 
+def _store_request(key: IPCCacheServerKey) -> lmcache_driven_pb.StoreRequest:
+    return lmcache_driven_pb.StoreRequest(
+        key=cache_key_to_proto(key),
+        instance_id=1,
+        gpu_block_ids=block_ids_to_proto([[0]]),
+        event_ipc_handle=b"",
+    )
+
+
 def test_store_registers_fingerprints_only_for_committed_chunks():
     """A chunk the storage manager skipped (hole in the stored mask) gets no
     fingerprint: one registration job per contiguous stored run, offsets
@@ -713,9 +728,9 @@ def test_store_registers_fingerprints_only_for_committed_chunks():
     eng = _store_hook_engine([True, True, False, True])
     key = _store_hook_key(4)
 
-    result = eng.store(key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b"")
+    result = in_process_client(eng).store(_store_request(key)).result()
 
-    assert result == (b"evt", True)
+    assert (result.result.event_ipc_handle, result.result.success) == (b"evt", True)
     jobs = []
     while not eng._fingerprint_queue.empty():
         jobs.append(eng._fingerprint_queue.get_nowait())
@@ -735,9 +750,9 @@ def test_store_registers_nothing_when_no_chunk_committed():
     eng = _store_hook_engine([False, False, False])
     key = _store_hook_key(3)
 
-    result = eng.store(key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b"")
+    result = in_process_client(eng).store(_store_request(key)).result()
 
-    assert result == (b"evt", True)
+    assert (result.result.event_ipc_handle, result.result.success) == (b"evt", True)
     assert eng._fingerprint_queue.empty()
     assert eng._pending_fp_hashes == set()
 
@@ -816,13 +831,13 @@ def test_blend_store_overrides_transfer_handler(
 ) -> None:
     @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     def store(
-        self: object,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        gpu_block_ids: list[list[int]],
-        event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
-        return type(self).__name__.encode(), True
+        self: object, request: lmcache_driven_pb.StoreRequest
+    ) -> lmcache_driven_pb.StoreResponse:
+        return lmcache_driven_pb.StoreResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=type(self).__name__.encode(), success=True
+            )
+        )
 
     monkeypatch.setattr(BlendModule, "store", store)
     monkeypatch.setattr(LMCacheDrivenTransferModule, "store", store)
@@ -843,7 +858,8 @@ def test_blend_store_overrides_transfer_handler(
         server.start()
         client = RequestClientFactory.create(url)
         try:
-            assert client.store(key, 1, [[0]], b"").result(timeout=5) == (
+            reply = client.store(_store_request(key)).result(timeout=5)
+            assert (reply.result.event_ipc_handle, reply.result.success) == (
                 b"BlendModule",
                 True,
             )
@@ -869,7 +885,7 @@ def test_store_passes_cached_mask_to_transfer_when_enabled():
     eng = _skip_store_engine({1, 2})
     key = _store_hook_key(4)
 
-    eng.store(key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b"")
+    in_process_client(eng).store(_store_request(key)).result()
 
     call = eng._transfer_module.store_with_chunk_mask.call_args
     assert call.kwargs["skip_chunks"] == [False, True, True, False]
@@ -880,7 +896,7 @@ def test_store_omits_skip_mask_when_disabled_or_nothing_cached(enabled, chunks):
     eng = _skip_store_engine(chunks, enabled=enabled)
     key = _store_hook_key(4)
 
-    eng.store(key, instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b"")
+    in_process_client(eng).store(_store_request(key)).result()
 
     call = eng._transfer_module.store_with_chunk_mask.call_args
     assert "skip_chunks" not in call.kwargs
@@ -910,9 +926,7 @@ def test_store_fingerprints_on_the_groups_a_blend_reads():
     fingerprinting must not wait for that group, which a blend never reads."""
     eng = _engine_with_layout(("attention", "recurrent", "aux"))
 
-    eng.store(
-        _store_hook_key(2), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
-    )
+    in_process_client(eng).store(_store_request(_store_hook_key(2))).result()
 
     call = eng._transfer_module.store_with_chunk_mask.call_args
     assert call.kwargs["mask_object_groups"] == (0, 2)
@@ -922,17 +936,13 @@ def test_store_checks_every_group_without_a_blend_read_set():
     """Unregistered instance, or a layout with no attention group: the mask
     keeps checking every object group."""
     eng = _engine_with_layout(("recurrent", "aux"))
-    eng.store(
-        _store_hook_key(2), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
-    )
+    in_process_client(eng).store(_store_request(_store_hook_key(2))).result()
     assert "mask_object_groups" not in (
         eng._transfer_module.store_with_chunk_mask.call_args.kwargs
     )
 
     eng._transfer_module.get_and_touch_context_entry.return_value = None
-    eng.store(
-        _store_hook_key(2), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
-    )
+    in_process_client(eng).store(_store_request(_store_hook_key(2))).result()
     assert "mask_object_groups" not in (
         eng._transfer_module.store_with_chunk_mask.call_args.kwargs
     )
@@ -947,9 +957,7 @@ def test_store_mask_leaves_out_groups_shared_across_ranks():
         ("recurrent", "attention", "aux"), ShardReplicationDesc((1, 8, 1), (1, 1, 1))
     )
 
-    eng.store(
-        _store_hook_key(2), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
-    )
+    in_process_client(eng).store(_store_request(_store_hook_key(2))).result()
 
     call = eng._transfer_module.store_with_chunk_mask.call_args
     assert call.kwargs["mask_object_groups"] == (2,)
@@ -968,9 +976,7 @@ def test_store_skipped_chunk_stays_unregistered_with_only_shared_groups():
         extras={BlendModule.CACHED_CHUNKS_EXTRA: {1}}
     )
 
-    eng.store(
-        _store_hook_key(3), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
-    )
+    in_process_client(eng).store(_store_request(_store_hook_key(3))).result()
 
     call = eng._transfer_module.store_with_chunk_mask.call_args
     assert call.kwargs["mask_object_groups"] == ()

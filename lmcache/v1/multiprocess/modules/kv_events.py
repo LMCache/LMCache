@@ -38,6 +38,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
 
 _KIND_LOST = "lost"
 _TOKEN_BINDING_CACHE_SIZE = 65536
@@ -174,7 +177,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         self._kv_event_log: deque[KVEventRecord] = deque(maxlen=kv_event_log_size)
         self._kv_event_lock = threading.Condition()
         self._kv_event_streams: dict[
-            int, tuple[MessagingStream[KVEventBatch], float]
+            int, tuple[MessagingStream[kv_event_pb.KVEventBatch], float]
         ] = {}
         self._kv_event_incarnation = time.time_ns()
         self._kv_event_next_seq = 1
@@ -267,8 +270,8 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
 
     @request_handler()
     def subscribe_kv_events(
-        self, instance_id: int, model_name: str, cursor: int, max_events: int
-    ) -> MessagingStream[KVEventBatch]:
+        self, request: kv_event_pb.SubscribeKvEventsRequest
+    ) -> MessagingStream[kv_event_pb.KVEventBatch]:
         """Subscribe to CPU changes, replaying records after cursor.
 
         Sends an initial status batch, then waits for matching events or loss.
@@ -276,23 +279,45 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         expiring its liveness wakes its reader. Raises ValueError for invalid
         cursor/page size. Slow subscribers share the bounded replay log.
         """
+        instance_id = request.instance_id
+        cursor = request.cursor
+        max_events = request.max_events
         if cursor < 0 or not 0 < max_events <= 1024:
             raise ValueError("cursor must be >= 0 and max_events must be in [1, 1024]")
         first = True
 
-        def read(closed: threading.Event) -> KVEventBatch:
+        def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
             nonlocal cursor, first
             with self._kv_event_lock:
                 while not closed.is_set():
-                    batch = self.read_kv_events(model_name, cursor, max_events)
+                    batch = self.read_kv_events(request.model_name, cursor, max_events)
                     cursor = batch.next_cursor
                     if not first and not batch.enabled:
                         raise StopIteration
                     if first or batch.events or batch.lost or not batch.enabled:
                         first = False
-                        return batch
+                        break
                     self._kv_event_lock.wait()
-            raise StopIteration
+                else:
+                    raise StopIteration
+            return kv_event_pb.KVEventBatch(
+                enabled=batch.enabled,
+                incarnation=batch.incarnation,
+                next_cursor=batch.next_cursor,
+                lost=batch.lost,
+                events=[
+                    kv_event_pb.KVEventRecord(
+                        seq=item.seq,
+                        kind=item.kind,
+                        medium=item.medium,
+                        model_name=item.model_name,
+                        block_hashes=item.block_hashes,
+                        parent_block_hash=item.parent_block_hash,
+                        token_ids=item.token_ids,
+                    )
+                    for item in batch.events
+                ],
+            )
 
         def cancel() -> None:
             with self._kv_event_lock:

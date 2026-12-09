@@ -21,6 +21,7 @@ from lmcache.v1.common.periodic_thread import (
     create_periodic_thread,
 )
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
+from lmcache.v1.distributed import p2p_messages
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     MemoryLayoutDesc,
@@ -48,6 +49,7 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
 
 logger = init_logger(__name__)
 
@@ -311,23 +313,14 @@ class P2PController(DiscoverableModule):
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_lookup_and_lock(
-        self,
-        keys: list[ObjectKey],
-        group_layout_descs: dict[int, MemoryLayoutDesc],
-    ) -> int:
-        """Submit a lookup and lock.
-
-        Read-locks every L1-resident key (sparse; gaps allowed), not only
-        the contiguous prefix.
-
-        Args:
-            keys: the list of object keys to look up and lock.
-            group_layout_descs: memory layout of the objects, per object
-                group.
-
-        Returns:
-            A unique task id (int) for querying the lookup status later
-        """
+        self, request: p2p_pb.P2pLookupAndLockRequest
+    ) -> p2p_pb.P2pLookupAndLockResponse:
+        """Read-lock every matching local L1 object, even when there are gaps."""
+        keys = [p2p_messages.object_key_from_proto(item) for item in request.keys]
+        group_layout_descs = {
+            key: p2p_messages.memory_layout_desc_from_proto(item)
+            for key, item in request.group_layout_descs.items()
+        }
         # Scan at most once per lookup timeout; abandoned jobs live <= 2 timeouts.
         now = time.monotonic()
         if now - self._last_drop_time >= self._p2p_config.lookup_timeout:
@@ -374,31 +367,18 @@ class P2PController(DiscoverableModule):
             len(keys),
             handle.total_requested_keys,
         )
-        return task_id
+        return p2p_pb.P2pLookupAndLockResponse(task_id=task_id)
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_query_lookup_results(
-        self,
-        task_id: int,
-    ) -> list[TransferChannelAddress] | None:
-        """Query the results of the lookup request specified by the task ID.
+        self, request: p2p_pb.P2pQueryLookupResultsRequest
+    ) -> p2p_pb.P2pQueryLookupResultsResponse:
+        """Consume a completed lookup and return addresses in request order.
 
-        Returning a list of TransferChannelAddress objects indicates when the
-        lookup is completed. None indicates the lookup has not completed yet.
-
-        The returned list will always have the same length as the number of
-        keys submitted in the corresponding p2p_lookup_and_lock call. For
-        objects that is not found, the corresponding TransferChannelAddress
-        will have an invalid offset (negative value).
-
-        Args:
-            task_id: The unique task ID returned by p2p_lookup_and_lock.
-
-        Returns:
-            A list of TransferChannelAddress objects if the lookup is complete,
-            or None if the lookup is still in progress or the result has been
-            queried. (Exactly once request)
+        A missing address list means the task is pending or unavailable.
+        A negative offset marks a miss for that key.
         """
+        task_id = request.task_id
         with self._job_lock:
             job = self._jobs.get(task_id)
         if job is None:
@@ -406,52 +386,46 @@ class P2PController(DiscoverableModule):
                 "P2P lookup job %d not found (already consumed or invalid)",
                 task_id,
             )
-            return None
+            return p2p_pb.P2pQueryLookupResultsResponse()
 
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
             # Still in progress (only possible once L2 prefetch is enabled).
-            return None
+            return p2p_pb.P2pQueryLookupResultsResponse()
 
         addresses = self._build_addresses(job, result.hit_cells)
 
         with self._job_lock:
             self._jobs.pop(task_id, None)
-        return addresses
+        return p2p_pb.P2pQueryLookupResultsResponse(
+            addresses=p2p_pb.TransferChannelAddressList(
+                addresses=[
+                    p2p_messages.transfer_address_to_proto(item) for item in addresses
+                ]
+            )
+        )
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_unlock_objects(
-        self,
-        keys: list[ObjectKey],
-    ) -> None:
-        """Unlock the specified object keys.
-
-        Args:
-            keys: the list of object keys to unlock.
-        """
+        self, request: p2p_pb.P2pUnlockObjectsRequest
+    ) -> p2p_pb.P2pUnlockObjectsResponse:
+        """Unlock the specified object keys."""
+        keys = [p2p_messages.object_key_from_proto(item) for item in request.keys]
         if not keys:
-            return
+            return p2p_pb.P2pUnlockObjectsResponse()
         self._ctx.storage_manager.finish_read_prefetched(keys)
+        return p2p_pb.P2pUnlockObjectsResponse()
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_reserve_write(
-        self,
-        keys: list[ObjectKey],
-        layout_desc: MemoryLayoutDesc,
-    ) -> list[TransferChannelAddress]:
+        self, request: p2p_pb.P2pReserveWriteRequest
+    ) -> p2p_pb.P2pReserveWriteResponse:
         """Reserve a write buffer per key in the L1 that peers transfer into.
 
-        Args:
-            keys: Keys the requester wants to write.
-            layout_desc: Memory layout of each object.
-
-        Returns:
-            Exactly one address per key, in request order. A valid address
-            is a buffer of ``layout_desc``'s size reserved for that key. An
-            invalid address means nothing was reserved for it: the L1 is out
-            of memory, the key is already resident here, or another peer
-            write of the key is in progress.
+        A negative offset means no reservation was made for that key.
         """
+        keys = [p2p_messages.object_key_from_proto(item) for item in request.keys]
+        layout_desc = p2p_messages.memory_layout_desc_from_proto(request.layout_desc)
         results = self._p2p_write_l1().reserve_write(
             keys,
             is_temporary=[False] * len(keys),
@@ -477,33 +451,19 @@ class P2PController(DiscoverableModule):
                     metadata={"during": "p2p_store", "keys": oom_keys},
                 )
             )
-        return addresses
+        return p2p_pb.P2pReserveWriteResponse(
+            addresses=[
+                p2p_messages.transfer_address_to_proto(item) for item in addresses
+            ]
+        )
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_finish_write(
-        self,
-        keys: list[ObjectKey],
-        succeeded: list[bool],
-    ) -> list[bool]:
-        """Commit or discard reservations made by ``p2p_reserve_write``.
-
-        Args:
-            keys: Keys that got a valid address from ``p2p_reserve_write``.
-            succeeded: Parallel to ``keys``: whether the requester's write of
-                that key completed. ``True`` commits the reservation, so the
-                object becomes readable here. ``False`` discards it and frees
-                its memory; the object never becomes readable.
-
-        Returns:
-            Exactly one flag per key, in request order: ``True`` iff the key
-            was committed, so it is resident here when this call returns. It
-            is ``False`` for every key passed with ``succeeded=False``, and
-            for a key passed with ``succeeded=True`` that has no live
-            reservation (never reserved, or expired with the L1 write TTL).
-
-        Raises:
-            ValueError: If ``keys`` and ``succeeded`` differ in length.
-        """
+        self, request: p2p_pb.P2pFinishWriteRequest
+    ) -> p2p_pb.P2pFinishWriteResponse:
+        """Commit completed writes and discard the remaining reservations."""
+        keys = [p2p_messages.object_key_from_proto(item) for item in request.keys]
+        succeeded = list(request.succeeded)
         written: list[ObjectKey] = []
         failed: list[ObjectKey] = []
         for key, ok in zip(keys, succeeded, strict=True):
@@ -512,10 +472,12 @@ class P2PController(DiscoverableModule):
         l1_manager = self._p2p_write_l1()
         commit_results = l1_manager.finish_write(written, tag=_P2P_WRITE_TAG)
         l1_manager.finish_write_and_delete(failed, tag=_P2P_WRITE_TAG)
-        return [
-            ok and commit_results[key] == L1Error.SUCCESS
-            for key, ok in zip(keys, succeeded, strict=True)
-        ]
+        return p2p_pb.P2pFinishWriteResponse(
+            committed=[
+                ok and commit_results[key] == L1Error.SUCCESS
+                for key, ok in zip(keys, succeeded, strict=True)
+            ]
+        )
 
     # -----------------------------------------------------------------
     # Internal helpers

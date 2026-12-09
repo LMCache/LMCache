@@ -30,7 +30,15 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _per_rank_read_groups,
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -61,28 +69,15 @@ class StoreMixin:
         _dedup_content_kv: bool
         CACHED_CHUNKS_EXTRA: str
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     def store(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        gpu_block_ids: list[list[int]],
-        event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
-        """Paged store, then register the stored chunks as match fingerprints.
-
-        Delegates the KV write to ``LMCacheDrivenTransfer.store``, then
-        (worker 0 only) enqueues chunk hashes for async fingerprint
-        registration ordered after the L1 commit. Fingerprint failures are
-        logged, never raised — they do not affect store correctness.
-
-        Returns:
-            The underlying ``LMCacheDrivenTransfer.store`` result
-            (event handle, success).
-        """
+        self, request: lmcache_driven_pb.StoreRequest
+    ) -> lmcache_driven_pb.StoreResponse:
+        """Store paged KV and register fingerprints for the stored chunks."""
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        gpu_block_ids = [list(item.block_ids) for item in request.gpu_block_ids]
+        event_ipc_handle = request.event_ipc_handle
         extra: dict[str, Any] = {}
         if getattr(self, "_dedup_content_kv", False):
             # Skip chunks the lookup found already cached under another prefix.
@@ -118,7 +113,11 @@ class StoreMixin:
         handle, store_ok, stored_mask = self._transfer_module.store_with_chunk_mask(
             key, instance_id, gpu_block_ids, event_ipc_handle, **extra
         )
-        result = (handle, store_ok)
+        result = lmcache_driven_pb.StoreResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=handle, success=store_ok
+            )
+        )
         skip = extra.get("skip_chunks")
         if skip:
             # A skipped chunk was not stored by this request. The mask says so

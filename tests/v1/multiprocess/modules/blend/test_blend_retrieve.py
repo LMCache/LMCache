@@ -22,6 +22,8 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 import lmcache.lmcache_native as lmcache_native
 
 # ---------------------------------------------------------------------------
@@ -771,8 +773,11 @@ def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
         end=len(query),
         request_id=request_id,
     )
-    result = blend.cb_unified_lookup(key, tp_size=1)
-    assert result is not None
+    reply = blend.cb_unified_lookup(
+        blend_pb.CbUnifiedLookupRequest(key=cache_key_to_proto(key), tp_size=1)
+    )
+    assert reply.HasField("payload")
+    result = reply.payload
     assert result.prefix_coverage_tokens == 0
     assert len(result.non_prefix_segments) == _UNRETRIEVED_N_CHUNKS
     return key
@@ -822,8 +827,10 @@ def test_repeat_lookup_releases_superseded_stash():
 
     # Repeat lookup: a fresh reservation is taken and the previous stash's
     # reservation is released at overwrite — never both held.
-    result = blend.cb_unified_lookup(key, tp_size=1)
-    assert result is not None
+    reply = blend.cb_unified_lookup(
+        blend_pb.CbUnifiedLookupRequest(key=cache_key_to_proto(key), tp_size=1)
+    )
+    assert reply.HasField("payload")
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
     ctx.session_manager.remove("req-repeat")

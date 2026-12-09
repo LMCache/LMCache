@@ -6,7 +6,11 @@ from collections.abc import Iterable, Mapping, Sequence
 import threading
 
 # First Party
-from lmcache.v1.common.custom_types import BlockAllocationRecord, RequestSnapshot
+from lmcache.v1.common.custom_types import (
+    BlockAllocationRecord,
+    RequestSnapshot,
+    RequestSnapshotEntry,
+)
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
     PeriodicThread,
@@ -25,6 +29,9 @@ from lmcache.v1.multiprocess.engine_module import (
     drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 
 logger = init_logger(__name__)
 
@@ -137,40 +144,27 @@ class ManagementModule(DiscoverableModule):
             self._reaper.stop()
 
     @request_handler(HandlerType.BLOCKING)
-    def ping(self, instance_id: int | None) -> bool:
-        """Respond to a ping and refresh the sender's liveness.
-
-        Args:
-            instance_id: Worker registration or scheduler subscription identity,
-                or None for an untracked prober. When not None, the sender's
-                last-seen time is refreshed on every liveness target.
-
-        Returns:
-            Always True.
-        """
+    def ping(self, request: management_pb.PingRequest) -> management_pb.PingResponse:
+        """Refresh liveness for a tracked sender and report that the server is up."""
+        instance_id = request.instance_id if request.HasField("instance_id") else None
         if instance_id is not None:
             for target in self._liveness_targets:
                 target.touch_instance(instance_id)
-        return True
+        return management_pb.PingResponse(ok=True)
 
     @request_handler(HandlerType.BLOCKING)
-    def ping_registered(self, instance_id: int, registration_type: str) -> bool:
-        """Refresh liveness and check the selected KV registration.
-
-        Args:
-            instance_id: Worker identity used by REGISTER.
-            registration_type: Registration RPC name identifying its owner.
-
-        Returns:
-            True if that registration exists. Other registrations are refreshed
-            but do not determine the result. Unknown registration types return False.
-        """
-        target = self._registration_targets.get(registration_type)
-        registered = target is not None and target.touch_instance(instance_id) is True
+    def ping_registered(
+        self, request: management_pb.PingRegisteredRequest
+    ) -> management_pb.PingRegisteredResponse:
+        """Refresh worker liveness and report whether its registration exists."""
+        target = self._registration_targets.get(request.registration_type)
+        registered = (
+            target is not None and target.touch_instance(request.instance_id) is True
+        )
         for other in self._liveness_targets:
             if other is not target:
-                other.touch_instance(instance_id)
-        return registered
+                other.touch_instance(request.instance_id)
+        return management_pb.PingRegisteredResponse(registered=registered)
 
     def _reap_cycle(self) -> ThreadRunSummary:
         """Run one reaper scan: reap stale workers, drop mirrored state.
@@ -190,86 +184,101 @@ class ManagementModule(DiscoverableModule):
         return ThreadRunSummary(success=True, message=f"reaped={len(reaped)}")
 
     @request_handler(HandlerType.BLOCKING)
-    def list_worker_sets(self) -> list[str]:
+    def list_worker_sets(
+        self, _request: management_pb.ListWorkerSetsRequest
+    ) -> management_pb.ListWorkerSetsResponse:
         """List worker-set IDs without refreshing worker liveness."""
-        return sorted(
-            {
-                worker_set_id
-                for target in self._registration_targets.values()
-                for worker_set_id in target.list_worker_sets()
-            }
+        return management_pb.ListWorkerSetsResponse(
+            worker_set_ids=sorted(
+                {
+                    worker_set_id
+                    for target in self._registration_targets.values()
+                    for worker_set_id in target.list_worker_sets()
+                }
+            )
         )
 
     @request_handler()
-    def get_chunk_size(self) -> int:
-        """Return the server minimum chunk size.
-
-        Returns:
-            The immutable server minimum chunk size.
-        """
-        return self._ctx.default_chunk_size
+    def get_chunk_size(
+        self, _request: management_pb.GetChunkSizeRequest
+    ) -> management_pb.GetChunkSizeResponse:
+        """Return the server minimum chunk size."""
+        return management_pb.GetChunkSizeResponse(
+            chunk_size=self._ctx.default_chunk_size
+        )
 
     @request_handler()
-    def get_experimental(self) -> list[str]:
+    def get_experimental(
+        self, _request: management_pb.GetExperimentalRequest
+    ) -> management_pb.GetExperimentalResponse:
         """Return the experimental features enabled on this server."""
-        return list(self._experimental)
+        return management_pb.GetExperimentalResponse(names=list(self._experimental))
 
     @request_handler(HandlerType.BLOCKING)
-    def clear(self, force: bool = False) -> None:
+    def clear(self, request: management_pb.ClearRequest) -> management_pb.ClearResponse:
+        """Clear cached KV data."""
+        self.clear_cache(request.force)
+        return management_pb.ClearResponse()
+
+    def clear_cache(self, force: bool = False) -> None:
         """Clear all stored KV cache data from the storage manager."""
         with self._clear_lock:
             self._ctx.storage_manager.memcheck()
             self._ctx.storage_manager.clear(force=force)
             self._ctx.storage_manager.memcheck()
 
-    @request_handler(operation="noop")
-    def debug(self) -> str:
-        """Return a simple health-check string.
+    @request_handler()
+    def noop(self, _request: management_pb.NoopRequest) -> management_pb.NoopResponse:
+        """Return the server health reply."""
+        return management_pb.NoopResponse(message="OK")
 
-        Returns:
-            The literal string ``"OK"``.
-        """
-        return "OK"
-
-    @request_handler(
-        HandlerType.BLOCKING,
-        operation="report_block_allocation",
-    )
-    def report_block_allocations(
-        self,
-        instance_id: int,
-        model_name: str,
-        records: list[BlockAllocationRecord],
-    ) -> None:
-        """Publish vLLM block allocation records to the EventBus.
-
-        Args:
-            instance_id: The scheduler instance ID.
-            model_name: The model name from the adapter.
-            records: List of BlockAllocationRecord with per-request
-                block and token allocation deltas.
-        """
+    @request_handler(HandlerType.BLOCKING)
+    def report_block_allocation(
+        self, request: management_pb.ReportBlockAllocationRequest
+    ) -> management_pb.ReportBlockAllocationResponse:
+        """Publish the scheduler's block allocation records to the event bus."""
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_VLLM_BLOCK_ALLOCATION,
                 metadata={
-                    "instance_id": instance_id,
-                    "model_name": model_name,
-                    "records": records,
+                    "instance_id": request.instance_id,
+                    "model_name": request.model_name,
+                    "records": [
+                        BlockAllocationRecord(
+                            req_id=record.req_id,
+                            new_block_ids=list(record.new_block_ids),
+                            new_token_ids=list(record.new_token_ids),
+                        )
+                        for record in request.records
+                    ],
                 },
             )
         )
+        return management_pb.ReportBlockAllocationResponse()
 
     @request_handler()
-    def report_request_snapshot(self, snapshot: RequestSnapshot) -> None:
-        """Publish request observations to interested event-bus subscribers.
-
-        Args:
-            snapshot: Immutable scheduler observations, including empty updates.
-
-        Returns:
-            None. Completion does not acknowledge subscriber delivery.
-        """
+    def report_request_snapshot(
+        self, request: management_pb.ReportRequestSnapshotRequest
+    ) -> management_pb.ReportRequestSnapshotResponse:
+        """Publish request observations to interested event-bus subscribers."""
+        snapshot = RequestSnapshot(
+            scheduler_id=request.snapshot.scheduler_id,
+            sequence=request.snapshot.sequence,
+            model_name=request.snapshot.model_name,
+            scheduling_policy=request.snapshot.scheduling_policy,
+            requests=tuple(
+                (
+                    RequestSnapshotEntry(
+                        request_id=item.request_id,
+                        token_ids=tuple(item.token_ids),
+                        priority=item.priority,
+                        arrival_time=item.arrival_time,
+                        status=item.status,
+                    )
+                    for item in request.snapshot.requests
+                )
+            ),
+        )
         if self._ctx.event_bus.has_subscribers(EventType.MP_REQUEST_SNAPSHOT):
             self._ctx.event_bus.publish(
                 Event(
@@ -277,3 +286,4 @@ class ManagementModule(DiscoverableModule):
                     metadata={"snapshot": snapshot},
                 )
             )
+        return management_pb.ReportRequestSnapshotResponse()

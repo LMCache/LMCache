@@ -1,21 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 """Engine-neutral reception of the MP CPU KV-event stream."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 import threading
 
 # First Party
-from lmcache.v1.common.custom_types import KVEventBatch
+from lmcache.v1.common.custom_types import KVEventBatch, KVEventRecord
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
 _BATCH_SIZE = 1024
 _RECONNECT_DELAY = 1.0
+
+
+def _batch_from_proto(reply: kv_event_pb.KVEventBatch) -> KVEventBatch:
+    """Convert a streamed batch message to the published batch."""
+    return KVEventBatch(
+        enabled=reply.enabled,
+        incarnation=reply.incarnation,
+        next_cursor=reply.next_cursor,
+        lost=reply.lost,
+        events=[
+            KVEventRecord(
+                seq=event.seq,
+                kind=event.kind,
+                medium=event.medium,
+                model_name=event.model_name,
+                block_hashes=list(event.block_hashes),
+                parent_block_hash=event.parent_block_hash
+                if event.HasField("parent_block_hash")
+                else None,
+                token_ids=list(event.token_ids),
+            )
+            for event in reply.events
+        ],
+    )
 
 
 @dataclass(frozen=True)
@@ -49,7 +84,7 @@ class MPKVEventSubscriber:
 
     def __init__(
         self,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         instance_id: int,
         model_name: str,
         on_update: Callable[["MPKVEventSubscriber"], None],
@@ -60,7 +95,7 @@ class MPKVEventSubscriber:
         self._on_update = on_update
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._stream: MessagingStream[KVEventBatch] | None = None
+        self._stream: MessagingStream[kv_event_pb.KVEventBatch] | None = None
         self._pending: list[KVEventBatch | KVEventStreamClosed] = []
         self._thread = threading.Thread(
             target=self._receive, name="lmcache-kv-events", daemon=True
@@ -119,15 +154,21 @@ class MPKVEventSubscriber:
             stream = None
             try:
                 stream = self._client.subscribe_kv_events(
-                    self._instance_id, self._model_name, 0, _BATCH_SIZE
+                    kv_event_pb.SubscribeKvEventsRequest(
+                        instance_id=self._instance_id,
+                        model_name=self._model_name,
+                        cursor=0,
+                        max_events=_BATCH_SIZE,
+                    )
                 )
                 with self._lock:
                     if self._stop.is_set():
                         return
                     self._stream = stream
-                for batch in stream:
+                for reply in stream:
                     if self._stop.is_set():
                         return
+                    batch = _batch_from_proto(reply)
                     self._publish(batch)
                     if not batch.enabled:
                         return

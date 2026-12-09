@@ -27,7 +27,6 @@ import pytest
 
 # First Party
 from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
-from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.native_server import (
@@ -44,9 +43,17 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    extension_service_pb2 as extension_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
-    ServerModuleCallResponse,
 )
 
 pytest.importorskip("pygrpc_native")
@@ -76,10 +83,17 @@ def _serve(modules: list[Any], **overrides: Any) -> GrpcMultiprocessServerBase:
     return server
 
 
-def _client(server: GrpcMultiprocessServerBase) -> GrpcMultiprocessClient:
-    return GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
+_PING_REQUEST = management_pb.PingRequest(instance_id=1)
+
+
+def _subscribe(instance_id: int) -> kv_event_pb.SubscribeKvEventsRequest:
+    return kv_event_pb.SubscribeKvEventsRequest(
+        instance_id=instance_id, model_name="model", cursor=0, max_events=8
     )
+
+
+def _client(server: GrpcMultiprocessServerBase) -> GrpcMultiprocessClient:
+    return GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
 
 
 def _status(error: BaseException) -> tuple[grpc.StatusCode, str]:
@@ -99,17 +113,17 @@ def _echo(client: GrpcMultiprocessClient, payload: bytes) -> bytes:
 class _EchoModule:
     @request_handler(HandlerType.BLOCKING)
     def server_module_call(
-        self, request: ServerModuleCallRequest
-    ) -> ServerModuleCallResponse:
-        return ServerModuleCallResponse(
+        self, request: extension_pb.ServerModuleCallRequest
+    ) -> extension_pb.ServerModuleCallResponse:
+        return extension_pb.ServerModuleCallResponse(
             success=True, payload=request.payload[::-1], error=""
         )
 
 
-def _idle_stream(closed: threading.Event) -> MessagingStream[KVEventBatch]:
+def _idle_stream(closed: threading.Event) -> MessagingStream[kv_event_pb.KVEventBatch]:
     """A stream whose reads wait until it is closed."""
 
-    def read(stop: threading.Event) -> KVEventBatch:
+    def read(stop: threading.Event) -> kv_event_pb.KVEventBatch:
         stop.wait()
         raise StopIteration
 
@@ -120,9 +134,9 @@ def _stream_module(make: Callable[[], Any]) -> object:
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
-            return cast(MessagingStream[KVEventBatch], make())
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
+            return cast(MessagingStream[kv_event_pb.KVEventBatch], make())
 
     return Module()
 
@@ -132,7 +146,7 @@ def _first_stream_error(
 ) -> tuple[grpc.StatusCode, str]:
     client = _client(server)
     try:
-        stream = client.subscribe_kv_events(1, "model", 0, 8)
+        stream = client.subscribe_kv_events(_subscribe(1))
         with pytest.raises(MPRequestError) as info:
             next(stream)
         return _status(info.value)
@@ -152,7 +166,9 @@ def test_handler_error_is_unknown_with_grpcio_message() -> None:
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             raise RuntimeError("handler failed")
 
     server = _serve([Module()])
@@ -161,7 +177,7 @@ def test_handler_error_is_unknown_with_grpcio_message() -> None:
         # More failures than workers.
         for _ in range(3):
             with pytest.raises(MPRequestError) as info:
-                client.ping(1).result(5)
+                client.ping(_PING_REQUEST).result(5)
             assert _status(info.value) == (
                 grpc.StatusCode.UNKNOWN,
                 "Exception calling application: handler failed",
@@ -177,7 +193,7 @@ def test_missing_handler_is_unimplemented() -> None:
     client = _client(server)
     try:
         with pytest.raises(MPRequestError) as info:
-            client.ping(1).result(5)
+            client.ping(_PING_REQUEST).result(5)
         assert _status(info.value) == (
             grpc.StatusCode.UNIMPLEMENTED,
             "ping is not enabled on this server",
@@ -204,8 +220,10 @@ def test_undecodable_request_is_internal() -> None:
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
-            return True
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            return management_pb.PingResponse(ok=True)
 
     server = _serve([Module()])
     try:
@@ -223,14 +241,16 @@ def test_handler_returning_the_wrong_kind_is_unknown() -> None:
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
-            return cast(bool, _idle_stream(closed))
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            return cast(management_pb.PingResponse, _idle_stream(closed))
 
     server = _serve([Module()])
     client = _client(server)
     try:
         with pytest.raises(MPRequestError) as info:
-            client.ping(1).result(5)
+            client.ping(_PING_REQUEST).result(5)
         assert _status(info.value)[0] is grpc.StatusCode.UNKNOWN
         assert closed.is_set()
     finally:
@@ -276,20 +296,26 @@ def test_serialized_handlers_run_one_at_a_time() -> None:
 
     class Module:
         @request_handler()
-        def get_chunk_size(self) -> int:
+        def get_chunk_size(
+            self, _request: management_pb.GetChunkSizeRequest
+        ) -> management_pb.GetChunkSizeResponse:
             enter()
-            return 256
+            return management_pb.GetChunkSizeResponse(chunk_size=256)
 
         @request_handler()
-        def noop(self) -> str:
+        def noop(
+            self, _request: management_pb.NoopRequest
+        ) -> management_pb.NoopResponse:
             enter()
-            return "ok"
+            return management_pb.NoopResponse(message="ok")
 
     server = _serve([Module()], max_cpu_workers=4)
     client = _client(server)
     try:
-        chunk_size_futures = [client.get_chunk_size() for _ in range(4)]
-        noop_futures = [client.noop() for _ in range(4)]
+        chunk_size_futures = [
+            client.get_chunk_size(management_pb.GetChunkSizeRequest()) for _ in range(4)
+        ]
+        noop_futures = [client.noop(management_pb.NoopRequest()) for _ in range(4)]
         for chunk_size_future in chunk_size_futures:
             chunk_size_future.result(5)
         for noop_future in noop_futures:
@@ -308,15 +334,15 @@ def test_cancelled_stream_closes_the_handler_stream() -> None:
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
             started.set()
             return _idle_stream(closed)
 
     server = _serve([Module()])
     client = _client(server)
     try:
-        stream = client.subscribe_kv_events(1, "model", 0, 8)
+        stream = client.subscribe_kv_events(_subscribe(1))
         assert started.wait(5)
         stream.close()
         assert closed.wait(5)
@@ -335,8 +361,8 @@ def test_stream_cancelled_before_the_handler_returns_is_closed() -> None:
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
             entered.set()
             assert release.wait(5)
             return _idle_stream(closed)
@@ -344,7 +370,7 @@ def test_stream_cancelled_before_the_handler_returns_is_closed() -> None:
     server = _serve([Module()])
     client = _client(server)
     try:
-        stream = client.subscribe_kv_events(1, "model", 0, 8)
+        stream = client.subscribe_kv_events(_subscribe(1))
         assert entered.wait(5)
         stream.close()
         # Give the cancel time to reach the server first; if it arrives
@@ -364,14 +390,16 @@ def test_deadline_ends_unary_and_streaming_calls(blocked: threading.Event) -> No
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             blocked.wait(10)
-            return True
+            return management_pb.PingResponse(ok=True)
 
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
             return _idle_stream(closed)
 
     server = _serve([Module()])
@@ -398,15 +426,17 @@ def test_close_fails_calls_in_flight_and_is_idempotent(
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             entered.set()
             blocked.wait(10)
-            return True
+            return management_pb.PingResponse(ok=True)
 
     server = _serve([Module()])
     client = _client(server)
     try:
-        future = client.ping(1)
+        future = client.ping(_PING_REQUEST)
         assert entered.wait(5)
         server.close()
         server.close()
@@ -476,9 +506,7 @@ def test_localhost_is_served_on_both_address_families() -> None:
     server = _serve([_EchoModule()], host="localhost")
     try:
         for host in ("127.0.0.1", "[::1]"):
-            client = GrpcMultiprocessClient(  # type: ignore[abstract]
-                f"grpc://{host}:{server.bound_port}"
-            )
+            client = GrpcMultiprocessClient(f"grpc://{host}:{server.bound_port}")
             try:
                 assert _echo(client, b"ab") == b"ba"
             finally:
@@ -502,9 +530,7 @@ def test_unix_socket_forms_and_restart_after_a_stale_file() -> None:
             server.add_modules([_EchoModule()])
             server.start()
             assert server.bound_port == 1
-            client = GrpcMultiprocessClient(  # type: ignore[abstract]
-                f"grpc+unix://{path}"
-            )
+            client = GrpcMultiprocessClient(f"grpc+unix://{path}")
             try:
                 assert _echo(client, b"ab") == b"ba"
             finally:
@@ -685,16 +711,18 @@ def test_failing_stream_close_callback_does_not_stop_the_server() -> None:
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
-            return True
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            return management_pb.PingResponse(ok=True)
 
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
             started.set()
 
-            def read(stop: threading.Event) -> KVEventBatch:
+            def read(stop: threading.Event) -> kv_event_pb.KVEventBatch:
                 stop.wait()
                 raise StopIteration
 
@@ -703,10 +731,10 @@ def test_failing_stream_close_callback_does_not_stop_the_server() -> None:
     server = _serve([Module()])
     client = _client(server)
     try:
-        stream = client.subscribe_kv_events(1, "model", 0, 8)
+        stream = client.subscribe_kv_events(_subscribe(1))
         assert started.wait(5)
         stream.close()
-        assert client.ping(1).result(5) is True
+        assert client.ping(_PING_REQUEST).result(5).ok is True
     finally:
         client.close()
         server.close()
@@ -714,17 +742,17 @@ def test_failing_stream_close_callback_does_not_stop_the_server() -> None:
 
 def test_close_survives_a_failing_stream_close_callback() -> None:
     """close() still closes the other streams and the pools if one raises."""
-    made: list[MessagingStream[KVEventBatch]] = []
+    made: list[MessagingStream[kv_event_pb.KVEventBatch]] = []
     closed = threading.Event()
 
     def broken_close() -> None:
         raise RuntimeError("close failed")
 
-    def read(stop: threading.Event) -> KVEventBatch:
+    def read(stop: threading.Event) -> kv_event_pb.KVEventBatch:
         stop.wait()
         raise StopIteration
 
-    def make() -> MessagingStream[KVEventBatch]:
+    def make() -> MessagingStream[kv_event_pb.KVEventBatch]:
         if made:
             made.append(_idle_stream(closed))
         else:
@@ -733,7 +761,7 @@ def test_close_survives_a_failing_stream_close_callback() -> None:
 
     server = cast(GrpcNativeMultiprocessServer, _serve([_stream_module(make)]))
     client = _client(server)
-    streams = [client.subscribe_kv_events(i, "model", 0, 8) for i in (1, 2)]
+    streams = [client.subscribe_kv_events(_subscribe(i)) for i in (1, 2)]
     try:
         deadline = time.monotonic() + 5
         while len(server._streams) < 2 and time.monotonic() < deadline:
@@ -755,14 +783,16 @@ def test_non_blocking_handlers_are_unimplemented() -> None:
 
     class Module:
         @request_handler(HandlerType.NON_BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
-            return True
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            return management_pb.PingResponse(ok=True)
 
     server = _serve([Module()])
     client = _client(server)
     try:
         with pytest.raises(MPRequestError) as info:
-            client.ping(1).result(5)
+            client.ping(_PING_REQUEST).result(5)
         assert _status(info.value) == (
             grpc.StatusCode.UNIMPLEMENTED,
             "NON_BLOCKING handlers are not supported",
@@ -779,7 +809,7 @@ def test_calls_before_add_modules_are_unimplemented() -> None:
     client = _client(server)
     try:
         with pytest.raises(MPRequestError) as info:
-            client.ping(1).result(5)
+            client.ping(_PING_REQUEST).result(5)
         assert _status(info.value) == (
             grpc.StatusCode.UNIMPLEMENTED,
             "Method not found!",

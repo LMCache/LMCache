@@ -40,8 +40,11 @@ import torch  # noqa: F401 -- initialize torch before native LMCache imports
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
-from lmcache.v1.multiprocess.custom_types import RequestSnapshot, RequestSnapshotEntry
-from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
+from lmcache.v1.client.transport.grpc_impl.client import request_snapshot_to_proto
+from lmcache.v1.common.custom_types import RequestSnapshot, RequestSnapshotEntry
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client.management_service_pb2 import (
+    ReportRequestSnapshotRequest,
+)
 
 
 def connector_config(mode: str, interval_ms: int) -> VllmConfig:
@@ -102,9 +105,6 @@ def measure(
     """
     clock = Clock()
     sink = SnapshotSink()
-    snapshot_codec = get_method_codec_registry().by_full_name[
-        "lmcache.mp.ManagementService.ReportRequestSnapshot"
-    ]
     token_lists = [list(range(workload.tokens)) for _ in range(workload.requests)]
     schedule = empty_schedule()
     callback_ns: list[int] = []
@@ -151,8 +151,8 @@ def measure(
                     report_steps.append(step)
                     started = time.perf_counter_ns()
                     for _ in range(workload.servers):
-                        payload = snapshot_codec.request_encoder(
-                            (snapshot,), {}
+                        payload = ReportRequestSnapshotRequest(
+                            snapshot=request_snapshot_to_proto(snapshot)
                         ).SerializeToString()
                         encoded_bytes += len(payload)
                     encoding_ns.append(time.perf_counter_ns() - started)

@@ -17,11 +17,15 @@ import pytest
 # First Party
 from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.transport.errors import MPServerUnavailableError
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache
 
 # Spawned servers must import the same lmcache tree as this process: wheel or checkout.
 SOURCE_ROOT = Path(lmcache.__file__).resolve().parents[1]
+_PING = management_pb.PingRequest(instance_id=1)
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="uses SIGSTOP on a real server"
@@ -58,7 +62,7 @@ def _wait_ready(
     while time.monotonic() < deadline:
         assert server.poll() is None, log.read_text()
         try:
-            if client.ping(1).result(2):
+            if client.ping(_PING).result(2).ok:
                 return
         except (TimeoutError, ConnectionError):
             pass
@@ -86,21 +90,21 @@ def test_client_recovers_after_the_server_crashes(
     port = _unused_port()
     log = tmp_path / "server.log"
     servers.append(server := _start(mode, port, log))
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")
     try:
         _wait_ready(client, server, log)
         # Stopping the process first keeps the call in flight when it dies.
         server.send_signal(signal.SIGSTOP)
-        in_flight = client.ping(1)
+        in_flight = client.ping(_PING)
         time.sleep(0.5)  # let the request reach the stopped server
         server.kill()
         server.wait(10)
         with pytest.raises(MPServerUnavailableError):
             in_flight.result(10)
 
-        waiting = client.ping(1)
+        waiting = client.ping(_PING)
         servers.append(_start(mode, port, log))
-        assert waiting.result(90), log.read_text()
-        assert client.ping(1).result(5)
+        assert waiting.result(90).ok, log.read_text()
+        assert client.ping(_PING).result(5).ok
     finally:
         client.close()

@@ -1,8 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request client factory selected by endpoint URL scheme."""
 
-# First Party
-from lmcache.v1.transport.request_client import RequestClient
+# Future
+from __future__ import annotations
+
+# Standard
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 
 _GRPC_SCHEMES = frozenset({"grpc", "grpc+unix"})
 
@@ -31,7 +38,7 @@ class RequestClientFactory:
         server_url: str,
         *,
         api_key: str | None = None,
-    ) -> RequestClient:
+    ) -> GrpcMultiprocessClient:
         """Create a request client selected by ``server_url`` scheme.
 
         Bare ``host:port`` and ``tcp://host:port`` endpoints default to

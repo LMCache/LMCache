@@ -24,6 +24,9 @@ from lmcache.v1.multiprocess.request_handler import (
     request_handler,
 )
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -61,9 +64,9 @@ class _LayerwisePlugin:
         self.gate.set()
 
     @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
-    def noop(self) -> str:
+    def noop(self, _request: management_pb.NoopRequest) -> management_pb.NoopResponse:
         """Stands in for store/retrieve: report the client's affinity thread."""
-        return threading.current_thread().name
+        return management_pb.NoopResponse(message=threading.current_thread().name)
 
     @server_module_handler("fake.echo")
     def echo(self, payload: bytes) -> bytes:
@@ -156,7 +159,7 @@ def test_affinity_call_holds_back_later_affinity_requests(
     server.start()
     client = RequestClientFactory.create(url)
     try:
-        affinity_thread = client.noop().result(timeout=5)
+        affinity_thread = client.noop(management_pb.NoopRequest()).result(5).message
         assert "affinity" in affinity_thread
 
         retrieve = client.server_module_affinity_call(_request("fake.retrieve", b"2"))
@@ -166,11 +169,11 @@ def test_affinity_call_holds_back_later_affinity_requests(
         assert not retrieve.query()
 
         # A later affinity request from the same client waits behind it.
-        queued = client.noop()
+        queued = client.noop(management_pb.NoopRequest())
         assert not queued.wait(timeout=0.2)
         plugin.gate.set()
         assert retrieve.result(timeout=5) == _ok(affinity_thread.encode())
-        assert queued.result(timeout=5) == affinity_thread
+        assert queued.result(timeout=5).message == affinity_thread
 
         assert client.server_module_affinity_call(
             _request("fake.affinity_fail", b"boom")

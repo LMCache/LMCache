@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared-memory EngineDrivenContext implementation for multiprocess mode."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from multiprocessing import shared_memory
 from multiprocessing.resource_tracker import unregister
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import ctypes
 import threading
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -24,9 +28,24 @@ from lmcache.v1.common.transfer_context import (
     ShmSlotDescriptor,
 )
 from lmcache.v1.platform import current_device_spec
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
+
+
+def _decode_context(encoded_context: bytes) -> dict[str, Any]:
+    """Decode the msgpack context of a prepare reply."""
+    if not encoded_context:
+        return {}
+    return msgspec.msgpack.decode(encoded_context, type=dict)
 
 
 class EngineDrivenContextShm(EngineDrivenContext):
@@ -39,7 +58,7 @@ class EngineDrivenContextShm(EngineDrivenContext):
     def __init__(
         self,
         metadata: EngineDrivenContextMetadata,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mq_timeout: float,
         shm_name: str,
         pool_size: int,
@@ -114,7 +133,11 @@ class EngineDrivenContextShm(EngineDrivenContext):
     def prepare_store(
         self, key: IPCCacheServerKey, instance_id: int
     ) -> tuple[list[torch.Tensor], list[int]] | None:
-        future = self.req_client.prepare_store(key, instance_id)
+        future = self.req_client.prepare_store(
+            engine_driven_pb.PrepareStoreRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id
+            )
+        )
         # wait() first so a timeout raises exactly one LMCacheTimeoutError
         # (one event); result() then returns without its own timeout.
         if not future.wait(timeout=self.mq_timeout):
@@ -123,8 +146,7 @@ class EngineDrivenContextShm(EngineDrivenContext):
                 f"after {self.mq_timeout}s",
                 session_id=key.request_id,
             )
-        response = future.result()
-        context = response.context if isinstance(response.context, dict) else {}
+        context = _decode_context(future.result().encoded_context)
         slots = context.get("slots")
         if not isinstance(slots, list):
             return None
@@ -153,15 +175,23 @@ class EngineDrivenContextShm(EngineDrivenContext):
             chunk is already cached in every group; otherwise three parallel
             per-slot lists ``(tensors, chunk_indices, group_ids)``.
         """
-        future = self.req_client.prepare_store(key, instance_id, skipped_chunks)
+        future = self.req_client.prepare_store(
+            engine_driven_pb.PrepareStoreRequest(
+                key=cache_key_to_proto(key),
+                instance_id=instance_id,
+                skipped_chunks=[
+                    engine_driven_pb.ChunkIndexList(indices=indices)
+                    for indices in skipped_chunks
+                ],
+            )
+        )
         if not future.wait(timeout=self.mq_timeout):
             raise LMCacheTimeoutError(
                 f"PREPARE_STORE timed out for instance_id={instance_id} "
                 f"after {self.mq_timeout}s",
                 session_id=key.request_id,
             )
-        response = future.result()
-        context = response.context if isinstance(response.context, dict) else {}
+        context = _decode_context(future.result().encoded_context)
         slots = context.get("slots")
         group_ids = context.get("group_ids")
         if not isinstance(slots, list) or not isinstance(group_ids, list):
@@ -181,14 +211,18 @@ class EngineDrivenContextShm(EngineDrivenContext):
             ``(tensors, group_ids, chunk_indices)`` covering each group's
             in-window chunks.
         """
-        future = self.req_client.prepare_retrieve(key, instance_id)
+        future = self.req_client.prepare_retrieve(
+            engine_driven_pb.PrepareRetrieveRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id
+            )
+        )
         try:
             response = future.result(timeout=self.mq_timeout)
         except TimeoutError:
             return None
         if not response.success:
             return None
-        context = response.context if isinstance(response.context, dict) else {}
+        context = _decode_context(response.encoded_context)
         slots = context.get("slots", [])
         group_ids = context.get("group_ids")
         chunk_indices = context.get("chunk_indices")
@@ -205,9 +239,13 @@ class EngineDrivenContextShm(EngineDrivenContext):
     def commit_store(
         self, key: IPCCacheServerKey, instance_id: int, _chunks: list[torch.Tensor]
     ) -> bool:
-        future = self.req_client.commit_store(key, instance_id, b"")
+        future = self.req_client.commit_store(
+            engine_driven_pb.CommitStoreRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id, data=b""
+            )
+        )
         try:
-            return bool(future.result(timeout=self.mq_timeout))
+            return future.result(timeout=self.mq_timeout).success
         except TimeoutError:
             return False
 
@@ -227,14 +265,18 @@ class EngineDrivenContextShm(EngineDrivenContext):
         Raises:
             ValueError: If the server returns a different number of slots.
         """
-        future = self.req_client.prepare_retrieve(key, instance_id)
+        future = self.req_client.prepare_retrieve(
+            engine_driven_pb.PrepareRetrieveRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id
+            )
+        )
         try:
             response = future.result(timeout=self.mq_timeout)
         except TimeoutError:
             return None
         if not response.success:
             return None
-        slots = response.context.get("slots", [])
+        slots = _decode_context(response.encoded_context).get("slots", [])
         if len(slots) != expected_count:
             raise ValueError(
                 "SHM retrieve slot count mismatch: "
@@ -245,9 +287,13 @@ class EngineDrivenContextShm(EngineDrivenContext):
     def commit_retrieve(
         self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
     ) -> bool:
-        future = self.req_client.commit_retrieve(key, instance_id, failed)
+        future = self.req_client.commit_retrieve(
+            engine_driven_pb.CommitRetrieveRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id, failed=failed
+            )
+        )
         try:
-            return bool(future.result(timeout=self.mq_timeout))
+            return future.result(timeout=self.mq_timeout).success
         except TimeoutError:
             return False
 

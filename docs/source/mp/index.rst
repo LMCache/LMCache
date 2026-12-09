@@ -72,7 +72,7 @@ High-Level Architecture
 
 .. code-block:: text
 
-    RequestClient --> RequestServer (transport/server_factory.py)
+    GrpcMultiprocessClient --> RequestServer (transport/server_factory.py)
                            | dispatch by operation name
                            v
     EngineModule handlers owned by MPCacheServer (server.py)
@@ -144,7 +144,7 @@ Workers call typed operations over gRPC, encoded with protobuf and dispatched
 by operation name; see :doc:`request_transport` for endpoint selection and wire
 details. The handler scheduling contract is transport-neutral.
 
-**RPC operations** (declared by typed methods on ``RequestClient``):
+**RPC operations** are defined in the service protobuf schemas.
 
 .. list-table::
    :header-rows: 1
@@ -164,7 +164,7 @@ details. The handler scheduling contract is transport-neutral.
      - Register an engine-driven KV cache context (CPU/accelerator
        workers using the PREPARE/COMMIT transfer path). Loaded only when
        ``--supported-transfer-mode`` is ``engine_driven`` or ``auto``.
-       Returns a ``RegisterEngineDrivenContextResponse`` carrying the
+       Returns a ``RegisterKvCacheEngineDrivenContextResponse`` carrying the
        SHM segment name and pool size when the SHM path is in use
        (empty for the inline path).
    * - ``UNREGISTER_KV_CACHE_ENGINE_DRIVEN_CONTEXT``
@@ -544,9 +544,11 @@ Adding an observability subscriber
 Adding a new RPC
 ~~~~~~~~~~~~~~~~
 
-1. Add a typed ``@rpc_method`` to ``RequestClient``.
-2. Add the gRPC protobuf request, response, and service method.
-3. Add a same-named ``@request_handler`` on the appropriate ``EngineModule``.
+1. Add the request, response, and service method to the service's ``.proto`` file.
+2. Regenerate the bindings as described in :doc:`request_transport`.
+3. Use the generated request and response messages in the engine module's
+   ``@request_handler``. Callers send the request with
+   ``client.<method_in_snake_case>(request)``; the client needs no change.
 
 Key Source Files
 ----------------
@@ -565,10 +567,8 @@ Key Source Files
      - MPCacheServerContext (shared state passed to every EngineModule)
    * - ``lmcache/v1/multiprocess/engine_module.py``
      - Transport-neutral ``EngineModule`` protocol
-   * - ``lmcache/v1/transport/rpc.py``
-     - RPC discovery and typed operation specifications
-   * - ``lmcache/v1/transport/request_client.py``
-     - Typed ``RequestClient`` contract
+   * - ``lmcache/v1/client/transport/grpc_impl/client.py``
+     - Worker and SDK methods backed by generated gRPC stubs
    * - ``lmcache/v1/multiprocess/transport/base.py``
      - ``RequestServer`` interface
    * - ``lmcache/v1/multiprocess/transport/server_factory.py``

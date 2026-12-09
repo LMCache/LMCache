@@ -1,39 +1,33 @@
 # Multiprocess Request Transport
 
-## Motivation
+## Protocol and adapters
 
-Multiprocess RPC metadata used to be repeated in `RequestType`,
-`ProtocolDefinition`, the `RequestClient` API, transport adapters, protobuf
-services, and handler decorators. A new RPC could compile while one of those
-registries was missing or inconsistent.
-
-The transport boundary now has one Python contract and transport-owned wire
-schemas:
+The service methods, request and response fields, and streaming directions are
+defined in `lmcache/v1/transport/grpc/protos/`. The build generates the Python
+message classes and gRPC stubs from these schemas.
 
 ```text
 MP integration / SDK / benchmark
               |
-              v
-     RequestClientFactory  -- selects by URL scheme
+     RequestClientFactory
               |
-              v
-         RequestClient     -- typed RPC contract
+     GrpcMultiprocessClient
               |
-              v
-         gRPC adapter
+     generated gRPC stub
+              |
+     generated gRPC service
+              |
+     @request_handler -> engine module
 ```
 
-## Shared RPC contract
-
-Methods marked with `@rpc_method` on `RequestClient` are the Python source of
-truth. The method name is the stable operation name, its parameters define the
-ordered payload types, and `MessagingFuture[T]` defines the response type.
-`get_rpc_specs()` discovers these contracts at startup.
-
-Business modules use `@request_handler` only for scheduling. The operation
-defaults to the handler name; `operation=` is for legacy method names.
-Discovery validates handler annotations against the shared contract before
-the server starts.
+The client constructs generated requests with named fields and returns Python
+values to callers through `MessagingFuture` or `MessagingStream`. Server
+handlers receive generated requests and return generated responses (or streams
+of responses). They convert domain values where the operation uses them.
+`@request_handler` carries scheduling
+metadata, including optional client affinity. The gRPC method name resolves to
+the snake-case handler name by default. An explicitly named handler may set
+`operation=` to select that operation.
 
 The gRPC client detects a closed connection and raises `MPServerUnavailableError`
 from `lmcache/v1/transport/errors.py`. This is both a `TimeoutError` and a
@@ -131,11 +125,12 @@ not from "ordered RPC" machinery.
 | no scheme, `grpc`, `tcp` | gRPC over TCP |
 | `grpc+unix` | gRPC over a Unix socket |
 
-The gRPC adapter discovers generated service methods from protobuf descriptors.
-Each snake-case descriptor method must match one shared RPC operation. Its
-codec combines the protobuf message schema with the Python payload and response
-types. Types needing a non-structural representation register an explicit
-message codec under `lmcache/v1/transport/grpc/codecs/`.
+The servers use generated descriptors to register services and select unary
+or server-streaming dispatch. Schemas in `protos/cache_server/client/` serve the engine
+and SDK APIs. Schemas in `protos/cache_server/p2p/` serve cache-server traffic. The
+generated packages mirror these directories, and each listener registers
+services from its package. Dispatch passes each request to its engine-module
+handler with the declared scheduling policy.
 
 The server follows the same boundary. `server.py` builds transport-neutral
 engine modules and passes them to `create_request_server()`, which returns the
@@ -185,7 +180,7 @@ client ──HTTP/2──▶ tokio threads: path → method id, client id metada
                      └── respond(call_id, bytes) straight to the tokio side
 ```
 
-Python still owns the protobuf codecs and the handlers, so the wire format,
+Python owns the protobuf conversions and the handlers, so the wire format,
 the clients and the handler contract are the same as on `sync` and `aio`.
 Status codes follow grpcio: a missing handler is `UNIMPLEMENTED`, a typed
 rejection is `INVALID_ARGUMENT`, another unary handler exception is `UNKNOWN`
@@ -238,25 +233,12 @@ methods since the front serves them.
 
 ## Adding an RPC
 
-An ordinary RPC requires three changes:
-
-1. Add one typed `@rpc_method` to `RequestClient`.
-2. Add the protobuf request, response, and service method under
-   `lmcache/v1/transport/grpc/protos/`, in the directory for its caller:
-   `cache_server/client/` or `cache_server/p2p/`.
-3. Add a same-named `@request_handler` method to a business module.
-
-No request enum, Python protocol-definition registry,
-or gRPC service registration list is required. Add a custom gRPC message codec
-only when the structural codec cannot represent the Python type.
-
-## Adding a transport
-
-A new transport implements the `RequestClient` contract inside its own
-subdirectory and adds its scheme mapping to the factory. Application code must
-continue to depend only on `RequestClientFactory` and named request methods;
-transport-specific serialization and connection management stay behind that
-boundary.
+1. Define the service method and its messages in the service's `.proto` file.
+2. Regenerate the bindings with `python lmcache/v1/transport/grpc/_proto_gen/_generate.py`.
+3. Implement the server's `@request_handler` with the generated request and
+   response messages. Callers send the request with
+   `client.<method_in_snake_case>(request)`; the client needs no change.
+4. Exercise the RPC through the client and server.
 
 ## KV event subscriptions
 

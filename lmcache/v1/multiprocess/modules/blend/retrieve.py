@@ -43,11 +43,17 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
     _CBRopeState,
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
 )
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -587,11 +593,34 @@ class RetrieveMixin:
                 )
         return len(release_keys)
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     def cb_retrieve_pre_computed(
+        self, request: blend_pb.CbRetrievePreComputedRequest
+    ) -> blend_pb.CbRetrievePreComputedResponse:
+        """Scatter matched ranges into the request’s paged KV cache."""
+        event_handle, success = self._scatter_matched_ranges(
+            cache_key_from_proto(request.key),
+            [
+                CBMatchResult(
+                    old_st=item.old_st,
+                    old_ed=item.old_ed,
+                    cur_st=item.cur_st,
+                    cur_ed=item.cur_ed,
+                    hash=item.hash,
+                )
+                for item in request.cb_match_result
+            ],
+            [list(item.block_ids) for item in request.gpu_block_ids],
+            request.instance_id,
+            request.event_ipc_handle,
+        )
+        return blend_pb.CbRetrievePreComputedResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=event_handle, success=success
+            )
+        )
+
+    def _scatter_matched_ranges(
         self,
         key: IPCCacheServerKey,
         cb_match_result: list[CBMatchResult],

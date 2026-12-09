@@ -40,8 +40,12 @@ from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
 from lmcache.v1.memory_orchestrator.server import OrchestratorConfig, parse_args, serve
 from lmcache.v1.memory_orchestrator.service import OrchestratorServicer
 from lmcache.v1.memory_orchestrator.state import RegionState
-from lmcache.v1.transport.grpc._proto_gen import common_pb2
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
+from lmcache.v1.transport.grpc._proto_gen import (
+    common_pb2,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2,
+)
 from tests.v1.memory_orchestrator.harness import (
     REGION_ID,
     STARTUP_TIMEOUT_S,

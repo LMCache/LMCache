@@ -201,7 +201,8 @@ in its handlers is that socket, not the client.
 Envelope client calls
 ---------------------
 
-``RequestClient`` exposes ``server_module_call``:
+The client returned by ``RequestClientFactory.create`` exposes
+``server_module_call``:
 
 .. code-block:: python
 

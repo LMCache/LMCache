@@ -36,7 +36,11 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.request_handler import iter_request_handlers
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 from lmcache.v1.transport.server_module import ServerModuleCallRequest
+from tests.v1.multiprocess.transport_test_utils import in_process_client
 
 
 class _FakePluginModule(DiscoverableModule):
@@ -339,7 +343,8 @@ def test_build_modules_loads_plugin_and_registers_liveness_target(
     management = next(
         m for m in modules if isinstance(m, management_mod.ManagementModule)
     )
-    assert management.ping(123)
+    ping = management_pb.PingRequest(instance_id=123)
+    assert in_process_client(management).ping(ping).result().ok
     assert plugin_module.touched == [123]
     dependency = _FakePluginModule.last_dependency
     assert isinstance(dependency, lookup_mod.LookupModule)

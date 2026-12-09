@@ -50,7 +50,12 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
     _classify_cb_read_groups,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -520,6 +525,41 @@ class LookupMixin:
 
     @request_handler(HandlerType.BLOCKING)
     def cb_unified_lookup(
+        self, request: blend_pb.CbUnifiedLookupRequest
+    ) -> blend_pb.CbUnifiedLookupResponse:
+        """Submit or poll a CacheBlend lookup."""
+        result = self._poll_blend_lookup(
+            cache_key_from_proto(request.key), request.tp_size
+        )
+        return blend_pb.CbUnifiedLookupResponse(
+            payload=blend_pb.CbUnifiedLookupPayload(
+                prefix_coverage_tokens=result.prefix_coverage_tokens,
+                non_prefix_segments=[
+                    blend_pb.CbMatchResult(
+                        old_st=item.old_st,
+                        old_ed=item.old_ed,
+                        cur_st=item.cur_st,
+                        cur_ed=item.cur_ed,
+                        hash=item.hash,
+                    )
+                    for item in result.non_prefix_segments
+                ],
+                segmented_prefix_segments=[
+                    blend_pb.CbMatchResult(
+                        old_st=item.old_st,
+                        old_ed=item.old_ed,
+                        cur_st=item.cur_st,
+                        cur_ed=item.cur_ed,
+                        hash=item.hash,
+                    )
+                    for item in result.segmented_prefix_segments
+                ],
+            )
+            if result is not None
+            else None
+        )
+
+    def _poll_blend_lookup(
         self, key: IPCCacheServerKey, tp_size: int
     ) -> CBUnifiedLookupResult | None:
         """Non-blocking single-RPC blend lookup (submit-once, poll-on-recall).

@@ -66,7 +66,13 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaContex
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
+from tests.v1.multiprocess.transport_test_utils import (
+    free_locks_request,
+    in_process_client,
+    lookup_request,
+)
 import lmcache.lmcache_native as lmcache_native
 
 CHUNK_SIZE = 16
@@ -1112,7 +1118,9 @@ def test_lookup_hits_the_unfull_chunk_and_free_deletes_a_temporary_one(
     # A lookup that asks for the unfull chunk is answered in tokens.
     assert _lookup(module, tokens, lookup_tokens, request_id="r1") == lookup_tokens
 
-    module.free_lookup_locks(_key(tokens, 0, lookup_tokens, request_id="r1"), tp_size=1)
+    in_process_client(module).free_lookup_locks(
+        free_locks_request(_key(tokens, 0, lookup_tokens, request_id="r1"))
+    ).result()
     # Read once: releasing the lookup's last lock deleted the object.
     assert _lookup(module, tokens, lookup_tokens, request_id="r2") == 2 * CHUNK_SIZE
 
@@ -1178,7 +1186,9 @@ def test_lookup_locks_only_the_longest_tail_it_finds(lookup_module):
         )
 
     assert _lookup(module, tokens, 2 * CHUNK_SIZE + 11, "r1", grid=4) == longer_tail
-    module.free_lookup_locks(_key(tokens, 2 * CHUNK_SIZE, longer_tail, "r1"), tp_size=1)
+    in_process_client(module).free_lookup_locks(
+        free_locks_request(_key(tokens, 2 * CHUNK_SIZE, longer_tail, "r1"))
+    ).result()
 
     # Without a grid only the lookup's own length is a candidate: the read
     # longer tail is gone, the shorter one is still there.
@@ -1271,6 +1281,7 @@ def test_next_round_hits_the_previous_rounds_tail(lookup_module):
 
 def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     module, storage_manager, hasher = lookup_module
+    rpc = in_process_client(module)
     tokens = list(range(2 * CHUNK_SIZE + 9))
     hit = 2 * CHUNK_SIZE + 8
     _write(storage_manager, _chunk_keys(hasher, tokens, 2), is_temporary=False)
@@ -1278,13 +1289,17 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     assert _lookup(module, tokens, len(tokens), "r1", grid=4) == hit
 
     # A free ending past the hit releases the full chunks only.
-    module.free_lookup_locks(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
+    rpc.free_lookup_locks(
+        free_locks_request(_key(tokens, 0, len(tokens), "r1"))
+    ).result()
     assert _lookup(module, tokens, len(tokens), "r2", grid=4) == hit
 
     # Ending at the hit releases the unfull chunk; with both lookups' locks
     # gone the read-once object is deleted.
-    module.free_lookup_locks(_key(tokens, 2 * CHUNK_SIZE, hit, "r1"), tp_size=1)
-    module.free_lookup_locks(_key(tokens, 0, hit, "r2"), tp_size=1)
+    rpc.free_lookup_locks(
+        free_locks_request(_key(tokens, 2 * CHUNK_SIZE, hit, "r1"))
+    ).result()
+    rpc.free_lookup_locks(free_locks_request(_key(tokens, 0, hit, "r2"))).result()
     assert _lookup(module, tokens, len(tokens), "r3", grid=4) == 2 * CHUNK_SIZE
 
 
@@ -1340,15 +1355,17 @@ def test_tail_hit_past_an_engine_covered_prefix_is_counted(lookup_module):
     it is both the denominator and the hit, and the covered prefix is
     reported apart."""
     module, storage_manager, hasher = lookup_module
+    rpc = in_process_client(module)
     tokens = list(range(2 * CHUNK_SIZE + 5))
     _write(storage_manager, _chunk_keys(hasher, tokens, 2), is_temporary=False)
     _write(
         storage_manager, _unfull_keys(hasher, tokens, len(tokens)), is_temporary=False
     )
 
-    module.lookup(_key(tokens, 2 * CHUNK_SIZE, len(tokens), "r1"), tp_size=1)
+    rpc.lookup(lookup_request(_key(tokens, 2 * CHUNK_SIZE, len(tokens), "r1"))).result()
 
-    assert module.wait_prefetch_status("r1", timeout=5.0) == len(tokens)
+    status = rpc.wait_prefetch_status(_wait_status_request("r1")).result()
+    assert status.chunk_count == len(tokens)
     meta = _end_metadata(module, "r1")
     assert meta["apc_covered_tokens"] == 2 * CHUNK_SIZE
     assert meta["requested_tokens"] == 5
@@ -1420,14 +1437,15 @@ def test_lookup_and_free_name_their_own_tokens_while_an_earlier_store_lands(
         ctx.resolve_unfull_chunk_obj_keys(store_key, [0], CHUNK_SIZE)
 
     lookup_start = full_tokens if engine_holds_full_chunks else 0
-    module.lookup(_key(prompt, lookup_start, len(prompt), "r1"), tp_size=1)
+    module.lookup(lookup_request(_key(prompt, lookup_start, len(prompt), "r1")))
     if earlier_store in ("before_status", "before_free_without_status"):
         store_earlier_prompt()
     if earlier_store != "before_free_without_status":
-        assert module.wait_prefetch_status("r1", timeout=5.0) == len(prompt)
+        status = module.wait_prefetch_status(_wait_status_request("r1"))
+        assert status.chunk_count == len(prompt)
     if earlier_store == "before_free":
         store_earlier_prompt()
-    module.free_lookup_locks(_key(prompt, 0, len(prompt), "r1"), tp_size=1)
+    module.free_lookup_locks(free_locks_request(_key(prompt, 0, len(prompt), "r1")))
 
     l1_status = ctx.storage_manager.report_status()["l1_manager"]
     assert l1_status["read_locked_count"] == 0
@@ -1513,10 +1531,20 @@ def _lookup(
     request_id: str,
     grid: int = 0,
 ) -> int:
-    module.lookup(_key(tokens, 0, end, request_id, grid), tp_size=1)
-    hits = module.wait_prefetch_status(request_id, timeout=5.0)
-    assert hits is not None
-    return hits
+    in_process_client(module).lookup(
+        lookup_request(_key(tokens, 0, end, request_id, grid))
+    ).result()
+    status = (
+        in_process_client(module)
+        .wait_prefetch_status(_wait_status_request(request_id))
+        .result()
+    )
+    assert status.HasField("chunk_count")
+    return status.chunk_count
+
+
+def _wait_status_request(request_id: str) -> lookup_pb.WaitPrefetchStatusRequest:
+    return lookup_pb.WaitPrefetchStatusRequest(request_id=request_id, timeout=5.0)
 
 
 _NUM_LAYERS, _NUM_BLOCKS, _BLOCK_SIZE, _NUM_HEADS, _HEAD_SIZE = 2, 8, 4, 2, 8

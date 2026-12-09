@@ -31,6 +31,12 @@ from lmcache.v1.multiprocess.modules.lookup import (
 )
 from lmcache.v1.multiprocess.session import Session
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
+from tests.v1.multiprocess.transport_test_utils import (
+    free_locks_request,
+    in_process_client,
+    lookup_request,
+)
 
 CHUNK = 16
 
@@ -51,6 +57,10 @@ def _hash_key(tokens: list[int], start: int, end: int) -> IPCCacheServerKey:
         end=end,
         request_id="req",
     )
+
+
+def _sent_key(rpc: MagicMock) -> IPCCacheServerKey:
+    return cache_key_from_proto(rpc.call_args.args[0].key)
 
 
 def _scheduler(
@@ -86,7 +96,7 @@ def test_atom_client_hashes_match_server_token_hasher(
     for length in (3 * CHUNK + 1, 7 * CHUNK, 10 * CHUNK + 5):
         # A fresh request id per lookup: lookups are submitted once per id.
         scheduler.maybe_submit_lookup_request(f"req-{length}", tokens[:length])
-        key = client.lookup.call_args.args[0]
+        key = _sent_key(client.lookup)
         aligned = length - length % CHUNK
         assert key.token_bytes == b""
         assert key.end == aligned
@@ -106,7 +116,7 @@ def test_atom_client_hashes_follow_prompt_growth_and_changes(
 
     for prompt in (tokens[: 4 * CHUNK], tokens, changed):
         scheduler.free_lookup_locks(prompt, 0, len(prompt), "req")
-        key = client.free_lookup_locks.call_args.args[0]
+        key = _sent_key(client.free_lookup_locks)
         assert key.split_chunk_hashes() == server.compute_chunk_hashes(prompt)
 
 
@@ -138,7 +148,7 @@ def test_atom_default_keys_carry_tokens(monkeypatch: pytest.MonkeyPatch) -> None
 
     scheduler.maybe_submit_lookup_request("req", tokens)
 
-    key = client.lookup.call_args.args[0]
+    key = _sent_key(client.lookup)
     assert key.chunk_hashes == b""
     assert key.token_bytes == pack_token_ids(tokens)
 
@@ -244,7 +254,9 @@ def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) ->
         # A lookup fails before it publishes or hashes anything, and so does
         # resolving a store's or retrieve's object keys.
         with pytest.raises(ValueError, match="token ids"):
-            LookupModule(ctx).lookup(hash_key, tp_size=1)
+            in_process_client(LookupModule(ctx)).lookup(
+                lookup_request(hash_key)
+            ).result()
         ctx.event_bus.publish.assert_not_called()
         with pytest.raises(ValueError, match="token ids"):
             MPCacheServerContext.resolve_obj_keys(ctx, hash_key, [0])
@@ -282,9 +294,11 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
         with pytest.raises(ValueError, match="chunk hash"):
             check_chunk_hash_key(ctx, key)
         with pytest.raises(ValueError, match="chunk hash"):
-            LookupModule(ctx).lookup(key, tp_size=1)
+            in_process_client(LookupModule(ctx)).lookup(lookup_request(key)).result()
         with pytest.raises(ValueError, match="chunk hash"):
-            LookupModule(ctx).free_lookup_locks(key, tp_size=1)
+            in_process_client(LookupModule(ctx)).free_lookup_locks(
+                free_locks_request(key)
+            ).result()
         with pytest.raises(ValueError, match="chunk hash"):
             MPCacheServerContext.resolve_obj_keys(ctx, key, [0])
         ctx.event_bus.publish.assert_not_called()
@@ -318,8 +332,8 @@ def test_caller_hash_lookup_and_lock_keys_match_token_keys(
 
     by_tokens.maybe_submit_lookup_request("req", tokens)
     by_hashes.maybe_submit_lookup_request("req", [], chunk_hashes=hashes)
-    token_key = token_client.lookup.call_args.args[0]
-    hash_key = hash_client.lookup.call_args.args[0]
+    token_key = _sent_key(token_client.lookup)
+    hash_key = _sent_key(hash_client.lookup)
     assert hash_key == token_key
     assert hash_key.chunk_hashes == token_key.chunk_hashes == hashes
     assert hash_key.end == 9 * CHUNK
@@ -333,8 +347,8 @@ def test_caller_hash_lookup_and_lock_keys_match_token_keys(
             "req",
             chunk_hashes=hashes[: end // CHUNK * CHUNK_HASH_BYTES],
         )
-        token_key = token_client.free_lookup_locks.call_args.args[0]
-        hash_key = hash_client.free_lookup_locks.call_args.args[0]
+        token_key = _sent_key(token_client.free_lookup_locks)
+        hash_key = _sent_key(hash_client.free_lookup_locks)
         assert hash_key == token_key
         assert hash_key.chunk_hashes == token_key.chunk_hashes
 
@@ -356,7 +370,7 @@ def test_caller_hashes_must_cover_whole_chunks_to_end(
     scheduler.free_lookup_locks(
         [], CHUNK, 3 * CHUNK + 5, "req", chunk_hashes=hashes[: 3 * CHUNK_HASH_BYTES]
     )
-    assert client.free_lookup_locks.call_args.args[0].end == 3 * CHUNK + 5
+    assert _sent_key(client.free_lookup_locks).end == 3 * CHUNK + 5
 
 
 def test_caller_hashes_need_client_chunk_hashes(

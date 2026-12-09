@@ -20,6 +20,7 @@ import torch
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed import p2p as p2p_mod
+from lmcache.v1.distributed import p2p_messages
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -39,7 +40,7 @@ from lmcache.v1.multiprocess.config import (
 )
 from lmcache.v1.multiprocess.engine_module import modules_for_service
 from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.multiprocess.server import MPCacheServer
 from lmcache.v1.multiprocess.transport.grpc_impl import server_builder
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
@@ -50,9 +51,14 @@ from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as p2p_pb
 from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
-    p2p_service_pb2,
     p2p_service_pb2_grpc,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
@@ -199,49 +205,86 @@ def test_independent_peer_channel(
         TransferChannelAddress(offset=4096, size=16),
         TransferChannelAddress(offset=-1, size=0),
     ]
-    unlocked = []
+    unlocked: list[ObjectKey] = []
 
     class Peer(P2PController):
-        @request_handler(HandlerType.BLOCKING)
+        @request_handler()
         def p2p_lookup_and_lock(
-            self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-        ) -> int:
-            assert keys == [ObjectKey(b"chunk", "model", 0)]
-            assert group_layout_descs == layouts
-            return 41
+            self, request: p2p_pb.P2pLookupAndLockRequest
+        ) -> p2p_pb.P2pLookupAndLockResponse:
+            assert [
+                p2p_messages.object_key_from_proto(key) for key in request.keys
+            ] == [ObjectKey(b"chunk", "model", 0)]
+            assert {
+                key: p2p_messages.memory_layout_desc_from_proto(layout)
+                for key, layout in request.group_layout_descs.items()
+            } == layouts
+            return p2p_pb.P2pLookupAndLockResponse(task_id=41)
 
-        @request_handler(HandlerType.BLOCKING)
+        @request_handler()
         def p2p_query_lookup_results(
-            self, task_id: int
-        ) -> list[TransferChannelAddress] | None:
-            return None if task_id == 0 else addresses
+            self, request: p2p_pb.P2pQueryLookupResultsRequest
+        ) -> p2p_pb.P2pQueryLookupResultsResponse:
+            return p2p_pb.P2pQueryLookupResultsResponse(
+                addresses=p2p_pb.TransferChannelAddressList(
+                    addresses=[
+                        p2p_messages.transfer_address_to_proto(item)
+                        for item in addresses
+                    ]
+                )
+                if request.task_id
+                else None
+            )
 
-        @request_handler(HandlerType.BLOCKING)
-        def p2p_unlock_objects(self, keys: list[ObjectKey]) -> None:
-            unlocked.extend(keys)
+        @request_handler()
+        def p2p_unlock_objects(
+            self, request: p2p_pb.P2pUnlockObjectsRequest
+        ) -> p2p_pb.P2pUnlockObjectsResponse:
+            unlocked.extend(
+                p2p_messages.object_key_from_proto(key) for key in request.keys
+            )
+            return p2p_pb.P2pUnlockObjectsResponse()
 
-        @request_handler(HandlerType.BLOCKING)
+        @request_handler()
         def p2p_reserve_write(
-            self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc
-        ) -> list[TransferChannelAddress]:
-            assert [key.chunk_hash for key in keys] == [b"a", b"b"]
-            assert layout_desc == layouts[0]
-            return write_addresses
+            self, request: p2p_pb.P2pReserveWriteRequest
+        ) -> p2p_pb.P2pReserveWriteResponse:
+            assert [
+                p2p_messages.object_key_from_proto(key).chunk_hash
+                for key in request.keys
+            ] == [b"a", b"b"]
+            assert (
+                p2p_messages.memory_layout_desc_from_proto(request.layout_desc)
+                == layouts[0]
+            )
+            return p2p_pb.P2pReserveWriteResponse(
+                addresses=[
+                    p2p_messages.transfer_address_to_proto(item)
+                    for item in write_addresses
+                ]
+            )
 
-        @request_handler(HandlerType.BLOCKING)
+        @request_handler()
         def p2p_finish_write(
-            self, keys: list[ObjectKey], succeeded: list[bool]
-        ) -> list[bool]:
-            assert [key.chunk_hash for key in keys] == [b"a", b"b"]
-            return [not flag for flag in succeeded]
+            self, request: p2p_pb.P2pFinishWriteRequest
+        ) -> p2p_pb.P2pFinishWriteResponse:
+            assert [
+                p2p_messages.object_key_from_proto(key).chunk_hash
+                for key in request.keys
+            ] == [b"a", b"b"]
+            return p2p_pb.P2pFinishWriteResponse(
+                committed=[not flag for flag in request.succeeded]
+            )
 
     class Worker:
         def close(self) -> None:
             pass
 
         @request_handler()
-        def noop(self) -> str:
-            return "worker"
+        def noop(
+            self, _request: management_pb.NoopRequest
+        ) -> management_pb.NoopResponse:
+            return management_pb.NoopResponse(message="worker")
 
     key_file = tmp_path / "key"
     key_file.write_text("secret\n")
@@ -264,7 +307,7 @@ def test_independent_peer_channel(
     peer_server = build_grpc_request_server(
         modules_for_service(modules, "p2p"),
         replace(config, port=config.p2p_config.rpc_port),
-        rpc_client=P2PClient,
+        service_package=p2p_services,
     )
     engine = MPCacheServer(peer.context, modules, peer_server)
     peer_server.start()
@@ -281,7 +324,10 @@ def test_independent_peer_channel(
     client = P2PClient(peer_url, api_key="secret")
     unauthorized = P2PClient(peer_url, api_key="wrong")
     try:
-        assert worker_client.noop().result(5) == "worker"
+        assert (
+            worker_client.noop(management_pb.NoopRequest()).result(5).message
+            == "worker"
+        )
         assert client.p2p_lookup_and_lock(keys, layouts).result(5) == 41
         assert client.p2p_query_lookup_results(0).result(5) is None
         assert client.p2p_query_lookup_results(41).result(5) == addresses
@@ -299,9 +345,14 @@ def test_independent_peer_channel(
             unauthorized.p2p_query_lookup_results(41).result(5)
         peer_server.close(wait=True)
         # Closing P2P leaves worker RPCs alive and releases the peer listener.
-        assert worker_client.noop().result(5) == "worker"
+        assert (
+            worker_client.noop(management_pb.NoopRequest()).result(5).message
+            == "worker"
+        )
         replacement = build_grpc_request_server(
-            [peer], replace(config, port=peer_port), rpc_client=P2PClient
+            [peer],
+            replace(config, port=peer_port),
+            service_package=p2p_services,
         )
         replacement.close(wait=True)
     finally:

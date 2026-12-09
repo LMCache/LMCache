@@ -21,10 +21,10 @@ from lmcache.v1.client.transfer_context.base import compute_kv_layout
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
 )
-from lmcache.v1.common.custom_types import (
-    RegisterEngineDrivenContextResponse,
-)
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client.engine_driven_service_pb2 import (
+    RegisterKvCacheEngineDrivenContextResponse,
+)
 
 # Shapes are (kv planes, blocks, block size, heads, head size). gemma-4's real
 # situation: the wide group has half the hidden size and twice the block size, so
@@ -74,7 +74,7 @@ def test_groups_with_unequal_block_sizes_register_the_whole_chunk() -> None:
     def _register(payload: Any) -> Any:
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
+        future.result.return_value = RegisterKvCacheEngineDrivenContextResponse(
             shm_name="lmcache_l1_pool_mixed", pool_size=4096
         )
         return future

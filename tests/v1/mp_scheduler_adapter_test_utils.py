@@ -20,7 +20,11 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     ParallelStrategy,
 )
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.descriptors import client_method_name, iter_methods
 
 
 class _NoopHeartbeatThread:
@@ -58,15 +62,21 @@ def make_request_client(chunk_size: int) -> MagicMock:
         chunk_size: LMCache chunk size the server reports.
 
     Returns:
-        A ``RequestClient``-spec mock.
+        A mock limited to the worker RPC names.
     """
-    client = MagicMock(spec=RequestClient)
-    client.get_chunk_size.return_value = ready_future(chunk_size)
+    client = MagicMock(
+        spec=[client_method_name(m.name) for _, m in iter_methods()] + ["close"]
+    )
+    client.get_chunk_size.return_value = ready_future(
+        management_pb.GetChunkSizeResponse(chunk_size=chunk_size)
+    )
     client.lookup.return_value = MessagingFuture()
     client.query_prefetch_status.return_value = MessagingFuture()
-    client.free_lookup_locks.return_value = ready_future(None)
-    client.clear.return_value = ready_future(None)
-    client.end_session.return_value = ready_future(None)
+    client.free_lookup_locks.return_value = ready_future(
+        lookup_pb.FreeLookupLocksResponse()
+    )
+    client.clear.return_value = ready_future(management_pb.ClearResponse())
+    client.end_session.return_value = ready_future(lookup_pb.EndSessionResponse())
     return client
 
 

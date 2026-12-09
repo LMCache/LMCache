@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal, cast
 import importlib
 import queue
@@ -16,8 +17,8 @@ import time
 
 # Third Party
 import grpc
+import msgspec
 import pytest
-import torch
 
 # First Party
 from lmcache.v1.client.kv_event_subscriber import (
@@ -30,18 +31,10 @@ from lmcache.v1.client.transport.grpc_impl.client import (
 )
 from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
-    CBMatchResult,
-    CBUnifiedLookupResult,
     IPCCacheServerKey,
     KVEventBatch,
-    KVEventRecord,
-    PrepareRetrieveResponse,
-    PrepareStoreResponse,
-    RegisterEngineDrivenContextPayload,
-    RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.token_codec import pack_token_ids
-from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.ext_server_module import ExtServerModuleRouter
 from lmcache.v1.multiprocess.modules.blend import BlendModule
@@ -69,32 +62,43 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server import (
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
     build_grpc_request_server,
 )
-from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
-    validate_method_handler,
-)
-from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
 from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.grpc import proto_codec
-from lmcache.v1.transport.grpc.codecs import (
-    get_message_codec_registry,
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services
+from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
 )
 from lmcache.v1.transport.grpc.descriptors import (
+    client_method_name,
     get_service_bindings,
     iter_methods,
 )
-from lmcache.v1.transport.grpc.method_registry import (
-    get_method_codec_registry,
+from lmcache.v1.transport.grpc.messages import (
+    block_ids_to_proto,
+    cache_key_from_proto,
+    cache_key_to_proto,
 )
 from lmcache.v1.transport.grpc.utils import (
     CONNECT_TIMEOUT_MS,
     INITIAL_RECONNECT_BACKOFF_MS,
     MAX_RECONNECT_BACKOFF_MS,
 )
-from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
@@ -148,120 +152,134 @@ class _Calls:
 @pytest.fixture(params=_GRPC_SERVER_MODES)
 def grpc_client(
     request: pytest.FixtureRequest,
-) -> Iterator[tuple[RequestClient, _Calls]]:
+) -> Iterator[tuple[GrpcMultiprocessClient, _Calls]]:
     calls = _Calls()
 
     class FakeModules:
         @request_handler(HandlerType.BLOCKING)
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
-            calls.lookup = (key, tp_size)
+        def lookup(self, request: lookup_pb.LookupRequest) -> lookup_pb.LookupResponse:
+            calls.lookup = (cache_key_from_proto(request.key), request.tp_size)
+            return lookup_pb.LookupResponse()
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
         def store(
-            self,
-            key: IPCCacheServerKey,
-            instance_id: int,
-            block_ids: list[list[int]],
-            event_ipc_handle: bytes,
-        ) -> tuple[bytes, bool]:
-            assert instance_id == 7
-            assert block_ids == [[1, 2], [3]]
-            assert event_ipc_handle == b"input-event"
-            return b"output-event", key.model_name == "model"
-
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
-        def prepare_store(
-            self,
-            key: IPCCacheServerKey,
-            instance_id: int,
-            skipped_chunks: tuple[tuple[int, ...], ...] = (),
-        ) -> PrepareStoreResponse:
-            assert key.request_configs == {"blend": True}
-            assert instance_id == 7
-            return PrepareStoreResponse(
-                context={
-                    "slots": [{"offset": 8}],
-                    "chunk_indices": [2],
-                    "skipped": [list(g) for g in skipped_chunks],
-                }
+            self, request: lmcache_driven_pb.StoreRequest
+        ) -> lmcache_driven_pb.StoreResponse:
+            assert request.instance_id == 7
+            assert [list(group.block_ids) for group in request.gpu_block_ids] == [
+                [1, 2],
+                [3],
+            ]
+            assert request.event_ipc_handle == b"input-event"
+            return lmcache_driven_pb.StoreResponse(
+                result=common_pb.EventIpcHandleResult(
+                    event_ipc_handle=b"output-event",
+                    success=request.key.model_name == "model",
+                )
             )
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
+        def prepare_store(
+            self, request: engine_driven_pb.PrepareStoreRequest
+        ) -> engine_driven_pb.PrepareStoreResponse:
+            assert msgspec.msgpack.decode(request.key.encoded_request_configs) == {
+                "blend": True,
+            }
+            assert request.instance_id == 7
+            return engine_driven_pb.PrepareStoreResponse(
+                encoded_context=msgspec.msgpack.encode(
+                    {
+                        "slots": [{"offset": 8}],
+                        "chunk_indices": [2],
+                        "skipped": [
+                            list(group.indices) for group in request.skipped_chunks
+                        ],
+                    }
+                )
+            )
+
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
         def prepare_retrieve(
-            self,
-            key: IPCCacheServerKey,
-            instance_id: int,
-            chunk_start: int = 0,
-            chunk_count: int = 0,
-        ) -> PrepareRetrieveResponse:
-            assert key.request_configs == {"blend": True}
-            assert instance_id == 7
-            assert (chunk_start, chunk_count) == (2, 3)
-            return PrepareRetrieveResponse(
+            self, request: engine_driven_pb.PrepareRetrieveRequest
+        ) -> engine_driven_pb.PrepareRetrieveResponse:
+            assert msgspec.msgpack.decode(request.key.encoded_request_configs) == {
+                "blend": True,
+            }
+            assert request.instance_id == 7
+            assert (request.chunk_start, request.chunk_count) == (2, 3)
+            return engine_driven_pb.PrepareRetrieveResponse(
                 success=True,
                 data=b"retrieved",
-                context={"slot": 3},
+                encoded_context=msgspec.msgpack.encode({"slot": 3}),
             )
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            requires_client_affinity=True,
-        )
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
         def commit_retrieve(
-            self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
-        ) -> bool:
-            return failed
+            self, request: engine_driven_pb.CommitRetrieveRequest
+        ) -> engine_driven_pb.CommitRetrieveResponse:
+            return engine_driven_pb.CommitRetrieveResponse(success=request.failed)
 
         @request_handler()
         def register_kv_cache_engine_driven_context(
-            self, payload: RegisterEngineDrivenContextPayload
-        ) -> RegisterEngineDrivenContextResponse:
-            assert payload.num_physical_slots == 32
-            assert payload.chunk_size == 32
-            return RegisterEngineDrivenContextResponse("shared-memory", 4096)
+            self, request: engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest
+        ) -> engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse:
+            assert request.num_physical_slots == 32
+            assert request.chunk_size == 32
+            return engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+                shm_name="shared-memory",
+                pool_size=4096,
+            )
 
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
-            return instance_id == 7
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            return management_pb.PingResponse(ok=request.instance_id == 7)
 
         @request_handler(HandlerType.BLOCKING)
-        def clear(self, force: bool = False) -> None:
-            calls.clear_force = force
+        def clear(
+            self, request: management_pb.ClearRequest
+        ) -> management_pb.ClearResponse:
+            calls.clear_force = request.force
+            return management_pb.ClearResponse()
 
         @request_handler(operation="noop")
-        def debug(self) -> str:
-            return "ok"
+        def debug(
+            self, _request: management_pb.NoopRequest
+        ) -> management_pb.NoopResponse:
+            return management_pb.NoopResponse(message="ok")
 
-        @request_handler(
-            HandlerType.BLOCKING,
-            operation="report_block_allocation",
-        )
+        @request_handler(HandlerType.BLOCKING, operation="report_block_allocation")
         def report_block_allocations(
-            self,
-            instance_id: int,
-            model_name: str,
-            records: list[BlockAllocationRecord],
-        ) -> None:
-            calls.allocation = (instance_id, model_name, records)
+            self, request: management_pb.ReportBlockAllocationRequest
+        ) -> management_pb.ReportBlockAllocationResponse:
+            calls.allocation = (
+                request.instance_id,
+                request.model_name,
+                [
+                    BlockAllocationRecord(
+                        item.req_id, list(item.new_block_ids), list(item.new_token_ids)
+                    )
+                    for item in request.records
+                ],
+            )
+            return management_pb.ReportBlockAllocationResponse()
 
         @request_handler(HandlerType.BLOCKING)
         def cb_unified_lookup(
-            self, key: IPCCacheServerKey, tp_size: int
-        ) -> CBUnifiedLookupResult | None:
-            assert key.model_name == "model"
-            assert tp_size == 2
-            return CBUnifiedLookupResult(
-                prefix_coverage_tokens=16,
-                non_prefix_segments=[CBMatchResult(0, 2, 4, 6, b"hash")],
+            self, request: blend_pb.CbUnifiedLookupRequest
+        ) -> blend_pb.CbUnifiedLookupResponse:
+            assert request.key.model_name == "model"
+            assert request.tp_size == 2
+            return blend_pb.CbUnifiedLookupResponse(
+                payload=blend_pb.CbUnifiedLookupPayload(
+                    prefix_coverage_tokens=16,
+                    non_prefix_segments=[
+                        blend_pb.CbMatchResult(
+                            old_ed=2, cur_st=4, cur_ed=6, hash=b"hash"
+                        )
+                    ],
+                ),
             )
 
         @request_handler(HandlerType.BLOCKING)
@@ -294,92 +312,21 @@ def grpc_client(
         server.close()
 
 
-def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
-    """Every generated RPC has one codec derived from its gRPC service."""
-    bindings = get_service_bindings()
-    assert set(bindings) == {
+def test_generated_services_cover_server_module_handlers() -> None:
+    """Each generated operation is bound to a handler adapter."""
+    assert set(get_service_bindings()) == {
         _expected_grpc_service_name(module_type) for module_type in _GRPC_MODULE_TYPES
     }
+    peer_bindings = get_service_bindings(service_package=p2p_services)
+    assert set(peer_bindings) == {"P2PService"}
 
-    registry = get_method_codec_registry()
-    generated_methods = {method.full_name for _, method in iter_methods()}
-    assert set(registry.by_full_name) == generated_methods
-
-    lookup_codec = registry.by_full_name["lmcache.mp.LookupService.Lookup"]
-    assert lookup_codec.operation == "lookup"
-    assert lookup_codec.payload_types == (IPCCacheServerKey, int)
-    assert lookup_codec.response_type is type(None)
-
-    store_codec = registry.by_full_name["lmcache.mp.LMCacheDrivenService.Store"]
-    assert store_codec.payload_types == (
-        IPCCacheServerKey,
-        int,
-        list[list[int]],
-        bytes,
-    )
-    assert store_codec.response_type == tuple[bytes, bool]
-
-    clear_codec = registry.by_full_name["lmcache.mp.ManagementService.Clear"]
-    assert clear_codec.operation == "clear"
-    assert clear_codec.payload_types == (bool,)
-    assert clear_codec.request_decoder(clear_codec.request_encoder((), {})) == (False,)
-    assert clear_codec.request_decoder(
-        clear_codec.request_encoder((), {"force": True})
-    ) == (True,)
-
-    registration_codec = registry.by_full_name[
-        "lmcache.mp.EngineDrivenService.RegisterKvCacheEngineDrivenContext"
-    ]
-    registration_request = registration_codec.request_encoder(
-        (),
-        {
-            "instance_id": 7,
-            "model_name": "model",
-            "world_size": 2,
-            "block_size": 16,
-            "num_layers": 32,
-            "hidden_dim_size": 128,
-            "dtype_str": "float16",
-            "use_mla": False,
-            "chunk_size": 32,
-            "num_physical_slots": 32,
-        },
-    )
-    assert registration_codec.request_decoder(registration_request) == (
-        RegisterEngineDrivenContextPayload(
-            instance_id=7,
-            model_name="model",
-            world_size=2,
-            block_size=16,
-            num_layers=32,
-            hidden_dim_size=128,
-            dtype_str="float16",
-            use_mla=False,
-            chunk_size=32,
-            num_physical_slots=32,
-        ),
-    )
-    server_module_codec = registry.by_full_name[
-        "lmcache.mp.ExtensionService.ServerModuleCall"
-    ]
-    assert server_module_codec.operation == "server_module_call"
-    assert server_module_codec.payload_types == (ServerModuleCallRequest,)
-    assert server_module_codec.response_type is ServerModuleCallResponse
-
-
-def test_module_annotations_cover_and_match_generated_grpc_methods() -> None:
-    """Every generated RPC resolves to one compatible module annotation."""
+    generated = {client_method_name(method.name) for _, method in iter_methods()}
     handlers = {
-        registered.operation: registered.handler
+        registered.operation
         for module_type in _GRPC_MODULE_TYPES
         for registered in iter_request_handlers(module_type)
     }
-    registry = get_method_codec_registry()
-    codecs = tuple(registry.by_full_name.values())
-
-    assert set(handlers) == {codec.operation for codec in codecs}
-    for codec in codecs:
-        validate_method_handler(codec, handlers[codec.operation])
+    assert generated == handlers
 
 
 def test_grpc_client_import_does_not_load_server_implementation() -> None:
@@ -432,7 +379,7 @@ banned = (
     "cachetools",
     "lmcache.v1.distributed.utils",
     "lmcache.v1.transport.futures",
-    "lmcache.v1.transport.request_client",
+    "lmcache.v1.client.transport.grpc_impl.client",
 )
 
 
@@ -479,9 +426,7 @@ def test_client_channel_bounds_connect_timeout_and_reconnect_backoff(
 
     monkeypatch.setattr(grpc, "insecure_channel", record_channel)
 
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        "grpc://127.0.0.1:15706"
-    )
+    client = GrpcMultiprocessClient("grpc://127.0.0.1:15706")
     client.close()
 
     assert captured["grpc.min_reconnect_backoff_ms"] == CONNECT_TIMEOUT_MS
@@ -507,13 +452,11 @@ def test_client_connects_directly_when_a_proxy_is_set(
     )
     server = build_grpc_request_server([], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         # No module serves noop, so this answer can only come from the server.
         with pytest.raises(MPRequestError, match="UNIMPLEMENTED"):
-            client.noop().result(timeout=5)
+            client.noop(management_pb.NoopRequest()).result(timeout=5)
     finally:
         client.close()
         server.close()
@@ -538,7 +481,7 @@ def test_build_grpc_request_server_uses_configured_server_workers(
             max_gpu_workers: int,
             grpc_server_workers: int,
             authentication: Any,
-            rpc_client: type | None = None,
+            service_package: ModuleType = client_services,
         ) -> None:
             self.args = (
                 bind_url,
@@ -603,71 +546,18 @@ def test_grpc_server_registers_out_of_tree_services() -> None:
     assert len(registered_servers) == 1
 
 
-def test_service_message_codec_registry_round_trips_custom_types() -> None:
-    """Service-owned codecs handle only their registered protobuf types."""
-    registry = get_message_codec_registry()
-    common_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.common_pb2"
-    )
-    p2p_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.cache_server.p2p.p2p_service_pb2"
-    )
-
-    wrapper = CpuShmTensorWrapper(
-        torch.empty((2, 4), dtype=torch.float16), "/lmcache_codec_test"
-    )
-    wrapper_message = common_pb2.DeviceIpcWrapper()
-    wrapper_codec = registry.find(wrapper_message.DESCRIPTOR, type(wrapper))
-    assert wrapper_codec is not None
-    wrapper_codec.writer(wrapper_message, wrapper)
-    decoded_wrapper = wrapper_codec.reader(wrapper_message)
-    assert type(decoded_wrapper) is CpuShmTensorWrapper
-    assert decoded_wrapper == wrapper
-
-    shape = torch.Size([2, 4])
-    shape_message = p2p_service_pb2.TensorShape()
-    shape_codec = registry.find(shape_message.DESCRIPTOR, torch.Size)
-    assert shape_codec is not None
-    shape_codec.writer(shape_message, shape)
-    assert shape_codec.reader(shape_message) == shape
-
-
-def test_response_encoder_compiles_its_codec_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Encoding many responses compiles the structural codec only once."""
-    kv_event_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.cache_server.client.kv_event_service_pb2"
-    )
-    compiled: list[Any] = []
-    compile_message_codec = proto_codec._compile_message_codec
-
-    def counting_compile(descriptor: Any, py_type: Any) -> Any:
-        compiled.append(descriptor.full_name)
-        return compile_message_codec(descriptor, py_type)
-
-    monkeypatch.setattr(proto_codec, "_compile_message_codec", counting_compile)
-    encode = proto_codec.compile_response_encoder_for_type(
-        kv_event_service_pb2.KVEventBatch, KVEventBatch
-    )
-    record = KVEventRecord(1, "stored", "cpu", "model", [b"h"], None, [1, 2, 3])
-    batch = KVEventBatch(True, 1, 2, False, [record])
-
-    first = encode(batch).SerializeToString()
-    after_first = len(compiled)
-    for _ in range(3):
-        assert encode(batch).SerializeToString() == first
-    assert after_first > 0
-    assert len(compiled) == after_first
-
-
-def test_tcp_alias_reaches_grpc_server() -> None:
-    """A ``tcp://`` endpoint reaches a gRPC server."""
+def test_tcp_alias_preserves_caller_context() -> None:
+    """A ``tcp://`` endpoint reaches a gRPC server and leaves caller context open."""
 
     class Health:
         @request_handler()
-        def ping(self, instance_id: int | None) -> bool:
-            return instance_id is None
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            instance_id = (
+                request.instance_id if request.HasField("instance_id") else None
+            )
+            return management_pb.PingResponse(ok=instance_id is None)
 
     server = GrpcMultiprocessServer(
         "grpc://127.0.0.1:0",
@@ -680,11 +570,11 @@ def test_tcp_alias_reaches_grpc_server() -> None:
         server.start()
         url = f"tcp://127.0.0.1:{server.bound_port}"
         with closing(RequestClientFactory.create(url)) as client:
-            assert client.ping(None).result(timeout=5) is True
+            assert client.ping(management_pb.PingRequest()).result(timeout=5).ok
 
 
 def test_generated_grpc_services_communicate_end_to_end(
-    grpc_client: tuple[RequestClient, _Calls],
+    grpc_client: tuple[GrpcMultiprocessClient, _Calls],
 ) -> None:
     client, calls = grpc_client
     key = IPCCacheServerKey(
@@ -699,34 +589,76 @@ def test_generated_grpc_services_communicate_end_to_end(
         request_configs={"blend": True},
     )
 
-    assert client.lookup(key, 2).result(timeout=5) is None
+    key_pb = cache_key_to_proto(key)
+
+    assert (
+        client.lookup(lookup_pb.LookupRequest(key=key_pb, tp_size=2)).result(timeout=5)
+        == lookup_pb.LookupResponse()
+    )
     assert calls.lookup == (key, 2)
-    assert client.store(key, 7, [[1, 2], [3]], b"input-event").result(5) == (
+    store = client.store(
+        lmcache_driven_pb.StoreRequest(
+            key=key_pb,
+            instance_id=7,
+            gpu_block_ids=block_ids_to_proto([[1, 2], [3]]),
+            event_ipc_handle=b"input-event",
+        )
+    ).result(5)
+    assert (store.result.event_ipc_handle, store.result.success) == (
         b"output-event",
         True,
     )
-    assert client.prepare_store(key, 7).result(5) == PrepareStoreResponse(
-        context={"slots": [{"offset": 8}], "chunk_indices": [2], "skipped": []}
-    )
+    prepared = client.prepare_store(
+        engine_driven_pb.PrepareStoreRequest(key=key_pb, instance_id=7)
+    ).result(5)
+    assert msgspec.msgpack.decode(prepared.encoded_context) == {
+        "slots": [{"offset": 8}],
+        "chunk_indices": [2],
+        "skipped": [],
+    }
     # Per-group skipped chunks survive the proto round trip, empty groups too.
-    assert client.prepare_store(key, 7, ((0, 1), (), (3,))).result(
-        5
-    ) == PrepareStoreResponse(
-        context={
-            "slots": [{"offset": 8}],
-            "chunk_indices": [2],
-            "skipped": [[0, 1], [], [3]],
-        }
+    prepared = client.prepare_store(
+        engine_driven_pb.PrepareStoreRequest(
+            key=key_pb,
+            instance_id=7,
+            skipped_chunks=[
+                engine_driven_pb.ChunkIndexList(indices=indices)
+                for indices in ((0, 1), (), (3,))
+            ],
+        )
+    ).result(5)
+    assert msgspec.msgpack.decode(prepared.encoded_context) == {
+        "slots": [{"offset": 8}],
+        "chunk_indices": [2],
+        "skipped": [[0, 1], [], [3]],
+    }
+    retrieved = client.prepare_retrieve(
+        engine_driven_pb.PrepareRetrieveRequest(
+            key=key_pb, instance_id=7, chunk_start=2, chunk_count=3
+        )
+    ).result(5)
+    assert (retrieved.success, retrieved.data) == (True, b"retrieved")
+    assert msgspec.msgpack.decode(retrieved.encoded_context) == {"slot": 3}
+    assert (
+        client.commit_retrieve(
+            engine_driven_pb.CommitRetrieveRequest(
+                key=key_pb, instance_id=7, failed=True
+            )
+        )
+        .result(5)
+        .success
+        is True
     )
-    assert client.prepare_retrieve(key, 7, 2, 3).result(5) == PrepareRetrieveResponse(
-        success=True,
-        data=b"retrieved",
-        context={"slot": 3},
+    assert (
+        client.commit_retrieve(
+            engine_driven_pb.CommitRetrieveRequest(key=key_pb, instance_id=7)
+        )
+        .result(5)
+        .success
+        is False
     )
-    assert client.commit_retrieve(key, 7, True).result(5) is True
-    assert client.commit_retrieve(key, 7).result(5) is False
     registration = client.register_kv_cache_engine_driven_context(
-        RegisterEngineDrivenContextPayload(
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest(
             instance_id=7,
             model_name="model",
             world_size=2,
@@ -739,27 +671,57 @@ def test_generated_grpc_services_communicate_end_to_end(
             num_physical_slots=32,
         )
     ).result(5)
-    assert registration == RegisterEngineDrivenContextResponse("shared-memory", 4096)
-    assert client.ping(7).result(5) is True
-    assert client.clear().result(5) is None
+    assert registration == (
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+            shm_name="shared-memory", pool_size=4096
+        )
+    )
+    assert client.ping(management_pb.PingRequest(instance_id=7)).result(5).ok is True
+    assert client.clear(management_pb.ClearRequest()).result(5) == (
+        management_pb.ClearResponse()
+    )
     assert calls.clear_force is False
-    assert client.clear(force=True).result(5) is None
+    assert client.clear(management_pb.ClearRequest(force=True)).result(5) == (
+        management_pb.ClearResponse()
+    )
     assert calls.clear_force is True
-    assert client.noop().result(5) == "ok"
+    assert client.noop(management_pb.NoopRequest()).result(5).message == "ok"
 
     records = [BlockAllocationRecord("request", [4], [5, 6])]
-    assert client.report_block_allocation(7, "model", records).result(5) is None
+    assert (
+        client.report_block_allocation(
+            management_pb.ReportBlockAllocationRequest(
+                instance_id=7,
+                model_name="model",
+                records=[
+                    management_pb.BlockAllocationRecord(
+                        req_id=record.req_id,
+                        new_block_ids=record.new_block_ids,
+                        new_token_ids=record.new_token_ids,
+                    )
+                    for record in records
+                ],
+            )
+        ).result(5)
+        == management_pb.ReportBlockAllocationResponse()
+    )
     assert calls.allocation == (7, "model", records)
 
-    blend_result = client.cb_unified_lookup(key, 2).result(5)
-    assert blend_result == CBUnifiedLookupResult(
-        prefix_coverage_tokens=16,
-        non_prefix_segments=[CBMatchResult(0, 2, 4, 6, b"hash")],
+    blend_result = client.cb_unified_lookup(
+        blend_pb.CbUnifiedLookupRequest(key=key_pb, tp_size=2)
+    ).result(5)
+    assert blend_result == blend_pb.CbUnifiedLookupResponse(
+        payload=blend_pb.CbUnifiedLookupPayload(
+            prefix_coverage_tokens=16,
+            non_prefix_segments=[
+                blend_pb.CbMatchResult(old_ed=2, cur_st=4, cur_ed=6, hash=b"hash")
+            ],
+        )
     )
 
 
 def test_generated_grpc_server_module_call_round_trips(
-    grpc_client: tuple[RequestClient, _Calls],
+    grpc_client: tuple[GrpcMultiprocessClient, _Calls],
 ) -> None:
     client, _calls = grpc_client
 
@@ -785,10 +747,12 @@ def test_call_fails_like_a_timeout_when_the_server_goes_away(
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             entered.set()
             release.wait(10)
-            return True
+            return management_pb.PingResponse(ok=True)
 
     config = MPServerConfig(
         transport="grpc",
@@ -798,11 +762,9 @@ def test_call_fails_like_a_timeout_when_the_server_goes_away(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
-        future = client.ping(1)
+        future = client.ping(management_pb.PingRequest(instance_id=1))
         assert entered.wait(5)
         server.close()
         with pytest.raises(TimeoutError) as info:
@@ -825,7 +787,9 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
 
     class Module:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, _request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
             nonlocal running, peak
             with lock:
                 running += 1
@@ -833,11 +797,15 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
             time.sleep(0.02)
             with lock:
                 running -= 1
-            return True
+            return management_pb.PingResponse(ok=True)
 
         @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
-        def clear(self, force: bool = False) -> None:
+        def clear(
+            self, request: management_pb.ClearRequest
+        ) -> management_pb.ClearResponse:
+            force = request.force
             affinity_threads.setdefault(int(force), set()).add(threading.get_ident())
+            return management_pb.ClearResponse()
 
     config = MPServerConfig(
         transport="grpc",
@@ -850,11 +818,16 @@ def test_grpc_server_keeps_handler_concurrency(grpc_server_mode: str) -> None:
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
     url = f"grpc://127.0.0.1:{server.bound_port}"
-    clients = [GrpcMultiprocessClient(url) for _ in range(2)]  # type: ignore[abstract]
+    clients = [GrpcMultiprocessClient(url) for _ in range(2)]
     try:
-        assert all(f.result(5) for f in [clients[0].ping(i) for i in range(8)])
+        pings = [
+            clients[0].ping(management_pb.PingRequest(instance_id=i)) for i in range(8)
+        ]
+        assert all(f.result(5).ok for f in pings)
         for client, force in zip(clients, (False, True), strict=True):
-            for future in [client.clear(force=force) for _ in range(8)]:
+            for future in [
+                client.clear(management_pb.ClearRequest(force=force)) for _ in range(8)
+            ]:
                 future.result(5)
     finally:
         for client in clients:
@@ -874,17 +847,26 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
-            def read(closed: threading.Event) -> KVEventBatch:
+            self, request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
+            model_name = request.model_name
+
+            def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
                 nonlocal reads
                 if closed.is_set():
                     raise StopIteration
                 reads += 1
-                record = KVEventRecord(
-                    reads, "store", "cpu", model_name, [b"h"], None, [1] * 4096
+                record = kv_event_pb.KVEventRecord(
+                    seq=reads,
+                    kind="store",
+                    medium="cpu",
+                    model_name=model_name,
+                    block_hashes=[b"h"],
+                    token_ids=[1] * 4096,
                 )
-                return KVEventBatch(True, 1, reads, False, [record])
+                return kv_event_pb.KVEventBatch(
+                    enabled=True, incarnation=1, next_cursor=reads, events=[record]
+                )
 
             return MessagingStream(read, lambda: None)
 
@@ -898,9 +880,13 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
-        stream = client.subscribe_kv_events(1, "model", 0, 16)
+        stream = client.subscribe_kv_events(
+            kv_event_pb.SubscribeKvEventsRequest(
+                instance_id=1, model_name="model", cursor=0, max_events=16
+            )
+        )
         next(stream)
         # Reads stop once the flow-control window is full.
         deadline = time.monotonic() + 10
@@ -937,7 +923,7 @@ def test_auto_server_mode_follows_pygrpc_native(
     assert config.grpc_server_mode == "auto"
     worker = build_grpc_request_server([], config)
     try:
-        p2p = build_grpc_request_server([], config, rpc_client=P2PClient)
+        p2p = build_grpc_request_server([], config, service_package=p2p_services)
         try:
             assert type(worker) is expected
             assert type(p2p) is expected
@@ -957,21 +943,26 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
-        ) -> MessagingStream[KVEventBatch]:
+            self, _request: kv_event_pb.SubscribeKvEventsRequest
+        ) -> MessagingStream[kv_event_pb.KVEventBatch]:
             nonlocal subscriptions
             subscriptions += 1
             attempt = subscriptions
             sent = False
 
-            def read(closed: threading.Event) -> KVEventBatch:
+            def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
                 nonlocal sent
                 if not sent:
                     sent = True
-                    return KVEventBatch(True, attempt, attempt, False, [])
+                    return kv_event_pb.KVEventBatch(
+                        enabled=True,
+                        incarnation=attempt,
+                        next_cursor=attempt,
+                        lost=False,
+                    )
                 if attempt == 1:
                     if failure == "encode":
-                        return cast(KVEventBatch, object())
+                        return kv_event_pb.KVEventBatch.FromString(b"\xff")
                     raise RuntimeError("event bus failed")
                 closed.wait()
                 raise StopIteration
@@ -986,7 +977,7 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     updates: list[KVEventBatch | KVEventStreamClosed] = []
     resubscribed = threading.Event()
 
@@ -1042,12 +1033,17 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
 
     class BlockingModule:
         @request_handler(HandlerType.BLOCKING)
-        def ping(self, instance_id: int | None) -> bool:
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> management_pb.PingResponse:
+            instance_id = (
+                request.instance_id if request.HasField("instance_id") else None
+            )
             entered.put(None)
             assert release.wait(10)
             if instance_id == 0:
                 raise RuntimeError("handler failed")
-            return True
+            return management_pb.PingResponse(ok=True)
 
     server = GrpcMultiprocessServer(
         "grpc://127.0.0.1:0",
@@ -1057,11 +1053,12 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
     )
     server.add_modules([BlockingModule()])
     server.start()
-    client = GrpcMultiprocessClient(  # type: ignore[abstract]
-        f"grpc://127.0.0.1:{server.bound_port}"
-    )
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     try:
-        futures = [client.ping(i) for i in range(max_cpu_workers + 1)]
+        futures = [
+            client.ping(management_pb.PingRequest(instance_id=i))
+            for i in range(max_cpu_workers + 1)
+        ]
         for _ in range(max_cpu_workers):
             entered.get(timeout=5)
         with pytest.raises(queue.Empty):
@@ -1069,8 +1066,8 @@ def test_grpc_normal_worker_limit_and_error_release(max_cpu_workers: int) -> Non
         release.set()
         with pytest.raises(MPRequestError, match="handler failed"):
             futures[0].result(5)
-        assert all(future.result(5) for future in futures[1:])
-        assert client.ping(1).result(5) is True
+        assert all(future.result(5).ok for future in futures[1:])
+        assert client.ping(management_pb.PingRequest(instance_id=1)).result(5).ok
     finally:
         release.set()
         client.close()

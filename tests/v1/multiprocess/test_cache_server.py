@@ -12,6 +12,7 @@ import torch
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -24,7 +25,6 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
-from lmcache.v1.transport.request_client import RequestClient
 
 # Configuration constants
 SERVER_HOST = "localhost"
@@ -151,7 +151,7 @@ BLOCKS_PER_KEY = 16
 
 
 def lookup_all(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     keys: list[IPCCacheServerKey],
     timeout: float = DEFAULT_TIMEOUT,
 ) -> int:
@@ -196,7 +196,7 @@ def _recorded_event_handle() -> bytes:
 
 
 def store_keys(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     keys: list[IPCCacheServerKey],
     instance_id: int,
     gpu_block_ids: list[int],
@@ -214,7 +214,7 @@ def store_keys(
 
 
 def retrieve_keys(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     keys: list[IPCCacheServerKey],
     instance_id: int,
     gpu_block_ids: list[int],
@@ -318,7 +318,7 @@ def server_process(
 def client(
     server_process: mp.Process,
     request_transport: RequestTransport,
-) -> Generator[RequestClient, None, None]:
+) -> Generator[GrpcMultiprocessClient, None, None]:
     """
     Fixture that provides a request client for each test function.
     """
@@ -345,7 +345,7 @@ def client_context() -> Generator[ClientContext, None, None]:
 
 @pytest.fixture(scope="function")
 def registered_instance(
-    client: RequestClient, client_context: ClientContext
+    client: GrpcMultiprocessClient, client_context: ClientContext
 ) -> Generator[int, None, None]:
     """
     Fixture that registers a KV cache instance and returns the instance ID.
@@ -396,7 +396,7 @@ def test_server_running(server_process: mp.Process):
 
 
 def test_register_unregister_kv_cache(
-    client: RequestClient, client_context: ClientContext
+    client: GrpcMultiprocessClient, client_context: ClientContext
 ):
     """
     Test registering and unregistering a KV cache.
@@ -425,7 +425,7 @@ def test_register_unregister_kv_cache(
 
 
 def test_store_and_lookup(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -451,7 +451,7 @@ def test_store_and_lookup(
 
 
 def test_store_fails_closed_on_incomplete_block_ids(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -488,7 +488,7 @@ def test_store_fails_closed_on_incomplete_block_ids(
 
 
 def test_store_retrieve_verify(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -539,7 +539,7 @@ def test_store_retrieve_verify(
 
 
 def test_retrieve_partial_miss(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -597,7 +597,7 @@ def test_retrieve_partial_miss(
 
 
 def test_multiple_retrieve_operations(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -678,7 +678,7 @@ def test_multiple_retrieve_operations(
 
 
 def test_multiple_store_operations(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -705,7 +705,7 @@ def test_multiple_store_operations(
 
 
 def test_get_chunk_size(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
 ):
     """
     Test retrieving the chunk size from the server.

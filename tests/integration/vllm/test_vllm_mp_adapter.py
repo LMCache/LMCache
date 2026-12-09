@@ -31,6 +31,7 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     ParallelStrategy,
     get_lmcache_chunk_size,
 )
+from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
@@ -49,7 +50,18 @@ from lmcache.v1.platform.ipc_policy import (
 )
 from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.descriptors import client_method_name, iter_methods
 
 # Test helpers
 from tests.v1.mp_scheduler_adapter_test_utils import (
@@ -65,15 +77,20 @@ class FakeRequestClient:
     def __init__(self, *_args, **_kwargs) -> None:
         self.closed = False
 
-    def get_experimental(self):
+    def get_experimental(self, _request):
         """Advertise no optional server capabilities."""
         future: MessagingFuture = MessagingFuture()
-        future.set_result([])
+        future.set_result(management_pb.GetExperimentalResponse())
         return future
 
     def close(self) -> None:
         """Record that the client was closed."""
         self.closed = True
+
+
+def _client_spec() -> list[str]:
+    """Return the public attributes of ``GrpcMultiprocessClient``."""
+    return [client_method_name(method.name) for _, method in iter_methods()] + ["close"]
 
 
 def _parallel_strategy(
@@ -107,7 +124,9 @@ def _event_adapter(
 ) -> tuple[LMCacheMPSchedulerAdapter, MagicMock, list[Callable]]:
     """Use cancellable streams at the stubbed network boundary."""
     _, client, _ = fake_adapter
-    client.get_experimental.return_value.result.return_value = []
+    client.get_experimental.return_value.result.return_value = (
+        management_pb.GetExperimentalResponse()
+    )
     senders = []
     ready = threading.Event()
 
@@ -124,7 +143,7 @@ def _event_adapter(
                 raise StopIteration
             if isinstance(value, Exception):
                 raise value
-            return value
+            return _batch_message(value)
 
         def cancel() -> None:
             if processed is not None:
@@ -153,6 +172,27 @@ def _event_adapter(
     )
     assert ready.wait(5)
     return adapter, client, senders
+
+
+def _batch_message(batch: KVEventBatch) -> kv_event_pb.KVEventBatch:
+    return kv_event_pb.KVEventBatch(
+        enabled=batch.enabled,
+        incarnation=batch.incarnation,
+        next_cursor=batch.next_cursor,
+        lost=batch.lost,
+        events=[
+            kv_event_pb.KVEventRecord(
+                seq=event.seq,
+                kind=event.kind,
+                medium=event.medium,
+                model_name=event.model_name,
+                block_hashes=event.block_hashes,
+                parent_block_hash=event.parent_block_hash,
+                token_ids=event.token_ids,
+            )
+            for event in batch.events
+        ],
+    )
 
 
 def _event_record(kind: str = "stored", chunk: bytes = b"chunk") -> KVEventRecord:
@@ -277,12 +317,12 @@ def _make_scheduler_adapter(
 ) -> tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]:
     """Build scheduler reset state around transport-neutral client mocks."""
     clients: dict[str, MagicMock] = {
-        server: MagicMock(name=f"req_client[{server}]", spec=RequestClient)
+        server: MagicMock(name=f"req_client[{server}]", spec=_client_spec())
         for server in servers
     }
     adapter = LMCacheMPSchedulerAdapter.__new__(LMCacheMPSchedulerAdapter)
     adapter._server_urls = servers
-    adapter.req_clients = cast(dict[str, RequestClient], clients)
+    adapter.req_clients = cast(dict[str, GrpcMultiprocessClient], clients)
     adapter._mq_timeout = 5.0
     adapter._health_events = {}
     for server in servers:
@@ -316,7 +356,9 @@ def test_get_lmcache_chunk_size_resolves_client_effective_size(
     expected: int,
 ) -> None:
     client = MagicMock()
-    client.get_chunk_size.return_value.result.return_value = server_minimum
+    client.get_chunk_size.return_value.result.return_value = (
+        management_pb.GetChunkSizeResponse(chunk_size=server_minimum)
+    )
 
     assert (
         get_lmcache_chunk_size(
@@ -327,12 +369,14 @@ def test_get_lmcache_chunk_size_resolves_client_effective_size(
         == expected
     )
 
-    client.get_chunk_size.assert_called_once_with()
+    client.get_chunk_size.assert_called_once_with(management_pb.GetChunkSizeRequest())
 
 
 def test_get_lmcache_chunk_size_rejects_non_positive_client_minimum() -> None:
     client = MagicMock()
-    client.get_chunk_size.return_value.result.return_value = 256
+    client.get_chunk_size.return_value.result.return_value = (
+        management_pb.GetChunkSizeResponse(chunk_size=256)
+    )
 
     with pytest.raises(ValueError, match="client minimum chunk size"):
         get_lmcache_chunk_size(
@@ -341,7 +385,7 @@ def test_get_lmcache_chunk_size_rejects_non_positive_client_minimum() -> None:
             client_minimum_chunk_size=0,
         )
 
-    client.get_chunk_size.assert_called_once_with()
+    client.get_chunk_size.assert_called_once_with(management_pb.GetChunkSizeRequest())
 
 
 def _patch_transfer_context_factory(
@@ -355,7 +399,7 @@ def _patch_transfer_context_factory(
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -386,9 +430,8 @@ def _return_future_from_request_methods(
     future: MagicMock,
 ) -> None:
     """Configure every request method on a client mock with one future."""
-    for name, method in RequestClient.__dict__.items():
-        if not name.startswith("_") and name != "close" and callable(method):
-            getattr(client, name).return_value = future
+    for _, method in iter_methods():
+        getattr(client, client_method_name(method.name)).return_value = future
 
 
 def _cuda_kv_caches() -> dict[str, Any]:
@@ -413,7 +456,7 @@ def fake_adapter(monkeypatch):
     """Build an adapter with the network boundary stubbed. Returns
     ``(adapter, req_client, future)``; ``future.result()`` defaults to succeed.
     ``HeartbeatThread`` is replaced by ``FakeHeartbeatThread``."""
-    req_client = MagicMock(name="req_client", spec=RequestClient)
+    req_client = MagicMock(name="req_client", spec=_client_spec())
     _patch_request_client_factory(monkeypatch, req_client)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
 
@@ -421,7 +464,14 @@ def fake_adapter(monkeypatch):
     future.result.return_value = None
     _return_future_from_request_methods(req_client, future)
     req_client.get_experimental.return_value = MagicMock()
-    req_client.get_experimental.return_value.result.return_value = []
+    req_client.get_experimental.return_value.result.return_value = (
+        management_pb.GetExperimentalResponse()
+    )
+    registered = MagicMock(name="engine_driven_register_future")
+    registered.result.return_value = (
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    )
+    req_client.register_kv_cache_engine_driven_context.return_value = registered
 
     FakeHeartbeatThread.instances.clear()
     FakeHeartbeatThread.start_hook = None
@@ -441,6 +491,9 @@ def fake_adapter(monkeypatch):
         "kv_wrapper_fds_delivered",
         lambda wrappers, fd_channel_path, timeout: nullcontext(),
     )
+    monkeypatch.setattr(
+        worker_transfer, "device_ipc_to_proto", lambda _: common_pb.DeviceIpcWrapper()
+    )
     # ``vllm_layout_hints`` returns a ``LayoutHints`` (TypedDict / dict at
     # runtime); stub it with an empty dict.
     monkeypatch.setattr(
@@ -459,7 +512,7 @@ def snapshot_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]]]:
     """Construct a scheduler with independent mock clients for two servers."""
-    clients = {url: MagicMock(spec=RequestClient) for url in ("server-a", "server-b")}
+    clients = {url: MagicMock(spec=_client_spec()) for url in ("server-a", "server-b")}
     for client in clients.values():
         client.report_request_snapshot.return_value.query.return_value = False
     monkeypatch.setattr(
@@ -493,13 +546,23 @@ def test_request_snapshots_do_not_wait_for_previous_reports(
     adapter, clients = snapshot_scheduler
     requests = (RequestSnapshotEntry("waiting", (1, 2, 3), -1, 1.0, "WAITING"),)
     adapter.report_request_snapshot(requests, "priority")
-    first = clients["server-a"].report_request_snapshot.call_args.args[0]
-    assert first.requests == requests
+    first = clients["server-a"].report_request_snapshot.call_args.args[0].snapshot
+    assert list(first.requests) == [
+        management_pb.RequestSnapshotEntry(
+            request_id="waiting",
+            token_ids=[1, 2, 3],
+            priority=-1,
+            arrival_time=1.0,
+            status="WAITING",
+        )
+    ]
     assert first.model_name == "test-model"
     assert first.scheduling_policy == "priority"
     assert first.scheduler_id
     assert first.sequence > 0
-    clients["server-b"].report_request_snapshot.assert_called_once_with(first)
+    clients["server-b"].report_request_snapshot.assert_called_once_with(
+        management_pb.ReportRequestSnapshotRequest(snapshot=first)
+    )
 
     adapter.report_request_snapshot((), "priority")
     for client in clients.values():
@@ -508,11 +571,13 @@ def test_request_snapshots_do_not_wait_for_previous_reports(
         future.result.assert_not_called()
         future.wait.assert_not_called()
 
-    latest = clients["server-a"].report_request_snapshot.call_args.args[0]
-    assert latest.requests == ()
+    latest = clients["server-a"].report_request_snapshot.call_args.args[0].snapshot
+    assert not latest.requests
     assert latest.scheduler_id == first.scheduler_id
     assert latest.sequence > first.sequence
-    clients["server-b"].report_request_snapshot.assert_called_with(latest)
+    clients["server-b"].report_request_snapshot.assert_called_with(
+        management_pb.ReportRequestSnapshotRequest(snapshot=latest)
+    )
 
 
 def test_request_snapshots_skip_unhealthy_servers(
@@ -520,7 +585,7 @@ def test_request_snapshots_skip_unhealthy_servers(
 ) -> None:
     """Snapshot reporting respects the adapter's existing health decision."""
     adapter, clients = snapshot_scheduler
-    adapter.maybe_submit_lookup_request("lookup", list(range(256)))
+    adapter.maybe_submit_lookup_request("lookup", pack_token_ids(range(256)))
     FakeHeartbeatThread.instances[0].health_event.clear()
     assert not adapter.is_healthy
     assert adapter.report_request_snapshot((), "fcfs") is False
@@ -549,7 +614,7 @@ def test_scheduler_reset_cache_clears_every_server_without_force(
 
     expected_timeouts = {"server-a": 4.0, "server-b": 0.0}
     for server, client in clients.items():
-        client.clear.assert_called_once_with(force=False)
+        client.clear.assert_called_once_with(management_pb.ClearRequest(force=False))
         futures[server].result.assert_called_once_with(
             timeout=expected_timeouts[server]
         )
@@ -561,12 +626,14 @@ def test_scheduler_reset_cache_keeps_lookups_in_flight(
     """A lookup submitted before a reset still resolves after it."""
     client = make_request_client(chunk_size=256)
     adapter = make_scheduler_adapter(monkeypatch, {"server-a": client}, 16)
-    assert adapter.maybe_submit_lookup_request("req-1", list(range(512)))
+    assert adapter.maybe_submit_lookup_request("req-1", pack_token_ids(range(512)))
 
     assert adapter.reset_cache() is True
 
-    client.query_prefetch_status.return_value = ready_future(512)
-    client.lookup.return_value.set_result(None)
+    client.query_prefetch_status.return_value = ready_future(
+        lookup_pb.QueryPrefetchStatusResponse(chunk_count=512)
+    )
+    client.lookup.return_value.set_result(lookup_pb.LookupResponse())
     assert adapter.check_lookup_result("req-1") == 512
 
 
@@ -642,7 +709,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
     """The first lookup starts and retains every server heartbeat exactly once."""
     servers = ["tcp://server-a:5555", "tcp://server-b:5555"]
     clients: dict[str, MagicMock] = {
-        server: MagicMock(name=f"req_client[{server}]", spec=RequestClient)
+        server: MagicMock(name=f"req_client[{server}]", spec=_client_spec())
         for server in servers
     }
     for client in clients.values():
@@ -675,14 +742,14 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
     )
 
     assert FakeHeartbeatThread.instances == []
-    adapter.maybe_submit_lookup_request("request-1", list(range(256)))
+    adapter.maybe_submit_lookup_request("request-1", pack_token_ids(range(256)))
 
     assert len(FakeHeartbeatThread.instances) == len(servers)
     for heartbeat in FakeHeartbeatThread.instances:
         assert heartbeat.req_client in clients.values()
         assert heartbeat.calls == ["register_recover_callback", "start"]
 
-    adapter.maybe_submit_lookup_request("request-1", list(range(256)))
+    adapter.maybe_submit_lookup_request("request-1", pack_token_ids(range(256)))
     assert len(FakeHeartbeatThread.instances) == len(servers)
 
     adapter.shutdown()
@@ -694,7 +761,7 @@ def test_scheduler_starts_one_heartbeat_per_server_on_first_lookup(monkeypatch) 
 
 def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> None:
     server = "tcp://server-a:5555"
-    client = MagicMock(name="req_client", spec=RequestClient)
+    client = MagicMock(name="req_client", spec=_client_spec())
     client.lookup.return_value = MagicMock(name="lookup_future")
     monkeypatch.setattr(
         adapter_mod.RequestClientFactory, "create", lambda *_args, **_kwargs: client
@@ -712,7 +779,7 @@ def test_scheduler_recovery_keeps_mismatched_server_unhealthy(monkeypatch) -> No
         parallel_strategy=_parallel_strategy(),
         required_chunk_alignment=32,
     )
-    adapter.maybe_submit_lookup_request("request-1", list(range(256)))
+    adapter.maybe_submit_lookup_request("request-1", pack_token_ids(range(256)))
     heartbeat = FakeHeartbeatThread.instances[0]
 
     get_chunk_size.return_value = 512
@@ -911,7 +978,7 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -964,7 +1031,9 @@ def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
     assert adapter.kv_caches is cpu_kv
     req_client.register_kv_cache_engine_driven_context.assert_called_once()
     (payload,) = req_client.register_kv_cache_engine_driven_context.call_args.args
-    assert payload.worker_set_id == expected_set_id
+    assert (
+        payload.worker_set_id if payload.HasField("worker_set_id") else None
+    ) == expected_set_id
     assert adapter.create_recorded_event() is None
 
 
@@ -1220,7 +1289,7 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         _kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str | None,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -1564,21 +1633,29 @@ def test_worker_probes_selected_registration_and_skips_released_kv(
     adapter.submit_store_request("start-probe", _op([[0]]), None)
     probe = FakeHeartbeatThread.instances[0].probe_callback
     assert probe is not None
-    client.ping_registered.return_value.result.return_value = False
+    client.ping_registered.return_value.result.return_value = (
+        management_pb.PingRegisteredResponse(registered=False)
+    )
     assert probe() is False
     expected_type = (
         "register_kv_cache_engine_driven_context"
         if engine_driven
         else "register_kv_cache"
     )
-    client.ping_registered.assert_called_once_with(adapter.instance_id, expected_type)
+    client.ping_registered.assert_called_once_with(
+        management_pb.PingRegisteredRequest(
+            instance_id=adapter.instance_id, registration_type=expected_type
+        )
+    )
     client.ping_registered.reset_mock()
 
     adapter.unregister_kv_caches()
-    client.ping.return_value.result.return_value = True
+    client.ping.return_value.result.return_value = management_pb.PingResponse(ok=True)
     assert probe() is True
     client.ping_registered.assert_not_called()
-    client.ping.assert_called_once_with(adapter.instance_id)
+    client.ping.assert_called_once_with(
+        management_pb.PingRequest(instance_id=adapter.instance_id)
+    )
 
 
 def test_worker_rebuilds_context_when_registration_is_missing(
@@ -1587,13 +1664,17 @@ def test_worker_rebuilds_context_when_registration_is_missing(
     """The real heartbeat must recover a healthy worker whose entry was reaped."""
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
-    client.ping_registered.return_value.result.return_value = False
+    client.ping_registered.return_value.result.return_value = (
+        management_pb.PingRegisteredResponse(registered=False)
+    )
     old = contexts[0]
     replacement = MagicMock()
 
     def register(*args, **kwargs) -> None:
         assert not adapter.is_healthy
-        client.ping_registered.return_value.result.return_value = True
+        client.ping_registered.return_value.result.return_value = (
+            management_pb.PingRegisteredResponse(registered=True)
+        )
 
     replacement.register.side_effect = register
     monkeypatch.setattr(
@@ -1627,7 +1708,9 @@ def test_heartbeat_first_ping_runs_callback_before_setting_event() -> None:
     first successful ping invokes the recover callback while the event
     is still cleared, then sets the event."""
     req_client = MagicMock(name="req_client")
-    req_client.ping.return_value.result.return_value = True
+    req_client.ping.return_value.result.return_value = management_pb.PingResponse(
+        ok=True
+    )
     health_event = threading.Event()  # cleared: pessimistic start state
     heartbeat = HeartbeatThread(
         req_client=req_client,
@@ -1798,12 +1881,14 @@ def test_straggler_cycle_after_stop_skips_callback_and_event() -> None:
     ping_entered = threading.Event()
     release_ping = threading.Event()
 
-    def slow_ping(instance_id: int | None) -> MessagingFuture[bool]:
-        del instance_id
+    def slow_ping(
+        request: management_pb.PingRequest,
+    ) -> MessagingFuture[management_pb.PingResponse]:
+        del request
         ping_entered.set()
         release_ping.wait(timeout=10.0)
-        future: MessagingFuture[bool] = MessagingFuture()
-        future.set_result(True)
+        future: MessagingFuture[management_pb.PingResponse] = MessagingFuture()
+        future.set_result(management_pb.PingResponse(ok=True))
         return future
 
     req_client = MagicMock(name="req_client")
@@ -1878,7 +1963,7 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
         def transfer_ctx(self, value):
             pass
 
-    req_client = MagicMock(name="req_client", spec=RequestClient)
+    req_client = MagicMock(name="req_client", spec=_client_spec())
     _patch_request_client_factory(monkeypatch, req_client)
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
@@ -2021,7 +2106,7 @@ def test_recover_after_shutdown_discards_registered_ctx(
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -2270,7 +2355,7 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         kv_caches: dict[str, torch.Tensor],
         *,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
@@ -2373,7 +2458,12 @@ def test_pushed_cpu_events_preserve_transitions_without_worker_polls(
         for _ in range(10):
             assert adapter.get_kv_events() == []
         client.subscribe_kv_events.assert_called_once_with(
-            adapter.instance_id, "test-model", 0, 1024
+            kv_event_pb.SubscribeKvEventsRequest(
+                instance_id=adapter.instance_id,
+                model_name="test-model",
+                cursor=0,
+                max_events=1024,
+            )
         )
     finally:
         adapter.shutdown()
@@ -2427,7 +2517,7 @@ def test_stream_failure_or_loss_withdraws_announced_cpu_placements(
             assert len(senders) == 1
         else:
             assert reconnected.wait(5)
-            assert client.subscribe_kv_events.call_args.args[2] == 0
+            assert client.subscribe_kv_events.call_args.args[0].cursor == 0
             senders[-1](batch)
             assert isinstance(adapter.get_kv_events()[0], CacheStoreEvent)
     finally:

@@ -27,6 +27,8 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
 from lmcache.v1.multiprocess.modules.lookup import resolve_prefetched_obj_keys
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 # Test helpers
 from tests.v1.mp_scheduler_adapter_test_utils import (
@@ -137,7 +139,7 @@ def test_submit_sends_key_start_and_reports_whether_it_sent(
         "req", packed_token_ids=pack_token_ids(token_ids), start=3 * CHUNK_SIZE
     )
     client.lookup.assert_called_once()
-    key = client.lookup.call_args.args[0]
+    key = client.lookup.call_args.args[0].key
     assert (key.start, key.end) == (3 * CHUNK_SIZE, 8 * CHUNK_SIZE)
 
     # Second poll: the lookup is still in flight, so nothing is sent.
@@ -310,7 +312,11 @@ def test_all_covered_lookup_touches_and_submits_no_prefetch():
 
     ctx = _lookup_ctx(4)
     module = LookupModule(ctx)
-    module.lookup(_make_key(4, start_chunks=4), 1)
+    module.lookup(
+        lookup_pb.LookupRequest(
+            key=cache_key_to_proto(_make_key(4, start_chunks=4)), tp_size=1
+        )
+    )
 
     ctx.storage_manager.touch_cached_keys.assert_called_once()
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
@@ -331,11 +337,17 @@ def test_server_honors_the_lookup_key_start():
     from lmcache.v1.multiprocess.modules.lookup import LookupModule
 
     covered_ctx = _lookup_ctx(4)
-    LookupModule(covered_ctx).lookup(_make_key(4, start_chunks=2), 1)
+    LookupModule(covered_ctx).lookup(
+        lookup_pb.LookupRequest(
+            key=cache_key_to_proto(_make_key(4, start_chunks=2)), tp_size=1
+        )
+    )
     covered_ctx.storage_manager.touch_cached_keys.assert_called_once()
 
     plain_ctx = _lookup_ctx(4)
-    LookupModule(plain_ctx).lookup(_make_key(4), 1)
+    LookupModule(plain_ctx).lookup(
+        lookup_pb.LookupRequest(key=cache_key_to_proto(_make_key(4)), tp_size=1)
+    )
     plain_ctx.storage_manager.touch_cached_keys.assert_not_called()
 
 
@@ -357,7 +369,7 @@ def test_end_session_refreshes_both_tiers():
     session.get_hashes.return_value = [1, 2, 3, 4]
     ctx.session_manager.remove.return_value = session
 
-    LookupModule(ctx).end_session("r")
+    LookupModule(ctx).end_session(lookup_pb.EndSessionRequest(request_id="r"))
 
     ctx.storage_manager.touch_cached_keys.assert_called_once()
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]

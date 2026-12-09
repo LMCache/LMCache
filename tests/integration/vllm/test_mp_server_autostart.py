@@ -17,6 +17,9 @@ from lmcache.integration.vllm.mp_server_launcher import (
     maybe_start_mp_server_from_url,
     wait_for_mp_server_from_url,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 
 
 class FakeProcess:
@@ -55,14 +58,14 @@ class FakeFuture:
 
     def __init__(
         self,
-        result: bool | None = None,
+        result: management_pb.PingResponse | None = None,
         error: Exception | None = None,
     ) -> None:
         self.result_value = result
         self.error = error
         self.timeout: float | None = None
 
-    def result(self, timeout: float | None = None) -> bool | None:
+    def result(self, timeout: float | None = None) -> management_pb.PingResponse | None:
         """Return the configured result or raise the configured error."""
         self.timeout = timeout
         if self.error is not None:
@@ -74,18 +77,18 @@ class FakeRequestClient:
     """Minimal request client double for health checks."""
 
     instances: list["FakeRequestClient"] = []
-    future = FakeFuture(True)
+    future = FakeFuture(management_pb.PingResponse(ok=True))
 
     def __init__(self, server_url: str, api_key: str | None = None) -> None:
         self.server_url = server_url
         self.api_key = api_key
         self.closed = False
-        self.requests: list[int | None] = []
+        self.requests: list[management_pb.PingRequest] = []
         self.instances.append(self)
 
-    def ping(self, instance_id: int | None) -> FakeFuture:
+    def ping(self, request: management_pb.PingRequest) -> FakeFuture:
         """Record the request and return the configured fake future."""
-        self.requests.append(instance_id)
+        self.requests.append(request)
         return self.future
 
     def close(self) -> None:
@@ -741,7 +744,7 @@ def test_launcher_early_exit_raises_connection_error(monkeypatch) -> None:
 
 def test_health_probe_sends_ping_and_closes_client(monkeypatch) -> None:
     FakeRequestClient.instances = []
-    FakeRequestClient.future = FakeFuture(True)
+    FakeRequestClient.future = FakeFuture(management_pb.PingResponse(ok=True))
     patch_mp_health_modules(monkeypatch)
 
     assert launcher_mod.is_mp_server_healthy(
@@ -752,7 +755,7 @@ def test_health_probe_sends_ping_and_closes_client(monkeypatch) -> None:
     client = FakeRequestClient.instances[0]
     assert client.server_url == "tcp://localhost:5555"
     assert client.closed
-    assert client.requests == [None]
+    assert client.requests == [management_pb.PingRequest()]
     assert FakeRequestClient.future.timeout == 0.25
 
 
@@ -764,7 +767,7 @@ def test_health_probe_presents_the_configured_api_key(monkeypatch) -> None:
     ``lmcache.mp.api_key_file`` and never through the environment.
     """
     FakeRequestClient.instances = []
-    FakeRequestClient.future = FakeFuture(True)
+    FakeRequestClient.future = FakeFuture(management_pb.PingResponse(ok=True))
     patch_mp_health_modules(monkeypatch)
 
     assert launcher_mod.is_mp_server_healthy(

@@ -18,6 +18,11 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
 )
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 
 class CheckedFuture(MessagingFuture[Any]):
@@ -28,6 +33,16 @@ class CheckedFuture(MessagingFuture[Any]):
         assert timeout == 0, "lookup callback attempted a blocking future read"
         assert self.query(), "result read before the reply arrived"
         return super().result(timeout)
+
+
+ACK = lookup_pb.LookupResponse()
+
+
+def prefetch_status(
+    tokens: int | None = None,
+) -> lookup_pb.QueryPrefetchStatusResponse:
+    """Return a status reply, pending when ``tokens`` is None."""
+    return lookup_pb.QueryPrefetchStatusResponse(chunk_count=tokens)
 
 
 def ready(value: Any) -> MessagingFuture[Any]:
@@ -67,37 +82,46 @@ class Client:
         self.queries: list[str] = []
         self.frees: list[Any] = []
         self.ends: list[str] = []
-        self.free_ack = ready(None)
+        self.free_ack = ready(lookup_pb.FreeLookupLocksResponse())
         self.end_ack: MessagingFuture[Any] = MessagingFuture()
 
-    def get_chunk_size(self) -> MessagingFuture[Any]:
+    def get_chunk_size(
+        self, _request: management_pb.GetChunkSizeRequest
+    ) -> MessagingFuture[Any]:
         """Advertise the fixed chunk64 test geometry."""
-        return ready(64)
+        return ready(management_pb.GetChunkSizeResponse(chunk_size=64))
 
-    def get_experimental(self) -> MessagingFuture[Any]:
+    def get_experimental(
+        self, _request: management_pb.GetExperimentalRequest
+    ) -> MessagingFuture[Any]:
         """Advertise no optional server capabilities."""
-        return ready([])
+        return ready(management_pb.GetExperimentalResponse())
 
-    def lookup(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def lookup(self, request: lookup_pb.LookupRequest) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
-        assert key.world_size == 1 and tp_size == 1
+        key = cache_key_from_proto(request.key)
+        assert key.world_size == 1 and request.tp_size == 1
         self.lookups.append(key)
         return self.ack
 
-    def query_prefetch_status(self, request_id: str) -> MessagingFuture[Any]:
+    def query_prefetch_status(
+        self, request: lookup_pb.QueryPrefetchStatusRequest
+    ) -> MessagingFuture[Any]:
         """Return the next explicitly prepared status response."""
-        self.queries.append(request_id)
+        self.queries.append(request.request_id)
         assert self.replies, "duplicate status RPC while previous one is pending"
         return self.replies.popleft()
 
-    def free_lookup_locks(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def free_lookup_locks(
+        self, request: lookup_pb.FreeLookupLocksRequest
+    ) -> MessagingFuture[Any]:
         """Record released ranges and expose their acknowledgement."""
-        self.frees.append(key)
+        self.frees.append(cache_key_from_proto(request.key))
         return self.free_ack
 
-    def end_session(self, request_id: str) -> MessagingFuture[Any]:
+    def end_session(self, request: lookup_pb.EndSessionRequest) -> MessagingFuture[Any]:
         """Record session removal after its preceding obligations."""
-        self.ends.append(request_id)
+        self.ends.append(request.request_id)
         return self.end_ack
 
     def close(self) -> None:
@@ -163,7 +187,7 @@ def submit(adapter: LMCacheMPSchedulerAdapter, clients: list[Client]) -> None:
         request_configs={"tag": "value"},
     )
     for client in clients:
-        client.ack.set_result(None)
+        client.ack.set_result(ACK)
 
 
 def test_reserving_last_token_preserves_full_request_identity(
@@ -229,13 +253,13 @@ def test_explicit_blocking_status_reply_is_consumed_in_the_same_callback(
     try:
         assert waiting.wait(1)
         assert not done.is_set()
-        status.set_result(2 * 64)
+        status.set_result(prefetch_status(2 * 64))
         assert done.wait(1)
         assert not errors and results == [128]
         assert client.queries == ["r"]
         assert waits[0] is not None and 0 < waits[0] <= 5
     finally:
-        status.set_result(2 * 64)
+        status.set_result(prefetch_status(2 * 64))
         thread.join(timeout=6)
         assert not thread.is_alive()
 
@@ -253,7 +277,7 @@ def test_status_polling_is_nonblocking_by_default(
     submit(adapter, [client])
     assert adapter.check_lookup_result("r") is None
     assert client.queries == ["r"]
-    client.status.set_result(2 * 64)
+    client.status.set_result(prefetch_status(2 * 64))
     assert adapter.check_lookup_result("r") == 128
     assert client.queries == ["r"]
 
@@ -262,11 +286,11 @@ def test_blocking_status_none_defers_and_zero_is_cached(
     make_adapter: AdapterFactory,
 ) -> None:
     adapter, (client,) = make_adapter(nonblocking=False)
-    client.replies = deque([ready(None), ready(0)])
+    client.replies = deque([ready(prefetch_status()), ready(prefetch_status(0))])
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
     assert adapter.check_lookup_result("r") is None
     assert not client.queries
-    client.ack.set_result(None)
+    client.ack.set_result(ACK)
     assert client.queries == ["r"]
     assert adapter.check_lookup_result("r") == 0
     assert adapter.check_lookup_result("r") == 0
@@ -299,20 +323,20 @@ def test_ack_ordering_and_one_status_in_flight_per_server(
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
     assert adapter.check_lookup_result("r") is None
     assert not any(client.queries for client in clients)
-    clients[0].ack.set_result(None)
+    clients[0].ack.set_result(ACK)
     for _ in range(10):
         adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
         assert adapter.check_lookup_result("r") is None
     assert all(len(client.lookups) == 1 for client in clients)
     assert clients[0].queries == ["r"] and not clients[1].queries
-    clients[1].ack.set_result(None)
+    clients[1].ack.set_result(ACK)
     for _ in range(10):
         assert adapter.check_lookup_result("r") is None
     assert all(client.queries == ["r"] for client in clients)
-    clients[0].status.set_result(2 * 64)
+    clients[0].status.set_result(prefetch_status(2 * 64))
     for _ in range(10):
         assert adapter.check_lookup_result("r") is None
-    clients[1].status.set_result(2 * 64)
+    clients[1].status.set_result(prefetch_status(2 * 64))
     assert resolved(adapter) == 128
     assert [adapter.check_lookup_result("r") for _ in range(5)] == [128] * 5
     assert all(client.queries == ["r"] for client in clients)
@@ -323,12 +347,12 @@ def test_status_is_sent_when_its_own_server_acks(
 ) -> None:
     adapter, clients = make_adapter(2)
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    clients[0].ack.set_result(None)
+    clients[0].ack.set_result(ACK)
     assert clients[0].queries == ["r"] and not clients[1].queries
-    clients[1].ack.set_result(None)
+    clients[1].ack.set_result(ACK)
     assert all(client.queries == ["r"] for client in clients)
     for client in clients:
-        client.status.set_result(2 * 64)
+        client.status.set_result(prefetch_status(2 * 64))
     assert adapter.check_lookup_result("r") == 128
 
 
@@ -345,7 +369,7 @@ def test_end_session_waits_for_a_status_query_sent_on_ack(
 
     client.replies = deque([StatusFuture()])
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    client.ack.set_result(None)
+    client.ack.set_result(ACK)
     assert client.queries == ["r"]
 
     adapter.end_session("r")
@@ -357,7 +381,7 @@ def test_no_status_query_after_cleanup(make_adapter: AdapterFactory) -> None:
     adapter, (client,) = make_adapter()
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
     adapter.cleanup_lookup_result("r")
-    client.ack.set_result(None)
+    client.ack.set_result(ACK)
     assert not client.queries
     assert adapter.check_lookup_result("r") == 0
 
@@ -376,7 +400,7 @@ def test_timed_out_lookup_stays_a_miss_after_recovery(
     # The heartbeat brings the server back, then the late ack lands.
     for heartbeat in HEARTBEATS:
         heartbeat.health_event.set()
-    client.ack.set_result(None)
+    client.ack.set_result(ACK)
     assert adapter.check_lookup_result("r") == 0
     assert not client.queries
 
@@ -391,13 +415,13 @@ def test_none_is_unresolved_and_terminal_zero_is_cached(
 ) -> None:
     adapter, (client,) = make_adapter()
     submit(adapter, [client])
-    client.status.set_result(None)
+    client.status.set_result(prefetch_status())
     final = CheckedFuture()
     client.replies.append(final)
     for _ in range(5):
         assert adapter.check_lookup_result("r") is None
     assert client.queries == ["r", "r"]
-    final.set_result(chunks * 64)
+    final.set_result(prefetch_status(chunks * 64))
     assert resolved(adapter) == chunks * 64
     assert adapter.check_lookup_result("r") == chunks * 64
     assert client.queries == ["r", "r"]
@@ -409,14 +433,14 @@ def test_inflight_status_is_request_scoped(make_adapter: AdapterFactory) -> None
     client.replies.append(other)
     for request_id in ("a", "b"):
         adapter.maybe_submit_lookup_request(request_id, pack_token_ids(range(256)))
-    client.ack.set_result(None)
+    client.ack.set_result(ACK)
     for _ in range(3):
         assert adapter.check_lookup_result("a") is None
         assert adapter.check_lookup_result("b") is None
-    other.set_result(2 * 64)
+    other.set_result(prefetch_status(2 * 64))
     assert adapter.check_lookup_result("b") == 128
     assert adapter.check_lookup_result("a") is None
-    client.status.set_result(0)
+    client.status.set_result(prefetch_status(0))
     assert adapter.check_lookup_result("a") == 0
     assert client.queries == ["a", "b"]
 
@@ -445,7 +469,7 @@ def test_long_wait_for_a_check_keeps_a_responsive_server_healthy(
     monkeypatch.setattr(adapter_module.time, "monotonic", lambda: now[0])
     adapter, (client,) = make_adapter(timeout=5)
     requery = CheckedFuture()
-    client.replies = deque([ready(None), requery])
+    client.replies = deque([ready(prefetch_status()), requery])
     submit(adapter, [client])
 
     # The scheduler does not check the waiting request for longer than the
@@ -455,7 +479,7 @@ def test_long_wait_for_a_check_keeps_a_responsive_server_healthy(
     assert adapter.is_healthy
     assert client.queries == ["r", "r"]
 
-    requery.set_result(2 * 64)
+    requery.set_result(prefetch_status(2 * 64))
     assert adapter.check_lookup_result("r") == 128
 
 
@@ -465,7 +489,7 @@ def test_status_exception_is_requeried_without_raising(
     adapter, (client,) = make_adapter()
     submit(adapter, [client])
     client.status.set_exception(RuntimeError("status failed"))
-    client.replies.append(ready(2 * 64))
+    client.replies.append(ready(prefetch_status(2 * 64)))
     assert adapter.check_lookup_result("r") == 128
     assert client.queries == ["r", "r"]
     assert adapter.is_healthy
@@ -477,7 +501,7 @@ def test_unequal_hits_release_only_excess_tail_once(
     adapter, clients = make_adapter(2)
     submit(adapter, clients)
     for client, chunks in zip(clients, (4, 2), strict=True):
-        client.status.set_result(chunks * 64)
+        client.status.set_result(prefetch_status(chunks * 64))
     assert resolved(adapter) == 128
     assert [adapter.check_lookup_result("r") for _ in range(5)] == [128] * 5
     assert [(key.start, key.end) for key in clients[0].frees] == [(128, 256)]
@@ -494,9 +518,9 @@ def test_cleanup_discards_old_status_before_request_id_reuse(
     adapter.cleanup_lookup_result("r")
     adapter.cleanup_lookup_result("r")
     assert adapter.check_lookup_result("r") == 0
-    client.replies.append(ready(0))
+    client.replies.append(ready(prefetch_status(0)))
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    client.status.set_result(4 * 64)
+    client.status.set_result(prefetch_status(4 * 64))
     assert resolved(adapter) == 0
     assert len(client.lookups) == 2 and client.queries == ["r", "r"]
     assert not client.frees
@@ -525,14 +549,14 @@ def test_end_waits_for_already_sent_status_only(
     try:
         assert not done.wait(0.05)
         assert not client.ends
-        client.status.set_result(reply)
+        client.status.set_result(prefetch_status(reply))
         assert done.wait(1)
         assert not errors
         assert client.queries == ["r"] and client.ends == ["r"]
         assert not client.frees
         assert not client.end_ack.query()
     finally:
-        client.status.set_result(reply)
+        client.status.set_result(prefetch_status(reply))
         thread.join(timeout=6)
         assert not thread.is_alive()
 
@@ -553,8 +577,8 @@ def test_unfull_chunk_lookup_sends_its_length_and_is_answered_in_tokens(
 
     key = client.lookups[0]
     assert key.end == 149
-    client.ack.set_result(None)
-    client.status.set_result(144)
+    client.ack.set_result(ACK)
+    client.status.set_result(prefetch_status(144))
     assert resolved(adapter) == 144
 
 
@@ -566,8 +590,8 @@ def test_servers_hitting_different_unfull_chunks_keep_their_full_chunks(
         "r", pack_token_ids(range(150)), include_unfull_chunk=True
     )
     for client, hit in zip(clients, (144, 136), strict=True):
-        client.ack.set_result(None)
-        client.status.set_result(hit)
+        client.ack.set_result(ACK)
+        client.status.set_result(prefetch_status(hit))
 
     assert resolved(adapter) == 128
     assert [(key.start, key.end) for client in clients for key in client.frees] == [

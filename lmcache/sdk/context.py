@@ -8,7 +8,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import time
 import uuid
 
@@ -27,7 +27,13 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -163,7 +169,7 @@ class LMCacheSDKContext:
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
-        self._req_client: RequestClient = RequestClientFactory.create(url)
+        self._req_client: GrpcMultiprocessClient = RequestClientFactory.create(url)
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
@@ -512,7 +518,11 @@ class LMCacheSDKContext:
             request_configs=request_configs,
         ).no_worker_id_version()
 
-        future = self._req_client.lookup(key, self._world_size)
+        future = self._req_client.lookup(
+            lookup_pb.LookupRequest(
+                key=cache_key_to_proto(key), tp_size=self._world_size
+            )
+        )
         try:
             future.result(timeout=self._mq_timeout)
         except TimeoutError:
@@ -546,9 +556,9 @@ class LMCacheSDKContext:
             return self._finished_lookups[request_id]
 
         try:
-            result = self._req_client.query_prefetch_status(request_id).result(
-                timeout=self._mq_timeout
-            )
+            reply = self._req_client.query_prefetch_status(
+                lookup_pb.QueryPrefetchStatusRequest(request_id=request_id)
+            ).result(timeout=self._mq_timeout)
         except TimeoutError:
             logger.warning(
                 "QUERY_PREFETCH_STATUS timed out after %ss.",
@@ -556,10 +566,10 @@ class LMCacheSDKContext:
             )
             return 0
 
-        if result is None:
+        if not reply.HasField("chunk_count"):
             return None
 
-        token_count = int(result)
+        token_count = int(reply.chunk_count)
         self._finished_lookups[request_id] = token_count
         return token_count
 
@@ -608,7 +618,9 @@ class LMCacheSDKContext:
         self._pending_lookups.discard(request_id)
         self._finished_lookups.pop(request_id, None)
         try:
-            self._req_client.end_session(request_id).result(timeout=self._mq_timeout)
+            self._req_client.end_session(
+                lookup_pb.EndSessionRequest(request_id=request_id)
+            ).result(timeout=self._mq_timeout)
         except TimeoutError:
             logger.warning(
                 "END_SESSION timed out after %ss for request_id=%s.",
@@ -812,7 +824,10 @@ class LMCacheSDKContext:
                         ).no_worker_id_version()
                         try:
                             self._req_client.free_lookup_locks(
-                                lock_key, self._world_size
+                                lookup_pb.FreeLookupLocksRequest(
+                                    key=cache_key_to_proto(lock_key),
+                                    tp_size=self._world_size,
+                                )
                             ).result(timeout=self._mq_timeout)
                         except TimeoutError:
                             logger.warning(

@@ -10,7 +10,6 @@ import time
 import weakref
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.mp_coordinator.blend_client import BlendCoordinatorClient
@@ -48,8 +47,13 @@ from lmcache.v1.multiprocess.modules.blend.store import (
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -238,8 +242,14 @@ class BlendModule(
         return self._ctx
 
     @request_handler()
-    def cb_protocol_handshake(self, client_version: int) -> tuple[int, bool]:
-        return _handshake_response(client_version)
+    def cb_protocol_handshake(
+        self, request: blend_pb.CbProtocolHandshakeRequest
+    ) -> blend_pb.CbProtocolHandshakeResponse:
+        """Return the server protocol version and client compatibility."""
+        version, compatible = _handshake_response(request.client_version)
+        return blend_pb.CbProtocolHandshakeResponse(
+            server_version=version, client_compatible=compatible
+        )
 
     def report_status(self) -> dict:
         cache_contexts = self._transfer_module.context_entries_snapshot()
@@ -256,11 +266,8 @@ class BlendModule(
 
     @request_handler(HandlerType.BLOCKING)
     def cb_reorder_plan(
-        self,
-        key: IPCCacheServerKey,
-        keep_prefix: int,
-        budget_ms: int,
-    ) -> list[int]:
+        self, request: blend_pb.CbReorderPlanRequest
+    ) -> blend_pb.CbReorderPlanResponse:
         """Order the key's tokens so the prompt starts with an exact copy of
         a cached prompt from the key's namespace, keeping the first
         ``keep_prefix`` tokens in place (``reorder.plan``).
@@ -268,15 +275,16 @@ class BlendModule(
         Returns:
             The reordered token ids, or an empty list to keep the prompt.
         """
+        key = cache_key_from_proto(request.key)
         store = self._prompt_store
         if store is None:
-            return []
-        deadline = time.monotonic() + budget_ms / 1e3
+            return blend_pb.CbReorderPlanResponse()
+        deadline = time.monotonic() + request.budget_ms / 1e3
         P = unpack_token_ids(key.token_bytes)
         try:
             ns = store.resolve(key.model_name, key.world_size, key.cache_salt)
             if ns is None:  # the salt must match; empty name / zero size = any
-                return []
+                return blend_pb.CbReorderPlanResponse()
             hits = self._token_range_matcher.match_sub_sequence(P)
             cands, base = store.candidates(
                 ns,
@@ -289,12 +297,12 @@ class BlendModule(
                 self._ctx.default_chunk_size,
                 base,
                 deadline,
-                keep_prefix,
+                request.keep_prefix,
             )
         except Exception:
             logger.exception("CB reorder: planning %s failed", key.request_id)
-            return []
-        return [P[i] for i in perm] if perm else []
+            return blend_pb.CbReorderPlanResponse()
+        return blend_pb.CbReorderPlanResponse(token_ids=[P[i] for i in (perm or ())])
 
     def _release_unretrieved_locks(self, session: Session) -> None:
         """Release read locks the request's retrieve never consumed.

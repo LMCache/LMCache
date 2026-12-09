@@ -3,10 +3,12 @@
 
 # Standard
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
 
 # Third Party
+import grpc
 import msgspec
 import pytest
 
@@ -22,11 +24,22 @@ from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
-from lmcache.v1.transport.grpc.method_registry import (
-    get_method_codec_registry,
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as transfer_pb2,
 )
-from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
-import lmcache.v1.transport.grpc._proto_gen.cache_server.client.lmcache_driven_service_pb2 as transfer_pb2  # noqa: E501
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import qstore_service_pb2 as qstore_pb
+from lmcache.v1.transport.grpc.messages import (
+    engine_group_info_to_proto,
+    event_profile_from_proto,
+    event_profile_to_proto,
+)
+from tests.v1.multiprocess.transport_test_utils import (
+    in_process_client,
+    requires_pygrpc_native,
+)
 
 PROFILE = KVEventProfile("engine:sha256:bytes:v1", 16)
 GROUP = EngineGroupInfo(0, (0,), tokens_per_block=16)
@@ -36,7 +49,9 @@ class RejectingModule:
     """Exercise typed rejection on a serialized operation other than registration."""
 
     @request_handler(HandlerType.SERIALIZED)
-    def clear(self, force: bool = False) -> None:
+    def clear(
+        self, _request: management_pb.ClearRequest
+    ) -> management_pb.ClearResponse:
         """Refuse the request without changing any state."""
         raise InvalidRequestError("clear rejected without changing state")
 
@@ -58,6 +73,30 @@ def _payload(
         chunk_size,
         None,
     )
+
+
+def _request(
+    instance: int = 1, profile: KVEventProfile | None = PROFILE
+) -> transfer_pb2.RegisterKvCacheRequest:
+    return transfer_pb2.RegisterKvCacheRequest(
+        instance_id=instance,
+        model_name="model",
+        world_size=2,
+        engine_type=EngineType.VLLM.value,
+        engine_group_infos=[engine_group_info_to_proto(GROUP)],
+        event_profile=None if profile is None else event_profile_to_proto(profile),
+    )
+
+
+def _register(
+    client: Any, request: transfer_pb2.RegisterKvCacheRequest
+) -> KVEventProfile | None:
+    reply = client.register_kv_cache(request).result(timeout=5)
+    return event_profile_from_proto(reply.result) if reply.HasField("result") else None
+
+
+def _unregister(instance: int) -> transfer_pb2.UnregisterKvCacheRequest:
+    return transfer_pb2.UnregisterKvCacheRequest(instance_id=instance)
 
 
 @pytest.fixture
@@ -108,11 +147,11 @@ def test_profile_conflict_does_not_mutate_registration(
     profile: KVEventProfile | None,
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload())
+    module.register_paged_cache(*_payload())
     before = module.context_entries_snapshot()[1].last_seen
     layout = module.context.layout_desc_registry.find("model", 2)
     with pytest.raises(ValueError, match="conflicts with registration"):
-        module.register_kv_cache(*_payload(instance, profile))
+        module.register_paged_cache(*_payload(instance, profile))
     assert module.context_entries_snapshot()[1].last_seen == before
     assert len(created) == module.tracked_instance_count() == 1
     assert module.context.layout_desc_registry.find("model", 2) is layout
@@ -138,7 +177,7 @@ def test_unsupported_groups_fail_before_opening_device_context(
     payload = list(_payload())
     payload[6] = groups
     with pytest.raises(ValueError, match="full-attention engine group"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
     assert created == [] and module.tracked_instance_count() == 0
 
 
@@ -146,18 +185,18 @@ def test_profile_lifetime_and_identical_reregistration(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload())
-    module.register_kv_cache(*_payload())
-    module.register_kv_cache(*_payload(2))
+    module.register_paged_cache(*_payload())
+    module.register_paged_cache(*_payload())
+    module.register_paged_cache(*_payload(2))
     assert len(created) == 2
     assert all(
         e.event_profile == PROFILE for e in module.context_entries_snapshot().values()
     )
-    module.unregister_kv_cache(1)
+    in_process_client(module).unregister_kv_cache(_unregister(1)).result()
     with pytest.raises(ValueError, match="conflicts"):
-        module.register_kv_cache(*_payload(3, None))
-    module.unregister_kv_cache(2)
-    module.register_kv_cache(*_payload(3, None))
+        module.register_paged_cache(*_payload(3, None))
+    in_process_client(module).unregister_kv_cache(_unregister(2)).result()
+    module.register_paged_cache(*_payload(3, None))
     assert module.context_entries_snapshot()[3].event_profile is None
 
 
@@ -170,7 +209,7 @@ def test_reregistration_rejects_changed_shard_geometry(
     module, created = registration
     payload = list(_payload(profile=None))
     payload[6] = [msgspec.structs.replace(GROUP, tp_replicas=2)]
-    module.register_kv_cache(*payload)
+    module.register_paged_cache(*payload)
     entry = module.context_entries_snapshot()[1]
     before = entry.last_seen
     layout = module.context.layout_desc_registry.find("model", 2)
@@ -179,7 +218,7 @@ def test_reregistration_rejects_changed_shard_geometry(
         msgspec.structs.replace(GROUP, tp_replicas=replicas, dcp_shards=shards)
     ]
     with pytest.raises(InvalidRequestError, match="different shard geometry"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
 
     assert module.context_entries_snapshot()[1] is entry
     assert entry.last_seen == before
@@ -194,9 +233,9 @@ def test_reregistration_accepts_equivalent_default_shard_geometry(
     module, created = registration
     payload = list(_payload(profile=None))
     payload[6] = []
-    module.register_kv_cache(*payload)
+    module.register_paged_cache(*payload)
     payload[6] = [GROUP]
-    module.register_kv_cache(*payload)
+    module.register_paged_cache(*payload)
     assert len(created) == 1
 
 
@@ -210,7 +249,7 @@ def test_profile_rejects_incompatible_chunk_geometry(
     payload = list(_payload(profile=KVEventProfile("geometry", block)))
     payload[3] = world
     with pytest.raises(ValueError, match="positive world size.*divides"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
     assert created == [] and module.tracked_instance_count() == 0
 
 
@@ -218,9 +257,9 @@ def test_profile_cannot_upgrade_an_active_unprofiled_registration(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload(profile=None))
+    module.register_paged_cache(*_payload(profile=None))
     with pytest.raises(ValueError, match="conflicts"):
-        module.register_kv_cache(*_payload(2))
+        module.register_paged_cache(*_payload(2))
     assert len(created) == 1
 
 
@@ -228,11 +267,11 @@ def test_profile_cannot_change_instance_namespace(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
 ) -> None:
     module, created = registration
-    module.register_kv_cache(*_payload())
+    module.register_paged_cache(*_payload())
     payload = list(_payload())
     payload[2] = "other-model"
     with pytest.raises(ValueError, match="instance context mismatch"):
-        module.register_kv_cache(*payload)
+        module.register_paged_cache(*payload)
     assert len(created) == 1
 
 
@@ -263,74 +302,76 @@ def test_registration_errors_reach_client_and_leave_server_usable(
     server.start()
     client = RequestClientFactory.create(url)
     try:
-        assert client.register_kv_cache(*_payload()).result(timeout=5) == PROFILE
+        assert _register(client, _request()) == PROFILE
         with pytest.raises(MPRequestError) as error:
-            client.register_kv_cache(*_payload(2, KVEventProfile("other", 16))).result(
-                timeout=5
-            )
+            _register(client, _request(2, KVEventProfile("other", 16)))
         assert error.value.code == "INVALID_ARGUMENT"
         assert (
             "KV event profile conflicts with registration 1 "
             "for model 'model', world size 2"
         ) in error.value.details
         with pytest.raises(MPRequestError) as rejected:
-            client.clear(False).result(timeout=5)
+            client.clear(management_pb.ClearRequest(force=False)).result(timeout=5)
         assert rejected.value.code == "INVALID_ARGUMENT"
         assert "clear rejected without changing state" in rejected.value.details
-        assert client.register_kv_cache(*_payload(2)).result(timeout=5) == PROFILE
+        assert _register(client, _request(2)) == PROFILE
         assert len(created) == module.tracked_instance_count() == 2
-        client.unregister_kv_cache(1).result(timeout=5)
-        client.unregister_kv_cache(2).result(timeout=5)
-        assert client.register_kv_cache(*_payload(3, None)).result(timeout=5) is None
+        client.unregister_kv_cache(_unregister(1)).result(timeout=5)
+        client.unregister_kv_cache(_unregister(2)).result(timeout=5)
+        assert _register(client, _request(3, None)) is None
     finally:
         client.close()
         server.close()
 
 
 def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
-    codec = get_method_codec_registry().by_full_name[
-        "lmcache.mp.LMCacheDrivenService.RegisterKvCache"
-    ]
-    old = transfer_pb2.RegisterKvCacheRequest(
+    """New client calls remain compatible with a server that omits the profile."""
+    old_request = transfer_pb2.RegisterKvCacheRequest(
         instance_id=1,
         model_name="model",
         world_size=2,
         engine_type="vllm",
-    )
-    payload: tuple[Any, ...] = (
-        1,
-        [],
-        "model",
-        2,
-        EngineType.VLLM,
-        {},
-        [],
-        None,
-        None,
-        None,
-    )
-    request = codec.request_encoder(payload, {})
-    assert request.SerializeToString() == old.SerializeToString()
-    assert codec.request_decoder(request) == payload
-    assert codec.response_encoder(None).SerializeToString() == b""
-    assert (
-        codec.response_decoder(transfer_pb2.RegisterKvCacheResponse.FromString(b""))
-        is None
-    )
-    assert codec.response_decoder(codec.response_encoder(PROFILE)) == PROFILE
-    qstore = get_method_codec_registry().by_full_name[
-        "lmcache.mp.QStoreService.RegisterQCache"
-    ]
-    qstore_payload = (*payload[:7], None)
-    assert (
-        qstore.request_encoder(qstore_payload, {}).SerializeToString()
-        == old.SerializeToString()
-    )
-    assert (
-        qstore.request_decoder(qstore.request_encoder(qstore_payload, {}))
-        == qstore_payload
-    )
-    assert qstore.response_encoder(None).SerializeToString() == b""
-    assert qstore.response_decoder(qstore.response_encoder(None)) is None
-    native = codec.request_encoder(_payload(), {})
-    assert codec.request_decoder(native) == _payload()
+    ).SerializeToString()
+    requests: list[bytes] = []
+
+    def register(request: bytes, _context: grpc.ServicerContext) -> bytes:
+        requests.append(request)
+        return b""
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        server = grpc.server(executor)
+        register_method = grpc.unary_unary_rpc_method_handler(register)
+        for service in ("LMCacheDrivenService", "QStoreService"):
+            server.add_generic_rpc_handlers(
+                (
+                    grpc.method_handlers_generic_handler(
+                        f"lmcache.mp.{service}",
+                        {
+                            "RegisterKvCache"
+                            if service == "LMCacheDrivenService"
+                            else "RegisterQCache": register_method
+                        },
+                    ),
+                )
+            )
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        client = RequestClientFactory.create(f"grpc://127.0.0.1:{port}")
+        try:
+            fields: dict[str, Any] = dict(
+                instance_id=1,
+                model_name="model",
+                world_size=2,
+                engine_type=EngineType.VLLM.value,
+            )
+            reply = client.register_kv_cache(
+                transfer_pb2.RegisterKvCacheRequest(**fields)
+            ).result(5)
+            assert not reply.HasField("result")
+            assert client.register_q_cache(
+                qstore_pb.RegisterQCacheRequest(**fields)
+            ).result(5) == (qstore_pb.RegisterQCacheResponse())
+            assert requests == [old_request, old_request]
+        finally:
+            client.close()
+            server.stop(0).wait()

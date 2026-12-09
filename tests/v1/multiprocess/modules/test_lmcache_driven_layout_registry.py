@@ -13,6 +13,9 @@ import torch
 
 # First Party
 from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
 
 
 class _FakeKVLayerGroupsManager:
@@ -159,7 +162,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
     )
 
     module = lmcache_driven_transfer_mod.LMCacheDrivenTransferModule(ctx)
-    module.register_kv_cache(
+    module.register_paged_cache(
         1,
         [],
         "shared-model",
@@ -170,7 +173,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         event_profile=None,
         chunk_size=512,
     )
-    module.register_kv_cache(
+    module.register_paged_cache(
         2,
         [],
         "shared-model",
@@ -187,7 +190,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
     assert ctx.layout_desc_registry.find("shared-model", 1) is layout_desc
 
     with pytest.raises(ValueError, match="already registered"):
-        module.register_kv_cache(
+        module.register_paged_cache(
             1,
             [],
             "shared-model",
@@ -200,7 +203,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         )
 
     with pytest.raises(ValueError, match="Invalid shard geometry"):
-        module.register_kv_cache(
+        module.register_paged_cache(
             3,
             [],
             "shared-model",
@@ -213,11 +216,15 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
         )
     assert module.get_and_touch_context_entry(3) is None
 
-    module.unregister_kv_cache(1)
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=1)
+    )
 
     assert ctx.layout_desc_registry.find("shared-model", 1) is layout_desc
 
-    module.unregister_kv_cache(2)
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=2)
+    )
     assert ctx.layout_desc_registry.find("shared-model", 1) is None
 
 

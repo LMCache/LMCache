@@ -13,6 +13,11 @@ import grpc
 # First Party
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.p2p_messages import (
+    memory_layout_desc_to_proto,
+    object_key_to_proto,
+    transfer_address_from_proto,
+)
 from lmcache.v1.transport.auth import (
     load_request_client_api_key,
 )
@@ -25,36 +30,10 @@ from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
 )
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
-from lmcache.v1.transport.grpc.proto_codec import (
-    compile_request_codec_for_types,
-    compile_response_decoder_for_type,
-)
 from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
-from lmcache.v1.transport.rpc import rpc_method
 
 T = TypeVar("T")
 LOOKUP_RPC_TIMEOUT_S = 3.0
-_lookup_request, _ = compile_request_codec_for_types(
-    pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
-)
-_unlock_request, _ = compile_request_codec_for_types(
-    pb.P2pUnlockObjectsRequest, (list[ObjectKey],)
-)
-_reserve_write_request, _ = compile_request_codec_for_types(
-    pb.P2pReserveWriteRequest, (list[ObjectKey], MemoryLayoutDesc)
-)
-_finish_write_request, _ = compile_request_codec_for_types(
-    pb.P2pFinishWriteRequest, (list[ObjectKey], list[bool])
-)
-_query_result = compile_response_decoder_for_type(
-    pb.P2pQueryLookupResultsResponse, list[TransferChannelAddress] | None
-)
-_reserve_write_result = compile_response_decoder_for_type(
-    pb.P2pReserveWriteResponse, list[TransferChannelAddress]
-)
-_finish_write_result = compile_response_decoder_for_type(
-    pb.P2pFinishWriteResponse, list[bool]
-)
 
 
 def _future(call: grpc.Future[Any], decode: Callable[[Any], T]) -> MessagingFuture[T]:
@@ -99,20 +78,24 @@ class P2PClient:
         self._channel = channel
         self._stub = P2PServiceStub(channel)
 
-    @rpc_method
     def p2p_lookup_and_lock(
         self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
     ) -> MessagingFuture[int]:
         """Submit peer keys and group layouts; return the lookup task ID."""
         return _future(
             self._stub.P2PLookupAndLock.future(
-                _lookup_request((keys, group_layout_descs), {}),
+                pb.P2pLookupAndLockRequest(
+                    keys=[object_key_to_proto(key) for key in keys],
+                    group_layout_descs={
+                        group: memory_layout_desc_to_proto(layout)
+                        for group, layout in group_layout_descs.items()
+                    },
+                ),
                 timeout=LOOKUP_RPC_TIMEOUT_S,
             ),
             lambda reply: int(reply.task_id),
         )
 
-    @rpc_method
     def p2p_query_lookup_results(
         self, task_id: int
     ) -> MessagingFuture[list[TransferChannelAddress] | None]:
@@ -121,41 +104,57 @@ class P2PClient:
             self._stub.P2PQueryLookupResults.future(
                 pb.P2pQueryLookupResultsRequest(task_id=task_id), wait_for_ready=True
             ),
-            _query_result,
+            lambda reply: (
+                [
+                    transfer_address_from_proto(item)
+                    for item in reply.addresses.addresses
+                ]
+                if reply.HasField("addresses")
+                else None
+            ),
         )
 
-    @rpc_method
     def p2p_unlock_objects(self, keys: list[ObjectKey]) -> MessagingFuture[None]:
         """Release the peer read locks for the supplied keys."""
         return _future(
             self._stub.P2PUnlockObjects.future(
-                _unlock_request((keys,), {}), wait_for_ready=True
+                pb.P2pUnlockObjectsRequest(
+                    keys=[object_key_to_proto(key) for key in keys]
+                ),
+                wait_for_ready=True,
             ),
             lambda _reply: None,
         )
 
-    @rpc_method
     def p2p_reserve_write(
         self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc
     ) -> MessagingFuture[list[TransferChannelAddress]]:
         """Reserve one peer write buffer per key and return its address."""
         return _future(
             self._stub.P2PReserveWrite.future(
-                _reserve_write_request((keys, layout_desc), {}), wait_for_ready=True
+                pb.P2pReserveWriteRequest(
+                    keys=[object_key_to_proto(key) for key in keys],
+                    layout_desc=memory_layout_desc_to_proto(layout_desc),
+                ),
+                wait_for_ready=True,
             ),
-            _reserve_write_result,
+            lambda reply: [
+                transfer_address_from_proto(item) for item in reply.addresses
+            ],
         )
 
-    @rpc_method
     def p2p_finish_write(
         self, keys: list[ObjectKey], succeeded: list[bool]
     ) -> MessagingFuture[list[bool]]:
         """Commit successful peer writes, discard failures, and report residency."""
         return _future(
             self._stub.P2PFinishWrite.future(
-                _finish_write_request((keys, succeeded), {}), wait_for_ready=True
+                pb.P2pFinishWriteRequest(
+                    keys=[object_key_to_proto(key) for key in keys], succeeded=succeeded
+                ),
+                wait_for_ready=True,
             ),
-            _finish_write_result,
+            lambda reply: list(reply.committed),
         )
 
     def probe(self) -> MessagingFuture[None]:
@@ -167,7 +166,7 @@ class P2PClient:
         """
         return _future(
             self._stub.P2PLookupAndLock.future(
-                _lookup_request(([], {}), {}),
+                pb.P2pLookupAndLockRequest(),
                 wait_for_ready=True,
                 timeout=LOOKUP_RPC_TIMEOUT_S,
             ),

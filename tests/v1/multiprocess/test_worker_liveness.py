@@ -56,7 +56,44 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import MPRequestError
-from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from tests.v1.multiprocess.transport_test_utils import (
+    in_process_client,
+    requires_pygrpc_native,
+)
+
+
+def _ping(instance_id: int | None) -> management_pb.PingRequest:
+    return management_pb.PingRequest(instance_id=instance_id)
+
+
+def _registered(client: Any, instance_id: int, registration: str) -> bool:
+    request = management_pb.PingRegisteredRequest(
+        instance_id=instance_id, registration_type=registration
+    )
+    return client.ping_registered(request).result(timeout=5).registered
+
+
+def _worker_sets(client: Any) -> list[str]:
+    reply = client.list_worker_sets(management_pb.ListWorkerSetsRequest())
+    return list(reply.result(5).worker_set_ids)
+
+
+def _subscribe(instance_id: int, cursor: int) -> kv_event_pb.SubscribeKvEventsRequest:
+    return kv_event_pb.SubscribeKvEventsRequest(
+        instance_id=instance_id, model_name="model", cursor=cursor, max_events=8
+    )
 
 
 @pytest.mark.parametrize("mode", ["lmcache_driven", "engine_driven", "auto"])
@@ -177,7 +214,7 @@ def test_gpu_register_inserts_unlatched_entry(monkeypatch) -> None:
     monkeypatch.setattr(gpu_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
     module = _bare_gpu_module()
 
-    module.register_kv_cache(
+    module.register_paged_cache(
         1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [], event_profile=None
     )
 
@@ -198,12 +235,12 @@ def test_gpu_noop_register_refreshes_without_latching(monkeypatch) -> None:
     monkeypatch.setattr(gpu_mod, "create_cache_context", create)
     monkeypatch.setattr(gpu_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
     module = _bare_gpu_module()
-    module.register_kv_cache(
+    module.register_paged_cache(
         1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [], event_profile=None
     )
     module._cache_contexts[1].last_seen = 0.0
 
-    module.register_kv_cache(
+    module.register_paged_cache(
         1, MagicMock(), "model", 1, MagicMock(), MagicMock(), [], event_profile=None
     )
 
@@ -251,13 +288,17 @@ def test_gpu_unregister_cleans_up() -> None:
     module = _bare_gpu_module()
     module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, time.monotonic())
 
-    module.unregister_kv_cache(1)
+    in_process_client(module).unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=1)
+    ).result()
     assert module.tracked_instance_count() == 0
     cast(
         MagicMock, module._ctx.layout_desc_registry.unregister
     ).assert_called_once_with("m", 1)
 
-    module.unregister_kv_cache(1)  # already gone -> no exception
+    in_process_client(module).unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=1)
+    ).result()  # already gone -> no exception
 
 
 def test_non_gpu_reap_pops_strategy_as_pair() -> None:
@@ -340,8 +381,8 @@ def test_management_ping_touches_targets() -> None:
     target = _FakeTarget()
     mgmt = ManagementModule(MagicMock(), liveness_targets=[target])
 
-    assert mgmt.ping(42) is True
-    assert mgmt.ping(None) is True
+    assert in_process_client(mgmt).ping(_ping(42)).result().ok is True
+    assert in_process_client(mgmt).ping(_ping(None)).result().ok is True
     assert target.touched == [42]
 
 
@@ -377,9 +418,9 @@ def test_registration_probe_detects_reaped_context_on_live_server(
         else "register_kv_cache"
     )
     try:
-        assert client.ping_registered(42, registration).result(timeout=5) is True
-        assert client.ping_registered(99, registration).result(timeout=5) is False
-        assert client.ping_registered(42, "unknown").result(timeout=5) is False
+        assert _registered(client, 42, registration) is True
+        assert _registered(client, 99, registration) is False
+        assert _registered(client, 42, "unknown") is False
         # Model a pause beyond the reap window without a wall-clock sleep.
         if engine_driven:
             engine._engine_driven_contexts[42].last_seen = 0
@@ -387,8 +428,8 @@ def test_registration_probe_detects_reaped_context_on_live_server(
         else:
             gpu._cache_contexts[42].last_seen = 0
             assert gpu.reap_stale_instances(30, 30) == [42]
-        assert client.ping(42).result(timeout=5) is True
-        assert client.ping_registered(42, registration).result(timeout=5) is False
+        assert client.ping(_ping(42)).result(timeout=5).ok is True
+        assert _registered(client, 42, registration) is False
     finally:
         client.close()
         server.close()
@@ -441,23 +482,31 @@ def test_worker_set_cleanup_preserves_other_registrations(
             workers.append(worker)
             worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
 
-        assert client.list_worker_sets().result(5) == ["p1", "p2"]
-        unregister = client.unregister_kv_cache_engine_driven_context
+        assert _worker_sets(client) == ["p1", "p2"]
+
+        def unregister(**fields: Any) -> Any:
+            return client.unregister_kv_cache_engine_driven_context(
+                engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest(**fields)
+            )
+
         for invalid_id, set_id in ((3, "p1"), (None, "")):
             with pytest.raises(
                 MPRequestError, match="INVALID_ARGUMENT.*Specify exactly one"
             ):
                 unregister(instance_id=invalid_id, worker_set_id=set_id).result(5)
-        assert client.list_worker_sets().result(5) == ["p1", "p2"]
+        assert _worker_sets(client) == ["p1", "p2"]
 
         unregister(worker_set_id="p1").result(5)
         unregister(worker_set_id="p1").result(5)
-        assert client.list_worker_sets().result(5) == ["p2"]
+        assert _worker_sets(client) == ["p2"]
         assert set(engine._strategies) == {3, 4}
         assert mirror.dropped == [1, 2]
-        assert [
-            client.ping_registered(i, registration).result(5) for i in (1, 2, 3, 4)
-        ] == [False, False, True, True]
+        assert [_registered(client, i, registration) for i in (1, 2, 3, 4)] == [
+            False,
+            False,
+            True,
+            True,
+        ]
     finally:
         for worker in workers:
             worker.close()
@@ -471,7 +520,7 @@ def test_management_clear_defaults_to_non_force() -> None:
     ctx = MagicMock()
     mgmt = ManagementModule(ctx)
 
-    mgmt.clear()
+    mgmt.clear_cache()
 
     ctx.storage_manager.clear.assert_called_once_with(force=False)
 
@@ -480,7 +529,7 @@ def test_management_clear_accepts_force() -> None:
     ctx = MagicMock()
     mgmt = ManagementModule(ctx)
 
-    mgmt.clear(force=True)
+    mgmt.clear_cache(force=True)
 
     ctx.storage_manager.clear.assert_called_once_with(force=True)
 
@@ -512,7 +561,7 @@ def test_management_reaper_disabled_when_timeout_zero() -> None:
         worker_reap_timeout_seconds=0.0,
     )
     assert mgmt._reaper is None
-    assert mgmt.ping(1) is True
+    assert in_process_client(mgmt).ping(_ping(1)).result().ok is True
 
 
 def test_management_report_status_summarizes_liveness() -> None:
@@ -1084,11 +1133,11 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
     try:
         # More idle streams than unary workers must not starve ping/lookup.
         for instance_id in range(3):
-            stream = client.subscribe_kv_events(instance_id, "model", 0, 8)
+            stream = client.subscribe_kv_events(_subscribe(instance_id, 0))
             streams.append(stream)
             assert pool.submit(next, stream).result(timeout=5).events == []
         waiting_readers = [pool.submit(next, stream) for stream in streams]
-        assert client.ping(0).result(timeout=5)
+        assert client.ping(_ping(0)).result(timeout=5).ok
         assert all(not future.done() for future in waiting_readers)
 
         key = _event_key(1)
@@ -1114,7 +1163,7 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
         management = ManagementModule(module.context, liveness_targets=[module])
         server = create_request_server([management, module], config)
         server.start()
-        resumed = client.subscribe_kv_events(0, "model", 2, 8)
+        resumed = client.subscribe_kv_events(_subscribe(0, 2))
         streams.append(resumed)
         batch = pool.submit(next, resumed).result(timeout=5)
         assert batch.incarnation != old_incarnation and batch.lost
@@ -1133,7 +1182,11 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
 
 def test_subscription_wakes_for_final_dropped_event_and_close() -> None:
     module, bus = _event_module(bus=EventBus(EventBusConfig(max_queue_size=0)))
-    stream = module.subscribe_kv_events(1, "model", 0, 8)
+    stream = module.subscribe_kv_events(
+        kv_event_pb.SubscribeKvEventsRequest(
+            instance_id=1, model_name="model", max_events=8
+        )
+    )
     assert next(stream).events == []
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(next, stream)
@@ -1153,10 +1206,17 @@ def test_subscription_liveness_uses_management_ping_without_reaping_workers(
     monkeypatch.setattr(kv_events_mod.time, "monotonic", lambda: now)
     module, _ = _event_module(size=log_size)
     management = ManagementModule(module.context, liveness_targets=[module])
-    streams = [module.subscribe_kv_events(i, "model", 0, 8) for i in (1, 2)]
+    streams = [
+        module.subscribe_kv_events(
+            kv_event_pb.SubscribeKvEventsRequest(
+                instance_id=i, model_name="model", max_events=8
+            )
+        )
+        for i in (1, 2)
+    ]
     try:
         now = 10.0
-        management.ping(1)
+        in_process_client(management).ping(_ping(1)).result()
         now = 15.0
         assert module.reap_stale_instances(10.0, 120.0) == []
         assert module.report_status()["kv_events"]["subscribers"] == 1
@@ -1181,7 +1241,11 @@ def test_management_reaper_closes_subscription_for_reaped_worker() -> None:
         worker_reap_timeout_seconds=0.4,
         worker_registration_grace_seconds=0.8,
     )
-    stream = module.subscribe_kv_events(7, "model", 0, 8)
+    stream = module.subscribe_kv_events(
+        kv_event_pb.SubscribeKvEventsRequest(
+            instance_id=7, model_name="model", max_events=8
+        )
+    )
     assert next(stream).events == []
     with ThreadPoolExecutor(max_workers=1) as pool:
         waiting = pool.submit(next, stream)

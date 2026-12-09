@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Per-request lookup state for the LMCache multiprocess scheduler adapter."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, cast
 import enum
 import functools
 import threading
@@ -14,12 +18,19 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
-_QueryPrefetchStatusFuture = MessagingFuture[int | None]
-_RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
+_LookupFuture = MessagingFuture[lookup_pb.LookupResponse]
+_QueryPrefetchStatusFuture = MessagingFuture[lookup_pb.QueryPrefetchStatusResponse]
+_RpcFuture = _LookupFuture | _QueryPrefetchStatusFuture
 
 
 class _Phase(enum.Enum):
@@ -46,7 +57,7 @@ class _Phase(enum.Enum):
 class _Server:
     """One server's progress through a lookup."""
 
-    client: RequestClient
+    client: GrpcMultiprocessClient
 
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
@@ -100,7 +111,7 @@ class LookupState:
     def __init__(
         self,
         key: IPCCacheServerKey,
-        clients: Mapping[str, RequestClient],
+        clients: Mapping[str, GrpcMultiprocessClient],
         *,
         tp_size: int,
         tokens_per_chunk: int,
@@ -136,10 +147,14 @@ class LookupState:
     def submit(self) -> None:
         """Send LOOKUP to every server."""
         deadline = time.monotonic() + self._timeout
-        sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
+        sent_lookups: list[tuple[str, _LookupFuture]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size)
+                future = server.client.lookup(
+                    lookup_pb.LookupRequest(
+                        key=cache_key_to_proto(self._key), tp_size=self._tp_size
+                    )
+                )
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
@@ -176,7 +191,7 @@ class LookupState:
                 return url
         return None
 
-    def on_lookup_finished(self, url: str, future: MessagingFuture[None]) -> None:
+    def on_lookup_finished(self, url: str, future: _LookupFuture) -> None:
         """Handle a completed LOOKUP by querying that server's prefetch status.
 
         A failed LOOKUP is logged and still followed by a QUERY_PREFETCH_STATUS.
@@ -337,11 +352,11 @@ class LookupState:
                 future.exception_,
             )
         else:
-            reply = future.result(timeout=0)
-            if reply is not None:
+            reply = cast(_QueryPrefetchStatusFuture, future).result(timeout=0)
+            if reply.HasField("chunk_count"):
                 server.phase = _Phase.RESOLVED
                 server.future = None
-                server.hit_tokens = int(reply)
+                server.hit_tokens = int(reply.chunk_count)
                 self._maybe_resolve_lookup_result()
                 return []
 
@@ -356,7 +371,9 @@ class LookupState:
         self, url: str, server: _Server
     ) -> tuple[str, _QueryPrefetchStatusFuture]:
         """Send QUERY_PREFETCH_STATUS to one server; caller holds the lock."""
-        future = server.client.query_prefetch_status(self._key.request_id)
+        future = server.client.query_prefetch_status(
+            lookup_pb.QueryPrefetchStatusRequest(request_id=self._key.request_id)
+        )
         server.phase = _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT
         server.future = future
         server.deadline = time.monotonic() + self._timeout
@@ -396,7 +413,11 @@ class LookupState:
                         server.hit_tokens, num_packed_tokens(self._key.token_bytes)
                     ),
                 )
-                server.client.free_lookup_locks(tail_key, self._tp_size)
+                server.client.free_lookup_locks(
+                    lookup_pb.FreeLookupLocksRequest(
+                        key=cache_key_to_proto(tail_key), tp_size=self._tp_size
+                    )
+                )
 
         self._result = common_tokens
 

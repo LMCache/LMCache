@@ -40,6 +40,8 @@ from lmcache.v1.multiprocess.engine_context import (
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import all_null_chunk_masks
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 CHUNK = 16
 TOKENS = tuple(range(CHUNK * 8))
@@ -253,9 +255,14 @@ def _lookup(
     )
     ctx.event_bus.has_subscribers.return_value = False
     module = LookupModule(cast(MPCacheServerContext, ctx))
-    module.lookup(key, tp_size=world_size)
-    hit_tokens = module.query_prefetch_status(key.request_id)
-    assert hit_tokens is not None and hit_tokens % CHUNK == 0
+    module.lookup(
+        lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=world_size)
+    )
+    reply = module.query_prefetch_status(
+        lookup_pb.QueryPrefetchStatusRequest(request_id=key.request_id)
+    )
+    hit_tokens = reply.chunk_count
+    assert reply.HasField("chunk_count") and hit_tokens % CHUNK == 0
     return hit_tokens // CHUNK, storage, module, key
 
 
@@ -285,14 +292,20 @@ def test_sparse_state_selects_latest_joint_endpoint(
             list(TOKENS)
         )[expected - 1]
         assert {k.chunk_hash for k in state_keys} == {expected_hash}
-    module.free_lookup_locks(key, tp_size=len(endpoints))
+    module.free_lookup_locks(
+        lookup_pb.FreeLookupLocksRequest(
+            key=cache_key_to_proto(key), tp_size=len(endpoints)
+        )
+    )
     assert not +storage.locked
 
 
 def test_endpoint_limit_bounds_sparse_checkpoint_lookup() -> None:
     hit, storage, module, key = _lookup([[2, 5]], query_end=4 * CHUNK)
     assert hit == 2
-    module.free_lookup_locks(key, tp_size=1)
+    module.free_lookup_locks(
+        lookup_pb.FreeLookupLocksRequest(key=cache_key_to_proto(key), tp_size=1)
+    )
     assert not +storage.locked
 
 

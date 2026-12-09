@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared client heartbeat for LMCache multiprocess integrations."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 import threading
 
 # First Party
@@ -12,13 +16,20 @@ from lmcache.v1.common.periodic_thread import (
     ThreadLevel,
     ThreadRunSummary,
 )
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
 
 def send_ping(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     timeout: float,
     instance_id: int | None = None,
 ) -> bool:
@@ -34,7 +45,8 @@ def send_ping(
         ``True`` when the server responds healthy, otherwise ``False``.
     """
     try:
-        return req_client.ping(instance_id).result(timeout=timeout)
+        future = req_client.ping(management_pb.PingRequest(instance_id=instance_id))
+        return future.result(timeout=timeout).ok
     except TimeoutError:
         return False
     except Exception:
@@ -52,7 +64,7 @@ class HeartbeatThread(PeriodicThread):
 
     def __init__(
         self,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         health_event: threading.Event,
         interval: float = 10.0,
         instance_id: int | None = None,

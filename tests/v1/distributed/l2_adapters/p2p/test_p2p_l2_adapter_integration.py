@@ -91,6 +91,7 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server import p2p as p2p_services  # noqa: E402
 from tests.v1.distributed.utils import single_row_spec  # noqa: E402
 
 _PAGE = 4096
@@ -109,7 +110,9 @@ def _start_p2p_request_server(
     url = f"grpc://{_next_url()}"
     host, port = url.removeprefix("grpc://").rsplit(":", 1)
     server = build_grpc_request_server(
-        [controller], MPServerConfig(host=host, port=int(port)), rpc_client=P2PClient
+        [controller],
+        MPServerConfig(host=host, port=int(port)),
+        service_package=p2p_services,
     )
     server.start()
     return url, server

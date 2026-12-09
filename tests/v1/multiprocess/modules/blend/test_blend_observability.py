@@ -21,7 +21,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import CBMatchResult
+from lmcache.v1.common.custom_types import CBMatchResult, IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import PrefetchPriority
 from lmcache.v1.mp_coordinator.blend_client import PENDING
@@ -34,6 +34,10 @@ from lmcache.v1.multiprocess.modules.blend.module import BlendModule
 from lmcache.v1.multiprocess.modules.blend.read_set import (
     _classify_cb_read_groups,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import block_ids_to_proto, cache_key_to_proto
 
 _CHUNK = 256
 
@@ -293,15 +297,23 @@ class TestFingerprintJobTuple:
         ]
 
         eng._fingerprint_queue = Queue()
-        key = SimpleNamespace(
-            request_id="req-store",
-            worker_id=0,
-            token_bytes=pack_token_ids(range(512)),
-            start=0,
-            end=512,
+        key = IPCCacheServerKey.from_token_ids(
+            "m", 1, 0, range(512), request_id="req-store"
         )
+        eng.store = _bind(eng, "store")
 
-        assert _bind(eng, "store")(key, 0, [[0, 1]], b"evt") == (b"handle", True)
+        reply = eng.store(
+            lmcache_driven_pb.StoreRequest(
+                key=cache_key_to_proto(key),
+                instance_id=0,
+                gpu_block_ids=block_ids_to_proto([[0, 1]]),
+                event_ipc_handle=b"evt",
+            )
+        )
+        assert (reply.result.event_ipc_handle, reply.result.success) == (
+            b"handle",
+            True,
+        )
 
         job = eng._fingerprint_queue.get_nowait()
         assert len(job) == 4, "job tuple must carry the request id"
@@ -391,7 +403,7 @@ class TestLookupOnlyRequestEnds:
         )
         eng = self._engine_with_finished_job(rid, job)
 
-        result = _bind(eng, "cb_unified_lookup")(self._key(rid, 4), 2)
+        result = _bind(eng, "_poll_blend_lookup")(self._key(rid, 4), 2)
 
         assert result is not None
         assert result.prefix_coverage_tokens == 4 * _CHUNK
@@ -415,7 +427,7 @@ class TestLookupOnlyRequestEnds:
         )
         eng = self._engine_with_finished_job(rid, job)
 
-        _bind(eng, "cb_unified_lookup")(self._key(rid, 2), 2)
+        _bind(eng, "_poll_blend_lookup")(self._key(rid, 2), 2)
 
         assert [e[0] for e in _published(eng)] == [
             EventType.CB_LOOKUP_END,
@@ -451,7 +463,7 @@ class TestLookupOnlyRequestEnds:
         eng._sparse_prefetch_submit.return_value = (handle, {}, {})
         eng._ctx.storage_manager.query_prefetch_status.return_value = None
 
-        assert _bind(eng, "cb_unified_lookup")(self._key(rid, 5), 2) is None
+        assert _bind(eng, "_poll_blend_lookup")(self._key(rid, 5), 2) is None
 
         submit = eng._sparse_prefetch_submit.call_args
         assert submit.args[2] == [first, later]
@@ -492,7 +504,7 @@ class TestLookupOnlyRequestEnds:
         eng._sparse_classify.return_value = [match]
         eng._non_overlapping_after_prefix.return_value = [match]
 
-        result = _bind(eng, "cb_unified_lookup")(self._key(rid, 3), 2)
+        result = _bind(eng, "_poll_blend_lookup")(self._key(rid, 3), 2)
 
         assert result.non_prefix_segments == [match]
         assert [e[0] for e in _published(eng)] == [EventType.CB_LOOKUP_END]

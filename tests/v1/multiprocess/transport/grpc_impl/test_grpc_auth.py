@@ -11,7 +11,6 @@ import pytest
 
 # First Party
 from lmcache.v1.client.transport.grpc_impl import create_request_client
-from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
@@ -28,7 +27,17 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (
 )
 from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+
+_SUBSCRIBE = kv_event_pb.SubscribeKvEventsRequest(
+    instance_id=1, model_name="model", cursor=0, max_events=1
+)
 
 
 @dataclass
@@ -42,24 +51,25 @@ class _AuthenticationTestModule:
         self._calls = calls
 
     @request_handler(operation="noop")
-    def noop(self) -> str:
+    def noop(self, _request: management_pb.NoopRequest) -> management_pb.NoopResponse:
         self._calls.unary += 1
-        return "ok"
+        return management_pb.NoopResponse(message="ok")
 
     @request_handler()
     def subscribe_kv_events(
-        self, instance_id: int, model_name: str, cursor: int, max_events: int
-    ) -> MessagingStream[KVEventBatch]:
-        del instance_id, model_name, cursor, max_events
+        self, _request: kv_event_pb.SubscribeKvEventsRequest
+    ) -> MessagingStream[kv_event_pb.KVEventBatch]:
         self._calls.streaming += 1
         sent = False
 
-        def read(closed: threading.Event) -> KVEventBatch:
+        def read(closed: threading.Event) -> kv_event_pb.KVEventBatch:
             nonlocal sent
             if closed.is_set() or sent:
                 raise StopIteration
             sent = True
-            return KVEventBatch(False, 1, 0, False, [])
+            return kv_event_pb.KVEventBatch(
+                enabled=False, incarnation=1, next_cursor=0, lost=False
+            )
 
         return MessagingStream(read, lambda: None)
 
@@ -116,8 +126,10 @@ def test_grpc_authentication_accepts_unary_and_streaming_requests(
         f"grpc://127.0.0.1:{server.bound_port}", api_key=client_key
     )
     try:
-        assert client.noop().result(timeout=3) == "ok"
-        stream = client.subscribe_kv_events(1, "model", 0, 1)
+        assert (
+            client.noop(management_pb.NoopRequest()).result(timeout=3).message == "ok"
+        )
+        stream = client.subscribe_kv_events(_SUBSCRIBE)
         assert next(stream).enabled is False
         stream.close()
         assert calls == _Calls(unary=1, streaming=1)
@@ -138,10 +150,10 @@ def test_grpc_authentication_rejects_before_dispatch(
     )
     try:
         with pytest.raises(MPRequestError) as unary_error:
-            client.noop().result(timeout=3)
+            client.noop(management_pb.NoopRequest()).result(timeout=3)
         _assert_request_unauthenticated(unary_error.value)
 
-        stream = client.subscribe_kv_events(1, "model", 0, 1)
+        stream = client.subscribe_kv_events(_SUBSCRIBE)
         with pytest.raises(MPRequestError) as stream_error:
             next(stream)
         _assert_request_unauthenticated(stream_error.value)
@@ -160,7 +172,9 @@ def test_grpc_authentication_disabled_preserves_compatibility(
     server = _start_server([], calls, server_class)
     client = create_request_client(f"grpc://127.0.0.1:{server.bound_port}")
     try:
-        assert client.noop().result(timeout=3) == "ok"
+        assert (
+            client.noop(management_pb.NoopRequest()).result(timeout=3).message == "ok"
+        )
         assert calls.unary == 1
     finally:
         client.close()

@@ -7,7 +7,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlparse
 import importlib.util
 import math
@@ -18,6 +18,12 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+        management_service_pb2 as management_pb,
+    )
 
 logger = init_logger(__name__)
 
@@ -235,12 +241,12 @@ def _normalize_local_host(server_host: str) -> str:
 
 
 class _MessagingFuture(Protocol):
-    def result(self, timeout: float | None = None) -> object:
+    def result(self, timeout: float | None = None) -> management_pb.PingResponse:
         """Return the completed result, or raise if unavailable."""
 
 
 class _RequestClient(Protocol):
-    def ping(self, instance_id: int | None) -> _MessagingFuture:
+    def ping(self, request: management_pb.PingRequest) -> _MessagingFuture:
         """Probe the server, optionally checking a registered instance."""
 
     def close(self) -> None:
@@ -539,9 +545,14 @@ def is_mp_server_healthy(
     client: _RequestClient | None = None
     try:
         factory = _load_mp_health_dependencies()
+        # First Party
+        from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+            management_service_pb2 as management_pb,
+        )
+
         client = factory.create(server_url, api_key=api_key)
-        future = client.ping(None)
-        return bool(future.result(timeout=timeout))
+        future = client.ping(management_pb.PingRequest())
+        return bool(future.result(timeout=timeout).ok)
     except Exception:
         logger.debug("LMCache MP server PING failed", exc_info=True)
         return False

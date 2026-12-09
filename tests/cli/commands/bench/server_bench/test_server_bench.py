@@ -36,7 +36,6 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     KVLayerGroupInfo,
@@ -51,6 +50,14 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
     build_grpc_request_server,
 )
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
 
 
 def _make_shape_desc(
@@ -800,13 +807,17 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
 
     class Lookup:
         @request_handler()
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
+        def lookup(self, _request: lookup_pb.LookupRequest) -> lookup_pb.LookupResponse:
             pass
+            return lookup_pb.LookupResponse()
 
         @request_handler()
-        def query_prefetch_status(self, request_id: str) -> int | None:
+        def query_prefetch_status(
+            self, request: lookup_pb.QueryPrefetchStatusRequest
+        ) -> lookup_pb.QueryPrefetchStatusResponse:
+            request_id = request.request_id
             assert request_id == key.request_id
-            return next(polls)
+            return lookup_pb.QueryPrefetchStatusResponse(chunk_count=next(polls))
 
     config = MPServerConfig(host="127.0.0.1", port=0, grpc_server_mode="sync")
     server = build_grpc_request_server([cast(EngineModule, Lookup())], config)
@@ -975,9 +986,6 @@ class TestClientMultiWorker:
         transfer_mode: str,
     ) -> None:
         """Clean up acknowledged and timed-out registrations after startup fails."""
-        # Standard
-        from unittest.mock import call
-
         # First Party
         from lmcache.cli.commands.bench.server_bench.client import ServerBenchClient
         from lmcache.cli.commands.bench.server_bench.config import BenchConfig
@@ -1013,7 +1021,13 @@ class TestClientMultiWorker:
             if transfer_mode == "lmcache_driven"
             else transport.unregister_kv_cache_engine_driven_context
         )
-        register.side_effect = [ready, timed_out]
+        registered: MessagingFuture[Any] = MessagingFuture()
+        registered.set_result(
+            lmcache_driven_pb.RegisterKvCacheResponse()
+            if transfer_mode == "lmcache_driven"
+            else engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+        )
+        register.side_effect = [registered, timed_out]
         unregister.return_value = ready
         monkeypatch.setattr(RequestClientFactory, "create", lambda *a, **kw: transport)
         monkeypatch.setattr(client_module, "_get_chunk_size", lambda client: 16)
@@ -1040,7 +1054,10 @@ class TestClientMultiWorker:
             bench_client.start()
         bench_client.close()  # Cleanup remains idempotent after failed startup.
 
-        assert unregister.call_args_list == [call(1000), call(1001)]
+        assert [c.args[0].instance_id for c in unregister.call_args_list] == [
+            1000,
+            1001,
+        ]
         transport.close.assert_called_once_with()
         gc.collect()
         assert all(ref() is None for ref in tensor_refs)
@@ -1081,7 +1098,8 @@ class TestClientMultiWorker:
 
             def query_prefetch_status(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("query_prefetch_status", payloads))
-                return SimpleNamespace(result=lambda timeout=None: 0)
+                reply = lookup_pb.QueryPrefetchStatusResponse(chunk_count=0)
+                return SimpleNamespace(result=lambda timeout=None: reply)
 
             def end_session(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("end_session", payloads))
@@ -1373,9 +1391,9 @@ class TestClientMultiWorker:
             "(is_mla=%s, tp=%d)" % (is_mla, tp)
         )
         # tp_size is a legacy wire field the server ignores.
-        assert lookups[0][1][1] == tp, (
+        assert lookups[0][1][0].tp_size == tp, (
             "LOOKUP payload tp_size must equal simulated tp "
-            "(is_mla=%s, tp=%d, got=%s)" % (is_mla, tp, lookups[0][1][1])
+            "(is_mla=%s, tp=%d, got=%s)" % (is_mla, tp, lookups[0][1][0].tp_size)
         )
 
 
@@ -1433,15 +1451,27 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
         synchronize_event=synchronize_event,
     )
 
-    class ObservedFuture(MessagingFuture[tuple[bytes, bool]]):
-        def wait(self, timeout: float | None = None) -> bool:
-            assert event_ref is not None and event_ref() is not None
-            backend_calls.append("wait")
-            return super().wait(timeout=0)
+    wait = MessagingFuture.wait
 
-    raw_future = ObservedFuture()
+    def observed_wait(future: MessagingFuture, timeout: float | None = None) -> bool:
+        assert event_ref is not None and event_ref() is not None
+        backend_calls.append("wait")
+        return wait(future, timeout=0)
+
+    reply_type = (
+        lmcache_driven_pb.StoreResponse
+        if operation == "store"
+        else lmcache_driven_pb.RetrieveResponse
+    )
+    raw_future: MessagingFuture[Any] = MessagingFuture()
     if not times_out:
-        raw_future.set_result((b"completion-handle", True))
+        raw_future.set_result(
+            reply_type(
+                result=common_pb.EventIpcHandleResult(
+                    event_ipc_handle=b"completion-handle", success=True
+                )
+            )
+        )
     ready: MessagingFuture[None] = MessagingFuture()
     ready.set_result(None)
     transport = MagicMock()
@@ -1454,9 +1484,7 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
     monkeypatch.setattr(
         worker_transfer, "get_event_ipc_backend", lambda device: backend
     )
-    monkeypatch.setattr(
-        worker_transfer, "wrap_kv_caches", lambda caches: list(caches.values())
-    )
+    monkeypatch.setattr(worker_transfer, "wrap_kv_caches", lambda caches: [])
     monkeypatch.setattr(
         worker_transfer,
         "kv_wrapper_fds_delivered",
@@ -1484,13 +1512,20 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
             0, "req-event", "test", token_ids=tuple(range(4))
         )
         assert request is not None
-        result = getattr(bench, operation)(request, start_token=0, token_count=4)
+        with monkeypatch.context() as patch:
+            patch.setattr(MessagingFuture, "wait", observed_wait)
+            result = getattr(bench, operation)(request, start_token=0, token_count=4)
         assert result is not None
         assert result.successful_worker_ranks == (() if times_out else (0,))
         assert result.failed_worker_ranks == ((0,) if times_out else ())
         call = getattr(transport, operation)
         call.assert_called_once()
-        assert call.call_args.args[1:4] == (1000, [[1, 2]], b"producer-handle")
+        (sent,) = call.call_args.args
+        assert (
+            sent.instance_id,
+            [list(group.block_ids) for group in sent.gpu_block_ids],
+            sent.event_ipc_handle,
+        ) == (1000, [[1, 2]], b"producer-handle")
         assert backend_calls[:3] == ["create", "record", "export"]
         assert "wait" in backend_calls
         assert ("synchronize" in backend_calls) is not times_out
@@ -1499,8 +1534,11 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
         if times_out:
             # The device wrapper has gone out of scope; only transport remains.
             assert event_ref() is not None
-            raw_future.set_result((b"", True))
-            raw_future.release_references()
+            raw_future.set_result(
+                reply_type(result=common_pb.EventIpcHandleResult(success=True))
+            )
+            for worker in bench._workers:
+                worker.transfer_context.flush_inflight_stores()
             gc.collect()
         assert event_ref() is None
     finally:

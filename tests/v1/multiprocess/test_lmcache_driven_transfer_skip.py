@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 # First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
@@ -243,8 +244,8 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module, context, _reads, transfers = _make_checkpoint_module(monkeypatch)
-    _handle, ok = module.store(
-        SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+    _handle, ok, _mask = module.store_with_chunk_mask(
+        IPCCacheServerKey.from_token_ids("m", 1, 1, [], request_id="req"),
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
@@ -335,7 +336,7 @@ def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
     # 1 block per chunk -> block-id lists of length num_chunks (avoid underflow).
     gpu_block_ids = [[1, 2, 3, 4, 5], [0, 0, 0, 0, 9]]
 
-    _handle, ok = module.retrieve(
+    _handle, ok = module.retrieve_into_paged_cache(
         key=SimpleNamespace(
             request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
         ),
@@ -364,7 +365,7 @@ def test_retrieve_full_attention_only_reads_everything(monkeypatch):
     module, read_calls, transfer_calls = _make_module(
         monkeypatch, num_chunks, num_chunks_in_sw=[-1]
     )
-    _handle, ok = module.retrieve(
+    _handle, ok = module.retrieve_into_paged_cache(
         key=SimpleNamespace(
             request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
         ),
@@ -398,7 +399,7 @@ def test_retrieve_never_reads_aux_groups(monkeypatch):
     )
     gpu_block_ids = [[0, 0, 7], [1, 2, 3], [9, 9, 9]]
 
-    _handle, ok = module.retrieve(
+    _handle, ok = module.retrieve_into_paged_cache(
         key=SimpleNamespace(
             request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
         ),
@@ -427,7 +428,7 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     cache_context.transfer_object_group.side_effect = RuntimeError(
         "partly enqueued transfer"
     )
-    _, ok = module.retrieve(
+    _, ok = module.retrieve_into_paged_cache(
         SimpleNamespace(
             request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
         ),
@@ -459,7 +460,7 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
         "slot stream did not drain"
     )
     with pytest.raises(UnconfirmedDMAError):
-        module.retrieve(
+        module.retrieve_into_paged_cache(
             SimpleNamespace(
                 request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
             ),
@@ -479,7 +480,7 @@ def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
         "slot stream did not drain"
     )
     with pytest.raises(UnconfirmedDMAError):
-        module.store(
+        module.store_with_chunk_mask(
             SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
             1,
             [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
@@ -750,7 +751,9 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
 
     monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
 
-    _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x")
+    _handle, ok = module.retrieve_into_paged_cache(
+        _unfull_key(), 1, [[4], [5], [6]], b"x"
+    )
 
     assert ok is True
     assert read_calls == [["g0u", "g1u"]]

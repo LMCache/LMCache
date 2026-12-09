@@ -49,6 +49,8 @@ from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 MODEL = "model"
 CHUNK = 16
@@ -118,14 +120,28 @@ class _Server:
 
     def load(self, tokens: list[int], request_id: str, start: int = 0) -> int | None:
         """LOOKUP ``tokens`` and wait for the prefetch; return the hit tokens."""
-        self.lookup.lookup(_lookup_key(tokens, request_id, start), tp_size=1)
-        hit = self.lookup.wait_prefetch_status(request_id, WAIT_SECONDS)
+        self.lookup.lookup(
+            lookup_pb.LookupRequest(
+                key=cache_key_to_proto(_lookup_key(tokens, request_id, start)),
+                tp_size=1,
+            )
+        )
+        reply = self.lookup.wait_prefetch_status(
+            lookup_pb.WaitPrefetchStatusRequest(
+                request_id=request_id, timeout=WAIT_SECONDS
+            )
+        )
         _flush(self.bus)
-        return hit
+        return reply.chunk_count if reply.HasField("chunk_count") else None
 
     def release(self, tokens: list[int], request_id: str, start: int = 0) -> None:
         """Release the lookup's read locks, as an engine does after its retrieve."""
-        self.lookup.free_lookup_locks(_lookup_key(tokens, request_id, start), tp_size=1)
+        self.lookup.free_lookup_locks(
+            lookup_pb.FreeLookupLocksRequest(
+                key=cache_key_to_proto(_lookup_key(tokens, request_id, start)),
+                tp_size=1,
+            )
+        )
         _flush(self.bus)
 
     def records(self) -> list[KVEventRecord]:

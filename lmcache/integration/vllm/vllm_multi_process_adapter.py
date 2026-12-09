@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -44,7 +47,6 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventRecord,
-    RequestSnapshot,
     RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import (
@@ -65,11 +67,16 @@ from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache.v1.platform.ipc_policy import set_ipc_policy
 from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.integration.vllm.experimental import Dispatcher
+    from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
 
 logger = init_logger(__name__)
 
@@ -263,7 +270,7 @@ class _IpcEvent(Protocol):
 
 
 def get_lmcache_chunk_size(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
     required_chunk_alignment: int | None = None,
     client_minimum_chunk_size: int | None = None,
@@ -282,7 +289,11 @@ def get_lmcache_chunk_size(
     Raises:
         ValueError: If a minimum or alignment is not positive.
     """
-    server_minimum = req_client.get_chunk_size().result(timeout=timeout)
+    server_minimum = (
+        req_client.get_chunk_size(management_pb.GetChunkSizeRequest())
+        .result(timeout=timeout)
+        .chunk_size
+    )
     if server_minimum <= 0:
         raise ValueError(
             f"LMCache server minimum chunk size must be positive, got {server_minimum}"
@@ -304,7 +315,7 @@ def get_lmcache_chunk_size(
 
 
 def _verify_recovered_chunk_size(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     expected_chunk_size: int,
     timeout: float,
     required_chunk_alignment: int | None,
@@ -339,7 +350,7 @@ def _verify_recovered_chunk_size(
 
 
 def get_experimental(
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
 ) -> set[str]:
     """Query the experimental capabilities a server advertises.
@@ -351,9 +362,9 @@ def get_experimental(
     Returns:
         Experimental features built into the server (now `transfer_query`).
     """
-    future = req_client.get_experimental()
+    future = req_client.get_experimental(management_pb.GetExperimentalRequest())
     try:
-        return set(future.result(timeout=timeout))
+        return set(future.result(timeout=timeout).names)
     except TimeoutError:
         logger.warning(
             "LMCache server did not answer GET_EXPERIMENTAL within %ss; "
@@ -648,7 +659,7 @@ class LMCacheMPSchedulerAdapter:
         assert len(server_urls) >= 1, "At least one server url required"
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
-        self.req_clients: dict[str, RequestClient] = {
+        self.req_clients: dict[str, GrpcMultiprocessClient] = {
             url: RequestClientFactory.create(url, api_key=request_api_key)
             for url in self._server_urls
         }
@@ -801,7 +812,7 @@ class LMCacheMPSchedulerAdapter:
                 )
 
                 def recover(
-                    server_url: str = url, req_client: RequestClient = client
+                    server_url: str = url, req_client: GrpcMultiprocessClient = client
                 ) -> bool:
                     return self._recover_server_chunk_size(server_url, req_client)
 
@@ -811,7 +822,7 @@ class LMCacheMPSchedulerAdapter:
             self._heartbeats = heartbeats
 
     def _recover_server_chunk_size(
-        self, server_url: str, req_client: RequestClient
+        self, server_url: str, req_client: GrpcMultiprocessClient
     ) -> bool:
         """Restore one server's chunk-size agreement before marking it healthy."""
         return _verify_recovered_chunk_size(
@@ -986,7 +997,9 @@ class LMCacheMPSchedulerAdapter:
         success = True
         for url in self._server_urls:
             try:
-                futures[url] = self.req_clients[url].clear(force=False)
+                futures[url] = self.req_clients[url].clear(
+                    management_pb.ClearRequest(force=False)
+                )
             except Exception:
                 logger.warning("Failed to submit CLEAR to %s.", url, exc_info=True)
                 success = False
@@ -1085,10 +1098,16 @@ class LMCacheMPSchedulerAdapter:
             cache_salt=cache_salt,
             request_configs=request_configs,
         ).no_worker_id_version()
+        request = lookup_pb.FreeLookupLocksRequest(
+            key=cache_key_to_proto(base_key),
+            tp_size=self.tp_size,
+            extra_ranges=[
+                lookup_pb.TokenRange(start=range_start, end=range_end)
+                for range_start, range_end in extra_ranges
+            ],
+        )
         for url in self._server_urls:
-            self.req_clients[url].free_lookup_locks(
-                base_key, self.tp_size, extra_ranges
-            )
+            self.req_clients[url].free_lookup_locks(request)
 
     def end_session(self, request_id: str) -> None:
         """
@@ -1113,7 +1132,9 @@ class LMCacheMPSchedulerAdapter:
                 return
 
         for url in self._server_urls:
-            self.req_clients[url].end_session(request_id)
+            self.req_clients[url].end_session(
+                lookup_pb.EndSessionRequest(request_id=request_id)
+            )
 
     def report_block_allocations(
         self,
@@ -1131,10 +1152,20 @@ class LMCacheMPSchedulerAdapter:
         if not self.is_healthy or not records:
             return
 
+        request = management_pb.ReportBlockAllocationRequest(
+            instance_id=os.getpid(),
+            model_name=self.model_name,
+            records=[
+                management_pb.BlockAllocationRecord(
+                    req_id=record.req_id,
+                    new_block_ids=record.new_block_ids,
+                    new_token_ids=record.new_token_ids,
+                )
+                for record in records
+            ],
+        )
         for url in self._server_urls:
-            self.req_clients[url].report_block_allocation(
-                os.getpid(), self.model_name, records
-            )
+            self.req_clients[url].report_block_allocation(request)
 
     def report_request_snapshot(
         self,
@@ -1154,15 +1185,26 @@ class LMCacheMPSchedulerAdapter:
             return False
 
         self._snapshot_sequence += 1
-        snapshot = RequestSnapshot(
-            scheduler_id=self._snapshot_scheduler_id,
-            sequence=self._snapshot_sequence,
-            model_name=self.model_name,
-            scheduling_policy=scheduling_policy,
-            requests=requests,
+        request = management_pb.ReportRequestSnapshotRequest(
+            snapshot=management_pb.RequestSnapshot(
+                scheduler_id=self._snapshot_scheduler_id,
+                sequence=self._snapshot_sequence,
+                model_name=self.model_name,
+                scheduling_policy=scheduling_policy,
+                requests=[
+                    management_pb.RequestSnapshotEntry(
+                        request_id=entry.request_id,
+                        token_ids=entry.token_ids,
+                        priority=entry.priority,
+                        arrival_time=entry.arrival_time,
+                        status=entry.status,
+                    )
+                    for entry in requests
+                ],
+            )
         )
         for client in self.req_clients.values():
-            client.report_request_snapshot(snapshot)
+            client.report_request_snapshot(request)
         return True
 
     # Helper functions
@@ -1850,22 +1892,28 @@ class LMCacheMPWorkerAdapter:
         )
         deadline = time.monotonic() + self._heartbeat_interval
         try:
-            probe = self.req_client.ping_registered(self.instance_id, registration_type)
+            probe = self.req_client.ping_registered(
+                management_pb.PingRegisteredRequest(
+                    instance_id=self.instance_id, registration_type=registration_type
+                )
+            )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            return probe.result(timeout=remaining)
+            return probe.result(timeout=remaining).registered
         except REQUEST_FAILURES:
             logger.debug("Worker registration probe failed", exc_info=True)
 
         if time.monotonic() >= deadline:
             return None
         try:
-            capabilities = self.req_client.get_experimental()
+            capabilities = self.req_client.get_experimental(
+                management_pb.GetExperimentalRequest()
+            )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            features = capabilities.result(timeout=remaining)
+            features = capabilities.result(timeout=remaining).names
         except REQUEST_FAILURES:
             logger.debug("Worker heartbeat capability check failed", exc_info=True)
             return None

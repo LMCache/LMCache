@@ -24,11 +24,14 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
 )
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import blend_service_pb2 as blend_pb
 
 logger = init_logger(__name__)
 
 
 # Default for the wire-typed group_rot parameter; never mutated.
+
+
 _EMPTY_GROUP_ROT: list[list[int]] = []
 _EMPTY_GROUP_HEAD_SIZE: list[int] = []
 
@@ -53,6 +56,25 @@ class RegistrationMixin:
 
     @request_handler()
     def cb_register_rope(
+        self, request: blend_pb.CbRegisterRopeRequest
+    ) -> blend_pb.CbRegisterRopeResponse:
+        """Attach CB re-RoPE state to a registered KV-cache instance."""
+        self._attach_rope(
+            request.instance_id,
+            [
+                DeviceIPCWrapper.Deserialize(item.descriptor_payload)
+                for item in request.cos_sin_caches_ipc
+            ],
+            request.head_size,
+            request.is_neox_style,
+            list(request.group_to_cache),
+            [list(item.values) for item in request.group_rot],
+            list(request.group_head_size),
+            request.kv_quant,
+        )
+        return blend_pb.CbRegisterRopeResponse()
+
+    def _attach_rope(
         self,
         instance_id: int,
         cos_sin_caches_ipc: list[DeviceIPCWrapper],
@@ -219,12 +241,16 @@ class RegistrationMixin:
             logger.debug("CB plan pre-warm skipped", exc_info=True)
 
     @request_handler()
-    def cb_unregister_rope(self, instance_id: int) -> None:
-        """Drop the instance's CB rope state; the paged KV cache stays intact."""
+    def cb_unregister_rope(
+        self, request: blend_pb.CbUnregisterRopeRequest
+    ) -> blend_pb.CbUnregisterRopeResponse:
+        """Drop the instance's CB rope state while retaining its paged KV cache."""
+        instance_id = request.instance_id
         self._cb_rope_state.pop(instance_id, None)
         if self._transfer_module.get_and_touch_context_entry(instance_id) is None:
             logger.warning(
                 "cb_unregister_rope: instance %d not registered", instance_id
             )
-            return
-        logger.info("Unregistered CB rope state for instance %d", instance_id)
+        else:
+            logger.info("Unregistered CB rope state for instance %d", instance_id)
+        return blend_pb.CbUnregisterRopeResponse()

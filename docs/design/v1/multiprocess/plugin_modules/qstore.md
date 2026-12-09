@@ -58,7 +58,6 @@ without the plugin as a clear startup error instead of a failed store.
 ## Wire protocol
 
 Unchanged by the plugin packaging: `register_q_cache`, `unregister_q_cache`
-and `store_q` are first-class `RequestClient` operations served by gRPC
-`QStoreService` in `protos/cache_server/client/qstore_service.proto`. When the
-plugin is not loaded, the gRPC transport answers those methods with
-`UNIMPLEMENTED`.
+and `store_q` are gRPC operations defined in `qstore_service.proto`
+`QStoreService` in `protos/cache_server/client/qstore_service.proto`. When the plugin is not
+loaded, the gRPC transport answers those methods with `UNIMPLEMENTED`.

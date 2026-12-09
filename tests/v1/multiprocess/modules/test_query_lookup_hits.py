@@ -14,6 +14,8 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import lookup_service_pb2 as lookup_pb
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 # ============================================================================
 # Grouped key layout
@@ -67,7 +69,11 @@ def _captured_lookup_key_groups(
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
 
     module = LookupModule(ctx)
-    module.lookup(_lookup_key(world_size=world_size), tp_size=1)
+    module.lookup(
+        lookup_pb.LookupRequest(
+            key=cache_key_to_proto(_lookup_key(world_size=world_size)), tp_size=1
+        )
+    )
 
     ctx.storage_manager.submit_prefetch_task.assert_called_once()
     spec = ctx.storage_manager.submit_prefetch_task.call_args.args[0]
@@ -138,7 +144,9 @@ def test_lookup_hashing_stops_at_key_end() -> None:
         request_id="r",
     )
 
-    LookupModule(ctx).lookup(key, tp_size=1)
+    LookupModule(ctx).lookup(
+        lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=1)
+    )
 
     token_hasher.compute_packed_chunk_hashes.assert_called_once_with(
         pack_token_ids(range(32)), start=0, end=16
