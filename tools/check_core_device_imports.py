@@ -27,14 +27,12 @@ def main(argv: list[str] | None = None) -> int:
     rules = load_rules(args.root / RULES)
     modules = collect_modules(args.root)
     known_modules = set(modules).union(rules.core_device_native_modules)
-    device_prefix = _DEVICE_PACKAGE + "."
-    for module in modules:
-        if not module.startswith(device_prefix):
-            continue
-        package = module.rpartition(".")[0]
-        while package == _DEVICE_PACKAGE or package.startswith(device_prefix):
-            known_modules.add(package)
-            package = package.rpartition(".")[0]
+    device_root = args.root.joinpath(*_DEVICE_PACKAGE.split("."))
+    if device_root.is_dir():
+        known_modules.add(_DEVICE_PACKAGE)
+        for path in device_root.rglob("*"):
+            if path.is_dir():
+                known_modules.add(".".join(path.relative_to(args.root).parts))
     implementations = (_DEVICE_PACKAGE, *rules.core_device_native_modules)
     failed = False
     for module, path in modules.items():

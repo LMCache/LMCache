@@ -118,8 +118,16 @@ def test_core_device_import_gate(
         assert expected_target in result.stdout
 
 
-def test_core_device_import_gate_rejects_namespace_package(checkout: Path) -> None:
-    (checkout / "lmcache/v1/platform/devices/__init__.py").unlink()
+@pytest.mark.parametrize("compiled_only", [False, True])
+def test_core_device_import_gate_rejects_namespace_package(
+    checkout: Path, compiled_only: bool
+) -> None:
+    devices = checkout / "lmcache/v1/platform/devices"
+    (devices / "__init__.py").unlink()
+    if compiled_only:
+        for source in devices.rglob("*.py"):
+            source.unlink()
+        (devices / "sample/backend.so").touch()
     relative = "lmcache/v1/distributed/worker.py"
     path = checkout / relative
     path.parent.mkdir(parents=True, exist_ok=True)
