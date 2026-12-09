@@ -7,6 +7,7 @@ from uuid import uuid4
 import json
 import os
 import resource
+import sys
 
 # Third Party
 import pytest
@@ -20,6 +21,9 @@ from tests.v1.distributed.utils import should_use_lazy_alloc
 
 _SIZE = 64 << 20
 _CAP_IPC_LOCK = 14
+requires_linux_procfs = pytest.mark.skipif(
+    sys.platform != "linux", reason="requires Linux procfs"
+)
 
 
 @pytest.fixture
@@ -117,6 +121,7 @@ def test_mlock_rejected_with_devdax(node):
         )
 
 
+@requires_linux_procfs
 @pytest.mark.parametrize("mlock", [False, True])
 def test_l1_buffer_locked_only_with_mlock(node, mlock):
     soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
@@ -129,6 +134,7 @@ def test_l1_buffer_locked_only_with_mlock(node, mlock):
         manager.close()
 
 
+@requires_linux_procfs
 @pytest.mark.parametrize("mlock", [False, True])
 def test_shm_l1_buffer_locked_only_with_mlock(node, mlock):
     """The SHM L1 stays a shared POSIX SHM mapping and is locked with mlock."""
@@ -162,8 +168,11 @@ def _has_cap_ipc_lock() -> bool:
     return bool(int(cap_eff.split()[1], 16) >> _CAP_IPC_LOCK & 1)
 
 
-@pytest.mark.skipif(_has_cap_ipc_lock(), reason="CAP_IPC_LOCK ignores the limit")
+@requires_linux_procfs
 def test_mlock_failure_stops_startup(node):
+    if _has_cap_ipc_lock():
+        pytest.skip("CAP_IPC_LOCK ignores the limit")
+
     soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
     resource.setrlimit(resource.RLIMIT_MEMLOCK, (4096, hard))
     try:
