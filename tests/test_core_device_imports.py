@@ -148,7 +148,18 @@ def test_core_device_import_gate_rejects_namespace_package(
 
 
 @pytest.mark.parametrize("allow_backend", [False, True])
-@pytest.mark.parametrize("suffix", [".so", ".pyd", ".abi3.so", EXTENSION_SUFFIXES[0]])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        ".so",
+        ".pyd",
+        ".abi3.so",
+        EXTENSION_SUFFIXES[0],
+        ".cpython-312-x86_64-linux-gnu.so"
+        if sys.version_info[:2] == (3, 13)
+        else ".cpython-313-x86_64-linux-gnu.so",
+    ],
+)
 def test_core_device_import_gate_resolves_compiled_backend(
     checkout: Path, allow_backend: bool, suffix: str
 ) -> None:

@@ -5,6 +5,7 @@
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 import argparse
+import re
 import sys
 
 # Third Party
@@ -19,6 +20,10 @@ from check_module_deps import (
 
 _DEVICE_PACKAGE = "lmcache.v1.platform.devices"
 _EXTENSION_SUFFIXES = {".so", ".pyd", ".abi3.so", *EXTENSION_SUFFIXES}
+_TAGGED_EXTENSION_SUFFIX = re.compile(
+    r"\.cpython-[0-9]{2,}[a-z]*(?:-[A-Za-z0-9_]+)*\.so"
+    r"|\.cp[0-9]{2,}t?-win(?:32|_[a-z0-9_]+)\.pyd"
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,7 +42,11 @@ def main(argv: list[str] | None = None) -> int:
                 known_modules.add(".".join(path.relative_to(args.root).parts))
             elif path.suffix in (".so", ".pyd") and path.is_file():
                 module_name, dot, suffix = path.name.partition(".")
-                if not module_name or dot + suffix not in _EXTENSION_SUFFIXES:
+                extension_suffix = dot + suffix
+                if not module_name or (
+                    extension_suffix not in _EXTENSION_SUFFIXES
+                    and not _TAGGED_EXTENSION_SUFFIX.fullmatch(extension_suffix)
+                ):
                     continue
                 module_path = path.with_name(module_name).relative_to(args.root)
                 known_modules.add(".".join(module_path.parts))
