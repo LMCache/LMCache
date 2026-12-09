@@ -115,11 +115,13 @@ def _query_vllm_layout_hints(vllm_config: "VllmConfig | None") -> "LayoutHints":
     try:
         # Third Party
         from vllm.v1.attention.backends import utils  # type: ignore[import-untyped]
+
+        get_kv_cache_layout = utils.get_kv_cache_layout
     except Exception:
         logger.error("Could not query the KV cache layout from this vLLM version")
         return {}
 
-    kv_layout = translate_vllm_kv_cache_layout(utils.get_kv_cache_layout())
+    kv_layout = translate_vllm_kv_cache_layout(get_kv_cache_layout())
     # The legacy getter reports NHD for both defaults and explicit selections.
     explicit_nhd = (
         getattr(utils, "_KV_CACHE_LAYOUT_OVERRIDE", None) == "NHD"

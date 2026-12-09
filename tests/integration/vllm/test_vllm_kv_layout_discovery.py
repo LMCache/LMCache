@@ -163,6 +163,15 @@ class TestTryGetVllmKVCacheLayout:
         monkeypatch.setitem(sys.modules, "vllm.config", None)
         assert try_get_vllm_kv_cache_layout() is None
 
+    def test_legacy_utils_without_layout_getter_returns_none(self, monkeypatch):
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends",
+            utils=ModuleType("vllm.v1.attention.backends.utils"),
+        )
+        config = SimpleNamespace(cache_config=LegacyCacheConfig())
+        assert try_get_vllm_kv_cache_layout(config) is None
+
 
 class TestVllmLayoutHints:
     def test_hint_present_and_translated(self):
