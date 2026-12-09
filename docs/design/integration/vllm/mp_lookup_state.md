@@ -76,6 +76,13 @@ waiting requests while the running batch or the token budget is full, so a
 deferred re-query can wait a long time; counting that wait would mark a server
 unhealthy although it answered every query at once.
 
+**Store start.** A LOOKUP that skips an engine-covered prefix replies with
+the start token of the first covered chunk the server holds in no tier, or
+`None`. The state keeps each server's reply and `get_store_start()` returns
+the lowest one: the engine stores to every server, so the store has to start
+at the first chunk any of them lacks. Every LOOKUP reply is handled before
+that server is queried, so the value is complete once the result is a hit.
+
 **Failures.** A failed LOOKUP is logged and still followed by a
 QUERY_PREFETCH_STATUS; a server that never got the LOOKUP answers 0. A failed
 QUERY_PREFETCH_STATUS is treated like `None` and never raised into the

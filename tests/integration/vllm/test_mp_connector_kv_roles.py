@@ -151,6 +151,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     scheduler = MagicMock(lmcache_tokens_per_chunk=4)
     scheduler.check_lookup_result.return_value = 0
+    scheduler.lookup_store_start.return_value = None
     scheduler.report_request_snapshot.return_value = True
     transfer = MagicMock()
     transfer.create_recorded_event.return_value = None
