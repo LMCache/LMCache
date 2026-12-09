@@ -1,0 +1,123 @@
+# Cache Policy Actions and Events
+
+`lmcache/v1/distributed/cache_policy/actions.py`,
+`lmcache/v1/distributed/cache_policy/events.py`
+
+The shared vocabulary of cache policies: what a policy returns (actions) and
+what it receives (events). This module only defines the types. No controller
+uses them yet; the store, eviction, load and write policies move to them one
+interface at a time (see
+[#6958](https://github.com/LMCache/LMCache/issues/6958)).
+
+## Why
+
+Today each policy interface returns its own type: a write policy returns
+`{l1_id: keys}`, a store policy `{adapter: keys}` and later a list of keys to
+drop, a prefetch policy two bitmap maps, an eviction policy
+`EvictionAction`s. They all answer the same question, "what happens to these
+keys", so a decision that spans two of them (evict to L2, drop from L1
+without storing) cannot be expressed. One action type removes the gap, and
+one event type gives every policy the same input.
+
+## Locations
+
+```python
+Location(tier, index=0, instance=None)
+```
+
+| Field | Meaning |
+|---|---|
+| `tier` | `Tier.L0` (the engine's own memory), `Tier.L1` (host memory behind an L1 manager), `Tier.L2` (an L2 adapter: disk, remote store, peer) |
+| `index` | L1 manager id or L2 adapter index; unused for `L0` |
+| `instance` | the server that owns the location; `None` is the server running the policy |
+
+`Tier` is the existing enum in `distributed/api.py`, extended with `L0`. A
+location names exactly one tier, so `Location(Tier.ALL)` raises `ValueError`.
+Storage and coordinator endpoints that take a tier keep their own checks:
+`l0` now parses there and is refused or matches nothing, since no object is
+stored in `L0`.
+
+## Actions
+
+Two types cover every decision.
+
+```python
+Move(id, keys, src, dst, keep_src)
+Pin(id, keys, location, pinned=True, ttl_s=None)
+```
+
+`Move` carries keys from `src` to `dst`. `keep_src=True` leaves the source
+copy in place; `keep_src=False` drops it once `dst` holds the keys, and only
+for the keys that arrived. `dst=None` deletes the keys at `src`.
+
+Policies usually write the shorthand, which builds a `Move` or `Pin` with a
+new id:
+
+| Shorthand | Builds |
+|---|---|
+| `Copy(keys, src, dst)` | `Move(..., keep_src=True)` |
+| `Delete(keys, location)` | `Move(..., src=location, dst=None, keep_src=False)` |
+| `Unpin(keys, location)` | `Pin(..., pinned=False)` |
+
+How today's operations read:
+
+```python
+L0, L1, L2 = Location(Tier.L0), Location(Tier.L1), Location(Tier.L2)
+
+Copy(keys, L0, L1)                          # engine write
+Copy(keys, L1, L2)                          # offload, L1 keeps the keys
+Move(new_action_id(), keys, L1, L2, keep_src=False)  # offload, L1 drops the keys (skip_l1)
+Copy(keys, L2, L1)                          # load
+Copy(keys, L1, L0)                          # serve
+Delete(keys, L1)                            # evict
+```
+
+Design choices:
+
+- **A move is one action, not a copy plus a delete.** The executor drops the
+  source only for keys that reached the destination, so a failed or partial
+  move loses nothing and a policy cannot order the two halves wrongly.
+- **`keep_src` has no default.** Most operations are copies; a default of
+  `False` would delete a source whenever the flag is forgotten.
+- **`Copy` and `Delete` are functions, not types.** Policies read naturally,
+  while executors, records and replay handle only `Move` and `Pin`.
+- **Invalid moves cannot be built.** `Move` raises `ValueError` for
+  `dst=None` with `keep_src=True` (it would do nothing) and for a source in
+  `L0` with `keep_src=False` (the engine owns its KV cache).
+
+`KeySet` is `list[ObjectKey]` or `list[GroupedObjectKeys]`. The grouped form
+is the shape lookups already use: one row per object group, one column per
+chunk.
+
+`ActionResult(id, status, reason="")` reports the outcome of one action.
+`status` is one of `ACCEPTED`, `REJECTED`, `SUCCEEDED`, `FAILED`, `CANCELLED`.
+
+## Events
+
+```python
+CacheEvent(kind, keys=None, location=None)
+```
+
+Every event has the same shape: something happened to, or is asked for, some
+keys at some location. It mirrors `Move`: an action says where keys should
+go, an event says where they are or what is wanted. One event type keeps a
+single schema and one row format for recording and replay.
+
+| `kind` | `keys` | `location` |
+|---|---|---|
+| `WRITE_REQUESTED` | keys the engine is about to write | `L0` |
+| `WRITTEN` | keys now held | where |
+| `FOUND` | keys a lookup found and read-locked | where |
+| `LOOKUP_PROBED` | the requested keys | none |
+| `PRESSURE` | none | the location over its watermark |
+| `ACCESSED`, `REMOVED` | keys | where |
+
+These are the kinds the write, store, load and eviction decisions need. More
+kinds (lookup requests, locks, pins, action results, configuration changes)
+and the fields they need, such as the engine request behind an event, are
+added together with the code that delivers them.
+
+`CacheEvent` is separate from the observability `Event`
+(`lmcache/v1/mp_observability/event.py`), which is delivered asynchronously
+and may be dropped under load. A policy needs its triggering event in the
+thread that asks for the decision.
