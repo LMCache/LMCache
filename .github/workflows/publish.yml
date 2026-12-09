@@ -84,8 +84,9 @@ jobs:
                         - '.github/actions/publish-artifacts/action.yml'
                         - '.github/scripts/build_rocm_wheel.sh'
                         - '.github/scripts/rocm_wheel_common.sh'
-                        - '.github/scripts/build_xpu_wheel.sh'
-                        - '.buildkite/k3_tests/xpu/install_xpu_dpcpp_compiler.sh'
+                        - '.github/cibuildwheel/xpu.toml'
+                        - '.github/scripts/cibw_xpu_before_all.sh'
+                        - '.github/scripts/verify_xpu_wheels.sh'
                         - '.github/scripts/build_musa_wheel.sh'
                         - '.github/scripts/build_rbln_wheel.sh'
                         - '.github/scripts/build_rocm_torch210_wheel.sh'
@@ -174,8 +175,9 @@ jobs:
         uses: ./.github/workflows/build_xpu_artifacts.yml
         with:
             xpu_image: ${{ needs.resolve-xpu-release-runtime.outputs.image }}
-        # DockerHub creds avoid anonymous rate limits pulling the oneAPI image;
-        # reusable workflows do not auto-inherit secrets.
+        # DockerHub creds avoid anonymous rate limits pulling the vLLM XPU
+        # runtime and PyTorch builder images; reusable workflows do not
+        # auto-inherit secrets.
         secrets:
           dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
 
@@ -615,10 +617,11 @@ jobs:
                   \`\`\`" \
                     dist/*.whl
 
-    # Publish XPU wheel to GitHub Release (not PyPI) when a release is published.
-    # Built with oneAPI + torch xpu pins; runtime binds to host oneAPI/SYCL libs.
+    # Publish the XPU wheels, one per CPython ABI, to a GitHub Release (not PyPI)
+    # when a release is published. Built against the torch XPU release of the
+    # vLLM XPU runtime; runtime binds to host oneAPI/SYCL libs.
     publish-xpu-github-release:
-        name: Publish XPU wheel to GitHub Release
+        name: Publish XPU wheels to GitHub Release
         if: |
             needs.build-xpu.result == 'success' &&
             needs.test.result == 'success' &&
@@ -643,7 +646,7 @@ jobs:
                   name: release-xpu-artifacts
                   path: dist
 
-            - name: Publish XPU wheel to dedicated GitHub Release
+            - name: Publish XPU wheels to dedicated GitHub Release
               env:
                   GITHUB_TOKEN: ${{ github.token }}
               run: |
@@ -652,11 +655,11 @@ jobs:
                     --target "$GITHUB_SHA" \
                     --latest=false \
                     --title "Release ${{ github.ref_name }} · Intel XPU (SYCL)" \
-                    --notes "Intel XPU/SYCL wheel for LMCache ${{ github.ref_name }}.
+                    --notes "Intel XPU/SYCL wheels for LMCache ${{ github.ref_name }}: one per CPython ABI, x86_64, manylinux_2_28.
 
-                  Built against pinned torch-xpu + oneAPI toolchain; runtime binds to host oneAPI/SYCL libraries.
+                  Built against torch ${{ needs.build-xpu.outputs.torch_version }}; install them next to that torch. Runtime binds to host oneAPI/SYCL libraries.
 
-                  Install into an upstream Intel vLLM XPU container:
+                  Install into an upstream Intel vLLM XPU container; pip picks the wheel for its Python:
                   \`\`\`
                   VERSION=${{ github.ref_name }}
                   pip install lmcache==${{ needs.build-xpu.outputs.xpu_version }} --no-deps \\

@@ -1,18 +1,31 @@
 name: Build XPU Artifacts
 
-# Reusable workflow that builds the Intel XPU/SYCL wheel.
+# Reusable workflow that builds the Intel XPU/SYCL wheels: one per CPython ABI
+# supported by both LMCache and the torch XPU release in the target vLLM XPU
+# runtime image (e.g. cp311-cp314 and cp314t for torch 2.15).
 #
-# The wheel is built against a pinned XPU PyTorch and oneAPI compiler image so
-# its C++ ABI matches the target Intel vLLM XPU runtime. auditwheel excludes
-# torch and oneAPI/SYCL runtime libraries, so the wheel binds to the host torch
-# and userspace drivers at runtime -- like the ROCm/CUDA variant flows.
+#   resolve-xpu-toolchain  read torch, its SYCL runtime and Requires-Python
+#                          from the runtime image; resolve PyTorch's manylinux
+#                          builder image that built that torch
+#   build-xpu-artifacts    cibuildwheel (.github/cibuildwheel/xpu.toml) in that
+#                          builder; each wheel is dlopen-tested against torch
+#   smoke-test-xpu-wheel   pip picks the wheel for the runtime image's Python
+#                          from the artifact, then imports and checks its API
+#
+# The jobs are separate so no hosted runner holds both images (unpacked, the
+# runtime image is about 23 GB and the builder about 17 GB). Building in
+# PyTorch's builder keeps the wheels manylinux_2_28 and their DPC++ compiler
+# no newer than torch's SYCL runtime.
+# auditwheel excludes torch and the oneAPI/SYCL runtime libraries, so the
+# wheels bind to the host torch and userspace drivers at runtime -- like the
+# ROCm/CUDA variant flows. No GPU is needed: xpu_ops is JIT-compiled SPIR-V.
 #
 # Runtime install guidance (manual and scripted validation):
 # - launch runtime containers with --shm-size=4g to avoid /dev/shm starvation.
 # - install LMCache wheel with --no-deps to preserve pinned torch/oneAPI stack.
 #
-# Uploaded as the `release-xpu-artifacts` GHA artifact. The XPU wheel uses the
-# LMCache release version with a +xpu local version suffix and is published to
+# Uploaded as the `release-xpu-artifacts` GHA artifact. The XPU wheels use the
+# LMCache release version with a +xpu local version suffix and are published to
 # a dedicated v{tag}-xpu GitHub Release (not PyPI).
 on:
     workflow_call:
@@ -32,14 +45,28 @@ on:
                 required: false
         outputs:
             xpu_version:
-                description: Resolved LMCache version baked into the XPU wheel.
+                description: Resolved LMCache version baked into the XPU wheels.
                 value: ${{ jobs.build-xpu-artifacts.outputs.xpu_version }}
+            torch_version:
+                description: torch XPU version the wheels are built and tested against.
+                value: ${{ jobs.resolve-xpu-toolchain.outputs.torch_version }}
             wheel_artifact_id:
-                description: Artifact ID for the tested XPU wheel.
+                description: Artifact ID of the tested XPU wheels, one per CPython ABI.
                 value: ${{ jobs.build-xpu-artifacts.outputs.wheel_artifact_id }}
             wheel_artifact_digest:
                 description: SHA-256 of the XPU wheel artifact archive.
                 value: ${{ jobs.build-xpu-artifacts.outputs.wheel_artifact_digest }}
+    workflow_dispatch:
+        inputs:
+            xpu_image:
+                description: Immutable vLLM XPU runtime image reference.
+                required: true
+                type: string
+            dev_version:
+                description: Build a next-version .devN wheel for nightly publication.
+                required: false
+                default: false
+                type: boolean
 
 env:
     LC_ALL: en_US.UTF-8
@@ -52,8 +79,105 @@ permissions:
     contents: read
 
 jobs:
+    resolve-xpu-toolchain:
+        name: Resolve XPU torch toolchain
+        runs-on: ubuntu-24.04
+        outputs:
+            torch_version: ${{ steps.runtime.outputs.torch_version }}
+            sycl_runtime_version: ${{ steps.runtime.outputs.sycl_runtime_version }}
+            requires_python: ${{ steps.runtime.outputs.requires_python }}
+            builder_image: ${{ steps.builder.outputs.image }}
+        steps:
+            - name: "Harden Runner"
+              uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+              with:
+                disable-sudo-and-containers: false
+                egress-policy: audit
+
+            - name: Checkout code
+              uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+            - name: Prepare runner
+              uses: ./.github/actions/build-artifacts
+              with:
+                dockerhub_login: "true"
+                dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
+                dockerhub_token: ${{ secrets.dockerhub_token }}
+                free_disk_space: "true"
+
+            - name: Read torch toolchain from the runtime image
+              id: runtime
+              env:
+                XPU_IMAGE: ${{ inputs.xpu_image }}
+              run: |
+                set -Eeuo pipefail
+                toolchain=$(docker run --rm --entrypoint python3 "${XPU_IMAGE}" -c '
+                import importlib.metadata as metadata
+                import torch
+                print(
+                    torch.__version__,
+                    torch.version.git_version,
+                    metadata.version("intel-sycl-rt"),
+                    metadata.metadata("torch")["Requires-Python"],
+                )
+                ' | tail -n 1)
+                read -r torch_version git_version sycl_runtime_version torch_requires_python <<< "${toolchain}"
+                xpu_torch='^[0-9][0-9A-Za-z.]*\+xpu$'
+                commit='^[0-9a-f]{40}$'
+                release='^[0-9]+\.[0-9]+\.[0-9]+$'
+                specifiers='^[0-9.,<>=!~ ]+$'
+                if [[ ! "${torch_version}" =~ $xpu_torch || ! "${git_version}" =~ $commit ||
+                      ! "${sycl_runtime_version}" =~ $release ||
+                      ! "${torch_requires_python}" =~ $specifiers ]]; then
+                  echo "::error::${XPU_IMAGE} has no usable torch XPU toolchain: ${toolchain}" >&2
+                  exit 1
+                fi
+                # cibuildwheel builds only the CPythons that both projects support.
+                lmcache_requires_python=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["requires-python"])')
+                {
+                  echo "torch_version=${torch_version}"
+                  echo "git_version=${git_version}"
+                  echo "sycl_runtime_version=${sycl_runtime_version}"
+                  echo "requires_python=${lmcache_requires_python},${torch_requires_python}"
+                } | tee -a "$GITHUB_OUTPUT"
+
+            # PyTorch builds each torch XPU release in the builder tagged with its
+            # commit, so that image's DPC++ matches the release's SYCL runtime. The
+            # moving xpu and xpu-<minor> tags do not.
+            - name: Resolve the PyTorch XPU builder image
+              id: builder
+              env:
+                GIT_VERSION: ${{ steps.runtime.outputs.git_version }}
+                TORCH_VERSION: ${{ steps.runtime.outputs.torch_version }}
+              run: |
+                set -Eeuo pipefail
+                tag="docker.io/pytorch/manylinux2_28-builder:xpu-${GIT_VERSION}"
+                if ! digest=$(docker buildx imagetools inspect "${tag}" --format '{{json .Manifest.Digest}}' | tr -d '"'); then
+                  echo "::error::Cannot resolve the PyTorch XPU builder image ${tag} for torch ${TORCH_VERSION}" >&2
+                  exit 1
+                fi
+                [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+                echo "image=${tag%%:*}@${digest}" | tee -a "$GITHUB_OUTPUT"
+
+            - name: Summarize XPU toolchain
+              env:
+                XPU_IMAGE: ${{ inputs.xpu_image }}
+                TORCH_VERSION: ${{ steps.runtime.outputs.torch_version }}
+                SYCL_RUNTIME_VERSION: ${{ steps.runtime.outputs.sycl_runtime_version }}
+                REQUIRES_PYTHON: ${{ steps.runtime.outputs.requires_python }}
+                BUILDER_IMAGE: ${{ steps.builder.outputs.image }}
+              run: |
+                {
+                  echo "### XPU toolchain"
+                  echo "- Runtime image: \`${XPU_IMAGE}\`"
+                  echo "- torch: \`${TORCH_VERSION}\`, SYCL runtime \`${SYCL_RUNTIME_VERSION}\`"
+                  echo "- CPython: \`${REQUIRES_PYTHON}\`"
+                  echo "- Builder image: \`${BUILDER_IMAGE}\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+
     build-xpu-artifacts:
-        name: Build XPU wheel (SYCL)
+        name: Build XPU wheels (SYCL)
+        needs: resolve-xpu-toolchain
         runs-on: ubuntu-24.04
         outputs:
             xpu_version: ${{ steps.prepare.outputs.version }}
@@ -79,31 +203,87 @@ jobs:
                 dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
                 dockerhub_token: ${{ secrets.dockerhub_token }}
                 free_disk_space: "true"
+                python_version: "3.13"
+                pip_packages: cibuildwheel
                 resolve_version: "true"
                 version_suffix: +xpu
                 version_environment_variable: XPU_VERSION
                 dev_version: ${{ inputs.dev_version }}
 
-            # Build inside oneAPI image. No GPU required for compiling the
-            # extension itself.
-            - name: Build XPU wheel
+            - name: Build XPU wheels with cibuildwheel
+              env:
+                CIBW_MANYLINUX_X86_64_IMAGE: ${{ needs.resolve-xpu-toolchain.outputs.builder_image }}
+                CIBW_PROJECT_REQUIRES_PYTHON: ${{ needs.resolve-xpu-toolchain.outputs.requires_python }}
+                TORCH_XPU_VERSION: ${{ needs.resolve-xpu-toolchain.outputs.torch_version }}
+                XPU_SYCL_RUNTIME_VERSION: ${{ needs.resolve-xpu-toolchain.outputs.sycl_runtime_version }}
+                SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE: ${{ steps.prepare.outputs.version }}
               run: |
-                docker run --rm \
-                  -e SETUPTOOLS_SCM_PRETEND_VERSION="${XPU_VERSION}" \
-                  -v "${PWD}:/work/LMCache" \
-                  --entrypoint bash "${{ inputs.xpu_image }}" \
-                  /work/LMCache/.github/scripts/build_xpu_wheel.sh
+                python -m cibuildwheel --platform linux --config-file .github/cibuildwheel/xpu.toml --output-dir dist
 
+            - name: Verify XPU wheels
+              run: |
+                bash .github/scripts/verify_xpu_wheels.sh dist/*.whl
+                {
+                  echo "### XPU wheels"
+                  for wheel in dist/*.whl; do
+                    echo "- \`${wheel#dist/}\`"
+                  done
+                } >> "$GITHUB_STEP_SUMMARY"
+
+            # The smoke job runs after this upload, so "Re-run all jobs" after a
+            # smoke failure uploads to this run again.
+            - name: Upload XPU release artifacts to GHA
+              id: upload
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              with:
+                name: release-xpu-artifacts
+                path: dist/*.whl
+                if-no-files-found: error
+                overwrite: true
+
+    smoke-test-xpu-wheel:
+        name: Smoke-test XPU wheel in the runtime image
+        needs: build-xpu-artifacts
+        runs-on: ubuntu-24.04
+        steps:
+            - name: "Harden Runner"
+              uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+              with:
+                disable-sudo-and-containers: false
+                egress-policy: audit
+
+            - name: Checkout code
+              uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+            - name: Prepare runner
+              uses: ./.github/actions/build-artifacts
+              with:
+                dockerhub_login: "true"
+                dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
+                dockerhub_token: ${{ secrets.dockerhub_token }}
+                free_disk_space: "true"
+
+            - name: Fetch XPU wheels
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                name: release-xpu-artifacts
+                path: dist
+
+            # pip picks the wheel built for the image's Python from the artifact,
+            # as the documented --find-links install does.
             - name: Smoke-check wheel install in XPU runtime image
+              env:
+                XPU_IMAGE: ${{ inputs.xpu_image }}
+                XPU_VERSION: ${{ needs.build-xpu-artifacts.outputs.xpu_version }}
               run: |
                 docker run --rm \
                   --shm-size=4g \
+                  -e XPU_VERSION \
                   -v "${PWD}:/work/LMCache" \
-                  --entrypoint bash "${{ inputs.xpu_image }}" \
+                  --entrypoint bash "${XPU_IMAGE}" \
                   -lc '
                     set -euxo pipefail
-                    WHEEL=$(ls /work/LMCache/dist/*.whl | head -n 1)
-                    python3 -m pip install --no-deps "$WHEEL"
+                    python3 -m pip install --no-deps --no-index --find-links /work/LMCache/dist "lmcache==${XPU_VERSION}"
                     python3 /work/LMCache/.github/scripts/assert_native_ops.py lmcache.xpu_ops
                     python3 /work/LMCache/.github/scripts/assert_native_ops.py lmcache.lmcache_native
                     python3 /work/LMCache/.github/scripts/assert_native_ops.py lmcache.lmcache_fs
@@ -134,14 +314,8 @@ jobs:
                     python3 -c "import lmcache, torch; print(\"LMCache import OK\"); print(\"Torch:\", torch.__version__)"
                   '
 
-            - name: Upload XPU release artifacts to GHA
-              id: upload
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-              with:
-                name: release-xpu-artifacts
-                path: dist/*.whl
-
 # On-device validation requires Intel GPU hardware and is not available on
-# GitHub-hosted runners. Run manual validation by installing this wheel in an
-# Intel XPU runtime image and executing XPU kernel tests. Use --shm-size=4g and
-# install the wheel with --no-deps in that runtime environment.
+# GitHub-hosted runners. Run manual validation by installing the wheel for the
+# image's Python in an Intel XPU runtime image and executing XPU kernel tests.
+# Use --shm-size=4g and install the wheel with --no-deps in that runtime
+# environment.
