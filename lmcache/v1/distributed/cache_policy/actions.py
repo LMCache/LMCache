@@ -2,14 +2,13 @@
 """Actions a cache policy returns.
 
 A policy decides; a controller executes. Every decision is expressed with two
-action types: ``Move`` carries keys from one location to another (or deletes
-them when it has no destination) and ``Pin`` keeps keys resident. ``Copy``,
-``Delete`` and ``Unpin`` are shorthand constructors, so executors, records and
-replay only ever see ``Move`` and ``Pin``.
+three action types: ``Move`` carries keys from one location to another,
+``Delete`` removes them from a location, and ``Pin`` keeps them resident.
+``Copy`` and ``Unpin`` are shorthand constructors for a ``Move`` and a ``Pin``.
 """
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NewType
 import enum
 import itertools
@@ -53,37 +52,56 @@ class Location:
 
 @dataclass(frozen=True)
 class Move:
-    """Carry keys from ``src`` to ``dst``, or delete them at ``src``.
+    """Carry keys from ``src`` to ``dst``.
 
     The source copy is dropped only after the destination holds the keys, and
     only for the keys that arrived.
 
     Attributes:
-        id: Identifier of this action.
         keys: The keys to move.
         src: Where the keys are read from.
-        dst: Where the keys are written to. ``None`` deletes the keys at
-            ``src``.
+        dst: Where the keys are written to.
         keep_src: ``True`` leaves the source copy in place (a copy); ``False``
             drops it once ``dst`` holds the keys.
+        id: Identifier of this action. A new one is assigned when omitted.
 
     Raises:
-        ValueError: If ``dst`` is ``None`` while ``keep_src`` is ``True`` (the
-            action would do nothing), or if ``src`` is in ``L0`` while
-            ``keep_src`` is ``False`` (the engine owns its KV cache).
+        ValueError: If ``src`` is in ``L0`` while ``keep_src`` is ``False``
+            (the engine owns its KV cache).
     """
 
-    id: ActionId
     keys: KeySet
     src: Location
-    dst: Location | None
+    dst: Location
     keep_src: bool
+    id: ActionId = field(default_factory=lambda: new_action_id())
 
     def __post_init__(self) -> None:
-        if self.dst is None and self.keep_src:
-            raise ValueError("Move without a destination must drop its source")
         if self.src.tier is Tier.L0 and not self.keep_src:
             raise ValueError("Move out of L0 must keep its source")
+
+
+@dataclass(frozen=True)
+class Delete:
+    """Remove keys from a location.
+
+    Attributes:
+        keys: The keys to delete.
+        location: Where the keys are deleted.
+        id: Identifier of this action. A new one is assigned when omitted.
+
+    Raises:
+        ValueError: If ``location`` is in ``L0`` (the engine owns its KV
+            cache).
+    """
+
+    keys: KeySet
+    location: Location
+    id: ActionId = field(default_factory=lambda: new_action_id())
+
+    def __post_init__(self) -> None:
+        if self.location.tier is Tier.L0:
+            raise ValueError("Delete cannot target L0")
 
 
 @dataclass(frozen=True)
@@ -91,21 +109,21 @@ class Pin:
     """Keep keys resident at a location, or release them.
 
     Attributes:
-        id: Identifier of this action.
         keys: The keys to pin or unpin.
         location: Where the keys are held.
         pinned: ``True`` pins the keys, ``False`` unpins them.
         ttl_s: Seconds after which a pin expires. ``None`` never expires.
+        id: Identifier of this action. A new one is assigned when omitted.
     """
 
-    id: ActionId
     keys: KeySet
     location: Location
     pinned: bool = True
     ttl_s: float | None = None
+    id: ActionId = field(default_factory=lambda: new_action_id())
 
 
-PolicyAction = Move | Pin
+PolicyAction = Move | Delete | Pin
 
 
 class ActionStatus(enum.Enum):
@@ -162,23 +180,7 @@ def Copy(keys: KeySet, src: Location, dst: Location) -> Move:
     Returns:
         A ``Move`` with ``keep_src=True`` and a new id.
     """
-    return Move(new_action_id(), keys, src, dst, keep_src=True)
-
-
-def Delete(keys: KeySet, location: Location) -> Move:
-    """Build a ``Move`` that deletes keys.
-
-    Args:
-        keys: The keys to delete.
-        location: Where the keys are deleted.
-
-    Returns:
-        A ``Move`` from ``location`` with no destination and a new id.
-
-    Raises:
-        ValueError: If ``location`` is in ``L0``.
-    """
-    return Move(new_action_id(), keys, src=location, dst=None, keep_src=False)
+    return Move(keys, src, dst, keep_src=True)
 
 
 def Unpin(keys: KeySet, location: Location) -> Pin:
@@ -191,7 +193,7 @@ def Unpin(keys: KeySet, location: Location) -> Pin:
     Returns:
         A ``Pin`` with ``pinned=False`` and a new id.
     """
-    return Pin(new_action_id(), keys, location, pinned=False)
+    return Pin(keys, location, pinned=False)
 
 
 # ``next`` on ``itertools.count`` is atomic, so ids stay unique when
