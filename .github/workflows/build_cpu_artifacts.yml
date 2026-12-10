@@ -32,7 +32,6 @@ on:
             - 'lmcache/v1/common/identity.py'
             - 'lmcache/v1/common/custom_types.py'
             - 'lmcache/v1/distributed/**'
-            - 'lmcache/v1/distributed/**'
             - '.github/workflows/build_cpu_artifacts.yml'
             - '.github/actions/build-artifacts/action.yml'
 
