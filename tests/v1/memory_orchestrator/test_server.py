@@ -4,8 +4,10 @@
 # Standard
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
+import logging
 import socket
 
 # Third Party
@@ -40,10 +42,8 @@ from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
 from lmcache.v1.memory_orchestrator.server import OrchestratorConfig, parse_args, serve
 from lmcache.v1.memory_orchestrator.service import OrchestratorServicer
 from lmcache.v1.memory_orchestrator.state import RegionState
-from lmcache.v1.transport.grpc._proto_gen import (
-    common_pb2,
-    p2p_service_pb2,
-)
+from lmcache.v1.transport.grpc._proto_gen import common_pb2
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
 from tests.v1.memory_orchestrator.harness import (
     REGION_ID,
     STARTUP_TIMEOUT_S,
@@ -429,6 +429,145 @@ def test_close_client_retires_writes(clients):
     regrant = observer.reserve_write([write("close-busy")])[0]
     assert regrant.status is WriteStatus.WRITE_GRANTED
     assert regrant.handle.offset > busy.handle.offset
+
+
+@contextmanager
+def _inproc_server(
+    servicer_cls: type[OrchestratorServicer] = OrchestratorServicer,
+) -> Iterator[tuple[RegionState, str]]:
+    state = RegionState(
+        REGION_ID,
+        CAPACITY,
+        ALIGN,
+        DEFAULT_LAYOUT_FINGERPRINT,
+        MODE,
+        MAX_BATCH,
+        region_epoch=1,
+        reset_required=False,
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        server = grpc.server(executor)
+        add_MemoryOrchestratorServicer_to_server(servicer_cls(state), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            yield state, f"127.0.0.1:{port}"
+        finally:
+            server.stop(0).wait()
+
+
+def test_close_client_reply_loss_replays_recorded_reply(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[pb2.Envelope] = []
+
+    class LosingCloseReplyServicer(OrchestratorServicer):
+        def CloseClient(
+            self, request: pb2.Envelope, context: grpc.ServicerContext
+        ) -> pb2.CloseClientReply:
+            reply = super().CloseClient(request, context)
+            if request.client_id == "closer":
+                requests.append(request)
+                if len(requests) == 1:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "injected reply loss")
+            return reply
+
+    with _inproc_server(LosingCloseReplyServicer) as (_, endpoint):
+        closer = MemoryOrchestratorClient(endpoint, REGION_ID, "closer")
+        observer = MemoryOrchestratorClient(endpoint, REGION_ID, "observer")
+        try:
+            register(closer)
+            register(observer)
+            committed = closer.reserve_write([write("close-retry-valid")])[0]
+            assert committed.token is not None
+            closer.finish_write([committed.token])
+            closer.reserve_read([ReadRequest(key("close-retry-valid"), 1)])
+            closer.reserve_write([write("close-retry-busy")])
+
+            caplog.clear()
+            with caplog.at_level(
+                logging.ERROR, logger="lmcache.v1.memory_orchestrator"
+            ):
+                result = closer.close()
+
+            assert result == CloseResult(aborted_writes=1, released_leases=1)
+            assert (
+                len(requests) == 2 and requests[0].request_id == requests[1].request_id
+            )
+            assert not caplog.records
+            usage = observer.usage()
+            assert (usage.clients, usage.writing, usage.read_leases) == (1, 0, 0)
+        finally:
+            closer.close()
+            observer.close()
+
+
+def test_close_client_replay_validation_and_cache_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "lmcache.v1.memory_orchestrator.service._CLOSED_REPLY_CACHE_SIZE", 2
+    )
+
+    def env(client_id: str = "c1", request_id: int = 2, epoch: int = 1) -> pb2.Envelope:
+        return pb2.Envelope(
+            region_id=REGION_ID,
+            expected_region_epoch=epoch,
+            client_id=client_id,
+            client_incarnation=1,
+            request_id=request_id,
+        )
+
+    def assert_rpc_error(call: Callable[[], object], code: grpc.StatusCode) -> None:
+        with pytest.raises(grpc.RpcError) as excinfo:
+            call()
+        assert excinfo.value.code() is code
+
+    with _inproc_server() as (state, endpoint), grpc.insecure_channel(endpoint) as ch:
+        stub = MemoryOrchestratorStub(ch)
+
+        def register_raw(client_id: str) -> None:
+            stub.RegisterClient(
+                pb2.RegisterClientRequest(
+                    env=env(client_id, request_id=1),
+                    layout_fingerprint=DEFAULT_LAYOUT_FINGERPRINT,
+                    mapped_bytes=CAPACITY,
+                    visibility_mode=MODE,
+                ),
+                timeout=5,
+            )
+
+        register_raw("c1")
+        close_env = env("c1", request_id=2)
+        first = stub.CloseClient(close_env, timeout=5)
+        assert stub.CloseClient(close_env, timeout=5) == first
+
+        assert_rpc_error(
+            lambda: stub.CloseClient(env("c1", request_id=2, epoch=2), timeout=5),
+            grpc.StatusCode.ALREADY_EXISTS,
+        )
+        assert_rpc_error(
+            lambda: stub.CloseClient(env("c1", request_id=3), timeout=5),
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+        assert_rpc_error(
+            lambda: stub.DeletePublished(close_env, timeout=5),
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+
+        # Re-registering clears cached close reply; two more closes evict c1 (size 2).
+        register_raw("c1")
+        assert state.registered_clients() == 1
+        assert stub.CloseClient(close_env, timeout=5) == first
+        assert state.registered_clients() == 0
+
+        for cid in ("c2", "c3"):
+            register_raw(cid)
+            stub.CloseClient(env(cid, request_id=2), timeout=5)
+        assert_rpc_error(
+            lambda: stub.CloseClient(close_env, timeout=5),
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
 
 
 def test_new_incarnation_fences_the_previous_client(shared):
