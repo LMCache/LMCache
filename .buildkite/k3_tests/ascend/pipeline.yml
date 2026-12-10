@@ -14,7 +14,7 @@ env:
 steps:
   - label: "Ascend NPU Unit Tests (910B)"
     key: "ascend_npu_unit_tests"
-    timeout_in_minutes: 60
+    timeout_in_minutes: 30
     concurrency: 1
     concurrency_group: "lmcache/ascend-910b"
     command: |
@@ -34,7 +34,7 @@ steps:
 
   - label: "vLLM + LMCache E2E (Ascend)"
     key: "ascend_vllm_e2e"
-    timeout_in_minutes: 90
+    timeout_in_minutes: 30
     concurrency: 1
     concurrency_group: "lmcache/ascend-910b"
     command: |
