@@ -118,6 +118,7 @@ def test_existing_backend_restrictions_are_preserved(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", cuda_version)
     monkeypatch.setattr(torch.version, "hip", hip_version)
+    monkeypatch.setattr(torch, "npu", None, raising=False)
     with pytest.raises(ValueError, match=error):
         create_backend(name)
 
@@ -143,6 +144,7 @@ def test_new_backend_needs_no_public_platform_or_dispatch_change(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", None)
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch, "npu", None, raising=False)
     backend = create_backend(selection)
     assert isinstance(backend, OtherBackend)
     ctx = GDSContext(backend)
@@ -187,13 +189,23 @@ def test_context_keeps_submission_until_completion_and_closes_in_order(
     ctx.initialize(GdsL1Config(file_location="device://slab", size_in_bytes=4096))
     stream = Mock(cuda_stream=7)
     event = Mock()
-    event.query.return_value = False
-    monkeypatch.setattr(gds_context.torch_dev, "current_stream", lambda: stream)
-    monkeypatch.setattr(gds_context.torch_dev, "Event", lambda: event)
+    event.is_complete.return_value = False
+    record_completion = Mock(return_value=event)
     monkeypatch.setattr(
-        gds_context.torch_dev,
-        "synchronize",
-        lambda **kw: backend.calls.append("synchronize"),
+        gds_context.platform_stream, "current_stream", lambda device: stream
+    )
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "stream_handle",
+        lambda device, stream: stream.cuda_stream,
+    )
+    monkeypatch.setattr(
+        gds_context.platform_stream, "record_completion_event", record_completion
+    )
+    monkeypatch.setattr(
+        gds_context.platform_stream,
+        "synchronize_device",
+        lambda device: backend.calls.append("synchronize"),
     )
     monkeypatch.setattr(gds_context, "_SUBMISSION_CHECKPOINT_EVERY", 1)
     submissions: list[weakref.ReferenceType[Submission]] = []
@@ -221,8 +233,8 @@ def test_context_keeps_submission_until_completion_and_closes_in_order(
     memory.get_size.return_value = 4096
     ctx.transfer_async(memory, buf, direction)
     assert submissions[0]() is not None
-    event.record.assert_called_once_with(stream)
-    event.query.return_value = True
+    record_completion.assert_called_once_with(buf.device, stream)
+    event.is_complete.return_value = True
     ctx.transfer_async(memory, buf, direction)
     assert submissions[0]() is None
     ctx.close()
@@ -233,3 +245,10 @@ def test_context_keeps_submission_until_completion_and_closes_in_order(
         "close_handle",
         "close_driver",
     ]
+
+
+def test_a_backend_has_no_aligned_streams_unless_it_says_so() -> None:
+    backend = OtherBackend()
+    assert not backend.supports_aligned_streams()
+    with pytest.raises(NotImplementedError):
+        backend.register_aligned_stream(7)

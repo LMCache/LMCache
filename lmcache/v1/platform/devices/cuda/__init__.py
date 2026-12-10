@@ -110,6 +110,13 @@ class CudaDeviceSpec(DeviceSpec):
     def torch_module_name(self) -> str:
         return "cuda"
 
+    def get_stream_handle(self, stream: object) -> int:
+        """Return CUDA's native handle for ``stream``."""
+        stream_handle = getattr(stream, "cuda_stream", None)
+        if not isinstance(stream_handle, int):
+            raise RuntimeError("CUDA stream does not expose an integer cuda_stream.")
+        return stream_handle
+
     @property
     def ops_cls(self) -> type[DeviceOps]:
         # First Party
@@ -135,6 +142,18 @@ class CudaDeviceSpec(DeviceSpec):
         """Return the KV-cache IPC wrapper class (isolated-IPC aware)."""
         return _select_ipc_wrapper_cls()
 
+    @property
+    def ipc_wrapper_types(self) -> tuple[type[DeviceIPCWrapper], ...]:
+        """Return every CUDA wrapper, whichever IPC policy the peer uses."""
+        # First Party
+        from lmcache.v1.platform.devices.cuda.ipc_wrapper import (
+            CudaIPCWrapper,
+            RawCudaIPCWrapper,
+            VmmCudaIPCWrapper,
+        )
+
+        return (CudaIPCWrapper, RawCudaIPCWrapper, VmmCudaIPCWrapper)
+
     def is_available(self) -> bool:
         """Check CUDA availability without importing lmcache.__init__."""
         try:
@@ -150,6 +169,10 @@ class CudaDeviceSpec(DeviceSpec):
             )
         except Exception:
             return False
+
+    def is_lmcache_driven_available(self) -> bool:
+        """CUDA has the full IPC stack, so the lmcache-driven path is available."""
+        return True
 
     def create_cache_context(self, *args: Any, **kwargs: Any) -> "BaseCacheContext":
         # First Party

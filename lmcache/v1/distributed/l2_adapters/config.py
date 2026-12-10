@@ -25,12 +25,22 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.config import EvictionConfig
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.serde import SerdeConfig
 
 logger = init_logger(__name__)
 
 T = TypeVar("T", bound="L2AdapterConfigBase")
+
+
+@dataclass(frozen=True)
+class L2DeviceRange:
+    """A device byte range an L2 adapter config will map."""
+
+    device_path: str
+    offset_bytes: int
+    size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -372,6 +382,26 @@ class L2AdapterConfigBase(ABC):
         """
         ...
 
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Return the device ranges this adapter will map at construction."""
+        return ()
+
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether this configuration requires L1 to have one memory region."""
+        return False
+
+    def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """
+        Return the L1 memory tags this adapter can use for its buffers.
+
+        Returns:
+            The acceptable L1 memory tags, most preferred first.
+        """
+        return (
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
+        )
+
 
 # -----------------------------------------------------------------------------
 # Main config: list of adapter configs (order = adapter order)
@@ -416,7 +446,9 @@ def add_l2_adapters_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     Example:
         >>> parser = argparse.ArgumentParser()
         >>> add_l2_adapters_args(parser)
-        >>> args = parser.parse_args(["--l2-adapter", '{"type":"disk","path":"/data"}'])
+        >>> args = parser.parse_args(
+        ...     ["--l2-adapter", '{"type":"fs","base_path":"/data"}']
+        ... )
         >>> config = parse_args_to_l2_adapters_config(args)
     """
     group = parser.add_argument_group(
@@ -432,8 +464,8 @@ def add_l2_adapters_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         type=str,
         metavar="JSON",
         help='Adapter spec as JSON with a "type" field and adapter-specific configs'
-        ', e.g. \'{"type":"disk","path":"/data"}\'.'
-        "Repeat for multiple adapters."
+        ', e.g. \'{"type":"fs","base_path":"/data"}\'. '
+        "Repeat for multiple adapters. "
         "Supported adapters are: ["
         + ", ".join(sorted(get_registered_l2_adapter_types()))
         + "].",
@@ -491,6 +523,10 @@ def parse_args_to_l2_adapters_config(args: argparse.Namespace) -> L2AdaptersConf
 
         config_cls = _L2_ADAPTER_CONFIG_REGISTRY[type_name]
         try:
+            if "affinity_tag" in d:
+                raise ValueError(
+                    "affinity_tag was removed; L1 affinity is resolved from memory tags"
+                )
             adapter_cfg = config_cls.from_dict(d)
             adapter_cfg.shared = bool(d.get("shared", False))
             adapter_cfg.eviction_config = L2AdapterConfigBase._parse_eviction_config(d)

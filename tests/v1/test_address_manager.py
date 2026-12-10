@@ -1113,6 +1113,92 @@ class TestAddressManagerThreadSafety:
         assert manager.check_consistency()
 
 
+class TestAddressManagerSegments:
+    """A segmented manager never hands out a block that crosses a segment.
+
+    Host pools registered with the device in separate ranges depend on this:
+    a transfer has to stay inside one registered range.
+    """
+
+    PAGE = 4096
+    SEGMENT = 4 * PAGE
+
+    def _manager(self, pages: int = 10) -> AddressManager:
+        # Ten pages: two full segments and a two-page tail.
+        return AddressManager(pages * self.PAGE, segment_bytes=self.SEGMENT)
+
+    def _in_one_segment(self, address: int, size: int) -> bool:
+        return address // self.SEGMENT == (address + size - 1) // self.SEGMENT
+
+    def test_allocations_stay_inside_one_segment(self) -> None:
+        """Blocks that would straddle a boundary start at the next segment."""
+        manager = self._manager()
+
+        blocks = []
+        with pytest.raises(RuntimeError):
+            while True:
+                blocks.append(manager.allocate(3 * self.PAGE))
+
+        # An unsegmented manager would fit three (at pages 0, 3 and 6).
+        assert [address for address, _ in blocks] == [0, self.SEGMENT]
+        assert all(self._in_one_segment(*block) for block in blocks)
+        # The space passed over is not lost to smaller requests.
+        assert len(manager.batched_allocate(self.PAGE, 4)) == 4
+        assert manager.get_free_size() == 0
+        assert manager.check_consistency()
+
+    def test_batched_allocations_stay_inside_one_segment(self) -> None:
+        """A batch is carved segment by segment."""
+        manager = self._manager()
+
+        blocks = manager.batched_allocate(3 * self.PAGE, 2)
+
+        assert [address for address, _ in blocks] == [0, self.SEGMENT]
+        assert manager.check_consistency()
+
+    def test_freed_neighbours_do_not_merge_across_a_boundary(self) -> None:
+        """Freeing both sides of a boundary does not create a straddling block."""
+        manager = self._manager()
+        pages = manager.batched_allocate(self.PAGE, 10)
+
+        for address, size in pages:
+            manager.free(address, size)
+
+        assert manager.check_consistency()
+        with pytest.raises(RuntimeError):
+            manager.allocate(self.SEGMENT + self.PAGE)
+        assert manager.allocate(self.SEGMENT) == (0, self.SEGMENT)
+        assert manager.allocate(self.SEGMENT) == (self.SEGMENT, self.SEGMENT)
+
+    def test_request_larger_than_a_segment_fails(self) -> None:
+        """No single segment can hold it, however much is free in total."""
+        manager = self._manager()
+
+        with pytest.raises(RuntimeError):
+            manager.allocate(self.SEGMENT + 1)
+        assert manager.get_free_size() == 10 * self.PAGE
+
+    def test_sbrk_keeps_segment_boundaries(self) -> None:
+        """Growing the address space does not join it across a boundary."""
+        manager = self._manager(pages=2)
+
+        manager.sbrk(6 * self.PAGE)
+
+        assert manager.check_consistency()
+        with pytest.raises(RuntimeError):
+            manager.allocate(self.SEGMENT + self.PAGE)
+        assert manager.allocate(self.SEGMENT) == (0, self.SEGMENT)
+        assert manager.allocate(self.SEGMENT) == (self.SEGMENT, self.SEGMENT)
+
+    @pytest.mark.parametrize("segment_bytes", [0, -4096, 4097])
+    def test_segment_must_be_a_positive_multiple_of_alignment(
+        self, segment_bytes: int
+    ) -> None:
+        """A block starting at a boundary must itself be aligned."""
+        with pytest.raises(ValueError):
+            AddressManager(10 * self.PAGE, segment_bytes=segment_bytes)
+
+
 class TestAddressManagerEdgeCases:
     """Test edge cases."""
 
