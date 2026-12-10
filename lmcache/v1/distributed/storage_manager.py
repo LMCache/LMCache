@@ -307,43 +307,33 @@ class StorageManager:
             ValueError: The write policy selected an unregistered L1 manager
                 or did not place every key exactly once.
         """
-        targets = self._write_policy.select_write_targets(keys, self._l1_managers)
-        _validate_write_targets(keys, targets, self._l1_managers_by_id)
-        reserve_result: dict[ObjectKey, L1OperationResult] = {}
-        for owner, group in targets.items():
-            reserve_result.update(
-                self._l1_managers_by_id[owner].reserve_write(
-                    keys=group,
-                    is_temporary=[is_temporary] * len(group),
-                    layout_desc=layout_desc,
-                    tag=_L1_WRITE_TAG,
-                )
-            )
+        return self._reserve_write_results(keys, layout_desc, is_temporary)[0]
 
-        # Report in request order, whatever grouping the policy chose.
-        result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
-        successful_keys = list(result.keys())
-        failed_keys = [k for k in keys if reserve_result[k][1] is None]
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.SM_WRITE_RESERVED,
-                metadata={
-                    "succeeded_keys": successful_keys,
-                    "failed_keys": failed_keys,
-                },
-            )
-        )
+    @enable_tracing()
+    def reserve_write_with_status(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool = False,
+    ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1Error]]:
+        """Reserve objects and return the L1 status of each skipped key.
 
-        oom_keys = [k for k in keys if reserve_result[k][0] == L1Error.OUT_OF_MEMORY]
-        if oom_keys:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_ALLOCATION_FAILED,
-                    metadata={"during": "l1_store", "keys": oom_keys},
-                )
-            )
+        Args:
+            keys: Object keys to reserve for writing.
+            layout_desc: Memory layout for the objects.
+            is_temporary: Drop these objects after the last read and skip L2
+                offload, as in :meth:`reserve_write`.
 
-        return result
+        Returns:
+            The reserved objects and the failure reasons for the remaining
+            keys, both in request order. The caller must finish or abort the
+            reservations even if another key failed.
+
+        Raises:
+            ValueError: The write policy selected an unregistered L1 manager
+                or did not place every key exactly once.
+        """
+        return self._reserve_write_results(keys, layout_desc, is_temporary)
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
@@ -386,6 +376,7 @@ class StorageManager:
 
         # TODO: global key states update
 
+    @enable_tracing(redact=("l1_owners",))
     def abort_write(
         self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]
     ) -> None:
@@ -1493,6 +1484,52 @@ class StorageManager:
             return
         for owner, keys in completion:
             self.finish_read_prefetched(keys, l1_owners=dict.fromkeys(keys, owner))
+
+    def _reserve_write_results(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool,
+    ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1Error]]:
+        targets = self._write_policy.select_write_targets(keys, self._l1_managers)
+        _validate_write_targets(keys, targets, self._l1_managers_by_id)
+        reserve_result: dict[ObjectKey, L1OperationResult] = {}
+        for owner, group in targets.items():
+            reserve_result.update(
+                self._l1_managers_by_id[owner].reserve_write(
+                    keys=group,
+                    is_temporary=[is_temporary] * len(group),
+                    layout_desc=layout_desc,
+                    tag=_L1_WRITE_TAG,
+                )
+            )
+
+        # Report in request order, whatever grouping the policy chose.
+        result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
+        successful_keys = list(result.keys())
+        failures = {k: reserve_result[k][0] for k in keys if k not in result}
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.SM_WRITE_RESERVED,
+                metadata={
+                    "succeeded_keys": successful_keys,
+                    "failed_keys": list(failures),
+                },
+            )
+        )
+
+        oom_keys = [
+            k for k, error in failures.items() if error == L1Error.OUT_OF_MEMORY
+        ]
+        if oom_keys:
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.L1_ALLOCATION_FAILED,
+                    metadata={"during": "l1_store", "keys": oom_keys},
+                )
+            )
+
+        return result, failures
 
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, int]

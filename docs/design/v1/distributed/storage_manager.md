@@ -163,8 +163,11 @@ path keeps the same dict in its pending-write table. Existing staging and
 stream ordering retain allocations. The owner tag is neither a lifetime pin
 nor a write generation and adds no stale-callback or crash-recovery guarantee.
 
-The LMCache-driven store captures owners after each reservation, inside its
-failure boundary. A copy or ownership failure skips admission and reports
+The LMCache-driven store calls `reserve_write_with_status` for each full or
+unfull chunk group and captures owners before copying. An L1 allocation failure
+aborts the entire store for that rank. Keys already resident or staged by
+another store still follow the existing skip behavior. An allocation, copy or
+ownership failure skips admission and reports
 `MP_STORE_END` with zero stored objects. The stream queues `abort_write` for
 reservations whose owners were captured, releasing them only after queued GPU
 writes drain. If `l1_owners_of` raises, reservations without captured owners
@@ -175,11 +178,11 @@ retain their write-TTL lifetime; they cannot be safely routed for an abort.
 still work but are deprecated (`lmcache_deprecate`, one warning per process):
 new callers pass `l1_owners` to `finish_read_prefetched` themselves.
 
-When tracing is enabled, `finish_write` and `finish_read_prefetched` redact
-`l1_owners` and record key-only calls, so process-local owner ids never reach
-the trace. The replay dispatcher keeps the owners of its own `reserve_write`
-replays in `ReplayContext.write_owners` and hands them to the matching
-`finish_write`; reads replay without owners, which fan out. A trace therefore
+When tracing is enabled, `finish_write`, `abort_write`, and
+`finish_read_prefetched` redact `l1_owners` and record key-only calls. Replay
+handles both reservation methods and records its own owners in
+`ReplayContext.write_owners`. The matching finish or abort consumes those
+owners. Reads replay without owners and fan out. A trace therefore
 replays against a fresh manager and against a multi-L1 target alike.
 
 `test_multi_l1.py`, `test_write_policy.py`, `test_l1_owner.py`, and
