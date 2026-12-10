@@ -699,8 +699,8 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
 def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
     monkeypatch,
 ):
-    """Under the ``skip_l1`` store policy nothing would free a tail from L1, so
-    the tail is not written; the full chunks of the same store still are."""
+    """Without an unfull-chunk L1 the server stores no tails, so the tail is
+    not written; the full chunks of the same store still are."""
     module, reserved, unfull_transfers = _make_unfull_store_module(
         monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]]
     )
