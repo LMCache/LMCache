@@ -4,6 +4,7 @@
 # Standard
 from typing import Any
 from unittest import mock
+import argparse
 
 # First Party
 from lmcache.cli.commands.bench.engine_bench import interactive as flow
@@ -50,7 +51,7 @@ def _drive(monkeypatch: Any, answers: list[tuple[str, Any]]) -> InteractiveState
     monkeypatch.setattr(flow, "_print_summary", lambda state: None)
 
     state = InteractiveState()
-    state.set("__started", flow._gather_config(state))
+    state.set("__started", flow._gather_config(state, argparse.Namespace()))
     return state
 
 

@@ -14,6 +14,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.rpc import get_rpc_spec
 
@@ -284,7 +285,7 @@ def _server_handle_path(
             publish_on_stream=lambda stream, event: None,
             has_subscribers=lambda event_type: False,
         ),
-        resolve_obj_keys=lambda key, group_ids: [[]],
+        resolve_obj_keys=lambda key, group_ids, token_hasher: [[]],
         validate_chunk_size=lambda chunk_size: None,
         separate_object_groups=False,
         full_sw_kv=False,
@@ -292,6 +293,7 @@ def _server_handle_path(
         layout_desc_registry=SimpleNamespace(
             register=lambda *args, **kwargs: None,
             unregister=lambda *args: None,
+            get_token_hasher=lambda model_name, world_size: TokenHasher(256),
         ),
     )
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(
@@ -428,7 +430,7 @@ def test_server_fails_transfers_whose_engine_is_reaped_mid_wait(
     server = _server_handle_path(monkeypatch, backend)
     module, key = server.module, server.key
     # One chunk, so the retrieve has read locks to release.
-    module.context.resolve_obj_keys = lambda key, group_ids: [["chunk-0"]]
+    module.context.resolve_obj_keys = lambda key, group_ids, token_hasher: [["chunk-0"]]
 
     def reap() -> None:
         assert module.reap_stale_instances(-1.0, -1.0) == [1]

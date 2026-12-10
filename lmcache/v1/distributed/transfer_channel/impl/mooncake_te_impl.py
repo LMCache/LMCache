@@ -437,9 +437,9 @@ class MooncakeTeTransferChannelServer(TransferChannelServer):
     """
     Note:
         The server uses a ZMQ REP socket for the metadata handshake.
-        It's not using LMCache MQ because we think that's an overkill
+        It's not using the LMCache request transport because we think that's an overkill
         and we don't want to register the transfer-channel specific
-        functions into the global LMCache MQ.
+        functions into the global LMCache request transport.
     """
 
     def __init__(

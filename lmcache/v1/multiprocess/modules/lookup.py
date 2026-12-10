@@ -11,7 +11,7 @@ import time
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     ObjectKey,
@@ -79,6 +79,48 @@ def _key_chunk_hashes(
     return hashes[start // hasher.chunk_size : num_complete]
 
 
+def _key_unfull_chunk_hashes(
+    hasher: TokenHasher,
+    key: IPCCacheServerKey,
+    num_full_chunks: int,
+    boundaries: list[int],
+) -> list[bytes]:
+    """Hashes of the unfull chunks of ``key``'s own tokens ending at ``boundaries``.
+
+    Each unfull chunk is hashed like a full chunk, chaining from the rolling
+    hash of the ``num_full_chunks`` full chunks before it, which are hashed
+    once for all boundaries.
+
+    Args:
+        hasher: The server's token hasher.
+        key: Key carrying ``token_bytes`` up to every boundary.
+        num_full_chunks: Full chunks below every boundary.
+        boundaries: Token counts the unfull chunks reach, each inside chunk
+            ``num_full_chunks`` (above its start, below its end).
+
+    Returns:
+        One hash per boundary, in order.
+    """
+    stride = hasher.chunk_size * TOKEN_STRIDE
+    view = memoryview(key.token_bytes)
+    # Chain from the raw hash values: compute_packed_chunk_hashes returns
+    # them as bytes, which only the blake3 hasher can chain from.
+    prefix_hash = None
+    for offset in range(0, num_full_chunks * stride, stride):
+        prefix_hash = hasher.hash_packed_chunk(
+            view[offset : offset + stride], prefix_hash
+        )
+    unfull_start = num_full_chunks * stride
+    return [
+        TokenHasher.hash_to_bytes(
+            hasher.hash_packed_chunk(
+                view[unfull_start : boundary * TOKEN_STRIDE], prefix_hash
+            )
+        )
+        for boundary in boundaries
+    ]
+
+
 def _chunk_major_object_keys(
     per_group: list[list[ObjectKey]],
     num_chunks: int,
@@ -137,16 +179,26 @@ def resolve_prefetched_obj_keys(
     key: IPCCacheServerKey,
     hit_chunks: int,
     locked_gids: tuple,
+    token_hasher: TokenHasher,
 ) -> list[ObjectKey]:
     """Resolve the subset of a request range that lookup actually locked.
 
     ``key.worker_id=None`` resolves every KV rank for scheduler-owned cleanup.
     The per-group windows and shard replication come from the registration for
     ``(key.model_name, key.world_size)``.
+
+    Args:
+        ctx: The server context holding the registered layouts.
+        key: The IPC key for the token range to resolve.
+        hit_chunks: The absolute hit boundary in chunks.
+        locked_gids: The locked groups, or an empty tuple for all groups.
+        token_hasher: The registered hasher for the key's model and world size.
+
+    Returns:
+        The object keys in the range actually locked by lookup.
     """
     registry = ctx.layout_desc_registry
-    chunk_size = registry.get_chunk_size(key.model_name, key.world_size)
-    token_hasher = registry.get_token_hasher(key.model_name, key.world_size)
+    chunk_size = token_hasher.chunk_size
     chunk_hashes = _key_chunk_hashes(token_hasher, key, start=key.start, end=key.end)
     if not chunk_hashes:
         return []
@@ -196,7 +248,7 @@ class _PrefetchJob:
     # (hit-rate denominator): the full chunks, plus the sub-chunk tail when the
     # lookup probes the unfull chunk; 0 on early exits.
     requested_tokens: int
-    chunk_size: int
+    token_hasher: TokenHasher
     num_object_groups: int = 1
     attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC
     # First chunk of the looked-up range (``key.start``); chunks below it are
@@ -221,6 +273,11 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+
+    @property
+    def chunk_size(self) -> int:
+        """Return the effective logical tokens per LMCache chunk."""
+        return self.token_hasher.chunk_size
 
 
 class LookupModule(DiscoverableModule):
@@ -335,15 +392,17 @@ class LookupModule(DiscoverableModule):
                 model_name,
                 world_size,
             )
-            self._register_empty_prefetch_job(key, early_exit_reason="no_gpu_context")
+            self._register_empty_prefetch_job(
+                key,
+                token_hasher=self._ctx.default_token_hasher,
+                early_exit_reason="no_gpu_context",
+            )
             return
 
-        chunk_size = self._ctx.layout_desc_registry.get_chunk_size(
-            model_name, world_size
-        )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
             model_name, world_size
         )
+        chunk_size = token_hasher.chunk_size
         chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
         # A prompt shorter than one chunk has no full-chunk hash. A connector
         # that loads unfull chunks still sends its unaligned length, so carry
@@ -352,7 +411,7 @@ class LookupModule(DiscoverableModule):
         if not chunk_hashes and key.end % chunk_size == 0:
             self._register_empty_prefetch_job(
                 key,
-                chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 early_exit_reason="empty_chunk_hashes",
             )
             return
@@ -422,7 +481,7 @@ class LookupModule(DiscoverableModule):
             )
             self._register_empty_prefetch_job(
                 key,
-                chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 early_exit_reason="no_group_layout_descs",
             )
             return
@@ -443,7 +502,7 @@ class LookupModule(DiscoverableModule):
             self._register_empty_prefetch_job(
                 key,
                 requested_tokens=looked_up_tokens,
-                chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
                 attn_desc=attn_desc,
                 engine_covered_chunks=start_chunk,
@@ -477,7 +536,7 @@ class LookupModule(DiscoverableModule):
             self._register_empty_prefetch_job(
                 key,
                 requested_tokens=probed_tokens,
-                chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
                 attn_desc=attn_desc,
                 start_chunk=start_chunk,
@@ -538,7 +597,7 @@ class LookupModule(DiscoverableModule):
                 row_windows=tuple(row.sliding_window_size for row in spec.key_groups),
                 request_id=key.request_id,
                 requested_tokens=probed_tokens,
-                chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
                 attn_desc=attn_desc,
                 start_chunk=start_chunk,
@@ -670,9 +729,7 @@ class LookupModule(DiscoverableModule):
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
             key.model_name, key.world_size
         )
-        chunk_size = self._ctx.layout_desc_registry.get_chunk_size(
-            key.model_name, key.world_size
-        )
+        chunk_size = token_hasher.chunk_size
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         if session.prefetch_hit_chunks < 0:
             # The lookup result has not reached the session yet (no
@@ -717,6 +774,7 @@ class LookupModule(DiscoverableModule):
                     replace(key, start=max(key.start, lock_floor)),
                     hit_chunks,
                     session.prefetch_locked_gids,
+                    token_hasher,
                 )
             )
         for range_start, range_end in extra_ranges:
@@ -731,6 +789,7 @@ class LookupModule(DiscoverableModule):
                     replace(key, start=range_start, end=range_end),
                     range_end // chunk_size,
                     session.prefetch_locked_gids,
+                    token_hasher,
                 )
             )
         # A key ending at the unfull chunk the lookup locked releases it too.
@@ -739,7 +798,9 @@ class LookupModule(DiscoverableModule):
         if key.has_unfull_chunk(chunk_size):
             unfull_obj_keys = self._all_object_keys(
                 key,
-                [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))],
+                _key_unfull_chunk_hashes(
+                    token_hasher, key, key.end // chunk_size, [key.end]
+                ),
                 chunk_size,
             )
             locked_keys = session.get_prefetch_owners()
@@ -836,8 +897,8 @@ class LookupModule(DiscoverableModule):
     def _register_empty_prefetch_job(
         self,
         key: IPCCacheServerKey,
+        token_hasher: TokenHasher,
         requested_tokens: int = 0,
-        chunk_size: int | None = None,
         num_object_groups: int = 1,
         attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC,
         start_chunk: int = 0,
@@ -849,8 +910,9 @@ class LookupModule(DiscoverableModule):
 
         Args:
             key: The lookup's cache key.
+            token_hasher: The model's registered hasher, or the server's
+                default hasher for an unregistered model.
             requested_tokens: Hit-rate denominator tokens; 0 on early exits.
-            chunk_size: Effective chunk size, when registration is known.
             num_object_groups: Object groups of the request's layout.
             attn_desc: The request's attention window descriptor.
             start_chunk: First chunk of the looked-up range; reported as the
@@ -875,11 +937,7 @@ class LookupModule(DiscoverableModule):
                 row_windows=(),
                 request_id=key.request_id,
                 requested_tokens=requested_tokens,
-                chunk_size=(
-                    chunk_size
-                    if chunk_size is not None
-                    else self._ctx.default_chunk_size
-                ),
+                token_hasher=token_hasher,
                 num_object_groups=num_object_groups,
                 attn_desc=attn_desc,
                 start_chunk=start_chunk,
@@ -941,10 +999,15 @@ class LookupModule(DiscoverableModule):
         # hit prefix, sliding-window groups only its in-window suffix).
         # The unfull chunk's owners join the full chunks', so a retrieve and
         # free_lookup_locks release it on the L1 that holds its locks.
-        session = self._ctx.session_manager.get_or_create(job.request_id)
+        session = self._ctx.session_manager.get_or_create(
+            job.request_id, job.token_hasher
+        )
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
             self._lock_unfull_chunk(
-                job.unfull_chunk_lookup_key, found_count, job.attn_desc, session
+                job.unfull_chunk_lookup_key,
+                found_count,
+                job.attn_desc,
+                job.token_hasher,
             )
             if job.unfull_chunk_lookup_key is not None
             else (0, 0, {})
@@ -1003,14 +1066,14 @@ class LookupModule(DiscoverableModule):
         with self._prefetch_job_lock:
             self._prefetch_jobs.pop(job.request_id, None)
 
-        return unfull_chunk_boundary or found_count * job.chunk_size
+        return unfull_chunk_boundary or found_count * chunk_size
 
     def _lock_unfull_chunk(
         self,
         key: IPCCacheServerKey,
         hit_chunks: int,
         attn_desc: AttnWindowDesc,
-        session: Session,
+        token_hasher: TokenHasher,
     ) -> tuple[int, int, dict[ObjectKey, int]]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
@@ -1022,10 +1085,10 @@ class LookupModule(DiscoverableModule):
         the hint only ``key.end``.
 
         Args:
-            key: The lookup key.
+            key: The lookup key; the unfull chunks are hashed from its tokens.
             hit_chunks: Full chunks the lookup hit.
             attn_desc: The registration's attention windows.
-            session: The request's session, for the unfull chunk's hash.
+            token_hasher: The registered hasher captured by the lookup job.
 
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
@@ -1038,9 +1101,7 @@ class LookupModule(DiscoverableModule):
             read-once (temporary) tail below the hit survives; a candidate
             some object group misses is released by the prefetch itself.
         """
-        chunk_size = self._ctx.layout_desc_registry.get_chunk_size(
-            key.model_name, key.world_size
-        )
+        chunk_size = token_hasher.chunk_size
         hit_tokens = hit_chunks * chunk_size
         last_boundary = min(key.end, hit_tokens + chunk_size - 1)
         grid = int((key.request_configs or {}).get("lmcache.hint.unfull_chunk_grid", 0))
@@ -1074,10 +1135,18 @@ class LookupModule(DiscoverableModule):
                 key.model_name, key.world_size
             )
         )
-        for num_checked, boundary in enumerate(candidate_boundaries, start=1):
+        unfull_chunk_hashes = _key_unfull_chunk_hashes(
+            token_hasher,
+            key,
+            hit_chunks,
+            candidate_boundaries,
+        )
+        for num_checked, (boundary, unfull_chunk_hash) in enumerate(
+            zip(candidate_boundaries, unfull_chunk_hashes, strict=True), start=1
+        ):
             key_groups = ipc_key_to_grouped_object_keys(
                 key,
-                [TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(boundary))],
+                [unfull_chunk_hash],
                 object_group_ids,
                 group_layout_descs,
                 attn_desc,

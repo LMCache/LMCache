@@ -45,6 +45,7 @@ from lmcache.v1.multiprocess.native_completion import (
     submit_callback_to_stream,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    DeferredBlockIds,
     build_dma_contexts,
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
@@ -52,7 +53,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
-    trim_and_stage_unfull_chunk_block_ids,
+    trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
@@ -208,7 +209,7 @@ class ContextEntry:
             shape and pointers to the registered KV cache tensors.
         model_name: The name of the model associated with this KV cache.
         world_size: The world size associated with this KV cache.
-        chunk_size: Effective logical tokens per LMCache chunk.
+        token_hasher: Registered hasher that defines the effective chunk size.
         last_seen: ``time.monotonic()`` of the most recent activity from
             this instance (register, PING, store, or retrieve). Drives reaping.
         has_liveness_signal: True once the instance has sent at least one
@@ -224,13 +225,18 @@ class ContextEntry:
     cache_context: BaseCacheContext
     model_name: str
     world_size: int
-    chunk_size: int
+    token_hasher: TokenHasher
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def chunk_size(self) -> int:
+        """Return the effective logical tokens per LMCache chunk."""
+        return self.token_hasher.chunk_size
 
 
 class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -269,7 +275,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._ctx = ctx
         self._cache_contexts: dict[int, ContextEntry] = {}
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
-        # off the MQ main loop, so register/unregister/store/retrieve and
+        # outside the request handlers, so register/unregister/store/retrieve and
         # report_status all serialize through this lock. Held only for dict
         # ops -- never across context creation, layout-registry calls, or
         # empty_cache (leaf-lock invariant: no thread holds two locks).
@@ -637,7 +643,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # NOOP-register: an already-registered instance (e.g. a recovering
         # worker re-registering on its first ping) refreshes its last-seen
         # time so a stale entry is not reaped right after recovery. REGISTER
-        # is SERIALIZED on the MQ main loop, so it is the sole inserter.
+        # is a SERIALIZED handler, so it is the sole inserter.
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
             if existing is not None and existing.worker_set_id != worker_set_id:
@@ -737,12 +743,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             cache_context.close()
             raise
 
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            model_name, world_size
+        )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
                 model_name=model_name,
                 world_size=world_size,
-                chunk_size=chunk_size,
+                token_hasher=token_hasher,
                 last_seen=now,
                 has_liveness_signal=False,
                 event_backend=event_backend,
@@ -893,7 +902,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # The worker can reconnect to a replacement server before its next
             # registration probe. No device work was submitted in that window,
             # so return an empty completion-event handle and a terminal False
-            # response instead of leaving the MQ future unanswered. Echoing the
+            # response instead of leaving the request future unanswered. Echoing the
             # producer handle would make the originating process import its own
             # IPC event, which is invalid on HIP.
             logger.warning(
@@ -910,11 +919,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups))
+            key, list(range(num_object_groups)), entry.token_hasher
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), chunk_size
+                key, list(range(num_object_groups)), entry.token_hasher
             )
             if key.has_unfull_chunk(chunk_size)
             else []
@@ -1103,7 +1112,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
 
                 if unfull_obj_keys:
-                    unfull_reserved = self._store_unfull_chunk_objects(
+                    (
+                        unfull_reserved,
+                        unfull_copied_bytes,
+                    ) = self._store_unfull_chunk_objects(
                         cache_context,
                         key,
                         unfull_obj_keys,
@@ -1112,9 +1124,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         chunk_size,
                     )
                     all_dict.update(unfull_reserved)
-                    total_bytes += sum(
-                        memory_obj.get_size() for memory_obj in unfull_reserved.values()
-                    )
+                    total_bytes += unfull_copied_bytes
 
                 store_succeeded = True
             except UnconfirmedDMAError:
@@ -1322,11 +1332,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups))
+            key, list(range(num_object_groups)), entry.token_hasher
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), chunk_size
+                key, list(range(num_object_groups)), entry.token_hasher
             )
             if key.has_unfull_chunk(chunk_size)
             else []
@@ -1650,7 +1660,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         block_ids: list[list[int]],
         l1_owners: dict[ObjectKey, int],
         chunk_size: int,
-    ) -> dict[ObjectKey, MemoryObj]:
+    ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.
 
         Runs inside a store transaction, on its stream, after the producer
@@ -1671,17 +1681,20 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
-            The reserved objects, keyed by object key.
+            The reserved objects, keyed by object key, and the bytes copied
+            out of the GPU for them (see :func:`transfer_unfull_chunk`).
 
         Raises:
             ValueError: If a kernel group has no block for the unfull chunk.
         """
         if not self._ctx.stores_unfull_chunks:
-            return {}
+            return {}, 0
         manager = cache_context.kv_layer_groups_manager
-        block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             cache_context, block_ids, key.end % chunk_size
         )
+        # Copied to the GPU only if an object takes the staged path.
+        fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
         null_groups = all_null_chunk_masks(
             block_ids,
             manager.object_groups,
@@ -1690,7 +1703,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             self._ctx.null_block_id,
         )
         if any(null_mask[0] for null_mask in null_groups):
-            return {}
+            return {}, 0
         object_buffers: list[torch.Tensor] = []
         for obj_group_id in range(len(obj_keys)):
             object_buffer = get_unfull_chunk_staging_buffer(cache_context, obj_group_id)
@@ -1701,12 +1714,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "buffer; not storing it",
                     key.request_id,
                 )
-                return {}
+                return {}, 0
             object_buffers.append(object_buffer)
         is_temporary = bool(
             (key.request_configs or {}).get("lmcache.temporary_unfull_chunk", False)
         )
         reserved: dict[ObjectKey, MemoryObj] = {}
+        copied_bytes = 0
         for obj_group_id, (obj_key, object_buffer) in enumerate(
             zip(obj_keys, object_buffers, strict=True)
         ):
@@ -1721,9 +1735,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # Unreserved: already resident or out of memory.
             if memory_obj is None:
                 continue
-            transfer_unfull_chunk(
+            copied_bytes += transfer_unfull_chunk(
                 cache_context,
-                block_ids_gpu,
+                fitted_block_ids,
                 skip_blocks,
                 lead_blocks,
                 memory_obj,
@@ -1731,7 +1745,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 object_buffer,
                 lmcache_native.TransferDirection.D2H,
             )
-        return reserved
+        return reserved, copied_bytes
 
     def _retrieve_unfull_chunk_objects(
         self,
@@ -1760,19 +1774,21 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
-            The bytes copied.
+            The bytes copied into the GPU (see :func:`transfer_unfull_chunk`).
 
         Raises:
             ValueError: If an object is missing or does not fit the staging
                 buffer (a store never keeps one that does not), or a kernel
                 group has no block for the unfull chunk.
         """
-        block_ids_gpu, skip_blocks, lead_blocks = trim_and_stage_unfull_chunk_block_ids(
+        skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             cache_context,
             block_ids,
             key.end % chunk_size,
             skip_first_n_tokens,
         )
+        # Copied to the GPU only if an object takes the staged path.
+        fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
         found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
             obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )
@@ -1785,12 +1801,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             raise ValueError(
                 f"unfull chunk of request {key.request_id} not found during retrieve"
             )
+        copied_bytes = 0
         for obj_group_id, memory_obj, object_buffer in zip(
             obj_group_ids, memory_objs, object_buffers, strict=True
         ):
-            transfer_unfull_chunk(
+            copied_bytes += transfer_unfull_chunk(
                 cache_context,
-                block_ids_gpu,
+                fitted_block_ids,
                 skip_blocks,
                 lead_blocks,
                 memory_obj,
@@ -1798,4 +1815,4 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 object_buffer,
                 lmcache_native.TransferDirection.H2D,
             )
-        return sum(memory_obj.get_size() for memory_obj in memory_objs)
+        return copied_bytes

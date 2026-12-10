@@ -18,12 +18,16 @@ import pytest
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+    ContextEntry,
     LMCacheDrivenTransferModule,
     all_null_chunk_masks,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    DeferredBlockIds,
     downsample_and_stage_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
@@ -155,11 +159,12 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     cache_context.max_batch_size = 8
 
     event_backend = MagicMock()
-    entry = SimpleNamespace(
+    entry = ContextEntry(
         cache_context=cache_context,
         model_name="m",
+        world_size=1,
         event_backend=event_backend,
-        chunk_size=256,
+        token_hasher=TokenHasher(256),
     )
     module.get_and_touch_context_entry = MagicMock(return_value=entry)
 
@@ -222,7 +227,7 @@ def _make_checkpoint_module(
     # Keep recording the copies made through the replacement context.
     context.transfer_object_group = entry.cache_context.transfer_object_group
     entry.cache_context = context
-    entry.chunk_size = 2
+    entry.token_hasher = TokenHasher(2)
     module.context.default_chunk_size = 1
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
@@ -544,6 +549,25 @@ def test_downsample_full_attention_keeps_every_block():
 # ------------------------------------------------------------------ #
 
 
+# What the ``transfer_unfull_chunk`` doubles below report as copied, per call.
+_UNFULL_COPIED_BYTES = 7
+
+
+def _end_marker_bytes(event_type: EventType) -> int:
+    """``total_bytes`` of the last end marker of ``event_type``.
+
+    ``_make_module`` replaces the module's ``Event`` with a mock, so the
+    markers are read from its calls.
+    """
+    markers = [
+        built.kwargs
+        for built in cast(MagicMock, mod.Event).call_args_list
+        if built.kwargs.get("event_type") == event_type
+    ]
+    assert markers, f"no {event_type} marker was built"
+    return markers[-1]["metadata"]["total_bytes"]
+
+
 def _unfull_key(**kwargs):
     return SimpleNamespace(
         request_id="req",
@@ -572,13 +596,28 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
 
     module.context.storage_manager.reserve_write.side_effect = reserve_write
     unfull_transfers: list[tuple[int, list, list]] = []
-    monkeypatch.setattr(
-        mod,
-        "transfer_unfull_chunk",
-        lambda cc, block_ids, skips, leads, memory_obj, group, buffer, direction: (
-            unfull_transfers.append((group, list(block_ids), list(skips)))
-        ),
-    )
+
+    def transfer_unfull_chunk(
+        cc,
+        block_ids,
+        skips,
+        leads,
+        memory_obj,
+        group,
+        buffer,
+        direction,
+    ):
+        # The handler hands over the fitted lists unstaged: only the staged
+        # path copies them to the GPU.
+        assert isinstance(block_ids, DeferredBlockIds)
+        assert all(
+            staged.args[0] is not block_ids.host
+            for staged in cc.stage_block_ids.call_args_list
+        )
+        unfull_transfers.append((group, list(block_ids.host), list(skips)))
+        return _UNFULL_COPIED_BYTES
+
+    monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
     monkeypatch.setattr(mod, "get_unfull_chunk_layout_desc", lambda *a: object())
     monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
     return module, reserved, unfull_transfers
@@ -646,6 +685,15 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     assert (["g0c0"], False) in reserved and (["g0u"], False) in reserved
     assert [group for group, _, _ in unfull_transfers] == [0, 1]
     assert unfull_transfers[0][1:] == ([[5, 5], [6, 6], [7, 7]], [1, 1, 1])
+    # The end marker counts the bytes that crossed: each full chunk's object
+    # (10 bytes in this double) and what each unfull-chunk copy reports, not
+    # the unfull chunk's object size.
+    full_chunk_bytes = 10 * sum(
+        1 for keys, _ in reserved if keys in (["g0c0"], ["g1c0"])
+    )
+    assert _end_marker_bytes(EventType.MP_STORE_END) == (
+        full_chunk_bytes + 2 * _UNFULL_COPIED_BYTES
+    )
 
 
 def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
@@ -682,18 +730,28 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     module.context.resolve_unfull_chunk_obj_keys.return_value = ["g0u", "g1u", "g2u"]
     monkeypatch.setattr(
         mod,
-        "trim_and_stage_unfull_chunk_block_ids",
-        lambda cc, b, num_tokens, skip_tokens: (b, [0] * len(b), [0] * len(b)),
+        "trim_unfull_chunk_block_ids",
+        lambda cc, b, num_tokens, skip_tokens: ([0] * len(b), [0] * len(b)),
     )
     monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
     unfull_transfers: list[int] = []
-    monkeypatch.setattr(
-        mod,
-        "transfer_unfull_chunk",
-        lambda cc, block_ids, skips, leads, memory_obj, group, buffer, direction: (
-            unfull_transfers.append(group)
-        ),
-    )
+
+    def transfer_unfull_chunk(
+        cc,
+        block_ids,
+        skips,
+        leads,
+        memory_obj,
+        group,
+        buffer,
+        direction,
+    ):
+        assert isinstance(block_ids, DeferredBlockIds)
+        assert block_ids.host == [[4], [5], [6]]
+        unfull_transfers.append(group)
+        return _UNFULL_COPIED_BYTES
+
+    monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
 
     _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x")
 
@@ -701,6 +759,8 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     assert read_calls == [["g0u", "g1u"]]
     assert transfer_calls == []
     assert unfull_transfers == [0, 1]
+    # The bytes of the load are what the two copies report.
+    assert _end_marker_bytes(EventType.MP_RETRIEVE_END) == (2 * _UNFULL_COPIED_BYTES)
 
 
 def _no_unfull(chunk_size: int) -> bool:

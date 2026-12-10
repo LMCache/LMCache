@@ -7,12 +7,12 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | Module | Holds |
 |---|---|
 | `planning.py` | batching, block-id downsampling, skip arithmetic shared by every path |
-| `direct_copy.py` | the `direct` path: eligibility and planner |
+| `direct_copy.py` | the `direct` path: eligibility and planner, for runs of full chunks and for the unfull chunk (`run_unfull_chunk_direct_transfer`) |
 | `staged_copy.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
-| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `maybe_execute_bulky_transfer` / `run_step`, which give a run or a step to the engine's context |
-| `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
-| `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `run_step`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
-| `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan |
+| `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `maybe_execute_bulky_transfer` / `run_step`, which give a run or a step to the engine's context, and `maybe_execute_unfull_chunk_transfer`, which offers it the unfull chunk |
+| `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `UnfullChunkBulkyTransfer` (the unfull chunk's object, offered the same way, with the fitted host block ids and where each block run sits in the object), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
+| `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `maybe_execute_unfull_chunk_transfer`, `run_step`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
+| `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan for a run, and the direct copy for the unfull chunk |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which stages every batch through `run_step` |
 | `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, whose `run_step` raises `NotImplementedError` too |
 | `dispatch.py` | `transfer_kv_per_object_group`: gives each run to its engine's context, else stages it per batch |
@@ -29,7 +29,7 @@ An engine does one thing: `stage(objects, staging regions, direction)` moves
 bytes between objects and staging regions. It
 does not know whether a region holds a full chunk or the unfull chunk, nor
 which blocks it maps to; the caller owns the kernels. So the full-chunk loop
-and `transfer_unfull_chunk` use the same engines:
+and the staged path of `transfer_unfull_chunk` use the same engines:
 
 ```
 retrieve:  stage(engine, objects -> regions)   then the caller's kernels
@@ -193,6 +193,8 @@ flowchart TD
     E{"more runs?"}
     Q["work is queued on the context's stream"]
     U["transfer_unfull_chunk<br/>select_engine on its object"]
+    UD{"engine's context takes it?<br/>GpuDmaContext: direct copy usable"}
+    UDC["run_unfull_chunk_direct_transfer<br/>one batched copy, host memory<br/>to or from the pages"]
     UK["unfull-chunk kernels"]
 
     H --> D --> S --> R
@@ -209,8 +211,10 @@ flowchart TD
     E -->|yes| R
     E -->|no| Q
     H --> U
-    U --> ST
-    U --> UK
+    U --> UD
+    UD -->|yes| UDC
+    UD -->|no| ST
+    UD -->|no| UK
 ```
 
 - **Order.** Runs are issued in chunk order, all on the cache context's
@@ -222,6 +226,13 @@ flowchart TD
 - **Skipped chunks.** On retrieve the loop does not stage the chunks of a
   batch that `skip_first_n_tokens` covers entirely; the kernel skips them.
 - **Store.** Each batch is a D2H step: kernels, then stage out.
+- **Unfull chunk.** `transfer_unfull_chunk` first offers the object to its
+  engine's context as an `UnfullChunkBulkyTransfer`
+  (`maybe_execute_unfull_chunk_transfer`). `GpuDmaContext` takes it by the
+  direct copy under the same conditions as a run of full chunks (batch
+  memcpy available, `direct_transfer_supported`); the other contexts keep
+  the default, which declines. A declined object is one step, staged as
+  drawn above. See `unfull_chunk.md`.
 - **NIC DMA** is not implemented: a step of objects a peer owns, retrieve
   or store, reaches `NicDmaContext.run_step`, which raises
   `NotImplementedError`.

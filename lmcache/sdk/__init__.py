@@ -24,7 +24,7 @@ def connect(
         url: Multiprocess request endpoint.
         http_url: HTTP endpoint URL for fetching server configuration.
         model_name: Model name used by the running LMCache server instance.
-        timeout: Timeout in seconds for blocking MQ calls. Defaults to 60.
+        timeout: Timeout in seconds for blocking server calls. Defaults to 60.
 
     Returns:
         An initialized LMCacheSDKContext for the requested kind.

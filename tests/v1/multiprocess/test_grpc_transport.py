@@ -455,7 +455,7 @@ def test_generated_protobuf_type_stubs_are_available() -> None:
     """Generated protobuf modules include static type information."""
     module_names = (
         "common_pb2",
-        "p2p_service_pb2",
+        "cache_server.p2p.p2p_service_pb2",
     )
     package = "lmcache.v1.transport.grpc._proto_gen"
 
@@ -610,7 +610,7 @@ def test_service_message_codec_registry_round_trips_custom_types() -> None:
         "lmcache.v1.transport.grpc._proto_gen.common_pb2"
     )
     p2p_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.p2p_service_pb2"
+        "lmcache.v1.transport.grpc._proto_gen.cache_server.p2p.p2p_service_pb2"
     )
 
     wrapper = CpuShmTensorWrapper(
@@ -637,7 +637,7 @@ def test_response_encoder_compiles_its_codec_once(
 ) -> None:
     """Encoding many responses compiles the structural codec only once."""
     kv_event_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.kv_event_service_pb2"
+        "lmcache.v1.transport.grpc._proto_gen.cache_server.client.kv_event_service_pb2"
     )
     compiled: list[Any] = []
     compile_message_codec = proto_codec._compile_message_codec
@@ -661,23 +661,13 @@ def test_response_encoder_compiles_its_codec_once(
     assert len(compiled) == after_first
 
 
-def test_tcp_alias_preserves_caller_context() -> None:
-    """A ``tcp://`` endpoint reaches a gRPC server and leaves caller context open."""
+def test_tcp_alias_reaches_grpc_server() -> None:
+    """A ``tcp://`` endpoint reaches a gRPC server."""
 
     class Health:
         @request_handler()
         def ping(self, instance_id: int | None) -> bool:
             return instance_id is None
-
-    class CallerContext:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-        def term(self) -> None:
-            self.closed = True
 
     server = GrpcMultiprocessServer(
         "grpc://127.0.0.1:0",
@@ -685,14 +675,12 @@ def test_tcp_alias_preserves_caller_context() -> None:
         max_gpu_workers=1,
         grpc_server_workers=1,
     )
-    context = CallerContext()
     with closing(server):
         server.add_modules([Health()])
         server.start()
         url = f"tcp://127.0.0.1:{server.bound_port}"
-        with closing(RequestClientFactory.create(url, context=context)) as client:
+        with closing(RequestClientFactory.create(url)) as client:
             assert client.ping(None).result(timeout=5) is True
-        assert not context.closed
 
 
 def test_generated_grpc_services_communicate_end_to_end(

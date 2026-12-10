@@ -189,8 +189,8 @@ points:
   the whole L1 buffer once, and builds a page-granular transfer-descriptor list
   over `[base, base+size)` using `align_bytes` as the page size.
 - **Handshake over ZMQ.** Metadata is exchanged over a ZMQ `REP`/`REQ` socket
-  (not the LMCache MQ — that would be overkill and would leak transfer-channel
-  functions into the global MQ). The messages are a small `msgspec` tagged union
+  (not the LMCache request transport, which would be overkill and would leak
+  transfer-channel functions into it). The messages are a small `msgspec` tagged union
   (`InitReq`/`InitResp`, `MemRegReq`/`MemRegResp`).
 - **Passive client creation.** When a peer dials this context's server and sends
   its descriptor list, the server registers a reverse `NixlTransferChannelClient`
