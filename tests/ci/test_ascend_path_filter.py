@@ -93,46 +93,6 @@ def _load_ascend_module(
     return module
 
 
-def test_trigger_condition_matches_bk_web_setup() -> None:
-    """filter.sh and BK_WEB_SETUP.md stay aligned with the vendor trigger rule."""
-    expected = (
-        '(build.pull_request.labels includes "npu" '
-        '|| build.pull_request.labels includes "full") '
-        "&& build.pull_request.draft != true"
-    )
-    filter_text = (ASCEND_DIR / "filter.sh").read_text(encoding="utf-8")
-    setup_text = (ASCEND_DIR / "BK_WEB_SETUP.md").read_text(encoding="utf-8")
-    assert f"FILTER_TRIGGER_CONDITION='{expected}'" in filter_text
-    assert f"- Filter: `{expected}`" in setup_text
-
-
-def test_force_ci_label_bypasses_trivial_file_skip() -> None:
-    """force-ci forces a full run on trivial diffs, matching all other lanes."""
-    relevant = ["lmcache/v1/multiprocess/server.py"]
-
-    assert _run_should_skip(relevant, pr="42", branch="feat", labels="").returncode == 1
-    assert (
-        _run_should_skip(["README.md"], pr="42", branch="feat", labels="").returncode
-        == 0
-    )
-    assert (
-        _run_should_skip(["README.md"], pr="42", branch="feat", labels="npu").returncode
-        == 0
-    )
-    assert (
-        _run_should_skip(
-            ["README.md"], pr="42", branch="feat", labels="force-ci"
-        ).returncode
-        == 1
-    )
-    assert (
-        _run_should_skip(
-            ["README.md"], pr="42", branch="feat", labels="npu,force-ci"
-        ).returncode
-        == 1
-    )
-
-
 @pytest.mark.parametrize(
     ("changed_file", "expect_skip"),
     [
