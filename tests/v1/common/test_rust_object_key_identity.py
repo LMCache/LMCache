@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Test the exported Rust type directly, independently of the Python dataclass."""
+"""Run shared identity contracts and Rust-specific binding tests."""
 
 # Standard
 import pickle  # noqa: TID251
@@ -8,40 +8,56 @@ import pickle  # noqa: TID251
 # Third Party
 import pytest
 
-native = pytest.importorskip("lmcache.v1.common._rust_core")
+# First Party
+from lmcache.v1.common.identity import ObjectKeyIdentity
 
 
-def test_identity_equality_and_hash() -> None:
-    identity = native.ObjectKeyIdentity(
+@pytest.fixture(params=["python", "rust"])
+def identity_class(request: pytest.FixtureRequest) -> type[ObjectKeyIdentity]:
+    if request.param == "python":
+        return ObjectKeyIdentity
+    return pytest.importorskip("lmcache.v1.common._rust_core").ObjectKeyIdentity
+
+
+def test_identity_equality_and_hash(identity_class: type[ObjectKeyIdentity]) -> None:
+    identity = identity_class(
         b"chunk", 7, "model", 2, "salt", {"tenant": "a", "region": "west"}
     )
-    same = native.ObjectKeyIdentity(
+    same = identity_class(
         b"chunk", 7, "model", 2, "salt", {"region": "west", "tenant": "a"}
     )
     assert {identity: "found"}[same] == "found"
-    assert native.ObjectKeyIdentity(b"chunk", 7, "model").object_group_id == 0
-    assert identity != native.ObjectKeyIdentity(
+    assert identity_class(b"chunk", 7, "model").object_group_id == 0
+    assert identity != identity_class(
         b"chunk", 7, "model", 3, "salt", {"tenant": "a", "region": "west"}
     )
 
 
-def test_exported_fields_and_pickle() -> None:
+def test_identity_fields_are_preserved(identity_class: type[ObjectKeyIdentity]) -> None:
     tags = {"tenant": "a"}
-    identity = native.ObjectKeyIdentity(b"chunk", 2**80, "model\ud800", 2, "salt", tags)
+    identity = identity_class(b"chunk", 2**80, "model\ud800", 2, "salt", tags)
     tags["tenant"] = "b"
-    restored = pickle.loads(pickle.dumps(identity))
+    assert identity.chunk_hash == b"chunk"
+    assert identity.kv_rank == 2**80
+    assert identity.model_name == "model\ud800"
+    assert identity.object_group_id == 2
+    assert identity.cache_salt == "salt"
+    assert identity.tags == {"tenant": "a"}
 
+
+def test_native_pickle_round_trip() -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    identity = native.ObjectKeyIdentity(
+        b"chunk", 2**80, "model\ud800", 2, "salt", {"tenant": "a"}
+    )
+    restored = pickle.loads(pickle.dumps(identity))
     assert type(restored) is native.ObjectKeyIdentity
     assert restored == identity
-    assert restored.chunk_hash == b"chunk"
-    assert restored.kv_rank == 2**80
-    assert restored.model_name == "model\ud800"
-    assert restored.object_group_id == 2
-    assert restored.cache_salt == "salt"
-    assert restored.tags == {"tenant": "a"}
 
 
 def test_rejects_truthy_empty_tag_name() -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+
     class TruthyString(str):
         def __bool__(self) -> bool:
             return True
@@ -51,6 +67,8 @@ def test_rejects_truthy_empty_tag_name() -> None:
 
 
 def test_rejects_duplicate_encoded_tag_names() -> None:
+    native = pytest.importorskip("lmcache.v1.common._rust_core")
+
     class IdentityString(str):
         __hash__ = object.__hash__
 

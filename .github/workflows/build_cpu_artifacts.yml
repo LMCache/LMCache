@@ -23,9 +23,12 @@ on:
             - 'pyproject.toml'
             - 'MANIFEST.in'
             - 'csrc/**'
+            - 'rust/core/**'
+            - 'tests/v1/common/test_rust_object_key_identity.py'
             - 'requirements/common.txt'
             - 'requirements/build.txt'
             - 'lmcache/__init__.py'
+            - 'lmcache/v1/common/identity.py'
             - '.github/workflows/build_cpu_artifacts.yml'
             - '.github/actions/build-artifacts/action.yml'
 
@@ -49,6 +52,8 @@ jobs:
         if: inputs.macos_only != true && github.event.pull_request.draft != true
         name: Build CPU artifacts
         runs-on: ubuntu-24.04
+        env:
+            LMCACHE_BUILD_RUST_CORE: "1"
         steps:
             - name: "Harden Runner"
               uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -70,6 +75,11 @@ jobs:
                 pip_packages: build
                 requirements_file: requirements/build.txt
                 release_tag_pattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+            - name: Install the Rust core toolchain
+              run: |
+                rustup toolchain install 1.83.0 --profile minimal
+                echo RUSTUP_TOOLCHAIN=1.83.0 >> "$GITHUB_ENV"
 
             - name: Clean up release artifacts
               run: |
@@ -113,7 +123,10 @@ jobs:
               working-directory: ${{ runner.temp }}
               run: |
                 set -e
-                pip install ${{ github.workspace }}/dist/lmcache-*.whl
+                pip install pytest "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
+                python -I -c "from lmcache.v1.common._rust_core import ObjectKeyIdentity"
+                python -I -m pytest --import-mode=importlib -q \
+                  "${GITHUB_WORKSPACE}/tests/v1/common/test_rust_object_key_identity.py"
                 python -c "
                 import lmcache
                 assert lmcache.torch_device_type == 'cpu', lmcache.torch_device_type
@@ -143,6 +156,7 @@ jobs:
         runs-on: macos-15
         env:
             MACOSX_DEPLOYMENT_TARGET: "14.0"
+            LMCACHE_BUILD_RUST_CORE: "1"
         steps:
             - name: "Harden Runner"
               uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -177,6 +191,11 @@ jobs:
             - name: Pin release version from tag (setuptools-scm)
               if: startsWith(github.ref, 'refs/tags/v')
               run: echo "SETUPTOOLS_SCM_PRETEND_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+            - name: Install the Rust core toolchain
+              run: |
+                rustup toolchain install 1.83.0 --profile minimal
+                echo RUSTUP_TOOLCHAIN=1.83.0 >> "$GITHUB_ENV"
 
             - name: Clean up release artifacts
               run: rm -rf dist/
@@ -246,6 +265,8 @@ jobs:
                 assert hasattr(native, 'TransferDirection')
                 import lmcache.lmcache_redis
                 import lmcache.lmcache_fs
+                from lmcache.v1.common._rust_core import ObjectKeyIdentity
+                assert ObjectKeyIdentity(b'key', 0, 'model').model_name == 'model'
                 "
                 venv-macos-cpu/bin/lmcache server --help
 

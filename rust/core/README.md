@@ -4,6 +4,14 @@ The extension exports `lmcache.v1.common._rust_core.ObjectKeyIdentity` with the
 six identity fields used by LMCache. The existing Python dataclass and server
 keep their current implementation.
 
+The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
+extension. A regular source install uses Python and needs no Rust toolchain.
+The source distribution includes the Rust sources and lockfile. To build the
+extension from source as part of an LMCache install, set
+`LMCACHE_BUILD_RUST_CORE=1` on the regular build command with Rust 1.83 or newer
+installed. This works with `NO_GPU_EXT=1` for CPU builds. `NO_NATIVE_EXT=1`
+omits the extension.
+
 Build and test the extension from the repository root on Linux or macOS with
 the LMCache Python test dependencies installed:
 

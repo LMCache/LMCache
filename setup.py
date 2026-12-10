@@ -95,7 +95,8 @@ class _EggInfoWithNixlConnector(_egg_info):
 if __name__ == "__main__":
     policy = BuildPolicy()
     profile = policy.resolve_profile()
-    if os.environ.get("LMCACHE_CLIENT_BUILD") == "1":
+    client_build = os.environ.get("LMCACHE_CLIENT_BUILD") == "1"
+    if client_build:
         ext_modules, cmdclass = policy.collect_client_extensions(profile)
         req_file = None
     else:
@@ -123,11 +124,32 @@ if __name__ == "__main__":
                 ROOT_DIR / "requirements" / extra_req_file
             )
 
+    rust_options = {}
+    if (
+        os.environ.get("LMCACHE_BUILD_RUST_CORE") == "1"
+        and not client_build
+        and not BuildProfile.is_native_ext_disabled()
+        and not BuildProfile.is_building_sdist()
+    ):
+        # CLI and client builds use separate pyprojects without this dependency.
+        # Third Party
+        from setuptools_rust import Binding, RustExtension
+
+        rust_options["rust_extensions"] = [
+            RustExtension(
+                "lmcache.v1.common._rust_core",
+                path="rust/core/Cargo.toml",
+                binding=Binding.PyO3,
+                cargo_manifest_args=["--locked"],
+            )
+        ]
+
     setup(
         packages=find_packages(exclude=("csrc",)),
         ext_modules=ext_modules,
         cmdclass=cmdclass,
         include_package_data=True,
         install_requires=install_requires,
+        **rust_options,
         extras_require=extras_require,
     )

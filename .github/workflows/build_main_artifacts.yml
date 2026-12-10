@@ -77,7 +77,10 @@ jobs:
               # source is required for any other torch.
               env:
                 CIBW_BUILD: cp3*-manylinux_${{ matrix.cibw_arch }}
-                CIBW_TEST_COMMAND: "python {project}/.github/scripts/assert_native_ops.py"
+                LMCACHE_BUILD_RUST_CORE: "1"
+                CIBW_TEST_COMMAND: >-
+                    python {project}/.github/scripts/assert_native_ops.py &&
+                    python {project}/.github/scripts/assert_native_ops.py lmcache.v1.common._rust_core
               run: |
                 python -m cibuildwheel --output-dir dist
 
