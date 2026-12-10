@@ -25,6 +25,6 @@ the LMCache Python test dependencies installed:
     esac
     suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
     cp -f "rust/core/target/debug/$library" "lmcache/v1/distributed/_rust_core$suffix"
-    python -m pytest tests/v1/common/test_rust_object_key_identity.py
+    python -m pytest tests/v1/distributed/rust_core_contract/test_rust_object_key_identity.py
 )
 ```
