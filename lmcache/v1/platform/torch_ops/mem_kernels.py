@@ -15,6 +15,7 @@ from lmcache.v1.platform.torch_ops._kv_format import _format_spec
 from lmcache.v1.platform.torch_ops._tensor_from_ptr import (
     _copy_bytes_with_tensor,
     _get_copy_lib,
+    _runtime_entry_point,
     _tensor_from_ptr,
 )
 
@@ -271,20 +272,6 @@ def single_layer_kv_transfer(
                     )
 
 
-def _memcpy_async_symbol(lib: object) -> Any | None:
-    """Return the runtime's asynchronous device copy entry point.
-
-    CUDA and HIP spell it differently, and a runtime may expose neither. The
-    symbol is looked up once per call: ``ctypes`` caches the attribute on the
-    library object, so the cost is a dictionary lookup.
-    """
-    for name in ("cudaMemcpyAsync", "hipMemcpyAsync"):
-        symbol = getattr(lib, name, None)
-        if symbol is not None:
-            return symbol
-    return None
-
-
 def _current_stream_handle() -> int:
     """Return the raw handle of the caller's current device stream.
 
@@ -307,10 +294,10 @@ def _copy_within_pin_chunks(
 ) -> None:
     """Issue one asynchronous copy per host pin chunk.
 
-    ``cudaHostRegister`` pins the staging buffer in ``host_buffer_alignments``
-    chunks, and a device copy that crosses one of those boundaries fails with
-    ``cudaErrorInvalidValue`` (see #6617). The synchronous entry point stages
-    such a copy internally; the asynchronous one does not, so split it here.
+    The staging buffer is registered in ``host_buffer_alignments`` chunks, and
+    a device copy that crosses one of those boundaries fails with an
+    invalid-value error (see #6617). The synchronous entry point stages such a
+    copy internally; the asynchronous one does not, so split it here.
 
     The split follows the host side, which is the pinned one: the first chunk
     ends at the next boundary after ``host_buffer_offset``. Both pointers move
@@ -339,11 +326,11 @@ def _copy_within_pin_chunks(
             ctypes.c_void_p(dest + copied),
             ctypes.c_void_p(src + copied),
             ctypes.c_size_t(chunk),
-            ctypes.c_int(4),  # cudaMemcpyDefault
+            ctypes.c_int(4),  # default copy kind
             ctypes.c_void_p(stream),
         )
         if ret != 0:
-            raise RuntimeError(f"cudaMemcpyAsync failed with error code {ret}")
+            raise RuntimeError(f"Asynchronous copy failed with error code {ret}")
         copied += chunk
 
 
@@ -359,25 +346,25 @@ def lmcache_memcpy_async(
     Python fallback for lmcache_memcpy_async.
 
     - Tensor mode (non-CUDA devices like HPU): uses .to(device) + copy_()
-    - Pointer mode with a CUDA or HIP runtime: uses the runtime's asynchronous
-      copy on the caller's current stream
+    - Pointer mode with a GPU runtime: uses the runtime's asynchronous copy on
+      the caller's current stream
     - Pointer mode without such a runtime: uses CPU tensor copy
 
     Ordering: callers queue the copy on the current stream, and the compiled
-    ``cuda_ops`` path issues ``cudaMemcpyAsync`` there. A synchronous
-    ``cudaMemcpy`` would instead run on the legacy default stream, which does
-    not wait for the gather kernel queued on the cache context's non-blocking
-    stream; the copy could then read the staging buffer before that kernel
-    filled it, storing stale KV with nothing logged. This fallback therefore
-    issues the copy asynchronously on the current stream as well, which keeps
-    the ordering without ever synchronising the device. The entry point is
-    resolved by name, so ROCm's ``hipMemcpyAsync`` takes the same path.
+    path issues the asynchronous copy there. A synchronous copy would instead
+    run on the legacy default stream, which does not wait for the gather kernel
+    queued on the cache context's non-blocking stream; the copy could then read
+    the staging buffer before that kernel filled it, storing stale KV with
+    nothing logged. This fallback therefore issues the copy asynchronously on
+    the current stream as well, which keeps the ordering without ever
+    synchronising the device. The runtime layer resolves the entry point, so
+    every supported runtime takes the same path.
 
-    Chunking: the host side is registered with ``cudaHostRegister`` in
-    ``host_buffer_alignments`` chunks, and a copy that crosses one of those
-    boundaries fails with ``cudaErrorInvalidValue``. ``cudaMemcpyAsync`` does
-    not split a copy for us the way the synchronous entry point does, so the
-    copy is issued once per chunk, starting from ``host_buffer_offset``.
+    Chunking: the host side is registered in ``host_buffer_alignments``
+    chunks, and a copy that crosses one of those boundaries fails with an
+    invalid-value error. The asynchronous entry point does not split a copy for
+    us the way the synchronous one does, so the copy is issued once per chunk,
+    starting from ``host_buffer_offset``.
 
     dest:
         - If int: raw memory pointer (used for CUDA/CPU devices where we
@@ -429,7 +416,7 @@ def lmcache_memcpy_async(
         )
 
     libcudart = _get_copy_lib()
-    memcpy_async = _memcpy_async_symbol(libcudart) if libcudart is not None else None
+    memcpy_async = _runtime_entry_point(libcudart, "memcpy_async")
     if memcpy_async is None:
         # No runtime exposes the async entry point, or there is no GPU runtime
         # at all: copy through tensors, which is ordered by the tensor library's
@@ -437,11 +424,11 @@ def lmcache_memcpy_async(
         _copy_bytes_with_tensor(dest, src, nbytes)
         return
     # The copy belongs to the caller's current stream, exactly as the compiled
-    # cuda_ops path issues it. Anything queued there before this call -- the
-    # gather kernel that fills a staging buffer -- therefore completes first,
-    # and no explicit synchronization is needed. The gate is the async symbol,
-    # not `cudaMemcpy`: on ROCm the library exposes `hipMemcpy*` only, and a
-    # check for the CUDA spelling would send device pointers to the tensor path.
+    # path issues it. Anything queued there before this call -- the gather
+    # kernel that fills a staging buffer -- therefore completes first, and no
+    # explicit synchronization is needed. The gate is the asynchronous entry
+    # point, not the synchronous one: a runtime that spells only the
+    # asynchronous form must still take this path rather than the tensor copy.
     _copy_within_pin_chunks(
         memcpy_async,
         dest,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fallback completion recorder.
 
-The compiled recorder schedules a host callback on the CUDA stream, so the
+The compiled recorder schedules a host callback on the device stream, so the
 handler runs only after the work queued before it -- in particular the staging
 copy that fills an object -- has completed. Without that primitive a completion
 published here would be visible immediately, and a store could be marked written
@@ -14,7 +14,6 @@ asynchronous copy relies on.
 """
 
 # Standard
-from typing import Any
 import ctypes
 import threading
 
@@ -22,7 +21,10 @@ import threading
 import torch
 
 # First Party
-from lmcache.v1.platform.torch_ops._tensor_from_ptr import _get_copy_lib
+from lmcache.v1.platform.torch_ops._tensor_from_ptr import (
+    _get_copy_lib,
+    _runtime_entry_point,
+)
 
 _completion_lock = threading.Lock()
 _completion_buffer: list[tuple[str, bytes]] = []
@@ -32,7 +34,7 @@ def _wait_for_stream(stream_ptr: int) -> None:
     """Wait until the work queued on ``stream_ptr`` before this call finishes.
 
     Args:
-        stream_ptr: Raw CUDA/HIP stream handle, or ``0`` for the legacy default
+        stream_ptr: Raw device stream handle, or ``0`` for the legacy default
             stream when the caller did not resolve one.
 
     Raises:
@@ -43,9 +45,7 @@ def _wait_for_stream(stream_ptr: int) -> None:
     if stream_ptr:
         libcudart = _get_copy_lib()
         if libcudart is not None:
-            synchronize: Any = getattr(libcudart, "cudaStreamSynchronize", None)
-            if synchronize is None:
-                synchronize = getattr(libcudart, "hipStreamSynchronize", None)
+            synchronize = _runtime_entry_point(libcudart, "stream_synchronize")
             if synchronize is not None:
                 error = synchronize(ctypes.c_void_p(stream_ptr))
                 if error != 0:
