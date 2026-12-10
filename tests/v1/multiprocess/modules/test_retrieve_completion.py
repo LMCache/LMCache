@@ -17,6 +17,7 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import TransferDirection
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.object_group_transfer.api import (
@@ -77,7 +78,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         order.append(event.event_type)
         ended.append(event.metadata)
 
-    def resolve_obj_keys(key: Any, group_ids: Any) -> list[list[str]]:
+    def resolve_obj_keys(
+        key: Any, group_ids: Any, token_hasher: Any
+    ) -> list[list[str]]:
         if state.resolving is not None:
             state.resolving()
         return [["k0", "k1"]]
@@ -154,7 +157,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         cache_context,
         "model",
         1,
-        _CHUNK_SIZE,
+        TokenHasher(_CHUNK_SIZE),
         event_backend=cast(Any, backend),
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda iid: entry)
@@ -288,7 +291,7 @@ def test_a_reaped_entry_is_not_kept_alive_by_its_pending_retrieve(
             harness.cache_context,
             "model",
             1,
-            _CHUNK_SIZE,
+            TokenHasher(_CHUNK_SIZE),
             event_backend=harness.backend,
         )
     ]
