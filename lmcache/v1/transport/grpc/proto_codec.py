@@ -383,6 +383,8 @@ def compile_request_codec_for_types(
     Raises:
         TypeError: If the protobuf request cannot represent the payload types.
     """
+    if payload_types == (message_cls,):
+        return (lambda args, _kwargs: args[0]), (lambda message: (message,))
     proto_fields = tuple(message_cls.DESCRIPTOR.fields)
     if len(payload_types) == len(proto_fields):
         codecs = tuple(
@@ -680,6 +682,8 @@ def compile_response_decoder_for_type(
     Raises:
         TypeError: If the protobuf response cannot represent the Python type.
     """
+    if response_type is message_cls:
+        return lambda message: message
     fields = tuple(message_cls.DESCRIPTOR.fields)
     if response_type is None or response_type is type(None):
         if fields:
