@@ -135,12 +135,21 @@ if __name__ == "__main__":
         # Third Party
         from setuptools_rust import Binding, RustExtension
 
+        # Wheel test dependencies still need the builder's default Cargo.
+        rust_bin = os.environ.get("LMCACHE_RUST_CORE_BIN")
+        rust_env = None
+        if rust_bin:
+            rust_env = os.environ.copy()
+            rust_env["PATH"] = os.pathsep.join(
+                (rust_bin, rust_env.get("PATH", os.defpath))
+            )
         rust_options["rust_extensions"] = [
             RustExtension(
                 "lmcache.v1.common._rust_core",
                 path="rust/core/Cargo.toml",
                 binding=Binding.PyO3,
                 cargo_manifest_args=["--locked"],
+                env=rust_env,
             )
         ]
 
