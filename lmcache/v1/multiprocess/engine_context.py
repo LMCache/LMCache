@@ -604,7 +604,10 @@ class MPCacheServerContext:
         return self._layout_desc_registry
 
     def resolve_obj_keys(
-        self, key: IPCCacheServerKey, object_group_ids: list[int]
+        self,
+        key: IPCCacheServerKey,
+        object_group_ids: list[int],
+        token_hasher: TokenHasher,
     ) -> list[list[ObjectKey]]:
         """Resolve per-object-group object keys from an IPC cache key.
 
@@ -617,6 +620,7 @@ class MPCacheServerContext:
         Args:
             key: IPC cache key describing model/session/token range.
             object_group_ids: Object group ids to produce keys for.
+            token_hasher: Hasher registered for the key's model and world size.
 
         Returns:
             The i-th element is the list of ObjectKeys for
@@ -630,12 +634,10 @@ class MPCacheServerContext:
                 :func:`check_chunk_hash_key`).
         """
         check_chunk_hash_key(self, key)
-        chunk_size = self.layout_desc_registry.get_chunk_size(
+        shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(
             key.model_name, key.world_size
         )
-        token_hasher = self.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
-        )
+        chunk_size = token_hasher.chunk_size
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.update_from_key(key)
         if session.lookup_ipc_key is None:
@@ -649,9 +651,6 @@ class MPCacheServerContext:
         ]
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(
-            key.model_name, key.world_size
-        )
         return ipc_key_to_object_keys(
             key, chunk_hashes, object_group_ids, shard_replication_desc
         )
@@ -660,7 +659,7 @@ class MPCacheServerContext:
         self,
         key: IPCCacheServerKey,
         object_group_ids: list[int],
-        chunk_size: int,
+        token_hasher: TokenHasher,
     ) -> list[ObjectKey]:
         """Resolve the object key of the unfull chunk that ends ``key``'s range.
 
@@ -668,7 +667,7 @@ class MPCacheServerContext:
             key: IPC cache key whose ``end`` is not chunk-aligned (see
                 :meth:`IPCCacheServerKey.has_unfull_chunk`).
             object_group_ids: Object group ids to produce keys for.
-            chunk_size: Effective full chunk size of the registered context.
+            token_hasher: Hasher registered for the key's model and world size.
 
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
@@ -682,9 +681,6 @@ class MPCacheServerContext:
         """
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        token_hasher = self.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
-        )
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.set_tokens(key.token_bytes)
         unfull_hash = TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))
@@ -697,7 +693,7 @@ class MPCacheServerContext:
                 self.layout_desc_registry.find_shard_replication_desc(
                     key.model_name, key.world_size
                 ),
-                chunk_size,
+                token_hasher.chunk_size,
             )
         ]
         # Each key owns its extra_attributes copy.

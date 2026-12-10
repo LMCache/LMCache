@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "lmcache-rust-core"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.83"
+publish = false
+
+[lib]
+name = "lmcache_rust_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+num-bigint = "0.4"
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310", "num-bigint"] }
+
+[build-dependencies]
+pyo3-build-config = "0.24"

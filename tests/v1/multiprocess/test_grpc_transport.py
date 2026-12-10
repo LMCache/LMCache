@@ -455,7 +455,7 @@ def test_generated_protobuf_type_stubs_are_available() -> None:
     """Generated protobuf modules include static type information."""
     module_names = (
         "common_pb2",
-        "p2p_service_pb2",
+        "cache_server.p2p.p2p_service_pb2",
     )
     package = "lmcache.v1.transport.grpc._proto_gen"
 
@@ -610,7 +610,7 @@ def test_service_message_codec_registry_round_trips_custom_types() -> None:
         "lmcache.v1.transport.grpc._proto_gen.common_pb2"
     )
     p2p_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.p2p_service_pb2"
+        "lmcache.v1.transport.grpc._proto_gen.cache_server.p2p.p2p_service_pb2"
     )
 
     wrapper = CpuShmTensorWrapper(
@@ -637,7 +637,7 @@ def test_response_encoder_compiles_its_codec_once(
 ) -> None:
     """Encoding many responses compiles the structural codec only once."""
     kv_event_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.kv_event_service_pb2"
+        "lmcache.v1.transport.grpc._proto_gen.cache_server.client.kv_event_service_pb2"
     )
     compiled: list[Any] = []
     compile_message_codec = proto_codec._compile_message_codec

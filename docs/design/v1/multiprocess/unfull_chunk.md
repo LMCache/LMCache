@@ -116,7 +116,7 @@ Server:
 
 | Interface | Change |
 |---|---|
-| `MPCacheServerContext` | New `resolve_unfull_chunk_obj_keys(key, object_group_ids)`: the tail's object key per group, with `extra_attributes[UNFULL_CHUNK_ATTRIBUTE]` (`"_lmcache_internal.unfull_chunk"`) set to `True`: the write policy places it in the unfull-chunk L1, and the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` is unchanged (it floors `end`). |
+| `MPCacheServerContext` | `resolve_unfull_chunk_obj_keys(key, object_group_ids, token_hasher)` uses the registered hasher to resolve the tail's object key per group and tag it with the effective chunk size. Each key has `extra_attributes[UNFULL_CHUNK_ATTRIBUTE]` (`"_lmcache_internal.unfull_chunk"`) set to `True`: the write policy places it in the unfull-chunk L1, and the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` floors `end` to a full chunk boundary. |
 | `api` | New `UNFULL_CHUNK_ATTRIBUTE` and `is_unfull_chunk(key)`; it replaces `L1_ONLY_ATTRIBUTE`. `is_l1_only(key)` keeps its meaning (the object must never be stored to L2) and is true for unfull-chunk keys. |
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
