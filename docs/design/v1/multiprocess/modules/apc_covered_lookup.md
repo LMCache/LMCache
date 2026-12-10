@@ -66,7 +66,11 @@ strictly after the replacement lookup's result was consumed, so there is
 nothing left to race. Each extra range ends at its own lookup's hit boundary
 and resolves self-contained: full-attention groups release `[start, end)`,
 sliding-window groups translate from the range's `end`, never from the
-replacement lookup's hit.
+replacement lookup's hit. The range is released with the lock set of the
+lookup that took it (its locked groups, L1 owners and read plan), which the
+session keeps for the last four replaced lookups that hit, not with the
+replacement's; the free that carries the extra ranges then forgets those
+lock sets. A range of a lookup no longer kept is left to the read-lock TTL.
 
 Pinning the covered blocks instead is implemented on the `core/skip-apc-pin`
 branch. Non-pin won: no block-pool pressure, no coupling to vLLM's
