@@ -24,6 +24,17 @@ HIPIFY_DIR = os.path.join(CSRC_DIR, "cuda")
 HIPIFY_OUT_DIR = os.path.join(ROOT_DIR, "csrc_hip", "cuda")
 
 
+def _rocm_include_dirs() -> list[str]:
+    """ROCm's include directory, plus ``include/hipccl`` where ROCm has one.
+
+    torch's headers include rocThrust, which in newer ROCm needs libhipcxx;
+    ROCm ships it only under ``include/hipccl``.
+    """
+    include = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "include")
+    hipccl = os.path.join(include, "hipccl")
+    return [include, hipccl] if os.path.isdir(hipccl) else [include]
+
+
 def _hipify_wrapper(source_names: list[str]) -> list[str]:
     """Hipify ``csrc/cuda`` and return paths for the requested source files.
 
@@ -149,10 +160,7 @@ class RocmProfile(BuildProfile):
                 extra_compile_args={
                     "cxx": ["-O3"],
                 },
-                include_dirs=[
-                    CSRC_DIR,
-                    os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "include"),
-                ],
+                include_dirs=[CSRC_DIR, *_rocm_include_dirs()],
                 library_dirs=[
                     os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "lib")
                 ],
