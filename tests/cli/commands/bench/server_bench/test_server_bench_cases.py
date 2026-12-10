@@ -30,7 +30,6 @@ from lmcache.cli.commands.bench.server_bench.client import (
     TransferResult,
 )
 from lmcache.cli.commands.bench.server_bench.config import BenchConfig
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupInfo
 from lmcache.v1.transport.futures import MessagingFuture
@@ -193,7 +192,7 @@ def run_bench(
             return expected
 
         checksum_query = MagicMock(side_effect=query_checksum)
-        monkeypatch.setattr(RequestClientFactory, "create", MagicMock())
+        monkeypatch.setattr(client_module, "GrpcMultiprocessClient", MagicMock())
         monkeypatch.setattr(client_module, "_get_chunk_size", lambda _client: 2)
         monkeypatch.setattr(client_module, "KVCacheBuffers", allocate)
         monkeypatch.setattr(client_module, "_send_lookup", MagicMock(return_value=True))
