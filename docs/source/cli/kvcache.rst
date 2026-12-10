@@ -76,6 +76,10 @@ Options
    * - ``--url``
      - Yes
      - URL of the LMCache MP HTTP server (e.g. ``http://localhost:8000``).
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--format``
      - No
      - Output format: ``terminal`` (default) or ``json``.
