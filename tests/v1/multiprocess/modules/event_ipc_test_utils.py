@@ -59,6 +59,9 @@ class NoopDispatcher:
     def start(self) -> None:
         return None
 
+    def stop(self) -> None:
+        return None
+
 
 class FakeStorageManager:
     """Minimal storage surface used by the server handle-path test."""

@@ -383,6 +383,45 @@ def test_server_fails_transfers_whose_engine_is_reaped_mid_wait(
     assert [kind for kind, _ in server.callbacks] == ["finish_read_by_owner"]
 
 
+@pytest.mark.parametrize("closer", ["reap", "unregister", "close"])
+def test_closing_an_engine_mid_retrieve_fence_wait_returns_promptly(
+    monkeypatch: pytest.MonkeyPatch, closer: str
+) -> None:
+    """Closing an entry waits for its running retrieves. A retrieve polling a
+    fence that never completes gives up once its engine is gone, so reaping,
+    unregistering or closing the module returns well before the fence
+    deadline, and the retrieve fails without a stream wait."""
+    backend = _AbandonedFenceBackend()
+    server = _server_handle_path(monkeypatch, backend)
+    module, key = server.module, server.key
+    polling = threading.Event()
+    backend.on_first_query = polling.set
+    replies: list[tuple[bytes, bool]] = []
+    retriever = threading.Thread(
+        target=lambda: replies.append(
+            module.retrieve(key, 1, [[]], b"retrieve-producer").result()
+        ),
+        daemon=True,
+    )
+    retriever.start()
+    assert polling.wait(timeout=5.0)
+
+    close_engine = {
+        "reap": lambda: module.reap_stale_instances(-1.0, -1.0),
+        "unregister": lambda: module.unregister_kv_cache(instance_id=1),
+        "close": module.close,
+    }[closer]
+    closing = threading.Thread(target=close_engine, daemon=True)
+    closing.start()
+    # 5 s is far below the 150 s fence deadline; the poll notices in ~0.1 s.
+    closing.join(timeout=5.0)
+    retriever.join(timeout=5.0)
+    assert not closing.is_alive()
+    assert not retriever.is_alive()
+    assert replies == [(b"completion-handle", False)]
+    assert not any(call[0] == "wait" for call in backend.calls)
+
+
 def test_handle_path_has_no_musa_specific_imports_or_branches() -> None:
     """The scoped multiprocess modules remain backend-neutral."""
     # First Party
