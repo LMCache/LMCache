@@ -459,6 +459,85 @@ def test_store_success_reports_inner_bytes_and_releases_temps(
     assert l1_usage(l1) == baseline
 
 
+def test_store_aborts_and_reclaims_when_temp_write_ttl_expires(
+    monkeypatch: pytest.MonkeyPatch,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+) -> None:
+    """Expired temp write locks fail finish_write_and_reserve_read and abort store."""
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    short_l1 = DramL1Manager(
+        L1ManagerConfig(
+            L1MemoryManagerConfig(
+                size_in_bytes=L1_SLOTS * ALIGN, use_lazy=False, shm_name=""
+            ),
+            write_ttl_seconds=1,
+        )
+    )
+    serde.serialize_result = None
+    wrapper = SerdeL2AdapterWrapper(inner, serde, short_l1)
+    try:
+        keys, objs = commit_objects(short_l1, 2)
+        baseline = l1_usage(short_l1)
+
+        task_id = wrapper.submit_store_task(keys, objs)
+        # Wait past write_ttl_seconds while serialize is pending so the temp
+        # staging write reservations expire before write->read transition.
+        time.sleep(1.1)
+        with serde._task_lock:
+            for sid in range(1, serde._next_id + 1):
+                serde._serialize_done[sid] = True
+        serde._serialize_notifier.notify()
+
+        result = wait_for_store_result(wrapper, task_id)
+        assert not result.is_successful()
+        assert result.bytes_transferred() == 0
+        assert inner.store_calls == []
+        assert l1_usage(short_l1) == baseline
+    finally:
+        wrapper.close()
+        short_l1.close()
+
+
+def test_store_aborts_cleanly_on_partial_temp_transition_failure(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    """Partial write->read temp failure releases read-locked temps and aborts store."""
+    serde.serialize_result = None
+    keys, objs = commit_objects(l1, 2)
+    baseline = l1_usage(l1)
+
+    task_id = wrapper.submit_store_task(keys, objs)
+    # Wait until temps are allocated in L1 staging, then force-delete one temp
+    # key (simulating forced clear/reclaim while serialize is in flight).
+    deadline = time.monotonic() + WAIT_TIMEOUT_S
+    with wrapper._lock:
+        state = wrapper._store_tasks[task_id]
+        temp_keys = list(state.temp_keys)
+    while time.monotonic() < deadline and l1.get_staging_memory_usage() == 0:
+        time.sleep(0.005)
+    assert l1.delete([temp_keys[1]], force=True)[temp_keys[1]] == L1Error.SUCCESS
+
+    with serde._task_lock:
+        for sid in range(1, serde._next_id + 1):
+            serde._serialize_done[sid] = True
+    serde._serialize_notifier.notify()
+
+    result = wait_for_store_result(wrapper, task_id)
+    assert not result.is_successful()
+    assert result.bytes_transferred() == 0
+    assert inner.store_calls == []
+    assert l1_usage(l1) == baseline
+
+
 # =============================================================================
 # Load path
 # =============================================================================

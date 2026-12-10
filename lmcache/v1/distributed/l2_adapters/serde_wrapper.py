@@ -478,9 +478,31 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
 
             # Serialize succeeded — transition temps write → read so inner
             # can safely read them during the store.
-            self._l1_manager.finish_write_and_reserve_read(
+            transition_results = self._l1_manager.finish_write_and_reserve_read(
                 state.temp_keys, tag=_L1_WRITE_TAG
             )
+            transitioned_keys = [
+                temp_key
+                for temp_key in state.temp_keys
+                if (res := transition_results.get(temp_key)) is not None
+                and res[0] == L1Error.SUCCESS
+            ]
+            if len(transitioned_keys) != len(state.temp_keys):
+                logger.warning(
+                    "Serde wrapper: temp write->read transition failed for "
+                    "store task %d (%d/%d succeeded); aborting inner store",
+                    wrapped_id,
+                    len(transitioned_keys),
+                    len(state.temp_keys),
+                )
+                if transitioned_keys:
+                    self._l1_manager.finish_read(transitioned_keys)
+                transitioned_set = set(transitioned_keys)
+                failed_keys = [k for k in state.temp_keys if k not in transitioned_set]
+                if failed_keys:
+                    self._l1_manager.delete(failed_keys)
+                self._finalize_store(wrapped_id, success=False)
+                continue
             try:
                 inner_id = self._inner.submit_store_task(state.keys, state.temp_objs)
             except Exception:
