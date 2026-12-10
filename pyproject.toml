@@ -199,8 +199,14 @@ set -e
 grep -oE 'torch==[0-9][0-9.]*' /project/pyproject.toml | head -1 > /project/cibw-constraints.txt
 cat /project/cibw-constraints.txt
 if [ "${LMCACHE_BUILD_RUST_CORE:-0}" = 1 ]; then
-  curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/lmcache-rustup.sh &&
-    sh /tmp/lmcache-rustup.sh -y --profile minimal --default-toolchain 1.83.0 --no-modify-path
+  if command -v rustup >/dev/null 2>&1; then
+    rustup toolchain install 1.83.0 --profile minimal
+    rustup default 1.83.0
+  else
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/lmcache-rustup.sh &&
+      sh /tmp/lmcache-rustup.sh -y --profile minimal --default-toolchain 1.83.0 --no-modify-path
+  fi
+  cargo --version
 fi
 """
 
