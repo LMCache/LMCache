@@ -18,7 +18,9 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -26,7 +28,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -40,6 +42,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
+from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 
 # ------------------------------------------------------------------ #
 #  all_null_chunk_masks (store-side skip)                              #
@@ -713,6 +716,65 @@ def test_store_aborts_staged_objects_on_l1_oom(
         _, ok, mask = module.store_with_chunk_mask(key, 1, block_ids, b"producer")
         assert ok
         assert mask == [False] * (2 if unfull else 1)
+    finally:
+        storage.close()
+
+
+def test_store_aborts_successful_reservation_in_split_l1_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OOM on one L1 also aborts siblings staged by that reservation call."""
+    module, _, _, _ = _make_checkpoint_module(monkeypatch)
+    full_keys = [ObjectKey(bytes([i]), "m", 0) for i in range(4)]
+    monkeypatch.setattr(
+        module.context,
+        "resolve_obj_keys",
+        MagicMock(return_value=[full_keys[:2], full_keys[2:]]),
+    )
+    layout = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
+    monkeypatch.setattr(mod, "get_layout_desc", lambda *a, **kw: layout)
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    primary = L1ManagerConfig(
+        L1MemoryManagerConfig(size_in_bytes=16384, use_lazy=False, shm_name="")
+    )
+    secondary = L1ManagerConfig(
+        L1MemoryManagerConfig(size_in_bytes=4096, use_lazy=False, shm_name=""),
+        tag="secondary",
+    )
+    storage = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=primary,
+            l1_manager_configs=[primary, secondary],
+            eviction_config=EvictionConfig("noop"),
+            write_policy=ROUND_ROBIN_WRITE_POLICY,
+        )
+    )
+    try:
+        monkeypatch.setattr(module.context, "storage_manager", storage)
+        initial_keys = [ObjectKey(bytes([i]), "m", 0) for i in range(4, 6)]
+        initial = storage.reserve_write(initial_keys, layout)
+        assert list(initial) == initial_keys
+        storage.finish_write(initial_keys, l1_owners_of(initial))
+
+        key = IPCCacheServerKey(
+            model_name="m",
+            world_size=2,
+            worker_id=1,
+            token_bytes=pack_token_ids(range(4)),
+            start=0,
+            end=4,
+            request_id="req",
+        )
+        blocks = [[0, 1, 2, 3]] * 3
+        _, ok, mask = module.store_with_chunk_mask(key, 1, blocks, b"producer")
+        assert not ok and mask == [False, False]
+        _, kind, owners = callback.call_args.args
+        assert kind == "abort_write"
+        assert owners == {full_keys[0]: initial[initial_keys[0]].get_l1_manager()}
+        storage.abort_write(list(owners), owners)
+        assert all(l1.get_staging_memory_usage() == 0 for l1 in storage.l1_managers())
+        assert storage.delete_l1_keys(initial_keys) == (2, 0)
     finally:
         storage.close()
 

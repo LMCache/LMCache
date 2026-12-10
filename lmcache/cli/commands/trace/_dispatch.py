@@ -264,8 +264,8 @@ def build_default_dispatcher() -> CallDispatcher:
     Covers every qualname the storage-level recorder emits:
 
     * ``StorageManager.reserve_write``
-    * ``StorageManager.reserve_write_with_status`` (older traces)
-    * ``StorageManager._trace_reserve_write_with_status``
+    * ``StorageManager.reserve_write_with_status``
+    * ``StorageManager._trace_reserve_write_with_status`` (older traces)
     * ``StorageManager.finish_write``
     * ``StorageManager.abort_write``
     * ``StorageManager.submit_prefetch_task``

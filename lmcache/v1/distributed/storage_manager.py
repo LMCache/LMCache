@@ -335,20 +335,18 @@ class StorageManager:
         reserved, failures = self._reserve_write_results(
             keys, layout_desc, is_temporary
         )
-        self._trace_reserve_write_with_status(
-            keys, layout_desc, is_temporary, list(reserved)
-        )
+        if is_tracing_enabled():
+            publish_call_event(
+                "lmcache.v1.distributed.storage_manager."
+                "StorageManager.reserve_write_with_status",
+                {
+                    "keys": keys,
+                    "layout_desc": layout_desc,
+                    "is_temporary": is_temporary,
+                    "reserved_keys": list(reserved),
+                },
+            )
         return reserved, failures
-
-    @enable_tracing()
-    def _trace_reserve_write_with_status(
-        self,
-        keys: list[ObjectKey],
-        layout_desc: MemoryLayoutDesc,
-        is_temporary: bool,
-        reserved_keys: list[ObjectKey],
-    ) -> None:
-        """Record the reservation request and the keys it successfully staged."""
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
