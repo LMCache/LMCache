@@ -80,6 +80,8 @@ def _groups_kv_dtype_tag(groups: Sequence[SGLangKVComponentGroup]) -> str:
     if all(tags):
         return "|".join(tags)
 
+    # TODO(@chunxiaozheng): Align indexer and PLE dtype tags with vLLM once MP
+    # object keys distinguish incompatible registered layouts.
     group_codes: list[list[str]] = [
         [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
         for group in groups
