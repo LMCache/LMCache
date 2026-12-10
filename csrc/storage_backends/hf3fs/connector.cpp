@@ -243,10 +243,14 @@ void Hf3fsConnector::open_file(WorkerHf3fsConn& conn,
                                const std::string& file_path, bool for_write) {
   std::string opened_path = file_path;
   if (for_write) {
+    // The final basename can already use all NAME_MAX bytes.
+    const auto parent = std::filesystem::path(file_path).parent_path();
     std::random_device random;
     do {
       // O_EXCL prevents collisions across workers, processes, and hosts.
-      opened_path = file_path + "." + std::to_string(random());
+      const auto name =
+          ".tmp." + std::to_string(random()) + "." + std::to_string(random());
+      opened_path = (parent / name).string();
       conn.fd = ::open(opened_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
     } while (conn.fd < 0 && errno == EEXIST);
   } else {
@@ -751,6 +755,10 @@ void Hf3fsConnector::buffer_scan_worker_(
       }
 
       const std::string filename = entry.path().filename().string();
+      // A long-name fallback ("l-<sha256>.data") has no key to recover, so it
+      // is skipped here. The file is still reachable: exists stats the path
+      // built from the key and delete removes it by key, so a skipped name is
+      // neither hidden from lookups nor unreclaimable.
       std::string recovered = filename_to_key(filename);
       if (!recovered.empty()) {
         local_set.insert(std::move(recovered));

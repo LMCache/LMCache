@@ -34,7 +34,6 @@ import uuid
 import httpx
 import torch
 import uvicorn
-import zmq
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -50,7 +49,10 @@ from lmcache.v1.mp_coordinator.cache_events import EVENTS_TRACE_BATCH
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.events_replay import EventsTrace
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 CHUNK_SIZE = 4
@@ -258,7 +260,9 @@ def keys_of(
         One key per whole chunk, in order.
     """
     hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-    keys, _ = resolve_object_keys(hasher, model_name, 1, list(token_ids), cache_salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(hasher, list(token_ids)), model_name, 1, cache_salt
+    )
     return keys
 
 
@@ -545,11 +549,7 @@ class KVClient:
             )
             for i in range(self._LAYERS)
         }
-        self._zmq = zmq.Context()
-        self._zmq.setsockopt(zmq.LINGER, 0)
-        self._client: RequestClient = RequestClientFactory.create(
-            rpc_url, context=self._zmq
-        )
+        self._client: RequestClient = RequestClientFactory.create(rpc_url)
         self._transfer: TransferContext = create_transfer_context(
             self._kv_caches,
             mode="lmcache_driven",
@@ -620,7 +620,6 @@ class KVClient:
             unregistered.result(timeout=_RPC_TIMEOUT_S)
         self._transfer.close()
         self._client.close()
-        self._zmq.term()
 
 
 @contextmanager

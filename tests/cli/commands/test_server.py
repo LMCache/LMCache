@@ -29,9 +29,9 @@ _FailingImport = Callable[[str, ImportError], AbstractContextManager[None]]
 def _cannot_import_binding() -> ImportError:
     return ImportError(
         "cannot import name 'p2p_service_pb2' from "
-        "'lmcache.v1.transport.grpc._proto_gen'",
-        name="lmcache.v1.transport.grpc._proto_gen",
-        path="lmcache/v1/transport/grpc/_proto_gen/__init__.py",
+        "'lmcache.v1.transport.grpc._proto_gen.cache_server.p2p'",
+        name="lmcache.v1.transport.grpc._proto_gen.cache_server.p2p",
+        path="lmcache/v1/transport/grpc/_proto_gen/cache_server/p2p/__init__.py",
     )
 
 
@@ -172,6 +172,36 @@ class TestServerCommandArguments:
         assert args.http_host == "127.0.0.1"
         assert args.http_port == 9000
 
+    def test_http_logging_args_registered(self, parser):
+        args = parser.parse_args(
+            [
+                "server",
+                "--http-log-level",
+                "warning",
+                "--no-http-access-log",
+                "--l1-size-gb",
+                "4",
+                "--eviction-policy",
+                "LRU",
+            ]
+        )
+        assert args.http_log_level == "warning"
+        assert args.http_access_log is False
+
+    def test_http_log_level_rejects_unknown_level(self, parser):
+        with pytest.raises(SystemExit):
+            parser.parse_args(
+                [
+                    "server",
+                    "--http-log-level",
+                    "loud",
+                    "--l1-size-gb",
+                    "4",
+                    "--eviction-policy",
+                    "LRU",
+                ]
+            )
+
     @pytest.mark.parametrize("option", ["--api-key-file", "--http-api-key-file"])
     def test_api_key_files_are_repeatable(self, parser, option):
         args = parser.parse_args(
@@ -221,6 +251,8 @@ class TestServerCommandArguments:
         assert args.port == 5555
         assert args.http_host == "127.0.0.1"
         assert args.http_port == 8080
+        assert args.http_log_level == "info"
+        assert args.http_access_log is True
 
     @pytest.mark.usefixtures("source_checkout")
     def test_ungenerated_bindings_are_reported_at_registration(
@@ -369,8 +401,8 @@ class TestServerCommandExecute:
         """``lmcache server`` through the real entry point names the generator.
 
         The child shares the fixture's simulated source location. Generated
-        files are hidden by pointing both ``_proto_gen`` packages at an empty
-        directory before the CLI runs.
+        files are hidden by pointing the ``_proto_gen`` packages that hold them
+        at an empty directory before the CLI runs.
         """
         empty = tmp_path / "no_bindings"
         empty.mkdir()
@@ -378,8 +410,12 @@ class TestServerCommandExecute:
             "from lmcache.cli.commands import base\n"
             f"base.__file__ = {base.__file__!r}\n"
             "import lmcache.v1.transport.grpc._proto_gen as transport\n"
+            "from lmcache.v1.transport.grpc._proto_gen.cache_server "
+            "import client, p2p\n"
             "import lmcache.v1.memory_orchestrator._proto_gen as orchestrator\n"
             f"transport.__path__ = [{str(empty)!r}]\n"
+            f"p2p.__path__ = [{str(empty)!r}]\n"
+            f"client.__path__ = [{str(empty)!r}]\n"
             f"orchestrator.__path__ = [{str(empty)!r}]\n"
             "from lmcache.cli.main import main\n"
             "main(['server'])\n"

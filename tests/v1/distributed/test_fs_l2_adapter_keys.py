@@ -13,14 +13,14 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
-from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
-    _filename_to_object_key,
-    _object_key_to_filename,
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    try_decode_fs_filename,
 )
 
 
 class TestFilenameRoundtrip:
-    """``_object_key_to_filename`` and ``_filename_to_object_key`` are
+    """``encode_fs_filename`` and ``try_decode_fs_filename`` are
     exact inverses for both the 4-field (unsalted) and 5-field (salted)
     shapes."""
 
@@ -41,17 +41,17 @@ class TestFilenameRoundtrip:
             object_group_id=object_group_id,
             cache_salt=cache_salt,
         )
-        fn = _object_key_to_filename(key)
+        fn = encode_fs_filename(key)
         assert fn.endswith(".data")
         # Salted filenames gain a trailing "@<salt>" before ".data".
         if cache_salt:
             assert fn.endswith("@" + cache_salt + ".data")
-        parsed = _filename_to_object_key(fn)
+        parsed = try_decode_fs_filename(fn)
         assert parsed == key
 
     def test_object_group_id_distinguishes_filenames(self):
         """Keys differing only in object_group_id must not collide."""
-        fn0 = _object_key_to_filename(
+        fn0 = encode_fs_filename(
             ObjectKey(
                 chunk_hash=b"\xde\xad\xbe\xef",
                 model_name="llama",
@@ -59,7 +59,7 @@ class TestFilenameRoundtrip:
                 object_group_id=0,
             )
         )
-        fn1 = _object_key_to_filename(
+        fn1 = encode_fs_filename(
             ObjectKey(
                 chunk_hash=b"\xde\xad\xbe\xef",
                 model_name="llama",
@@ -72,7 +72,7 @@ class TestFilenameRoundtrip:
     def test_unsalted_format(self):
         """Unsalted keys use the 4-field shape."""
         fn = "llama@0x0000002a@0@deadbeef.data"
-        parsed = _filename_to_object_key(fn)
+        parsed = try_decode_fs_filename(fn)
         assert parsed == ObjectKey(
             chunk_hash=b"\xde\xad\xbe\xef",
             model_name="llama",
@@ -84,7 +84,7 @@ class TestFilenameRoundtrip:
     def test_salted_format(self):
         """Salted keys append ``@<cache_salt>`` before the extension."""
         fn = "llama@0x0000002a@2@deadbeef@alice.data"
-        parsed = _filename_to_object_key(fn)
+        parsed = try_decode_fs_filename(fn)
         assert parsed == ObjectKey(
             chunk_hash=b"\xde\xad\xbe\xef",
             model_name="llama",
@@ -94,17 +94,17 @@ class TestFilenameRoundtrip:
         )
 
     def test_non_data_file_returns_none(self):
-        assert _filename_to_object_key("not-a-data-file.txt") is None
+        assert try_decode_fs_filename("not-a-data-file.txt") is None
 
     def test_too_few_fields_returns_none(self):
-        assert _filename_to_object_key("just-one-field.data") is None
+        assert try_decode_fs_filename("just-one-field.data") is None
 
     def test_old_three_field_format_returns_none(self):
         """The pre-object_group_id 3-field shape is no longer accepted."""
-        assert _filename_to_object_key("llama@0x0000002a@deadbeef.data") is None
+        assert try_decode_fs_filename("llama@0x0000002a@deadbeef.data") is None
 
     def test_too_many_fields_returns_none(self):
-        assert _filename_to_object_key("a@b@c@d@e@f.data") is None
+        assert try_decode_fs_filename("a@b@c@d@e@f.data") is None
 
     def test_salt_with_forbidden_char_returns_none(self):
         # A filename that parses into 5 fields but whose trailing "salt"
@@ -112,7 +112,7 @@ class TestFilenameRoundtrip:
         # is impossible in filenames, so use the length cap instead).
         too_long_salt = "x" * 129
         fn = f"llama@0x0000002a@0@deadbeef@{too_long_salt}.data"
-        assert _filename_to_object_key(fn) is None
+        assert try_decode_fs_filename(fn) is None
 
 
 class TestIpcKeyToObjectKeys:
@@ -352,3 +352,30 @@ class TestIPCCacheServerKeyCacheSalt:
         decoded = msgspec.msgpack.decode(wire, type=IPCCacheServerKey)
         assert decoded == k
         assert decoded.cache_salt == "alice"
+
+
+def _long_key() -> ObjectKey:
+    """A key whose legacy name exceeds NAME_MAX: 47-char path, real hash, salt."""
+    return ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+
+
+def test_a_name_that_cannot_fit_falls_back_to_a_digest():
+    """A 47-character path with a real hash, salt and tags has no byte left."""
+    key = _long_key()
+    name = encode_fs_filename(key)
+
+    assert len(name.encode()) <= 255
+    assert name.startswith("l-") and name.endswith(".data")
+    assert len(name) == len("l-") + 64 + len(".data")
+    assert encode_fs_filename(key) == name
+
+
+def test_a_digest_name_is_not_decodable():
+    """The fallback trades reversibility for storable keys; the key is the name."""
+    assert try_decode_fs_filename(encode_fs_filename(_long_key())) is None

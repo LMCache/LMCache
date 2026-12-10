@@ -6,7 +6,7 @@ see ``test_quota_api.py``.
 """
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -32,7 +32,8 @@ from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
 from lmcache.v1.mp_coordinator.controllers.prefetch_manager import PrefetchManager
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     MAX_KEYS_PER_REQUEST,
-    resolve_object_keys,
+    hash_token_ids,
+    resolve_chunk_object_keys,
 )
 
 
@@ -166,9 +167,9 @@ def test_prefetch_by_keys_rejects_keys_no_single_setup_holds(second_key: str):
         ctx = client.app.state.ctx
         first = _resolve(ctx)[0]
         if second_key == "other-world-size":
-            second = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")[0][
-                0
-            ]
+            second = resolve_chunk_object_keys(
+                hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+            )[0][0]
         else:
             second = replace(first, identity=replace(first.identity, kv_rank=0))
 
@@ -215,11 +216,10 @@ def _resolve(
     ctx, salt: str = "alice", tags: dict[str, str] | None = None
 ) -> list[ObjectKey]:
     """Resolve the pin body's keys the same way the handler will."""
-    keys, _ = resolve_object_keys(
-        ctx.token_hasher,
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, [1, 2, 3, 4, 5, 6, 7, 8]),
         "m",
         1,
-        [1, 2, 3, 4, 5, 6, 7, 8],
         salt,
         tags=tags,
     )
@@ -484,10 +484,13 @@ def test_list_pins_pages_and_validates_bounds():
 # -- Delete dispatch (coordinator resolves; key-addressed L1 + L2 to the node) --
 
 
-def _delete_client() -> TestClient:
+def _delete_client(extra_config: Mapping[str, object] | None = None) -> TestClient:
     """A coordinator with a small chunk_size so short token sequences resolve."""
     config = MPCoordinatorConfig(
-        health_check_interval=0.0, eviction_check_interval=0.0, chunk_size=4
+        health_check_interval=0.0,
+        eviction_check_interval=0.0,
+        chunk_size=4,
+        extra_config=extra_config or {},
     )
     return TestClient(create_app(config))
 
@@ -515,11 +518,10 @@ def _resolve_delete(
     ctx, salt: str = "alice", tags: dict[str, str] | None = None
 ) -> list[ObjectKey]:
     """Resolve the delete body's keys the same way the handler will."""
-    keys, _ = resolve_object_keys(
-        ctx.token_hasher,
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, [1, 2, 3, 4, 5, 6, 7, 8]),
         "m",
         1,
-        [1, 2, 3, 4, 5, 6, 7, 8],
         salt,
         tags=tags,
     )
@@ -621,12 +623,11 @@ def test_delete_all_tier_single_call_both_tiers():
 def test_delete_dispatch_preserves_matching_tags():
     deletes: list = []
     tags = {"adapter": "A"}
-    with _delete_client() as client:
-        client.post(
-            "/instances",
-            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
-        )
-        client.app.state.outbound_client = _mock_delete_server(deletes)
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["adapter"]}
+    ) as client:
+        ctx = client.app.state.ctx
+        _store(ctx, _resolve_delete(ctx, tags={"adapter": "B"}))
 
         response = client.post(
             "/cache/delete", json=_delete_body("mp-1", tier="l2", tags=tags)
@@ -790,7 +791,9 @@ OTHER = [11, 12, 13, 14, 15, 16, 17, 18]
 
 def _keys_in_groups(ctx, tokens=TOKENS, salt="alice", groups=GROUPS):
     """The keys a fleet with separate object groups stores for ``tokens``."""
-    keys, _ = resolve_object_keys(ctx.token_hasher, "m", 1, tokens, salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(ctx.token_hasher, tokens), "m", 1, salt
+    )
     return [replace(key, object_group_id=g) for g in groups for key in keys]
 
 
@@ -881,14 +884,72 @@ def test_a_model_without_separate_groups_pins_exactly_as_before():
 
 
 @contextmanager
-def _registered_delete_client(deletes: list) -> Iterator[TestClient]:
-    with _delete_client() as client:
+def _registered_delete_client(
+    deletes: list, extra_config: Mapping[str, object] | None = None
+) -> Iterator[TestClient]:
+    with _delete_client(extra_config) as client:
         client.post(
             "/instances",
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         client.app.state.outbound_client = _mock_delete_server(deletes)
         yield client
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [(None, {"base", "variant"}), ([], {"base"}), (["encoding"], {"base", "encoded"})],
+)
+def test_token_delete_optional_tag_overrides(
+    override: list[str] | None, expected: set[str]
+) -> None:
+    deletes: list[dict[str, object]] = []
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
+        ctx = client.app.state.ctx
+        tags = {"revision": "r1"}
+        variants = {
+            "base": _resolve_delete(ctx, tags=tags)[0],
+            "variant": _resolve_delete(ctx, tags={**tags, "variant": "a"})[0],
+            "encoded": _resolve_delete(ctx, tags={**tags, "encoding": "packed"})[0],
+        }
+        other_salt = _resolve_delete(ctx, salt="bob", tags={**tags, "variant": "a"})[0]
+        _store(ctx, [*variants.values(), other_salt])
+        body = _delete_body("mp-1", tier="l2", tags=tags)
+        body["token_ids"] = TOKENS[:4]
+        if override is not None:
+            body["optional_tags"] = override
+
+        response = client.post("/cache/delete", json=body)
+
+    assert response.status_code == 200, response.text
+    [call] = deletes
+    assert call["keys"] == [_wire_key(variants[name]) for name in sorted(expected)]
+
+
+@pytest.mark.parametrize("keys_form", [False, True])
+def test_delete_rejects_invalid_optional_tags(keys_form: bool) -> None:
+    deletes: list[dict[str, object]] = []
+    with _registered_delete_client(deletes) as client:
+        if keys_form:
+            key = _resolve_delete(client.app.state.ctx)[0]
+            body = {
+                "instance_id": "mp-1",
+                "keys": [_wire_key(key)],
+                "optional_tags": [],
+            }
+        else:
+            body = {**_delete_body("mp-1"), "optional_tags": [""]}
+        response = client.post("/cache/delete", json=body)
+    assert response.status_code == 422
+    assert "optional_tags" in response.text
+    assert not deletes
+
+
+def test_invalid_token_delete_default() -> None:
+    with pytest.raises(ValueError, match="token_delete_optional_tags"):
+        _delete_client({"token_delete_optional_tags": "variant"})
 
 
 def test_a_delete_reaches_every_object_group():
@@ -912,10 +973,15 @@ def test_a_delete_by_key_removes_only_that_chunk_in_every_group():
     passes the chunk's key in several groups (as the directory lists it),
     and leaves the prefix chunk alone."""
     deletes: list = []
-    with _registered_delete_client(deletes) as client:
+    with _registered_delete_client(
+        deletes, {"token_delete_optional_tags": ["variant"]}
+    ) as client:
         ctx = client.app.state.ctx
-        _store(ctx, _keys_in_groups(ctx))
         second_chunk = _resolve(ctx)[1]
+        tagged = ObjectKey(
+            identity=replace(second_chunk.identity, tags={"variant": "a"})
+        )
+        _store(ctx, [*_keys_in_groups(ctx), tagged])
         keys_in_two_groups = [replace(second_chunk, object_group_id=g) for g in (0, 1)]
 
         resp = client.post(
@@ -933,6 +999,7 @@ def test_a_delete_by_key_removes_only_that_chunk_in_every_group():
             second_chunk.chunk_hash.hex()
         }
         assert sorted(k["object_group_id"] for k in call["keys"]) == list(GROUPS)
+        assert all(not key["tags"] for key in call["keys"])
 
 
 def test_a_delete_by_key_reaches_every_rank_of_the_chunk():
@@ -942,7 +1009,9 @@ def test_a_delete_by_key_reaches_every_rank_of_the_chunk():
     deletes: list = []
     with _registered_delete_client(deletes) as client:
         ctx = client.app.state.ctx
-        tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
         tp1 = _resolve(ctx)
         _store(ctx, tp2 + tp1)
         second_chunk_rank0 = tp2[2]
@@ -970,7 +1039,9 @@ def test_a_pin_by_key_holds_back_every_rank_from_a_delete_by_key():
     deletes: list = []
     with _registered_delete_client(deletes) as client:
         ctx = client.app.state.ctx
-        tp2, _ = resolve_object_keys(ctx.token_hasher, "m", 2, TOKENS, "alice")
+        tp2, _ = resolve_chunk_object_keys(
+            hash_token_ids(ctx.token_hasher, TOKENS), "m", 2, "alice"
+        )
         _store(ctx, tp2)
         rank0, rank1 = _wire_key(tp2[2]), _wire_key(tp2[3])
         delete_body = {"instance_id": "mp-1", "keys": [rank0]}

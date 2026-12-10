@@ -26,7 +26,7 @@ from lmcache.v1.common.utils import (
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.cache_context import DeviceStagingCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 
 if TYPE_CHECKING:
@@ -251,7 +251,7 @@ class _TempMUSABuffer:
         )
 
 
-class MUSACacheContext(BaseCacheContext):
+class MUSACacheContext(DeviceStagingCacheContext):
     """Cache context for MUSA-backed KV tensors in MP handle mode."""
 
     device_type = "musa"
@@ -387,68 +387,6 @@ class MUSACacheContext(BaseCacheContext):
             self.kv_layer_groups_manager_.kernel_groups[0].dtype,
         )
 
-    def register_staging_buffer(self, registration: BufferRegistration) -> None:
-        """Register the full staging buffer on the context's transfer stream.
-
-        Args:
-            registration: External registration, retained after success until
-                ``close``. Call once after construction and before transfers.
-
-        Raises:
-            RuntimeError: If registration fails; the adapter must roll back.
-        """
-        with torch_dev.stream(self.stream_):
-            registration.register(self._temp_buffer.buffer)
-        self._buffer_registration = registration
-
-    def close(self) -> None:
-        """Synchronize transfers and release receiver-side IPC owners.
-
-        Also releases any staging registration on the context's MUSA stream
-        before releasing IPC wrappers.
-
-        Returns:
-            None.
-
-        Raises:
-            RuntimeError: If the MUSA stream cannot be synchronized.
-        """
-        stream = getattr(self, "stream_", None)
-        temp_buffer = getattr(self, "_temp_buffer", None)
-        wrappers = getattr(self, "_ipc_wrappers", ())
-        if not wrappers and self._buffer_registration is None:
-            return
-        try:
-            synchronize = getattr(stream, "synchronize", None)
-            if callable(synchronize):
-                synchronize()
-
-            # Deregister only after a complete registration succeeded. A
-            # failed constructor may have created the staging buffer without
-            # owning a registration for it.
-            if (
-                self._buffer_registration is not None
-                and temp_buffer is not None
-                and stream is not None
-            ):
-                with torch_dev.stream(stream):
-                    self._buffer_registration.deregister(temp_buffer.buffer)
-                self._buffer_registration = None
-
-            kv_tensors = getattr(self, "kv_caches_", None)
-            if isinstance(kv_tensors, list):
-                kv_tensors.clear()
-        finally:
-            # IPC owners are independent of GDS registration and must be
-            # released even when synchronization or deregistration fails.
-            try:
-                for wrapper in wrappers:
-                    close = getattr(wrapper, "close", None)
-                    if callable(close):
-                        close()
-            finally:
-                self._ipc_wrappers = ()
-
     @property
     def stream(self) -> Any:
         """Return the MUSA stream used for transfer work."""
@@ -552,3 +490,7 @@ class MUSACacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)

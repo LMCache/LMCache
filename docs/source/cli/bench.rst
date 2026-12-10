@@ -169,6 +169,12 @@ General Options
      - No
      - LMCache HTTP server URL. When provided, ``--tokens-per-gb-kvcache``
        is auto-detected from the server.
+   * - ``--api-key-file PATH``
+     - No
+     - API key for an LMCache server that requires one, sent to
+       ``--lmcache-url`` only, never to the engine. Defaults to
+       ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--model NAME``
      - No
      - Model name. Auto-detected from the engine if omitted.
@@ -1115,13 +1121,18 @@ Options
      - Description
    * - ``--rpc-url URL``
      - ``grpc://localhost:5555``
-     - Request endpoint of the MP cache server. A ``tcp://`` URL selects the
-       deprecated ZMQ transport.
+     - Request endpoint of the MP cache server.
    * - ``--url URL``
      - ``http://localhost:8080``
      - HTTP endpoint for checksum verification in ``lmcache_driven`` mode.
        Pass an empty string to disable HTTP checks; ``engine_driven`` mode
        skips them. Local round-trip verification still runs in both modes.
+   * - ``--api-key-file PATH``
+     - *(unset)*
+     - API key sent with the store/retrieve RPCs to ``--rpc-url`` and the
+       checksum queries to ``--url``. Defaults to
+       ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--mode {gpu,cpu}``
      - ``gpu``
      - Run mode. ``gpu`` allocates real CUDA tensors and uses CUDA IPC
@@ -1156,6 +1167,12 @@ Options
    * - ``--block-size N``
      - ``16``
      - Fallback tokens per block; overridden by the shape spec.
+   * - ``--null-block-id N``
+     - ``0``
+     - Match the server's ``--null-block-id`` to avoid dropping one-block
+       chunks. An ID in ``[0, NB)`` reserves one block per group, leaving
+       ``NB - 1`` usable. An ID outside the pool (e.g. ``-1``) reserves
+       nothing, so all ``NB`` blocks are usable.
    * - ``--start N``
      - ``0``
      - First sequence number to run.
@@ -1201,10 +1218,13 @@ samples free IDs to exercise non-contiguous block mappings. Blocks become
 reusable after request release. Allocation fails immediately if any group
 lacks capacity, without reserving blocks in other groups.
 
-Capacity and block size come from ``NB`` and ``BS`` in
+Pool size and tokens per block come from ``NB`` and ``BS`` in
 ``--kvcache-shape-spec``, overriding ``--num-blocks`` and ``--block-size``.
-For example, 512 tokens in complete chunks with a block size of 16 require
-32 blocks per group.
+With the defaults (``NB=1024``, ``BS=16``), ``--num-tokens 16384``
+needs all ``NB`` blocks (``NB * BS`` tokens) and now fails with
+``only 1023 free`` because block 0 is reserved. Increase ``NB`` in the
+shape spec (or the fallback ``--num-blocks``) by one, or pass
+``--null-block-id -1`` only if the server also uses ``-1``.
 
 If transfer completion is uncertain, the client rejects further operations
 and retains its blocks until teardown.
@@ -2306,6 +2326,11 @@ same workload flags (``--model`` through ``--seed``).
        Prometheus ``/metrics`` URL, read during the candidate pass; needs
        ``--candidate-url``. Without it, blend engagement is not checked and
        cannot make the verdict ``INVALID``.
+   * - ``--api-key-file``
+     - *(unset)*
+     - API key sent to ``--capture-blend-metrics`` only, never to an arm.
+       Defaults to ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--reference-repeats``
      - 2
      - Reference passes; needs ``--reference-url``. Two or more report the
@@ -2698,8 +2723,9 @@ hashes (the trailing partial chunk is never cached):
   registered with the real ``BlendTokenRangeMatcher``; each lookup probes
   it and the matches are reconciled like the blend lookup: matches inside
   the prefix are dropped, then a non-overlapping subset of the rest is
-  kept. Evicted chunks are removed from the matcher. Only matched tokens
-  are reported; CacheBlend's recompute is not modelled.
+  kept. Evicted chunks are removed from the matcher. Only chunks currently
+  resident in the simulated LRU can match. Only matched tokens are reported;
+  CacheBlend's recompute is not modelled.
 
 Capacity is a token budget, since the trace carries no KV shape. Only whole
 chunks fit. A budget smaller than one chunk yields zero prefix and non-prefix

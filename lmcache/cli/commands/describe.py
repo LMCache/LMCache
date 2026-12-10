@@ -7,6 +7,7 @@ Usage::
 """
 
 # Standard
+from collections.abc import Mapping
 from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Iterable
 import argparse
@@ -23,15 +24,17 @@ from lmcache.cli.commands.base import BaseCommand
 from lmcache.cli.http import (
     DEFAULT_URLS,
     CLIHTTPError,
+    add_api_key_file_arg,
 )
 from lmcache.cli.http import fetch_json as _fetch_json
 from lmcache.cli.http import (
+    lmcache_auth_headers,
     normalize_url,
 )
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.common.metrics import Metrics
+    from lmcache.v1.common.metrics import Metrics, Section
 
 # -------------------------------------------------------------------
 # Shared helpers
@@ -42,7 +45,28 @@ class DescribeError(Exception):
     """Raised when the describe command cannot fetch or parse status data."""
 
 
+# ``/metrics`` is optional for every target, so it gets a short timeout, while
+# the required ``/status`` and ``/v1/models`` fetches keep their 10 s. It is a
+# socket timeout: it bounds inactivity, so an endpoint that hangs delays the
+# report by about this many seconds, but it does not cap the total time of a
+# response that keeps arriving slowly.
+METRICS_TIMEOUT = 2
+
+# vLLM engine metrics (``vllm/v1/metrics/loggers.py``), named by Prometheus
+# family. Without a KV connector the external counters stay at 0.
 _RUNNING_REQUESTS = "vllm:num_requests_running"
+PREFIX_CACHE_QUERIES = "vllm:prefix_cache_queries"
+PREFIX_CACHE_HITS = "vllm:prefix_cache_hits"
+EXTERNAL_CACHE_QUERIES = "vllm:external_prefix_cache_queries"
+EXTERNAL_CACHE_HITS = "vllm:external_prefix_cache_hits"
+
+ENGINE_METRIC_NAMES: tuple[str, ...] = (
+    _RUNNING_REQUESTS,
+    PREFIX_CACHE_QUERIES,
+    PREFIX_CACHE_HITS,
+    EXTERNAL_CACHE_QUERIES,
+    EXTERNAL_CACHE_HITS,
+)
 
 
 # Lookup counters exported by the MP server's metrics subscriber
@@ -64,14 +88,21 @@ HIT_COUNTER_NAMES: tuple[str, ...] = (
 )
 
 
-def fetch_json(url: str, timeout: int = 10) -> dict:
+def fetch_json(
+    url: str, timeout: int = 10, headers: Mapping[str, str] | None = None
+) -> dict:
     """GET *url* and return the parsed JSON body.
+
+    Args:
+        url: The URL to fetch.
+        timeout: Request timeout in seconds.
+        headers: Extra request headers, such as an API key.
 
     Raises:
         DescribeError: On network/HTTP errors.
     """
     try:
-        return _fetch_json(url, timeout=timeout)
+        return _fetch_json(url, timeout=timeout, headers=headers)
     except CLIHTTPError as exc:
         raise DescribeError(str(exc)) from exc
 
@@ -100,30 +131,11 @@ def fetch_health(url: str, timeout: int = 10) -> bool:
         return False
 
 
-def fetch_running_requests(url: str, timeout: int = 10) -> int | None:
-    """Return the number of in-flight requests from a vLLM ``/metrics`` page.
-
-    Parses the Prometheus ``vllm:num_requests_running`` gauge, summing the
-    value across all reported series (e.g. one per model). This is best
-    effort: the metric is informational, so any failure to fetch or parse
-    degrades to ``None`` (rendered as ``N/A``) rather than raising.
-
-    Args:
-        url: Full ``/metrics`` URL to GET.
-        timeout: Socket timeout in seconds.
-
-    Returns:
-        The total running-request count, or ``None`` if the endpoint is
-        unreachable or the metric is absent (e.g. metrics disabled or an
-        unsupported engine version).
-    """
-    totals = fetch_metric_totals(url, [_RUNNING_REQUESTS], timeout=timeout)
-    running = totals.get(_RUNNING_REQUESTS)
-    return int(running) if running is not None else None
-
-
 def fetch_metric_totals(
-    url: str, names: Iterable[str], timeout: int = 10
+    url: str,
+    names: Iterable[str],
+    timeout: int = METRICS_TIMEOUT,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, float]:
     """Sum Prometheus metric families from a ``/metrics`` page.
 
@@ -136,7 +148,9 @@ def fetch_metric_totals(
     Args:
         url: Full ``/metrics`` URL to GET.
         names: Metric family names to read.
-        timeout: Socket timeout in seconds.
+        timeout: Socket timeout in seconds. It bounds inactivity (connecting
+            and each read), not the total time of the fetch.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         A mapping from each requested family found on the page to its sum.
@@ -147,7 +161,7 @@ def fetch_metric_totals(
     wanted = set(names)
     try:
         with urllib.request.urlopen(
-            urllib.request.Request(url), timeout=timeout
+            urllib.request.Request(url, headers=dict(headers or {})), timeout=timeout
         ) as resp:
             text = resp.read().decode()
     except (urllib.error.URLError, OSError, IncompleteRead, UnicodeDecodeError):
@@ -514,7 +528,8 @@ class EngineDescriber:
 
     Reads model identity and context window from the engine's
     ``/v1/models`` response and combines them with a ``/health`` liveness
-    result to render a concise status view.
+    result and the engine's ``/metrics`` totals to render a concise status
+    view.
     """
 
     def __init__(
@@ -522,18 +537,30 @@ class EngineDescriber:
         metrics: "Metrics",
         models_data: dict,
         is_healthy: bool,
-        running_requests: int | None,
+        metric_totals: dict[str, float],
         base_url: str,
     ) -> None:
+        """Bind the inputs for one ``describe engine`` report.
+
+        Args:
+            metrics: The output collector to populate.
+            models_data: The engine's ``/v1/models`` response.
+            is_healthy: Whether ``/health`` answered HTTP 200.
+            metric_totals: Metric sums from the engine's ``/metrics``, as
+                returned by :func:`fetch_metric_totals` for
+                :data:`ENGINE_METRIC_NAMES`; missing names render as ``N/A``.
+            base_url: The normalized engine URL.
+        """
         self.metrics = metrics
         self.models_data = models_data
         self.is_healthy = is_healthy
-        self.running_requests = running_requests
+        self.metric_totals = metric_totals
         self.base_url = base_url
 
     def describe(self) -> None:
         """Run all section builders and emit."""
         self.add_overview()
+        self.add_cache_hits()
         self.metrics.emit()
 
     def add_overview(self) -> None:
@@ -546,7 +573,44 @@ class EngineDescriber:
             model.get("max_model_len") if model else None,
         )
         self.metrics.add("status", "Status", fmt_health(self.is_healthy))
-        self.metrics.add("running_requests", "Running requests", self.running_requests)
+        self.metrics.add(
+            "running_requests", "Running requests", self._count(_RUNNING_REQUESTS)
+        )
+
+    def add_cache_hits(self) -> None:
+        """Prefix and external cache hit counts and rates since engine start.
+
+        Adds the ``cache_hits`` section from :attr:`metric_totals`. Token
+        counts missing from ``/metrics`` are ``None`` (``N/A``); a rate is
+        ``None`` when either operand is missing or its denominator is 0, as
+        the external rate is without a KV connector.
+        """
+        sec = self.metrics.add_section("cache_hits", "Cache hits (since engine start)")
+        self._add_hit_rows(
+            sec, "prefix_cache", "Prefix cache", PREFIX_CACHE_QUERIES, PREFIX_CACHE_HITS
+        )
+        self._add_hit_rows(
+            sec,
+            "external_cache",
+            "External cache",
+            EXTERNAL_CACHE_QUERIES,
+            EXTERNAL_CACHE_HITS,
+        )
+
+    def _add_hit_rows(
+        self, sec: "Section", key: str, label: str, queries_name: str, hits_name: str
+    ) -> None:
+        """Add the query, hit and hit-rate rows for one cache to *sec*."""
+        queries = self._count(queries_name)
+        hits = self._count(hits_name)
+        sec.add(f"{key}_query_tokens", f"{label} queries (tokens)", queries)
+        sec.add(f"{key}_hit_tokens", f"{label} hits (tokens)", hits)
+        sec.add(f"{key}_hit_rate", f"{label} hit rate (%)", fmt_hit_rate(hits, queries))
+
+    def _count(self, name: str) -> int | None:
+        """Return the summed metric *name* as an integer, or ``None``."""
+        value = self.metric_totals.get(name)
+        return int(value) if value is not None else None
 
     def _first_model(self) -> dict | None:
         """Return the first model entry from a ``/v1/models`` response."""
@@ -582,10 +646,16 @@ class DescribeCommand(BaseCommand):
                 "http://localhost:8000 for engine)."
             ),
         )
+        add_api_key_file_arg(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
         if getattr(args, "url", None) is None:
             args.url = DEFAULT_URLS[args.target]
+        if args.target == "engine" and getattr(args, "api_key_file", None):
+            # The key authenticates to LMCache; sending it to the engine
+            # would hand an LMCache credential to another service.
+            print("--api-key-file applies only to describe kvcache", file=sys.stderr)
+            sys.exit(2)
         if args.target == "kvcache":
             self._describe_kvcache(args)
         elif args.target == "engine":
@@ -593,13 +663,16 @@ class DescribeCommand(BaseCommand):
 
     def _describe_kvcache(self, args: argparse.Namespace) -> None:
         base_url = normalize_url(args.url)
+        headers = lmcache_auth_headers(args)
         try:
-            data = fetch_json(f"{base_url}/status")
+            data = fetch_json(f"{base_url}/status", headers=headers)
         except DescribeError as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(1)
 
-        hit_totals = fetch_metric_totals(f"{base_url}/metrics", HIT_COUNTER_NAMES)
+        hit_totals = fetch_metric_totals(
+            f"{base_url}/metrics", HIT_COUNTER_NAMES, headers=headers
+        )
         metrics = self.create_metrics("LMCache KV Cache Service", args, width=50)
         KVCacheDescriber(metrics, data, base_url, hit_totals).describe()
 
@@ -612,8 +685,6 @@ class DescribeCommand(BaseCommand):
             sys.exit(1)
 
         is_healthy = fetch_health(f"{base_url}/health")
-        running_requests = fetch_running_requests(f"{base_url}/metrics")
+        metric_totals = fetch_metric_totals(f"{base_url}/metrics", ENGINE_METRIC_NAMES)
         metrics = self.create_metrics("Inference Engine", args, width=50)
-        EngineDescriber(
-            metrics, models, is_healthy, running_requests, base_url
-        ).describe()
+        EngineDescriber(metrics, models, is_healthy, metric_totals, base_url).describe()
