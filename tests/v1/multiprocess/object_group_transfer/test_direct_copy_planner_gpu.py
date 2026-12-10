@@ -30,21 +30,21 @@ pytest.importorskip("lmcache.cuda_ops", reason="Requires lmcache.cuda_ops")
 from lmcache.v1.common.kv_format.types import LayoutHints  # noqa: E402
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
-    build_dma_contexts,
     direct_transfer_supported,
     downsample_and_stage_block_ids,
     engines,
     transfer_kv_per_object_group,
 )
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (  # noqa: E402
-    GpuDmaEngine,
-)
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (  # noqa: E402
-    NvmeDmaEngine,
-)
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
 )
+from lmcache.v1.platform.devices.cuda.gds_dma import (  # noqa: E402
+    NvmeDmaEngine,
+)
+from lmcache.v1.platform.dma.host_dma import (  # noqa: E402
+    GpuDmaEngine,
+)
+from lmcache.v1.server_common.dma_contexts import build_dma_contexts  # noqa: E402
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
     LazyMemoryAllocator,
 )

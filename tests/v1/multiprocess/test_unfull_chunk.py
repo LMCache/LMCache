@@ -44,6 +44,7 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2AdapterConfig,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.transfer_channel.impl.nic_dma import NicDmaContext
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import object_group_transfer
 from lmcache.v1.multiprocess.engine_context import (
@@ -59,13 +60,13 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     transfer_unfull_chunk,
     trim_unfull_chunk_block_ids,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
-from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaContext
-from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaContext
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaContext
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
+from lmcache.v1.platform.base.base_dma import DMAContext
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.devices.cuda.gds_dma import NvmeDmaContext
+from lmcache.v1.platform.dma import direct_copy, host_dma
+from lmcache.v1.platform.dma.host_dma import GpuDmaContext
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
@@ -605,12 +606,10 @@ def _use_direct_copy_double(
     layouts always qualify for the direct copy.
     """
     monkeypatch.setattr(object_group_transfer.unfull_chunk, "device_ops", double)
-    monkeypatch.setattr(object_group_transfer.direct_copy, "device_ops", double)
+    monkeypatch.setattr(direct_copy, "device_ops", double)
+    monkeypatch.setattr(host_dma, "batch_memcpy_available", available)
     monkeypatch.setattr(
-        object_group_transfer.gpu_dma, "batch_memcpy_available", available
-    )
-    monkeypatch.setattr(
-        object_group_transfer.gpu_dma,
+        host_dma,
         "direct_transfer_supported",
         lambda cache_context, object_group_id, memory_objs, block_ids_host: bool(
             block_ids_host

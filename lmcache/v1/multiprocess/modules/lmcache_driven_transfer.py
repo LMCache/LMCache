@@ -46,7 +46,6 @@ from lmcache.v1.multiprocess.native_completion import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     DeferredBlockIds,
-    build_dma_contexts,
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
@@ -55,10 +54,8 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     transfer_unfull_chunk,
     trim_unfull_chunk_block_ids,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    UnconfirmedDMAError,
-)
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.platform.base.base_dma import UnconfirmedDMAError
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -71,6 +68,7 @@ from lmcache.v1.platform.fd_channel import (
     fd_channel_path,
     is_fd_channel_supported,
 )
+from lmcache.v1.server_common.dma_contexts import build_dma_contexts
 from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 

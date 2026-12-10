@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
     from lmcache.v1.common.memory_management import MemoryObj
     from lmcache.v1.common.ops_types import PageBufferShapeDesc
+    from lmcache.v1.platform.base.base_dma import DMAContext, TransferEngine
     from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 
@@ -245,6 +246,14 @@ class BaseCacheContext(ABC):
         the context closes.
         """
         return self.stream
+
+    def create_device_dma_contexts(self) -> Mapping[TransferEngine, DMAContext]:
+        """Create this device's DMA paths for the platform to attach.
+
+        The platform supplies shared host and peer defaults if omitted. An override
+        that fails partway through construction owns cleanup of what it built.
+        """
+        return {}
 
     def attach_dma_contexts(self, contexts: Mapping[Hashable, AttachedDMA]) -> None:
         """Hold the DMA contexts until the context closes.

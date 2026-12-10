@@ -12,13 +12,10 @@ from typing import Any, Sequence
 from lmcache import device_ops
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.api import UnfullChunkBulkyTransfer
-from lmcache.v1.multiprocess.object_group_transfer.planning import resolve_chunk_range
+from lmcache.v1.common.memory_management import LAZY_PIN_CHUNK_SIZE, MemoryObj
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
-    LazyMemoryAllocator,
-)
+from lmcache.v1.platform.base.dma_types import UnfullChunkBulkyTransfer
+from lmcache.v1.platform.dma.planning import resolve_chunk_range
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -255,7 +252,7 @@ def run_direct_transfer(
     device_ops.execute_direct_copy_transfer(
         direction,
         cache_context.device,
-        LazyMemoryAllocator.PIN_CHUNK_SIZE,
+        LAZY_PIN_CHUNK_SIZE,
         group_specs,
         objects,
     )
@@ -344,7 +341,7 @@ def run_unfull_chunk_direct_transfer(
     device_ops.execute_direct_copy_transfer(
         transfer.direction,
         cache_context.device,
-        LazyMemoryAllocator.PIN_CHUNK_SIZE,
+        LAZY_PIN_CHUNK_SIZE,
         group_specs,
         [
             device_ops.DirectCopyObject(

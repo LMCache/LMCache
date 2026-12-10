@@ -23,18 +23,16 @@ from lmcache.v1.gpu_connector.gds_context import GdsIOError
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObjMetadata
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
-    nvme_dma,
     transfer_kv_per_object_group,
-)
-from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     get_dma_context,
 )
+from lmcache.v1.platform.base.base_dma import UnconfirmedDMAError
 from lmcache.v1.platform.base.dma_resources import SlotStaging
+from lmcache.v1.platform.base.dma_types import StepTransfer
+from lmcache.v1.platform.devices.cuda import gds_dma
 from tests.v1.gpu_connector.gds_fakes import FakeBackend, Streams, use_fake_streams
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
@@ -132,7 +130,7 @@ class Setup:
             -(-tokens // CHUNK)
         )
         gds = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-        return attach_dma_contexts(context, lambda owner: gds)
+        return attach_dma_contexts(context, lambda owner: gds, include_gds=True)
 
 
 @pytest.fixture
@@ -141,7 +139,7 @@ def setup(monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]:
     streams = LoggedStreams(log)
     streams.current = None
     use_fake_streams(monkeypatch, streams)
-    monkeypatch.setattr(nvme_dma, "torch_dev", FakeDevice(streams))
+    monkeypatch.setattr(gds_dma, "torch_dev", FakeDevice(streams))
     backend = FakeBackend()
     result = Setup(backend, streams, log)
 
@@ -149,7 +147,7 @@ def setup(monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]:
         result.ordered.append(kwargs["chunk_range"])
 
     monkeypatch.setattr(dispatch, "run_staged_loop", ordered)
-    monkeypatch.setattr(nvme_dma, "run_staged_loop", _make_steps(result))
+    monkeypatch.setattr(gds_dma, "run_staged_loop", _make_steps(result))
     monkeypatch.setattr(gds_context, "create_backend", lambda name: backend)
     yield result
     gds_context.close_l1_gds_context(OWNER)

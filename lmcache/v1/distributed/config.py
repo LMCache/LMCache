@@ -24,6 +24,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
     parse_args_to_l2_adapters_config,
 )
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.platform.gds_types import GdsL1Config as GdsL1Config
 
 logger = init_logger(__name__)
 
@@ -339,53 +340,6 @@ class L1MemoryManagerConfig:
                 "supported on the current backend. Disabling l1-use-lazy."
             )
             self.use_lazy = False
-
-
-@dataclass
-class GdsL1Config:
-    """Configuration for the GDS L1 tier.
-
-    When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
-    slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
-    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile,
-    hipFile, phx, and NDS use a filesystem slab; uGDS uses a raw device.
-    Phoenix uses a filesystem slab on any VFS-mounted storage: local NVMe
-    for the DMA fast path, NFS / NVMe-oF mounts with degraded (non-DMA)
-    performance. NDS requires the slab directory on a local block device.
-    Carries the slab location, capacity, backend, and DMA mode.
-    """
-
-    file_location: str
-    """Directory for a cuFile/hipFile/phx/nds slab, or an ``ugds_drv``
-    character-device path for uGDS."""
-
-    size_in_bytes: int
-    """Slab capacity in bytes (from ``--l1-size-gb``). For uGDS, this reserves
-    the corresponding leading range of the dedicated raw character device and
-    must not exceed its reported namespace capacity."""
-
-    use_direct_io: bool = True
-    """Use ``O_DIRECT`` for cuFile/hipFile/phx/nds. Ignored by uGDS."""
-
-    backend: str = "auto"
-    """GPU storage backend. ``auto`` selects cuFile on CUDA, hipFile on
-    ROCm, muFile on MUSA, and NDS on Ascend when no earlier backend is the
-    default. ``ugds`` can be used on CUDA or ROCm with a matching
-    ``libugds.so`` and treats ``file_location`` as a character-device path;
-    ``phx`` uses the Phoenix phxfs DMA path with a filesystem slab and a
-    matching ``libphoenix.so``; ``nds`` uses openEuler ``libnds.so``."""
-
-    align_bytes: int = 4096
-    """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
-
-    io_concurrency: int = 0
-    """Aligned transfers a cache context overlaps, 0 to 4; 0 keeps them in
-    order. Needs cuFile and use_direct_io."""
-
-    def __post_init__(self) -> None:
-        """Raise ValueError unless io_concurrency is an integer from 0 to 4."""
-        if type(self.io_concurrency) is not int or not 0 <= self.io_concurrency <= 4:
-            raise ValueError("GDS io_concurrency must be an integer from 0 to 4")
 
 
 @dataclass(frozen=True)

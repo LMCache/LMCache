@@ -12,24 +12,16 @@ import torch
 from lmcache import device_ops
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.gpu_connector.gpu_ops import build_staging_copies
-from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import (
-    get_event_bus,
-    is_observability_enabled,
-)
-from lmcache.v1.multiprocess.object_group_transfer.api import (
+from lmcache.v1.common.memory_management import LAZY_PIN_CHUNK_SIZE, MemoryObj
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.dma_types import (
     StagingBuffer,
     StepTransfer,
 )
-from lmcache.v1.multiprocess.object_group_transfer.planning import (
+from lmcache.v1.platform.dma.host_copy import build_staging_copies
+from lmcache.v1.platform.dma.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
-)
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
-    LazyMemoryAllocator,
 )
 import lmcache.lmcache_native as lmcache_native
 
@@ -55,6 +47,7 @@ def run_object_group_transfer_plan(
     direction: "lmcache_native.TransferDirection",
     *,
     transfer_key: str,
+    phase_timing_enabled: Callable[[], bool] | None = None,
     chunk_range: tuple[int, int] | None = None,
 ) -> None:
     """Plan and execute one object group's transfer in a single native call.
@@ -78,6 +71,7 @@ def run_object_group_transfer_plan(
         batch_size: Number of memory objects per batched copy.
         skip_first_n_tokens: Tokens to skip writing at the start of the range.
         direction: H2D (retrieve) or D2H (store).
+        phase_timing_enabled: Whether a caller is consuming native phase samples.
         transfer_key: Identity of this store/retrieve operation, echoed back
             on every phase-timing sample (a request issues several transfers,
             so the request id cannot identify one).
@@ -222,8 +216,9 @@ def run_object_group_transfer_plan(
     # them, so fall back to the untimed legacy signature.
     timing_kwargs = (
         {
-            "phase_timing_enabled": is_observability_enabled()
-            and get_event_bus().has_subscribers(EventType.MP_TRANSFER_PHASE_SAMPLES),
+            "phase_timing_enabled": (
+                phase_timing_enabled is not None and phase_timing_enabled()
+            ),
             # Echoed back verbatim on each sample; the transfer's identity.
             "session_id": transfer_key,
         }
@@ -233,7 +228,7 @@ def run_object_group_transfer_plan(
     device_ops.execute_object_group_transfer(
         direction,
         cache_context.device,
-        LazyMemoryAllocator.PIN_CHUNK_SIZE,
+        LAZY_PIN_CHUNK_SIZE,
         kernel_group_specs,
         batch_steps,
         **timing_kwargs,

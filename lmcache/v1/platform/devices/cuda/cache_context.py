@@ -8,7 +8,7 @@ This module provides GPU-side KV cache management functionality, including:
 """
 
 # Standard
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 import array
 
@@ -38,8 +38,10 @@ from lmcache.v1.common.utils import (
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
+from lmcache.v1.platform.base.base_dma import DMAContext, TransferEngine
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.devices.cuda.gds_dma import NvmeDmaContext, NvmeDmaEngine
 
 logger = init_logger(__name__)
 
@@ -531,6 +533,10 @@ class GPUCacheContext(BaseCacheContext):
         with torch_dev.stream(self.cuda_stream_):
             registration.register(self._temp_buffer.buffer)
         self._buffer_registration = registration
+
+    def create_device_dma_contexts(self) -> Mapping[TransferEngine, DMAContext]:
+        """Provide the GDS staging path for the CUDA cache context."""
+        return {TransferEngine.NVME_DMA: NvmeDmaContext(NvmeDmaEngine(), self)}
 
     def close(self) -> None:
         """Drain the context stream, release any staging registration and

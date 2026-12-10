@@ -16,7 +16,7 @@ from typing import Callable, Mapping, Protocol, Sequence
 import torch
 
 # First Party
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.common.memory_management import MemoryObj
 import lmcache.lmcache_native as lmcache_native
 
 

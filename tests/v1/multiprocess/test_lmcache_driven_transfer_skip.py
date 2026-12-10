@@ -30,9 +30,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     DeferredBlockIds,
     downsample_and_stage_block_ids,
 )
-from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
-    UnconfirmedDMAError,
-)
+from lmcache.v1.platform.base.base_dma import UnconfirmedDMAError
 
 # ------------------------------------------------------------------ #
 #  all_null_chunk_masks (store-side skip)                              #

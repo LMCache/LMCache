@@ -11,6 +11,7 @@ import torch
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.memory_management import LAZY_PIN_CHUNK_SIZE
 from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.memory_management import (
     AddressManager,
@@ -86,9 +87,13 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
     - Once everything is registered, the background thread stops
     """
 
-    PIN_CHUNK_SIZE = 1 << 26  # 64 MB pin chunk
+    PIN_CHUNK_SIZE = LAZY_PIN_CHUNK_SIZE
     COMMIT_SIZE = 1 << 30  # Do a commit every 1 GB
     LOG_INTERVAL = 10 << 30  # Log expansion progress every 10 GB
+
+    def dma_pin_chunk_size(self) -> int:
+        """Return the chunk size used for lazy host memory registration."""
+        return self.PIN_CHUNK_SIZE
 
     def __init__(
         self,

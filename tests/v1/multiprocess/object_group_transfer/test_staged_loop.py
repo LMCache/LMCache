@@ -14,13 +14,13 @@ import torch
 
 # First Party
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer import staged_copy
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     run_step,
 )
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
-from lmcache.v1.multiprocess.object_group_transfer.planning import (
+from lmcache.v1.platform.devices.cuda.gds_dma import NvmeDmaEngine
+from lmcache.v1.platform.dma import staged_copy
+from lmcache.v1.platform.dma.planning import (
     resolve_chunk_range,
 )
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
@@ -65,7 +65,7 @@ def harness(monkeypatch):
         "stage",
         lambda self, *args: fake_stage(TransferEngine.NVME_DMA, *args),
     )
-    attach_dma_contexts(cc)
+    attach_dma_contexts(cc, include_gds=True)
     return cc, log
 
 
