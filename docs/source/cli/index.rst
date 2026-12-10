@@ -57,9 +57,6 @@ Available Commands
      - Launch the LMCache MP coordinator (HTTP instance registry).
    * - :doc:`describe`
      - Show detailed status of a running LMCache service.
-   * - :doc:`fsck`
-     - Check an FS L2 cache directory for integrity problems (read-only).
-       Requires the full install.
    * - :doc:`ping`
      - Liveness check for LMCache or vLLM servers.
    * - :doc:`query`
@@ -146,7 +143,6 @@ See :doc:`/developer_guide/cli` for details.
    server
    coordinator
    describe
-   fsck
    ping
    query
    bench

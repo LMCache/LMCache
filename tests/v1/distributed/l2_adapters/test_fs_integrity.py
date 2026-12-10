@@ -8,7 +8,7 @@ import pytest
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.fs_integrity import (
-    DUPLICATE_KEY,
+    NON_CANONICAL_NAME,
     STAGING_LEFTOVER,
     UNDECODABLE_NAME,
     ZERO_BYTE_FILE,
@@ -52,13 +52,37 @@ def test_foreign_file_is_undecodable(tmp_path):
     assert report.findings[0].path == "README.txt"
 
 
-def test_digest_name_is_undecodable(tmp_path):
+def test_digest_name_is_a_healthy_long_key(tmp_path):
     _write(tmp_path, "l-" + "a" * 64 + ".data")
 
     report = scan_fs_directory(tmp_path)
 
-    assert [item.kind for item in report.findings] == [UNDECODABLE_NAME]
-    assert "digest name" in report.findings[0].detail
+    assert report.clean
+    assert report.files_scanned == 1
+
+
+def test_non_canonical_name_is_reported(tmp_path):
+    key = _key(0xAB)
+    canonical = encode_fs_filename(key)
+    non_canonical = canonical.replace(
+        key.chunk_hash.hex(), key.chunk_hash.hex().upper()
+    )
+    assert non_canonical != canonical
+    _write(tmp_path, non_canonical)
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [NON_CANONICAL_NAME]
+
+
+def test_subdirectories_are_not_objects(tmp_path):
+    _write(tmp_path / "nested", encode_fs_filename(_key()))
+    _write(tmp_path / "nested", "README.txt")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert report.clean
+    assert report.files_scanned == 0
 
 
 def test_zero_byte_object_is_reported(tmp_path):
@@ -89,15 +113,17 @@ def test_files_under_the_configured_tmp_dir_are_leftovers(tmp_path):
     assert with_tmp_dir.findings[0].path == f"staging/{name}"
 
 
-def test_duplicate_key_reports_the_second_name(tmp_path):
-    encoded = encode_fs_filename(_key())
+def test_non_canonical_duplicate_does_not_point_at_the_live_file(tmp_path):
+    encoded = encode_fs_filename(_key(0xAB))
     legacy = encoded[: -len(".data")] + "@.data"
     _write(tmp_path, encoded)
     _write(tmp_path, legacy)
 
     report = scan_fs_directory(tmp_path)
 
-    assert [item.kind for item in report.findings] == [DUPLICATE_KEY]
+    # Only the non-canonical name is a problem; the canonical file is not
+    # reported as the duplicate of a foreign entry.
+    assert [item.kind for item in report.findings] == [NON_CANONICAL_NAME]
     assert report.findings[0].path == legacy
 
 

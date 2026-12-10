@@ -12,11 +12,12 @@ structural problems an operator can act on without mutating anything.
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import (
-    FS_LONG_NAME_PREFIX,
+    encode_fs_filename,
     try_decode_fs_filename,
 )
 
@@ -37,6 +38,13 @@ STAGING_LEFTOVER = "staging_leftover"
 
 DUPLICATE_KEY = "duplicate_key"
 """One object key reachable through more than one file name."""
+
+NON_CANONICAL_NAME = "non_canonical_name"
+"""A decodable name that is not the canonical encoding of its key."""
+
+#: A long name replaced by its digest: ``l-<sha256>.data``. It carries no key
+#: but is a healthy object, so a directory of long keys can be clean.
+_DIGEST_FS_NAME_RE = re.compile(r"l-[0-9a-f]{64}\.data")
 
 
 @dataclass(frozen=True)
@@ -105,16 +113,29 @@ def _inspect(
             STAGING_LEFTOVER, relative, "staging file with a .tmp suffix"
         ), None
 
+    if _DIGEST_FS_NAME_RE.fullmatch(path.name):
+        # A long key stored under its digest: healthy, the key is just not in
+        # the name. #7047 adds the sidecar that makes it recoverable.
+        return None, None
+
     key = try_decode_fs_filename(path.name) if path.name.endswith(DATA_SUFFIX) else None
     if key is None:
-        detail = (
-            "digest name; the key is not recoverable without a sidecar"
-            if path.name.startswith(FS_LONG_NAME_PREFIX)
-            else "name does not decode to an object key"
-        )
-        return Finding(UNDECODABLE_NAME, relative, detail), None
+        return Finding(
+            UNDECODABLE_NAME, relative, "name does not decode to an object key"
+        ), None
+    if encode_fs_filename(key) != path.name:
+        return Finding(
+            NON_CANONICAL_NAME,
+            relative,
+            "name is not the canonical encoding of its key",
+        ), None
 
-    if path.stat().st_size == 0:
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        # Evicted between the directory walk and the stat.
+        return None, None
+    if size == 0:
         return Finding(ZERO_BYTE_FILE, relative, "file is empty"), None
     return None, key
 
@@ -141,6 +162,7 @@ def scan_fs_directory(
     Raises:
         NotADirectoryError: If ``root`` is not a directory.
         ValueError: If ``tmp_dir`` is absolute or escapes ``root``.
+        OSError: If the directory cannot be read while scanning.
     """
     root_path = Path(root)
     if not root_path.is_dir():
@@ -152,7 +174,12 @@ def scan_fs_directory(
             raise ValueError("tmp_dir must be a relative path without '..'")
         tmp_root = root_path / relative_tmp
 
-    files = sorted(path for path in root_path.rglob("*") if path.is_file())
+    # Only direct children are committed objects: the FS layout is flat. Files
+    # under the configured staging directory are leftovers, and other
+    # subdirectories are not part of the cache.
+    files = sorted(path for path in root_path.iterdir() if path.is_file())
+    if tmp_root is not None and tmp_root.is_dir():
+        files.extend(sorted(path for path in tmp_root.rglob("*") if path.is_file()))
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             inspected = list(
