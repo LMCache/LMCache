@@ -51,6 +51,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2ReconfigureError,
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
+from lmcache.v1.distributed.l2_health_monitor import L2HealthMonitor
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.distributed.serde import create_serde_processor
 from lmcache.v1.distributed.storage_controllers import (
@@ -101,6 +102,35 @@ _L1_WRITE_TAG = "storage_manager"
 L1WriteCompletion = list[tuple[int, list[ObjectKey]]]
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
+
+
+def _with_backend_health(status: dict, backend: dict) -> dict:
+    """Merge the health monitor's view of an adapter's backend into the
+    adapter's own status.
+
+    ``is_healthy`` becomes true only when both hold: the adapter's own
+    ``is_healthy`` (its threads, say) and the backend being ``healthy`` for the
+    monitor. The monitor's ``state`` and failure details are added as they are.
+
+    Args:
+        status: The adapter's ``report_status()``.
+        backend: The adapter's entry in ``L2HealthMonitor.report_status()``.
+
+    Returns:
+        A new status dict; ``status`` is not modified.
+    """
+    merged = dict(status)
+    merged["is_healthy"] = status["is_healthy"] and backend["state"] == "healthy"
+    for field in (
+        "state",
+        "reason",
+        "consecutive_failures",
+        "seconds_since_last_ok",
+        "data_plane_ok",
+        "dropped_failure_reports",
+    ):
+        merged[field] = backend[field]
+    return merged
 
 
 def _validate_write_targets(
@@ -188,12 +218,17 @@ class StorageManager:
             )
             cleanup.callback(PeriodicEventNotifier.shutdown)
 
+            # Probes the adapters that support it and tells the controllers
+            # which ones to route around while their backend is down.
+            self._health_monitor = L2HealthMonitor(config.l2_health_config)
+
             for ac in config.l2_adapter_config.adapters:
                 self._check_l2_device_ranges_unowned(ac)
                 adapter_id, adapter, descriptor = self._build_l2_adapter(ac)
                 cleanup.callback(adapter.close)
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
+                self._health_monitor.register(adapter_id, adapter, descriptor.type_name)
 
             # Per-cache_salt quota registry. Shared across the L2 eviction
             # controller (reads quotas each cycle) and the HTTP quota
@@ -248,6 +283,7 @@ class StorageManager:
                     descriptors,
                     create_store_policy(config.store_policy, self._l1_managers),
                     eviction_config=manager.config.eviction or config.eviction_config,
+                    adapter_available=self._health_monitor.is_available,
                 )
                 self._store_controllers[manager.l1_manager_id] = controller
                 controller.start()
@@ -263,9 +299,18 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                adapter_available=self._health_monitor.is_available,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
+
+            # Started after the controllers so the first state change finds
+            # them ready. Its cleanup runs before the adapters are closed. It
+            # starts no more probes or reconnects and joins the ones in flight
+            # (within their budgets); one that overran may still be running
+            # when the adapters close, which the adapter contract allows.
+            self._health_monitor.start()
+            cleanup.callback(self._health_monitor.stop)
 
             # L2 usage gauge — one observation per adapter, tagged by
             # ``l2_name``.  Parallel to the L1 ``l1_memory_usage_bytes`` gauge.
@@ -277,6 +322,16 @@ class StorageManager:
                     "``l2_name`` (one observation per adapter)."
                 ),
                 self.get_l2_usages,
+            )
+            register_gauge(
+                "lmcache.l2",
+                "lmcache_mp.l2_adapter_available",
+                (
+                    "1 while an L2 adapter's backend is usable, 0 while the "
+                    "health monitor has marked it unavailable; one observation "
+                    "per adapter that supports health probes."
+                ),
+                self._health_monitor.get_availability_observations,
             )
             cleanup.pop_all()
 
@@ -1221,6 +1276,7 @@ class StorageManager:
             with self._adapters_lock:
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
+            self._health_monitor.register(adapter_id, adapter, descriptor.type_name)
             owner = manager.l1_manager_id
             self._store_controllers[owner].add_adapter(adapter_id, adapter, descriptor)
             self._prefetch_controller.add_adapter(adapter_id, adapter, descriptor)
@@ -1295,6 +1351,9 @@ class StorageManager:
                     self._closing_adapters.add(adapter_id)
                 self._publish_capacity_changed()
 
+            # No more probes or reconnects start; the ones in flight are joined
+            # (within their budgets) before the adapter is closed.
+            self._health_monitor.unregister(adapter_id)
             adapter.close()
             with self._adapters_lock:
                 del self._l2_adapters[adapter_id]
@@ -1340,6 +1399,10 @@ class StorageManager:
         may still access L1 buffers.
         The periodic event notifier shuts down after the adapters close.
         """
+        # First: no probe or reconnect starts from here on, and the ones in
+        # flight are joined (within their budgets) before any close below. One
+        # that overran may still be running, which the adapter contract allows.
+        self._health_monitor.stop()
         self._prefetch_controller.stop()
         for controller in self._store_controllers.values():
             controller.stop()
@@ -1395,7 +1458,20 @@ class StorageManager:
         }
         prefetch = self._prefetch_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
-        adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
+        # An adapter the health monitor does not manage, because it cannot probe
+        # its backend or the monitor is disabled, reports only its own status.
+        health = self._health_monitor.report_status()
+        backends = (
+            {a["adapter_id"]: a for a in health["adapters"]}
+            if health["enabled"]
+            else {}
+        )
+        adapters = []
+        for adapter_id, _desc, adapter in self._snapshot_adapters():
+            status = adapter.report_status()
+            if adapter_id in backends:
+                status = _with_backend_health(status, backends[adapter_id])
+            adapters.append(status)
         result = {
             "is_healthy": all(
                 c["is_healthy"]
