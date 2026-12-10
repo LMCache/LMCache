@@ -16,7 +16,7 @@ echo "--- :ascend: E2E NPUs: baseline=${NPU_BASELINE}, lmcache=${NPU_LMCACHE}"
 # shellcheck source=./setup-env.sh
 source "${SCRIPT_DIR}/setup-env.sh"
 
-MODEL="${ASCEND_E2E_MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
+MODEL="${ASCEND_E2E_MODEL:-/data/models/Qwen3-4B}"
 LOG_DIR="${ASCEND_CI_JUNIT_DIR}"
 export LMCACHE_DEVICE_BACKEND=npu
 KV='{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":6555}}'

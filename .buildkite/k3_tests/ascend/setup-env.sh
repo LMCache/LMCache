@@ -66,11 +66,12 @@ else
         || fail "git fetch LMCache-Ascend failed"
     git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" checkout -q -f --detach FETCH_HEAD \
         || fail "git checkout LMCache-Ascend failed"
-    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" clean -ffd -q || true
+    # -x drops ignored build/. -ffd leaves it, cp -a relocates CMakeCache.txt, and cmake aborts.
+    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" clean -ffdx -q || true
     git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule update --init --force --recursive --depth 1 \
         || git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule update --init --force --recursive \
         || fail "LMCache-Ascend submodule init failed"
-    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule foreach --recursive 'git clean -ffd -q' >/dev/null 2>&1 || true
+    git -c core.hooksPath=/dev/null -C "${PLUGIN_ROOT}" submodule foreach --recursive 'git clean -ffdx -q' >/dev/null 2>&1 || true
 fi
 cp -a "${PLUGIN_ROOT}" "${WORK_DIR}/LMCache-Ascend"
 PLUGIN_DIR="${WORK_DIR}/LMCache-Ascend"
