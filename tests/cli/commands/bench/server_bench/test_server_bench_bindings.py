@@ -16,7 +16,6 @@ from lmcache.cli.commands.bench.server_bench.client import (
     ServerBenchClient,
 )
 from lmcache.cli.commands.bench.server_bench.config import BenchConfig
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.transport.futures import MessagingFuture
 
 Bench = tuple[ServerBenchClient, list[MagicMock]]
@@ -46,7 +45,7 @@ def bench(
         context.submit_store.return_value = ready
         context.submit_retrieve.return_value = ready
         context.unregister.return_value = None
-    monkeypatch.setattr(RequestClientFactory, "create", MagicMock())
+    monkeypatch.setattr(client_module, "GrpcMultiprocessClient", MagicMock())
     monkeypatch.setattr(client_module, "_get_chunk_size", lambda client: 4)
     monkeypatch.setattr(
         client_module, "create_transfer_context", MagicMock(side_effect=contexts)

@@ -37,7 +37,7 @@ from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     LMCacheDrivenTransferContext,
 )
-from lmcache.v1.common.custom_types import EngineType, PrefetchStatus
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
@@ -46,7 +46,24 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto, cache_key_to_proto
 import lmcache.lmcache_native as lmcache_native
+
+_KEY = IPCCacheServerKey.from_token_ids(
+    model_name="test-model",
+    world_size=1,
+    worker_id=None,
+    token_ids=range(8),
+    start=0,
+    end=4,
+    request_id="request",
+)
 
 
 @contextmanager
@@ -103,7 +120,9 @@ def _store_connector(
     config.get_extra_config_value = extra_config.get
     if client is None:
         client = Mock()
-    client.get_chunk_size.return_value.result.return_value = 8
+    client.get_chunk_size.return_value.result.return_value = (
+        management_pb.GetChunkSizeResponse(chunk_size=8)
+    )
     if transfer is None:
         transfer = Mock()
     transfer.submit_store.return_value.query.return_value = True
@@ -126,7 +145,7 @@ def _store_connector(
             return_value=config,
         ),
         patch(
-            "lmcache.v1.client.transport.factory.RequestClientFactory.create",
+            "lmcache.v1.transport.grpc.client.GrpcMultiprocessClient",
             return_value=client,
         ),
         patch(
@@ -191,7 +210,7 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
         client.query_prefetch_status.return_value = _ResultFuture(
-            True, PrefetchStatus(16)
+            True, lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=16)
         )
         with _store_connector(rank, parallel_axis, client=client, hybrid=True) as (
             connector,
@@ -269,7 +288,9 @@ def _run_mixed_pipeline_lookup(rank: int, rendezvous: str, recurrent_rank: int) 
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
         client.query_prefetch_status.return_value = _ResultFuture(
-            True, PrefetchStatus(8, 16)
+            True, lookup_pb.QueryPrefetchStatusResponse(
+                restorable_hit_tokens=8, full_hit_tokens=16
+            )
         )
         with _store_connector(
             rank, "pp", client=client, recurrent=rank == recurrent_rank
@@ -305,7 +326,9 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
     client = Mock()
     client.lookup.return_value.query.return_value = True
     client.query_prefetch_status.return_value.query.return_value = True
-    client.query_prefetch_status.return_value.result.return_value = PrefetchStatus(24)
+    client.query_prefetch_status.return_value.result.return_value = (
+        lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=24)
+    )
     tokens = list(range(18))
     extended = list(range(26))
     packed = pack_token_ids(tokens)
@@ -340,8 +363,8 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
         assert store is not None
 
         keys = (
-            client.lookup.call_args.args[0],
-            client.free_lookup_locks.call_args.args[0],
+            cache_key_from_proto(client.lookup.call_args.args[0].key),
+            cache_key_from_proto(client.free_lookup_locks.call_args.args[0].key),
             transfer.submit_retrieve.call_args.args[1],
             transfer.submit_store.call_args.args[1],
         )
@@ -728,7 +751,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             10 if key == "lmcache.mp.chunk_size" else default
         )
         request_client = Mock()
-        request_client.get_chunk_size.return_value.result.return_value = 8
+        request_client.get_chunk_size.return_value.result.return_value = (
+            management_pb.GetChunkSizeResponse(chunk_size=8)
+        )
         adapter_module_name = "lmcache.integration.sglang.unified_kv_adapter"
         adapter_module = ModuleType(adapter_module_name)
         vars(adapter_module)["SGLangUnifiedKVAdapter"] = Mock(return_value=adapter)
@@ -743,7 +768,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
                 return_value=config,
             ),
             patch(
-                "lmcache.v1.client.transport.factory.RequestClientFactory.create",
+                "lmcache.v1.transport.grpc.client.GrpcMultiprocessClient",
                 return_value=request_client,
             ),
             patch.object(UnifiedLMCacheMPConnector, "register_kv_cache"),
@@ -1161,7 +1186,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._lookup_leader = True
         self.connector._req_client = Mock()
         self.connector._req_client.lookup.return_value = _Future(False)
-        self.connector._create_key = Mock(return_value=object())
+        self.connector._create_key = Mock(return_value=_KEY)
         self.connector._sync_success = lambda success: success
 
         self.connector.submit_lookup(
@@ -1208,7 +1233,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._lookup_leader = True
         self.connector._req_client = Mock()
         self.connector._req_client.lookup.return_value = _Future(False)
-        self.connector._create_key = Mock(return_value=object())
+        self.connector._create_key = Mock(return_value=_KEY)
         self.connector._sync_success = lambda success: success
 
         self.connector.submit_lookup(
@@ -1231,7 +1256,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._lookup_leader = True
         self.connector._req_client = Mock()
         self.connector._req_client.lookup.return_value = _Future(False)
-        self.connector._create_key = Mock(return_value=object())
+        self.connector._create_key = Mock(return_value=_KEY)
         self.connector._sync_success = lambda success: success
 
         operation = self.connector.submit_lookup(
@@ -1279,8 +1304,10 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._req_client = Mock()
         self.connector._sync_leader_int = lambda value: value
         self.connector._store_submitted_tokens = {}
-        pending_query = _ResultFuture(False, PrefetchStatus())
-        completed_query = _ResultFuture(True, PrefetchStatus(12))
+        pending_query = _ResultFuture(False, lookup_pb.QueryPrefetchStatusResponse())
+        completed_query = _ResultFuture(
+            True, lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=12)
+        )
         self.connector._req_client.query_prefetch_status.side_effect = [
             pending_query,
             completed_query,
@@ -1308,7 +1335,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
 
         self.assertEqual(self.connector._req_client.query_prefetch_status.call_count, 2)
         self.connector._req_client.query_prefetch_status.assert_called_with(
-            "lookup-request"
+            lookup_pb.QueryPrefetchStatusRequest(request_id="lookup-request")
         )
         self.assertTrue(operation.locks_held)
         self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 12)
@@ -1320,7 +1347,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._req_client = Mock()
         self.connector._store_submitted_tokens = {}
         query = self.connector._req_client.query_prefetch_status
-        query.return_value = _ResultFuture(True, PrefetchStatus(8, 16))
+        query.return_value = _ResultFuture(True, lookup_pb.QueryPrefetchStatusResponse(
+                restorable_hit_tokens=8, full_hit_tokens=16
+            ))
         operation = LMCacheLookupOperation(
             request_id="lookup-request",
             token_ids=list(range(16)),
@@ -1344,8 +1373,10 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._store_submitted_tokens = {}
         query = self.connector._req_client.query_prefetch_status
         query.side_effect = [
-            _ResultFuture(True, PrefetchStatus()),
-            _ResultFuture(True, PrefetchStatus(8)),
+            _ResultFuture(True, lookup_pb.QueryPrefetchStatusResponse()),
+            _ResultFuture(
+                True, lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=8)
+            ),
         ]
         operation = LMCacheLookupOperation(
             request_id="legacy",
@@ -1977,7 +2008,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector._req_client = Mock()
         connector._req_client.free_lookup_locks.return_value = _Future(True)
         connector._track_control_future = Mock()
-        connector._create_key = Mock(return_value="prefix-key")
+        connector._create_key = Mock(return_value=_KEY)
         lookup = LMCacheLookupOperation(
             request_id="request",
             token_ids=list(range(8)),
@@ -1992,7 +2023,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector._create_key.assert_called_once_with(
             lookup, start=0, end=4, worker_id=None
         )
-        connector._req_client.free_lookup_locks.assert_called_once_with("prefix-key", 2)
+        connector._req_client.free_lookup_locks.assert_called_once_with(
+            lookup_pb.FreeLookupLocksRequest(key=cache_key_to_proto(_KEY), tp_size=2)
+        )
         self.assertEqual(lookup.lock_start, 4)
         self.assertTrue(lookup.locks_held)
         self.assertIs(connector._lookups["request"], lookup)
@@ -2321,11 +2354,13 @@ class TestSGLangModelRevision(unittest.TestCase):
         revision = "a" * 40
         tokens = list(range(16))
         client = Mock()
-        client.lookup.return_value = _ResultFuture(True, None)
+        client.lookup.return_value = _ResultFuture(True, lookup_pb.LookupResponse())
         client.query_prefetch_status.return_value = _ResultFuture(
-            True, PrefetchStatus(len(tokens))
+            True, lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=len(tokens))
         )
-        client.free_lookup_locks.return_value = _ResultFuture(True, None)
+        client.free_lookup_locks.return_value = _ResultFuture(
+            True, lookup_pb.FreeLookupLocksResponse()
+        )
 
         with _store_connector(revision=revision, client=client) as (connector, _, _):
             lookup = connector.submit_lookup(
@@ -2336,8 +2371,10 @@ class TestSGLangModelRevision(unittest.TestCase):
             connector.free_lookup_locks("request", start=0, end=8)
 
         client.free_lookup_locks.assert_called_once()
-        lookup_key = client.lookup.call_args.args[0]
-        release_key = client.free_lookup_locks.call_args.args[0]
+        lookup_key = cache_key_from_proto(client.lookup.call_args.args[0].key)
+        release_key = cache_key_from_proto(
+            client.free_lookup_locks.call_args.args[0].key
+        )
         tag = "lmcache.tag.revision"
         self.assertEqual((lookup_key.request_configs or {}).get(tag), revision)
         self.assertEqual((release_key.request_configs or {}).get(tag), revision)
@@ -2366,8 +2403,9 @@ class TestSGLangModelRevision(unittest.TestCase):
                         cache_salt="tenant",
                     )
 
-                lookup_key = client.lookup.call_args.args[0]
+                lookup_key = cache_key_from_proto(client.lookup.call_args.args[0].key)
                 store_key = transfer.submit_store.call_args.args[1]
+                assert lookup_key.request_configs is not None
                 self.assertEqual(
                     lookup_key.request_configs["lmcache.hint.engine_computed_tokens"], 4
                 )

@@ -57,6 +57,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 
 
@@ -445,12 +446,13 @@ def test_worker_set_cleanup_preserves_other_registrations(
     server: Any = create_request_server([engine, management], config)
     server.start()
     client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
+    worker_client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")
     workers = []
     caches = {"layer": torch.zeros(2, 4, 4, 2, 8)}
     try:
         for instance_id, set_id in ((1, "p1"), (2, "p1"), (3, "p2"), (4, "")):
             monkeypatch.setenv("LMCACHE_WORKER_SET_ID", set_id)
-            worker = EngineDrivenTransferContext(instance_id, client)
+            worker = EngineDrivenTransferContext(instance_id, worker_client)
             workers.append(worker)
             worker.register(caches, "model", 2, 1, 5, layout_hints={"kv_layout": "NHD"})
 
@@ -474,6 +476,7 @@ def test_worker_set_cleanup_preserves_other_registrations(
     finally:
         for worker in workers:
             worker.close()
+        worker_client.close()
         client.close()
         server.close()
         management.close()
