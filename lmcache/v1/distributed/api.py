@@ -14,6 +14,7 @@ import enum
 
 # First Party
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
+from lmcache.v1.common.api import RowSpan as RowSpan
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
@@ -826,6 +827,52 @@ class PrefetchHandle:
 
 
 @dataclass(frozen=True)
+class RowSegment:
+    """The part of one source object a destination object is built from.
+
+    Attributes:
+        src_key: Key of the source object.
+        spans: One :class:`RowSpan` per kernel group, in kernel-group order.
+    """
+
+    src_key: ObjectKey
+    spans: tuple[RowSpan, ...]
+
+
+ReadPlan = dict[ObjectKey, tuple[RowSegment, ...]]
+"""How to read keys that are not stored in the asking form.
+
+Maps a destination key to the source segments that build its object, in
+destination order. A key without an entry is read as itself. A source key is
+read-locked once for every entry segment that names it.
+"""
+
+
+def read_plan_source_keys(
+    keys: list[ObjectKey], read_plan: ReadPlan
+) -> list[ObjectKey]:
+    """Replace each key that has a read plan entry with its source keys.
+
+    Args:
+        keys: Keys in the asking form.
+        read_plan: The plan of the lookup that locked them.
+
+    Returns:
+        The keys to read and release, in order: a key without an entry
+        stays, a key with one becomes the source keys of its segments. A
+        source key read by several keys appears once per read.
+    """
+    out: list[ObjectKey] = []
+    for key in keys:
+        segments = read_plan.get(key)
+        if segments is None:
+            out.append(key)
+        else:
+            out.extend(segment.src_key for segment in segments)
+    return out
+
+
+@dataclass(frozen=True)
 class PrefetchResult:
     """The outcome of a prefetch task, one bitmap per key group of the task.
 
@@ -854,6 +901,12 @@ class PrefetchResult:
     These process-local IDs match MemoryObj ownership and read/write completion;
     they are not persisted. Tags name configured L1s for affinity and reporting
     and are the appropriate identity at process boundaries.
+    """
+    read_plan: ReadPlan = field(default_factory=dict)
+    """Keys of ``hit_cells`` to read from other objects; see :data:`ReadPlan`.
+
+    Empty unless a heterogeneous view built the hit from objects stored in
+    another form.
     """
     _l1_hit_count: int = field(init=False, repr=False, compare=False)
     _l2_hit_count: int = field(init=False, repr=False, compare=False)
