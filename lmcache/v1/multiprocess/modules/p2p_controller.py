@@ -217,6 +217,9 @@ class P2PController(DiscoverableModule):
         self._orch_lock = threading.Lock()
         self._state = _P2PState.UNREGISTERED
         self._adapters: dict[str, _PeerAdapter] = {}
+        # Adapter id -> (peer id, transfer url) of refused removals, retried
+        # every cycle.
+        self._pending_removals: dict[int, tuple[str, str]] = {}
 
         self._instances_url = ""
         self._http_client: httpx.Client | None = None
@@ -297,13 +300,22 @@ class P2PController(DiscoverableModule):
 
         for peer_id in list(self._adapters.keys()):
             self._remove_adapter(peer_id)
+        self._retry_pending_removals()
 
         if self._http_client is not None:
             self._http_client.close()
             self._http_client = None
 
         if self._p2p_config.enabled:
-            delete_transfer_channel_context()
+            if self._pending_removals:
+                # Their transfers may still be in flight.
+                logger.warning(
+                    "%d P2P adapter(s) could not be removed; leaving the "
+                    "transfer channel open",
+                    len(self._pending_removals),
+                )
+            else:
+                delete_transfer_channel_context()
 
     # -----------------------------------------------------------------
     # RPC Handlers
@@ -725,6 +737,7 @@ class P2PController(DiscoverableModule):
         """
         added = 0
         removed = 0
+        self._retry_pending_removals()
         for peer_id, inst in upstream.items():
             current = self._adapters.get(peer_id)
             if current is None:
@@ -772,8 +785,18 @@ class P2PController(DiscoverableModule):
             inst: The peer to connect to.
 
         Returns:
-            ``True`` if the adapter was created and tracked.
+            True if the adapter was created and tracked; False while an
+            earlier adapter of the same transfer url waits to be removed.
         """
+        if any(
+            url == inst.p2p_advertised_url for _, url in self._pending_removals.values()
+        ):
+            logger.debug(
+                "Not adding peer %s: an adapter for %s is still being removed",
+                inst.instance_id,
+                inst.p2p_advertised_url,
+            )
+            return False
         # First Party
         from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 
@@ -809,6 +832,8 @@ class P2PController(DiscoverableModule):
     def _remove_adapter(self, peer_id: str) -> None:
         """Drain and remove the peer L2 adapter for ``peer_id``.
 
+        A removal the storage manager refuses is retried every cycle.
+
         Args:
             peer_id: Instance id of the peer whose adapter to remove.
         """
@@ -820,8 +845,25 @@ class P2PController(DiscoverableModule):
             self._ctx.storage_manager.delete_l2_adapter(adapter.adapter_id)
         except Exception:
             logger.exception("Failed to remove P2P adapter for peer %s", peer_id)
+            self._pending_removals[adapter.adapter_id] = (
+                peer_id,
+                adapter.p2p_advertised_url,
+            )
             return
         logger.debug("Removed P2P adapter for peer %s", peer_id)
+
+    def _retry_pending_removals(self) -> None:
+        """Retry every removal a previous cycle could not complete."""
+        for adapter_id, (peer_id, _) in list(self._pending_removals.items()):
+            try:
+                self._ctx.storage_manager.delete_l2_adapter(adapter_id)
+            except Exception as exc:
+                logger.debug(
+                    "P2P adapter for peer %s still cannot be removed: %s", peer_id, exc
+                )
+                continue
+            del self._pending_removals[adapter_id]
+            logger.debug("Removed P2P adapter for peer %s", peer_id)
 
     def _active_job_count(self) -> int:
         """Return the number of active P2P lookup jobs (thread-safe)."""
