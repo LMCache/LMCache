@@ -135,7 +135,7 @@ class CudaDeviceOps(DeviceOps):
         and enqueue each segment on the current CUDA stream. The caller must
         keep both buffers valid until all segments complete.
 
-        Tensor pairs and ROCm requests delegate to the inherited fallback.
+        Other supported copy requests use the inherited fallback.
         """
         if torch.version.hip is not None or (
             isinstance(dest, torch.Tensor) or isinstance(src, torch.Tensor)
