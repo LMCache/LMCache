@@ -14,7 +14,7 @@ Run Dragonfly in cache mode with a memory limit:
 
 .. code-block:: bash
 
-    dragonfly --port=6379 --cache_mode=true --maxmemory=8gb
+    dragonfly --bind=127.0.0.1 --port=6379 --cache_mode=true --maxmemory=8gb
 
 Or with Docker:
 
