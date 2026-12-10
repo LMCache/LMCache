@@ -493,7 +493,9 @@ def test_failed_peer_lookup_releases_earlier_locks(
     objects = store.reserve_write([key(1)], LAYOUT)
     store.finish_write(list(objects), l1_owners_of(objects))
     monkeypatch.setattr(
-        fallback, "reserve_read", Mock(side_effect=RuntimeError("lookup failed"))
+        fallback,
+        "reserve_prefetch_hits",
+        Mock(side_effect=RuntimeError("lookup failed")),
     )
     with pytest.raises(RuntimeError, match="lookup failed"):
         store.submit_prefetch_task(single_row_spec([key(1)], LAYOUT, num_kv_readers=4))
