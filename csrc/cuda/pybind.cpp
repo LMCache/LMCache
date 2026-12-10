@@ -16,11 +16,49 @@
 #include <torch/torch.h>
 #include <torch/extension.h>
 #include <iostream>
+#include <memory>
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  #include <c10/cuda/CUDACachingAllocator.h>
+  #include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace py = pybind11;
 
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+namespace {
+
+struct CudaIpcMapping {
+  std::shared_ptr<void> mapping;
+};
+
+CudaIpcMapping preopen_cuda_ipc_mapping(c10::DeviceIndex device_index,
+                                        const std::string& handle) {
+  namespace allocator = c10::cuda::CUDACachingAllocator;
+  if (allocator::name() != "native") {
+    return {};
+  }
+  const c10::cuda::CUDAGuard device_guard(device_index);
+  // The allocator caches a weak reference. Keep it alive until Torch's
+  // storage takes its own reference to the same mapping.
+  return {allocator::getIpcDevPtr(handle)};
+}
+
+}  // namespace
+#endif
+
 PYBIND11_MODULE(cuda_ops, m) {
   py::module_::import("lmcache.lmcache_native");
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  py::class_<CudaIpcMapping>(m, "_CudaIpcMapping")
+      .def(
+          "close", [](CudaIpcMapping& mapping) { mapping.mapping.reset(); },
+          py::call_guard<py::gil_scoped_release>());
+  m.def("preopen_ipc_mapping", &preopen_cuda_ipc_mapping,
+        py::arg("device_index"), py::arg("handle"),
+        py::call_guard<py::gil_scoped_release>());
+#endif
 
   // NOTE: ``TransferDirection`` / ``EngineKVFormat`` plus the portable
   // descriptors (``PageBufferShapeDesc``, ``KernelGroupSpec``) live in
@@ -95,6 +133,7 @@ PYBIND11_MODULE(cuda_ops, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("free_shm_pinned_ptr", &free_shm_pinned_ptr,
         py::call_guard<py::gil_scoped_release>());
+  m.def("pinned_registration_span", &pinned_registration_span, py::arg("size"));
   m.def("batched_memcpy", &batched_memcpy, py::arg("src_ptrs"),
         py::arg("dst_ptrs"), py::arg("sizes"),
         py::call_guard<py::gil_scoped_release>());

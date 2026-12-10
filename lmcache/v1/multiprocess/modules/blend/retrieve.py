@@ -29,7 +29,6 @@ from lmcache.v1.common.custom_types import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.read_set import (
@@ -46,6 +45,9 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 
 logger = init_logger(__name__)
 
@@ -246,7 +248,9 @@ class RetrieveMixin:
                 slot_mapping_capacity=0,
                 is_neox=rope_state.is_neox_style,
             )
-            rot = rope_state.rot_for_group(group.engine_group_idx, buf0.dtype)
+            rot = rope_state.rot_for_group(
+                group.engine_group_idx, buf0.dtype, hidden_dim
+            )
             if rot is None or not rope_state.cos_sin_caches:
                 # Skipped group ([], quantized, or NoPE): staging + scatter
                 # only. cos_sin_cache == 0 disables native rope, so the dtype
