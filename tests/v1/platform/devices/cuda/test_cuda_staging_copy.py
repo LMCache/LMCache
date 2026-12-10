@@ -12,10 +12,21 @@ import torch
 # First Party
 from lmcache.lmcache_native import TransferDirection
 from lmcache.v1.gpu_connector import gpu_ops
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform.devices.cuda import device_ops
 from lmcache.v1.platform.torch_ops import mem_kernels
+
+# The base branch can still use the allocator package from before #7255.
+try:
+    # First Party
+    from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
+except ModuleNotFoundError as exc:
+    if exc.name != "lmcache.v1.memory_allocators":
+        raise
+    # First Party
+    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+        LazyMemoryAllocator,
+    )
 
 
 @pytest.mark.parametrize(
