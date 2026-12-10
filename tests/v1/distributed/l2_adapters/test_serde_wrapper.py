@@ -499,6 +499,17 @@ def test_store_aborts_and_reclaims_when_temp_write_ttl_expires(
         assert result.bytes_transferred() == 0
         assert inner.store_calls == []
         assert l1_usage(short_l1) == baseline
+
+        # A failed transition must not poison later independent stores.
+        serde.serialize_result = True
+        next_id = wrapper.submit_store_task(keys, objs)
+        next_result = wait_for_store_result(wrapper, next_id)
+        assert next_result.is_successful()
+        assert next_result.bytes_transferred() == INNER_STORED_BYTES
+        assert inner.store_calls == [keys]
+        assert l1_usage(short_l1) == baseline
+        assert set(short_l1.delete(keys).values()) == {L1Error.SUCCESS}
+        assert l1_usage(short_l1) == (0, 0)
     finally:
         wrapper.close()
         short_l1.close()
@@ -536,6 +547,17 @@ def test_store_aborts_cleanly_on_partial_temp_transition_failure(
     assert result.bytes_transferred() == 0
     assert inner.store_calls == []
     assert l1_usage(l1) == baseline
+
+    # The next store still completes, without leaking a source read lock.
+    serde.serialize_result = True
+    next_id = wrapper.submit_store_task(keys, objs)
+    next_result = wait_for_store_result(wrapper, next_id)
+    assert next_result.is_successful()
+    assert next_result.bytes_transferred() == INNER_STORED_BYTES
+    assert inner.store_calls == [keys]
+    assert l1_usage(l1) == baseline
+    assert set(l1.delete(keys).values()) == {L1Error.SUCCESS}
+    assert l1_usage(l1) == (0, 0)
 
 
 # =============================================================================
