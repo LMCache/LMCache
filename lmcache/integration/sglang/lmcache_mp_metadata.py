@@ -40,7 +40,6 @@ class SGLangKVComponentGroup:
     slots_per_block: int = 0
     tensor_rows_per_block: tuple[int, ...] = ()
     recurrent_state: bool = False
-    vllm_dtype_tag: str | None = None
 
 
 @dataclass

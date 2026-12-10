@@ -14,7 +14,6 @@ from __future__ import annotations
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
-import json
 import logging
 import threading
 import uuid
@@ -32,10 +31,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
 from lmcache.v1.common.custom_types import IPCCacheServerKey
-from lmcache.v1.common.engine_dtype import (
-    KV_DTYPE_TAG_NAME,
-    kv_dtype_tag_code,
-)
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_NAME
 
 if TYPE_CHECKING:
     # First Party
@@ -67,31 +63,6 @@ class _ImmediateFuture:
 
     def retain_reference(self, value: object) -> None:
         del value
-
-
-#: Identity tags are capped at 256 characters; a longer list is digested.
-_MAX_DTYPE_TAG_LEN = 256
-_DTYPE_TAG_DIGEST_PREFIX = "sha256:"
-
-
-def _groups_kv_dtype_tag(groups: Sequence[SGLangKVComponentGroup]) -> str:
-    """Use vLLM's tag for ordinary KV and representable recurrent state."""
-    tags = [group.vllm_dtype_tag or "" for group in groups]
-    if all(tags):
-        return "|".join(tags)
-
-    # TODO(@chunxiaozheng): Align indexer and PLE dtype tags with vLLM once MP
-    # object keys distinguish incompatible registered layouts.
-    group_codes: list[list[str]] = [
-        [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
-        for group in groups
-    ]
-    readable = ";".join(",".join(codes) for codes in group_codes)
-    if len(readable) <= _MAX_DTYPE_TAG_LEN:
-        return readable
-    payload = json.dumps(group_codes, ensure_ascii=False, separators=(",", ":"))
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    return f"{_DTYPE_TAG_DIGEST_PREFIX}{digest}"
 
 
 class UnifiedLMCacheMPConnector:
@@ -312,7 +283,7 @@ class UnifiedLMCacheMPConnector:
         self.device = kv_tensors[0].device
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._kv_caches = {f"kv_{i}": tensor for i, tensor in enumerate(kv_tensors)}
-        self._kv_dtype_tag = _groups_kv_dtype_tag(kv_groups)
+        self._kv_dtype_tag = self._sglang_kv_adapter.kv_dtype_tag(model_config)
         self._kv_groups = tuple(wire_groups)
         (
             self._engine_group_info_specs,

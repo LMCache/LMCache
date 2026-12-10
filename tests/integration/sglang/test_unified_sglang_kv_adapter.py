@@ -451,35 +451,41 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
             )
         )
 
-    def test_attention_and_gdn_use_vllm_dtype_tag_spelling(self) -> None:
-        # First Party
-        from lmcache.integration.sglang.unified_lmcache_mp_connector import (
-            _groups_kv_dtype_tag,
-        )
-
-        conv = torch.empty(8, 4, dtype=torch.bfloat16)
-        temporal = torch.empty(8, 4, dtype=torch.float32)
-        entries: list[tuple[str, torch.Tensor, int | None, int]] = [
-            ("conv", conv, 1, 0),
-            ("temporal", temporal, 0, 0),
-        ]
+    def test_qwen4_dtype_tag_uses_vllm_configuration_fields(self) -> None:
         adapter = self._make_adapter(
-            kv_pool=SimpleNamespace(
-                kv_buffer=[torch.empty(32, 1, 16, dtype=torch.bfloat16)]
-            ),
+            kv_pool=SimpleNamespace(),
             tree_components=(_ComponentType.FULL, _ComponentType.MAMBA),
-            mamba_pool=SimpleNamespace(
-                _iter_transfer_state_entries=lambda: iter(entries)
-            ),
         )
-        assert _groups_kv_dtype_tag(adapter.resolve_registered_groups()) == (
-            "bf16|mamba:bf16|ssm:f32"
+        config = SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(mamba_ssm_dtype="float32"),
         )
-
-        entries.append(("ple_ngram", torch.empty(8, 2, dtype=torch.int64), None, -1))
-        assert _groups_kv_dtype_tag(adapter.resolve_registered_groups()) == (
-            "bf16;bf16,f32,int64"
+        settings = SimpleNamespace(kv_cache_dtype="auto", qsa_indexer_dtype="fp8_e4m3")
+        runtime_context = ModuleType("sglang.srt.runtime_context")
+        vars(runtime_context)["get_model"] = lambda: settings
+        env_module = ModuleType("sglang.srt.environ")
+        conv = Mock()
+        conv.is_set.return_value = False
+        conv.get.return_value = "bfloat16"
+        ssm = Mock()
+        ssm.get.return_value = None
+        vars(env_module)["envs"] = SimpleNamespace(
+            SGLANG_MAMBA_CONV_DTYPE=conv, SGLANG_MAMBA_SSM_DTYPE=ssm
         )
+        with patch.dict(
+            sys.modules,
+            {
+                runtime_context.__name__: runtime_context,
+                env_module.__name__: env_module,
+            },
+        ):
+            self.assertEqual(adapter.kv_dtype_tag(config), "bf16|ssm:f32")
+            settings.kv_cache_dtype = "fp8_e4m3"
+            conv.is_set.return_value = True
+            ssm.get.return_value = "bfloat16"
+            self.assertEqual(
+                adapter.kv_dtype_tag(config), "fp8_e4m3|mamba:bf16|ssm:bf16"
+            )
 
     def test_resolve_registered_groups_keeps_qsa_indexer_in_full_group(self) -> None:
         """QSA compressed-K indexers stay in FULL with compressed row geometry."""

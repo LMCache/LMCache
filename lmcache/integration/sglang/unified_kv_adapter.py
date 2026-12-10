@@ -54,6 +54,39 @@ class SGLangUnifiedKVAdapter:
             or is_deepseek_v4(model_config.hf_config)
         )
 
+    def kv_dtype_tag(self, model_config: Any) -> str:
+        """Build vLLM's configuration-style dtype tag for this SGLang cache.
+
+        Args:
+            model_config: Resolved SGLang model and checkpoint configuration.
+
+        Returns:
+            The attention dtype code and any configured convolution or SSM codes.
+        """
+        # Third Party
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_model
+
+        cache_dtype = get_model().kv_cache_dtype
+        parts = [
+            kv_dtype_tag_code(
+                model_config.dtype if cache_dtype == "auto" else cache_dtype
+            )
+        ]
+        if ComponentType.MAMBA in self.tree_components:
+            conv_dtype = envs.SGLANG_MAMBA_CONV_DTYPE
+            if conv_dtype.is_set():
+                parts.append(f"mamba:{kv_dtype_tag_code(conv_dtype.get())}")
+            ssm_dtype = envs.SGLANG_MAMBA_SSM_DTYPE.get() or getattr(
+                model_config.hf_text_config, "mamba_ssm_dtype", None
+            )
+            if ssm_dtype:
+                parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
+
+        # TODO(@chunxiaozheng): Extend dtype identity to cover indexer precision
+        # and PLE state once both engines describe those cache formats.
+        return "|".join(parts)
+
     def reset_mamba_checkpoint_metadata(self, indices: torch.Tensor) -> None:
         """Reset ReplaySSM cursors that are not persisted by LMCache."""
         mamba_pool = self.req_to_token_pool.mamba_pool
@@ -97,15 +130,6 @@ class SGLangUnifiedKVAdapter:
                 if qsa_tensors:
                     tensors = (*tensors, *qsa_tensors)
                     tensor_rows_per_block += qsa_rows_per_block
-                kv_dtype = tensors[0].dtype
-                dtype_tag = None
-                # A main dtype cannot describe an indexer or opaque bytes.
-                if (
-                    not (dsa_tensors or qsa_tensors)
-                    and kv_dtype in (torch.bfloat16, torch.float16, torch.float32)
-                    and all(tensor.dtype == kv_dtype for tensor in tensors)
-                ):
-                    dtype_tag = kv_dtype_tag_code(kv_dtype)
                 groups.append(
                     SGLangKVComponentGroup(
                         name=component_type.name.lower(),
@@ -115,7 +139,6 @@ class SGLangUnifiedKVAdapter:
                         slots_per_block=self.page_size,
                         tensor_rows_per_block=tensor_rows_per_block,
                         recurrent_state=False,
-                        vllm_dtype_tag=dtype_tag,
                     )
                 )
             elif component_type is ComponentType.SWA:
@@ -142,18 +165,17 @@ class SGLangUnifiedKVAdapter:
             elif component_type is ComponentType.MAMBA:
                 mamba_pool = self.req_to_token_pool.mamba_pool
                 checkpoint_grid = self.mamba_component.mamba_checkpoint_grid
-                tensors, dtype_tag = self._resolve_mamba_pool_tensors(mamba_pool)
                 groups.append(
                     SGLangKVComponentGroup(
                         name=component_type.name.lower(),
                         kv_tensors=tuple(
-                            tensor.view(tensor.shape[0], 1, -1) for tensor in tensors
+                            tensor.view(tensor.shape[0], 1, -1)
+                            for tensor in self._resolve_mamba_pool_tensors(mamba_pool)
                         ),
                         sliding_window_size=checkpoint_grid,
                         tokens_per_block=checkpoint_grid,
                         slots_per_block=1,
                         recurrent_state=True,
-                        vllm_dtype_tag=dtype_tag,
                     )
                 )
             else:
@@ -677,10 +699,8 @@ class SGLangUnifiedKVAdapter:
             ),
         ]
 
-    def _resolve_mamba_pool_tensors(
-        self, mamba_pool: Any
-    ) -> tuple[tuple[torch.Tensor, ...], str | None]:
-        """Expose Mamba tensors and the tag for plain conv and SSM state."""
+    def _resolve_mamba_pool_tensors(self, mamba_pool) -> tuple[torch.Tensor, ...]:
+        """Expose Mamba state as zero-copy LMCache tensors."""
         unified_buffer = getattr(mamba_pool, "_unified_buffer", None)
         sub_pool_name = getattr(mamba_pool, "_sub_pool_name", None)
         if unified_buffer is not None and sub_pool_name is not None:
@@ -692,10 +712,9 @@ class SGLangUnifiedKVAdapter:
             entry_bytes = unified_buffer.mamba_spec(sub_pool_name).entry_bytes()
             num_slots = mamba_pool._max_size + 1
             raw = unified_buffer._raw[: num_slots * entry_bytes]
-            return (raw.view(num_slots, 1, entry_bytes),), None
+            return (raw.view(num_slots, 1, entry_bytes),)
 
         tensors: list[torch.Tensor] = []
-        state_dtypes: dict[str, set[torch.dtype]] = {}
         for (
             field,
             layer_tensor,
@@ -711,16 +730,4 @@ class SGLangUnifiedKVAdapter:
                     f"Mamba layer {layer_id}"
                 )
             tensors.append(layer_tensor)
-            state_dtypes.setdefault(field, set()).add(layer_tensor.dtype)
-
-        state_roles = {"conv": "mamba", "temporal": "ssm"}
-        dtype_tag = None
-        if state_dtypes.keys() <= state_roles.keys() and all(
-            len(dtypes) == 1 for dtypes in state_dtypes.values()
-        ):
-            dtype_tag = "|".join(
-                f"{role}:{kv_dtype_tag_code(next(iter(state_dtypes[field])))}"
-                for field, role in state_roles.items()
-                if field in state_dtypes
-            )
-        return tuple(tensors), dtype_tag
+        return tuple(tensors)
