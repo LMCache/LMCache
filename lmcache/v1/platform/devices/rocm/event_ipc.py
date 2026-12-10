@@ -10,6 +10,7 @@ See ``docs/design/v1/platform/devices/rocm/host_event_wait.md``.
 
 # Standard
 from typing import Callable
+import ctypes
 import os
 import time
 
@@ -47,21 +48,39 @@ def is_rocm_host_event_wait_enabled() -> bool:
     )
 
 
+def _hip_runtime_version() -> int:
+    """Return the version of the HIP runtime library this process has loaded.
+
+    ``hipRuntimeGetVersion`` is called through ``ctypes`` in the
+    ``libamdhip64`` listed in ``/proc/self/maps``, so no extra package is
+    needed. ``torch.version.hip`` is not used: it is the version PyTorch was
+    built against and can differ from the loaded runtime.
+
+    Raises:
+        RuntimeError: If no HIP runtime is loaded or ``hipRuntimeGetVersion``
+            fails.
+    """
+    with open("/proc/self/maps", encoding="utf-8") as maps:
+        paths = [line.split()[-1] for line in maps if "libamdhip64" in line]
+    if not paths:
+        raise RuntimeError("No HIP runtime library is loaded in this process")
+    get_version = ctypes.CDLL(paths[0]).hipRuntimeGetVersion
+    get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    get_version.restype = ctypes.c_int
+    version = ctypes.c_int()
+    err = get_version(ctypes.byref(version))
+    if err != 0:
+        raise RuntimeError(f"hipRuntimeGetVersion failed: {err}")
+    return version.value
+
+
 def _is_stream_wait_a_barrier() -> bool:
     """Return whether the loaded HIP runtime is 7.14 or newer.
 
     Raises:
-        RuntimeError: If ``hipRuntimeGetVersion`` fails.
+        RuntimeError: If the HIP runtime version cannot be read.
     """
-    # Imported lazily: rocm.bindings is only installed on ROCm, and the CPU
-    # unit tests import this module.
-    # Third Party
-    from rocm.bindings import hip
-
-    err, version = hip.hipRuntimeGetVersion()
-    if err != hip.hipError_t.hipSuccess:
-        raise RuntimeError(f"hipRuntimeGetVersion failed: {err}")
-    return version >= _BARRIER_STREAM_WAIT_MIN_HIP_RUNTIME_VERSION
+    return _hip_runtime_version() >= _BARRIER_STREAM_WAIT_MIN_HIP_RUNTIME_VERSION
 
 
 class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
@@ -105,7 +124,8 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
         wait fails and nothing is queued. The backend then keeps ``event``
         for its own lifetime: an event pending for that long has a dead
         producer, and releasing a pending imported event on such a runtime
-        blocks the releasing thread until the event completes.
+        blocks the releasing thread until the event completes. It is also
+        kept if the runtime version cannot be read.
 
         Args:
             event: Backend-native event to wait for.
@@ -114,18 +134,23 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
         Raises:
             LMCacheTimeoutError: If ``event`` is still pending after
                 ``timeout_s`` and the HIP runtime is older than 7.14.
+            RuntimeError: If ``event`` is still pending after ``timeout_s``
+                and the HIP runtime version cannot be read.
         """
         deadline = self._clock() + self._timeout_s
         delay = _POLL_MIN_S
         while not self.query_event(event):
             if self._clock() >= deadline:
+                # Kept before the version is read, so a failed read does not
+                # release the event either.
+                self._timed_out_events.append(event)
                 if not _is_stream_wait_a_barrier():
-                    self._timed_out_events.append(event)
                     raise LMCacheTimeoutError(
                         f"Event still pending after {self._timeout_s:.0f} s on "
                         "the host; a stream wait before HIP 7.14 would hold a "
                         "compute unit, so the wait fails"
                     )
+                self._timed_out_events.remove(event)
                 logger.warning(
                     "Event still pending after %.0f s on the host; queueing a "
                     "stream wait for it instead",

@@ -4,7 +4,6 @@
 # Standard
 import gc
 import sys
-import types
 import weakref
 
 # Third Party
@@ -106,14 +105,11 @@ def test_wait_event_returns_at_once_for_a_completed_event() -> None:
 
 
 def _set_hip_runtime_version(monkeypatch: pytest.MonkeyPatch, version: int) -> None:
-    """Make ``rocm.bindings.hip`` report ``version`` as the HIP runtime."""
-    hip = types.SimpleNamespace(
-        hipError_t=types.SimpleNamespace(hipSuccess=0),
-        hipRuntimeGetVersion=lambda: (0, version),
-    )
-    bindings = types.SimpleNamespace(hip=hip)
-    monkeypatch.setitem(sys.modules, "rocm", types.SimpleNamespace(bindings=bindings))
-    monkeypatch.setitem(sys.modules, "rocm.bindings", bindings)
+    """Make the loaded HIP runtime report ``version``, with ``rocm.bindings``
+    unimportable as in images that do not ship ``rocm-bindings-hip``."""
+    monkeypatch.setattr(rocm_event_ipc, "_hip_runtime_version", lambda: version)
+    monkeypatch.setitem(sys.modules, "rocm", None)
+    monkeypatch.setitem(sys.modules, "rocm.bindings", None)
 
 
 @pytest.mark.parametrize(
@@ -179,6 +175,46 @@ def test_a_failed_wait_keeps_the_event_for_the_life_of_the_backend(
         backend.wait_event(_Event(pending=10**9), "stream")
     gc.collect()
     assert event_ref() is not None
+
+
+def test_a_timed_out_event_is_kept_even_if_the_version_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The event is kept before the version is read, so a failed read does
+    not release it either."""
+
+    def unreadable_version() -> int:
+        raise RuntimeError("hipRuntimeGetVersion failed")
+
+    monkeypatch.setattr(rocm_event_ipc, "_hip_runtime_version", unreadable_version)
+    backend = _backend(_Clock(), timeout_s=2.0)
+    event = _Event(pending=10**9)
+    event_ref = weakref.ref(event)
+
+    with pytest.raises(RuntimeError, match="hipRuntimeGetVersion"):
+        backend.wait_event(event, "stream")
+    del event
+    gc.collect()
+
+    assert event_ref() is not None
+
+
+def test_an_event_that_falls_back_to_the_stream_wait_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """From HIP 7.14 releasing a pending imported event does not block, so the
+    fallback leaves the event to its caller."""
+    _set_hip_runtime_version(monkeypatch, 71_400_000)
+    monkeypatch.setattr(rocm_event_ipc.logger, "warning", lambda *args: None)
+    backend = _backend(_Clock(), timeout_s=2.0)
+    event = _Event(pending=10**9)
+    event_ref = weakref.ref(event)
+
+    backend.wait_event(event, "stream")
+    del event
+    gc.collect()
+
+    assert event_ref() is None
 
 
 @pytest.mark.parametrize(

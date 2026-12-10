@@ -64,10 +64,9 @@ for kernels that need every compute unit at once (a persistent kernel with one
 workgroup per unit): such a kernel cannot start while the polling kernel holds
 a unit, and the polling kernel waits for an event recorded after it.
 
-The version is read with `rocm.bindings.hip.hipRuntimeGetVersion()` when a
-wait times out, rocm.bindings was imported since #6626. `torch.version.hip` is not used: it is the version PyTorch was
-built against and can differ from the loaded runtime (7.15 against 7.16 in a
-ROCm 10.0 image).
+The version is read when a wait times out, by calling `hipRuntimeGetVersion`
+through `ctypes` in the `libamdhip64` that `/proc/self/maps` lists for the
+process.
 
 ### A failed wait fails only its operation
 
@@ -89,7 +88,9 @@ affected beyond the 10 s the poll held the worker thread (see [Cost](#cost)).
 Releasing an imported event that is still pending also blocks the releasing
 thread until the event completes on these runtimes, which is never if the
 producer died. The backend therefore keeps every timed-out event for the life
-of the process, so that the operation's thread is free when it returns. An
+of the process, so that the operation's thread is free when it returns. The
+event is kept before the runtime version is read, so it is kept even if that
+read fails, and released only on the 7.14+ fallback. An
 engine step that has not completed after 10 s is taken to have a dead
 producer, so these events are not expected to complete; each costs one small
 object.
