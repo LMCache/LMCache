@@ -244,6 +244,26 @@ Source: ``lmcache/v1/multiprocess/config.py``
        sent a PING (still warming up, or died before its first request).
        Must be >= ``--worker-reap-timeout-seconds``. Generous by default so
        slow model warmup is never mistaken for a dead worker.
+   * - ``--hetero-tp-source-world-size``
+     - ``None`` (off)
+     - TP size that other engines of the same model store KV with. A lookup
+       that hits fewer than all chunks at its own TP size looks up the rest at
+       this TP size, and the retrieve copies only the reader's KV heads out of
+       those objects. For example, a TP2 decode engine can read the KV a TP1
+       prefill engine stored: ``--hetero-tp-source-world-size 1``.
+       Full-attention, non-MLA models only; no PP, DCP or sliding-window
+       layers on either side. The source engines must be plain TP on one
+       server: an object key does not say how a world size splits into TP and
+       PP, so a PP or DCP source would be read as TP and give **wrong KV**. A
+       source engine registered on this server is checked (it must report the
+       same KV head count and the object layout, so the same dtype and head
+       size); one on another server is not. A source object counts only
+       when it is in this server's host memory (DRAM or Device-DAX L1): with
+       ``--gds-l1-path`` set, or for objects a peer owns or borrowed from
+       shared CXL memory, a lookup finds no cross-TP hit and the engine
+       recomputes.
+       Needs ``--supported-transfer-mode lmcache_driven`` and no
+       ``--server-module``: the server refuses to start otherwise.
    * - ``--kv-load-policy``
      - ``DEFAULT``
      - Per-request choice between serving a lookup and letting the engine

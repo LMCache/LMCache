@@ -2,6 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TypedDict
 import threading
@@ -15,6 +16,7 @@ from lmcache.v1.distributed.api import (
     L1_ONLY_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
+    ReadPlan,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
@@ -52,6 +54,9 @@ class _LayoutDescEntry:
     shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
+    total_num_kv_heads: int | None = None
+    """KV heads of the whole model, or ``None`` when the engine did not
+    report it (MLA, or engines without the hint)."""
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -102,16 +107,18 @@ def finish_lookup_read(
     Args:
         ctx: The server context owning the registry and storage manager.
         key: The lookup's IPC key, naming the registration.
-        obj_keys: The object keys to release.
+        obj_keys: The object keys to release; a key may repeat.
         l1_owners: The L1 manager that holds each key, when known.
     """
     desc = ctx.layout_desc_registry.find_shard_replication_desc(
         key.model_name, key.world_size
     )
+    # A key listed n times (a source object several readers share, see
+    # ReadPlan) releases n times the per-reader count.
     by_read_locks: dict[int, list[ObjectKey]] = {}
-    for obj_key in obj_keys:
+    for obj_key, times in Counter(obj_keys).items():
         by_read_locks.setdefault(
-            desc.num_kv_readers(obj_key.object_group_id), []
+            times * desc.num_kv_readers(obj_key.object_group_id), []
         ).append(obj_key)
     for read_locks, group_keys in by_read_locks.items():
         ctx.storage_manager.finish_read_prefetched(
@@ -169,6 +176,7 @@ class LayoutDescRegistry:
         group_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC,
+        total_num_kv_heads: int | None = None,
     ) -> None:
         """Register a layout descriptor for a (model_name, world_size) pair.
 
@@ -193,6 +201,8 @@ class LayoutDescRegistry:
             shard_replication_desc: How each object group is spread over the kv ranks.
                 Empty (the default) stores every group per rank; otherwise it
                 describes every object group of ``attn_desc``.
+            total_num_kv_heads: KV heads of the whole model, used to map
+                heads across TP sizes; ``None`` if unknown.
 
         Raises:
             ValueError: If the chunk size, hash algorithm, or shard geometry
@@ -238,6 +248,7 @@ class LayoutDescRegistry:
                     group_layout_descs=group_layout_descs,
                     group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
                     shard_replication_desc=shard_replication_desc,
+                    total_num_kv_heads=total_num_kv_heads,
                 )
                 return
 
@@ -263,6 +274,11 @@ class LayoutDescRegistry:
             entry.attn_desc = attn_desc
             entry.group_layout_descs = group_layout_descs
             entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
+            # Kept only while every registration agrees: one that did not
+            # report it (engine-driven, PP, rows not split by head) must not
+            # be read as plain-TP heads.
+            if entry.total_num_kv_heads != total_num_kv_heads:
+                entry.total_num_kv_heads = None
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:
@@ -382,6 +398,24 @@ class LayoutDescRegistry:
             if entry is None:
                 return None
             return entry.group_unfull_chunk_layout_descs or entry.group_layout_descs
+
+    def find_total_num_kv_heads(self, model_name: str, world_size: int) -> int | None:
+        """Look up the model-wide KV head count registered for a pair.
+
+        Args:
+            model_name: The model name.
+            world_size: The world size.
+
+        Returns:
+            The head count, or ``None`` if the pair is unregistered, or any
+            registration since it was first registered did not report the
+            same count.
+        """
+        with self._lock:
+            entry = self._registry.get((model_name, world_size))
+            if entry is None:
+                return None
+            return entry.total_num_kv_heads
 
     def find_attn_desc(self, model_name: str, world_size: int) -> AttnWindowDesc:
         """Look up the attention-window descriptor for a pair.
@@ -555,6 +589,18 @@ class MPCacheServerContext:
     def storage_manager(self) -> StorageManager:
         """The storage manager instance."""
         return self._storage_manager
+
+    def get_read_plan(self, request_id: str) -> ReadPlan:
+        """Get the read plan of a request's lookup; empty if there is none.
+
+        Args:
+            request_id: Request whose lookup recorded the plan.
+
+        Returns:
+            Hit keys mapped to the segments they are read from.
+        """
+        session = self._session_manager.get(request_id)
+        return session.get_read_plan() if session is not None else {}
 
     def get_read_owners(self, request_id: str) -> dict[ObjectKey, int] | None:
         """Get the exact prefetch owners for a request, or None for legacy single L1.

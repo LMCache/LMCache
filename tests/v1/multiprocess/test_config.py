@@ -440,3 +440,18 @@ def test_kv_load_policy_default_and_flag():
         _parse_mp(["--kv-load-policy", "my_pkg.policies:Custom"]).kv_load_policy
         == "my_pkg.policies:Custom"
     )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--supported-transfer-mode", "engine_driven"],
+        ["--supported-transfer-mode", "auto"],
+        ["--server-module", '{"module_path": "some.module"}'],
+    ],
+)
+def test_hetero_tp_source_refused_where_locks_skip_the_read_plan(argv):
+    """A cross-TP source needs every lock consumer to follow the read plan."""
+    with pytest.raises(ValueError, match="hetero-tp-source-world-size"):
+        _parse_mp(["--hetero-tp-source-world-size", "1", *argv])
+    assert _parse_mp(["--hetero-tp-source-world-size", "1"])

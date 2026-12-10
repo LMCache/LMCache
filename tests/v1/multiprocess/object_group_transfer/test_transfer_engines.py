@@ -4,6 +4,7 @@ and the copy path of each run. Copy paths are stubbed, so no CUDA build is
 needed."""
 
 # Standard
+from typing import Callable
 from unittest.mock import MagicMock
 
 # Third Party
@@ -11,6 +12,8 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.api import RowSpan
+from lmcache.v1.common.assembled_chunk import AssembledChunk
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
@@ -18,6 +21,7 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    assembled_dma,
     dispatch,
     gpu_dma,
     transfer_kv_per_object_group,
@@ -42,6 +46,7 @@ import lmcache.lmcache_native as lmcache_native
 GPU = TransferEngine.GPU_DMA
 NVME = TransferEngine.NVME_DMA
 NIC = TransferEngine.NIC_DMA
+ASM = TransferEngine.ASSEMBLED_DMA
 
 
 _TAGS_BY_L1 = {
@@ -78,10 +83,20 @@ def _peer() -> MemoryObj:
     return _owned_by(3)
 
 
-def _objects(pattern: str) -> list[MemoryObj | None]:
+def _assembled() -> AssembledChunk:
+    return MagicMock(spec=AssembledChunk)
+
+
+def _objects(pattern: str) -> list[MemoryObj | AssembledChunk | None]:
     """``h`` host object, ``s`` storage-backed object, ``p`` object a peer
-    owns, ``-`` missing."""
-    make = {"h": _host, "s": _storage, "p": _peer, "-": lambda: None}
+    owns, ``a`` assembled chunk, ``-`` missing."""
+    make: dict[str, Callable[[], MemoryObj | AssembledChunk | None]] = {
+        "h": _host,
+        "s": _storage,
+        "p": _peer,
+        "a": _assembled,
+        "-": lambda: None,
+    }
     return [make[c]() for c in pattern]
 
 
@@ -140,6 +155,21 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
     assert released == [] and obj.is_valid()
 
 
+def test_an_assembled_chunk_selects_its_own_engine():
+    assert select_engine(_cache_context(), _assembled()) is ASM
+
+
+def test_assembled_chunks_are_only_staged_host_to_device() -> None:
+    """Assembled chunks are a read-side source: staging one D2H is refused."""
+    with pytest.raises(ValueError):
+        stage(
+            ASM,
+            [_assembled()],
+            [MagicMock()],
+            lmcache_native.TransferDirection.D2H,
+        )
+
+
 def test_staging_an_object_a_peer_owns_is_not_implemented():
     with pytest.raises(NotImplementedError):
         stage(
@@ -169,6 +199,44 @@ def _step(
         launch_kernels,
         lmcache_native.TransferDirection.H2D,
     )
+
+
+@pytest.mark.parametrize(
+    "l1_manager_id, staged",
+    [
+        (1, True),  # DRAM
+        (4, True),  # Device-DAX
+        (None, True),  # no L1: host memory
+        (5, False),  # a borrow from shared CXL memory: no local bytes
+        (2, False),  # GDS
+        (3, False),  # owned by a peer
+    ],
+)
+def test_assembled_sources_must_be_local_host_memory_by_their_l1_tags(
+    monkeypatch: pytest.MonkeyPatch, l1_manager_id: int | None, staged: bool
+) -> None:
+    """An assembled chunk reads only sources whose L1 tags say local host
+    memory (GPU DMA moves them and they are not borrowed), whatever their
+    class; any other source is refused before the step stages or launches
+    anything."""
+    stages: list[tuple] = []
+    monkeypatch.setattr(
+        assembled_dma.AssembledDmaEngine,
+        "stage",
+        lambda self, *args: stages.append(args),
+    )
+    chunk = MagicMock(spec=AssembledChunk)
+    chunk.parts = ((_owned_by(l1_manager_id), (RowSpan(0, 0, 8),)),)
+    calls: list = []
+    step = _step([chunk], [MagicMock()], calls)
+
+    if staged:
+        run_step(ASM, _cache_context(), step)
+        assert len(stages) == 1
+    else:
+        with pytest.raises(ValueError):
+            run_step(ASM, _cache_context(), step)
+        assert stages == [] and not [c for c in calls if c[0] == "launch"]
 
 
 @pytest.fixture
@@ -327,6 +395,7 @@ def test_a_retrieve_is_queued_once_after_every_context_reported(
         # ... or the previous one when nothing follows it.
         ("ss--", [(NVME, 0, 4)]),
         ("---", [(GPU, 0, 3)]),
+        ("hhaah", [(GPU, 0, 2), (ASM, 2, 4), (GPU, 4, 5)]),
     ],
 )
 def test_chunks_split_into_consecutive_same_engine_runs(pattern, expected):
@@ -379,6 +448,42 @@ def test_each_run_goes_to_its_engine_in_chunk_order(monkeypatch):
         ("nic_dma", (2, 5)),
         ("nvme_dma", (5, 6)),
         ("plan", (6, 7)),
+    ]
+
+
+def test_assembled_chunks_skip_the_direct_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the direct path available, plain host runs take it and the
+    assembled chunks between them are staged by their own engine."""
+    calls: list[tuple[str, tuple[int, int]]] = []
+    monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: True)
+    monkeypatch.setattr(gpu_dma, "direct_transfer_supported", lambda *a: True)
+    monkeypatch.setattr(
+        gpu_dma,
+        "run_direct_transfer",
+        lambda *a, **k: calls.append(("direct", k["chunk_range"])),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "run_staged_loop",
+        lambda *a, **k: calls.append((k["run_step"].args[0].value, k["chunk_range"])),
+    )
+    transfer_kv_per_object_group(
+        _cache_context(),
+        block_ids_gpu=[MagicMock()],
+        memory_objs=_objects("hhaah"),
+        object_group_id=0,
+        batch_size=4,
+        skip_first_n_tokens=0,
+        direction=lmcache_native.TransferDirection.H2D,
+        transfer_key="test",
+        block_ids_host=[[1, 2]],
+    )
+    assert calls == [
+        ("direct", (0, 2)),
+        ("assembled_dma", (2, 4)),
+        ("direct", (4, 5)),
     ]
 
 

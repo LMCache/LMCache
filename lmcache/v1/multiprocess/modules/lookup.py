@@ -19,6 +19,7 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
+    read_plan_source_keys,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -33,6 +34,7 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     ModuleBuildContext,
 )
+from lmcache.v1.multiprocess.hetero_kv_view import HeteroKVView
 from lmcache.v1.multiprocess.kv_load_policy import (
     DefaultKVLoadPolicy,
     KVLoadContext,
@@ -294,15 +296,24 @@ class LookupModule(DiscoverableModule):
                 build_ctx.mp_config.kv_load_policy,
                 build_ctx.mp_config.runtime_plugin_config.extra_config,
             ),
+            hetero_tp_source_world_size=(
+                build_ctx.mp_config.hetero_tp_source_world_size
+            ),
         )
 
     def __init__(
         self,
         ctx: MPCacheServerContext,
         load_policy: KVLoadPolicy = _DEFAULT_LOAD_POLICY,
+        hetero_tp_source_world_size: int | None = None,
     ) -> None:
         self._ctx = ctx
         self._load_policy = load_policy
+        # Every prefetch goes through the view, so a lookup can complete its
+        # hit from another TP size without knowing it.
+        self._prefetch = HeteroKVView(
+            ctx.storage_manager, ctx.layout_desc_registry, hetero_tp_source_world_size
+        )
         self._prefetch_jobs: dict[str, _PrefetchJob] = {}
         self._prefetch_job_lock = threading.Lock()
         ctx.session_manager.destroy_listeners.append(self._release_unconsumed_lookup)
@@ -577,7 +588,7 @@ class LookupModule(DiscoverableModule):
                 shard_replication_desc,
             ),
         )
-        handle = self._ctx.storage_manager.submit_prefetch_task(
+        handle = self._prefetch.submit_prefetch_task(
             spec,
             external_request_id=key.request_id,
         )
@@ -667,7 +678,7 @@ class LookupModule(DiscoverableModule):
             )
             return 0
 
-        if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
+        if not self._prefetch.wait_prefetch_status(job.handle, timeout):
             return None
         return self.query_prefetch_status(request_id)
 
@@ -704,10 +715,12 @@ class LookupModule(DiscoverableModule):
             key: Cache key whose read locks should be released.
             tp_size: Legacy wire field; ignored (kept for payload arity).
             extra_ranges: Lock ranges left over from this request's earlier,
-                abandoned lookups, as ``(start, end)`` token pairs. Each end
-                must be that lookup's hit boundary, so the range resolves to
-                exactly the keys it locked (sliding-window groups translate
-                from the hit).
+                abandoned lookups, and tails of the current hit, as
+                ``(start, end)`` token pairs. An abandoned lookup's range is
+                ``(its start, its hit boundary)``, so it resolves to exactly
+                the keys that lookup locked (sliding-window groups translate
+                from the hit); a range that matches the current lookup, or no
+                abandoned one, is released as the current lookup's.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes the server cannot use
@@ -760,29 +773,52 @@ class LookupModule(DiscoverableModule):
         lock_floor = lookup_key.start if lookup_key is not None else 0
         obj_keys: list[ObjectKey] = []
         if key.start < key.end:
-            # The lookup never locked below its own ``start``.
+            # The lookup never locked below its own ``start``. Keys it read
+            # from other objects release those objects' locks instead.
             obj_keys.extend(
-                resolve_prefetched_obj_keys(
-                    self._ctx,
-                    replace(key, start=max(key.start, lock_floor)),
-                    hit_chunks,
-                    session.prefetch_locked_gids,
+                read_plan_source_keys(
+                    resolve_prefetched_obj_keys(
+                        self._ctx,
+                        replace(key, start=max(key.start, lock_floor)),
+                        hit_chunks,
+                        session.prefetch_locked_gids,
+                    ),
+                    session.get_read_plan(),
                 )
             )
+        # Each extra range is released as the lookup that locked it: an
+        # earlier lookup a re-lookup replaced, or a tail of the current hit.
+        # A range ends at that lookup's hit boundary.
+        extra_releases: list[tuple[list[ObjectKey], dict[ObjectKey, int]]] = []
         for range_start, range_end in extra_ranges:
             if range_start >= range_end:
                 continue
-            # An abandoned lookup's range ends at its hit boundary, so the
-            # range is its own lock model: resolve with that hit, not the
-            # current lookup's.
-            obj_keys.extend(
+            locks = session.lookup_locks_for(range_start, range_end // chunk_size)
+            if locks is None:
+                logger.warning(
+                    "Request %s frees [%d, %d), a range of no kept lookup; its "
+                    "locks are left to the read-lock TTL.",
+                    session.request_id,
+                    range_start,
+                    range_end,
+                )
+                continue
+            range_keys = read_plan_source_keys(
                 resolve_prefetched_obj_keys(
                     self._ctx,
                     replace(key, start=range_start, end=range_end),
                     range_end // chunk_size,
-                    session.prefetch_locked_gids,
-                )
+                    locks.locked_gids,
+                ),
+                locks.read_plan,
             )
+            if range_keys:
+                extra_releases.append((range_keys, locks.l1_owners))
+        # Only the free that carries the extra ranges names every range the
+        # replaced lookups left; a tail free sent before it (multi-server hit
+        # mismatch) must not forget them.
+        if extra_ranges:
+            session.drop_replaced_lookups()
         # A key ending at the unfull chunk the lookup locked releases it too.
         # The lookup's retained owners name every key it locked, so a key
         # ending anywhere else releases no unfull chunk.
@@ -797,12 +833,20 @@ class LookupModule(DiscoverableModule):
             locked_keys = session.get_prefetch_owners()
             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
                 obj_keys.extend(unfull_obj_keys)
-        if not obj_keys:
+        if not obj_keys and not extra_releases:
             return
 
-        finish_lookup_read(
-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
-        )
+        # None on a single L1, where releases need no owners.
+        current_owners = self._ctx.get_read_owners(key.request_id)
+        if obj_keys:
+            finish_lookup_read(self._ctx, key, obj_keys, current_owners)
+        for range_keys, owners in extra_releases:
+            finish_lookup_read(
+                self._ctx,
+                key,
+                range_keys,
+                owners if current_owners is not None else None,
+            )
 
     @request_handler(HandlerType.BLOCKING)
     def end_session(self, request_id: str) -> None:
@@ -968,7 +1012,7 @@ class LookupModule(DiscoverableModule):
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
-        result = self._ctx.storage_manager.query_prefetch_status(job.handle)
+        result = self._prefetch.query_prefetch_status(job.handle)
         if result is None:
             return None
         if job.row_windows:
@@ -1010,6 +1054,7 @@ class LookupModule(DiscoverableModule):
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
             {**result.l1_owners, **unfull_chunk_owners},
+            result.read_plan,
         )
 
         chunk_size = job.chunk_size
@@ -1182,7 +1227,7 @@ class LookupModule(DiscoverableModule):
             job = self._prefetch_jobs.pop(session.request_id, None)
         if job is None:
             return
-        l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+        l1_owners = self._prefetch.abandon_prefetch_task(job.handle)
         if not l1_owners:
             return
         if session.lookup_ipc_key is None:
