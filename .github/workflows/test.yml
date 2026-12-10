@@ -390,5 +390,5 @@ jobs:
           pytest -q tests/v1/multiprocess/transport/grpc_impl/test_grpc_native_server.py \
             tests/v1/distributed/test_p2p.py \
             tests/v1/multiprocess/test_grpc_transport.py \
-            tests/v1/client/transport/grpc_impl/test_grpc_real_server.py \
+            tests/v1/transport/grpc/test_grpc_real_server.py \
             tests/v1/multiprocess/test_worker_liveness.py

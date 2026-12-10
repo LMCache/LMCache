@@ -24,6 +24,12 @@ from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.kv_format.types import DiscoverableKVCache
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -85,14 +91,14 @@ class _FakeEvent:
         del stream
 
 
-def _patch_request_client_factory(
+def _patch_request_client(
     monkeypatch: pytest.MonkeyPatch,
     client: MagicMock,
 ) -> None:
-    """Make the transport-neutral factory return the supplied client."""
-    factory = MagicMock(name="request_client_factory")
-    factory.create.return_value = client
-    monkeypatch.setattr(atom_adapter, "RequestClientFactory", factory)
+    """Make the adapter construct the supplied client."""
+    monkeypatch.setattr(
+        atom_adapter, "GrpcMultiprocessClient", MagicMock(return_value=client)
+    )
 
 
 @pytest.fixture
@@ -102,7 +108,7 @@ def worker_with_transfer_context(
     """Construct a worker with its request and transfer boundaries stubbed."""
     client = MagicMock(name="req_client")
     transfer_context = MagicMock(name="transfer_context")
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     monkeypatch.setattr(
         atom_adapter,
@@ -178,8 +184,10 @@ def test_lookup_uses_block_aligned_server_chunk_size(
 ) -> None:
     """ATOM lookup boundaries use the block-aligned server minimum."""
     client = MagicMock(name="req_client")
-    client.get_chunk_size.return_value.result.return_value = 250
-    _patch_request_client_factory(monkeypatch, client)
+    client.get_chunk_size.return_value.result.return_value = (
+        management_pb.GetChunkSizeResponse(chunk_size=250)
+    )
+    _patch_request_client(monkeypatch, client)
     scheduler = AtomMPSchedulerAdapter(
         server_url="tcp://127.0.0.1:5555",
         context=None,
@@ -190,7 +198,7 @@ def test_lookup_uses_block_aligned_server_chunk_size(
 
     scheduler.maybe_submit_lookup_request("request-1", list(range(300)))
 
-    assert client.lookup.call_args.args[0].end == 256
+    assert client.lookup.call_args.args[0].key.end == 256
 
 
 def test_atom_lookup_submits_valid_reader_count(
@@ -198,10 +206,10 @@ def test_atom_lookup_submits_valid_reader_count(
 ) -> None:
     """Scheduler lookups declare one reader for each rank-local object."""
     client = MagicMock(name="req_client")
-    future: MessagingFuture[None] = MessagingFuture()
-    future.set_result(None)
+    future: MessagingFuture[lookup_pb.LookupResponse] = MessagingFuture()
+    future.set_result(lookup_pb.LookupResponse())
     client.lookup.return_value = future
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     scheduler = AtomMPSchedulerAdapter(
         server_url="tcp://127.0.0.1:5555",
@@ -214,7 +222,7 @@ def test_atom_lookup_submits_valid_reader_count(
     scheduler.maybe_submit_lookup_request("request-1", list(range(300)))
 
     lookup_call = client.lookup.call_args
-    assert lookup_call.args[1] == 2
+    assert lookup_call.args[0].tp_size == 2
 
 
 def test_the_scheduler_lookup_uses_the_salted_key(
@@ -222,10 +230,10 @@ def test_the_scheduler_lookup_uses_the_salted_key(
 ) -> None:
     """A lookup has to name the same tenant the store was written under."""
     client = MagicMock(name="req_client")
-    future: MessagingFuture[None] = MessagingFuture()
-    future.set_result(None)
+    future: MessagingFuture[lookup_pb.LookupResponse] = MessagingFuture()
+    future.set_result(lookup_pb.LookupResponse())
     client.lookup.return_value = future
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     scheduler = AtomMPSchedulerAdapter(
         server_url="tcp://127.0.0.1:5555",
@@ -240,7 +248,7 @@ def test_the_scheduler_lookup_uses_the_salted_key(
         "request-1", [], chunk_hashes=bytes([7]) * 32, cache_salt="tenant-a"
     )
 
-    key = client.lookup.call_args.args[0]
+    key = client.lookup.call_args.args[0].key
     assert key.cache_salt == "tenant-a"
 
 
@@ -352,9 +360,10 @@ def test_atom_heartbeat_runs_recovery_before_publishing_health(
     """A successful ping only restores health after re-registration succeeds."""
     ping_results = iter([False, True])
 
-    def ping(_instance_id: int) -> MessagingFuture[Any]:
+    def ping(request: management_pb.PingRequest) -> MessagingFuture[Any]:
+        assert request.instance_id == 7
         future: MessagingFuture[Any] = MessagingFuture()
-        future.set_result(next(ping_results))
+        future.set_result(management_pb.PingResponse(ok=next(ping_results)))
         return future
 
     client = MagicMock()
@@ -390,7 +399,7 @@ def test_atom_adapter_constructor_closes_client_on_failure(
 ) -> None:
     """GET_CHUNK_SIZE and validation failures do not leak the request client."""
     client = MagicMock(name="req_client")
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     if failure_kind == "chunk_query":
         monkeypatch.setattr(
             atom_adapter,
@@ -416,7 +425,7 @@ def test_atom_constructor_preserves_error_when_client_close_fails(
     """Cleanup errors cannot replace the constructor's original failure."""
     client = MagicMock(name="req_client")
     client.close.side_effect = RuntimeError("close failed")
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     monkeypatch.setattr(
         atom_adapter,
         "_get_chunk_size",
@@ -721,7 +730,7 @@ def test_atom_shutdown_discards_late_recovery_registration(
 
     recovery_context.register.side_effect = delayed_register
     contexts = iter([initial_context, recovery_context])
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     monkeypatch.setattr(
         atom_adapter,
@@ -791,7 +800,7 @@ def test_atom_heartbeat_publish_and_start_are_one_lifecycle_transition(
 
     client = MagicMock(name="req_client")
     transfer_context = MagicMock(name="transfer_context")
-    _patch_request_client_factory(monkeypatch, client)
+    _patch_request_client(monkeypatch, client)
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     monkeypatch.setattr(
         atom_adapter,
@@ -1043,7 +1052,7 @@ def _hashing_worker(
         getattr(transfer_context, name).side_effect = lambda *args, **kw: (
             MessagingFuture()
         )
-    _patch_request_client_factory(monkeypatch, MagicMock(name="req_client"))
+    _patch_request_client(monkeypatch, MagicMock(name="req_client"))
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
     monkeypatch.setattr(
         atom_adapter,

@@ -5,11 +5,12 @@
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Sequence, cast
 import threading
 import time
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -58,13 +59,20 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
     get_event_ipc_backend,
 )
-from lmcache.v1.platform.base.ipc_wrapper import KVCache, set_fd_resolver
+from lmcache.v1.platform.base.ipc_wrapper import (
+    DeviceIPCWrapper,
+    KVCache,
+    set_fd_resolver,
+)
 from lmcache.v1.platform.cache_context import create_cache_context
 from lmcache.v1.platform.fd_channel import (
     FdChannelServer,
@@ -72,6 +80,14 @@ from lmcache.v1.platform.fd_channel import (
     is_fd_channel_supported,
 )
 from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import (
+    cache_key_from_proto,
+    engine_group_info_from_proto,
+)
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -541,6 +557,43 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
     @request_handler()
     def register_kv_cache(
+        self, request: lmcache_driven_pb.RegisterKvCacheRequest
+    ) -> lmcache_driven_pb.RegisterKvCacheResponse:
+        """Register a worker's paged KV cache and its optional event profile."""
+        profile = self.register_paged_cache(
+            request.instance_id,
+            [
+                DeviceIPCWrapper.Deserialize(item.descriptor_payload)
+                for item in request.kv_cache
+            ],
+            request.model_name,
+            request.world_size,
+            EngineType(request.engine_type),
+            cast(
+                LayoutHints,
+                msgspec.msgpack.decode(request.encoded_layout_hints, type=dict)
+                if request.encoded_layout_hints
+                else {},
+            ),
+            [engine_group_info_from_proto(item) for item in request.engine_group_infos],
+            KVEventProfile(
+                profile_id=request.event_profile.profile_id,
+                block_size=request.event_profile.block_size,
+            )
+            if request.HasField("event_profile")
+            else None,
+            request.chunk_size if request.HasField("chunk_size") else None,
+            request.worker_set_id if request.HasField("worker_set_id") else None,
+        )
+        return lmcache_driven_pb.RegisterKvCacheResponse(
+            result=common_pb.KVEventProfile(
+                profile_id=profile.profile_id, block_size=profile.block_size
+            )
+            if profile is not None
+            else None
+        )
+
+    def register_paged_cache(
         self,
         instance_id: int,
         kv_caches: KVCache,
@@ -743,19 +796,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
     @request_handler()
     def unregister_kv_cache(
-        self, instance_id: int | None = None, worker_set_id: str | None = None
-    ) -> None:
-        """Remove one instance or every current registration in a worker set.
-
-        For set cleanup, the caller must confirm all workers have stopped.
-
-        Args:
-            instance_id: Individual worker ID, mutually exclusive with the set.
-            worker_set_id: Non-empty opaque execution-unit ID, or None.
-
-        Raises:
-            InvalidRequestError: Unless exactly one valid target is supplied.
-        """
+        self, request: lmcache_driven_pb.UnregisterKvCacheRequest
+    ) -> lmcache_driven_pb.UnregisterKvCacheResponse:
+        """Remove one instance or every registration in a worker set."""
+        instance_id = request.instance_id if request.HasField("instance_id") else None
+        worker_set_id = (
+            request.worker_set_id if request.HasField("worker_set_id") else None
+        )
         if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
             raise InvalidRequestError(
                 "Specify exactly one instance_id or non-empty worker_set_id"
@@ -774,7 +821,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             logger.warning(
                 "No registered GPU context found for instance ID %d", instance_id
             )
-            return
+            return lmcache_driven_pb.UnregisterKvCacheResponse()
 
         if worker_set_id is not None and ids:
             logger.warning(
@@ -792,24 +839,24 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             logger.info(
                 "Worker set %r released %d GPU instances", worker_set_id, len(ids)
             )
+        return lmcache_driven_pb.UnregisterKvCacheResponse()
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def store(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        gpu_block_ids: list[list[int]],
-        event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
-        """Store the GPU KV cache blocks to CPU; see store_with_chunk_mask."""
+        self, request: lmcache_driven_pb.StoreRequest
+    ) -> lmcache_driven_pb.StoreResponse:
+        """Store the GPU KV cache blocks to CPU."""
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        gpu_block_ids = [list(item.block_ids) for item in request.gpu_block_ids]
+        event_ipc_handle = request.event_ipc_handle
         handle, ok, _ = self.store_with_chunk_mask(
             key, instance_id, gpu_block_ids, event_ipc_handle
         )
-        return handle, ok
+        return lmcache_driven_pb.StoreResponse(
+            result=common_pb.EventIpcHandleResult(event_ipc_handle=handle, success=ok)
+        )
 
     def store_with_chunk_mask(
         self,
@@ -1206,12 +1253,26 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             object_group_transfer=transfer_kv_per_object_group,
         )
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def retrieve(
+        self, request: lmcache_driven_pb.RetrieveRequest
+    ) -> lmcache_driven_pb.RetrieveResponse:
+        """Retrieve cached KV blocks into the GPU's paged KV cache."""
+        handle, success = self.retrieve_into_paged_cache(
+            cache_key_from_proto(request.key),
+            request.instance_id,
+            [list(item.block_ids) for item in request.gpu_block_ids],
+            request.event_ipc_handle,
+            request.skip_first_n_tokens,
+        )
+        return lmcache_driven_pb.RetrieveResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=handle, success=success
+            )
+        )
+
+    def retrieve_into_paged_cache(
         self,
         key: IPCCacheServerKey,
         instance_id: int,

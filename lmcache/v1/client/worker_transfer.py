@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Transfer context abstractions for LMCache multiprocess worker adapters."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import lcm
-from typing import Any, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
 import os
 import threading
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -25,12 +29,7 @@ from lmcache.v1.client.transfer_context.base import (
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
 from lmcache.v1.common.api import MemoryLayoutDesc
-from lmcache.v1.common.custom_types import (
-    EngineType,
-    GroupLayout,
-    RegisterEngineDrivenContextPayload,
-    RegisterEngineDrivenContextResponse,
-)
+from lmcache.v1.common.custom_types import EngineType, GroupLayout
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
@@ -53,8 +52,28 @@ from lmcache.v1.platform.kv_wrap import kv_wrapper_fds_delivered, wrap_kv_caches
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
+from lmcache.v1.transport.grpc.messages import (
+    block_ids_to_proto,
+    cache_key_to_proto,
+    device_ipc_to_proto,
+    engine_group_info_to_proto,
+    event_result_future,
+)
 import lmcache.lmcache_native as lmcache_native
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -105,7 +124,7 @@ def _supports_async_primitives() -> bool:
 
 def _build_engine_driven_context(
     instance_id: int,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     worker_set_id: str | None = None,
 ) -> "TransferContext":
     """Build the engine-driven context, async when device-capable else sync.
@@ -157,7 +176,7 @@ def _resolve_mode(mode: "str | MPTransferMode | None") -> MPTransferMode:
 def _build_lmcache_driven_context(
     device_type: str,
     instance_id: int,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     fd_channel_path: str,
     worker_set_id: str | None,
 ) -> "TransferContext":
@@ -277,7 +296,7 @@ class TransferContext(ABC):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         *,
         worker_set_id: str | None = None,
     ) -> None:
@@ -553,7 +572,7 @@ class LMCacheDrivenTransferContext(TransferContext):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         fd_channel_path: str = "",
         *,
         worker_set_id: str | None = None,
@@ -641,16 +660,22 @@ class LMCacheDrivenTransferContext(TransferContext):
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
             future = self._submit_registration(
                 lambda: self._req_client.register_kv_cache(
-                    self._instance_id,
-                    wrappers,
-                    model_name,
-                    world_size,
-                    engine_type,
-                    layout_hints or {},
-                    list(engine_group_infos),
-                    None,
-                    lmcache_chunk_tokens,
-                    self._worker_set_id,
+                    lmcache_driven_pb.RegisterKvCacheRequest(
+                        instance_id=self._instance_id,
+                        kv_cache=[device_ipc_to_proto(w) for w in wrappers],
+                        model_name=model_name,
+                        world_size=world_size,
+                        engine_type=engine_type.value,
+                        encoded_layout_hints=msgspec.msgpack.encode(layout_hints)
+                        if layout_hints
+                        else b"",
+                        engine_group_infos=[
+                            engine_group_info_to_proto(info)
+                            for info in engine_group_infos
+                        ],
+                        chunk_size=lmcache_chunk_tokens,
+                        worker_set_id=self._worker_set_id,
+                    )
                 )
             )
             future.result(timeout=mq_timeout)
@@ -687,7 +712,11 @@ class LMCacheDrivenTransferContext(TransferContext):
 
         """
         return self._submit_unregistration(
-            lambda: self._req_client.unregister_kv_cache(self._instance_id)
+            lambda: self._req_client.unregister_kv_cache(
+                lmcache_driven_pb.UnregisterKvCacheRequest(
+                    instance_id=self._instance_id
+                )
+            )
         )
 
     def register_q(
@@ -703,14 +732,20 @@ class LMCacheDrivenTransferContext(TransferContext):
         wrappers = wrap_kv_caches(q_caches)
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
             future = self._req_client.register_q_cache(
-                self._instance_id,
-                wrappers,
-                model_name,
-                world_size,
-                EngineType.VLLM,
-                layout_hints or {},
-                list(engine_group_infos),
-                self._chunk_size,
+                qstore_pb.RegisterQCacheRequest(
+                    instance_id=self._instance_id,
+                    kv_cache=[device_ipc_to_proto(w) for w in wrappers],
+                    model_name=model_name,
+                    world_size=world_size,
+                    engine_type=EngineType.VLLM.value,
+                    encoded_layout_hints=msgspec.msgpack.encode(layout_hints)
+                    if layout_hints
+                    else b"",
+                    engine_group_infos=[
+                        engine_group_info_to_proto(info) for info in engine_group_infos
+                    ],
+                    chunk_size=self._chunk_size,
+                )
             )
             future.result(timeout=mq_timeout)
 
@@ -749,8 +784,15 @@ class LMCacheDrivenTransferContext(TransferContext):
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        future = self._req_client.store(
-            key, self._instance_id, block_ids, event_ipc_handle
+        future = event_result_future(
+            self._req_client.store(
+                lmcache_driven_pb.StoreRequest(
+                    key=cache_key_to_proto(key),
+                    instance_id=self._instance_id,
+                    gpu_block_ids=block_ids_to_proto(block_ids),
+                    event_ipc_handle=event_ipc_handle,
+                )
+            )
         ).to_device_future(
             device=self._device,
             event_backend=self._event_backend,
@@ -777,8 +819,15 @@ class LMCacheDrivenTransferContext(TransferContext):
                 "Call register() before submit_q_store()."
             )
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        return self._req_client.store_q(
-            key, self._instance_id, block_ids, event_ipc_handle
+        return event_result_future(
+            self._req_client.store_q(
+                lmcache_driven_pb.StoreRequest(
+                    key=cache_key_to_proto(key),
+                    instance_id=self._instance_id,
+                    gpu_block_ids=block_ids_to_proto(block_ids),
+                    event_ipc_handle=event_ipc_handle,
+                )
+            )
         ).to_device_future(
             device=self._device,
             event_backend=self._event_backend,
@@ -821,12 +870,16 @@ class LMCacheDrivenTransferContext(TransferContext):
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        return self._req_client.retrieve(
-            key,
-            self._instance_id,
-            block_ids,
-            event_ipc_handle,
-            skip_first_n_tokens,
+        return event_result_future(
+            self._req_client.retrieve(
+                lmcache_driven_pb.RetrieveRequest(
+                    key=cache_key_to_proto(key),
+                    instance_id=self._instance_id,
+                    gpu_block_ids=block_ids_to_proto(block_ids),
+                    event_ipc_handle=event_ipc_handle,
+                    skip_first_n_tokens=skip_first_n_tokens,
+                )
+            )
         ).to_device_future(
             device=self._device,
             event_backend=self._event_backend,
@@ -877,7 +930,7 @@ class EngineDrivenTransferContext(TransferContext):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         *,
         worker_set_id: str | None = None,
     ) -> None:
@@ -1116,7 +1169,7 @@ class EngineDrivenTransferContext(TransferContext):
 
         future = self._submit_registration(
             lambda: self._req_client.register_kv_cache_engine_driven_context(
-                RegisterEngineDrivenContextPayload(
+                engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest(
                     instance_id=self._instance_id,
                     model_name=model_name,
                     world_size=world_size,
@@ -1127,7 +1180,10 @@ class EngineDrivenTransferContext(TransferContext):
                     use_mla=use_mla_flag,
                     chunk_size=chunk_tokens,
                     num_physical_slots=num_physical_slots,
-                    group_layouts=group_layouts,
+                    group_layouts=[
+                        engine_driven_pb.GroupLayout(**msgspec.structs.asdict(layout))
+                        for layout in group_layouts
+                    ],
                     worker_set_id=self._worker_set_id,
                 )
             )
@@ -1135,14 +1191,9 @@ class EngineDrivenTransferContext(TransferContext):
         response = future.result(timeout=mq_timeout)
         if self._is_closed():
             return
-        shm_name = ""
-        pool_size = 0
-        null_block_id = 0
-        if isinstance(response, RegisterEngineDrivenContextResponse):
-            shm_name = response.shm_name
-            pool_size = response.pool_size
-            null_block_id = response.null_block_id
-        self._null_block_id = null_block_id
+        shm_name = response.shm_name
+        pool_size = response.pool_size
+        self._null_block_id = response.null_block_id
 
         metadata = EngineDrivenContextMetadata(
             layout_desc=layout_desc,
@@ -1175,7 +1226,9 @@ class EngineDrivenTransferContext(TransferContext):
         """
         return self._submit_unregistration(
             lambda: self._req_client.unregister_kv_cache_engine_driven_context(
-                self._instance_id
+                engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest(
+                    instance_id=self._instance_id
+                )
             )
         )
 
@@ -1722,7 +1775,7 @@ def create_transfer_context(
     kv_caches: dict[str, torch.Tensor],
     *,
     instance_id: int,
-    req_client: RequestClient,
+    req_client: GrpcMultiprocessClient,
     mode: "str | MPTransferMode | None" = None,
     fd_channel_path: str = "",
     worker_set_id: str | None = None,

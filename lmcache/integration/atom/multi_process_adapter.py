@@ -7,6 +7,9 @@ ATOM-specific cache geometry stays in the ATOM connector; engine-neutral
 transport and device-event futures stay under :mod:`lmcache.v1.multiprocess`.
 """
 
+# Future
+from __future__ import annotations
+
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,7 +23,6 @@ import torch
 # First Party
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
 from lmcache.v1.client.heartbeat import HeartbeatThread
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
 from lmcache.v1.common.custom_types import (
     CHUNK_HASH_BYTES,
@@ -33,7 +35,14 @@ from lmcache.v1.common.group_view import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 logger = init_logger(__name__)
 
@@ -50,7 +59,7 @@ class _IpcEvent(Protocol):
 
 
 def _get_chunk_size(
-    client: RequestClient, timeout: float, required_alignment: int
+    client: GrpcMultiprocessClient, timeout: float, required_alignment: int
 ) -> int:
     """Resolve the server minimum to the ATOM block alignment.
 
@@ -62,7 +71,11 @@ def _get_chunk_size(
     Returns:
         The server minimum rounded up to ``required_alignment``.
     """
-    server_minimum = client.get_chunk_size().result(timeout)
+    server_minimum = (
+        client.get_chunk_size(management_pb.GetChunkSizeRequest())
+        .result(timeout)
+        .chunk_size
+    )
     return (
         (server_minimum + required_alignment - 1) // required_alignment
     ) * required_alignment
@@ -151,7 +164,7 @@ class AtomMPSchedulerAdapter:
         client_chunk_hashes: bool = False,
     ) -> None:
         # ``context`` is unused; ATOM still passes a ZMQ context.
-        client = RequestClientFactory.create(server_url)
+        client = GrpcMultiprocessClient(server_url)
         self._model_name = model_name
         self._parallel = parallel_config
         self._mq_timeout = mq_timeout
@@ -229,9 +242,11 @@ class AtomMPSchedulerAdapter:
             chunk_hashes=chunk_hashes,
             cache_salt=cache_salt,
         )
-        self._client.lookup(key, self._parallel.tp_size).result(
-            timeout=self._mq_timeout
-        )
+        self._client.lookup(
+            lookup_pb.LookupRequest(
+                key=cache_key_to_proto(key), tp_size=self._parallel.tp_size
+            )
+        ).result(timeout=self._mq_timeout)
         self._pending_lookups.add(request_id)
 
     def check_lookup_result(self, request_id: str) -> int | None:
@@ -240,12 +255,12 @@ class AtomMPSchedulerAdapter:
             return self._lookup_results[request_id]
         if request_id not in self._pending_lookups:
             return 0
-        result = self._client.query_prefetch_status(request_id).result(
-            timeout=self._mq_timeout
-        )
-        if result is None:
+        result = self._client.query_prefetch_status(
+            lookup_pb.QueryPrefetchStatusRequest(request_id=request_id)
+        ).result(timeout=self._mq_timeout)
+        if not result.HasField("chunk_count"):
             return None
-        matched_tokens = int(result)
+        matched_tokens = int(result.chunk_count)
         self._lookup_results[request_id] = matched_tokens
         return matched_tokens
 
@@ -282,7 +297,11 @@ class AtomMPSchedulerAdapter:
             chunk_hashes=chunk_hashes,
             cache_salt=cache_salt,
         )
-        self._client.free_lookup_locks(key, self._parallel.tp_size)
+        self._client.free_lookup_locks(
+            lookup_pb.FreeLookupLocksRequest(
+                key=cache_key_to_proto(key), tp_size=self._parallel.tp_size
+            )
+        )
 
     def cleanup_lookup_result(self, request_id: str) -> None:
         """Discard client-side lookup state after handoff or cleanup."""
@@ -293,7 +312,7 @@ class AtomMPSchedulerAdapter:
         """Ask the LMCache server to release request-scoped state."""
         if self._hash_cache is not None:
             self._hash_cache.drop(request_id)
-        self._client.end_session(request_id)
+        self._client.end_session(lookup_pb.EndSessionRequest(request_id=request_id))
 
     def shutdown(self) -> None:
         """Close the scheduler-side request client."""
@@ -379,7 +398,7 @@ class AtomMPWorkerAdapter:
         client_chunk_hashes: bool = False,
     ) -> None:
         # ``context`` is unused; ATOM still passes a ZMQ context.
-        client = RequestClientFactory.create(server_url)
+        client = GrpcMultiprocessClient(server_url)
         self._model_name = model_name
         self._block_size = block_size
         self._parallel = parallel_config

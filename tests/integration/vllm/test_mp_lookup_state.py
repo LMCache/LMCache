@@ -16,7 +16,11 @@ import pytest
 from lmcache.integration.vllm.mp_lookup_state import LookupState
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 TOKENS_PER_CHUNK = 64
 
@@ -54,7 +58,7 @@ class WaitRecorder(MessagingFuture[Any]):
 
 
 class FakeClient:
-    """RequestClient stub that hands out futures the test completes."""
+    """GrpcMultiprocessClient stub that hands out futures the test completes."""
 
     def __init__(self) -> None:
         self.lookups: list[MessagingFuture[Any]] = []
@@ -65,16 +69,18 @@ class FakeClient:
         self.violations: list[str] = []
         self.lock = threading.Lock()
 
-    def lookup(self, key: IPCCacheServerKey, tp_size: int) -> MessagingFuture[Any]:
+    def lookup(self, request: lookup_pb.LookupRequest) -> MessagingFuture[Any]:
         """Return the next prepared LOOKUP future, or a pending one."""
-        assert tp_size == 1
+        assert request.tp_size == 1
         future = self.next_lookups.popleft() if self.next_lookups else MessagingFuture()
         self.lookups.append(future)
         return future
 
-    def query_prefetch_status(self, request_id: str) -> MessagingFuture[Any]:
+    def query_prefetch_status(
+        self, request: lookup_pb.QueryPrefetchStatusRequest
+    ) -> MessagingFuture[Any]:
         """Return the next prepared status future, or a pending one."""
-        assert request_id == "r"
+        assert request.request_id == "r"
         with self.lock:
             # Recorded as well as raised: a raise inside a done-callback is
             # only logged.
@@ -90,11 +96,11 @@ class FakeClient:
         return future
 
     def free_lookup_locks(
-        self, key: IPCCacheServerKey, tp_size: int
+        self, request: lookup_pb.FreeLookupLocksRequest
     ) -> MessagingFuture[Any]:
         """Record a released lock range."""
-        self.frees.append(key)
-        return ready(None)
+        self.frees.append(cache_key_from_proto(request.key))
+        return ready(lookup_pb.FreeLookupLocksResponse())
 
     def pending_query(self) -> MessagingFuture[Any] | None:
         """Return the status query in flight, if any."""
@@ -102,6 +108,14 @@ class FakeClient:
             if self.queries and not self.queries[-1].query():
                 return self.queries[-1]
         return None
+
+
+ACK = lookup_pb.LookupResponse()
+
+
+def prefetch_status(tokens: int | None = None) -> lookup_pb.QueryPrefetchStatusResponse:
+    """Return a status reply, pending when ``tokens`` is None."""
+    return lookup_pb.QueryPrefetchStatusResponse(chunk_count=tokens)
 
 
 def ready(value: Any) -> MessagingFuture[Any]:
@@ -131,7 +145,10 @@ def make_state(
     clients = [FakeClient() for _ in range(count)]
     state = LookupState(
         make_key(),
-        {f"s{i}": cast(RequestClient, client) for i, client in enumerate(clients)},
+        {
+            f"s{i}": cast(GrpcMultiprocessClient, client)
+            for i, client in enumerate(clients)
+        },
         tp_size=1,
         tokens_per_chunk=TOKENS_PER_CHUNK,
         timeout=timeout,
@@ -165,10 +182,10 @@ def test_each_server_is_queried_after_its_own_ack() -> None:
     assert state.on_scheduler_check() == []
     assert not first.queries and not second.queries
 
-    first.lookups[0].set_result(None)
+    first.lookups[0].set_result(ACK)
     assert len(first.queries) == 1 and not second.queries
 
-    second.lookups[0].set_result(None)
+    second.lookups[0].set_result(ACK)
     assert len(second.queries) == 1
     assert state.get_result() is None
 
@@ -176,37 +193,37 @@ def test_each_server_is_queried_after_its_own_ack() -> None:
 def test_none_before_any_check_is_deferred_to_the_next_check() -> None:
     state, (client,) = make_state()
     state.submit()
-    client.lookups[0].set_result(None)
-    client.queries[0].set_result(None)
+    client.lookups[0].set_result(ACK)
+    client.queries[0].set_result(prefetch_status())
     assert len(client.queries) == 1
 
     assert state.on_scheduler_check() == []
     assert len(client.queries) == 2
-    client.queries[1].set_result(3 * TOKENS_PER_CHUNK)
+    client.queries[1].set_result(prefetch_status(3 * TOKENS_PER_CHUNK))
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
 
 
 def test_none_after_a_check_is_requeried_from_the_callback() -> None:
     state, (client,) = make_state()
     state.submit()
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
     state.on_scheduler_check()
 
-    client.queries[0].set_result(None)
+    client.queries[0].set_result(prefetch_status())
     assert len(client.queries) == 2
-    client.queries[1].set_result(None)
+    client.queries[1].set_result(prefetch_status())
     assert len(client.queries) == 2, "re-sent twice without a check in between"
 
 
 def test_at_most_one_new_status_query_per_check() -> None:
     state, (client,) = make_state()
     state.submit()
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
     checks = 20
     for _ in range(checks):
         state.on_scheduler_check()
         while (future := client.pending_query()) is not None:
-            future.set_result(None)
+            future.set_result(prefetch_status())
     assert len(client.queries) <= checks + 1
     assert state.get_result() is None
     assert not client.violations
@@ -216,10 +233,10 @@ def test_unequal_hits_take_the_minimum_and_free_the_excess_tail_once() -> None:
     state, (high, low) = make_state(2)
     state.submit()
     for client in (high, low):
-        client.lookups[0].set_result(None)
-    high.queries[0].set_result(4 * TOKENS_PER_CHUNK)
+        client.lookups[0].set_result(ACK)
+    high.queries[0].set_result(prefetch_status(4 * TOKENS_PER_CHUNK))
     assert state.get_result() is None
-    low.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    low.queries[0].set_result(prefetch_status(2 * TOKENS_PER_CHUNK))
 
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
     for _ in range(3):
@@ -237,9 +254,9 @@ def test_reply_handled_at_check_is_not_handled_again_by_its_callback() -> None:
         client.next_queries.append(future)
     state.submit()
     for client in (high, low):
-        client.lookups[0].set_result(None)
-    high.queries[0].set_result(4 * TOKENS_PER_CHUNK)
-    low.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+        client.lookups[0].set_result(ACK)
+    high.queries[0].set_result(prefetch_status(4 * TOKENS_PER_CHUNK))
+    low.queries[0].set_result(prefetch_status(2 * TOKENS_PER_CHUNK))
 
     assert state.on_scheduler_check() == []
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
@@ -251,8 +268,8 @@ def test_reply_handled_at_check_is_not_handled_again_by_its_callback() -> None:
 def test_already_completed_futures_resolve_inside_submit() -> None:
     state, clients = make_state(2)
     for client in clients:
-        client.next_lookups.append(ready(None))
-        client.next_queries.append(ready(3 * TOKENS_PER_CHUNK))
+        client.next_lookups.append(ready(ACK))
+        client.next_queries.append(ready(prefetch_status(3 * TOKENS_PER_CHUNK)))
     run_bounded(state.submit)
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
 
@@ -263,8 +280,8 @@ def test_completed_reply_whose_callback_never_ran_is_not_timed_out(
     state, (client,) = make_state(timeout=5)
     client.next_queries.append(SilentFuture())
     state.submit()
-    client.lookups[0].set_result(None)
-    client.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    client.lookups[0].set_result(ACK)
+    client.queries[0].set_result(prefetch_status(2 * TOKENS_PER_CHUNK))
     clock[0] += 10
 
     assert state.on_scheduler_check() == []
@@ -276,14 +293,14 @@ def test_failed_lookup_still_queries_status() -> None:
     state.submit()
     client.lookups[0].set_exception(RuntimeError("send failed"))
     assert len(client.queries) == 1
-    client.queries[0].set_result(0)
+    client.queries[0].set_result(prefetch_status(0))
     assert state.get_result() == 0
 
 
 def test_failed_status_is_requeried_with_its_own_deadline(clock: list[float]) -> None:
     state, (client,) = make_state(timeout=5)
     state.submit()
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
     for _ in range(3):
         clock[0] += 4
         assert state.on_scheduler_check() == []
@@ -303,8 +320,8 @@ def test_waiting_for_a_check_does_not_count_against_the_deadline(
 ) -> None:
     state, (client,) = make_state(timeout=5)
     state.submit()
-    client.lookups[0].set_result(None)
-    client.queries[0].set_result(None)
+    client.lookups[0].set_result(ACK)
+    client.queries[0].set_result(prefetch_status())
 
     clock[0] += 60
     assert state.on_scheduler_check() == []
@@ -322,7 +339,7 @@ def test_timeout_is_reported_once_and_final(clock: list[float], acked: bool) -> 
     state, (client,) = make_state(timeout=5)
     state.submit()
     if acked:
-        client.lookups[0].set_result(None)
+        client.lookups[0].set_result(ACK)
     clock[0] += 5
 
     assert state.on_scheduler_check() == ["s0"]
@@ -330,9 +347,9 @@ def test_timeout_is_reported_once_and_final(clock: list[float], acked: bool) -> 
     assert state.on_scheduler_check() == []
 
     sent = len(client.queries)
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
     if acked:
-        client.queries[0].set_result(4 * TOKENS_PER_CHUNK)
+        client.queries[0].set_result(prefetch_status(4 * TOKENS_PER_CHUNK))
     assert len(client.queries) == sent
     assert state.get_result() == 0
     assert state.drain() is None
@@ -350,7 +367,7 @@ def test_blocking_check_waits_for_the_status_reply() -> None:
     status = WaitRecorder()
     client.next_queries.append(status)
     state.submit()
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
 
     results: list[list[str]] = []
     thread = threading.Thread(target=lambda: results.append(state.on_scheduler_check()))
@@ -358,11 +375,11 @@ def test_blocking_check_waits_for_the_status_reply() -> None:
     try:
         assert status.waiting.wait(1)
         assert thread.is_alive()
-        status.set_result(2 * TOKENS_PER_CHUNK)
+        status.set_result(prefetch_status(2 * TOKENS_PER_CHUNK))
         thread.join(1)
         assert not thread.is_alive()
     finally:
-        status.set_result(2 * TOKENS_PER_CHUNK)
+        status.set_result(prefetch_status(2 * TOKENS_PER_CHUNK))
         thread.join(6)
     assert results == [[]]
     timeout = status.waits[0]
@@ -375,7 +392,7 @@ def test_blocking_check_does_not_wait_on_a_requery_it_triggered() -> None:
     first = WaitRecorder()
     client.next_queries.append(first)
     state.submit()
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
 
     done = threading.Event()
 
@@ -387,10 +404,10 @@ def test_blocking_check_does_not_wait_on_a_requery_it_triggered() -> None:
     thread.start()
     try:
         assert first.waiting.wait(1)
-        first.set_result(None)
+        first.set_result(prefetch_status())
         assert done.wait(1), "check waited on the query its reply re-sent"
     finally:
-        first.set_result(None)
+        first.set_result(prefetch_status())
         thread.join(6)
     assert len(client.queries) == 2 and not client.queries[1].query()
     assert state.get_result() is None
@@ -400,7 +417,7 @@ def test_close_stops_sending_and_finalizes_an_unresolved_result() -> None:
     state, (client,) = make_state()
     state.submit()
     state.close()
-    client.lookups[0].set_result(None)
+    client.lookups[0].set_result(ACK)
     assert not client.queries
     assert state.get_result() == 0
     assert state.on_scheduler_check() == []
@@ -409,8 +426,8 @@ def test_close_stops_sending_and_finalizes_an_unresolved_result() -> None:
 def test_close_keeps_a_resolved_result() -> None:
     state, (client,) = make_state()
     state.submit()
-    client.lookups[0].set_result(None)
-    client.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    client.lookups[0].set_result(ACK)
+    client.queries[0].set_result(prefetch_status(2 * TOKENS_PER_CHUNK))
     state.close()
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
 
@@ -418,7 +435,7 @@ def test_close_keeps_a_resolved_result() -> None:
 def test_drain_waits_for_rpcs_in_flight_without_sending_more() -> None:
     state, (acked, unacked) = make_state(2)
     state.submit()
-    acked.lookups[0].set_result(None)
+    acked.lookups[0].set_result(ACK)
 
     done = threading.Event()
 
@@ -430,13 +447,13 @@ def test_drain_waits_for_rpcs_in_flight_without_sending_more() -> None:
     thread.start()
     try:
         assert not done.wait(0.05)
-        unacked.lookups[0].set_result(None)
+        unacked.lookups[0].set_result(ACK)
         assert not done.wait(0.05)
-        acked.queries[0].set_result(None)
+        acked.queries[0].set_result(prefetch_status())
         assert done.wait(1)
     finally:
-        unacked.lookups[0].set_result(None)
-        acked.queries[0].set_result(None)
+        unacked.lookups[0].set_result(ACK)
+        acked.queries[0].set_result(prefetch_status())
         thread.join(6)
     assert len(acked.queries) == 1 and not unacked.queries
 
@@ -461,9 +478,11 @@ def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
             index = rng.randrange(len(clients))
             client = clients[index]
             if not client.lookups[0].query():
-                client.lookups[0].set_result(None)
+                client.lookups[0].set_result(ACK)
             elif (future := client.pending_query()) is not None:
-                future.set_result(final[index] if rng.random() < 0.05 else None)
+                future.set_result(
+                    prefetch_status(final[index] if rng.random() < 0.05 else None)
+                )
             time.sleep(0)
 
     state.submit()

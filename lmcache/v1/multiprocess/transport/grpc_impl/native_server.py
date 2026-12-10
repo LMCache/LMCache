@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any, Callable, cast
 import os
 import shutil
@@ -36,6 +37,7 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
 )
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
 from lmcache.v1.transport.grpc.descriptors import (
     ServiceBinding,
     get_service_bindings,
@@ -136,7 +138,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         max_gpu_workers: int,
         grpc_server_workers: int,
         authentication: APIKeyVerifier | None = None,
-        rpc_client: type | None = None,
+        service_package: ModuleType = client_services,
     ) -> None:
         try:
             # Third Party
@@ -152,13 +154,15 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
             max_gpu_workers,
             grpc_server_workers,
             authentication,
-            rpc_client,
+            service_package=service_package,
         )
         self._event_cancel = EVENT_CANCEL
         self._methods: list[_NativeMethod | None] = []
         self._method_ids: dict[str, int] = {}
         paths: list[tuple[str, bool]] = []
-        for binding in get_service_bindings(self._rpc_client).values():
+        for binding in get_service_bindings(
+            service_package=self._service_package
+        ).values():
             service = binding.descriptor.full_name
             for method in binding.descriptor.methods:
                 self._method_ids[method.full_name] = len(paths)
@@ -380,7 +384,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         try:
             # Only methods with a handler get a submitter.
             handler = cast(Callable[..., Any], registered.handler)
-            result = handler(*registered.request_decoder(request))
+            result = handler(request)
             if method.server_streaming:
                 if not isinstance(result, MessagingStream):
                     raise TypeError(
@@ -391,7 +395,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
             if isinstance(result, MessagingStream):
                 result.close()
                 raise TypeError(f"{registered.operation} returned a stream")
-            response = registered.response_encoder(result).SerializeToString()
+            response = result.SerializeToString()
         except NotImplementedError as exc:
             front.fail(call_id, _UNIMPLEMENTED, str(exc))
             return
@@ -446,7 +450,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         front = self._front
         try:
             for response in stream:
-                data = registered.response_encoder(response).SerializeToString()
+                data = response.SerializeToString()
                 if not front.stream_send(call_id, data):
                     break
             else:

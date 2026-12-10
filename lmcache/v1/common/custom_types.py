@@ -344,58 +344,6 @@ class GroupLayout(msgspec.Struct):
     recurrent: bool = False
 
 
-class RegisterEngineDrivenContextPayload(msgspec.Struct):
-    """Payload for the REGISTER_KV_CACHE_ENGINE_DRIVEN_CONTEXT protocol message.
-
-    Attributes:
-        instance_id: Worker instance identifier (typically PID).
-        model_name: Model name associated with this worker.
-        world_size: Worker world size used in cache keys.
-        block_size: Tokens per paged block.
-        num_layers: Number of model layers.
-        hidden_dim_size: Flattened hidden dimension per token.
-        dtype_str: Torch dtype name (e.g. ``"float16"``).
-        use_mla: Whether the worker KV format is MLA.
-        chunk_size: Effective logical tokens per LMCache chunk.
-        num_physical_slots: Number of physical KV slots gathered into one
-            LMCache chunk.
-        worker_set_id: Optional opaque lifecycle identity shared by workers.
-        group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
-            in protocol group order. Empty means legacy single-group; the
-            top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
-            describe the sole group.
-    """
-
-    instance_id: int
-    model_name: str
-    world_size: int
-    block_size: int
-    num_layers: int
-    hidden_dim_size: int
-    dtype_str: str
-    use_mla: bool
-    chunk_size: int
-    num_physical_slots: int
-    group_layouts: list[GroupLayout] = []
-    worker_set_id: str | None = None
-
-
-@dataclass
-class RegisterEngineDrivenContextResponse:
-    """Shared response for engine-driven context registration.
-
-    Attributes:
-        shm_name: Name of the server's SHM-backed L1 pool, or ``""``.
-        pool_size: Size of that pool in bytes.
-        null_block_id: Engine block ID the server treats as absent KV data.
-            Workers skip storing chunks whose blocks are all this ID.
-    """
-
-    shm_name: str = ""
-    pool_size: int = 0
-    null_block_id: int = 0
-
-
 @dataclass
 class PrepareStoreResponse:
     """Shared response for an engine-driven store preparation."""

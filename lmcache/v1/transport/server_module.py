@@ -1,32 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Protocol envelope for out-of-tree server-module extensions."""
+"""Protobuf envelopes for out-of-tree server modules."""
 
-# Third Party
-import msgspec
+# First Party
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    extension_service_pb2 as _extension_pb,
+)
 
-
-class ServerModuleCallRequest(msgspec.Struct):
-    """Opaque request envelope dispatched by namespaced extension method.
-
-    Args:
-        method: Namespaced extension method, such as
-            ``"my_package.echo"``.
-        payload: Plugin-owned serialized payload bytes.
-    """
-
-    method: str
-    payload: bytes
-
-
-class ServerModuleCallResponse(msgspec.Struct):
-    """Opaque response envelope for extension method calls.
-
-    Args:
-        success: Whether the extension handler completed successfully.
-        payload: Plugin-owned serialized response bytes.
-        error: Human-readable error string when ``success`` is false.
-    """
-
-    success: bool
-    payload: bytes
-    error: str
+ServerModuleCallRequest = _extension_pb.ServerModuleCallRequest
+ServerModuleCallResponse = _extension_pb.ServerModuleCallResponse

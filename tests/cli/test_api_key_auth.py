@@ -42,6 +42,9 @@ from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.server import (
     GrpcMultiprocessServer,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 
 # Local
 from .commands.bench.engine_bench.fake_tokenizer import make_fake_tokenizer
@@ -106,9 +109,11 @@ class _ChunkSizeModule:
         self.calls = 0
 
     @request_handler()
-    def get_chunk_size(self) -> int:
+    def get_chunk_size(
+        self, request: management_pb.GetChunkSizeRequest
+    ) -> management_pb.GetChunkSizeResponse:
         self.calls += 1
-        return 256
+        return management_pb.GetChunkSizeResponse(chunk_size=256)
 
 
 # Captured before the coordinator fixture patches ``httpx.AsyncClient``.
