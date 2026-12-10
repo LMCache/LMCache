@@ -150,6 +150,9 @@ if __name__ == "__main__":
         cmdclass=cmdclass,
         include_package_data=True,
         install_requires=install_requires,
+        # Separate the wheel staging trees so the default build cannot pick up
+        # a previously compiled Rust extension.
+        options={"build": {"build_base": "build/rust-core"}} if rust_options else {},
         **rust_options,
         extras_require=extras_require,
     )

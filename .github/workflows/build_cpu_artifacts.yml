@@ -144,6 +144,17 @@ jobs:
                 assert not hasattr(lmcache.device_ops, 'TransferDirection')
                 "
 
+            - name: Verify the default CPU build excludes Rust after an opt-in build
+              run: |
+                fallback_dir="$RUNNER_TEMP/lmcache-cpu-without-rust"
+                env -u LMCACHE_BUILD_RUST_CORE NO_GPU_EXT=1 python -m build \
+                  --wheel --no-isolation --skip-dependency-check --outdir "$fallback_dir"
+                contents="$(unzip -Z1 "$fallback_dir"/lmcache-*.whl)"
+                if grep -qE '^lmcache/v1/common/_rust_core\.' <<< "$contents"; then
+                  echo "::error::default CPU wheel includes the optional Rust core"
+                  exit 1
+                fi
+
             - name: Upload CPU release artifacts to GHA
               uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
               with:
@@ -252,7 +263,7 @@ jobs:
                 python -m venv venv-macos-cpu
                 TORCH_SPEC="$(grep -oE 'torch==[0-9][0-9.]*' "${GITHUB_WORKSPACE}/pyproject.toml" | head -1)"
                 venv-macos-cpu/bin/pip install "${TORCH_SPEC}"
-                venv-macos-cpu/bin/pip install "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
+                venv-macos-cpu/bin/pip install pytest "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
 
             - name: Smoke-test the installed Apple Silicon CPU wheel
               working-directory: ${{ runner.temp }}
@@ -266,8 +277,9 @@ jobs:
                 import lmcache.lmcache_redis
                 import lmcache.lmcache_fs
                 from lmcache.v1.common._rust_core import ObjectKeyIdentity
-                assert ObjectKeyIdentity(b'key', 0, 'model').model_name == 'model'
                 "
+                venv-macos-cpu/bin/python -I -m pytest --import-mode=importlib -q \
+                  "${GITHUB_WORKSPACE}/tests/v1/common/test_rust_object_key_identity.py"
                 venv-macos-cpu/bin/lmcache server --help
 
             - name: Upload Apple Silicon CPU release artifact to GHA
