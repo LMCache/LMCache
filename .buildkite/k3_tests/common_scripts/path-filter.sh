@@ -357,9 +357,9 @@ has_shared_ci_dependency_change() {
 }
 
 # Returns 0 if any changed file is only exercised by the heavy pipeline.
-# smoke-pipeline.yml only runs vLLM and has no long_doc_qa step, so SGLang
-# integration/format-detector edits and long_doc_qa benchmark edits must keep
-# heavy multiprocess enabled on ordinary PRs.
+# smoke-pipeline.yml only covers vLLM smoke and SGLang client_wheel (no full
+# SGLang or long_doc_qa coverage), so SGLang integration/format-detector edits
+# and long_doc_qa benchmark edits must keep heavy multiprocess enabled on PRs.
 has_heavy_only_path_change() {
     local changed_files f
     if ! changed_files=$(_path_filter_get_changed_files); then

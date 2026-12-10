@@ -82,7 +82,7 @@ from lmcache.v1.mp_coordinator.persistence.store import (
 from lmcache.v1.mp_coordinator.views import build_views
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.server_config import ServerConfigRegistry
-from lmcache.v1.utils.router_discovery import discover_api_routers
+from lmcache.v1.server_common.router_discovery import discover_api_routers
 
 logger = init_logger(__name__)
 

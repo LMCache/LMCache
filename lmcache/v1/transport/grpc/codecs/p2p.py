@@ -5,7 +5,7 @@
 import torch
 
 # First Party
-from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
 from lmcache.v1.transport.grpc.codecs.base import (
     RegisteredMessageCodec,
 )

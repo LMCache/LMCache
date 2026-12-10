@@ -81,7 +81,7 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 | `multiprocess/modules/lookup.py` (engine lookup) | every registered object group x every kv rank, via `ipc_key_to_grouped_object_keys` | `"prefix"`, `LOCK` |
 | blend prefix leg (`modules/blend/lookup.py`) | the leg's read groups (attention + recurrent) x ranks | `"prefix"`, `LOCK` |
 | blend sparse leg | the blend read groups (attention + aux) x ranks over the de-duplicated matched chunk hashes | `"whole_chunk"`, `LOCK` |
-| P2P receiver (`modules/p2p_controller.py`) | **one row per object group** holding the peer's keys in request order, ranks mixed. The peer only asks "are these resident"; it carries no chunk layout. If the groups receive different numbers of keys, or a group has no layout, the lookup logs an error and reports every key as a miss. | `"full"`, `LOCK`, `allowed_l1_memory_tags={(DRAM, LOCAL)}`, `allowed_l2_memory_tags=frozenset()` |
+| P2P receiver (`modules/p2p_controller.py`) | **one row per (object group, kv rank)**, rebuilt from the peer's keys in request order, matching the requester's rows whether a group is TP-replicated (one kv rank) or stored per rank. The peer only asks "are these resident"; it carries no chunk layout. If the rows receive different numbers of keys, or a group has no layout, the lookup logs an error and reports every key as a miss. | `"full"`, `LOCK`, `allowed_l1_memory_tags={(DRAM, LOCAL)}`, `allowed_l2_memory_tags=frozenset()` |
 | warm prefetch (`warm_prefetch.py`, `cache_control/prefetch_service.py`) | every registered object group x every kv rank, via `ipc_key_to_grouped_object_keys` -- the same rows as engine lookup; chunks named by key get the same rows with no sliding window, since they need not be a contiguous prefix | `"full"`, `NO_LOCK` |
 
 ### Fold
@@ -102,10 +102,11 @@ controller's decision.
   over the locks of a fresh task but not of one past the read-lock TTL.
 - `tests/v1/distributed/test_object_key_parallel.py`: one row per kv rank,
   folded with `fold_unfold_grouped`.
-- `tests/v1/distributed/test_bitmap_ops.py`: grouped kernels against the flat
-  kernels on random presence.
-- `tests/v1/multiprocess/test_query_lookup_hits.py`, `test_p2p_controller.py`,
-  `test_warm_prefetch.py`, blend tests: the rows each caller submits.
+- `tests/v1/distributed/bitmap_ops/test_bitmap_ops.py`: grouped kernels
+  against the flat kernels on random presence.
+- `tests/v1/multiprocess/modules/test_query_lookup_hits.py`,
+  `test_p2p_controller.py`, `tests/v1/multiprocess/test_warm_prefetch.py`,
+  blend tests: the rows each caller submits.
 - `tests/v1/mp_observability/trace/test_codecs.py`: trace round-trips of the
   request types and of `PrefetchHandle.sliding_windows`.
 

@@ -733,8 +733,8 @@ class RawBlockCore:
         Args:
             encoded_keys: Ordered encoded raw-block keys to load.
             objs: Destination memory objects. Buffers must remain valid until
-                this method returns. A destination shorter than its stored
-                payload is reported as an unsuccessful load.
+                this method returns. A destination whose size differs from its
+                stored payload is reported as an unsuccessful load.
             on_quarantine: Called after retiring payload slots, with the encoded
                 keys removed from the index, outside the core lock.
 
@@ -788,9 +788,11 @@ class RawBlockCore:
                         buf = buf.cast("B")
                     except Exception:
                         pass
-                    if len(buf) < payload_len:
+                    # Exact match: upper-bound serde estimates are unsupported here.
+                    if len(buf) != payload_len:
                         raise ValueError(
-                            "destination buffer shorter than stored payload"
+                            f"destination buffer size {len(buf)} does not match "
+                            f"stored payload {payload_len}"
                         )
 
                     direct_view = self._build_direct_odirect_view(

@@ -2,7 +2,7 @@
 """Engine-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 import threading
@@ -36,8 +36,10 @@ from lmcache.v1.multiprocess.engine_module import (
     EngineModule,
     InstanceLivenessTarget,
     ModuleBuildContext,
+    drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.errors import InvalidRequestError
 
 # Local
 from .server_transfer import (
@@ -62,6 +64,7 @@ class EngineDrivenContextEntry:
         chunk_size: Effective logical tokens per LMCache chunk.
         last_seen: ``time.monotonic()`` of the most recent activity from this
             instance (register, PING, prepare/commit). Drives reaping.
+        worker_set_id: ID shared by workers that can be unregistered together.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
     """
@@ -72,6 +75,7 @@ class EngineDrivenContextEntry:
     chunk_size: int
     last_seen: float = 0.0
     has_liveness_signal: bool = False
+    worker_set_id: str | None = None
 
 
 class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
@@ -89,6 +93,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     """
 
     module_name = "engine_driven_transfer"
+    _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -97,6 +102,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if mode == "lmcache_driven":
             return None
         module = cls(build_ctx.engine_context)
+        module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache_engine_driven_context"] = (
             module
         )
@@ -107,8 +113,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
         # Guards _engine_driven_contexts and _strategies together (the reaper
-        # mutates them off the MQ main loop). Leaf lock, never held with
-        # _pending_shm_lock.
+        # mutates them outside the request handlers). Leaf lock, never held
+        # with _pending_shm_lock.
         self._lock = threading.Lock()
         # Reserved keys of each pending SHM store, mapped to their L1 owner.
         self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, int]] = {}
@@ -193,6 +199,17 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 entry.last_seen = now
                 entry.has_liveness_signal = True
             return entry is not None
+
+    def list_worker_sets(self) -> list[str]:
+        """Return the worker-set IDs of current registrations."""
+        with self._lock:
+            return sorted(
+                {
+                    entry.worker_set_id
+                    for entry in self._engine_driven_contexts.values()
+                    if entry.worker_set_id
+                }
+            )
 
     def tracked_instance_count(self) -> int:
         """Return the number of currently registered non-GPU instances."""
@@ -354,12 +371,13 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             payload: Struct containing all registration fields
                 (instance_id, model_name, world_size, block_size,
                 num_layers, hidden_dim_size, dtype_str, use_mla, chunk_size,
-                num_physical_slots).
+                num_physical_slots, group_layouts, optional worker_set_id).
 
         Raises:
             ValueError: If the payload has an invalid dtype, chunk geometry,
                 or metadata that conflicts with an existing registration.
         """
+        worker_set_id = payload.worker_set_id or None
         shm_name = self._shm_pool_info["shm_name"]
         pool_size = self._shm_pool_info["pool_size"]
         self._ctx.validate_chunk_size(payload.chunk_size)
@@ -381,6 +399,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             existing = self._engine_driven_contexts.get(payload.instance_id)
             if existing is not None:
+                if existing.worker_set_id != worker_set_id:
+                    raise InvalidRequestError(
+                        "worker_set_id cannot change for a registered instance"
+                    )
                 if (
                     existing.model_name != payload.model_name
                     or existing.world_size != payload.world_size
@@ -475,6 +497,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size=payload.chunk_size,
             last_seen=now,
             has_liveness_signal=False,
+            worker_set_id=worker_set_id,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
@@ -541,25 +564,63 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
 
     @request_handler(operation="unregister_kv_cache_engine_driven_context")
-    def unregister_kv_cache(self, instance_id: int) -> None:
-        """Unregister a non-GPU KV cache context for the given instance ID.
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> None:
+        """Remove one instance or every current registration in a worker set.
+
+        For set cleanup, the caller must confirm all workers have stopped.
 
         Args:
-            instance_id: The worker instance identifier.
+            instance_id: Individual worker ID, mutually exclusive with the set.
+            worker_set_id: Non-empty opaque execution-unit ID, or None.
+
+        Raises:
+            InvalidRequestError: Unless exactly one valid target is supplied.
         """
+        if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
+            raise InvalidRequestError(
+                "Specify exactly one instance_id or non-empty worker_set_id"
+            )
         with self._lock:
-            entry = self._engine_driven_contexts.pop(instance_id, None)
-            if entry is not None:
-                self._strategies.pop(instance_id, None)
-        if entry is None:
+            ids = (
+                [instance_id]
+                if instance_id is not None
+                else [
+                    iid
+                    for iid, entry in self._engine_driven_contexts.items()
+                    if entry.worker_set_id == worker_set_id
+                ]
+            )
+            popped = [
+                (iid, self._engine_driven_contexts.pop(iid))
+                for iid in ids
+                if iid in self._engine_driven_contexts
+            ]
+            for iid, _ in popped:
+                self._strategies.pop(iid, None)
+        if not popped and instance_id is not None:
             logger.warning(
                 "No registered non-GPU context found for instance ID %d",
                 instance_id,
             )
-            return
-
-        self._release_entry(instance_id, entry)
-        logger.info("Unregistered non-CUDA context for instance ID %d", instance_id)
+        if worker_set_id is not None and popped:
+            logger.warning(
+                "Unregistering worker set %r. All workers must have stopped",
+                worker_set_id,
+            )
+        for iid, entry in popped:
+            self._release_entry(iid, entry)
+            logger.info("Unregistered non-CUDA context for instance ID %d", iid)
+        if worker_set_id is not None:
+            drop_mirrored_instance_state(
+                self._liveness_targets, (iid for iid, _ in popped)
+            )
+            logger.info(
+                "Worker set %r released %d engine-driven instances",
+                worker_set_id,
+                len(popped),
+            )
 
     @request_handler(
         HandlerType.BLOCKING,
@@ -590,6 +651,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 registered group or names a chunk outside the key's range.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
         group_keys = self._group_keys_for(entry, key)
         if skipped_chunks:
             if group_keys is None or len(skipped_chunks) != len(group_keys):
@@ -614,7 +678,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             group_keys=group_keys,
             skipped_chunks=skipped_chunks,
         )
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         session.extras["store_start_time"] = time.perf_counter()
         self._start_transfer(
             key,
@@ -662,8 +726,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
         last_page = chunk_count == 0
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         st = None
         result = False
         try:
@@ -755,6 +822,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
         chunk_size = entry.chunk_size
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
         total = (key.end - key.start) // chunk_size
@@ -806,7 +876,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     key, instance_id, chunk_start, end, window_keys, window_firsts
                 )
             raise
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         if chunk_start == 0:
             session.extras["retrieve_start_time"] = time.perf_counter()
             if response.success:
@@ -903,7 +973,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             Whether the transfer is recorded as successful.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
-        session = self._ctx.session_manager.get_or_create(key.request_id)
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            entry.model_name, entry.world_size
+        )
+        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         st = session.extras.pop("retrieve_start_time", None)
         with self._lock:
             unread = self._unread_retrieve_pages.pop(
