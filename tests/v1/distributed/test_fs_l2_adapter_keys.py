@@ -8,13 +8,18 @@ appended as a trailing field when non-empty. Unsalted keys use the
 4-field shape and salted keys use the 5-field shape.
 """
 
+# Standard
+import hashlib
+
 # Third Party
 import pytest
 
 # First Party
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
 from lmcache.v1.distributed.key_codec import (
+    decode_key_sidecar,
     encode_fs_filename,
+    encode_key_sidecar,
     try_decode_fs_filename,
 )
 
@@ -379,3 +384,21 @@ def test_a_name_that_cannot_fit_falls_back_to_a_digest():
 def test_a_digest_name_is_not_decodable():
     """The fallback trades reversibility for storable keys; the key is the name."""
     assert try_decode_fs_filename(encode_fs_filename(_long_key())) is None
+
+
+def test_the_digest_is_the_hash_of_the_sidecar_payload():
+    """The digest and the sidecar encode the same pre-digest name.
+
+    This is the relation the fsck relies on: a sidecar payload hashes back to
+    the data file it belongs to, so a copied or stale sidecar cannot pretend
+    to own another object.
+    """
+    key = _long_key()
+    payload = encode_key_sidecar(key)
+    name = encode_fs_filename(key)
+
+    assert name == (
+        "l-" + hashlib.sha256((payload + ".data").encode()).hexdigest() + ".data"
+    )
+    assert decode_key_sidecar(payload) == key
+    assert encode_fs_filename(decode_key_sidecar(payload)) == name
