@@ -348,6 +348,20 @@ class StorageManager:
             )
         return reserved, failures
 
+    def replay_reserve_write(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        *,
+        reserved_keys: list[ObjectKey],
+        is_temporary: bool = False,
+    ) -> dict[ObjectKey, MemoryObj]:
+        """Place the original request and reserve only keys staged by the source."""
+        reserved, _ = self._reserve_write_results(
+            keys, layout_desc, is_temporary, reserved_keys=reserved_keys
+        )
+        return reserved
+
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
         self,
@@ -1503,11 +1517,21 @@ class StorageManager:
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
         is_temporary: bool,
+        *,
+        reserved_keys: list[ObjectKey] | None = None,
     ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1Error]]:
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
+        eligible_keys = set(reserved_keys) if reserved_keys is not None else None
+        if eligible_keys is not None:
+            keys = [key for key in keys if key in eligible_keys]
+
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
         for owner, group in targets.items():
+            if eligible_keys is not None:
+                group = [key for key in group if key in eligible_keys]
+                if not group:
+                    continue
             reserve_result.update(
                 self._l1_managers_by_id[owner].reserve_write(
                     keys=group,

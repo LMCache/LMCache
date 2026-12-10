@@ -167,17 +167,18 @@ def _call_sm_method(method_name: str) -> Handler:
 def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
     """Replay a write reservation and save owners for its finish or abort.
 
-    When the record includes the source outcome, request only the keys that
-    the source staged. Older records use the original request keys.
+    Use the original request for placement. When the source outcome is
+    recorded, allocate only the keys that the source staged.
 
     Args:
         ctx: Active replay context.
         args: Decoded reservation arguments and optional source outcome.
     """
     if "reserved_keys" in args:
-        args = args.copy()
-        args["keys"] = args.pop("reserved_keys")
-    ctx.write_owners.update(l1_owners_of(ctx.sm.reserve_write(**args)))
+        reserved = ctx.sm.replay_reserve_write(**args)
+    else:
+        reserved = ctx.sm.reserve_write(**args)
+    ctx.write_owners.update(l1_owners_of(reserved))
 
 
 def _pop_write_owners(
