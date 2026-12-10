@@ -6,16 +6,49 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyMapping, PyString, PyTuple, PyType};
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(PartialEq, Eq, Hash)]
-struct ObjectKeyData {
-    chunk_hash: Vec<u8>,
-    kv_rank: BigInt,
+pub(super) struct ObjectKeyContext {
     model_name: Vec<u8>,
     object_group_id: BigInt,
     cache_salt: Vec<u8>,
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct ObjectKeyData {
+    chunk_hash: Vec<u8>,
+    kv_rank: BigInt,
+    context: Arc<ObjectKeyContext>,
+}
+
+/// Borrowed identity used for lookups while the batch or owned key is live.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ObjectKeyRef<'a> {
+    pub(super) chunk_hash: &'a [u8],
+    pub(super) kv_rank: &'a BigInt,
+    pub(super) context: &'a Arc<ObjectKeyContext>,
+}
+
+impl ObjectKeyRef<'_> {
+    pub(super) fn into_owned(self) -> ObjectKeyData {
+        ObjectKeyData {
+            chunk_hash: self.chunk_hash.to_vec(),
+            kv_rank: self.kv_rank.clone(),
+            context: Arc::clone(self.context),
+        }
+    }
+}
+
+impl ObjectKeyData {
+    pub(super) fn as_key(&self) -> ObjectKeyRef<'_> {
+        ObjectKeyRef {
+            chunk_hash: &self.chunk_hash,
+            kv_rank: &self.kv_rank,
+            context: &self.context,
+        }
+    }
 }
 
 #[pyclass(frozen, eq, module = "lmcache.v1.distributed._rust_core")]
@@ -27,6 +60,27 @@ pub(super) struct ObjectKeyIdentity {
 impl PartialEq for ObjectKeyIdentity {
     fn eq(&self, other: &Self) -> bool {
         self.data == other.data
+    }
+}
+
+impl ObjectKeyIdentity {
+    pub(super) fn from_parts(
+        chunk_hash: Vec<u8>,
+        kv_rank: BigInt,
+        context: Arc<ObjectKeyContext>,
+    ) -> Self {
+        Self::from_data(ObjectKeyData {
+            chunk_hash,
+            kv_rank,
+            context,
+        })
+    }
+
+    pub(super) fn from_data(data: ObjectKeyData) -> Self {
+        Self {
+            data,
+            cached_hash: OnceLock::new(),
+        }
     }
 }
 
@@ -51,14 +105,8 @@ fn decode_string<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PySt
         .extract()
 }
 
-#[pymethods]
-impl ObjectKeyIdentity {
-    /// Build the comparison key and enforce the Python identity's field contract.
-    #[new]
-    #[pyo3(signature = (chunk_hash, kv_rank, model_name, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
-    fn new(
-        chunk_hash: Vec<u8>,
-        kv_rank: BigInt,
+impl ObjectKeyContext {
+    pub(super) fn new(
         model_name: &Bound<'_, PyString>,
         object_group_id: BigInt,
         cache_salt: Option<&Bound<'_, PyString>>,
@@ -116,22 +164,35 @@ impl ObjectKeyIdentity {
             }
         }
         Ok(Self {
-            data: ObjectKeyData {
-                chunk_hash,
-                kv_rank,
-                model_name,
-                object_group_id,
-                cache_salt,
-                tags: encoded_tags,
-            },
-            cached_hash: OnceLock::new(),
+            model_name,
+            object_group_id,
+            cache_salt,
+            tags: encoded_tags,
         })
+    }
+}
+
+#[pymethods]
+impl ObjectKeyIdentity {
+    /// Build the comparison key and enforce the Python identity's field contract.
+    #[new]
+    #[pyo3(signature = (chunk_hash, kv_rank, model_name, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
+    fn new(
+        chunk_hash: Vec<u8>,
+        kv_rank: BigInt,
+        model_name: &Bound<'_, PyString>,
+        object_group_id: BigInt,
+        cache_salt: Option<&Bound<'_, PyString>>,
+        tags: Option<&Bound<'_, PyMapping>>,
+    ) -> PyResult<Self> {
+        let context = ObjectKeyContext::new(model_name, object_group_id, cache_salt, tags)?;
+        Ok(Self::from_parts(chunk_hash, kv_rank, Arc::new(context)))
     }
 
     fn __hash__(&self) -> u64 {
         *self.cached_hash.get_or_init(|| {
             let mut hasher = DefaultHasher::new();
-            self.data.hash(&mut hasher);
+            self.data.as_key().hash(&mut hasher);
             hasher.finish()
         })
     }
@@ -145,7 +206,7 @@ impl ObjectKeyIdentity {
             self.chunk_hash(py),
             &self.data.kv_rank,
             self.model_name(py)?,
-            &self.data.object_group_id,
+            &self.data.context.object_group_id,
             self.cache_salt(py)?,
             self.tags_dict(py)?,
         );
@@ -164,17 +225,17 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn object_group_id(&self) -> &BigInt {
-        &self.data.object_group_id
+        &self.data.context.object_group_id
     }
 
     #[getter]
     fn model_name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        decode_string(py, &self.data.model_name)
+        decode_string(py, &self.data.context.model_name)
     }
 
     #[getter]
     fn cache_salt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        decode_string(py, &self.data.cache_salt)
+        decode_string(py, &self.data.context.cache_salt)
     }
 
     #[getter]
@@ -188,7 +249,7 @@ impl ObjectKeyIdentity {
 impl ObjectKeyIdentity {
     fn tags_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let tags = PyDict::new(py);
-        for (name, value) in &self.data.tags {
+        for (name, value) in &self.data.context.tags {
             tags.set_item(decode_string(py, name)?, decode_string(py, value)?)?;
         }
         Ok(tags)
@@ -200,24 +261,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_salt_and_tags_distinguish_identities() {
-        let key = || ObjectKeyData {
-            chunk_hash: vec![1],
-            kv_rank: 0.into(),
-            model_name: b"model".to_vec(),
-            object_group_id: 0.into(),
-            cache_salt: Vec::new(),
-            tags: BTreeMap::new(),
+    fn batch_borrows_keys_and_hashes_them_like_owned_identities() {
+        use crate::object_key_batch::ObjectKeyBatch;
+        use std::hash::{BuildHasher, RandomState};
+
+        let context = || {
+            Arc::new(ObjectKeyContext {
+                model_name: b"model".to_vec(),
+                object_group_id: 2.into(),
+                cache_salt: b"tenant".to_vec(),
+                tags: BTreeMap::new(),
+            })
         };
-        let original = key();
-        let mut variant = key();
-        variant.object_group_id = 1.into();
-        assert!(variant != original);
-        variant.object_group_id = 0.into();
-        variant.cache_salt = b"tenant".to_vec();
-        assert!(variant != original);
-        variant.cache_salt.clear();
-        variant.tags.insert(b"tenant".to_vec(), b"a".to_vec());
-        assert!(variant != original);
+        let first_context = context();
+        let batch = ObjectKeyBatch::from_parts(
+            [b"first".as_slice(), b"last".as_slice()].into_iter(),
+            vec![3.into(), 5.into()],
+            Arc::clone(&first_context),
+        )
+        .unwrap();
+
+        assert_eq!(batch.len(), 4);
+        let first = batch.get_key(0).unwrap();
+        let same_chunk = batch.get_key(1).unwrap();
+        let last = batch.get_key(3).unwrap();
+        assert!(std::ptr::eq(first.chunk_hash, same_chunk.chunk_hash));
+        assert!(std::ptr::eq(
+            first.kv_rank,
+            batch.get_key(2).unwrap().kv_rank
+        ));
+        assert!(Arc::ptr_eq(first.context, &first_context));
+        assert_eq!(first.chunk_hash, b"first");
+        assert_eq!(last.chunk_hash, b"last");
+        assert_eq!(last.kv_rank, &BigInt::from(5));
+        assert!(batch.get_key(4).is_none());
+
+        let owned = first.into_owned();
+        assert!(owned.as_key() == first);
+        let build_hasher = RandomState::new();
+        assert_eq!(build_hasher.hash_one(&owned), build_hasher.hash_one(first));
+
+        let other_batch = ObjectKeyBatch::from_parts(
+            [b"first".as_slice()].into_iter(),
+            vec![3.into()],
+            context(),
+        )
+        .unwrap();
+        let other_key = other_batch.get_key(0).unwrap();
+        assert!(!Arc::ptr_eq(first.context, other_key.context));
+        assert!(first == other_key);
+        assert_eq!(
+            build_hasher.hash_one(first),
+            build_hasher.hash_one(other_key)
+        );
+    }
+
+    #[test]
+    fn group_salt_and_tags_distinguish_identities() {
+        let key = |object_group_id: i32, salt: &[u8], tags| {
+            ObjectKeyIdentity::from_parts(
+                vec![1],
+                0.into(),
+                Arc::new(ObjectKeyContext {
+                    model_name: b"model".to_vec(),
+                    object_group_id: object_group_id.into(),
+                    cache_salt: salt.to_vec(),
+                    tags,
+                }),
+            )
+        };
+        let original = key(0, b"", BTreeMap::new());
+        assert!(original != key(1, b"", BTreeMap::new()));
+        assert!(original != key(0, b"tenant", BTreeMap::new()));
+        assert!(
+            original
+                != key(
+                    0,
+                    b"",
+                    BTreeMap::from([(b"tenant".to_vec(), b"a".to_vec())])
+                )
+        );
     }
 }
