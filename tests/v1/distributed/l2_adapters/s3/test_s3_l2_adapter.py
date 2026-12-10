@@ -7,6 +7,7 @@ routes PUT/GET/HEAD/DELETE against a shared dict.  No network required.
 """
 
 # Standard
+from collections.abc import Callable
 from concurrent.futures import Future as ConcurrentFuture
 import select
 import threading
@@ -16,6 +17,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.internal_api import L2AdapterListener
 from lmcache.v1.distributed.l2_adapters import s3_l2_adapter as s3mod
@@ -57,6 +59,9 @@ class _FakeBackend:
         self._get_count = 0
         self._delete_count = 0
         self._head_count = 0
+        self._completion_gates: dict[
+            str, tuple[threading.Event, ConcurrentFuture[None]]
+        ] = {}
 
     def reset(self):
         with self._lock:
@@ -65,6 +70,7 @@ class _FakeBackend:
             self._get_chunk_size = None
             self._put_count = self._get_count = 0
             self._delete_count = self._head_count = 0
+            self._completion_gates.clear()
 
     def get(self, key: str) -> bytes | None:
         with self._lock:
@@ -102,6 +108,22 @@ class _FakeBackend:
                 "delete": self._delete_count,
                 "head": self._head_count,
             }
+
+    def pause_completion(
+        self, method: str
+    ) -> tuple[threading.Event, ConcurrentFuture[None]]:
+        """Pause the next request after it applies the operation and headers."""
+        gate = threading.Event(), ConcurrentFuture[None]()
+        with self._lock:
+            self._completion_gates[method] = gate
+        return gate
+
+    def take_completion_gate(
+        self, method: str
+    ) -> tuple[threading.Event, ConcurrentFuture[None]] | None:
+        """Take the one-shot completion gate for this method, if configured."""
+        with self._lock:
+            return self._completion_gates.pop(method, None)
 
 
 _BACKEND = _FakeBackend()
@@ -204,7 +226,7 @@ class _FakeS3Request:
         operation_name=None,
         **kwargs,
     ):
-        self.finished_future: ConcurrentFuture = ConcurrentFuture()
+        self.finished_future: ConcurrentFuture[None] = ConcurrentFuture()
 
         # Extract method + path from the HttpRequest
         method = request.method
@@ -287,7 +309,7 @@ class _FakeS3Request:
                     return
                 if on_headers is not None:
                     on_headers(200, [("content-length", str(len(data)))])
-                self.finished_future.set_result(None)
+                self._complete(method, 200, on_done)
 
             elif method == "DELETE":
                 with _BACKEND._lock:
@@ -295,8 +317,7 @@ class _FakeS3Request:
                 _BACKEND.delete(key_str)
                 if on_headers is not None:
                     on_headers(204, [])
-                self.finished_future.set_result(None)
-                _call_on_done(on_done, error=None, status_code=204)
+                self._complete(method, 204, on_done)
 
             else:
                 self.finished_future.set_exception(
@@ -307,6 +328,21 @@ class _FakeS3Request:
             if not self.finished_future.done():
                 self.finished_future.set_exception(e)
             _call_on_done(on_done, error=str(e), status_code=None)
+
+    def _complete(
+        self, method: str, status_code: int, on_done: Callable[..., None] | None
+    ) -> None:
+        def finish(_release: ConcurrentFuture[None] | None = None) -> None:
+            self.finished_future.set_result(None)
+            _call_on_done(on_done, error=None, status_code=status_code)
+
+        gate = _BACKEND.take_completion_gate(method)
+        if gate is None:
+            finish()
+        else:
+            reached, release = gate
+            release.add_done_callback(finish)
+            reached.set()
 
 
 class _FakeHttpRequest:
@@ -693,9 +729,9 @@ class TestEviction:
         wait_for_event_fd(adapter.get_store_event_fd())
         adapter.pop_completed_store_tasks()
 
-    def _lookup(self, adapter, key):
+    def _lookup(self, adapter: S3L2Adapter, key: ObjectKey) -> Bitmap | None:
         tid = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
-        wait_for_event_fd(adapter.get_lookup_and_lock_event_fd())
+        assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd())
         return adapter.query_lookup_and_lock_result(tid)
 
     def test_delete_removes_key(self, adapter):
@@ -705,21 +741,100 @@ class TestEviction:
         adapter.delete([key])
         assert not _BACKEND.contains(_object_key_to_string(key))
 
-    def test_lock_blocks_delete(self, adapter):
+    def test_lock_blocks_delete(self, adapter: S3L2Adapter) -> None:
         key = create_object_key(1)
-        self._store(adapter, key, create_memory_obj())
+        key_str = _object_key_to_string(key)
+        _BACKEND.put(key_str, b"data")
         bm = self._lookup(adapter, key)  # bumps refcount
-        assert bm.test(0) is True
+        assert bm is not None and bm.test(0) is True
 
         deletes_before = _BACKEND.counts()["delete"]
         adapter.delete([key])
         assert _BACKEND.counts()["delete"] == deletes_before
-        # Still there.
-        assert _BACKEND.contains(_object_key_to_string(key))
+        assert _BACKEND.contains(key_str)
 
         adapter.submit_unlock([key])
         adapter.delete([key])
-        assert not _BACKEND.contains(_object_key_to_string(key))
+        assert not _BACKEND.contains(key_str)
+
+    @pytest.mark.parametrize(
+        "delete_finishes_first", [False, True], ids=["delete-pending", "delete-done"]
+    )
+    def test_stale_head_cannot_lock_deleted_key(
+        self, adapter: S3L2Adapter, delete_finishes_first: bool
+    ) -> None:
+        key = create_object_key(1)
+        key_str = _object_key_to_string(key)
+        _BACKEND.put(key_str, b"data")
+        head_reached, release_head = _BACKEND.pause_completion("HEAD")
+        delete_reached, release_delete = _BACKEND.pause_completion("DELETE")
+        tid = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        delete_thread = threading.Thread(target=adapter.delete, args=([key],))
+        try:
+            assert head_reached.wait(timeout=5.0)
+            delete_thread.start()
+            assert delete_reached.wait(timeout=5.0)
+            assert not _BACKEND.contains(key_str)
+            if delete_finishes_first:
+                release_delete.set_result(None)
+                delete_thread.join(timeout=5.0)
+                assert not delete_thread.is_alive()
+
+            release_head.set_result(None)
+            assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd())
+            bm = adapter.query_lookup_and_lock_result(tid)
+            assert bm is not None and bm.test(0) is False
+
+            if not delete_finishes_first:
+                bm = self._lookup(adapter, key)
+                assert bm is not None and bm.test(0) is False
+                assert _BACKEND.counts()["head"] == 1
+        finally:
+            if not release_head.done():
+                release_head.set_result(None)
+            if not release_delete.done():
+                release_delete.set_result(None)
+            if delete_thread.ident is not None:
+                delete_thread.join(timeout=5.0)
+
+        assert not delete_thread.is_alive()
+        with adapter._lock:
+            assert adapter._locked_keys.get(key, 0) == 0
+            assert key_str not in adapter._object_size_cache
+            assert not adapter._deleting_keys
+        bm = self._lookup(adapter, key)
+        assert bm is not None and bm.test(0) is False
+        assert _BACKEND.counts()["head"] == 2
+
+    def test_delete_duplicate_keys_once(self, adapter: S3L2Adapter) -> None:
+        key = create_object_key(1)
+        key_str = _object_key_to_string(key)
+        _BACKEND.put(key_str, b"data")
+
+        adapter.delete([key, key])
+
+        assert _BACKEND.counts()["delete"] == 1
+        assert not _BACKEND.contains(key_str)
+        with adapter._lock:
+            assert not adapter._deleting_keys
+        _BACKEND.put(key_str, b"new data")
+        bm = self._lookup(adapter, key)
+        assert bm is not None and bm.test(0) is True
+
+    def test_failed_delete_releases_key(self, adapter: S3L2Adapter) -> None:
+        key = create_object_key(1)
+        key_str = _object_key_to_string(key)
+        _BACKEND.put(key_str, b"data")
+        _BACKEND.set_error("injected DELETE failure")
+
+        adapter.delete([key])
+
+        _BACKEND.set_error(None)
+        assert _BACKEND.contains(key_str)
+        with adapter._lock:
+            assert not adapter._deleting_keys
+        bm = self._lookup(adapter, key)
+        assert bm is not None and bm.test(0) is True
 
     def test_refcount_unlock(self, adapter):
         key = create_object_key(1)

@@ -374,9 +374,9 @@ class S3L2Adapter(L2AdapterInterface):
     ``s3.S3Request`` handles, awaits them with ``asyncio.gather``, and
     signals the corresponding eventfd when done.
 
-    Locking: client-side refcount in ``_locked_keys``. ``delete()``
-    skips any key whose refcount is > 0 — prevents evicting a key that
-    a concurrent load is about to read.
+    Locking: ``delete()`` skips pinned keys and reserves eligible keys
+    until their DELETE batch completes. Lookups miss reserved keys and
+    discard older results for keys successfully deleted during lookup.
 
     Circuit breaker: after ``max_connection_failures`` consecutive
     connection-class errors, ``connection_disabled`` is set; all
@@ -455,6 +455,10 @@ class S3L2Adapter(L2AdapterInterface):
 
         # Refcounted locks (like NativeConnectorL2Adapter).
         self._locked_keys: dict[ObjectKey, int] = defaultdict(int)
+        # Both collections are protected by self._lock. Successful deletes
+        # invalidate pending lookup results even after the reservation ends.
+        self._deleting_keys: set[ObjectKey] = set()
+        self._pending_lookup_keys: dict[L2TaskId, set[ObjectKey]] = {}
 
         # Per-key size map — retained so ``delete`` can recover each
         # key's stored size and pass it to ``_notify_keys_deleted``.
@@ -618,22 +622,38 @@ class S3L2Adapter(L2AdapterInterface):
     # ------------------------------------------------------------------
 
     def delete(self, keys: list[ObjectKey]) -> None:
+        """Best-effort deletion of distinct, unpinned keys from S3.
+
+        Args:
+            keys: Object keys to delete. Keys with a pending delete are skipped.
+        """
         if not keys:
             return
 
-        # Filter out locked keys — they're being read right now.
         with self._lock:
             if self._connection_disabled:
                 return
-            deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
+            unique_keys = dict.fromkeys(keys)
+            deletable = [
+                k
+                for k in unique_keys
+                if self._locked_keys.get(k, 0) == 0 and k not in self._deleting_keys
+            ]
+            self._deleting_keys.update(deletable)
 
         if not deletable:
             return
 
-        fut = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
+        delete_coro = self._execute_delete(deletable)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(delete_coro, self._loop)
+        except RuntimeError as e:
+            delete_coro.close()
+            with self._lock:
+                self._deleting_keys.difference_update(deletable)
+            logger.warning("S3L2Adapter failed to schedule DELETE: %s", e)
+            return
+
         try:
             deleted_keys, deleted_sizes = fut.result(timeout=30.0)
         except Exception as e:
@@ -1088,66 +1108,80 @@ class S3L2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         task_id: L2TaskId,
     ) -> None:
+        """Look up and pin objects that remain eligible through completion."""
         bitmap = Bitmap(len(keys))
         futures: list = []
         captured_list: list = []
         key_strings: list[str] = []
-        cache_hits: list[Optional[int]] = []
+        lookup_state: list[tuple[int | None, bool]] = []
+        pending_keys = set(keys)
 
         with self._lock:
             for key in keys:
                 key_str = _object_key_to_string(key)
                 key_strings.append(key_str)
-                cache_hits.append(self._object_size_cache.get(key_str))
+                lookup_state.append(
+                    (self._object_size_cache.get(key_str), key in self._deleting_keys)
+                )
+            self._pending_lookup_keys[task_id] = pending_keys
 
-        for idx, (key_str, cached_size) in enumerate(
-            zip(key_strings, cache_hits, strict=True)
-        ):
-            if cached_size is not None:
-                futures.append(None)
-                captured_list.append({"status": 200, "len": cached_size})
-                continue
-            try:
-                s3_req, captured = self._head_request(key_str)
-                futures.append(asyncio.wrap_future(s3_req.finished_future))
-                captured_list.append(captured)
-            except Exception:
-                logger.exception("S3L2Adapter failed to launch HEAD")
-                futures.append(None)
-                captured_list.append({"status": None, "len": None})
-
-        real_futures = [f for f in futures if f is not None]
-        real_results = await asyncio.gather(*real_futures, return_exceptions=True)
-        real_iter = iter(real_results)
-        combined: list = []
-        for f in futures:
-            if f is None:
-                combined.append(None)  # cached or failed-to-launch
-            else:
-                combined.append(next(real_iter))
-
-        last_error: Optional[str] = None
-        any_success = False
-
-        for i, (key, key_str, captured, result) in enumerate(
-            zip(keys, key_strings, captured_list, combined, strict=True)
-        ):
-            status = captured.get("status")
-            length = captured.get("len")
-            if isinstance(result, Exception):
-                # Non-200 surfaces as finished_future exception.
-                # 404 is an expected not-found.
-                if status == 404:
+        try:
+            for key_str, (cached_size, deleting) in zip(
+                key_strings, lookup_state, strict=True
+            ):
+                if deleting:
+                    futures.append(None)
+                    captured_list.append({"status": None, "len": None})
                     continue
-                last_error = str(result)
-                continue
-            # result is None (cached) or None (success returned by future).
-            if status == 200 and length is not None and length > 0:
-                bitmap.set(i)
-                any_success = True
-                with self._lock:
-                    self._object_size_cache[key_str] = length
-                    self._locked_keys[key] += 1
+                if cached_size is not None:
+                    futures.append(None)
+                    captured_list.append({"status": 200, "len": cached_size})
+                    continue
+                try:
+                    s3_req, captured = self._head_request(key_str)
+                    futures.append(asyncio.wrap_future(s3_req.finished_future))
+                    captured_list.append(captured)
+                except Exception:
+                    logger.exception("S3L2Adapter failed to launch HEAD")
+                    futures.append(None)
+                    captured_list.append({"status": None, "len": None})
+
+            real_futures = [f for f in futures if f is not None]
+            real_results = await asyncio.gather(*real_futures, return_exceptions=True)
+            real_iter = iter(real_results)
+            combined: list = []
+            for f in futures:
+                if f is None:
+                    combined.append(None)
+                else:
+                    combined.append(next(real_iter))
+
+            last_error: Optional[str] = None
+            any_success = False
+
+            for i, (key, key_str, captured, result) in enumerate(
+                zip(keys, key_strings, captured_list, combined, strict=True)
+            ):
+                status = captured.get("status")
+                length = captured.get("len")
+                if isinstance(result, Exception):
+                    # Non-200 surfaces as finished_future exception.
+                    # 404 is an expected not-found.
+                    if status == 404:
+                        continue
+                    last_error = str(result)
+                    continue
+                if status == 200 and length is not None and length > 0:
+                    with self._lock:
+                        if key in self._deleting_keys or key not in pending_keys:
+                            continue
+                        bitmap.set(i)
+                        any_success = True
+                        self._object_size_cache[key_str] = length
+                        self._locked_keys[key] += 1
+        finally:
+            with self._lock:
+                self._pending_lookup_keys.pop(task_id)
 
         if any_success:
             self._record_connection_outcome(None)
@@ -1268,31 +1302,44 @@ class S3L2Adapter(L2AdapterInterface):
         (delete of an unknown key) are reported with size ``0`` so
         listener fanout still fires while base-class byte accounting
         stays balanced.
-        """
-        futures = []
-        indexed = []
-        for key in keys:
-            try:
-                key_str = _object_key_to_string(key)
-                s3_req = self._delete_request(key_str)
-                futures.append(asyncio.wrap_future(s3_req.finished_future))
-                indexed.append((key, key_str))
-            except Exception:
-                logger.exception("S3L2Adapter failed to launch DELETE")
 
-        results = await asyncio.gather(*futures, return_exceptions=True)
+        Releases the caller's delete reservations on exit and invalidates
+        outstanding lookup results for successful deletes.
+        """
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
-        for (key, key_str), result in zip(indexed, results, strict=True):
-            if isinstance(result, Exception):
-                logger.warning("S3L2Adapter DELETE failed for %s: %s", key_str, result)
-                continue
+        try:
+            futures = []
+            indexed = []
+            for key in keys:
+                try:
+                    key_str = _object_key_to_string(key)
+                    s3_req = self._delete_request(key_str)
+                    futures.append(asyncio.wrap_future(s3_req.finished_future))
+                    indexed.append((key, key_str))
+                except Exception:
+                    logger.exception("S3L2Adapter failed to launch DELETE")
+
+            results = await asyncio.gather(*futures, return_exceptions=True)
+            for (key, key_str), result in zip(indexed, results, strict=True):
+                if isinstance(result, Exception):
+                    logger.warning(
+                        "S3L2Adapter DELETE failed for %s: %s", key_str, result
+                    )
+                    continue
+                with self._lock:
+                    sz = self._key_sizes.pop(key, None)
+                    self._object_size_cache.pop(key_str, None)
+                deleted_keys.append(key)
+                deleted_sizes.append(sz if sz is not None else 0)
+            return deleted_keys, deleted_sizes
+        finally:
             with self._lock:
-                sz = self._key_sizes.pop(key, None)
-                self._object_size_cache.pop(key_str, None)
-            deleted_keys.append(key)
-            deleted_sizes.append(sz if sz is not None else 0)
-        return deleted_keys, deleted_sizes
+                self._deleting_keys.difference_update(keys)
+                if deleted_keys:
+                    deleted = set(deleted_keys)
+                    for pending_keys in self._pending_lookup_keys.values():
+                        pending_keys.difference_update(deleted)
 
 
 # ---------------------------------------------------------------------------
