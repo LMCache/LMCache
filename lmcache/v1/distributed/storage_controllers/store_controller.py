@@ -11,7 +11,8 @@ The controller runs a background thread with an event-driven loop that:
 
 # Standard
 from collections import Counter, OrderedDict, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 import enum
 import select
 import threading
@@ -20,7 +21,9 @@ import weakref
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey, is_l1_only
+from lmcache.v1.distributed.api import ObjectKey, Tier, is_l1_only
+from lmcache.v1.distributed.cache_policy.actions import Location
+from lmcache.v1.distributed.cache_policy.events import CacheEvent, EventKind
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
@@ -30,10 +33,18 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
 )
+from lmcache.v1.distributed.storage_controllers.store_plan import (
+    StorePlan,
+    plan_store_actions,
+)
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
+    uses_store_actions,
 )
-from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
+from lmcache.v1.distributed.storage_controllers.utils import (
+    L2AdapterDescriptor,
+    adapter_config_event,
+)
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
@@ -202,6 +213,11 @@ class InFlightStoreTask:
     l2_bytes_transferred: int = 0
     """Bytes actually transferred by the adapter for this task."""
 
+    drop_from_l1_on_success: list[ObjectKey] = field(default_factory=list)
+    """The subset of keys the policy's actions drop from L1 once this task
+    has stored them. Unused for a policy asked through the deprecated
+    ``select_l1_deletions``."""
+
 
 # Main class
 
@@ -216,11 +232,19 @@ class StoreController(StorageControllerInterface):
     2. Runs a background thread with an event-driven loop using
        select.poll() on the listener eventfd and all L2 adapter
        store eventfds.
-    3. On new keys: consults StorePolicy to decide targets,
-       calls reserve_read to get MemoryObjs, and submits store
-       tasks to L2 adapters. Keys past the budget wait unlocked.
-    4. On L2 task completion: releases read locks, optionally
-       deletes keys from L1 per policy.
+    3. On new keys: sends the StorePolicy a ``KEYS_STORED`` event and
+       runs the actions it returns: calls reserve_read to get MemoryObjs
+       and submits store tasks to L2 adapters, or deletes keys from L1.
+       Keys past the budget wait unlocked.
+    4. On L2 task completion: releases read locks and deletes from L1
+       the keys a ``Move`` took over.
+    5. Tells the policy about its L2 adapters with ``CONFIG_CHANGED``
+       events: at construction, and when one is attached, starts
+       draining or is removed.
+
+    A policy written against the deprecated ``select_store_targets`` and
+    ``select_l1_deletions`` is asked through those instead (see
+    ``uses_store_actions``).
 
     Args:
         l1_manager: The L1 manager instance.
@@ -262,6 +286,10 @@ class StoreController(StorageControllerInterface):
             desc.index: desc for desc in adapter_descriptors
         }
         self._policy = policy
+        self._policy_returns_actions = uses_store_actions(policy)
+        self._l1_location = Location(Tier.L1, l1_manager.l1_manager_id)
+        for desc in adapter_descriptors:
+            policy.on_event(adapter_config_event(desc, "attached"))
 
         # Adapters that are being drained and will be removed after all
         # the in-flight operations are done.
@@ -572,6 +600,7 @@ class StoreController(StorageControllerInterface):
                 efd = op.adapter.get_store_event_fd()
                 self._efd_to_adapter_index[efd] = op.adapter_id
                 poller.register(efd, select.POLLIN)
+                self._announce_adapter(op.descriptor, "attached")
                 logger.info("StoreController attached adapter %d", op.adapter_id)
                 op.done.set()
             elif isinstance(op, RemoveAdapterOp):
@@ -583,10 +612,30 @@ class StoreController(StorageControllerInterface):
                 # Mark draining; routing skips it immediately. The adapter
                 # stays registered so in-flight completions still process.
                 self._draining[op.adapter_id] = op.done
+                self._announce_adapter(
+                    self._adapter_descriptors[op.adapter_id], "draining"
+                )
                 logger.info(
                     "StoreController draining adapter %d (no new stores routed)",
                     op.adapter_id,
                 )
+
+    def _announce_adapter(
+        self,
+        descriptor: L2AdapterDescriptor,
+        state: Literal["attached", "draining", "removed"],
+    ) -> None:
+        """Tell the policy about an adapter change on the store loop thread.
+        A policy that fails here must not stop the loop or leave the caller
+        of ``add_adapter`` waiting."""
+        try:
+            self._policy.on_event(adapter_config_event(descriptor, state))
+        except Exception:
+            logger.exception(
+                "Store policy failed on adapter %d becoming %s",
+                descriptor.index,
+                state,
+            )
 
     def _adapter_in_use(self, adapter_id: int) -> bool:
         """True if any in-flight store task targets ``adapter_id``."""
@@ -601,7 +650,7 @@ class StoreController(StorageControllerInterface):
             if self._adapter_in_use(adapter_id):
                 continue
             adapter = self._l2_adapters.pop(adapter_id)
-            self._adapter_descriptors.pop(adapter_id, None)
+            self._announce_adapter(self._adapter_descriptors.pop(adapter_id), "removed")
             efd = adapter.get_store_event_fd()
             self._efd_to_adapter_index.pop(efd, None)
             try:
@@ -700,7 +749,8 @@ class StoreController(StorageControllerInterface):
         return self._in_flight_bytes >= budget
 
     def _submit_store_for_single_shape(self, keys: list[ObjectKey]) -> None:
-        """Submit ``keys`` (all same shape) to their target adapters."""
+        """Ask the policy what to do with ``keys`` (all same shape) and
+        submit them to their target adapters."""
         # Only route to adapters that are live (not draining). Descriptors
         # for draining adapters are kept for in-flight completion handling
         # but excluded here so no new task targets them.
@@ -709,11 +759,30 @@ class StoreController(StorageControllerInterface):
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
         ]
-        plan = self._policy.select_store_targets(keys, routing_descriptors)
+        event = CacheEvent(EventKind.KEYS_STORED, keys=keys, location=self._l1_location)
+        self._policy.on_event(event)
+        if self._policy_returns_actions:
+            plan = plan_store_actions(
+                self._policy.get_store_actions(event),
+                self._l1_location,
+                [desc.index for desc in routing_descriptors],
+            )
+            for action, reason in plan.rejected:
+                logger.error(
+                    "Skipping store policy action %s %d (%d keys): %s",
+                    type(action).__name__,
+                    action.id,
+                    len(action.keys),
+                    reason,
+                )
+        else:
+            plan = StorePlan(
+                stores=self._policy.select_store_targets(keys, routing_descriptors)
+            )
 
         l1_mgr = self._l1_manager
 
-        for adapter_index, target_keys in plan.items():
+        for adapter_index, target_keys in plan.stores.items():
             if not target_keys:
                 continue
 
@@ -797,6 +866,11 @@ class StoreController(StorageControllerInterface):
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
+                drop_from_l1_on_success=[
+                    key
+                    for key in successful_keys
+                    if key in plan.drop_after_store.get(adapter_index, ())
+                ],
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
                 time.monotonic() + self._read_ttl_seconds
@@ -835,6 +909,11 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(successful_keys),
             )
+
+        # After the stores, so a key that is both stored and deleted is read
+        # locked by its store and leaves L1 once that store has finished.
+        if plan.deletions:
+            self._delete_from_l1(plan.deletions)
 
     def _drain_l2_store_completions(self, signaled_adapters: set[int]) -> None:
         """Deposit each signaled adapter's L2 outcomes onto their in-flight
@@ -908,9 +987,12 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(task.keys),
             )
-            delete_keys = self._policy.select_l1_deletions(
-                task.keys, self._adapter_descriptors[adapter_index]
-            )
+            if self._policy_returns_actions:
+                delete_keys = task.drop_from_l1_on_success
+            else:
+                delete_keys = self._policy.select_l1_deletions(
+                    task.keys, self._adapter_descriptors[adapter_index]
+                )
             if delete_keys:
                 self._delete_from_l1(delete_keys)
         else:

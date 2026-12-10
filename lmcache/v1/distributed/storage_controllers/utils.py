@@ -11,10 +11,13 @@ and the L1 affinity resolver for L2 adapters.
 # Standard
 from collections.abc import ItemsView, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.distributed.api import Tier
+from lmcache.v1.distributed.cache_policy.actions import Location
+from lmcache.v1.distributed.cache_policy.events import CacheEvent, EventKind
 from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -50,6 +53,34 @@ class L2AdapterDescriptor:
             str: The registered type name.
         """
         return get_type_name_for_config(self.config)
+
+
+def adapter_config_event(
+    adapter: L2AdapterDescriptor,
+    state: Literal["attached", "draining", "removed"],
+) -> CacheEvent:
+    """Build the event that tells a cache policy about an L2 adapter.
+
+    Args:
+        adapter: Descriptor of the adapter.
+        state: ``"attached"`` when the adapter starts taking stores,
+            ``"draining"`` when it stops taking new ones, ``"removed"`` when
+            it is detached.
+
+    Returns:
+        A ``CONFIG_CHANGED`` event at ``Location(Tier.L2, adapter.index)``.
+        Its ``attrs`` hold ``state``, ``type`` (the registered adapter type
+        name) and the adapter config's ``policy_attrs()``.
+    """
+    return CacheEvent(
+        EventKind.CONFIG_CHANGED,
+        location=Location(Tier.L2, adapter.index),
+        attrs={
+            "state": state,
+            "type": adapter.type_name,
+            **adapter.config.policy_attrs(),
+        },
+    )
 
 
 @dataclass(frozen=True)

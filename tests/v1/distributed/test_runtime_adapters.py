@@ -30,6 +30,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
+from lmcache.v1.distributed.cache_policy.events import EventKind
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -276,6 +277,34 @@ class TestStoreControllerRuntimeAdapters:
             assert status["num_l2_adapters"] == 0
             assert status["num_active_adapters"] == 0
             assert status["num_draining_adapters"] == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_policy_is_told_when_adapters_come_and_go(self, l1_manager):
+        """The policy learns of a runtime adapter by event: attached, then
+        draining once removal is requested, then removed."""
+        states: list[tuple[int, object]] = []
+
+        class Recording(DefaultStorePolicy):
+            def on_event(self, event):
+                super().on_event(event)
+                if event.kind is EventKind.CONFIG_CHANGED:
+                    states.append((event.location.index, event.attrs["state"]))
+
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[],
+            adapter_descriptors=[],
+            policy=Recording([l1_manager]),
+        )
+        ctrl.start()
+        adapter = make_adapter()
+        try:
+            ctrl.add_adapter(0, adapter, make_descriptor(0))
+            assert ctrl.request_remove_adapter(0).wait(timeout=5.0)
+
+            assert states == [(0, "attached"), (0, "draining"), (0, "removed")]
         finally:
             ctrl.stop()
             adapter.close()

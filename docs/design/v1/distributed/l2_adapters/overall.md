@@ -193,13 +193,17 @@ _process_new_keys(keys)
   │     read-lock less than the budget (see below); the rest wait unlocked.
   │
   ├─ 3. For each popped group:
-  │     StorePolicy.select_store_targets(group_keys, adapters)
-  │       → dict[adapter_index, list[ObjectKey]]
+  │     event = CacheEvent(KEYS_STORED, group_keys, this L1)
+  │     StorePolicy.on_event(event)
+  │     StorePolicy.get_store_actions(event) → list[PolicyAction]
+  │     plan_store_actions(...) → keys per adapter, keys to drop after
+  │       each store, keys to delete now
   │
   ├─ 4. For each adapter target:
   │     BaseL1Manager.reserve_read(target_keys)  → get MemoryObj + read lock
   │     adapter.submit_store_task(keys, objs)
   │     Track as InFlightStoreTask
+  │     Then delete from L1 the keys the policy deleted outright.
   │
   ▼ (later, for each adapter whose store_efd signaled)
 _drain_l2_store_completions(signaled_adapters)
@@ -215,8 +219,7 @@ _finalize_store(task_key, task)  [terminal execution]
   │
   ├─ 5. BaseL1Manager.finish_read(read_locked_keys)  → release read locks
   │
-  ├─ 6. If success: StorePolicy.select_l1_deletions(keys, adapter) → delete
-  │     from L1
+  ├─ 6. If success: delete from L1 the keys a Move took over
   │     If failure: log warning (best-effort, no retry)
   │
   ▼
@@ -272,18 +275,21 @@ keys that are still in L1. Dropped keys count in `lmcache_mp.l1_read_failure`
 
 ### StorePolicy
 
-The policy decides two things:
+The policy decides what happens to newly written keys:
 
-1. **`select_store_targets(keys, adapters) → dict[int, list[ObjectKey]]`**
-   Which adapters get which keys. A key can go to multiple adapters.
-   `DefaultStorePolicy`: all keys → all adapters.
-
-2. **`select_l1_deletions(keys, adapter) → list[ObjectKey]`**
-   Which keys to evict from L1 after `adapter` stored them successfully.
-   `DefaultStorePolicy`: never delete (empty list).
+- **`get_store_actions(event) → list[PolicyAction]`** answers a `KEYS_STORED`
+  event with actions: `Copy` keys to an adapter, `Move` them there (the L1
+  copy is dropped once the adapter holds them), or `Delete` them from L1. A
+  key can go to multiple adapters. `DefaultStorePolicy`: `Copy` all keys to
+  all adapters.
+- **`on_event(event)`** keeps the policy's state current. The controller
+  announces each L2 adapter with a `CONFIG_CHANGED` event when it is
+  attached, starts draining or is removed.
 
 A policy is constructed with the storage manager's L1 managers, so it can
-base its decisions on L1 state such as memory usage.
+base its decisions on L1 state such as memory usage. The earlier
+`select_store_targets` / `select_l1_deletions` methods are deprecated and
+still honoured.
 
 Policies are selected by name via `--l2-store-policy` (default: `"default"`).
 New policies self-register with `register_store_policy(name, cls)` at import
@@ -567,8 +573,7 @@ module discovery. **To add a new policy, create a single file in
 ### Store Policy
 
 1. Create a new file (e.g., `storage_controllers/store_policy_tiered.py`).
-2. Subclass `StorePolicy` and implement `select_store_targets()` and
-   `select_l1_deletions()`.
+2. Subclass `StorePolicy` and implement `get_store_actions()`.
 3. Call `register_store_policy("tiered", TieredStorePolicy)` at module level.
 
 ```python
@@ -576,19 +581,22 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
     register_store_policy,
 )
-from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import Tier
+from lmcache.v1.distributed.cache_policy.actions import Copy, Location
 
 
 class TieredStorePolicy(StorePolicy):
     # The inherited constructor keeps the L1 managers in self._l1_managers.
+    # The inherited on_event keeps the adapters that take new stores in
+    # self._l2_adapters (index -> settings).
 
-    def select_store_targets(self, keys, adapters):
-        # custom logic ...
-        ...
-
-    def select_l1_deletions(self, keys, adapter):
-        return []
+    def get_store_actions(self, event):
+        # custom logic: here, a copy to every "fs" adapter
+        return [
+            Copy(event.keys, event.location, Location(Tier.L2, index))
+            for index, attrs in self._l2_adapters.items()
+            if attrs["type"] == "fs"
+        ]
 
 
 register_store_policy("tiered", TieredStorePolicy)
