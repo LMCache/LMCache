@@ -98,7 +98,7 @@ def wait_producer_event(
     event: object,
     stream: object,
     *,
-    is_alive: Callable[[], bool] | None = None,
+    is_alive: Callable[[], bool],
     timeout_s: float = _PRODUCER_WAIT_TIMEOUT_S,  # 150 s
 ) -> None: ...
 ```
@@ -129,6 +129,12 @@ The poll gives up, without queueing the wait, and raises
 The caller must then fail the transfer without touching the engine's buffers:
 a store reserves and commits nothing, and a retrieve copies nothing but still
 releases its read locks.
+
+An lmcache_driven RETRIEVE polls inside `ContextEntry.running_retrieve`, so
+unregister, reap and shutdown, which close the entry, wait for its poll. They
+remove the entry from the registry first, so the poll gives up at its next
+liveness check: the poll adds at most about 100 ms plus one 2 ms interval to
+the close, not the deadline.
 
 The deadline is per fence. The poll blocks the server's GPU affinity worker,
 which connections share in FIFO order when there are fewer workers than
@@ -353,6 +359,8 @@ Tests cover:
 - server transfers (lmcache_driven STORE / RETRIEVE, CacheBlend retrieve,
   `store_q`, SDK transfers) failing without a stream wait when the engine is
   reaped mid-wait.
+- reap, unregister and module close of an engine whose RETRIEVE polls a fence
+  that never completes return within seconds, and that retrieve fails.
 
 Real MUSA hardware tests remain capability-gated. The platform tests do not
 need MUSA hardware because they validate the public backend contract using
