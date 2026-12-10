@@ -42,10 +42,10 @@ no effect on other platforms.
 - **An event still pending after 10 seconds** is handled according to the HIP
   runtime the server loads:
 
-  - HIP 7.14 and newer (ROCm 7.14, 10.x): the server falls back to the wait on
+  - HIP 7.14 and newer: the server falls back to the wait on
     the GPU, with a warning in the server log. There that wait is a barrier in
     the GPU's command processor.
-  - Older runtimes (ROCm 7.2): that store or retrieve fails and releases what
+  - Older runtimes: that store or retrieve fails and releases what
     it holds; other requests are not affected. There the wait on the GPU is a
     kernel that holds a compute unit, which can deadlock an engine kernel that
     needs every compute unit, so the server does not fall back to it.
