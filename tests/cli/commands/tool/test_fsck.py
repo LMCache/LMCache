@@ -11,7 +11,7 @@ import sys
 import pytest
 
 # First Party
-from lmcache.cli.commands.fsck import FsckCommand
+from lmcache.cli.commands.tool.fsck import FsckCommand
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import encode_fs_filename
 
@@ -106,6 +106,19 @@ def test_invalid_tmp_dir_is_a_usage_error(tmp_path, capsys, tmp_dir):
     assert "tmp_dir" in capsys.readouterr().err
 
 
+def test_scan_error_exits_three(tmp_path, capsys, monkeypatch):
+    # First Party
+    from lmcache.v1.distributed.l2_adapters import fs_integrity
+
+    def raise_oserror(*args, **kwargs):
+        raise OSError("unreadable directory")
+
+    monkeypatch.setattr(fs_integrity, "scan_fs_directory", raise_oserror)
+
+    assert _run(_args(tmp_path)) == 3
+    assert "scan failed" in capsys.readouterr().err
+
+
 _PROBE = """
 import sys
 
@@ -119,7 +132,7 @@ main(sys.argv[1:])
 def test_command_loads_without_torch():
     """CLI discovery must not pull the decoder runtime into every command."""
     result = subprocess.run(
-        [sys.executable, "-c", _PROBE, "fsck", "--help"],
+        [sys.executable, "-c", _PROBE, "tool", "fsck", "--help"],
         capture_output=True,
         text=True,
         timeout=30,

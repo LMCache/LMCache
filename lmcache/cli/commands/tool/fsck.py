@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``lmcache fsck`` — read-only integrity check for an FS L2 cache directory.
+"""``lmcache tool fsck`` — read-only integrity check for an FS L2 directory.
 
 Usage::
 
-    lmcache fsck /mnt/cache --json
-    lmcache fsck /mnt/cache --tmp-dir staging --workers 8
+    lmcache tool fsck /mnt/cache --json
+    lmcache tool fsck /mnt/cache --tmp-dir staging --workers 8
 """
 
 # Future
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 EXIT_PROBLEMS = 1
 EXIT_USAGE = 2
+EXIT_SCAN_ERROR = 3
 
 
 def render_report(report: FsckReport) -> str:
@@ -131,6 +132,9 @@ class FsckCommand(BaseCommand):
         except (NotADirectoryError, ValueError) as exc:
             print(f"fsck: {exc}", file=sys.stderr)
             sys.exit(EXIT_USAGE)
+        except OSError as exc:
+            print(f"fsck: scan failed: {exc}", file=sys.stderr)
+            sys.exit(EXIT_SCAN_ERROR)
 
         as_json = args.json or getattr(args, "format", None) == "json"
         text = (
