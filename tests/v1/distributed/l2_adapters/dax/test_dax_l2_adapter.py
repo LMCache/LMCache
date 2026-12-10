@@ -1459,3 +1459,41 @@ def test_storage_manager_dax_adapter_uses_global_l2_eviction(tmp_path):
         assert adapter.get_usage().usage_fraction == pytest.approx(1.0)
     finally:
         sm.close()
+
+
+@pytest.mark.parametrize("dst_size", [63, 65, 128])
+def test_dax_core_load_many_rejects_mismatched_destination_size(
+    tmp_path: Path, dst_size: int
+) -> None:
+    device_path = tmp_path / "dax_size_mismatch.bin"
+    device_path.write_bytes(b"\x00" * 4096)
+    core = DaxCore[str](
+        device_path=str(device_path),
+        max_dax_size_bytes=4096,
+        slot_bytes=256,
+    )
+    payload_size = 64
+    o0 = create_memory_obj(
+        shape=torch.Size([payload_size]), dtype=torch.uint8, fill_value=1
+    )
+    o1 = create_memory_obj(
+        shape=torch.Size([payload_size]), dtype=torch.uint8, fill_value=2
+    )
+    valid = create_memory_obj(
+        shape=torch.Size([payload_size]), dtype=torch.uint8, fill_value=0
+    )
+    mismatched = create_memory_obj(
+        shape=torch.Size([dst_size]), dtype=torch.uint8, fill_value=9
+    )
+    try:
+        assert core.put_many(["k0", "k1"], [o0, o1]) == [True, True]
+
+        result = core.load_many_into(["k0", "k1"], [valid, mismatched])
+
+        assert result == [True, False]
+        assert bytes(valid.byte_array) == bytes([1]) * payload_size
+        assert bytes(mismatched.byte_array) == bytes([9]) * dst_size
+    finally:
+        for obj in (o0, o1, valid, mismatched):
+            obj.ref_count_down()
+        core.close()
