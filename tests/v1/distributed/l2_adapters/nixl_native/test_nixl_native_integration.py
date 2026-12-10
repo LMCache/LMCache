@@ -239,7 +239,7 @@ def test_posix_public_batch_round_trip_persistence_and_delete(
     tmp_path: Path,
 ) -> None:
     """Exercise FILE storage through only the public L2 adapter interface."""
-    _, arena = _aligned_arena(6 * _CHUNK_SIZE)
+    _, arena = _aligned_arena(8 * _CHUNK_SIZE)
     keys = [
         ObjectKey(
             chunk_hash=bytes.fromhex("00112233"),
@@ -260,11 +260,19 @@ def test_posix_public_batch_round_trip_persistence_and_delete(
             kv_rank=42,
             object_group_id=9,
         ),
+        # A 255-byte file name, the longest key_to_filename() keeps readable.
+        ObjectKey(
+            chunk_hash=bytes.fromhex("ccddeeff"),
+            model_name="m" * 228,
+            kv_rank=42,
+            object_group_id=10,
+        ),
     ]
     sources: list[MemoryObj] = [
         _memory_obj(arena, 0, 17),
         _memory_obj(arena, _CHUNK_SIZE, 29),
         _memory_obj(arena, 2 * _CHUNK_SIZE, 37),
+        _memory_obj(arena, 6 * _CHUNK_SIZE, 41),
     ]
     expected = [bytes(obj.byte_array) for obj in sources]
 
@@ -284,6 +292,7 @@ def test_posix_public_batch_round_trip_persistence_and_delete(
         "org-SEP-model@0x0000002a@7@00112233@tenant.data",
         "org-SEP-model@0x0000002a@8@44556677.data",
         "org-SEP-model@0x0000002a@9@8899aabb.data",
+        "m" * 228 + "@0x0000002a@a@ccddeeff.data",
     }
     assert {path.name for path in tmp_path.iterdir()} == expected_names
 
@@ -291,6 +300,7 @@ def test_posix_public_batch_round_trip_persistence_and_delete(
         _memory_obj(arena, 3 * _CHUNK_SIZE, 0),
         _memory_obj(arena, 4 * _CHUNK_SIZE, 0),
         _memory_obj(arena, 5 * _CHUNK_SIZE, 0),
+        _memory_obj(arena, 7 * _CHUNK_SIZE, 0),
     ]
 
     adapter = _make_posix_adapter(tmp_path, arena)
@@ -299,13 +309,13 @@ def test_posix_public_batch_round_trip_persistence_and_delete(
         _wait_for_fd(adapter.get_lookup_and_lock_event_fd())
         lookup = adapter.query_lookup_and_lock_result(lookup_id)
         assert lookup is not None
-        assert [lookup.test(index) for index in range(3)] == [True, True, True]
+        assert [lookup.test(index) for index in range(4)] == [True] * 4
 
         load_id = adapter.submit_load_task(keys, destinations)
         _wait_for_fd(adapter.get_load_event_fd())
         loaded = adapter.query_load_result(load_id)
         assert loaded is not None
-        assert [loaded.test(index) for index in range(3)] == [True, True, True]
+        assert [loaded.test(index) for index in range(4)] == [True] * 4
         assert [bytes(obj.byte_array) for obj in destinations] == expected
 
         adapter.submit_unlock(keys)
