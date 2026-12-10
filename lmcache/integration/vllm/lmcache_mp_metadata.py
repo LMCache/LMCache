@@ -27,6 +27,7 @@ import torch
 from lmcache.integration.vllm.utils import (
     apply_lora_tag,
     apply_mm_hashes_to_token_ids,
+    apply_prompt_embeds_to_token_ids,
     extract_mm_features,
     extract_request_configs_from_request,
 )
@@ -180,11 +181,21 @@ class LMCacheMPRequestTracker:
         self.packed_tokens = bytearray()
         self.mm_adjusted_prompt_ids = []
         mm_hashes, mm_positions = extract_mm_features(request)
-        if mm_hashes and mm_positions:
+        prompt_embeds = getattr(request, "prompt_embeds", None)
+        if (mm_hashes and mm_positions) or prompt_embeds is not None:
             prompt_token_ids = request.prompt_token_ids
-            assert prompt_token_ids is not None
+            if prompt_token_ids is None:
+                # Embeddings only: every position is substituted below.
+                prompt_token_ids = [0] * self.num_prompt_tokens
             prompt_ids = _make_token_ids_tensor(prompt_token_ids)
-            apply_mm_hashes_to_token_ids(prompt_ids, mm_hashes, mm_positions)
+            if mm_hashes and mm_positions:
+                apply_mm_hashes_to_token_ids(prompt_ids, mm_hashes, mm_positions)
+            if prompt_embeds is not None:
+                apply_prompt_embeds_to_token_ids(
+                    prompt_ids,
+                    prompt_embeds,
+                    getattr(request, "prompt_is_token_ids", None),
+                )
             self.mm_adjusted_prompt_ids = prompt_ids.tolist()
 
     ####
