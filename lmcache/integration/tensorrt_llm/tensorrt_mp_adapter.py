@@ -29,28 +29,24 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 import torch
-import zmq
 
 # First Party
 from lmcache import torch_dev
-from lmcache.logging import init_logger
-from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.kv_format.types import LayoutHints
-from lmcache.v1.multiprocess.custom_types import (
-    IPCCacheServerKey,
-    KVCache,
-)
-from lmcache.v1.multiprocess.transport.base import RequestClient
-from lmcache.v1.multiprocess.transport.factory import RequestClientFactory
+from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
+from lmcache.v1.common.kv_format.types import LayoutHints
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
     get_event_ipc_backend,
 )
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
+from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
 
-DEFAULT_SERVER_URL = "ipc:///tmp/lmcache.sock"
+DEFAULT_SERVER_URL = "grpc://localhost:5555"
 DEFAULT_MQ_TIMEOUT: float = 300.0
 
 
@@ -62,10 +58,34 @@ def _get_server_url(llm_args: "TorchLlmArgs") -> str:
     return os.environ.get("LMCACHE_SERVER_URL", DEFAULT_SERVER_URL)
 
 
+def _resolve_chunk_size(
+    req_client: RequestClient, timeout: float, block_size: int
+) -> int:
+    """Round the server minimum up to the TensorRT-LLM block size.
+
+    Args:
+        req_client: MP request client used to read the server minimum.
+        timeout: Maximum seconds to wait for the response.
+        block_size: TensorRT-LLM paged block size in tokens.
+
+    Returns:
+        The aligned effective chunk size.
+    """
+    server_minimum = req_client.get_chunk_size().result(timeout=timeout)
+    return ((server_minimum + block_size - 1) // block_size) * block_size
+
+
 @dataclass
 class _BlockSpec:
     tokens: List[int]
     block_ids: List[int]
+    # Token range sent to the server.
+    # For loads, `end` is the cached-token boundary returned by lookup.
+    # For stores, `end=None` means the last chunk-aligned prompt boundary.
+    start: int = 0
+    end: Optional[int] = None
+    # Tokens at the start of the range that TensorRT-LLM already holds.
+    skip_first_n_tokens: int = 0
 
 
 @dataclass
@@ -80,20 +100,19 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
     def __init__(self, llm_args: TorchLlmArgs) -> None:
         super().__init__(llm_args)
         self._block_size: int = self._llm_args.kv_cache_config.tokens_per_block
-        # request_id -> (all_tokens, num_matched).
+        # request_id -> (all_tokens, num_matched, num_computed, cached).
         self._pending: dict = {}
 
-        self._zmq_context = zmq.Context()
         self._req_client: RequestClient = RequestClientFactory.create(
             _get_server_url(self._llm_args),
-            context=self._zmq_context,
         )
         self._mq_timeout = float(
             os.environ.get("LMCACHE_MQ_TIMEOUT", DEFAULT_MQ_TIMEOUT)
         )
 
-        future = self._req_client.get_chunk_size()
-        self._chunk_size = future.result(timeout=self._mq_timeout)
+        self._chunk_size = _resolve_chunk_size(
+            self._req_client, self._mq_timeout, self._block_size
+        )
         logger.info(
             "LMCache MP scheduler: connected to server at %s (chunk_size=%d)",
             _get_server_url(self._llm_args),
@@ -117,14 +136,11 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         request_id: int,
         request_configs: Optional[dict[str, int]] = None,
     ) -> IPCCacheServerKey:
-        return IPCCacheServerKey(
+        return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
             world_size=self._world_size,
-            # Each worker stores and reads only its own object (no MLA-style
-            # sharing in this adapter yet).
-            num_kv_readers=1,
             worker_id=None,
-            token_ids=tuple(token_ids),
+            token_ids=token_ids,
             start=start,
             end=end,
             request_id=str(request_id),
@@ -146,14 +162,14 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         t0 = time.perf_counter()
 
         if num_computed_tokens % self._block_size != 0:
-            self._pending[request.request_id] = ([], 0)
+            self._pending[request.request_id] = ([], 0, 0, 0)
             return 0, False
 
         all_tokens = list(request.get_tokens(0))
 
         max_block_aligned = (len(all_tokens) // self._block_size) * self._block_size
         if num_computed_tokens >= max_block_aligned:
-            self._pending[request.request_id] = (all_tokens, 0)
+            self._pending[request.request_id] = (all_tokens, 0, 0, 0)
             return 0, False
 
         aligned_end = (len(all_tokens) // self._chunk_size) * self._chunk_size
@@ -175,10 +191,10 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
             result = self._req_client.query_prefetch_status(
                 str(request.request_id)
             ).result(timeout=self._mq_timeout)
-            cached_tokens = result * self._chunk_size if result is not None else 0
+            cached_tokens = result if result is not None else 0
         except Exception as e:
             logger.warning("LMCache MP scheduler: lookup failed: %s", e)
-            self._pending[request.request_id] = (all_tokens, 0)
+            self._pending[request.request_id] = (all_tokens, 0, 0, 0)
             return 0, False
 
         t2 = time.perf_counter()
@@ -204,7 +220,12 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
             except Exception as e:
                 logger.warning("LMCache MP scheduler: free_lookup_locks failed: %s", e)
 
-        self._pending[request.request_id] = (all_tokens, new_matched)
+        self._pending[request.request_id] = (
+            all_tokens,
+            new_matched,
+            num_computed_tokens,
+            cached_tokens,
+        )
 
         logger.debug(
             "LMCache MP scheduler: req %d lookup=%.3fms total=%.3fms "
@@ -228,13 +249,26 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
             if req.request_id not in self._pending:
                 continue
 
-            all_tokens, num_matched = self._pending[req.request_id]
+            all_tokens, num_matched, num_computed, cached = self._pending[
+                req.request_id
+            ]
             block_ids: List[int] = list(req.new_block_ids)
             num_computed_blocks = req.computed_position // self._block_size
 
             if num_matched > 0:
+                # The lookup left [start, cached) locked: it released the
+                # whole chunks inside TensorRT-LLM's prefix. Retrieve exactly
+                # that range so each lock is released once, and skip the
+                # tokens TensorRT-LLM already holds in its first chunk.
+                start = num_computed // self._chunk_size * self._chunk_size
+                first_block = start // self._block_size
+                end_block = -(-cached // self._block_size)
                 meta.loads[req.request_id] = _BlockSpec(
-                    tokens=all_tokens, block_ids=block_ids
+                    tokens=all_tokens,
+                    block_ids=block_ids[first_block:end_block],
+                    start=start,
+                    end=cached,
+                    skip_first_n_tokens=num_computed - start,
                 )
 
             save_start = max(num_computed_blocks, num_matched // self._block_size)
@@ -278,10 +312,8 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
         super().__init__(llm_args)
         self._block_size: int = self._llm_args.kv_cache_config.tokens_per_block
 
-        self._zmq_context = zmq.Context()
         self._req_client: RequestClient = RequestClientFactory.create(
             _get_server_url(self._llm_args),
-            context=self._zmq_context,
         )
         self._mq_timeout = float(
             os.environ.get("LMCACHE_MQ_TIMEOUT", DEFAULT_MQ_TIMEOUT)
@@ -301,23 +333,26 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
         self._world_size = tp_size * pp_size
         self._model_name = str(getattr(llm_args, "model", "unknown_model"))
 
-        future = self._req_client.get_chunk_size()
-        self._chunk_size = future.result(timeout=self._mq_timeout)
+        self._chunk_size = _resolve_chunk_size(
+            self._req_client, self._mq_timeout, self._block_size
+        )
 
     def _create_key(
         self,
         token_ids: List[int],
         request_id: int,
+        start: int = 0,
+        end: Optional[int] = None,
     ) -> IPCCacheServerKey:
-        aligned_end = (len(token_ids) // self._chunk_size) * self._chunk_size
-        return IPCCacheServerKey(
+        if end is None:
+            end = (len(token_ids) // self._chunk_size) * self._chunk_size
+        return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
             world_size=self._world_size,
-            num_kv_readers=1,
             worker_id=self._rank,
-            token_ids=tuple(token_ids),
-            start=0,
-            end=aligned_end,
+            token_ids=token_ids,
+            start=start,
+            end=end,
             request_id=str(request_id),
         )
 
@@ -371,6 +406,8 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
             EngineType.TRTLLM,
             layout_hints,
             [],
+            None,
+            self._chunk_size,
         )
 
         try:
@@ -405,14 +442,14 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
             if not spec.tokens or not spec.block_ids:
                 continue
 
-            key = self._create_key(spec.tokens, req_id)
+            key = self._create_key(spec.tokens, req_id, spec.start, spec.end)
             try:
                 raw_future = self._req_client.retrieve(
                     key,
                     self._instance_id,
                     [spec.block_ids],
                     self._export_event(event),
-                    0,  # skip_first_n_tokens
+                    spec.skip_first_n_tokens,
                 )
                 raw_future.retain_reference(event)
                 success = raw_future.to_device_future(

@@ -6,11 +6,16 @@ Overview
 
    request_transport
    multi_l1
+   memory_pooling
+   chunk_size_negotiation
 
 LMCache multiprocess (MP) mode runs LMCache as a **standalone service** that
-vLLM instances reach through a configurable ZMQ or gRPC request transport.
+vLLM instances reach through the request transport.
 One LMCache server per node can serve multiple vLLM pods, providing process
 isolation, shared caching, and independent resource scaling.
+With the default prefix-caching engine and no Coordinator, that server can
+serve model deployments with
+:doc:`different effective chunk sizes <chunk_size_negotiation>`.
 
 .. contents::
    :local:
@@ -52,8 +57,8 @@ LMCache ships two server entry points:
    * - Entry Point
      - Description
    * - ``lmcache server``
-     - **Recommended.** Configurable request transport (ZMQ by default, or
-       gRPC) + FastAPI HTTP frontend — see :doc:`http_api`.
+     - **Recommended.** Request server + FastAPI HTTP frontend; see
+       :doc:`http_api`.
    * - ``python3 -m lmcache.v1.multiprocess.server``
      - (Legacy) Request server with no HTTP endpoints; same
        ``--engine-type`` / ``--supported-transfer-mode`` flags as
@@ -67,20 +72,9 @@ High-Level Architecture
 
 .. code-block:: text
 
-    Engine Worker(s)
-         |
-         | RequestClient (URL scheme selects ZMQ or gRPC)
-         v
-    RequestServer factory (transport/server_factory.py)
-         |                                      |
-         | ZMQ                                  | gRPC
-         v                                      v
-    MessageQueueServer                  GrpcMultiprocessServer
-    (transport/zmq_impl/mq.py)          (transport/grpc_impl/server.py)
-          |                                      |
-          +------------------+-------------------+
-                            | dispatch by operation name
-                            v
+    RequestClient --> RequestServer (transport/server_factory.py)
+                           | dispatch by operation name
+                           v
     EngineModule handlers owned by MPCacheServer (server.py)
          |
          |--- TokenHasher / SessionManager
@@ -88,7 +82,7 @@ High-Level Architecture
          v
     StorageManager (distributed/storage_manager.py)
          |
-         |--- L1Manager (l1_manager.py)
+         |--- L1Manager (l1_manager/)
          |       |--- L1MemoryManager (CPU DRAM),
          |       |    DevDaxL1MemoryManager (Device-DAX slab), or
          |       |    GDSL1MemoryManager (NVMe slab via cuFile / hipFile)
@@ -110,17 +104,17 @@ it holds an ``MPCacheServerContext`` and a list of ``EngineModule``
 instances assembled by ``_build_modules()`` (in ``server.py``)
 based on ``--engine-type`` and ``--supported-transfer-mode``.
 
-**``server.py``** -- The transport-neutral server compositor. Creates an
-``MPCacheServer``, assembles the engine modules
-(``LookupModule`` + ``ManagementModule`` + ``KVEventModule`` + ``LMCacheDrivenTransferModule``
-and/or ``EngineDrivenTransferModule`` depending on
-``--supported-transfer-mode`` — ``lmcache_driven`` (default) or
-``engine_driven`` loads just one,
-``auto`` loads both — plus the blend module when
-``--engine-type blend`` is set). It calls ``create_request_server()`` to build
-the ZMQ or gRPC request server selected by ``--transport``, discovers the
-annotated operations exposed by the loaded modules, and blocks in a keep-alive
-loop.
+**``server.py``** -- The transport-neutral server compositor. It discovers
+``DiscoverableModule`` classes under the ``modules`` package, orders their
+class-referenced ``module_dependencies``, and calls ``create()`` with a shared
+``ModuleBuildContext``. Out-of-tree ``--server-module`` paths explicitly add
+classes to the same graph and lifecycle; their configuration comes from
+``ModuleBuildContext.config_for()``. This includes ``KVEventModule`` and the
+transfer, lookup, management, P2P, and blend modules; opt-in modules under
+``plugin_modules/`` (for example ``qstore``) join the same graph only when
+named by ``--server-module``. The
+compositor then creates the configured request server, registers module handlers and
+optional transport services, and blocks in a keep-alive loop.
 
 **``modules/blend.py``** -- Defines ``BlendModule``, the paged-aware
 blend pipeline that enables non-prefix KV cache reuse (e.g. across
@@ -146,12 +140,9 @@ part of the same process, and any configured runtime plugins are spawned by
 Request Operations
 ------------------
 
-Workers call the same typed operations through either ZMQ (DEALER/ROUTER) or
-gRPC. The handler scheduling contract is transport-neutral.
-
-ZMQ encodes requests as msgspec multipart messages over DEALER/ROUTER sockets;
-gRPC encodes the same operations with protobuf. Both dispatch by operation
-name; see :doc:`request_transport` for endpoint selection and wire details.
+Workers call typed operations over gRPC, encoded with protobuf and dispatched
+by operation name; see :doc:`request_transport` for endpoint selection and wire
+details. The handler scheduling contract is transport-neutral.
 
 **RPC operations** (declared by typed methods on ``RequestClient``):
 
@@ -163,21 +154,21 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
      - Handler Type
      - Description
    * - ``REGISTER_KV_CACHE``
-     - SYNC
+     - SERIALIZED
      - Register GPU KV cache tensors for a vLLM instance.
    * - ``UNREGISTER_KV_CACHE``
-     - SYNC
+     - SERIALIZED
      - Unregister KV cache tensors.
    * - ``REGISTER_KV_CACHE_ENGINE_DRIVEN_CONTEXT``
-     - SYNC
+     - SERIALIZED
      - Register an engine-driven KV cache context (CPU/accelerator
        workers using the PREPARE/COMMIT transfer path). Loaded only when
        ``--supported-transfer-mode`` is ``engine_driven`` or ``auto``.
        Returns a ``RegisterEngineDrivenContextResponse`` carrying the
        SHM segment name and pool size when the SHM path is in use
-       (empty for the pickle path).
+       (empty for the inline path).
    * - ``UNREGISTER_KV_CACHE_ENGINE_DRIVEN_CONTEXT``
-     - SYNC
+     - SERIALIZED
      - Unregister an engine-driven KV cache context.
    * - ``STORE``
      - BLOCKING
@@ -197,14 +188,15 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
    * - ``COMMIT_STORE``
      - BLOCKING
      - (Engine-driven path) Worker commits the chunk's serialized bytes
-       (pickle path) or releases the prepared SHM slot (SHM path) so the
-       server can persist into L1 storage.
+       (typed inline path) or releases the prepared SHM slot (SHM path) so the
+       server can persist into L1 storage. Inline transfers over 128 MiB are
+       committed in pages of chunks.
    * - ``PREPARE_RETRIEVE``
      - BLOCKING
      - (Engine-driven path) Worker asks the server to prepare the
-       retrieval payload for a key. The pickle path returns the bytes
-       inline; the SHM path returns slot info so the worker can read
-       from shared memory.
+       retrieval payload for a key. The typed inline path returns the bytes
+       inline, in pages of chunks for transfers over 128 MiB; the SHM path
+       returns slot info so the worker can read from shared memory.
    * - ``COMMIT_RETRIEVE``
      - BLOCKING
      - (Engine-driven path) Worker acknowledges retrieval completion so
@@ -216,12 +208,12 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
        request_id.
    * - ``QUERY_PREFETCH_STATUS``
      - BLOCKING
-     - Poll a prefetch job by request_id. Returns the loaded chunk count
+     - Poll a prefetch job by request_id. Returns the hit token count
        when done, or ``None`` while the prefetch is still in progress.
    * - ``WAIT_PREFETCH_STATUS``
      - BLOCKING
      - (SGLang only) Block until a prefetch job completes, then return its
-       loaded chunk count, or ``None`` on timeout. The blocking alternative
+       hit token count, or ``None`` on timeout. The blocking alternative
        to polling ``QUERY_PREFETCH_STATUS``.
    * - ``FREE_LOOKUP_LOCKS``
      - BLOCKING
@@ -235,8 +227,8 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
      - Clear cached data. The optional ``force`` flag defaults to ``False``;
        when set, active locks may be ignored.
    * - ``GET_CHUNK_SIZE``
-     - SYNC
-     - Return the server's chunk size.
+     - SERIALIZED
+     - Return the server's configured minimum chunk size in tokens.
    * - ``PING``
      - BLOCKING
      - Liveness ping; the handler always returns ``True``.
@@ -245,14 +237,14 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
      - Fire-and-forget channel for the vLLM scheduler to report GPU block
        allocation events to the observability subsystem.
    * - ``NOOP``
-     - SYNC
+     - SERIALIZED
      - Debug heartbeat -- returns a confirmation string.
    * - ``CB_REGISTER_ROPE``
-     - SYNC
+     - SERIALIZED
      - (Blend) Share the RoPE cos/sin cache onto a context already
        registered via ``REGISTER_KV_CACHE``.
    * - ``CB_UNREGISTER_ROPE``
-     - SYNC
+     - SERIALIZED
      - (Blend) Drop the RoPE state (paged KV cache lives on; use
        ``UNREGISTER_KV_CACHE`` to release that).
    * - ``CB_RETRIEVE_PRE_COMPUTED``
@@ -287,8 +279,8 @@ name; see :doc:`request_transport` for endpoint selection and wire details.
 
 **Handler types:**
 
-- **SYNC** -- Serialized by the request transport (the ZMQ main loop or the
-  gRPC sync-handler lock) for fast, non-blocking work.
+- **SERIALIZED** -- Run one at a time by the request transport for fast,
+  non-blocking work.
 - **BLOCKING** -- Dispatched to a normal or client-affinity thread pool (may
   involve GPU copies or I/O).
 
@@ -344,15 +336,17 @@ methods:
 - ``read_prefetched_results()`` / ``finish_read_prefetched()`` -- Read
   prefetched data from L1 with automatic lock management.
 
-See :doc:`multi_l1` for the internal write-overflow and ownership foundations.
+See :doc:`multi_l1` for the internal write-placement and ownership foundations.
 Normal serving still uses one L1.
 
 L1Manager
 ~~~~~~~~~
 
-``lmcache/v1/distributed/l1_manager.py``
+``lmcache/v1/distributed/l1_manager/``
 
-Manages objects in CPU memory with a state machine:
+``BaseL1Manager`` manages objects with a state machine; ``DramL1Manager``,
+``DevDaxL1Manager`` and ``GdsL1Manager`` bind it to a memory medium and are
+selected from the L1 config by ``create_l1_manager``:
 
 .. code-block:: text
 
@@ -366,24 +360,24 @@ Each object has two ``TTLLock`` instances (read and write) with configurable
 timeouts to prevent deadlocks from crashed clients.
 
 The underlying memory allocation is handled by one of three interchangeable
-tiers selected at startup (all satisfy ``L1ManagerProtocol``):
+tiers selected at startup (all satisfy ``L1MemoryManagerProtocol``):
 
 - ``L1MemoryManager`` (default) -- pinned CPU DRAM, with lazy growth up to
   ``--l1-size-gb``.
 - ``DevDaxL1MemoryManager`` -- a Device-DAX-backed L1 slab when
-  ``--l1-devdax-path`` is set. A pure Device-DAX configuration maps the DAX
-  device as the full L1 arena; a hybrid configuration uses DRAM first and
-  spills overflow allocations into Device-DAX. See the *L1 Memory Manager*
-  section of :doc:`configuration` for the accepted knobs.
+  ``--l1-devdax-path`` is set. The DAX device range is the whole L1 arena;
+  pair it with a separate DRAM manager through ``--l1-manager`` when both
+  media are wanted. See :ref:`mp-devdax-l1` for the deployment guide and
+  accepted knobs.
 - ``GDSL1MemoryManager`` -- an NVMe slab file when ``--gds-l1-path`` is set.
   The bytes live on disk; reads/writes DMA directly between the GPU staging
   buffer and the slab, driven by the process-global ``GDSContext``
   (``gpu_connector/gds_context.py``) and dispatched from ``gpu_ops``. The DMA
   backend is selected by platform via ``gpu_connector/_gds_backends.py`` --
   cuFile (``libcufile.so``) on NVIDIA, hipFile (``libhipfile.so``) on AMD
-  ROCm, and muFile (``libmufile.so``) on MUSA; see the *GDS L1 Tier* section
-  of :doc:`configuration` for the vendor-specific requirements. The CPU tier
-  is disabled in this mode.
+  ROCm, muFile (``libmufile.so``) on MUSA, and NDS (``libnds.so``) on Ascend;
+  see the *GDS L1 Tier* section of :doc:`configuration` for the
+  vendor-specific requirements. The CPU tier is disabled in this mode.
 
 L2 Adapters
 ~~~~~~~~~~~
@@ -484,7 +478,7 @@ Observability Internals
 
 **EventBus** (``lmcache/v1/mp_observability/event_bus.py``) is a global
 singleton initialized at server startup by ``init_observability()``.
-Producers (L1Manager, StorageManager, MPCacheServer) publish ``Event``
+Producers (BaseL1Manager, StorageManager, MPCacheServer) publish ``Event``
 objects to a bounded queue (``--event-bus-queue-size``, default 10000,
 tail-drop on overflow).  A background drain thread dispatches each
 event to all registered subscribers.
@@ -554,9 +548,6 @@ Adding a new RPC
 2. Add the gRPC protobuf request, response, and service method.
 3. Add a same-named ``@request_handler`` on the appropriate ``EngineModule``.
 
-Existing ZMQ operations retain their frozen numeric wire IDs. New operations
-use their string name and do not extend the legacy compatibility table.
-
 Key Source Files
 ----------------
 
@@ -574,21 +565,22 @@ Key Source Files
      - MPCacheServerContext (shared state passed to every EngineModule)
    * - ``lmcache/v1/multiprocess/engine_module.py``
      - Transport-neutral ``EngineModule`` protocol
-   * - ``lmcache/v1/multiprocess/rpc.py``
+   * - ``lmcache/v1/transport/rpc.py``
      - RPC discovery and typed operation specifications
+   * - ``lmcache/v1/transport/request_client.py``
+     - Typed ``RequestClient`` contract
    * - ``lmcache/v1/multiprocess/transport/base.py``
-     - Typed ``RequestClient`` and ``RequestServer`` contracts
+     - ``RequestServer`` interface
    * - ``lmcache/v1/multiprocess/transport/server_factory.py``
      - Transport-neutral request-server construction boundary
-   * - ``lmcache/v1/multiprocess/transport/zmq_impl/server.py``
-     - ZMQ ``HandlerSpec`` and ``ThreadPoolType`` definitions, per-module
-       handler adapters, and message queue server construction
-   * - ``lmcache/v1/multiprocess/transport/grpc_impl/protos/``
+   * - ``lmcache/v1/transport/grpc/protos/``
      - Protobuf wire contracts for the gRPC request transport
-   * - ``lmcache/v1/multiprocess/transport/grpc_impl/_proto_gen/``
+   * - ``lmcache/v1/transport/grpc/_proto_gen/``
      - Build-time protobuf generator and generated Python package
    * - ``lmcache/v1/multiprocess/transport/grpc_impl/server.py``
-     - gRPC service binding, handler scheduling, and request-server construction
+     - gRPC service binding and handler scheduling
+   * - ``lmcache/v1/multiprocess/transport/grpc_impl/server_builder.py``
+     - gRPC request-server construction, choosing the sync or aio server
    * - ``lmcache/v1/multiprocess/modules/``
      - Engine module implementations: ``lookup.py`` (``LookupModule``),
        ``management.py`` (``ManagementModule``), ``kv_events.py``
@@ -611,7 +603,7 @@ Key Source Files
      - StorageManager (top-level manager)
    * - ``lmcache/v1/distributed/config.py``
      - StorageManagerConfig hierarchy
-   * - ``lmcache/v1/distributed/l1_manager.py``
+   * - ``lmcache/v1/distributed/l1_manager/``
      - L1Manager (object state machine)
    * - ``lmcache/v1/distributed/l2_adapters/config.py``
      - L2 adapter config registry

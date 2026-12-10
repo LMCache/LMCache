@@ -5,12 +5,14 @@
 // Exposed as `lmcache.xpu_ops`.
 //
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #include <torch/torch.h>
 
 #include "../kv_transfer_types.h"
 #include "cachegen_kernels_sycl.h"
 #include "host_register.h"
 #include "mem_kernels_sycl.h"
+#include "stream_recorders_sycl.h"
 
 namespace py = pybind11;
 
@@ -68,35 +70,6 @@ PYBIND11_MODULE(xpu_ops, m) {
       py::arg("engine_kv_format"), py::arg("token_major") = false,
       py::call_guard<py::gil_scoped_release>());
   m.def(
-      "single_layer_kv_transfer_sgl",
-      [](torch::Tensor& lmc_key_value_cache, torch::Tensor& sgl_key_cache,
-         torch::Tensor& sgl_value_cache, torch::Tensor& slot_mapping,
-         const int direction, const bool token_major) {
-        return single_layer_kv_transfer_sgl(
-            lmc_key_value_cache, sgl_key_cache, sgl_value_cache, slot_mapping,
-            static_cast<TransferDirection>(direction), token_major);
-      },
-      py::arg("lmc_key_value_cache"), py::arg("sgl_key_cache"),
-      py::arg("sgl_value_cache"), py::arg("slot_mapping"), py::arg("direction"),
-      py::arg("token_major") = false, py::call_guard<py::gil_scoped_release>());
-  m.def(
-      "multi_layer_kv_transfer_unilateral",
-      [](torch::Tensor& key_value, const torch::Tensor& key_value_ptrs,
-         const torch::Tensor& slot_mapping,
-         const torch::Device& paged_memory_device, const int page_buffer_size,
-         const int direction, const int engine_kv_format) {
-        return multi_layer_kv_transfer_unilateral(
-            key_value, key_value_ptrs, slot_mapping, paged_memory_device,
-            page_buffer_size, static_cast<TransferDirection>(direction),
-            static_cast<EngineKVFormat>(engine_kv_format));
-      },
-      py::arg("key_value"), py::arg("key_value_ptrs"), py::arg("slot_mapping"),
-      py::arg("paged_memory_device"), py::arg("page_buffer_size"),
-      py::arg("direction"), py::arg("engine_kv_format"),
-      py::call_guard<py::gil_scoped_release>());
-  m.def("load_and_reshape_flash", &load_and_reshape_flash);
-  m.def("reshape_and_cache_back_flash", &reshape_and_cache_back_flash);
-  m.def(
       "lmcache_memcpy_async",
       [](uintptr_t dest, uintptr_t src, size_t nbytes, int direction,
          size_t host_buffer_offset, size_t host_buffer_alignment) {
@@ -135,4 +108,30 @@ PYBIND11_MODULE(xpu_ops, m) {
         py::arg("bytestreams"), py::arg("lengths"), py::arg("output"));
   m.def("decode_fast_prefsum", &decode_fast_prefsum_xpu, py::arg("cdf"),
         py::arg("bytestreams"), py::arg("lengths_prefsum"), py::arg("output"));
+
+  // Stream-ordered host records (SYCL queue barriers). Names match csrc/cuda
+  // so bind_native replaces the unordered torch_ops fallbacks; record and
+  // drain must come from the same module because they share a buffer.
+  m.def("record_completion_on_stream", &record_completion_on_stream,
+        py::arg("stream_ptr"), py::arg("kind"), py::arg("payload"),
+        py::call_guard<py::gil_scoped_release>());
+  // Return payloads as py::bytes; std::string would be utf-8 decoded and
+  // corrupt msgpack payloads.
+  m.def("drain_recorded_completions", []() {
+    auto items = drain_recorded_completions();
+    py::list out;
+    for (auto& item : items) {
+      out.append(py::make_tuple(py::str(item.first), py::bytes(item.second)));
+    }
+    return out;
+  });
+  m.def("record_event_on_stream", &record_event_on_stream,
+        py::arg("stream_ptr"), py::arg("event_type_name"),
+        py::arg("session_id"), py::arg("str_metadata"), py::arg("int_metadata"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("drain_recorded_events", &drain_recorded_events);
+  m.def("shutdown_stream_recorders", &shutdown_stream_recorders,
+        py::call_guard<py::gil_scoped_release>());
+  py::module_::import("atexit").attr("register")(
+      m.attr("shutdown_stream_recorders"));
 }

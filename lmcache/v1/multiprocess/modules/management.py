@@ -2,27 +2,34 @@
 """Management and utility operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import threading
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess.custom_types import BlockAllocationRecord
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
-from lmcache.v1.multiprocess.engine_module import InstanceLivenessTarget
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.periodic_thread import (
+from lmcache.v1.common.custom_types import BlockAllocationRecord, RequestSnapshot
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.periodic_thread import (
     PeriodicThread,
     ThreadLevel,
     ThreadRunSummary,
     create_periodic_thread,
 )
+from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.engine_module import (
+    DiscoverableModule,
+    EngineModule,
+    InstanceLivenessTarget,
+    ModuleBuildContext,
+    _LivenessTargets,
+    drop_mirrored_instance_state,
+)
+from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 logger = init_logger(__name__)
 
 
-class ManagementModule:
+class ManagementModule(DiscoverableModule):
     """Handles management and utility operations for the cache engine.
 
     Owns the lock used during cache clearing and provides handlers for
@@ -40,24 +47,51 @@ class ManagementModule:
             0 disables reaping (no thread is started).
         worker_registration_grace_seconds: Silence budget for a worker that
             registered but never pinged.
-        experimental_transfer: Enabled experimental transfer types and server
-            capability flags.
+        experimental: Experimental features advertised to clients through
+            ``get_experimental`` (e.g. ``transfer_query``).
+        registration_targets: Registration RPC names mapped to their owners.
     """
+
+    module_name = "management"
+    # Build last so every liveness target is available; reverse close order
+    # then stops the reaper before those targets release their state.
+    deferred = True
+
+    @classmethod
+    def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
+        """Build with every liveness target collected so far."""
+        mp_config = build_ctx.mp_config
+        return cls(
+            build_ctx.engine_context,
+            liveness_targets=build_ctx.liveness_targets,
+            registration_targets=build_ctx.registration_targets,
+            worker_reap_timeout_seconds=mp_config.worker_reap_timeout_seconds,
+            worker_registration_grace_seconds=(
+                mp_config.worker_registration_grace_seconds
+            ),
+            experimental=build_ctx.experimental,
+        )
 
     def __init__(
         self,
         ctx: MPCacheServerContext,
-        liveness_targets: Sequence[InstanceLivenessTarget] = (),
+        liveness_targets: Iterable[InstanceLivenessTarget] = (),
         worker_reap_timeout_seconds: float = 0.0,
         worker_registration_grace_seconds: float = 0.0,
-        experimental_transfer: Sequence[str] = (),
+        experimental: Sequence[str] = (),
+        registration_targets: Mapping[str, InstanceLivenessTarget] | None = None,
     ) -> None:
         self._ctx = ctx
         self._clear_lock = threading.Lock()
-        self._liveness_targets = tuple(liveness_targets)
+        self._liveness_targets = (
+            liveness_targets
+            if isinstance(liveness_targets, _LivenessTargets)
+            else tuple(liveness_targets)
+        )
+        self._registration_targets = dict(registration_targets or {})
         self._reap_timeout = worker_reap_timeout_seconds
         self._reap_grace = worker_registration_grace_seconds
-        self._experimental_transfer = tuple(experimental_transfer)
+        self._experimental = tuple(dict.fromkeys((*experimental, "ping_registered")))
 
         # Periodic reaper, started only when reaping is enabled and there is
         # something to scan. Scans every reap_timeout/4, so an instance is
@@ -107,9 +141,9 @@ class ManagementModule:
         """Respond to a ping and refresh the sender's liveness.
 
         Args:
-            instance_id: The sender's worker instance ID, or None for an
-                untracked prober (the scheduler adapter). When not None, the
-                worker's last-seen time is refreshed on every liveness target.
+            instance_id: Worker registration or scheduler subscription identity,
+                or None for an untracked prober. When not None, the sender's
+                last-seen time is refreshed on every liveness target.
 
         Returns:
             Always True.
@@ -118,6 +152,25 @@ class ManagementModule:
             for target in self._liveness_targets:
                 target.touch_instance(instance_id)
         return True
+
+    @request_handler(HandlerType.BLOCKING)
+    def ping_registered(self, instance_id: int, registration_type: str) -> bool:
+        """Refresh liveness and check the selected KV registration.
+
+        Args:
+            instance_id: Worker identity used by REGISTER.
+            registration_type: Registration RPC name identifying its owner.
+
+        Returns:
+            True if that registration exists. Other registrations are refreshed
+            but do not determine the result. Unknown registration types return False.
+        """
+        target = self._registration_targets.get(registration_type)
+        registered = target is not None and target.touch_instance(instance_id) is True
+        for other in self._liveness_targets:
+            if other is not target:
+                other.touch_instance(instance_id)
+        return registered
 
     def _reap_cycle(self) -> ThreadRunSummary:
         """Run one reaper scan: reap stale workers, drop mirrored state.
@@ -133,24 +186,33 @@ class ManagementModule:
             reaped.extend(
                 target.reap_stale_instances(self._reap_timeout, self._reap_grace)
             )
-        for instance_id in reaped:
-            for target in self._liveness_targets:
-                target.drop_instance_state(instance_id)
+        drop_mirrored_instance_state(self._liveness_targets, reaped)
         return ThreadRunSummary(success=True, message=f"reaped={len(reaped)}")
+
+    @request_handler(HandlerType.BLOCKING)
+    def list_worker_sets(self) -> list[str]:
+        """List worker-set IDs without refreshing worker liveness."""
+        return sorted(
+            {
+                worker_set_id
+                for target in self._registration_targets.values()
+                for worker_set_id in target.list_worker_sets()
+            }
+        )
 
     @request_handler()
     def get_chunk_size(self) -> int:
-        """Return the chunk size used for KV cache operations.
+        """Return the server minimum chunk size.
 
         Returns:
-            The chunk size.
+            The immutable server minimum chunk size.
         """
-        return self._ctx.chunk_size
+        return self._ctx.default_chunk_size
 
     @request_handler()
     def get_experimental(self) -> list[str]:
-        """Return the server's enabled experimental transfers and capabilities."""
-        return list(self._experimental_transfer)
+        """Return the experimental features enabled on this server."""
+        return list(self._experimental)
 
     @request_handler(HandlerType.BLOCKING)
     def clear(self, force: bool = False) -> None:
@@ -197,3 +259,21 @@ class ManagementModule:
                 },
             )
         )
+
+    @request_handler()
+    def report_request_snapshot(self, snapshot: RequestSnapshot) -> None:
+        """Publish request observations to interested event-bus subscribers.
+
+        Args:
+            snapshot: Immutable scheduler observations, including empty updates.
+
+        Returns:
+            None. Completion does not acknowledge subscriber delivery.
+        """
+        if self._ctx.event_bus.has_subscribers(EventType.MP_REQUEST_SNAPSHOT):
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_REQUEST_SNAPSHOT,
+                    metadata={"snapshot": snapshot},
+                )
+            )

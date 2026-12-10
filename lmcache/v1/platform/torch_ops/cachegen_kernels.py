@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 # First Party
-from lmcache.v1.numba_utils import njit_cached
+from lmcache.v1.common.numba_utils import njit_cached
 
 
 @njit_cached
