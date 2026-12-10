@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
 import threading
+import time
 import weakref
 
 # First Party
@@ -411,6 +412,8 @@ class BaseL1Manager(L1ManagerInterface):
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
+        *,
+        lock_deadline: float | None = None,
     ) -> dict[ObjectKey, L1Error]:
         """Finish read access for the given keys.
 
@@ -425,6 +428,10 @@ class BaseL1Manager(L1ManagerInterface):
                 default); the reservation owner releasing the
                 whole reservation passes the ``reserve_read``
                 total.
+            lock_deadline: Optional ``time.monotonic()`` lower bound on when
+                the caller's read locks expire. Checked while holding the
+                manager lock so a release that stalls across TTL expiry
+                cannot unlock a later reader's fresh lock.
 
         Returns:
             A dictionary mapping each object key to an
@@ -432,9 +439,18 @@ class BaseL1Manager(L1ManagerInterface):
 
         Errors:
             KEY_NOT_EXIST: The key does not exist.
-            KEY_IN_WRONG_STATE: The key is not read-locked, which
-                means the reader may read inconsistent data.
+            KEY_IN_WRONG_STATE: The key is not read-locked (or
+                ``lock_deadline`` has elapsed), which means the reader
+                may have read inconsistent data.
         """
+        if lock_deadline is not None and time.monotonic() >= lock_deadline:
+            logger.warning(
+                "L1Manager: skipping finish_read for %d key(s) whose read "
+                "lock deadline has elapsed",
+                len(keys),
+            )
+            return {key: L1Error.KEY_IN_WRONG_STATE for key in keys}
+
         total = validate_read_locks(read_locks)
         need_to_free: list[MemoryObj] = []
         need_to_free_keys: list[ObjectKey] = []

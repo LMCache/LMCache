@@ -295,9 +295,19 @@ class L1ManagerInterface(Protocol):
         ...
 
     def finish_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        lock_deadline: float | None = None,
     ) -> dict[ObjectKey, L1Error]:
-        """Release ``read_locks`` read locks on each key."""
+        """Release ``read_locks`` read locks on each key.
+
+        If ``lock_deadline`` (a ``time.monotonic()`` timestamp) is given and
+        has elapsed by the time the manager acquires its internal lock, the
+        release is skipped so a lapsed holder cannot unlock a later reader's
+        lock.
+        """
         ...
 
     def reserve_write(

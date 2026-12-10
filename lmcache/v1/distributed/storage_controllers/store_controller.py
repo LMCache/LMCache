@@ -47,6 +47,11 @@ logger = init_logger(__name__)
 # Poll timeout in milliseconds for the store loop
 STORE_LOOP_POLL_TIMEOUT_MS = 500
 
+# TTLLock truncates steady_clock to integer milliseconds via duration_cast, so
+# subtracting 1 ms guarantees a read_lock_deadline captured before reserve_read
+# never trails the lock's actual expiration_ms_.
+_TTL_CLOCK_GRANULARITY_SECONDS = 0.001
+
 
 def _group_keys_by_shape(
     keys: list[ObjectKey],
@@ -195,6 +200,9 @@ class InFlightStoreTask:
     read_locked_keys: list[ObjectKey]
     """The subset of keys for which reserve_read succeeded
     (i.e., keys holding an L1 read lock that must be released)."""
+
+    read_lock_deadline: float
+    """Monotonic lower bound on when this task's L1 read locks expire."""
 
     l2_store_result: bool | None = None
     """L2 outcome (True=success, False=failure, None=still in flight)."""
@@ -725,6 +733,15 @@ class StoreController(StorageControllerInterface):
                 )
                 continue
 
+            # Capture a conservative lower bound on when the locks expire
+            # before reserve_read so read_lock_deadline never trails TTLLock's
+            # actual expiration.
+            read_lock_deadline = (
+                time.monotonic()
+                + self._read_ttl_seconds
+                - _TTL_CLOCK_GRANULARITY_SECONDS
+            )
+
             # Reserve read to get MemoryObj references and hold read locks
             read_results = l1_mgr.reserve_read(target_keys)
 
@@ -790,13 +807,18 @@ class StoreController(StorageControllerInterface):
                     adapter_index,
                     len(successful_keys),
                 )
-                l1_mgr.finish_read(successful_keys)
+                self._release_read_locks(
+                    successful_keys,
+                    read_lock_deadline,
+                    adapter_index=adapter_index,
+                )
                 continue
 
             self._in_flight_tasks[(adapter_index, task_id)] = InFlightStoreTask(
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
+                read_lock_deadline=read_lock_deadline,
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
                 time.monotonic() + self._read_ttl_seconds
@@ -866,6 +888,35 @@ class StoreController(StorageControllerInterface):
             return
         self._finalize_store(task_key, task)
 
+    def _release_read_locks(
+        self,
+        keys: list[ObjectKey],
+        read_lock_deadline: float,
+        *,
+        adapter_index: int,
+        task_id: L2TaskId | None = None,
+    ) -> None:
+        """Release L1 read locks only if their TTL has not lapsed.
+
+        Once a store's read locks expire, a later reader's ``TTLLock::lock()``
+        resets the lock counter to 1, so a late ``finish_read()`` would strip
+        the new reader's lock. Passing ``lock_deadline`` to ``finish_read()``
+        re-checks the deadline under ``L1Manager``'s lock to close the
+        boundary race between the check and lock acquisition.
+        """
+        if not keys:
+            return
+        if time.monotonic() >= read_lock_deadline:
+            logger.warning(
+                "Skipping L1 read-lock release for store task %s "
+                "(adapter %d, %d keys): read lock TTL lapsed.",
+                task_id if task_id is not None else "<unsubmitted>",
+                adapter_index,
+                len(keys),
+            )
+            return
+        self._l1_manager.finish_read(keys, lock_deadline=read_lock_deadline)
+
     def _finalize_store(
         self,
         task_key: tuple[int, L2TaskId],
@@ -874,10 +925,14 @@ class StoreController(StorageControllerInterface):
         """Release read locks, publish completion, apply policy L1 deletions
         on success, and remove the tracking entry."""
         adapter_index, task_id = task_key
-        l1_mgr = self._l1_manager
         success = task.l2_store_result
 
-        l1_mgr.finish_read(task.read_locked_keys)
+        self._release_read_locks(
+            task.read_locked_keys,
+            task.read_lock_deadline,
+            adapter_index=adapter_index,
+            task_id=task_id,
+        )
         if self._budget_deadlines.pop(task_key, None) is not None:
             self._release_budget(task)
         del self._in_flight_tasks[task_key]
@@ -951,10 +1006,9 @@ class StoreController(StorageControllerInterface):
 
     def _cleanup_in_flight_tasks(self) -> None:
         """
-        Release all held read locks for any in-flight tasks that
-        haven't completed, and drop the queued keys. Called during stop().
+        Release unexpired read locks for any in-flight tasks that haven't
+        completed, and drop the queued keys. Called during stop().
         """
-        l1_mgr = self._l1_manager
         for (adapter_index, task_id), task in self._in_flight_tasks.items():
             logger.warning(
                 "Cleaning up in-flight store task %d (adapter %d, %d keys).",
@@ -962,7 +1016,12 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(task.read_locked_keys),
             )
-            l1_mgr.finish_read(task.read_locked_keys)
+            self._release_read_locks(
+                task.read_locked_keys,
+                task.read_lock_deadline,
+                adapter_index=adapter_index,
+                task_id=task_id,
+            )
         self._in_flight_tasks.clear()
         self._status_in_flight_count = 0
         self._locked_objects.clear()
