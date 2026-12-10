@@ -53,6 +53,7 @@ class GrpcRequestHandler:
     requires_client_affinity: bool
     request_decoder: RequestDecoder
     response_encoder: ResponseEncoder
+    affinity_lane: str | None = None
 
 
 def bind_module_handlers(
@@ -158,6 +159,11 @@ def build_service_handlers(
             ),
             request_decoder=method_codec.request_decoder,
             response_encoder=method_codec.response_encoder,
+            affinity_lane=(
+                bound_handler.options.affinity_lane
+                if bound_handler is not None
+                else None
+            ),
         )
     return service_handlers
 

@@ -30,6 +30,7 @@ class RequestHandlerOptions:
     operation: RpcOperation | None
     handler_type: HandlerType
     requires_client_affinity: bool
+    affinity_lane: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,15 +47,34 @@ def request_handler(
     *,
     operation: RpcOperation | None = None,
     requires_client_affinity: bool = False,
+    affinity_lane: str | None = None,
 ) -> Callable[[F], F]:
-    """Attach scheduling metadata; operation defaults to the method name."""
+    """Attach scheduling metadata; operation defaults to the method name.
+
+    Args:
+        handler_type: Scheduling policy for the handler.
+        operation: Explicit RPC operation name; defaults to method name.
+        requires_client_affinity: Route calls for the same client to one
+            affinity worker thread.
+        affinity_lane: Optional sub-lane within a client's affinity routing
+            (for example, ``"retrieve"`` to decouple H2D retrieve dispatch
+            from D2H store dispatch while keeping same-lane FIFO order).
+            Requires ``requires_client_affinity=True``.
+
+    Raises:
+        ValueError: If ``requires_client_affinity`` is used with a non-BLOCKING
+            handler type, or ``affinity_lane`` is set without client affinity.
+    """
     if requires_client_affinity and handler_type is not HandlerType.BLOCKING:
         raise ValueError("Client affinity requires HandlerType.BLOCKING")
+    if affinity_lane is not None and not requires_client_affinity:
+        raise ValueError("affinity_lane requires requires_client_affinity=True")
 
     options = RequestHandlerOptions(
         operation=operation,
         handler_type=handler_type,
         requires_client_affinity=requires_client_affinity,
+        affinity_lane=affinity_lane,
     )
 
     def decorate(func: F) -> F:

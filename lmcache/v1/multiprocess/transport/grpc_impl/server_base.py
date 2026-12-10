@@ -51,10 +51,16 @@ class GrpcMultiprocessServerBase(RequestServer):
         self._bind_url = bind_url
         self._rpc_client = rpc_client
         self._authentication = authentication or APIKeyVerifier()
+        self._max_gpu_workers = max_gpu_workers
         self._affinity_pool = AffinityThreadPool(
             max_workers=max_gpu_workers,
             thread_name_prefix="grpc-affinity",
         )
+        # Named affinity lanes (e.g. "retrieve") each own an independent pool
+        # sized to max_gpu_workers so clients never wrap onto shared threads
+        # across lanes in default (max_gpu_workers=1) or TP=N deployments.
+        self._lane_affinity_pools: dict[str, AffinityThreadPool] = {}
+        self._lane_pools_lock = threading.Lock()
         # The sync server runs every call here; grpc.aio only runs plain
         # functions that out-of-tree services register.
         self._executor = ThreadPoolExecutor(
@@ -90,6 +96,12 @@ class GrpcMultiprocessServerBase(RequestServer):
             service_handlers = build_service_handlers(
                 binding, handlers_by_operation, self._rpc_client
             )
+            for handler in service_handlers.values():
+                if (
+                    handler.requires_client_affinity
+                    and handler.affinity_lane is not None
+                ):
+                    self._affinity_pool_for_lane(handler.affinity_lane)
             add_servicer(self._make_servicer(binding, service_handlers), server)
         register_grpc_services(modules, server)
 
@@ -110,8 +122,29 @@ class GrpcMultiprocessServerBase(RequestServer):
                 f"Failed to bind gRPC multiprocess server: {self._bind_url}"
             )
 
+    def _affinity_pool_for_lane(self, lane: str | None) -> AffinityThreadPool:
+        """Return the affinity pool for *lane*, creating one per named lane."""
+        if lane is None:
+            return self._affinity_pool
+        pool = self._lane_affinity_pools.get(lane)
+        if pool is not None:
+            return pool
+        with self._lane_pools_lock:
+            pool = self._lane_affinity_pools.get(lane)
+            if pool is None:
+                pool = AffinityThreadPool(
+                    max_workers=self._max_gpu_workers,
+                    thread_name_prefix=f"grpc-affinity-{lane}",
+                )
+                self._lane_affinity_pools[lane] = pool
+            return pool
+
     def _release_threads(self, wait: bool) -> None:
         self._affinity_pool.shutdown(wait=wait)
+        with self._lane_pools_lock:
+            lane_pools = list(self._lane_affinity_pools.values())
+        for pool in lane_pools:
+            pool.shutdown(wait=wait)
         self._executor.shutdown(wait=wait)
 
     @abstractmethod

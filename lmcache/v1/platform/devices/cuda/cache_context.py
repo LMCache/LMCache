@@ -370,6 +370,8 @@ class GPUCacheContext(BaseCacheContext):
     """
 
     device_type = "cuda"
+    _retrieve_cuda_stream: _OwnedCUDAStream | None = None
+    _retrieve_cupy_stream: Any = None
 
     def __init__(
         self,
@@ -477,8 +479,12 @@ class GPUCacheContext(BaseCacheContext):
             full_sw_kv=full_sw_kv,
         )
 
-        # GPU streams
+        # GPU streams: separate store (D2H) and retrieve (H2D) streams so
+        # bidirectional PCIe transfers run concurrently instead of FIFO.
+        # _OwnedCUDAStream guarantees a dedicated stream outside PyTorch's
+        # per-device stream pool, so retrieve never aliases cuda_stream_.
         self.cuda_stream_ = torch_dev.Stream(device=self.device_)
+        self._retrieve_cuda_stream = _OwnedCUDAStream.create(self.device_)
 
         # Third Party
         import cupy
@@ -486,6 +492,7 @@ class GPUCacheContext(BaseCacheContext):
         self.cupy_stream_: "cupy.cuda.Stream" = cupy.cuda.ExternalStream(
             self.cuda_stream_.cuda_stream, self.device_.index
         )
+        self._retrieve_cupy_stream = self._retrieve_cuda_stream.cupy_stream
 
         # Extra initialization
         self.cupy_stream_.launch_host_func(
@@ -545,6 +552,8 @@ class GPUCacheContext(BaseCacheContext):
         right after this call.
         """
         self.cuda_stream_.synchronize()
+        if self._retrieve_cuda_stream is not None:
+            self._retrieve_cuda_stream.synchronize()
         self.close_dma_contexts()
         if self._buffer_registration is not None:
             with torch_dev.stream(self.cuda_stream_):
@@ -571,6 +580,29 @@ class GPUCacheContext(BaseCacheContext):
     @property
     def cupy_stream(self) -> "cupy.cuda.Stream":
         return self.cupy_stream_
+
+    @property
+    def has_separate_retrieve_stream(self) -> bool:
+        """True when this CUDA context owns a dedicated retrieve stream."""
+        return self._retrieve_cuda_stream is not None
+
+    @property
+    def retrieve_stream(self) -> Any:
+        """Returns the dedicated CUDA stream for H2D retrieve transfers."""
+        return (
+            self._retrieve_cuda_stream
+            if self._retrieve_cuda_stream is not None
+            else self.cuda_stream_
+        )
+
+    @property
+    def retrieve_cupy_stream(self) -> "cupy.cuda.Stream":
+        """Returns the cupy ExternalStream wrapping :attr:`retrieve_stream`."""
+        return (
+            self._retrieve_cupy_stream
+            if self._retrieve_cupy_stream is not None
+            else self.cupy_stream_
+        )
 
     def get_kernel_group_kv_pointers(self, kernel_group_idx: int) -> torch.Tensor:
         """Returns the pre-computed GPU tensor of KV cache pointers for the

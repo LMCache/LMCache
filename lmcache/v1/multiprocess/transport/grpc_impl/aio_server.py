@@ -163,7 +163,8 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                 )
             elif registered.requires_client_affinity:
                 # Only the loop thread submits, so this needs no submit lock.
-                future = self._affinity_pool.submit(
+                affinity_pool = self._affinity_pool_for_lane(registered.affinity_lane)
+                future = affinity_pool.submit(
                     handler,
                     *payloads,
                     affinity_key=client_affinity_key(context),

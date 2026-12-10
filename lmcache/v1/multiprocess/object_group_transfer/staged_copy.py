@@ -56,6 +56,7 @@ def run_object_group_transfer_plan(
     *,
     transfer_key: str,
     chunk_range: tuple[int, int] | None = None,
+    staging: StagingBuffer | None = None,
 ) -> None:
     """Plan and execute one object group's transfer in a single native call.
 
@@ -82,6 +83,8 @@ def run_object_group_transfer_plan(
             on every phase-timing sample (a request issues several transfers,
             so the request id cannot identify one).
         chunk_range: ``[start, end)`` chunks to move; None means all.
+        staging: Staging slots to use for the transfer; defaults to
+            ``cache_context``.
 
     Raises:
         ValueError: If a None entry is found in memory_objs when direction is
@@ -93,6 +96,7 @@ def run_object_group_transfer_plan(
     kernel_group_ids = object_group.kernel_group_indices
     is_h2d = direction == lmcache_native.TransferDirection.H2D
     max_batch_size = cache_context.max_batch_size
+    staging_buf: StagingBuffer = cache_context if staging is None else staging
 
     # --- Per-kernel-group invariants, resolved once (vs. every batch before) ---
     kernel_group_specs: list[Any] = []
@@ -116,7 +120,7 @@ def run_object_group_transfer_plan(
         paged_ptrs = cache_context.get_kernel_group_kv_pointers(kernel_group_id)
         block_ids_tensor = block_ids_gpu[kernel_group_id]
         temp_buffers = [
-            cache_context.get_temp_kernel_group_buffer(slot, kernel_group_id)
+            staging_buf.get_temp_kernel_group_buffer(slot, kernel_group_id)
             for slot in range(max_batch_size)
         ]
 
@@ -135,7 +139,7 @@ def run_object_group_transfer_plan(
 
     # Temp object-group staging buffers (reused per batch slot, like above).
     object_group_buffers = [
-        cache_context.get_temp_object_group_buffer(slot, object_group_id)
+        staging_buf.get_temp_object_group_buffer(slot, object_group_id)
         for slot in range(max_batch_size)
     ]
 
@@ -179,7 +183,7 @@ def run_object_group_transfer_plan(
 
         skip_tokens_in_chunk = effective_start - batch_start_token
 
-        staging = build_staging_copies(
+        staging_copies = build_staging_copies(
             memory_object_batch,
             object_group_buffers[:batch_len],
             is_h2d,
@@ -212,7 +216,7 @@ def run_object_group_transfer_plan(
                 )
             )
 
-        batch_steps.append(device_ops.BatchStep(staging, launches))
+        batch_steps.append(device_ops.BatchStep(staging_copies, launches))
 
     if not batch_steps:
         return

@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, cast
 import os
 import shutil
@@ -22,6 +23,7 @@ from lmcache.v1.mp_observability.otel_init import (
     grpc_metrics_enabled,
     register_metrics_source,
 )
+from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
 from lmcache.v1.multiprocess.request_handler import HandlerType
 from lmcache.v1.multiprocess.transport.grpc_impl.auth import AUTHENTICATION_ERROR
 from lmcache.v1.multiprocess.transport.grpc_impl.native_metrics import (
@@ -310,7 +312,10 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         if registered.handler_type is HandlerType.SERIALIZED:
             return self._serialized_pool.submit
         if registered.requires_client_affinity:
-            return self._submit_affinity
+            pool = self._affinity_pool_for_lane(registered.affinity_lane)
+            if pool is self._affinity_pool:
+                return self._submit_affinity
+            return partial(self._submit_affinity_pool, pool)
         return self._normal_pool.submit
 
     def _submit_affinity(
@@ -322,6 +327,19 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
         client_key: bytes | str,
     ) -> Future[Any]:
         return self._affinity_pool.submit(
+            fn, method, call_id, payload, client_key, affinity_key=hash(client_key)
+        )
+
+    def _submit_affinity_pool(
+        self,
+        pool: AffinityThreadPool,
+        fn: Callable[..., None],
+        method: _NativeMethod,
+        call_id: int,
+        payload: bytes,
+        client_key: bytes | str,
+    ) -> Future[Any]:
+        return pool.submit(
             fn, method, call_id, payload, client_key, affinity_key=hash(client_key)
         )
 
