@@ -10,6 +10,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import L1ManagerConfig
+from lmcache.v1.distributed.internal_api import L1PrefetchProbe
 from lmcache.v1.distributed.l1_manager.base import (
     BaseL1Manager,
     L1ObjectState,
@@ -19,7 +20,7 @@ from lmcache.v1.distributed.l1_manager.base import (
 from lmcache.v1.distributed.memory_manager import L1MemoryManager
 
 
-class DramL1Manager(BaseL1Manager):
+class DramL1Manager(BaseL1Manager, L1PrefetchProbe):
     """L1 manager backed by a pinned host-DRAM pool.
 
     The default medium: a single registerable buffer, so every L2 adapter

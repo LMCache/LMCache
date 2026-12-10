@@ -250,6 +250,7 @@ class QuotaEntry:
 class L1PrefetchProbe(Protocol):
     """Optional batch operation for callers that only need prefetch hits."""
 
+    @abstractmethod
     def reserve_prefetch_hits(
         self, keys: list[ObjectKey], read_locks: int
     ) -> list[int]:
