@@ -26,6 +26,10 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 from lmcache.v1.transport.rpc import get_rpc_spec
 
 # Test helpers
@@ -466,14 +470,15 @@ def test_adapter_free_lookup_locks_sends_request(
     )
 
     client.free_lookup_locks.assert_called_once()
-    key, tp_size, extra_ranges = client.free_lookup_locks.call_args.args
-    assert isinstance(key, IPCCacheServerKey)
+    request = client.free_lookup_locks.call_args.args[0]
+    key = cache_key_from_proto(request.key)
+    assert isinstance(request, lookup_pb.FreeLookupLocksRequest)
     assert key.worker_id is None
     assert key.model_name == "test_model"
     assert key.request_id == "req-1"
     assert key.request_configs == {"lmcache.skip_save": True}
-    assert tp_size == 1
-    assert extra_ranges == ((256, 512),)
+    assert request.tp_size == 1
+    assert [(r.start, r.end) for r in request.extra_ranges] == [(256, 512)]
 
 
 def test_adapter_free_lookup_locks_key_matches_lookup(
@@ -488,7 +493,7 @@ def test_adapter_free_lookup_locks_key_matches_lookup(
     assert adapter.maybe_submit_lookup_request(
         "req-1", pack_token_ids(token_ids), request_configs={"lmcache.skip_save": True}
     )
-    lookup_key = client.lookup.call_args.args[0]
+    lookup_key = cache_key_from_proto(client.lookup.call_args.args[0].key)
 
     adapter.free_lookup_locks(
         packed_token_ids=pack_token_ids(token_ids),
@@ -497,9 +502,10 @@ def test_adapter_free_lookup_locks_key_matches_lookup(
         request_id="req-1",
         request_configs={"lmcache.skip_save": True},
     )
-    free_key, tp_size, extra_ranges = client.free_lookup_locks.call_args.args
-    assert tp_size == 1
-    assert extra_ranges == ()
+    request = client.free_lookup_locks.call_args.args[0]
+    free_key = cache_key_from_proto(request.key)
+    assert request.tp_size == 1
+    assert not request.extra_ranges
 
     # Keys should be identical
     assert lookup_key.model_name == free_key.model_name

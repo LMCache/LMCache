@@ -40,7 +40,6 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
     _wait_for_result,
 )
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     create_transfer_context,
@@ -52,11 +51,11 @@ from lmcache.v1.common.kv_layer_groups import (
     parse_kvcache_shape_spec,
 )
 from lmcache.v1.common.utils import LayoutHints
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.client.worker_transfer import IPCEvent, TransferContext
-    from lmcache.v1.transport.request_client import RequestClient
 
 
 @dataclass(frozen=True)
@@ -208,7 +207,7 @@ class ServerBenchClient:
         self._config = config
         self._log = log
         self._client_index = client_index
-        self._req_client: "RequestClient | None" = None
+        self._req_client: "GrpcMultiprocessClient | None" = None
         self._workers: list[WorkerContext] = []
         self._transfer_executor: ThreadPoolExecutor | None = None
         self._transfer_uncertain = False
@@ -816,7 +815,7 @@ class ServerBenchClient:
             "Connecting to LMCache MP Server at %s (mode=%s) ..."
             % (config.rpc_url, config.mode)
         )
-        self._req_client = RequestClientFactory.create(
+        self._req_client = GrpcMultiprocessClient(
             config.rpc_url, api_key=config.api_key
         )
 
@@ -984,7 +983,7 @@ class ServerBenchClient:
 
         self._log("")
 
-    def _require_started(self) -> "RequestClient":
+    def _require_started(self) -> "GrpcMultiprocessClient":
         """Return the live multiprocess client or raise before startup."""
         if not self._started or self._req_client is None:
             raise RuntimeError("ServerBenchClient must be started before use")
@@ -994,7 +993,7 @@ class ServerBenchClient:
             )
         return self._req_client
 
-    def _check_request_ready(self, request: RequestContext) -> "RequestClient":
+    def _check_request_ready(self, request: RequestContext) -> "GrpcMultiprocessClient":
         self._validate_request(request)
         return self._require_started()
 

@@ -14,9 +14,12 @@ because TRT-LLM's pool is allocated outside PyTorch's caching allocator
 ``UntypedStorage._share_cuda_()`` raise. The wrapper bypasses that path.
 """
 
+# Future
+from __future__ import annotations
+
 # Standard
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple, cast
+from typing import List, Optional, Tuple
 import os
 import time
 
@@ -28,11 +31,11 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
 )
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+import msgspec
 import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.common.logging import init_logger
@@ -40,9 +43,23 @@ from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
     get_event_ipc_backend,
 )
-from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.devices.cuda.ipc_wrapper import RawCudaIPCWrapper
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+from lmcache.v1.transport.grpc.messages import (
+    block_ids_to_proto,
+    cache_key_to_proto,
+    device_ipc_to_proto,
+    event_result_future,
+)
 
 logger = init_logger(__name__)
 
@@ -59,7 +76,7 @@ def _get_server_url(llm_args: "TorchLlmArgs") -> str:
 
 
 def _resolve_chunk_size(
-    req_client: RequestClient, timeout: float, block_size: int
+    req_client: GrpcMultiprocessClient, timeout: float, block_size: int
 ) -> int:
     """Round the server minimum up to the TensorRT-LLM block size.
 
@@ -71,7 +88,11 @@ def _resolve_chunk_size(
     Returns:
         The aligned effective chunk size.
     """
-    server_minimum = req_client.get_chunk_size().result(timeout=timeout)
+    server_minimum = (
+        req_client.get_chunk_size(management_pb.GetChunkSizeRequest())
+        .result(timeout=timeout)
+        .chunk_size
+    )
     return ((server_minimum + block_size - 1) // block_size) * block_size
 
 
@@ -103,7 +124,7 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         # request_id -> (all_tokens, num_matched, num_computed, cached).
         self._pending: dict = {}
 
-        self._req_client: RequestClient = RequestClientFactory.create(
+        self._req_client: GrpcMultiprocessClient = GrpcMultiprocessClient(
             _get_server_url(self._llm_args),
         )
         self._mq_timeout = float(
@@ -187,11 +208,13 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         t1 = time.perf_counter()
 
         try:
-            self._req_client.lookup(key, 1).result(timeout=self._mq_timeout)
-            result = self._req_client.query_prefetch_status(
-                str(request.request_id)
+            self._req_client.lookup(
+                lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=1)
             ).result(timeout=self._mq_timeout)
-            cached_tokens = result if result is not None else 0
+            result = self._req_client.query_prefetch_status(
+                lookup_pb.QueryPrefetchStatusRequest(request_id=str(request.request_id))
+            ).result(timeout=self._mq_timeout)
+            cached_tokens = result.chunk_count if result.HasField("chunk_count") else 0
         except Exception as e:
             logger.warning("LMCache MP scheduler: lookup failed: %s", e)
             self._pending[request.request_id] = (all_tokens, 0, 0, 0)
@@ -216,7 +239,11 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
                 request_id=request.request_id,
             ).no_worker_id_version()
             try:
-                self._req_client.free_lookup_locks(free_key, 1)
+                self._req_client.free_lookup_locks(
+                    lookup_pb.FreeLookupLocksRequest(
+                        key=cache_key_to_proto(free_key), tp_size=1
+                    )
+                )
             except Exception as e:
                 logger.warning("LMCache MP scheduler: free_lookup_locks failed: %s", e)
 
@@ -293,7 +320,9 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         release the server-side token-hash/session state for the request.
         """
         try:
-            self._req_client.end_session(str(request.request_id))
+            self._req_client.end_session(
+                lookup_pb.EndSessionRequest(request_id=str(request.request_id))
+            )
         except Exception as e:
             logger.warning("LMCache MP scheduler: end_session failed: %s", e)
         return False
@@ -312,7 +341,7 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
         super().__init__(llm_args)
         self._block_size: int = self._llm_args.kv_cache_config.tokens_per_block
 
-        self._req_client: RequestClient = RequestClientFactory.create(
+        self._req_client: GrpcMultiprocessClient = GrpcMultiprocessClient(
             _get_server_url(self._llm_args),
         )
         self._mq_timeout = float(
@@ -399,15 +428,15 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
         event_backend.check_event_support(kv_cache_tensor.device)
 
         future = self._req_client.register_kv_cache(
-            self._instance_id,
-            cast(KVCache, wrapped),
-            self._model_name,
-            self._world_size,
-            EngineType.TRTLLM,
-            layout_hints,
-            [],
-            None,
-            self._chunk_size,
+            lmcache_driven_pb.RegisterKvCacheRequest(
+                instance_id=self._instance_id,
+                kv_cache=[device_ipc_to_proto(w) for w in wrapped],
+                model_name=self._model_name,
+                world_size=self._world_size,
+                engine_type=EngineType.TRTLLM.value,
+                encoded_layout_hints=msgspec.msgpack.encode(layout_hints),
+                chunk_size=self._chunk_size,
+            )
         )
 
         try:
@@ -444,12 +473,16 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
 
             key = self._create_key(spec.tokens, req_id, spec.start, spec.end)
             try:
-                raw_future = self._req_client.retrieve(
-                    key,
-                    self._instance_id,
-                    [spec.block_ids],
-                    self._export_event(event),
-                    spec.skip_first_n_tokens,
+                raw_future = event_result_future(
+                    self._req_client.retrieve(
+                        lmcache_driven_pb.RetrieveRequest(
+                            key=cache_key_to_proto(key),
+                            instance_id=self._instance_id,
+                            gpu_block_ids=block_ids_to_proto([spec.block_ids]),
+                            event_ipc_handle=self._export_event(event),
+                            skip_first_n_tokens=spec.skip_first_n_tokens,
+                        )
+                    )
                 )
                 raw_future.retain_reference(event)
                 success = raw_future.to_device_future(
@@ -501,11 +534,15 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
 
             key = self._create_key(spec.tokens, req_id)
             try:
-                raw_future = self._req_client.store(
-                    key,
-                    self._instance_id,
-                    [spec.block_ids],
-                    self._export_event(event),
+                raw_future = event_result_future(
+                    self._req_client.store(
+                        lmcache_driven_pb.StoreRequest(
+                            key=cache_key_to_proto(key),
+                            instance_id=self._instance_id,
+                            gpu_block_ids=block_ids_to_proto([spec.block_ids]),
+                            event_ipc_handle=self._export_event(event),
+                        )
+                    )
                 )
                 raw_future.retain_reference(event)
                 success = raw_future.to_device_future(

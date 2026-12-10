@@ -201,20 +201,22 @@ in its handlers is that socket, not the client.
 Envelope client calls
 ---------------------
 
-``RequestClient`` exposes ``server_module_call``:
+``GrpcMultiprocessClient`` exposes ``server_module_call``:
 
 .. code-block:: python
 
    import msgspec
 
-   from lmcache.v1.transport.server_module import (
-       ServerModuleCallRequest,
+   from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+       extension_service_pb2 as extension_pb,
    )
 
 
    payload = msgspec.msgpack.encode(EchoRequest(text="hello"))
    response = client.server_module_call(
-       ServerModuleCallRequest(method="my_package.echo", payload=payload)
+       extension_pb.ServerModuleCallRequest(
+           method="my_package.echo", payload=payload
+       )
    ).result(timeout=5)
    if not response.success:
        raise RuntimeError(response.error)
@@ -237,7 +239,9 @@ store and retrieve requests. Clients call it with
 
 
    response = client.server_module_affinity_call(
-       ServerModuleCallRequest(method="my_package.load", payload=payload)
+       extension_pb.ServerModuleCallRequest(
+           method="my_package.load", payload=payload
+       )
    ).result(timeout=5)
 
 The call never overlaps the client's other affinity requests, such as store

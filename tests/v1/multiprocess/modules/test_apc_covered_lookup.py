@@ -139,7 +139,7 @@ def test_submit_sends_key_start_and_reports_whether_it_sent(
         "req", packed_token_ids=pack_token_ids(token_ids), start=3 * CHUNK_SIZE
     )
     client.lookup.assert_called_once()
-    key = client.lookup.call_args.args[0]
+    key = client.lookup.call_args.args[0].key
     assert (key.start, key.end) == (3 * CHUNK_SIZE, 8 * CHUNK_SIZE)
 
     # Second poll: the lookup is still in flight, so nothing is sent.

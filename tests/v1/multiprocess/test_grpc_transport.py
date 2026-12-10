@@ -79,6 +79,7 @@ from lmcache.v1.transport.errors import (
 )
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc import proto_codec
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient as StubClient
 from lmcache.v1.transport.grpc.codecs import (
     get_message_codec_registry,
 )
@@ -986,7 +987,7 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     )
     server = build_grpc_request_server([cast(Any, Module())], config)
     server.start()
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
+    client = StubClient(f"grpc://127.0.0.1:{server.bound_port}")
     updates: list[KVEventBatch | KVEventStreamClosed] = []
     resubscribed = threading.Event()
 

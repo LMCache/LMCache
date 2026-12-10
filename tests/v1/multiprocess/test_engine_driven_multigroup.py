@@ -22,17 +22,10 @@ from lmcache.v1.client.transfer_context.base import (
     compute_kv_layout,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
 )
-from lmcache.v1.common.custom_types import (
-    GroupLayout,
-    IPCCacheServerKey,
-    PrepareRetrieveResponse,
-    RegisterEngineDrivenContextPayload,
-    RegisterEngineDrivenContextResponse,
-)
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
@@ -54,11 +47,19 @@ from lmcache.v1.multiprocess.modules.server_transfer import (
     ShmTransferStrategy,
 )
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     encode_grouped_tensors,
     encode_tensors,
 )
+from tests.v1.multiprocess.transport_test_utils import lookup_request
 
 _GROUP_TOKEN_HASHER = TokenHasher(chunk_size=8)
 
@@ -343,18 +344,15 @@ def test_register_accepts_sliding_window_groups() -> None:
     chunk_tokens = 2 * _detected_block_size(kv)
     sw_tokens = chunk_tokens // 2
 
-    # First Party
-    from lmcache.v1.common.custom_types import (
-        RegisterEngineDrivenContextResponse,
-    )
-
     sent: list[Any] = []
 
     def _register(payload):
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
-            shm_name="lmcache_l1_pool_x", pool_size=4096
+        future.result.return_value = (
+            engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+                shm_name="lmcache_l1_pool_x", pool_size=4096
+            )
         )
         return future
 
@@ -381,9 +379,15 @@ def test_register_accepts_sliding_window_groups() -> None:
     assert full.blocks_per_window == full.blocks_in_chunk == 2
     assert sw.blocks_in_chunk == 2
     assert sw.blocks_per_window == 1
-    payload: RegisterEngineDrivenContextPayload = sent[0]
+    payload: engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest = sent[0]
     assert payload.group_layouts[0].window_tokens == chunk_tokens  # full attention
     assert payload.group_layouts[1].window_tokens == sw_tokens  # sliding window
+
+
+def _retrieve_key() -> IPCCacheServerKey:
+    return IPCCacheServerKey.from_token_ids(
+        "m", 1, 0, [1] * 8, start=0, end=8, request_id="req"
+    )
 
 
 def _inline_worker_ctx(monkeypatch):
@@ -471,7 +475,7 @@ def test_submit_retrieve_multigroup_inline_scatters_group_major(
     event.wait.side_effect = lambda: order.append("wait")
 
     kv = {name: torch.zeros(1) for name in ("layer_0", "layer_1", "layer_2")}
-    future = ctx.submit_retrieve("req", MagicMock(), kv, [[1, 2], [3]], event, 2)
+    future = ctx.submit_retrieve("req", _retrieve_key(), kv, [[1, 2], [3]], event, 2)
 
     assert future.result(timeout=1) is True
     assert [s["layers"] for s in scattered] == [["layer_0", "layer_1"], ["layer_2"]]
@@ -494,7 +498,9 @@ def test_submit_retrieve_multigroup_inline_group_count_mismatch(
         lambda _k, _i, _e, _f: [([0], [torch.ones(1)])],
     )
     kv = {name: torch.zeros(1) for name in ("layer_0", "layer_1", "layer_2")}
-    future = ctx.submit_retrieve("req", MagicMock(), kv, [[1, 2], [3]], MagicMock(), 2)
+    future = ctx.submit_retrieve(
+        "req", _retrieve_key(), kv, [[1, 2], [3]], MagicMock(), 2
+    )
     assert future.result(timeout=1) is False
 
 
@@ -739,7 +745,7 @@ def test_single_compressed_group_worker_server_roundtrip(
         MPServerConfig(host="127.0.0.1", port=unused_tcp_port, transport="grpc"),
     )
     server.start()
-    client = RequestClientFactory.create(f"grpc://127.0.0.1:{unused_tcp_port}")
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{unused_tcp_port}")
     worker = EngineDrivenTransferContext(1, client)
     source = {
         "layer_0": torch.arange(
@@ -774,11 +780,11 @@ def test_single_compressed_group_worker_server_roundtrip(
                 key.request_id, key, source, [store_ids], None, 2
             ).result(timeout=5)
 
-        client.lookup(key, 1).result(timeout=5)
-        assert (
-            client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
-            == 3 * chunk_tokens
-        )
+        client.lookup(lookup_request(key)).result(timeout=5)
+        status = client.wait_prefetch_status(
+            lookup_pb.WaitPrefetchStatusRequest(request_id=key.request_id, timeout=5)
+        ).result(timeout=10)
+        assert status.chunk_count == 3 * chunk_tokens
         assert worker.submit_retrieve(
             key.request_id, key, destination, [retrieve_ids], None, 2
         ).result(timeout=5)
@@ -791,7 +797,9 @@ def test_single_compressed_group_worker_server_roundtrip(
             store_ids[first_block:]
         ]
         assert torch.equal(destination["layer_0"], expected)
-        client.end_session(key.request_id).result(timeout=5)
+        client.end_session(
+            lookup_pb.EndSessionRequest(request_id=key.request_id)
+        ).result(timeout=5)
         unregistration = worker.unregister()
         assert unregistration is not None
         unregistration.result(timeout=5)
@@ -808,18 +816,15 @@ def test_register_payload_carries_group_layouts() -> None:
     """Two full-attention groups produce per-group layouts in the payload."""
     kv = {f"layer_{i}": torch.zeros(2, 6, 4, 2, 8) for i in range(3)}
 
-    # First Party
-    from lmcache.v1.common.custom_types import (
-        RegisterEngineDrivenContextResponse,
-    )
-
     sent: list[Any] = []
 
     def _register(payload):
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
-            shm_name="lmcache_l1_pool_x", pool_size=4096
+        future.result.return_value = (
+            engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+                shm_name="lmcache_l1_pool_x", pool_size=4096
+            )
         )
         return future
 
@@ -838,11 +843,11 @@ def test_register_payload_carries_group_layouts() -> None:
             EngineGroupInfo(engine_group_id=1, layer_indices=(2,)),
         ],
     )
-    payload: RegisterEngineDrivenContextPayload = sent[0]
+    payload: engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest = sent[0]
     assert len(payload.group_layouts) == 2
     assert payload.group_layouts[0].num_layers == 2
     assert payload.group_layouts[1].num_layers == 1
-    assert isinstance(payload.group_layouts[0], GroupLayout)
+    assert isinstance(payload.group_layouts[0], engine_driven_pb.GroupLayout)
     # Full-attention groups carry the full chunk as their window
     # (blocks_in_chunk * block_size).
     chunk_tokens = 2 * _detected_block_size(kv)
@@ -854,20 +859,20 @@ def test_register_payload_carries_group_layouts() -> None:
 
 def _register_capturing_payload(
     kv: dict[str, torch.Tensor], engine_group_infos: list[EngineGroupInfo]
-) -> tuple[RegisterEngineDrivenContextPayload, EngineDrivenTransferContext]:
+) -> tuple[
+    engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest,
+    EngineDrivenTransferContext,
+]:
     """Register ``kv`` and return the payload sent to the server."""
-    # First Party
-    from lmcache.v1.common.custom_types import (
-        RegisterEngineDrivenContextResponse,
-    )
-
     sent: list[Any] = []
 
     def _register(payload):
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
-            shm_name="lmcache_l1_pool_x", pool_size=4096
+        future.result.return_value = (
+            engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+                shm_name="lmcache_l1_pool_x", pool_size=4096
+            )
         )
         return future
 
@@ -957,9 +962,11 @@ def test_compressed_groups_roundtrip(
 
     client = MagicMock()
     client.register_kv_cache_engine_driven_context.return_value.result.return_value = (
-        RegisterEngineDrivenContextResponse("", 0)
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
     )
-    client.commit_store.return_value.result.return_value = True
+    client.commit_store.return_value.result.return_value = (
+        engine_driven_pb.CommitStoreResponse(success=True)
+    )
     ctx = EngineDrivenTransferContext(1, client)
     ctx.register(
         source,
@@ -980,7 +987,7 @@ def test_compressed_groups_roundtrip(
         )
         assert ctx.submit_store("compressed", key, source, store_ids, None, 2).result()
         stored = decode_grouped_tensors(
-            client.commit_store.call_args.args[2], expected=expected_layouts
+            client.commit_store.call_args.args[0].data, expected=expected_layouts
         )
         retrieved = []
         for gid, (indices, chunks) in enumerate(stored):
@@ -1001,8 +1008,8 @@ def test_compressed_groups_roundtrip(
             first = 0 if window < 0 else 3 - (window + chunk_tokens - 1) // chunk_tokens
             retrieved.append((indices[first:], chunks[first:]))
         client.prepare_retrieve.return_value.result.return_value = (
-            PrepareRetrieveResponse(
-                success=True, data=encode_grouped_tensors(retrieved), context={}
+            engine_driven_pb.PrepareRetrieveResponse(
+                success=True, data=encode_grouped_tensors(retrieved)
             )
         )
         assert ctx.submit_retrieve(
@@ -1108,19 +1115,16 @@ def test_register_uses_adapter_chunk_size_over_local_group_lcm() -> None:
         EngineGroupInfo(engine_group_id=1, layer_indices=(1,), tokens_per_block=bs),
     ]
 
-    # First Party
-    from lmcache.v1.common.custom_types import (
-        RegisterEngineDrivenContextResponse,
-    )
-
     def _register_with(**extra: Any) -> tuple[Any, EngineDrivenTransferContext]:
         sent: list[Any] = []
 
         def _register(payload):
             sent.append(payload)
             future = MagicMock()
-            future.result.return_value = RegisterEngineDrivenContextResponse(
-                shm_name="lmcache_l1_pool_x", pool_size=4096
+            future.result.return_value = (
+                engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
+                    shm_name="lmcache_l1_pool_x", pool_size=4096
+                )
             )
             return future
 
@@ -1281,7 +1285,7 @@ def test_retrieve_multigroup_inline_serves_each_group_window(monkeypatch) -> Non
     kv = {name: torch.zeros(1) for name in ("layer_0", "layer_1", "layer_2")}
 
     future = ctx.submit_retrieve(
-        "req", MagicMock(), kv, [[1, 2, 3, 4], [5, 6, 7]], None, 2, 1
+        "req", _retrieve_key(), kv, [[1, 2, 3, 4], [5, 6, 7]], None, 2, 1
     )
     assert future.result(timeout=1) is True
     assert requested == [[2, 3]]
@@ -1306,7 +1310,7 @@ def test_retrieve_multigroup_inline_rejects_chunks_outside_the_window(
     )
     kv = {name: torch.zeros(1) for name in ("layer_0", "layer_1", "layer_2")}
     future = ctx.submit_retrieve(
-        "req", MagicMock(), kv, [[1, 2, 3, 4], [5, 6, 7]], None, 2
+        "req", _retrieve_key(), kv, [[1, 2, 3, 4], [5, 6, 7]], None, 2
     )
     assert future.result(timeout=1) is False
     assert scattered == []

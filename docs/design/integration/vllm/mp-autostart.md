@@ -71,8 +71,8 @@ vLLM configuration.
 ## Health check and failure handling
 
 Readiness is checked through the same transport path the connector uses for normal MP
-communication: `RequestClientFactory.create` creates a temporary client and
-`client.ping(None)` checks server readiness without requiring an already
+communication: a temporary `GrpcMultiprocessClient` and
+`client.ping(PingRequest())` checks server readiness without requiring an already
 registered worker instance. The transport handles PING payload serialization;
 the launcher does not duplicate its wire protocol. This avoids coupling startup
 readiness to the HTTP frontend. The wait timeout must be positive and finite.

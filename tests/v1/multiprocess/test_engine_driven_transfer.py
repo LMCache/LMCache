@@ -26,8 +26,6 @@ from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
 from lmcache.v1.common.custom_types import (
     EngineType,
     PrepareRetrieveResponse,
-    PrepareStoreResponse,
-    RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc
@@ -40,6 +38,10 @@ from lmcache.v1.platform.posix_shm import (
     shm_unlink,
 )
 from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 from lmcache.v1.transport.tensor_wire import (
     decode_tensors,
     encode_tensors,
@@ -727,9 +729,6 @@ def test_engine_driven_register_sends_num_physical_slots(
     # First Party
     from lmcache.v1.client import worker_transfer
     from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-    from lmcache.v1.common.custom_types import (
-        RegisterEngineDrivenContextPayload,
-    )
 
     monkeypatch.setattr(
         worker_transfer,
@@ -749,7 +748,9 @@ def test_engine_driven_register_sends_num_physical_slots(
         lambda *_args, **_kwargs: MagicMock(),
     )
     future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
+    future.result.return_value = (
+        engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    )
     req_client = MagicMock()
     req_client.register_kv_cache_engine_driven_context.return_value = future
 
@@ -766,13 +767,17 @@ def test_engine_driven_register_sends_num_physical_slots(
     unregister_future = context.unregister()
 
     payload = req_client.register_kv_cache_engine_driven_context.call_args.args[0]
-    assert isinstance(payload, RegisterEngineDrivenContextPayload)
+    assert isinstance(
+        payload, engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest
+    )
     assert payload.num_physical_slots == 128
     assert (
         unregister_future
         is req_client.unregister_kv_cache_engine_driven_context.return_value
     )
-    req_client.unregister_kv_cache_engine_driven_context.assert_called_once_with(1)
+    req_client.unregister_kv_cache_engine_driven_context.assert_called_once_with(
+        _unregister_engine(1)
+    )
 
 
 def test_engine_driven_register_rejects_inconsistent_single_group_chunk_size(
@@ -851,7 +856,9 @@ def test_engine_driven_context_unregister_lifecycle(
         context.unregister()
         is req_client.unregister_kv_cache_engine_driven_context.return_value
     )
-    req_client.unregister_kv_cache_engine_driven_context.assert_called_once_with(7)
+    req_client.unregister_kv_cache_engine_driven_context.assert_called_once_with(
+        _unregister_engine(7)
+    )
 
 
 @pytest.mark.parametrize(
@@ -2596,13 +2603,13 @@ def _create_shm_segment(shm_name: str, size: int) -> int:
 def test_engine_driven_inline_context_uses_typed_tensor_wire_format() -> None:
     """Worker-side inline store and retrieve use the validated tensor codec."""
     req_client = MagicMock()
-    req_client.commit_store.return_value = _CompletedFuture(True)
+    req_client.commit_store.return_value = _CompletedFuture(
+        engine_driven_pb.CommitStoreResponse(success=True)
+    )
     chunks = [torch.arange(4, dtype=torch.float32).reshape(2, 2) for _ in range(2)]
     req_client.prepare_retrieve.return_value = _CompletedFuture(
-        PrepareRetrieveResponse(
-            success=True,
-            data=encode_tensors(chunks),
-            context={},
+        engine_driven_pb.PrepareRetrieveResponse(
+            success=True, data=encode_tensors(chunks)
         )
     )
     context = EngineDrivenContextInline(
@@ -2620,7 +2627,7 @@ def test_engine_driven_inline_context_uses_typed_tensor_wire_format() -> None:
     key = _default_key(tokens=8)
 
     assert context.commit_store(key, 1, chunks)
-    encoded = req_client.commit_store.call_args.args[2]
+    encoded = req_client.commit_store.call_args.args[0].data
     decoded_store = decode_tensors(
         encoded,
         expected_shape=torch.Size([2, 2]),
@@ -2754,13 +2761,23 @@ def test_engine_driven_context_shm_store_retrieve_flow_with_mocked_mq() -> None:
     req_client = MagicMock()
 
     req_client.prepare_store.return_value = _CompletedFuture(
-        PrepareStoreResponse(context={"slots": slots, "chunk_indices": [0]})
+        engine_driven_pb.PrepareStoreResponse(
+            encoded_context=msgspec.msgpack.encode(
+                {"slots": slots, "chunk_indices": [0]}
+            )
+        )
     )
-    req_client.commit_store.return_value = _CompletedFuture(True)
+    req_client.commit_store.return_value = _CompletedFuture(
+        engine_driven_pb.CommitStoreResponse(success=True)
+    )
     req_client.prepare_retrieve.return_value = _CompletedFuture(
-        PrepareRetrieveResponse(success=True, data=b"", context={"slots": slots})
+        engine_driven_pb.PrepareRetrieveResponse(
+            success=True, encoded_context=msgspec.msgpack.encode({"slots": slots})
+        )
     )
-    req_client.commit_retrieve.return_value = _CompletedFuture(True)
+    req_client.commit_retrieve.return_value = _CompletedFuture(
+        engine_driven_pb.CommitRetrieveResponse(success=True)
+    )
 
     context = EngineDrivenContextShm(
         metadata=EngineDrivenContextMetadata(
@@ -2785,7 +2802,7 @@ def test_engine_driven_context_shm_store_retrieve_flow_with_mocked_mq() -> None:
             torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
         )
         assert context.commit_store(key, 1, store_views)
-        req_client.commit_store.assert_called_once_with(key, 1, b"")
+        req_client.commit_store.assert_called_once_with(_commit_store(key, 1, b""))
 
         retrieve_views = context.prepare_retrieve(
             key=key, instance_id=1, expected_count=1
@@ -2861,3 +2878,27 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
+
+
+def _commit_store(
+    key: "IPCCacheServerKey",
+    instance_id: int,
+    data: bytes,
+    chunk_start: int = 0,
+    chunk_count: int = 0,
+) -> engine_driven_pb.CommitStoreRequest:
+    return engine_driven_pb.CommitStoreRequest(
+        key=cache_key_to_proto(key),
+        instance_id=instance_id,
+        data=data,
+        chunk_start=chunk_start,
+        chunk_count=chunk_count,
+    )
+
+
+def _unregister_engine(
+    instance_id: int,
+) -> engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest:
+    return engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest(
+        instance_id=instance_id
+    )

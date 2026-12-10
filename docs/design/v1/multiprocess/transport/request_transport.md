@@ -14,20 +14,25 @@ schemas:
 MP integration / SDK / benchmark
               |
               v
-     RequestClientFactory  -- selects by URL scheme
+   GrpcMultiprocessClient  -- generated protobuf messages
               |
               v
-         RequestClient     -- typed RPC contract
-              |
-              v
-         gRPC adapter
+     gRPC server adapter   -- RequestClient: typed RPC contract
 ```
+
+Callers build the generated request message and call the RPC by its proto
+method name in snake case, such as `client.lookup(LookupRequest(...))`. A unary
+call returns a `MessagingFuture` of the generated response and a
+server-streaming call a `MessagingStream`; both accept optional `timeout` and
+`wait_for_ready` keyword arguments. `lmcache/v1/transport/grpc/messages.py`
+converts shared Python types to and from their messages on the caller side.
 
 ## Shared RPC contract
 
-Methods marked with `@rpc_method` on `RequestClient` are the Python source of
-truth. The method name is the stable operation name, its parameters define the
-ordered payload types, and `MessagingFuture[T]` defines the response type.
+Methods marked with `@rpc_method` on `RequestClient` are the server's Python
+source of truth. The method name is the stable operation name, its parameters
+define the ordered payload types, and `MessagingFuture[T]` defines the response
+type.
 `get_rpc_specs()` discovers these contracts at startup.
 
 Business modules use `@request_handler` only for scheduling. The operation
@@ -134,14 +139,15 @@ not from "ordered RPC" machinery.
 
 ## Transport implementations
 
-`RequestClientFactory` selects an implementation by endpoint scheme:
+`GrpcMultiprocessClient` accepts these endpoint schemes:
 
 | Scheme | Implementation |
 |---|---|
 | no scheme, `grpc`, `tcp` | gRPC over TCP |
 | `grpc+unix` | gRPC over a Unix socket |
 
-The gRPC adapter discovers generated service methods from protobuf descriptors.
+The server's gRPC adapter discovers generated service methods from protobuf
+descriptors.
 Each snake-case descriptor method must match one shared RPC operation. Its
 codec combines the protobuf message schema with the Python payload and response
 types. Types needing a non-structural representation register an explicit
@@ -256,6 +262,10 @@ An ordinary RPC requires three changes:
    `cache_server/client/` or `cache_server/p2p/`.
 3. Add a same-named `@request_handler` method to a business module.
 
+Callers send the generated request with
+`client.<method_in_snake_case>(request)`; `GrpcMultiprocessClient` needs no
+change.
+
 No request enum, Python protocol-definition registry,
 or gRPC service registration list is required. Add a custom gRPC message codec
 only when the structural codec cannot represent the Python type.
@@ -263,10 +273,9 @@ only when the structural codec cannot represent the Python type.
 ## Adding a transport
 
 A new transport implements the `RequestClient` contract inside its own
-subdirectory and adds its scheme mapping to the factory. Application code must
-continue to depend only on `RequestClientFactory` and named request methods;
-transport-specific serialization and connection management stay behind that
-boundary.
+subdirectory. Callers depend only on `GrpcMultiprocessClient` and the generated
+messages; transport-specific serialization and connection management stay
+behind that boundary.
 
 ## KV event subscriptions
 
