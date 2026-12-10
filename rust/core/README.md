@@ -24,7 +24,16 @@ the LMCache Python test dependencies installed:
         Linux) library=liblmcache_rust_core.so ;;
     esac
     suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
-    cp -f "rust/core/target/debug/$library" "lmcache/v1/distributed/_rust_core$suffix"
+    extension="lmcache/v1/distributed/_rust_core$suffix"
+    if [ -e "$extension" ] || [ -L "$extension" ]; then
+        echo "A Rust extension already exists at $extension. Move it aside before running these tests." >&2
+        exit 1
+    fi
+    ln -s "$PWD/rust/core/target/debug/$library" "$extension"
+    trap 'rm -f "$extension"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     python -m pytest tests/v1/distributed/rust_core_contract/test_rust_object_key_identity.py
 )
 ```
