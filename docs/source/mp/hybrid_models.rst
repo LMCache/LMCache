@@ -65,6 +65,9 @@ Recipe pages for the validated hybrid-attention architectures:
    * - MiniMax-M3
      - Sparse attention + lightning indexer (mixed KV formats in one group)
      - :doc:`/recipes/minimax_m3`
+   * - Inkling 2
+     - Short convolution + sliding-window + full (DSpark drafter layers)
+     - :doc:`/recipes/inkling2`
 
 .. toctree::
    :hidden:
@@ -83,6 +86,7 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/glm5_3
    /recipes/glm5_3_flash
    /recipes/minimax_m3
+   /recipes/inkling2
 
 What Works
 ----------
