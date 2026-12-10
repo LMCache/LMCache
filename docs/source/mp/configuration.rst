@@ -793,10 +793,14 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--eviction-policy``
      - *required*
      - Eviction policy.
-       Choices: ``LRU``, ``ARC``, ``IsolatedLRU``, ``noop``.
+       Choices: ``LRU``, ``ARC``, ``IsolatedLRU``, ``S3FIFO``, ``noop``.
        ``ARC`` adaptively balances recently created keys and frequently
        accessed keys. It keeps key-only ghost history for completed policy
        evictions; no KV data is retained in the ghost lists.
+       ``S3FIFO`` uses three FIFO queues (``small``, ``main``, and key-only
+       ``ghost``) with 2-bit saturating frequency counters to filter one-hit
+       scan traffic while keeping hit-path touches O(1) without queue
+       reordering.
        Use ``noop`` for buffer-only mode where L1 acts as a pure
        write buffer (data is deleted from L1 after L2 store).
        ``IsolatedLRU`` maintains one LRU list per ``cache_salt``
