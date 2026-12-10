@@ -11,9 +11,11 @@ The controller runs a background thread with an event-driven loop that:
 
 # Standard
 from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import enum
 import select
+import statistics
 import threading
 import time
 import weakref
@@ -47,22 +49,72 @@ logger = init_logger(__name__)
 # Poll timeout in milliseconds for the store loop
 STORE_LOOP_POLL_TIMEOUT_MS = 500
 
+# Store size while stores yield to prefetch loads, so a load that arrives
+# waits behind at most this many keys.
+STORE_SLICE_MAX_KEYS = 4
+
+# Queued keys hold no L1 lock and can be evicted before they reach L2, so
+# stores stop yielding past this many.
+STORE_YIELD_MAX_QUEUED_KEYS = 512
+
+# Keys per store once stores stop yielding.
+STORE_CATCH_UP_MAX_KEYS = 32
+
+# Past the yield limit, each this many more queued keys allow one more store
+# in flight per adapter, for L2s that keep up only with several stores.
+STORE_CATCH_UP_STEP_KEYS = 128
+
+# Upper bound of StoreWindow.limit, in slices.
+STORE_WINDOW_MAX_SLICES = 8
+
+# Throughput gain a doubled StoreWindow probe must reach to stay at the new
+# limit.
+STORE_WINDOW_GROW_GAIN = 0.25
+
+# Multiple of the settled limit's baseline time per byte counted as congested.
+STORE_WINDOW_SHRINK_RATIO = 1.5
+
+# Rounds StoreWindow waits after a shrink before probing again, doubled on
+# each failed steady-state probe up to STORE_WINDOW_MAX_HOLD_ROUNDS.
+STORE_WINDOW_HOLD_ROUNDS = 4
+STORE_WINDOW_MAX_HOLD_ROUNDS = 64
+
+# Steady-state congested rounds in a row before StoreWindow halves its limit.
+STORE_WINDOW_SHRINK_ROUNDS = 2
+
+# Rounds' worth of slices in a row that go out below a probed limit before the
+# probe reverts, so bursts too short to fill the window do not keep it raised.
+STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS = 2
+
+# Fewest slices in one StoreWindow round, so one slow first store cannot
+# decide a probe, and recent healthy rounds kept for the settled limit's
+# baseline.
+STORE_WINDOW_MIN_ROUND_SLICES = 4
+STORE_WINDOW_BASE_HISTORY = 8
+
+
+def _store_shape(key: ObjectKey) -> tuple[str, int]:
+    """Return the fields of ``key`` that determine its KV cache shape.
+
+    Today the shape is pinned by ``(model_name, kv_rank)`` — ``kv_rank``
+    packs ``world_size`` and parallelism config, so different TP/PP setups
+    get different shapes. Extend the tuple when a new shape-affecting field
+    is added to ``ObjectKey``.
+    """
+    return (key.model_name, key.kv_rank)
+
 
 def _group_keys_by_shape(
     keys: list[ObjectKey],
 ) -> dict[tuple, list[ObjectKey]]:
-    """Group ``keys`` by the fields that determine their KV cache shape.
+    """Group ``keys`` by :func:`_store_shape`.
 
     Each bucket shares a single ``(shape, dtype)``, so each bucket can be
-    submitted as one ``submit_store_task`` call. Today the shape is pinned
-    by ``(model_name, kv_rank)`` — ``kv_rank`` packs ``world_size`` and
-    parallelism config, so different TP/PP setups land in different
-    buckets. Extend the grouping tuple when a new shape-affecting field is
-    added to ``ObjectKey``.
+    submitted as one ``submit_store_task`` call.
     """
     groups: dict[tuple, list[ObjectKey]] = defaultdict(list)
     for key in keys:
-        groups[(key.model_name, key.kv_rank)].append(key)
+        groups[_store_shape(key)].append(key)
     return groups
 
 
@@ -170,6 +222,195 @@ class StoreListener(L1ManagerListener):
         self._event_fd.close()
 
 
+class StoreWindow:
+    """How many store slices one L2 adapter may have in flight while stores
+    yield to prefetch loads.
+
+    A round is ``max(limit, STORE_WINDOW_MIN_ROUND_SLICES)`` slices that went
+    out with a full window. Its time per byte is the upper median of their
+    completion times divided by their sizes, and its throughput is ``limit``
+    over that time:
+
+    - While doubling raises throughput by at least ``STORE_WINDOW_GROW_GAIN``
+      over the median of the recent rounds at the old limit, as on L2s bound
+      by round trips (object stores), the limit keeps doubling up to
+      ``STORE_WINDOW_MAX_SLICES``. A probe that gains less reverts to the
+      previous limit, ends slow start, and holds for
+      ``STORE_WINDOW_HOLD_ROUNDS`` rounds, doubled after each failed
+      steady-state probe up to ``STORE_WINDOW_MAX_HOLD_ROUNDS``. A probe also
+      reverts this way once ``STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS`` rounds'
+      worth of slices in a row went out below its limit.
+    - At a settled limit, ``STORE_WINDOW_SHRINK_ROUNDS`` rounds in a row at
+      least ``STORE_WINDOW_SHRINK_RATIO`` times the baseline (about the lower
+      quartile of the last ``STORE_WINDOW_BASE_HISTORY`` healthy rounds) halve
+      the limit and reset the hold.
+
+    The round after a limit change only refills the window. Once a submit
+    round ends with no store in flight, only one slice goes out until a store
+    finishes, so a load arriving as a new burst starts waits behind one
+    slice, not a whole window.
+
+    Only the store loop thread uses it.
+    """
+
+    def __init__(self) -> None:
+        self.limit = 1
+        self._prev_limit = 1
+        self._prev_tput = 0.0
+        self._slot_history: deque[float] = deque(maxlen=STORE_WINDOW_BASE_HISTORY)
+        self._round: list[float] = []
+        # Slices in a row that went out below the limit during a probe.
+        self._unfull_slices = 0
+        self._refilling = False
+        self._slow_start = True
+        self._probing = False
+        self._congested_rounds = 0
+        self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+        self._hold_left = 0
+        self._idle = False
+        self._restarting = False
+
+    @property
+    def round_size(self) -> int:
+        """Full-window slices needed to complete the current round."""
+        return max(self.limit, STORE_WINDOW_MIN_ROUND_SLICES)
+
+    def slices_allowed(self, in_flight: int) -> int:
+        """Return how many slices may be in flight on the adapter now.
+
+        Args:
+            in_flight: Store tasks in flight on the adapter.
+        """
+        if in_flight == 0 and self._idle:
+            self._restarting = True
+            self._idle = False
+        return 1 if self._restarting else self.limit
+
+    def mark_idle(self) -> None:
+        """Record that a submit round ended with no store in flight."""
+        self._idle = True
+
+    def on_store_done(self) -> None:
+        """Record that a store task on the adapter finished."""
+        self._restarting = False
+
+    def on_slice_done(
+        self, elapsed_s: float, size_bytes: int, sent_in_flight: int
+    ) -> None:
+        """Record a finished slice of ``STORE_SLICE_MAX_KEYS`` keys.
+
+        Args:
+            elapsed_s: Seconds from submit to completion.
+            size_bytes: Bytes of the objects in the slice.
+            sent_in_flight: Slices in flight on the adapter once this one went
+                out, itself included.
+        """
+        if size_bytes <= 0:
+            return
+        if sent_in_flight != self.limit:
+            if self._probing:
+                self._unfull_slices += 1
+                if (
+                    self._unfull_slices
+                    >= STORE_WINDOW_PROBE_MAX_UNFULL_ROUNDS * self.round_size
+                ):
+                    self._fail_probe()
+                    self._round = []
+                    self._refilling = True
+            return
+        self._unfull_slices = 0
+        self._round.append(elapsed_s / size_bytes)
+        if len(self._round) < self.round_size:
+            return
+
+        round_s_per_byte = max(statistics.median_high(self._round), 1e-15)
+        self._round = []
+        if self._refilling:
+            self._refilling = False
+            return
+
+        old_limit = self.limit
+        tput = self.limit / round_s_per_byte
+        if self._prev_tput == 0.0:
+            self._prev_tput = tput
+            self._slot_history.append(round_s_per_byte)
+            self._start_probe()
+        elif self._probing:
+            if tput >= self._prev_tput * (1.0 + STORE_WINDOW_GROW_GAIN):
+                self._prev_tput = tput
+                self._slot_history.clear()
+                self._slot_history.append(round_s_per_byte)
+                self._congested_rounds = 0
+                if self._slow_start and self.limit < STORE_WINDOW_MAX_SLICES:
+                    self._start_probe()
+                else:
+                    self._probing = False
+                    self._slow_start = False
+                    self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+            else:
+                self._fail_probe()
+        elif not self._slot_history:
+            # First judged round after a congestion shrink seeds the new limit.
+            self._slot_history.append(round_s_per_byte)
+            self._prev_tput = tput
+            if self._hold_left > 0:
+                self._hold_left -= 1
+        else:
+            if round_s_per_byte >= STORE_WINDOW_SHRINK_RATIO * self._slot_base_s():
+                self._congested_rounds += 1
+                if self._congested_rounds >= STORE_WINDOW_SHRINK_ROUNDS:
+                    self.limit = max(1, self.limit // 2)
+                    self._congested_rounds = 0
+                    self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+                    self._hold_left = self._hold_rounds
+                    self._slot_history.clear()
+            else:
+                self._congested_rounds = 0
+                self._slot_history.append(round_s_per_byte)
+                # The median, not the best rounds, so that a probe round is
+                # compared with a typical round at the old limit.
+                self._prev_tput = self.limit / statistics.median(self._slot_history)
+                if self._hold_left > 0:
+                    self._hold_left -= 1
+                else:
+                    self._start_probe()
+
+        if self.limit != old_limit:
+            self._refilling = True
+
+    def _slot_base_s(self) -> float:
+        """Time per byte at about the lower quartile of recent healthy rounds
+        at ``limit``, rounded up so one fast round among few is not the
+        baseline."""
+        ordered = sorted(self._slot_history)
+        return ordered[(len(ordered) + 2) // 4]
+
+    def _start_probe(self) -> None:
+        """Double ``limit`` to probe for more throughput, or end slow start at
+        the cap."""
+        if self.limit < STORE_WINDOW_MAX_SLICES:
+            self._prev_limit = self.limit
+            self.limit = min(STORE_WINDOW_MAX_SLICES, 2 * self.limit)
+            self._probing = True
+            self._unfull_slices = 0
+        else:
+            self._probing = False
+            self._slow_start = False
+
+    def _fail_probe(self) -> None:
+        """Revert a probe to the previous limit and hold before the next one,
+        doubling the hold after a failed steady-state probe."""
+        self.limit = self._prev_limit
+        self._probing = False
+        self._congested_rounds = 0
+        if self._slow_start:
+            self._slow_start = False
+            self._hold_rounds = STORE_WINDOW_HOLD_ROUNDS
+        else:
+            self._hold_rounds = min(STORE_WINDOW_MAX_HOLD_ROUNDS, 2 * self._hold_rounds)
+        self._hold_left = self._hold_rounds
+
+
 class StorePhase(enum.Enum):
     """Phases a store task may be in. Currently there is only an
     L2_STORE phase; new phases (e.g. verify, ack) would be added here and
@@ -202,6 +443,16 @@ class InFlightStoreTask:
     l2_bytes_transferred: int = 0
     """Bytes actually transferred by the adapter for this task."""
 
+    submitted_at: float = 0.0
+    """``time.monotonic()`` when the task went out."""
+
+    submitted_bytes: int = 0
+    """Bytes of the objects submitted in this task."""
+
+    sent_in_flight: int | None = None
+    """For a task of ``STORE_SLICE_MAX_KEYS`` keys while stores yield, the
+    slices in flight on its adapter once it went out; None otherwise."""
+
 
 # Main class
 
@@ -218,7 +469,8 @@ class StoreController(StorageControllerInterface):
        store eventfds.
     3. On new keys: consults StorePolicy to decide targets,
        calls reserve_read to get MemoryObjs, and submits store
-       tasks to L2 adapters. Keys past the budget wait unlocked.
+       tasks to L2 adapters. Keys that cannot go out yet (past the
+       budget, or held back for prefetch loads) wait unlocked.
     4. On L2 task completion: releases read locks, optionally
        deletes keys from L1 per policy.
 
@@ -227,11 +479,15 @@ class StoreController(StorageControllerInterface):
         l2_adapters: List of L2 adapter instances.
         adapter_descriptors: Descriptors for each L2 adapter (same order).
         policy: The store policy for deciding targets and deletions.
-        eviction_config: The L1's eviction settings. Before a group goes
-            out, in-flight stores must lock less than
-            ``trigger_watermark * (1 - eviction_ratio)`` of L1; groups go out
-            whole, so they can end up one group over. Other groups wait
-            unlocked. ``None`` or the ``noop`` policy means no limit.
+        eviction_config: The L1's eviction settings. A store goes out only
+            while in-flight stores lock less than
+            ``trigger_watermark * (1 - eviction_ratio)`` of L1, so they can
+            end up over by one store. ``None`` or the ``noop`` policy means
+            no limit.
+        has_inflight_loads: Returns whether prefetch loads are running on
+            any of the given adapter indices. When set, stores are cut from
+            the queue, limited per adapter by its StoreWindow, and yield to
+            loads (see ``_submit_queued``); ``None`` sends whole groups.
     """
 
     # Singleton dispatch for ``lmcache_mp.num_inflight_l2_stores``: tests may
@@ -251,9 +507,11 @@ class StoreController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: StorePolicy,
         eviction_config: EvictionConfig | None = None,
+        has_inflight_loads: Callable[[Iterable[int]], bool] | None = None,
     ) -> None:
         self._l1_manager = l1_manager
         self._eviction_config = eviction_config
+        self._has_inflight_loads = has_inflight_loads
         self._l2_adapters: dict[int, L2AdapterInterface] = {
             desc.index: adapter
             for desc, adapter in zip(adapter_descriptors, l2_adapters, strict=True)
@@ -301,6 +559,8 @@ class StoreController(StorageControllerInterface):
         # In-flight tasks still counted against the budget -> when their read
         # locks lapse. Deadlines ascend in insertion order.
         self._budget_deadlines: OrderedDict[tuple[int, L2TaskId], float] = OrderedDict()
+        # Adapter index -> its StoreWindow, used only while stores yield.
+        self._windows: defaultdict[int, StoreWindow] = defaultdict(StoreWindow)
 
         StoreController._gauge_target = self
         StoreController._gauge_targets[l1_manager.config.tag] = self
@@ -362,6 +622,12 @@ class StoreController(StorageControllerInterface):
         self._adapter_ctrl_efd.close()
         if StoreController._gauge_targets.get(self._l1_manager.config.tag) is self:
             del StoreController._gauge_targets[self._l1_manager.config.tag]
+
+    def wake(self) -> None:
+        """Wake the store loop so held-back slices go out without waiting
+        for the poll timeout. Safe from any thread; a no-op after stop()."""
+        if not self._stop_flag.is_set():
+            self._listener.notify()
 
     def report_status(self) -> dict:
         """Return a status dict for the store controller."""
@@ -609,6 +875,7 @@ class StoreController(StorageControllerInterface):
             except (KeyError, OSError):
                 pass
             done = self._draining.pop(adapter_id)
+            self._windows.pop(adapter_id, None)
             logger.info("StoreController detached adapter %d", adapter_id)
             done.set()
 
@@ -663,12 +930,76 @@ class StoreController(StorageControllerInterface):
 
     def _submit_queued(self) -> None:
         """Submit queued groups, oldest first, while under the budget. Keys
-        deleted since the last round are skipped by ``reserve_read``."""
+        deleted since the last round are skipped by ``reserve_read``.
+
+        With ``has_inflight_loads`` set, a store goes out only while every
+        active adapter has fewer stores in flight than it allows; as with the
+        budget, a store stops counting once its read locks lapse. While at
+        most ``STORE_YIELD_MAX_QUEUED_KEYS`` keys wait, an adapter allows what
+        its StoreWindow allows, and each store takes ``STORE_SLICE_MAX_KEYS``
+        keys and waits for prefetch loads to finish. Past that, stores take up
+        to ``STORE_CATCH_UP_MAX_KEYS`` same-shape keys and go out anyway, and
+        every ``STORE_CATCH_UP_STEP_KEYS`` more queued keys allow one more in
+        flight, or the window if that is larger."""
+        try:
+            self._submit_queued_until_blocked()
+        finally:
+            self._mark_idle_windows()
+
+    def _mark_idle_windows(self) -> None:
+        """Mark the StoreWindow of every active adapter with no store in
+        flight as idle."""
+        if self._has_inflight_loads is None:
+            return
+        in_flight = Counter(idx for idx, _ in self._budget_deadlines)
+        for idx in self._l2_adapters:
+            if idx not in self._draining and in_flight[idx] == 0:
+                self._windows[idx].mark_idle()
+
+    def _submit_queued_until_blocked(self) -> None:
+        """The loop of ``_submit_queued``."""
         self._release_lapsed_budget()
+        has_inflight_loads = self._has_inflight_loads
         while self._queued and not self._over_budget():
-            group = self._queued.popleft()
-            self._queued_keys.difference_update(group)
-            self._submit_store_for_single_shape(group)
+            if has_inflight_loads is None:
+                keys = self._queued.popleft()
+            else:
+                queued = len(self._queued_keys)
+                excess = max(0, queued - STORE_YIELD_MAX_QUEUED_KEYS)
+                catch_up = 1 + excess // STORE_CATCH_UP_STEP_KEYS
+                active = {idx for idx in self._l2_adapters if idx not in self._draining}
+                in_flight = Counter(idx for idx, _ in self._budget_deadlines)
+                if any(
+                    in_flight[idx]
+                    >= max(catch_up, self._windows[idx].slices_allowed(in_flight[idx]))
+                    for idx in active
+                ):
+                    return
+                if queued > STORE_YIELD_MAX_QUEUED_KEYS:
+                    keys = self._pop_queued(STORE_CATCH_UP_MAX_KEYS)
+                elif has_inflight_loads(active):
+                    return
+                else:
+                    keys = self._pop_queued(STORE_SLICE_MAX_KEYS)
+            self._queued_keys.difference_update(keys)
+            self._submit_store_for_single_shape(keys)
+
+    def _pop_queued(self, limit: int) -> list[ObjectKey]:
+        """Pop up to ``limit`` keys from the front of the queue, merging
+        following groups of the same shape."""
+        shape = _store_shape(self._queued[0][0])
+        keys: list[ObjectKey] = []
+        while self._queued and len(keys) < limit:
+            group = self._queued[0]
+            if _store_shape(group[0]) != shape:
+                break
+            take = limit - len(keys)
+            keys.extend(group[:take])
+            if len(group) > take:
+                self._queued[0] = group[take:]
+            else:
+                self._queued.popleft()
+        return keys
 
     def _release_lapsed_budget(self) -> None:
         """Stop counting stores whose read locks have lapsed."""
@@ -793,13 +1124,33 @@ class StoreController(StorageControllerInterface):
                 l1_mgr.finish_read(successful_keys)
                 continue
 
+            # All objects for a single store task share one layout (L1
+            # allocates uniform MemoryObjs per chunk), so total bytes is
+            # size * count — avoids summing N identical values.
+            total_bytes = successful_objs[0].get_size() * len(successful_objs)
+            now = time.monotonic()
+            sent_in_flight: int | None = None
+            if (
+                self._has_inflight_loads is not None
+                and len(successful_keys) == STORE_SLICE_MAX_KEYS
+            ):
+                sent_in_flight = 1 + sum(
+                    1
+                    for idx, tid in self._budget_deadlines
+                    if idx == adapter_index
+                    and len(self._in_flight_tasks[(idx, tid)].keys)
+                    == STORE_SLICE_MAX_KEYS
+                )
             self._in_flight_tasks[(adapter_index, task_id)] = InFlightStoreTask(
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
+                submitted_at=now,
+                submitted_bytes=total_bytes,
+                sent_in_flight=sent_in_flight,
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
-                time.monotonic() + self._read_ttl_seconds
+                now + self._read_ttl_seconds
             )
             self._status_in_flight_count += 1
             for key, obj in zip(successful_keys, successful_objs, strict=True):
@@ -809,10 +1160,6 @@ class StoreController(StorageControllerInterface):
                     self._in_flight_bytes += size
                 self._locked_objects[key] = (holders + 1, size)
 
-            # All objects for a single store task share one layout (L1
-            # allocates uniform MemoryObjs per chunk), so total bytes is
-            # size * count — avoids summing N identical values.
-            total_bytes = successful_objs[0].get_size() * len(successful_objs)
             self._event_bus.publish(
                 Event(
                     event_type=EventType.L2_STORE_SUBMITTED,
@@ -878,8 +1225,18 @@ class StoreController(StorageControllerInterface):
         success = task.l2_store_result
 
         l1_mgr.finish_read(task.read_locked_keys)
-        if self._budget_deadlines.pop(task_key, None) is not None:
+        in_budget = self._budget_deadlines.pop(task_key, None) is not None
+        if in_budget:
             self._release_budget(task)
+        if self._has_inflight_loads is not None:
+            window = self._windows[adapter_index]
+            if success and in_budget and task.sent_in_flight is not None:
+                window.on_slice_done(
+                    time.monotonic() - task.submitted_at,
+                    task.submitted_bytes,
+                    task.sent_in_flight,
+                )
+            window.on_store_done()
         del self._in_flight_tasks[task_key]
         self._status_in_flight_count -= 1
 
