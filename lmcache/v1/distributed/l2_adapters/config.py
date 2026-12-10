@@ -210,6 +210,19 @@ class L2AdapterConfigBase(ABC):
     #:     for async (de)serialize, default ``1``).
     serde_config: SerdeConfig | None = None
 
+    def policy_attrs(self) -> dict[str, int | float | str]:
+        """Return the settings of this adapter that a cache policy reads.
+
+        They travel in the ``attrs`` of the ``CONFIG_CHANGED`` event that
+        announces the adapter, so a policy needs no adapter-specific import.
+        Events are published and recorded: return only what a policy decides
+        on, never credentials or endpoints.
+
+        Returns:
+            Setting name to value. Empty unless an adapter type overrides it.
+        """
+        return {}
+
     @staticmethod
     def _parse_serde_config(d: dict[str, object]) -> SerdeConfig | None:
         """Parse an optional ``"serde"`` sub-dict from an adapter JSON spec.

@@ -14,7 +14,15 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    Tier,
 )
+from lmcache.v1.distributed.cache_policy.actions import (
+    Copy,
+    Location,
+    Move,
+    PolicyAction,
+)
+from lmcache.v1.distributed.cache_policy.events import CacheEvent
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.store_policy import (
@@ -56,6 +64,39 @@ class P2PStorePolicy(StorePolicy):
         )
         self._next_peer = 0
 
+    def get_store_actions(self, event: CacheEvent) -> list[PolicyAction]:
+        """
+        Copy the new keys to every non-P2P adapter and, above the usage
+        threshold, move them to one write-enabled peer.
+
+        Args:
+            event: A ``KEYS_STORED`` event at the L1 that holds the keys.
+
+        Returns:
+            One ``Copy`` per non-P2P adapter that takes new stores. One
+            ``Move`` with ``keep_src=False`` to a peer when the local DRAM
+            L1's used fraction is at or above that peer adapter's
+            ``write_l1_usage_threshold``: the peer takes the keys over.
+        """
+        keys, l1 = self._stored_keys(event)
+        actions: list[PolicyAction] = [
+            Copy(list(keys), l1, Location(Tier.L2, index))
+            for index, attrs in self._l2_adapters.items()
+            if "write_l1_usage_threshold" not in attrs
+        ]
+        peer_index = self._peer_to_store_into(
+            [
+                (index, float(attrs["write_l1_usage_threshold"]))
+                for index, attrs in self._l2_adapters.items()
+                if attrs.get("write_enabled")
+            ]
+        )
+        if peer_index is not None:
+            actions.append(
+                Move(list(keys), l1, Location(Tier.L2, peer_index), keep_src=False)
+            )
+        return actions
+
     def select_store_targets(
         self,
         keys: list[ObjectKey],
@@ -79,18 +120,14 @@ class P2PStorePolicy(StorePolicy):
             for ad in adapters
             if not isinstance(ad.config, P2PL2AdapterConfig)
         }
-        peers = [
-            (ad.index, config)
-            for ad in adapters
-            if (config := _peer_write_config(ad)) is not None
-        ]
-        if not peers or self._local_dram_l1 is None:
-            return targets
-
-        peer_index, peer_config = peers[self._next_peer % len(peers)]
-        used_bytes, total_bytes = self._local_dram_l1.get_memory_usage()
-        if used_bytes >= peer_config.write_l1_usage_threshold * total_bytes:
-            self._next_peer += 1
+        peer_index = self._peer_to_store_into(
+            [
+                (ad.index, config.write_l1_usage_threshold)
+                for ad in adapters
+                if (config := _peer_write_config(ad)) is not None
+            ]
+        )
+        if peer_index is not None:
             targets[peer_index] = list(keys)
         return targets
 
@@ -112,6 +149,23 @@ class P2PStorePolicy(StorePolicy):
         if _peer_write_config(adapter) is None:
             return []
         return list(keys)
+
+    def _peer_to_store_into(self, peers: list[tuple[int, float]]) -> int | None:
+        """Return the adapter index of the peer whose turn it is, when the
+        local DRAM L1 is at or above that peer's usage threshold.
+
+        Args:
+            peers: (adapter index, ``write_l1_usage_threshold``) of each
+                write-enabled peer adapter.
+        """
+        if not peers or self._local_dram_l1 is None:
+            return None
+        peer_index, threshold = peers[self._next_peer % len(peers)]
+        used_bytes, total_bytes = self._local_dram_l1.get_memory_usage()
+        if used_bytes < threshold * total_bytes:
+            return None
+        self._next_peer += 1
+        return peer_index
 
 
 register_store_policy("p2p", P2PStorePolicy)

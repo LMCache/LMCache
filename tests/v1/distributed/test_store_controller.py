@@ -21,7 +21,20 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.distributed.api import L1_ONLY_ATTRIBUTE, MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import (
+    L1_ONLY_ATTRIBUTE,
+    MemoryLayoutDesc,
+    ObjectKey,
+    Tier,
+)
+from lmcache.v1.distributed.cache_policy.actions import (
+    Copy,
+    Delete,
+    Location,
+    Move,
+    Pin,
+)
+from lmcache.v1.distributed.cache_policy.events import EventKind
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -128,6 +141,14 @@ def write_keys_to_l1(
     if written:
         l1_manager.finish_write(written)
     return written
+
+
+def deleted_from_l1(l1_manager: DramL1Manager, key: ObjectKey) -> bool:
+    """Whether L1 no longer holds ``key``: it can be written again."""
+    _, obj = l1_manager.reserve_write(
+        keys=[key], is_temporary=[False], layout_desc=make_layout()
+    )[key]
+    return obj is not None
 
 
 def budget_config(budget_bytes: float, total_bytes: int) -> EvictionConfig:
@@ -1190,6 +1211,198 @@ class TestStoreControllerCustomPolicy:
         ctrl.stop()
         for a in adapters:
             a.close()
+
+
+class TestStoreControllerActionPolicy:
+    """Test StoreController with policies that answer with actions."""
+
+    def test_copy_stores_to_the_named_adapter_and_keeps_l1(self, l1_manager):
+        class CopyToSecondAdapter(StorePolicy):
+            def get_store_actions(self, event):
+                return [Copy(event.keys, event.location, Location(Tier.L2, 1))]
+
+        adapters = [make_adapter(), make_adapter()]
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=adapters,
+            adapter_descriptors=[make_descriptor(0), make_descriptor(1)],
+            policy=CopyToSecondAdapter([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(0)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(lambda: adapters[1].debug_has_key(keys[0]))
+            time.sleep(0.5)
+            assert adapters[0].debug_get_stored_object_count() == 0
+            assert not deleted_from_l1(l1_manager, keys[0])
+        finally:
+            ctrl.stop()
+            for adapter in adapters:
+                adapter.close()
+
+    def test_move_drops_the_l1_copy_once_stored(self, l1_manager):
+        class MoveToAdapter(StorePolicy):
+            def get_store_actions(self, event):
+                return [
+                    Move(
+                        event.keys,
+                        event.location,
+                        Location(Tier.L2, 0),
+                        keep_src=False,
+                    )
+                ]
+
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=MoveToAdapter([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(0)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(lambda: adapter.debug_has_key(keys[0]))
+            assert wait_for_condition(lambda: deleted_from_l1(l1_manager, keys[0]))
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    @pytest.mark.parametrize(
+        "make_action",
+        [
+            pytest.param(lambda event: Delete(event.keys, event.location), id="delete"),
+            pytest.param(
+                lambda event: Move(event.keys, event.location, None, keep_src=False),
+                id="move-without-destination",
+            ),
+        ],
+    )
+    def test_both_ways_to_delete_drop_the_keys_without_storing(
+        self, l1_manager, make_action
+    ):
+        class DeleteNewKeys(StorePolicy):
+            def get_store_actions(self, event):
+                return [make_action(event)]
+
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DeleteNewKeys([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(0)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(lambda: deleted_from_l1(l1_manager, keys[0]))
+            assert adapter.debug_get_stored_object_count() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_action_the_controller_cannot_run_is_skipped(self, l1_manager):
+        """The other actions of the same decision still run."""
+
+        class PinAndCopy(StorePolicy):
+            def get_store_actions(self, event):
+                return [
+                    Pin(event.keys, event.location),
+                    Copy(event.keys, event.location, Location(Tier.L2, 9)),
+                    Copy(event.keys, event.location, Location(Tier.L2, 0)),
+                ]
+
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=PinAndCopy([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(0)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(lambda: adapter.debug_has_key(keys[0]))
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_policy_is_told_its_adapters_and_the_new_keys(self, l1_manager):
+        """Events reach ``on_event`` first: the adapters at construction, new
+        keys before the policy is asked about them."""
+        seen: list[tuple[EventKind, Location | None, object]] = []
+
+        class Recording(DefaultStorePolicy):
+            def on_event(self, event):
+                super().on_event(event)
+                seen.append((event.kind, event.location, event.attrs.get("state")))
+
+            def get_store_actions(self, event):
+                seen.append((event.kind, event.location, "asked"))
+                return super().get_store_actions(event)
+
+        adapters = [make_adapter(), make_adapter()]
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=adapters,
+            adapter_descriptors=[make_descriptor(0), make_descriptor(1)],
+            policy=Recording([l1_manager]),
+        )
+        assert seen == [
+            (EventKind.CONFIG_CHANGED, Location(Tier.L2, 0), "attached"),
+            (EventKind.CONFIG_CHANGED, Location(Tier.L2, 1), "attached"),
+        ]
+        ctrl.start()
+        try:
+            keys = [make_object_key(0)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(
+                lambda: all(adapter.debug_has_key(keys[0]) for adapter in adapters)
+            )
+            l1 = Location(Tier.L1, l1_manager.l1_manager_id)
+            assert seen[2:] == [
+                (EventKind.KEYS_STORED, l1, None),
+                (EventKind.KEYS_STORED, l1, "asked"),
+            ]
+        finally:
+            ctrl.stop()
+            for adapter in adapters:
+                adapter.close()
+
+    def test_old_style_subclass_of_a_built_in_is_still_honoured(self, l1_manager):
+        """A policy that subclasses a built-in and overrides only a
+        deprecated method keeps deciding through it."""
+
+        class DeleteAfterStore(DefaultStorePolicy):
+            def select_l1_deletions(self, keys, adapter):
+                return list(keys)
+
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DeleteAfterStore([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(0)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+
+            assert wait_for_condition(lambda: adapter.debug_has_key(keys[0]))
+            assert wait_for_condition(lambda: deleted_from_l1(l1_manager, keys[0]))
+        finally:
+            ctrl.stop()
+            adapter.close()
 
 
 class TestBufferOnlyMode:

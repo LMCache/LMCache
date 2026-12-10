@@ -4,11 +4,13 @@
 Events are a policy's only input. Every event has the same shape: something
 happened to, or is asked for, some keys at some location. An event mirrors a
 ``Move``: an action says where keys should go, an event says where they are or
-what is wanted.
+what is wanted. A configuration change is the one event without keys: it
+carries the new settings of a location.
 """
 
 # Standard
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import enum
 
 # First Party
@@ -18,8 +20,9 @@ from lmcache.v1.distributed.cache_policy.actions import KeySet, Location
 class EventKind(enum.Enum):
     """What a ``CacheEvent`` reports or asks.
 
-    Lists the kinds the write, store, load and eviction decisions need. A
-    further kind is added together with the code that delivers it.
+    Lists the kinds the write, store, load and eviction decisions need, and
+    the configuration change the store decision needs. A further kind is
+    added together with the code that delivers it.
     """
 
     WRITE_STARTED = enum.auto()
@@ -46,6 +49,10 @@ class EventKind(enum.Enum):
     KEYS_DELETED = enum.auto()
     """Keys left a location because a delete request or a move removed them."""
 
+    CONFIG_CHANGED = enum.auto()
+    """A location was added, changed or is going away; ``attrs`` hold its
+    new settings."""
+
 
 @dataclass(frozen=True)
 class CacheEvent:
@@ -55,8 +62,11 @@ class CacheEvent:
         kind: What happened, or what is asked.
         keys: The keys the event is about, if any.
         location: Where it happened, if anywhere.
+        attrs: The settings of ``location``. Only a ``CONFIG_CHANGED`` event
+            has any.
     """
 
     kind: EventKind
     keys: KeySet | None = None
     location: Location | None = None
+    attrs: Mapping[str, int | float | str] = field(default_factory=dict)

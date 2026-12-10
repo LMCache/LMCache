@@ -164,6 +164,17 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
         self.store_timeout_s = store_timeout_s
         self.write_l1_usage_threshold = write_l1_usage_threshold
 
+    def policy_attrs(self) -> dict[str, int | float | str]:
+        """Return what the ``p2p`` store policy reads about this peer.
+
+        Returns:
+            ``write_enabled`` and ``write_l1_usage_threshold``.
+        """
+        return {
+            "write_enabled": self.write_enabled,
+            "write_l1_usage_threshold": self.write_l1_usage_threshold,
+        }
+
     @classmethod
     def check_timeouts(cls, read_ttl_s: float, load_timeout_s: float) -> None:
         """Check that this adapter type can work with the server's timeouts.

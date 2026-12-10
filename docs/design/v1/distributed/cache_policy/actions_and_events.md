@@ -103,7 +103,7 @@ chunk.
 ## Events
 
 ```python
-CacheEvent(kind, keys=None, location=None)
+CacheEvent(kind, keys=None, location=None, attrs={})
 ```
 
 Every event has the same shape: something happened to, or is asked for, some
@@ -121,13 +121,21 @@ single schema and one row format for recording and replay.
 | `KEYS_ACCESSED` | keys that were read | where |
 | `KEYS_EVICTED` | keys removed by an eviction | where |
 | `KEYS_DELETED` | keys removed by a delete request or a move | where |
+| `CONFIG_CHANGED` | none | the location that was added, changed or is going away |
+
+`attrs` (name → `int`, `float` or `str`) hold the settings of `location` and
+are used only by `CONFIG_CHANGED`: configuration is the one thing a policy
+must know that is not about keys. The store controller sends one per L2
+adapter with `state` (`attached`, `draining`, `removed`), `type` and the
+settings the adapter exposes to policies; see
+[`store_policy.md`](../storage_controllers/store_policy.md#how-a-policy-learns-its-adapters).
 
 Names follow the vocabulary of `L1ManagerListener` and the observability
 `EventType` (`read.reserved`, `keys.stored`, `keys.evicted`, `keys.deleted`),
 so a kind maps to the existing callback or event that will deliver it.
 
 These are the kinds the write, store, load and eviction decisions need. More
-kinds (lookup requests, locks, pins, action results, configuration changes)
+kinds (lookup requests, locks, pins, action results)
 and the fields they need, such as the engine request behind an event, are
 added together with the code that delivers them.
 
