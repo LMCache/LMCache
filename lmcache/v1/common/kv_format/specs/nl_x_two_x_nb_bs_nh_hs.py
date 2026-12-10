@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-layer ``(K, V)`` tuple format: ``NL x [(K, V) x [NB, BS, NH, HS]]``.
-
-Each layer's KV cache is stored as a ``(K, V)`` tuple of 4-D paged tensors
-``[num_blocks, block_size, num_heads, head_size]``. Layers are outermost; each
-layer carries its own ``(K, V)`` pair rather than a single stacked tensor.
-"""
+"""Per-layer ``(K, V)`` pairs of separate 4-D paged tensors."""
 
 # Each spec indexes ``kv_caches`` (Tensor | nested list/tuple) per its format,
 # so the ``.shape`` / ``[...]`` access is well-defined though mypy cannot prove it.
@@ -36,27 +31,26 @@ class NL_X_TWO_X_NB_BS_NH_HS_Spec(KVFormatSpec):
         return self.kv_caches[0][0].shape[0]
 
     def block_size(self, layer_idx: int = 0) -> int:
-        return self.kv_caches[layer_idx][0].shape[1]
+        return self.kv_caches[layer_idx][0].shape[2 if self.is_hnd else 1]
 
     def page_buffer_size(self) -> int:
-        return self.kv_caches[0][0].shape[0] * self.kv_caches[0][0].shape[1]
+        return self.tokens_per_layer()
 
     def kv_size(self) -> int:
         # Each layer carries its own (K, V) pair -- two planes per layer.
         return 2
 
     def num_heads(self, layer_idx: int = 0) -> int:
-        return self.kv_caches[layer_idx][0].shape[2]
+        return self.kv_caches[layer_idx][0].shape[1 if self.is_hnd else 2]
 
     def hidden_dim(self, layer_idx: int = 0) -> int:
-        inner = self.kv_caches[layer_idx][0]
-        return inner.shape[2] * inner.shape[3]
+        return self.num_heads(layer_idx) * self.head_size(layer_idx)
 
     def head_size(self, layer_idx: int = 0) -> int:
         return self.kv_caches[layer_idx][0].shape[-1]
 
     def tokens_per_layer(self) -> int:
-        return self.kv_caches[0][0].shape[0] * self.kv_caches[0][0].shape[1]
+        return self.num_blocks() * self.block_size()
 
     def elements_per_layer(self) -> int:
         return self.kv_caches[0][0].numel() * 2
@@ -73,3 +67,12 @@ class NL_X_TWO_X_NB_BS_NH_HS_Spec(KVFormatSpec):
             ptrs.append(layers[i][0].data_ptr())  # K
             ptrs.append(layers[i][1].data_ptr())  # V
         return ptrs
+
+
+class NL_X_TWO_X_NB_NH_BS_HS_Spec(NL_X_TWO_X_NB_BS_NH_HS_Spec):
+    """Separate K and V planes, each ``[NB, NH, BS, HS]``."""
+
+    engine_kv_format = lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_NH_BS_HS
+    attention_backends = ("vLLM: per-layer HND (K, V) tuples",)
+    is_hnd = True
+    supports_dim0_padding = False

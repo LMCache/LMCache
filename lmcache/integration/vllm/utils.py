@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Tuple
 import functools
 import hashlib
+import os
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -37,13 +38,10 @@ def is_false(value: str) -> bool:
 
 def vllm_layout_hints(vllm_config: "VllmConfig | None" = None) -> "LayoutHints":
     """Build layout_hints dict by querying vLLM at runtime."""
-    hints: dict[str, str] = {}
-    kv_layout = try_get_vllm_kv_cache_layout(vllm_config)
-    if kv_layout is None and torch_device_type == "cpu":
-        kv_layout = "HND"
-    if kv_layout is not None:
-        hints["kv_layout"] = kv_layout
-    return hints  # type: ignore[return-value]
+    hints = _query_vllm_layout_hints(vllm_config)
+    if not hints and torch_device_type == "cpu":
+        return {"kv_layout": "HND", "kv_layout_is_fallback": True}
+    return hints
 
 
 def translate_vllm_kv_cache_layout(kv_cache_layout: str) -> KVLayoutName:
@@ -87,6 +85,10 @@ def try_get_vllm_kv_cache_layout(
         ValueError: from vLLM, if the layout has not been resolved yet;
             hints must be built at KV-cache registration time.
     """
+    return _query_vllm_layout_hints(vllm_config).get("kv_layout")
+
+
+def _query_vllm_layout_hints(vllm_config: "VllmConfig | None") -> "LayoutHints":
     try:
         if vllm_config is None:
             # Third Party
@@ -99,32 +101,48 @@ def try_get_vllm_kv_cache_layout(
             "vLLM is not available but tried to query kv cache "
             "layout information, cannot get KV cache layout"
         )
-        return None
+        return {}
 
     # vllm#51718 and later: vLLM owns alias resolution, unknown-name
     # validation, and the not-yet-resolved error.
     if hasattr(cache_config, "get_resolved_kv_cache_layout"):
-        return translate_vllm_kv_cache_layout(
-            cache_config.get_resolved_kv_cache_layout().name
-        )
+        return {
+            "kv_layout": translate_vllm_kv_cache_layout(
+                cache_config.get_resolved_kv_cache_layout().name
+            )
+        }
 
     try:
         # Third Party
-        from vllm.v1.attention.backends.utils import (  # type: ignore[import-untyped]
-            get_kv_cache_layout,
-        )
+        from vllm.v1.attention.backends import utils  # type: ignore[import-untyped]
+
+        get_kv_cache_layout = utils.get_kv_cache_layout
     except Exception:
         logger.error("Could not query the KV cache layout from this vLLM version")
-        return None
+        return {}
 
     kv_layout = translate_vllm_kv_cache_layout(get_kv_cache_layout())
+    # The legacy getter reports NHD for both defaults and explicit selections.
+    explicit_nhd = (
+        getattr(utils, "_KV_CACHE_LAYOUT_OVERRIDE", None) == "NHD"
+        or os.environ.get("VLLM_KV_CACHE_LAYOUT") == "NHD"
+    )
     # Legacy vLLM could report NHD on CPU even though the CPU attention backend
     # physically allocated [B, H, N, C] (HND). Post-vllm#51718 layouts are
     # returned from CacheConfig above, so normalize only this legacy fallback.
     # vllm-neuron and vllm-mlu likewise allocate [2, NB, NH, BS, HS].
-    if torch_device_type in ("cpu", "neuron", "mlu") and kv_layout in ("NHD", "HND"):
-        return "HND"
-    return kv_layout
+    if torch_device_type in ("cpu", "neuron", "mlu") and kv_layout == "NHD":
+        hints: LayoutHints = {"kv_layout": "HND", "kv_layout_is_fallback": True}
+        if explicit_nhd:
+            hints["split_kv_layout"] = "NHD"
+        return hints
+    if kv_layout == "NHD" and not explicit_nhd:
+        hints = {"kv_layout": "NHD", "kv_layout_is_fallback": True}
+        if torch_device_type == "npu":
+            # Legacy vLLM-Ascend uses NHD for separate K/V planes.
+            hints["split_kv_layout"] = "NHD"
+        return hints
+    return {"kv_layout": kv_layout}
 
 
 def extract_request_configs_from_sampling_params(

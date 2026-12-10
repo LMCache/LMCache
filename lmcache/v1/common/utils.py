@@ -751,9 +751,11 @@ def make_page_buffer_shape_desc(
         # block-stride bytes plus the plane count; the Ascend NPU kernels
         # consume these fields, other backends ignore them.
         planes = kv_caches[layer_idx]  # type: ignore[index]
+        head_axis = 1 if get_spec_class(engine_kv_format).is_hnd else 2
         desc.num_planes = len(planes)
         desc.plane_slot_bytes = tuple(
-            int(t.shape[2]) * int(t.shape[3]) * int(t.element_size()) for t in planes
+            int(t.shape[head_axis]) * int(t.shape[3]) * int(t.element_size())
+            for t in planes
         )
         desc.plane_block_stride_bytes = tuple(
             int(t.stride(0)) * int(t.element_size()) for t in planes

@@ -982,17 +982,12 @@ def test_register_kv_caches_tuple_caches_use_engine_driven_context(
         "lmcache.v1.client.worker_transfer._supports_async_primitives",
         lambda: False,
     )
-    monkeypatch.setattr(
-        "lmcache.integration.vllm.utils.vllm_layout_hints",
-        lambda: {},
-        raising=False,
-    )
     # NL_X_TWO_X_NB_BS_NH_HS layout: [NB, BS, NH, HS] per plane.
     k = torch.randn(2, 8, 4, 8)
     v = torch.randn(2, 8, 4, 8)
     tuple_kv = {"layer.0": (k, v), "layer.1": (k, v)}
 
-    adapter.register_kv_caches(tuple_kv)
+    adapter.register_kv_caches(tuple_kv, layout_hints={"kv_layout": "NHD"})
 
     assert adapter.kv_caches is tuple_kv
     req_client.register_kv_cache_engine_driven_context.assert_called_once()

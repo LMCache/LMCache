@@ -38,6 +38,7 @@ EXPECTED = {
     F.NL_X_NB_BS_HS: (False, False, True, True, False),
     F.NL_X_NB_BSV_BSS: (False, False, True, True, False),
     F.NL_X_TWO_X_NB_BS_NH_HS: (False, False, True, False, True),
+    F.NL_X_TWO_X_NB_NH_BS_HS: (False, False, True, False, True),
     F.NL_X_NB_BS_NH_HS: (False, False, True, False, False),
     F.NB_NL_TWO_NH_BS_HS: (True, False, False, False, False),
     F.NL_X_TWO_NB_BS_NH_HS: (False, False, True, False, False),
@@ -72,6 +73,7 @@ EXPECTED_SPEC_FACTS = {
     F.NL_X_NB_BS_HS: (False, False, False, False),
     F.NL_X_NB_BSV_BSS: (False, False, False, False),
     F.NL_X_TWO_X_NB_BS_NH_HS: (False, False, False, False),
+    F.NL_X_TWO_X_NB_NH_BS_HS: (True, False, False, False),
     F.NL_X_NP_X_NB_BS_ONE_HS: (False, False, False, False),
     F.NL_X_NB_BS_NH_HS: (False, False, False, False),
 }

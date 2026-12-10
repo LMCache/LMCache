@@ -13,6 +13,7 @@ import sys
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache.integration.vllm.utils import (
@@ -92,7 +93,9 @@ class TestTryGetVllmKVCacheLayout:
         )
         config = SimpleNamespace(cache_config=LegacyCacheConfig())
         assert try_get_vllm_kv_cache_layout(config) == "HND"
-        assert vllm_layout_hints(config) == {"kv_layout": "HND"}
+        hints = vllm_layout_hints(config)
+        assert hints["kv_layout"] == "HND"
+        assert hints.get("kv_layout_is_fallback", False) == (reported_layout == "NHD")
 
     @pytest.mark.parametrize("resolved_layout", ("NHD", "HND", "BLNHC", "BLHNC"))
     def test_mlu_preserves_resolved_layout(
@@ -160,6 +163,15 @@ class TestTryGetVllmKVCacheLayout:
         monkeypatch.setitem(sys.modules, "vllm.config", None)
         assert try_get_vllm_kv_cache_layout() is None
 
+    def test_legacy_utils_without_layout_getter_returns_none(self, monkeypatch):
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends",
+            utils=ModuleType("vllm.v1.attention.backends.utils"),
+        )
+        config = SimpleNamespace(cache_config=LegacyCacheConfig())
+        assert try_get_vllm_kv_cache_layout(config) is None
+
 
 class TestVllmLayoutHints:
     def test_hint_present_and_translated(self):
@@ -174,11 +186,14 @@ class TestVllmLayoutHints:
             get_kv_cache_layout=lambda: "NHD",
         )
         config = SimpleNamespace(cache_config=LegacyCacheConfig())
-        assert vllm_layout_hints(config) == {"kv_layout": "HND"}
+        assert vllm_layout_hints(config) == {
+            "kv_layout": "HND",
+            "kv_layout_is_fallback": True,
+        }
 
     @pytest.mark.parametrize(
         ("device_type", "expected"),
-        [("cpu", {"kv_layout": "HND"}), ("cuda", {})],
+        [("cpu", {"kv_layout": "HND", "kv_layout_is_fallback": True}), ("cuda", {})],
     )
     def test_unknown_layout_falls_back_by_device(
         self, monkeypatch, device_type, expected
@@ -190,9 +205,55 @@ class TestVllmLayoutHints:
         monkeypatch.setitem(sys.modules, "vllm.config", None)
         assert vllm_layout_hints() == expected
 
+    @pytest.mark.parametrize("explicit_nhd", (False, True))
+    def test_legacy_cuda_nhd_hint_tracks_override(self, monkeypatch, explicit_nhd):
+        monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cuda")
+        if explicit_nhd:
+            monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD")
+        else:
+            monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends.utils",
+            get_kv_cache_layout=lambda: "NHD",
+        )
+        config = SimpleNamespace(cache_config=LegacyCacheConfig())
+        hints = vllm_layout_hints(config)
+        assert hints["kv_layout"] == "NHD"
+        assert hints.get("kv_layout_is_fallback", False) == (not explicit_nhd)
+
+    def test_legacy_programmatic_nhd_override_allows_split_kv(self, monkeypatch):
+        # First Party
+        from lmcache.v1.common.kv_format.detectors.vllm import VLLM_Detector
+        import lmcache.lmcache_native as lmcache_native
+
+        monkeypatch.setattr("lmcache.integration.vllm.utils.torch_device_type", "cuda")
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        stub_module(
+            monkeypatch,
+            "vllm.v1.attention.backends.utils",
+            get_kv_cache_layout=lambda: "NHD",
+            _KV_CACHE_LAYOUT_OVERRIDE="NHD",
+        )
+        config = SimpleNamespace(cache_config=LegacyCacheConfig())
+        k = torch.empty(2, 4, 8, 16)
+        v = torch.empty_like(k)
+        engine_format, _ = VLLM_Detector().discover([[k, v]], vllm_layout_hints(config))
+        assert engine_format == lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS
+
     def test_unresolved_layout_raises_through_hints(self):
         with pytest.raises(ValueError, match="resolved"):
             vllm_layout_hints(make_unresolved_vllm_config())
+
+
+def test_split_kv_pair_requires_explicit_layout_with_empty_hints():
+    # First Party
+    from lmcache.v1.common.kv_format.detectors.vllm import VLLM_Detector
+
+    k = torch.empty(2, 4, 8, 16)
+    v = torch.empty_like(k)
+    with pytest.raises(ValueError, match="require an explicit KV layout"):
+        VLLM_Detector().discover([[k, v]], {})
 
 
 class TestResolveVllmKVLayout:

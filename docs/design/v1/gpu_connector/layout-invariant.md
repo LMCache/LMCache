@@ -166,6 +166,14 @@ an `EngineKVFormat`. Nothing else may index raw shapes.
 | `NL_X_NB_BS_NH_CS` | vLLM blocks-first fused (unified KV cache) | NHD | `NL × [NB, BS, NH, CS]`, raw registration; CS = content size = 2·HS (K/V packed) |
 | `NL_X_TWO_NB_NH_ONE_BS_HS` | vLLM-RBLN attention | HND | `NL × [2, NB, NH, 1, BS, HS]`; axis 3 is always 1 (an RBLN attention-backend requirement) |
 | `NL_X_NB_TWO_NH_ONE_BS_HS` | vLLM-RBLN default attention kernels | HND | `NL × [NB, 2, NH, 1, BS, HS]`; blocks-first counterpart of the row above, axis 3 is always 1 |
+| `NL_X_TWO_X_NB_NH_BS_HS` | vLLM per-layer K/V pair | HND | `NL × (K, V)`, each a separate `[NB, NH, BS, HS]` tensor |
+
+Split HND requires an explicit HND or BLHNC hint and matching contiguous K
+and V planes. Legacy device defaults are ambiguous for split tensors. The
+engine-driven torch path uses token-major views of the two planes. The CUDA
+MP block kernel selects each plane's address separately and uses its HND
+within-block indexing. Both paths use the existing token-major split-K/V
+chunk format, so workers can reuse chunks across HND and NHD.
 
 The two cross-layer formats (`NB_NL_TWO_*`) share a single base
 pointer, the kernel walks layers internally via `shape_desc.nl`. Use

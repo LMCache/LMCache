@@ -16,6 +16,7 @@ from lmcache.v1.client.transfer_context.base import (
     gather_paged_kv_to_cpu,
     scatter_cpu_to_paged_kv,
 )
+from lmcache.v1.common.kv_format.types import KVLayoutName
 from lmcache.v1.platform import current_device_spec
 import lmcache
 
@@ -179,3 +180,72 @@ def test_cpu_context_never_synchronizes_accelerator(
         global_sync.assert_not_called()
     finally:
         ctx.close()
+
+
+@pytest.mark.parametrize(
+    "source_layout,target_layout", [("HND", "NHD"), ("NHD", "HND")]
+)
+@pytest.mark.parametrize("hnd_device", ["cpu", "cuda"])
+def test_split_kv_reuse_across_layouts(
+    source_layout: KVLayoutName, target_layout: KVLayoutName, hnd_device: str
+) -> None:
+    """Reuse split HND KV with stacked NHD through canonical MP chunks."""
+    if hnd_device == "cuda":
+        if lmcache.torch_device_type != "cuda" or not lmcache.torch_dev.is_available():
+            pytest.skip("requires a CUDA device")
+        pytest.importorskip("lmcache.cuda_ops")
+
+    # Canonical logical view is [K/V, block, token, head, channel].
+    layers = {
+        f"layer.{layer}": (
+            torch.arange(2 * 6 * 4 * 3 * 8, dtype=torch.float32).reshape(2, 6, 4, 3, 8)
+            + layer * 2048
+            + 1
+        )
+        for layer in range(2)
+    }
+    source = (
+        {
+            name: (
+                kv[0].transpose(1, 2).contiguous().to(hnd_device),
+                kv[1].transpose(1, 2).contiguous().to(hnd_device),
+            )
+            for name, kv in layers.items()
+        }
+        if source_layout == "HND"
+        else layers
+    )
+    destination = (
+        {
+            name: (
+                torch.zeros((6, 3, 4, 8), device=hnd_device),
+                torch.zeros((6, 3, 4, 8), device=hnd_device),
+            )
+            for name in layers
+        }
+        if target_layout == "HND"
+        else {name: torch.zeros_like(kv) for name, kv in layers.items()}
+    )
+
+    chunks = gather_paged_kv_to_cpu(
+        source, [5, 1, 4, 2], 2, layout_hints={"kv_layout": source_layout}
+    )
+    if hnd_device == "cuda":
+        lmcache.torch_dev.synchronize()
+    assert [chunk.shape for chunk in chunks] == [(2, 2, 8, 24)] * 2
+    scatter_cpu_to_paged_kv(
+        destination,
+        [1, 5, 0, 3],
+        chunks,
+        2,
+        layout_hints={"kv_layout": target_layout},
+        skip_first_n_tokens=4,
+    )
+    if hnd_device == "cuda":
+        lmcache.torch_dev.synchronize()
+    for name, output in destination.items():
+        expected = torch.zeros_like(layers[name])
+        expected[:, [5, 0, 3]] = layers[name][:, [1, 4, 2]]
+        if isinstance(output, tuple):
+            output = torch.stack([plane.transpose(1, 2).cpu() for plane in output])
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)

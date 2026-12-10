@@ -34,6 +34,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.kv_format.types import KVLayoutName
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
 from lmcache.v1.distributed.config import (
@@ -784,6 +785,96 @@ def test_single_compressed_group_worker_server_roundtrip(
         unregistration.result(timeout=5)
     finally:
         worker.close()
+        client.close()
+        server.close()
+        lookup.close()
+        module.close()
+        engine.close()
+
+
+@pytest.mark.parametrize("store_layout,load_layout", [("HND", "NHD"), ("NHD", "HND")])
+def test_workers_reuse_split_hnd_and_stacked_nhd(
+    store_layout: KVLayoutName,
+    load_layout: KVLayoutName,
+    unused_tcp_port: int,
+) -> None:
+    """Workers with different physical KV layouts reuse the same MP entry."""
+    chunk_tokens = 8
+    blocks_per_chunk = 2
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=8 * 1024 * 1024,
+                use_lazy=False,
+            )
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+    )
+    engine = MPCacheServerContext(config, chunk_size=chunk_tokens)
+    module = EngineDrivenTransferModule(engine)
+    lookup = LookupModule(engine)
+    server = create_request_server(
+        [module, lookup],
+        MPServerConfig(host="127.0.0.1", port=unused_tcp_port, transport="grpc"),
+    )
+    server.start()
+    client = RequestClientFactory.create(f"grpc://127.0.0.1:{unused_tcp_port}")
+    writer = EngineDrivenTransferContext(1, client)
+    reader = EngineDrivenTransferContext(2, client)
+    values = torch.arange(2 * 4 * 4 * 3 * 8, dtype=torch.float32).reshape(2, 4, 4, 3, 8)
+    source = {
+        "layer.0": (
+            tuple(plane.transpose(1, 2).contiguous() for plane in values)
+            if store_layout == "HND"
+            else values
+        )
+    }
+    destination = {
+        "layer.0": (
+            (torch.full((4, 3, 4, 8), -1.0), torch.full((4, 3, 4, 8), -1.0))
+            if load_layout == "HND"
+            else torch.full_like(values, -1)
+        )
+    }
+    key = IPCCacheServerKey.from_token_ids(
+        "split-hnd", 1, 0, list(range(chunk_tokens)), 0, chunk_tokens, "cross-layout"
+    )
+    try:
+        writer.register(
+            source,
+            key.model_name,
+            1,
+            blocks_per_chunk,
+            5.0,
+            layout_hints={"kv_layout": store_layout},
+        )
+        reader.register(
+            destination,
+            key.model_name,
+            1,
+            blocks_per_chunk,
+            5.0,
+            layout_hints={"kv_layout": load_layout},
+        )
+        assert writer.submit_store(
+            key.request_id, key, source, [[3, 1]], None, blocks_per_chunk
+        ).result(timeout=5)
+        client.lookup(key, 1).result(timeout=5)
+        assert client.wait_prefetch_status(key.request_id, 5).result(timeout=10) == 8
+        assert reader.submit_retrieve(
+            key.request_id, key, destination, [[0, 2]], None, blocks_per_chunk
+        ).result(timeout=5)
+
+        expected = torch.full_like(values, -1)
+        expected[:, [0, 2]] = values[:, [3, 1]]
+        output = destination["layer.0"]
+        if isinstance(output, tuple):
+            output = torch.stack([plane.transpose(1, 2) for plane in output])
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        client.end_session(key.request_id).result(timeout=5)
+    finally:
+        writer.close()
+        reader.close()
         client.close()
         server.close()
         lookup.close()
