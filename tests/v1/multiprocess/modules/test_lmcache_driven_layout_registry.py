@@ -19,6 +19,7 @@ class _FakeKVLayerGroupsManager:
     """Minimal manager stub: one full-attention object group."""
 
     num_object_groups: int = 1
+    kernel_groups: list[Any] = []
 
     def get_attn_desc(self) -> Any:
         """One full-attention object group."""
@@ -219,6 +220,58 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
 
     module.unregister_kv_cache(2)
     assert ctx.layout_desc_registry.find("shared-model", 1) is None
+
+
+@pytest.mark.parametrize("rows_by_head", [True, False])
+def test_registration_drops_the_head_count_of_rows_not_split_by_head(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_lmcache_native: Any,
+    rows_by_head: bool,
+) -> None:
+    """The reported KV head count is kept only for rows a plan may slice."""
+    # First Party
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+    from lmcache.v1.multiprocess.modules import (
+        lmcache_driven_transfer as lmcache_driven_transfer_mod,
+    )
+
+    layout_desc = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 16, 32])],
+        dtypes=[torch.float32],
+    )
+    ctx = MagicMock()
+    ctx.default_chunk_size = 256
+    ctx.hash_algorithm_name = "blake3"
+    ctx.layout_desc_registry = LayoutDescRegistry()
+    mod = lmcache_driven_transfer_mod
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", _FakeDeviceHostFuncDispatcher)
+    monkeypatch.setattr(
+        mod, "create_cache_context", lambda *args, **kwargs: _FakeGPUContext()
+    )
+    monkeypatch.setattr(mod, "build_dma_contexts", lambda *args: None)
+    monkeypatch.setattr(mod, "get_layout_desc", lambda *args, **kwargs: layout_desc)
+    monkeypatch.setattr(
+        mod, "get_unfull_chunk_layout_desc", lambda *args, **kwargs: layout_desc
+    )
+    monkeypatch.setattr(mod.torch_dev, "empty_cache", lambda: None, raising=False)
+    monkeypatch.setattr(mod, "rows_split_by_head", lambda *args: rows_by_head)
+
+    module = mod.LMCacheDrivenTransferModule(ctx)
+    module.register_kv_cache(
+        1,
+        [],
+        "m",
+        2,
+        EngineType.VLLM,
+        {"total_num_kv_heads": 8},
+        [],
+        event_profile=None,
+        chunk_size=256,
+    )
+    expected = 8 if rows_by_head else None
+    assert ctx.layout_desc_registry.find_total_num_kv_heads("m", 2) == expected
 
 
 def _layout() -> Any:

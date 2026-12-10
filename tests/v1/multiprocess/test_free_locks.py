@@ -13,6 +13,7 @@ import pytest
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.common.api import RowSpan
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
@@ -21,11 +22,14 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchResult,
+    RowSegment,
     ShardReplicationDesc,
 )
 from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.session import LookupLocks
 from lmcache.v1.transport.rpc import get_rpc_spec
 
 # Test helpers
@@ -151,6 +155,11 @@ def _make_free_locks_ctx(
     session = ctx.session_manager.get_or_create.return_value
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
+    session.get_read_plan.return_value = {}
+    # No replaced lookups: every range resolves as the current lookup.
+    session.lookup_locks_for.side_effect = lambda _start, _hit: LookupLocks(
+        lookup_start, hit_chunks, tuple(locked_gids), {}, {}
+    )
     session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
     return ctx
 
@@ -335,9 +344,11 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
     session = ctx.session_manager.get_or_create.return_value
-    session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
-        setattr(session, "prefetch_hit_chunks", hit),
-        setattr(session, "prefetch_locked_gids", gids),
+    session.record_prefetch_result.side_effect = (
+        lambda hit, gids, owners=None, read_plan=None: (
+            setattr(session, "prefetch_hit_chunks", hit),
+            setattr(session, "prefetch_locked_gids", gids),
+        )
     )
     owners = {"owner-map": 1}
     ctx.get_read_owners.return_value = owners
@@ -363,7 +374,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    session.record_prefetch_result.assert_called_once_with(2, (0,), owners)
+    session.record_prefetch_result.assert_called_once_with(2, (0,), owners, {})
     assert "req-sw" not in module._prefetch_jobs
     ctx.event_bus.publish.assert_called_once()
     assert (
@@ -627,3 +638,113 @@ def test_disjoint_frees_for_one_lookup_both_land():
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=512), 1)
 
     assert ctx.storage_manager.finish_read_prefetched.call_count == 2
+
+
+# ============================================================================
+# Releases through a read plan
+# ============================================================================
+
+
+def _source(chunk_hash: bytes) -> ObjectKey:
+    """A source object key, as a read plan names it."""
+    return ObjectKey(
+        chunk_hash=chunk_hash, model_name="src", kv_rank=0, object_group_id=0
+    )
+
+
+class _EveryKeyFrom(dict):
+    """A read plan that reads every hit key from one source object."""
+
+    def __init__(self, src_key: ObjectKey) -> None:
+        super().__init__()
+        self._segments = (RowSegment(src_key, (RowSpan(0, 0, 8),)),)
+
+    def get(self, key, default=None):  # type: ignore[no-untyped-def, override]
+        """Return the source segment for any key."""
+        return self._segments
+
+
+def test_finish_lookup_read_releases_a_repeated_key_once_per_read():
+    """A source read by two keys is released twice the per-reader count."""
+    ctx = MagicMock()
+    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
+        DEFAULT_SHARD_REPLICATION_DESC
+    )
+    shared, alone = _source(b"s0"), _source(b"s1")
+
+    finish_lookup_read(ctx, create_cache_key(0), [shared, alone, shared], None)
+
+    calls = {
+        kwargs["read_locks"]: list(args[0])
+        for args, kwargs in ctx.storage_manager.finish_read_prefetched.call_args_list
+    }
+    assert calls == {2: [shared], 1: [alone]}
+
+
+def test_server_free_lookup_locks_releases_the_sources_of_the_current_plan():
+    """Hit keys with a plan entry release their source, once per key."""
+    ctx = _make_free_locks_ctx([b"h0", b"h1"], windows=[-1], hit_chunks=2)
+    src = _source(b"s0")
+    session = ctx.session_manager.get_or_create.return_value
+    session.get_read_plan.return_value = _EveryKeyFrom(src)
+    module = LookupModule(ctx)
+
+    module.free_lookup_locks(_free_locks_key(1024, start=0, end=512), 1)
+
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        [src], read_locks=2, l1_owners=None
+    )
+
+
+def test_server_free_lookup_locks_releases_a_replaced_lookup_with_its_own_locks():
+    """A replaced lookup's range is released through that lookup's plan and
+    with its owners, and the replaced lock sets are forgotten afterwards."""
+    ctx = _make_free_locks_ctx([b"h0", b"h1"], windows=[-1], hit_chunks=4)
+    src = _source(b"old")
+    old_owners = {src: 7}
+    session = ctx.session_manager.get_or_create.return_value
+    session.lookup_locks_for.side_effect = None
+    session.lookup_locks_for.return_value = LookupLocks(
+        0, 2, (), old_owners, _EveryKeyFrom(src)
+    )
+    ctx.get_read_owners.return_value = {}
+    module = LookupModule(ctx)
+
+    module.free_lookup_locks(
+        _free_locks_key(1024, start=1024, end=1024), 1, ((0, 512),)
+    )
+
+    session.lookup_locks_for.assert_called_once_with(0, 2)
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        [src], read_locks=2, l1_owners=old_owners
+    )
+    session.drop_replaced_lookups.assert_called_once()
+
+
+def test_server_free_lookup_locks_leaves_a_range_of_no_kept_lookup():
+    """An extra range no kept lookup took is not released with the current
+    lookup's locks: guessing them could strip another reader's lock."""
+    ctx = _make_free_locks_ctx([b"h0", b"h1"], windows=[-1], hit_chunks=4)
+    session = ctx.session_manager.get_or_create.return_value
+    session.lookup_locks_for.side_effect = None
+    session.lookup_locks_for.return_value = None
+    ctx.get_read_owners.return_value = {}
+    module = LookupModule(ctx)
+
+    module.free_lookup_locks(
+        _free_locks_key(1024, start=1024, end=1024), 1, ((0, 512),)
+    )
+
+    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_server_free_lookup_locks_without_extra_ranges_keeps_replaced_lookups():
+    """A tail free (multi-server hit mismatch) carries no extra ranges, so it
+    must not forget the replaced lookups a later free still names."""
+    ctx = _make_free_locks_ctx([b"h0", b"h1"], windows=[-1], hit_chunks=4)
+    session = ctx.session_manager.get_or_create.return_value
+    module = LookupModule(ctx)
+
+    module.free_lookup_locks(_free_locks_key(1024, start=512, end=1024), 1)
+
+    session.drop_replaced_lookups.assert_not_called()

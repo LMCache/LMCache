@@ -342,3 +342,70 @@ class TestSessionManagerRemoveReturnsSession:
         """remove() on a non-existent request_id should return None."""
         mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
         assert mgr.remove("no-such-id") is None
+
+
+def _gids(session: Session, start: int, hit_chunks: int) -> tuple[int, ...]:
+    """The locked groups of the lock set answering for a range."""
+    locks = session.lookup_locks_for(start, hit_chunks)
+    assert locks is not None
+    return locks.locked_gids
+
+
+class TestReplacedLookups:
+    """A free names each range it releases by where that lookup started and
+    where its hit ended; the range is released with that lookup's locks."""
+
+    @staticmethod
+    def _key(start: int) -> IPCCacheServerKey:
+        return IPCCacheServerKey.from_token_ids(
+            model_name="model",
+            world_size=1,
+            worker_id=None,
+            token_ids=list(range(16)),
+            start=start,
+            end=16,
+            request_id="req-1",
+        )
+
+    def test_each_range_gets_the_lookup_that_started_and_ended_there(
+        self, session: Session
+    ) -> None:
+        """Two replaced lookups end at the same chunk; each range gets the one
+        that started at its start, and any other range the current lookup."""
+        for start, gid in ((4, 1), (8, 2), (0, 3)):
+            session.begin_lookup(self._key(start))
+            session.record_prefetch_result(3, (gid,))
+
+        assert _gids(session, 4, 3) == (1,)
+        assert _gids(session, 8, 3) == (2,)
+        assert _gids(session, 8, 3) == (3,)
+
+    def test_a_replaced_lookup_keeps_its_owners_and_read_plan(
+        self, session: Session
+    ) -> None:
+        """A replaced lookup's range is released with its own owners and plan,
+        once; afterwards no lock set answers for the range."""
+        owners: dict = {"key-a": 1}
+        plan: dict = {"key-a": ("segment",)}
+        session.begin_lookup(self._key(4))
+        session.record_prefetch_result(3, (1,), owners, plan)  # type: ignore[arg-type]
+        session.begin_lookup(self._key(0))
+        session.record_prefetch_result(2, (2,))
+
+        locks = session.lookup_locks_for(4, 3)
+        assert locks is not None
+        assert (locks.l1_owners, locks.read_plan) == (owners, plan)
+        assert session.lookup_locks_for(4, 3) is None
+
+    def test_only_the_newest_replaced_lookups_are_kept(self, session: Session) -> None:
+        """A request that keeps re-looking up without a free naming the old
+        ranges keeps a bounded number of lock sets; an older range gets no lock set,
+        not the current lookup's."""
+        for start in range(10):
+            session.begin_lookup(self._key(start))
+            session.record_prefetch_result(3, (start,))
+        session.begin_lookup(self._key(12))
+        session.record_prefetch_result(1, (99,))
+
+        assert _gids(session, 9, 3) == (9,)
+        assert session.lookup_locks_for(0, 3) is None
