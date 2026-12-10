@@ -39,6 +39,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
@@ -219,6 +220,86 @@ class TestRecordReplayRoundtrip:
         assert result.header_level == "storage"
         # Same config used on both sides → digest matches.
         assert result.header_digest == result.replay_config_digest
+
+    def test_abort_write_replays_before_a_retry(self, trace_path: str) -> None:
+        sm_config = _make_sm_config()
+        layout = _make_layout()
+        keys = [_make_key(0)]
+
+        def script(sm: StorageManager) -> None:
+            reserved, failures = sm.reserve_write_with_status(keys, layout)
+            assert list(reserved) == keys and not failures
+            sm.abort_write(keys, l1_owners_of(reserved))
+            reserved, failures = sm.reserve_write_with_status(keys, layout)
+            assert list(reserved) == keys and not failures
+            sm.finish_write(keys, l1_owners_of(reserved))
+
+        _record_sequence(trace_path, sm_config, script)
+
+        with StorageReplayDriver(sm_config, trace_path) as driver:
+            [l1] = driver.storage_manager.l1_managers()
+            staged_bytes: list[int] = []
+
+            def record_usage(qualname: str, elapsed: float, failed: bool) -> None:
+                staged_bytes.append(l1.get_staging_memory_usage())
+
+            result = driver.run(on_record=record_usage)
+            assert driver.storage_manager.delete_l1_keys(keys) == (1, 0)
+
+        assert result.records_failed == 0
+        assert result.records_skipped == 0
+        assert result.records_replayed == 4
+        first_reserve, abort, retry, finish = staged_bytes
+        assert first_reserve == retry > 0
+        assert abort == finish == 0
+
+    def test_larger_replay_l1_respects_source_oom(self, trace_path: str) -> None:
+        source_config = StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=1024 * 1024, use_lazy=False, align_bytes=4096
+                ),
+                write_ttl_seconds=600,
+                read_ttl_seconds=300,
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+        )
+        layout = _make_layout()
+        oversized_layout = MemoryLayoutDesc(
+            shapes=[torch.Size([2 * 1024 * 1024])], dtypes=[torch.uint8]
+        )
+        first, second = _make_key(0), _make_key(1)
+        keys = [first, second]
+
+        def script(sm: StorageManager) -> None:
+            reserved, failures = sm.reserve_write_with_status([first], layout)
+            assert list(reserved) == [first] and not failures
+            skipped, failures = sm.reserve_write_with_status([second], oversized_layout)
+            assert not skipped and failures == {second: L1Error.OUT_OF_MEMORY}
+            sm.abort_write([first], l1_owners_of(reserved))
+            reserved, failures = sm.reserve_write_with_status(keys, layout)
+            assert list(reserved) == keys and not failures
+            sm.finish_write(keys, l1_owners_of(reserved))
+
+        _record_sequence(trace_path, source_config, script)
+
+        with StorageReplayDriver(_make_sm_config(), trace_path) as driver:
+            [l1] = driver.storage_manager.l1_managers()
+            staged_bytes: list[int] = []
+
+            def record_usage(qualname: str, elapsed: float, failed: bool) -> None:
+                staged_bytes.append(l1.get_staging_memory_usage())
+
+            result = driver.run(on_record=record_usage)
+            assert driver.storage_manager.delete_l1_keys(keys) == (2, 0)
+
+        assert result.records_failed == 0
+        assert result.records_skipped == 0
+        assert result.records_replayed == 5
+        first_reserve, failed_reserve, abort, retry, finish = staged_bytes
+        assert first_reserve == failed_reserve > 0
+        assert abort == finish == 0
+        assert retry == 2 * first_reserve
 
     def test_full_prefetch_cycle_replay(self, trace_path):
         sm_config = _make_sm_config()

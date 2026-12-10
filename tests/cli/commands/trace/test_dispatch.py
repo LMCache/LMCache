@@ -110,13 +110,66 @@ class TestDefaultDispatcher:
         d = build_default_dispatcher()
         expected = {
             f"{_SM_PREFIX}.reserve_write",
+            f"{_SM_PREFIX}.reserve_write_with_status",
+            f"{_SM_PREFIX}._trace_reserve_write_with_status",
             f"{_SM_PREFIX}.finish_write",
+            f"{_SM_PREFIX}.abort_write",
             f"{_SM_PREFIX}.submit_prefetch_task",
             f"{_SM_PREFIX}.finish_read_prefetched",
             f"{_SM_PREFIX}.read_prefetched_results.__enter__",
             f"{_SM_PREFIX}.read_prefetched_results.__exit__",
         }
         assert set(d.registered_qualnames()) == expected
+
+    def test_replay_preserves_split_l1_placement_after_skipped_key(self):
+        # Standard
+        from functools import partial
+        from unittest.mock import Mock
+
+        # First Party
+        from lmcache.v1.distributed.error import L1Error
+        from lmcache.v1.distributed.storage_manager import StorageManager
+
+        first, skipped, last = [_key(i) for i in range(1, 4)]
+        memory_obj = Mock()
+        memory_obj.get_l1_manager.return_value = 1
+        primary, secondary = Mock(), Mock()
+        primary.reserve_write.side_effect = lambda *, keys, **_: {
+            key: (L1Error.SUCCESS, memory_obj) for key in keys
+        }
+        secondary.reserve_write.side_effect = lambda *, keys, **_: {
+            key: (L1Error.OUT_OF_MEMORY, None) for key in keys
+        }
+        sm = Mock(spec=StorageManager)
+        sm._l1_managers = [primary, secondary]
+        sm._l1_managers_by_id = {1: primary, 2: secondary}
+        sm._write_policy = Mock()
+        sm._write_policy.select_write_targets.side_effect = lambda keys, managers: {
+            1: keys[::2],
+            2: keys[1::2],
+        }
+        sm._event_bus = Mock()
+        sm.replay_reserve_write.side_effect = partial(
+            StorageManager.replay_reserve_write, sm
+        )
+        sm._reserve_write_results.side_effect = partial(
+            StorageManager._reserve_write_results, sm
+        )
+        ctx = ReplayContext(sm=sm)
+
+        build_default_dispatcher().dispatch(
+            f"{_SM_PREFIX}.reserve_write_with_status",
+            ctx,
+            {
+                "keys": [first, skipped, last],
+                "layout_desc": "LAYOUT",
+                "reserved_keys": [first, last],
+            },
+        )
+
+        assert ctx.write_owners == {first: 1, last: 1}
+        assert primary.reserve_write.call_args.kwargs["keys"] == [first, last]
+        secondary.reserve_write.assert_not_called()
 
     def test_simple_method_forwarded_with_kwargs(self):
         sm = _FakeSM()

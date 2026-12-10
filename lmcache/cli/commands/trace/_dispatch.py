@@ -45,11 +45,9 @@ class ReplayContext:
 
     Attributes:
         sm: The live StorageManager that receives replayed calls.
-        write_owners: The L1 manager that admitted each key in a replayed
-            ``reserve_write`` whose ``finish_write`` has not been replayed
-            yet.  The recorder redacts owner ids because they are
-            process-local, so replay rebuilds them from its own
-            reservations.
+        write_owners: The replay target's L1 manager for each reservation
+            awaiting finish or abort. The recorder redacts process-local owner
+            IDs, so replay rebuilds them from its own reservations.
         open_read_contexts: FIFO queue of
             ``read_prefetched_results`` contexts entered but not yet
             exited.  Matching ``__enter__``/``__exit__`` records are
@@ -167,42 +165,48 @@ def _call_sm_method(method_name: str) -> Handler:
 
 
 def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
-    """Handle a ``reserve_write`` record.
+    """Replay a write reservation and save owners for its finish or abort.
 
-    Reserves on the live StorageManager and remembers which L1 manager
-    took each key, so the matching ``finish_write`` record can name the
-    owners the recorder left out.
-
-    Args:
-        ctx: Active replay context.
-        args: Decoded record arguments, forwarded as keyword arguments.
-    """
-    ctx.write_owners.update(l1_owners_of(ctx.sm.reserve_write(**args)))
-
-
-def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
-    """Handle a ``finish_write`` record.
-
-    Finishes the keys with the owners stashed by :func:`_reserve_write`.
-    A key without a stashed owner — the trace was truncated before its
-    reservation, or the replay target had no room for it — is logged
-    and left out so replay does not abort.
+    Use the original request for placement. When the source outcome is
+    recorded, allocate only the keys that the source staged.
 
     Args:
         ctx: Active replay context.
-        args: Decoded record arguments.  Must contain ``"keys"``.
+        args: Decoded reservation arguments and optional source outcome.
     """
-    keys = args["keys"]
+    if "reserved_keys" in args:
+        reserved = ctx.sm.replay_reserve_write(**args)
+    else:
+        reserved = ctx.sm.reserve_write(**args)
+    ctx.write_owners.update(l1_owners_of(reserved))
+
+
+def _pop_write_owners(
+    ctx: ReplayContext, keys: list[ObjectKey], operation: str
+) -> dict[ObjectKey, int]:
     owners = {key: ctx.write_owners.pop(key) for key in keys if key in ctx.write_owners}
     if len(owners) != len(keys):
         logger.warning(
-            "trace replay: finish_write with no matching reserve_write for "
-            "%d of %d keys; finishing the rest",
+            "trace replay: %s with no matching reserve_write for %d of %d keys",
+            operation,
             len(keys) - len(owners),
             len(keys),
         )
+    return owners
+
+
+def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Admit the keys that the replay target reserved successfully."""
+    owners = _pop_write_owners(ctx, args["keys"], "finish_write")
     if owners:
-        ctx.sm.finish_write(keys=list(owners.keys()), l1_owners=owners)
+        ctx.sm.finish_write(keys=list(owners), l1_owners=owners)
+
+
+def _abort_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Discard the keys that the replay target reserved successfully."""
+    owners = _pop_write_owners(ctx, args["keys"], "abort_write")
+    if owners:
+        ctx.sm.abort_write(keys=list(owners), l1_owners=owners)
 
 
 def _enter_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
@@ -261,7 +265,10 @@ def build_default_dispatcher() -> CallDispatcher:
     Covers every qualname the storage-level recorder emits:
 
     * ``StorageManager.reserve_write``
+    * ``StorageManager.reserve_write_with_status``
+    * ``StorageManager._trace_reserve_write_with_status`` (older traces)
     * ``StorageManager.finish_write``
+    * ``StorageManager.abort_write``
     * ``StorageManager.submit_prefetch_task``
     * ``StorageManager.finish_read_prefetched``
     * ``StorageManager.read_prefetched_results.__enter__``
@@ -277,8 +284,14 @@ def build_default_dispatcher() -> CallDispatcher:
             f"{_SM_PREFIX}.{method_name}",
             _call_sm_method(method_name),
         )
-    dispatcher.register(f"{_SM_PREFIX}.reserve_write", _reserve_write)
+    for method_name in (
+        "reserve_write",
+        "reserve_write_with_status",
+        "_trace_reserve_write_with_status",
+    ):
+        dispatcher.register(f"{_SM_PREFIX}.{method_name}", _reserve_write)
     dispatcher.register(f"{_SM_PREFIX}.finish_write", _finish_write)
+    dispatcher.register(f"{_SM_PREFIX}.abort_write", _abort_write)
     dispatcher.register(
         f"{_SM_PREFIX}.read_prefetched_results.__enter__",
         _enter_read_prefetched,

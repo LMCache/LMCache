@@ -14,6 +14,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.rpc import get_rpc_spec
 
@@ -88,12 +89,13 @@ class _FakeStorageManager:
     def finish_read_prefetched(self, keys: list[object]) -> None:
         return None
 
-    def reserve_write(
+    def reserve_write_with_status(
         self,
         keys: list[object],
         layout: object,
-    ) -> dict[object, object]:
-        return {}
+        is_temporary: bool = False,
+    ) -> tuple[dict[object, object], dict[object, L1Error]]:
+        return {}, dict.fromkeys(keys, L1Error.KEY_NOT_WRITABLE)
 
     def prepare_read_completion(self, keys, l1_owners=None):
         return []
