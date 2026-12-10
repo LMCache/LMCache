@@ -352,11 +352,16 @@ def test_right_aligned_unfull_blocks_round_trip_through_the_copy_op():
         (3, [10, 10], 1, 0),
     ],
 )
+@pytest.mark.parametrize("pages_per_engine_block", [1, 2, 4])
 def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
-    num_tokens: int, expected_ids: list[int], expected_skip: int, expected_lead: int
+    num_tokens: int,
+    expected_ids: list[int],
+    expected_skip: int,
+    expected_lead: int,
+    pages_per_engine_block: int,
 ) -> None:
     context = _stub_context(windows=(8,))
-    block_ids = [list(range(10, 10 + -(-num_tokens // 4)))]
+    block_ids = [_unfull_page_ids(num_tokens, pages_per_engine_block)]
 
     skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
         context, block_ids, num_tokens
@@ -380,6 +385,7 @@ def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
         ((CHUNK_SIZE,), 9, 4, [10, 10, 11, 12], 2, 0),
     ],
 )
+@pytest.mark.parametrize("pages_per_engine_block", [1, 2, 4])
 def test_unfull_chunk_skips_the_blocks_the_engine_already_holds(
     windows: tuple[int, ...],
     num_tokens: int,
@@ -387,9 +393,10 @@ def test_unfull_chunk_skips_the_blocks_the_engine_already_holds(
     expected_ids: list[int],
     expected_skip: int,
     lead: int,
+    pages_per_engine_block: int,
 ) -> None:
     context = _stub_context(windows=windows)
-    block_ids = [list(range(10, 10 + -(-num_tokens // 4)))]
+    block_ids = [_unfull_page_ids(num_tokens, pages_per_engine_block)]
 
     skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
         context, block_ids, num_tokens, skip_tokens
@@ -1608,6 +1615,15 @@ class _CountingStubCacheContext(_StubCacheContext):
 
 def _stub_context(windows: tuple[int, ...]) -> BaseCacheContext:
     return cast(BaseCacheContext, _StubCacheContext(windows))
+
+
+def _unfull_page_ids(num_tokens: int, pages_per_engine_block: int) -> list[int]:
+    """Page ids from 10 of an unfull chunk of ``num_tokens``, as the connector
+    sends them for engine blocks of ``pages_per_engine_block`` kernel pages:
+    every page of the last engine block, unwritten trailing pages included."""
+    written_pages = -(-num_tokens // _BLOCK_SIZE)
+    engine_blocks = -(-written_pages // pages_per_engine_block)
+    return list(range(10, 10 + engine_blocks * pages_per_engine_block))
 
 
 def _paged_layers(fill) -> list[torch.Tensor]:

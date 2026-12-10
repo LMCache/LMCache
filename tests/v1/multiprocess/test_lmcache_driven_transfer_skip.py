@@ -124,6 +124,9 @@ def _staging_context(
     context.kv_layer_groups_manager = SimpleNamespace(
         num_kernel_groups=num_kernel_groups,
         object_groups=object_groups,
+        kernel_groups=[
+            SimpleNamespace(tokens_per_block=1) for _ in range(num_kernel_groups)
+        ],
         get_subchunk_sw_size_tokens=lambda group: window_tokens,
     )
     context.stage_block_ids.side_effect = lambda ids: ids

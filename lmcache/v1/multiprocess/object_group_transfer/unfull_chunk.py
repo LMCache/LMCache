@@ -157,7 +157,9 @@ def trim_unfull_chunk_block_ids(
     Args:
         cache_context: The cache context containing the KV cache information.
         block_ids: One block id list per kernel group, covering only the
-            unfull chunk. Fitted in place.
+            unfull chunk. It may end with blocks past ``num_tokens``: the
+            unwritten kernel pages of an engine block the chunk ends in.
+            Fitted in place.
         num_tokens: Tokens in the unfull chunk.
         skip_first_n_tokens: Leading tokens of the unfull chunk not to write
             on retrieve: the engine's prefix cache already holds them in
@@ -173,8 +175,9 @@ def trim_unfull_chunk_block_ids(
         ValueError: If a kernel group has no block id.
 
     Notes:
-        Each list keeps its last ``keep`` blocks (the group's per-chunk
-        window in blocks), plus the lead block when one is needed. The copy
+        Each list is cut to the blocks holding the chunk's tokens, then keeps
+        its last ``keep`` of them (the group's per-chunk window in blocks),
+        plus the lead block when one is needed. The copy
         kernel needs exactly that many per object, so a shorter list is
         padded at the front and the padding is skipped
         (``skip_prefix_n_blocks``). Store and retrieve fit lists the same
@@ -191,18 +194,20 @@ def trim_unfull_chunk_block_ids(
             min(cache_context.lmcache_tokens_per_chunk, window_tokens),
             kernel_group_id,
         )
+        tokens_per_block = kv_groups_manager.kernel_groups[
+            kernel_group_id
+        ].tokens_per_block
+        written_blocks = -(-num_tokens // tokens_per_block)
         lead = 0
         if has_unfull_chunk_lead_block(cache_context, kernel_group_id):
-            tokens_per_block = kv_groups_manager.kernel_groups[
-                kernel_group_id
-            ].tokens_per_block
             # The next token attends to [num_tokens - W + 1, num_tokens).
             window_blocks = (
-                -(-num_tokens // tokens_per_block)
+                written_blocks
                 - max(0, num_tokens - window_tokens + 1) // tokens_per_block
             )
             lead = int(window_blocks > keep)
-        group_block_ids = block_ids[kernel_group_id]
+        # Trailing pages of a kernel-paged engine block hold no tokens yet.
+        group_block_ids = block_ids[kernel_group_id][:written_blocks]
         kept = group_block_ids[-(keep + lead) :]
         engine_held_blocks = cache_context.calculate_num_blocks(
             skip_first_n_tokens, kernel_group_id
