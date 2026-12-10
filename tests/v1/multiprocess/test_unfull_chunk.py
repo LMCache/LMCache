@@ -216,12 +216,12 @@ def test_server_resolves_full_chunk_keys_and_the_tail_key_of_an_unaligned_key():
     chunks below its end, plus the tail's key on its own. Only the tail's key
     carries the unfull-chunk mark, which leaves its identity unchanged."""
     ctx = _resolving_context()
-    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
+    hasher = ctx.layout_desc_registry.get_token_hasher(MODEL, 1)
     tokens = list(range(2 * CHUNK_SIZE + 5))
     key = _store_key(tokens)
 
-    full_keys = ctx.resolve_obj_keys(key, [0])
-    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
+    full_keys = ctx.resolve_obj_keys(key, [0], hasher)
+    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], hasher)
     assert full_keys == [_chunk_keys(hasher, tokens, 2)]
     assert unfull_keys == _unfull_keys(hasher, tokens, len(tokens))
     assert all(k.extra_attributes[L1_ONLY_ATTRIBUTE] is True for k in unfull_keys)
@@ -233,9 +233,10 @@ def test_stored_tail_stays_in_l1_while_full_chunks_go_to_l2():
     the host-func dispatcher's msgpack round-trip, L1's finish_write and the
     StoreListener) and the store controller keeps the tail out of L2."""
     ctx = _resolving_context()
+    hasher = ctx.layout_desc_registry.get_token_hasher(MODEL, 1)
     key = _store_key(list(range(2 * CHUNK_SIZE + 5)))
-    full_keys = ctx.resolve_obj_keys(key, [0])[0]
-    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], CHUNK_SIZE)
+    full_keys = ctx.resolve_obj_keys(key, [0], hasher)[0]
+    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], hasher)
     assert not any(L1_ONLY_ATTRIBUTE in k.extra_attributes for k in full_keys)
     manager = StorageManager(
         StorageManagerConfig(
@@ -1078,7 +1079,8 @@ def test_reregister_with_smaller_chunk_does_not_hit_an_old_unfull_chunk() -> Non
 
         tokens = list(range(CHUNK_SIZE))
         store_key = replace(_key(tokens, 0, len(tokens), "store-32"), worker_id=0)
-        tail_keys = ctx.resolve_unfull_chunk_obj_keys(store_key, [0], larger_chunk_size)
+        hasher = ctx.layout_desc_registry.get_token_hasher(MODEL, 1)
+        tail_keys = ctx.resolve_unfull_chunk_obj_keys(store_key, [0], hasher)
         reserved = ctx.storage_manager.reserve_write(tail_keys, larger_layout)
         assert set(reserved) == set(tail_keys)
         ctx.storage_manager.finish_write(tail_keys, l1_owners_of(reserved))
@@ -1396,7 +1398,7 @@ def test_lookup_and_free_name_their_own_tokens_while_an_earlier_store_lands(
     releases exactly what the lookup locked."""
     ctx = server_context
     module = LookupModule(ctx)
-    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
+    hasher = ctx.layout_desc_registry.get_token_hasher(MODEL, 1)
     prompt = _EARLIER_PROMPT + [1000 + i for i in range(num_new_tokens)]
     full_tokens = len(prompt) - len(prompt) % CHUNK_SIZE
     _write(
@@ -1416,8 +1418,8 @@ def test_lookup_and_free_name_their_own_tokens_while_an_earlier_store_lands(
         store_key = replace(
             _key(_EARLIER_PROMPT, 0, len(_EARLIER_PROMPT), "r1"), worker_id=0
         )
-        ctx.resolve_obj_keys(store_key, [0])
-        ctx.resolve_unfull_chunk_obj_keys(store_key, [0], CHUNK_SIZE)
+        ctx.resolve_obj_keys(store_key, [0], hasher)
+        ctx.resolve_unfull_chunk_obj_keys(store_key, [0], hasher)
 
     lookup_start = full_tokens if engine_holds_full_chunks else 0
     module.lookup(_key(prompt, lookup_start, len(prompt), "r1"), tp_size=1)
