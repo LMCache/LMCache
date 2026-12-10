@@ -165,16 +165,18 @@ def _call_sm_method(method_name: str) -> Handler:
 
 
 def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
-    """Handle a ``reserve_write`` or ``reserve_write_with_status`` record.
+    """Replay a write reservation and save owners for its finish or abort.
 
-    Reserves on the live StorageManager and remembers which L1 manager
-    took each key for the matching finish or abort record. Both reservation
-    calls stage the same objects, so replay can discard the per-key statuses.
+    When the record includes the source outcome, request only the keys that
+    the source staged. Older records use the original request keys.
 
     Args:
         ctx: Active replay context.
-        args: Decoded record arguments, forwarded as keyword arguments.
+        args: Decoded reservation arguments and optional source outcome.
     """
+    if "reserved_keys" in args:
+        args = args.copy()
+        args["keys"] = args.pop("reserved_keys")
     ctx.write_owners.update(l1_owners_of(ctx.sm.reserve_write(**args)))
 
 
@@ -262,7 +264,8 @@ def build_default_dispatcher() -> CallDispatcher:
     Covers every qualname the storage-level recorder emits:
 
     * ``StorageManager.reserve_write``
-    * ``StorageManager.reserve_write_with_status``
+    * ``StorageManager.reserve_write_with_status`` (older traces)
+    * ``StorageManager._trace_reserve_write_with_status``
     * ``StorageManager.finish_write``
     * ``StorageManager.abort_write``
     * ``StorageManager.submit_prefetch_task``
@@ -280,7 +283,11 @@ def build_default_dispatcher() -> CallDispatcher:
             f"{_SM_PREFIX}.{method_name}",
             _call_sm_method(method_name),
         )
-    for method_name in ("reserve_write", "reserve_write_with_status"):
+    for method_name in (
+        "reserve_write",
+        "reserve_write_with_status",
+        "_trace_reserve_write_with_status",
+    ):
         dispatcher.register(f"{_SM_PREFIX}.{method_name}", _reserve_write)
     dispatcher.register(f"{_SM_PREFIX}.finish_write", _finish_write)
     dispatcher.register(f"{_SM_PREFIX}.abort_write", _abort_write)

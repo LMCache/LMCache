@@ -309,7 +309,6 @@ class StorageManager:
         """
         return self._reserve_write_results(keys, layout_desc, is_temporary)[0]
 
-    @enable_tracing()
     def reserve_write_with_status(
         self,
         keys: list[ObjectKey],
@@ -333,7 +332,23 @@ class StorageManager:
             ValueError: The write policy selected an unregistered L1 manager
                 or did not place every key exactly once.
         """
-        return self._reserve_write_results(keys, layout_desc, is_temporary)
+        reserved, failures = self._reserve_write_results(
+            keys, layout_desc, is_temporary
+        )
+        self._trace_reserve_write_with_status(
+            keys, layout_desc, is_temporary, list(reserved)
+        )
+        return reserved, failures
+
+    @enable_tracing()
+    def _trace_reserve_write_with_status(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool,
+        reserved_keys: list[ObjectKey],
+    ) -> None:
+        """Record the reservation request and the keys it successfully staged."""
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(

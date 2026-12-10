@@ -111,6 +111,7 @@ class TestDefaultDispatcher:
         expected = {
             f"{_SM_PREFIX}.reserve_write",
             f"{_SM_PREFIX}.reserve_write_with_status",
+            f"{_SM_PREFIX}._trace_reserve_write_with_status",
             f"{_SM_PREFIX}.finish_write",
             f"{_SM_PREFIX}.abort_write",
             f"{_SM_PREFIX}.submit_prefetch_task",
