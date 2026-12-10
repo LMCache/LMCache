@@ -5,19 +5,47 @@
 - ``all_null_chunk_masks`` (store side): mark chunks whose block ids are all the
   null block so ``store`` never commits them.
 - ``retrieve`` (read side): read/transfer only each object group's in-window
-  suffix, None-padding the skipped prefix so the transfer path is unchanged.
+  suffix, None-padding the skipped prefix so the transfer path is unchanged,
+  and reload keys that left L1 after the lookup from L2.
 """
 
 # Standard
+from contextlib import closing
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, call
+import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
+    ObjectKey,
+    PrefetchResult,
+    PrefetchTaskSpec,
+    ShardReplicationDesc,
+)
+from lmcache.v1.distributed.config import (
+    EvictionConfig,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    StorageManagerConfig,
+)
+from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
+    MockL2Adapter,
+    MockL2AdapterConfig,
+)
+from lmcache.v1.distributed.storage_manager import (
+    L1WriteCompletion,
+    StorageManager,
+    l1_owners_of,
+)
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -453,6 +481,9 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
     module, _, _ = _make_module(monkeypatch, 2, [-1])
     cache_context = module.get_and_touch_context_entry(1).cache_context
     module.context.get_read_owners.return_value = {"g0c0": 10, "g0c1": 10}
+    module.context.storage_manager.prepare_read_completion.return_value = [
+        (10, ["g0c0", "g0c1"])
+    ]
     callback = MagicMock()
     monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
     cache_context.transfer_object_group.side_effect = UnconfirmedDMAError(
@@ -487,6 +518,211 @@ def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
         )
     queued = [c.args[1] for c in callback.call_args_list]
     assert "abort_write" not in queued and "finish_write" not in queued
+
+
+# ------------------------------------------------------------------ #
+#  retrieve (reload of keys that left L1 after the lookup)             #
+# ------------------------------------------------------------------ #
+
+_KEYS = ["g0c0", "g0c1", "g0c2"]
+_RELOAD_OWNER = 9
+
+
+def _make_reload_module(monkeypatch, evicted, in_l2, l2_answers=True):
+    """A one-group, three-chunk retrieve whose ``evicted`` keys left L1.
+
+    The L2 reload loads the keys in ``in_l2`` and read-locks them on
+    ``_RELOAD_OWNER``; the lookup's own locks report owner 0. Returns
+    (module, objects by key, transfer calls, submitted prefetch specs,
+    stream callback mock).
+    """
+    module, _reads, transfers = _make_module(monkeypatch, 3, [-1])
+    storage_manager = module.context.storage_manager
+    resident = set(_KEYS) - set(evicted)
+    objs = {k: MagicMock(get_size=MagicMock(return_value=10)) for k in _KEYS}
+
+    def read(keys, l1_owners=None):
+        found = [k for k in keys if k in resident]
+        return found, [objs[k] for k in found]
+
+    specs: list[PrefetchTaskSpec] = []
+
+    def submit(spec, external_request_id=""):
+        specs.append(spec)
+        keys = spec.key_groups[0].keys
+        hits = Bitmap(len(keys))
+        for i, k in enumerate(keys):
+            if k in in_l2:
+                hits.set(i)
+                resident.add(k)
+        storage_manager.query_prefetch_status.return_value = PrefetchResult(
+            hit_cells=[hits],
+            l1_hit_cells=[Bitmap(len(keys))],
+            l2_hit_cells=[hits],
+            l1_owners={k: _RELOAD_OWNER for k in hits.gather(keys)},
+        )
+        return "handle"
+
+    storage_manager.unsafe_read.side_effect = read
+    storage_manager.submit_prefetch_task.side_effect = submit
+    storage_manager.wait_prefetch_status.return_value = l2_answers
+    storage_manager.prepare_read_completion.side_effect = lambda keys, owners: [
+        (_RELOAD_OWNER if owners else 0, list(keys))
+    ]
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    monkeypatch.setattr(mod, "get_layout_desc", lambda *a, **kw: "layout")
+    module.get_and_touch_context_entry(1).world_size = 2
+    return module, objs, transfers, specs, callback
+
+
+def _retrieve(module, tp_replicas=1):
+    registry = module.context.layout_desc_registry
+    registry.find_shard_replication_desc.return_value = ShardReplicationDesc(
+        (tp_replicas,), (1,)
+    )
+    key = SimpleNamespace(
+        request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+    )
+    return module.retrieve(key, 1, [[1, 2, 3]], b"x")
+
+
+def _released(module, callback):
+    stream = module.get_and_touch_context_entry(1).cache_context.cupy_stream
+    return [
+        c.args[2]
+        for c in callback.call_args_list
+        if c.args[:2] == (stream, "finish_read_by_owner")
+    ]
+
+
+def test_retrieve_reloads_keys_evicted_from_l1_from_l2(monkeypatch):
+    module, objs, transfers, specs, callback = _make_reload_module(
+        monkeypatch, evicted=["g0c1"], in_l2=["g0c1"]
+    )
+
+    _, ok = _retrieve(module)
+
+    assert ok is True
+    assert [s.key_groups[0].keys for s in specs] == [["g0c1"]]
+    assert transfers == [(0, [objs[k] for k in _KEYS])]
+    # The evicted key holds no lookup lock; its reload lock is released.
+    assert _released(module, callback) == [
+        [(0, ["g0c0", "g0c2"]), (_RELOAD_OWNER, ["g0c1"])]
+    ]
+    module.context.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_reload_locks_once_per_kv_reader(monkeypatch):
+    # MLA with TP=2: both ranks read the same keys, so the reload must hold
+    # a lock for the rank that has not retrieved yet.
+    module, _objs, _transfers, specs, _callback = _make_reload_module(
+        monkeypatch, evicted=["g0c1"], in_l2=["g0c1"]
+    )
+
+    _, ok = _retrieve(module, tp_replicas=2)
+
+    assert ok is True
+    assert [row.num_kv_readers for s in specs for row in s.key_groups] == [2]
+    module.context.layout_desc_registry.find_shard_replication_desc.assert_called_with(
+        "m", 2
+    )
+
+
+def test_two_ranks_release_shared_key_after_l2_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reloaded key stays protected until both ranks finish their copies."""
+    module, _, transfers = _make_module(monkeypatch, 1, [-1])
+    module.get_and_touch_context_entry(1).world_size = 2
+    module.context.layout_desc_registry.find_shard_replication_desc.return_value = (
+        ShardReplicationDesc((2,), (1,))
+    )
+    key = ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(1), model_name="m", kv_rank=0)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([16])], dtypes=[torch.float32])
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=1 << 20, use_lazy=False, shm_name=""
+            ),
+            write_ttl_seconds=60,
+            read_ttl_seconds=60,
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        l2_adapter_config=L2AdaptersConfig(
+            adapters=[MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)]
+        ),
+    )
+    with closing(StorageManager(config)) as storage:
+        module.context.storage_manager = storage
+        module.context.resolve_obj_keys.return_value = [[key]]
+        monkeypatch.setattr(mod, "get_layout_desc", lambda *args: layout)
+
+        def finish_copy(_stream: object, operation: str, payload: object) -> None:
+            if operation == "finish_read_by_owner":
+                storage.finish_read_by_owner(cast(L1WriteCompletion, payload))
+
+        monkeypatch.setattr(mod, "submit_callback_to_stream", finish_copy)
+
+        reserved = storage.reserve_write([key], layout)
+        assert key in reserved
+        storage.finish_write([key], l1_owners_of(reserved))
+        _, l2 = storage.l2_adapters()[0]
+        assert isinstance(l2, MockL2Adapter)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if l2.debug_has_key(key) and storage.delete_l1_keys([key]) == (1, 0):
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("The key did not reach L2 and become evictable in L1")
+
+        submit = MagicMock(wraps=storage.submit_prefetch_task)
+        monkeypatch.setattr(storage, "submit_prefetch_task", submit)
+        request = SimpleNamespace(
+            request_id="shared", cache_salt="", has_unfull_chunk=_no_unfull
+        )
+        _, rank_0_ok = module.retrieve(request, 0, [[1]], b"x")
+        assert rank_0_ok
+        # Rank 0 released its lock; rank 1's lock still protects the key.
+        assert storage.delete_l1_keys([key]) == (0, 1)
+
+        _, rank_1_ok = module.retrieve(request, 1, [[1]], b"x")
+        assert rank_1_ok
+        assert submit.call_count == 1
+        assert len(transfers) == 2
+        assert transfers[0][1][0] is transfers[1][1][0]
+        # Both locks are released: the key is evictable again.
+        assert storage.delete_l1_keys([key]) == (1, 0)
+        assert l2.debug_has_key(key)
+
+
+def test_retrieve_fails_and_releases_partial_reload_when_l2_misses(monkeypatch):
+    module, _objs, transfers, _specs, callback = _make_reload_module(
+        monkeypatch, evicted=["g0c0", "g0c1"], in_l2=["g0c0"]
+    )
+
+    _, ok = _retrieve(module)
+
+    assert ok is False
+    assert transfers == []
+    module.context.storage_manager.finish_read_prefetched.assert_called_once_with(
+        ["g0c0"], l1_owners={"g0c0": _RELOAD_OWNER}
+    )
+    assert _released(module, callback) == [[(0, ["g0c2"])]]
+
+
+def test_retrieve_fails_when_l2_reload_times_out(monkeypatch):
+    module, _objs, transfers, _specs, callback = _make_reload_module(
+        monkeypatch, evicted=["g0c2"], in_l2=_KEYS, l2_answers=False
+    )
+
+    _, ok = _retrieve(module)
+
+    assert ok is False
+    assert transfers == []
+    module.context.storage_manager.query_prefetch_status.assert_not_called()
+    assert _released(module, callback) == [[(0, ["g0c0", "g0c1"])]]
 
 
 # ------------------------------------------------------------------ #
