@@ -20,6 +20,31 @@ def validate_identity_tags(tags: Mapping[str, str]) -> None:
             raise ValueError("tags require non-empty string names and string values")
 
 
+def identity_tags_match(
+    stored_tags: Mapping[str, str],
+    query_tags: Mapping[str, str],
+    *,
+    optional_tags: frozenset[str] = frozenset(),
+) -> bool:
+    """Compare stored identity tags with a query.
+
+    Args:
+        stored_tags: Tags from an existing object key.
+        query_tags: Tags specified by the query.
+        optional_tags: Tag names whose stored values can be ignored when the
+            name is absent from the query.
+
+    Returns:
+        Whether the tags match exactly after ignoring those stored values.
+    """
+    ignored_tags = optional_tags.difference(query_tags)
+    if not ignored_tags:
+        return stored_tags == query_tags
+    return {
+        name: value for name, value in stored_tags.items() if name not in ignored_tags
+    } == query_tags
+
+
 @dataclass(frozen=True)
 class ObjectKeyIdentity:
     """Matching fields shared by local objects and internal wire messages."""
