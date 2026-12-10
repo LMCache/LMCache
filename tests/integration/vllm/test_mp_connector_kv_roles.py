@@ -1677,6 +1677,7 @@ _BEFORE_BIND_CYCLES = 1_000_000_000
 _FORWARD_CYCLES = 4_000_000_000
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(
     not _event_ipc_supported(),
     reason="requires a CUDA device with interprocess event support",
