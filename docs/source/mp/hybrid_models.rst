@@ -41,6 +41,9 @@ Recipe pages for the validated hybrid-attention architectures:
    * - Qwen3.8-Flash-Next
      - GDN linear-attention + QSA sparse full (scratch ring)
      - :doc:`/recipes/qwen3_8_flash_next`
+   * - Qwen4-35B-A3B
+     - GDN linear-attention + QSA sparse full
+     - :doc:`/recipes/qwen4_35b_a3b`
    * - Kimi-Linear
      - KDA linear-attention + MLA full
      - :doc:`/recipes/kimi_linear`
@@ -78,6 +81,7 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/gpt_oss
    /recipes/qwen3_5
    /recipes/qwen3_8_flash_next
+   /recipes/qwen4_35b_a3b
    /recipes/kimi_linear
    /recipes/kimi_k3
    /recipes/deepseek_v4_flash
