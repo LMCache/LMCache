@@ -498,7 +498,8 @@ multiple of `T`.)
   5% above the watermark is a thin margin (about 11 tails in that replay),
   so this relies on the eviction controller's 1 s check: no store failed at
   that period, but stores started to fail at 5 s.
-- DRAM only, with the main L1's lock TTLs, alignment and initial lazy size;
+- DRAM only, with the main L1's lock TTLs, alignment and lazy allocation
+  setting (with its initial size);
   no shared memory, hugepages or Device-DAX.
 
 ### Temporary tails and locks

@@ -182,7 +182,8 @@ def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig"
     """Build the configuration of the unfull-chunk L1.
 
     A DRAM pool of its own with the first L1's lock TTLs and allocation
-    settings, no shared memory, no hugepages and no Device-DAX. Its eviction
+    settings (lazy allocation, initial size, alignment), no shared memory, no
+    hugepages and no Device-DAX. Its eviction
     is fixed: FIFO (a read does not refresh a tail; the request reading one
     replaces it with a newer tail soon after) with a high watermark and a
     small ratio, since a tail store that finds no room only skips that tail.
@@ -200,7 +201,7 @@ def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig"
     return L1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
-            use_lazy=True,
+            use_lazy=memory.use_lazy,
             init_size_in_bytes=memory.init_size_in_bytes,
             align_bytes=memory.align_bytes,
             shm_name="",

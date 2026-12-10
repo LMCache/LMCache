@@ -4,6 +4,7 @@ and how unfull-chunk keys reach it through the write policy."""
 
 # Standard
 from dataclasses import replace
+from types import SimpleNamespace
 import time
 
 # Third Party
@@ -38,6 +39,7 @@ from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from tests.v1.distributed.utils import single_row_spec
+import lmcache.v1.distributed.config as config_module
 
 MiB = 1024 * 1024
 L1_ARGS = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
@@ -177,6 +179,30 @@ def test_reinitializing_the_config_keeps_one_unfull_chunk_l1():
         "_default",
         UNFULL_CHUNK_L1_TAG,
     ]
+
+
+@pytest.mark.parametrize("use_lazy", [False, True])
+def test_unfull_chunk_l1_follows_the_first_l1_lazy_setting(
+    monkeypatch: pytest.MonkeyPatch, use_lazy: bool
+):
+    """A host that supports pinning keeps each L1's ``use_lazy`` as given."""
+    monkeypatch.setattr(
+        config_module,
+        "current_device_spec",
+        SimpleNamespace(is_pin_supported=True, backend_name="cuda"),
+    )
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=16 * MiB, use_lazy=use_lazy
+            ),
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        unfull_chunk_l1_size_in_bytes=16 * MiB,
+    )
+    first, tail = config.l1_manager_configs
+    assert first.memory_config.use_lazy is use_lazy
+    assert tail.memory_config.use_lazy is use_lazy
 
 
 def test_unfull_chunk_l1_config_is_appended_as_a_fifo_dram_pool():
