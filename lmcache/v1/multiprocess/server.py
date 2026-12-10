@@ -27,6 +27,9 @@ from lmcache.v1.distributed.config import (
     parse_args_to_config,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.distributed.transfer_channel import (
+    delete_transfer_channel_context,
+)
 from lmcache.v1.mp_observability.config import (
     ObservabilityConfig,
     add_observability_args,
@@ -145,6 +148,9 @@ class MPCacheServer:
         for module in reversed(self._modules):
             module.close()
         self._context.close()
+        # Last: the modules' cache contexts and the storage manager's peer
+        # adapters hold registrations on the transfer channel.
+        delete_transfer_channel_context()
         logger.info("MPCacheServer closed")
 
     # HTTP-layer passthroughs lost in the engine refactor.

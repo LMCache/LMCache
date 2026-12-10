@@ -34,7 +34,6 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.transfer_channel import (
-    delete_transfer_channel_context,
     initialize_transfer_channel_context,
 )
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -293,7 +292,11 @@ class P2PController(DiscoverableModule):
         }
 
     def close(self) -> None:
-        """Stop the poll thread and release peer adapters and the channel."""
+        """Stop the poll thread and release peer adapters.
+
+        The transfer channel stays open: the server deletes it after every
+        module and the storage manager closed.
+        """
         if self._poll_thread is not None:
             self._poll_thread.stop()
             self._poll_thread = None
@@ -305,17 +308,6 @@ class P2PController(DiscoverableModule):
         if self._http_client is not None:
             self._http_client.close()
             self._http_client = None
-
-        if self._p2p_config.enabled:
-            if self._pending_removals:
-                # Their transfers may still be in flight.
-                logger.warning(
-                    "%d P2P adapter(s) could not be removed; leaving the "
-                    "transfer channel open",
-                    len(self._pending_removals),
-                )
-            else:
-                delete_transfer_channel_context()
 
     # -----------------------------------------------------------------
     # RPC Handlers

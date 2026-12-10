@@ -4,7 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 # Third Party
 import httpx
@@ -746,20 +746,6 @@ def test_reconcile_retries_a_removal_the_storage_manager_refused():
     assert ctx.storage_manager.delete_l2_adapter.call_count == 3
     assert ctx.storage_manager.add_l2_adapter.call_count == 2
     assert controller.report_status()["p2p_peers"] == ["peerA"]
-
-
-def test_close_keeps_the_transfer_channel_under_an_unremoved_adapter():
-    """An adapter that refuses removal may still be transferring; closing the
-    channel would release its transfers under it."""
-    controller, ctx = _make_controller()
-    controller._p2p_config = P2PConfig(advertise_url="me:1")
-    ctx.storage_manager.add_l2_adapter.return_value = 7
-    ctx.storage_manager.delete_l2_adapter.side_effect = RuntimeError("busy")
-    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
-
-    with patch.object(p2p_controller, "delete_transfer_channel_context") as delete:
-        controller.close()
-    delete.assert_not_called()
 
 
 def test_reconcile_readds_on_url_change():
