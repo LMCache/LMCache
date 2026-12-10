@@ -20,7 +20,7 @@ Or with Docker:
 
 .. code-block:: bash
 
-    docker run -p 6379:6379 --ulimit memlock=-1 \
+    docker run -p 127.0.0.1:6379:6379 --ulimit memlock=-1 \
         docker.dragonflydb.io/dragonflydb/dragonfly \
         --cache_mode=true --maxmemory=8gb
 
