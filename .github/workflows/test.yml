@@ -118,6 +118,8 @@ jobs:
               - '!operator/**'
             rust_core:
               - 'rust/core/**'
+              - 'lmcache/v1/common/identity.py'
+              - 'tests/v1/distributed/rust_core_contract/**'
               - '.github/workflows/test.yml'
             raw_block:
               - 'rust/raw_block/**'
