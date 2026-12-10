@@ -41,7 +41,12 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    FS_SIDECAR_SUFFIX,
+    encode_fs_filename,
+    encode_key_sidecar,
+    is_digest_fs_name,
+)
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -517,6 +522,9 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / encode_fs_filename(key)
 
+    def _key_to_sidecar_path(self, key: ObjectKey) -> Path:
+        return self._key_to_path(key).with_suffix(FS_SIDECAR_SUFFIX)
+
     async def _key_exists_on_disk(
         self,
         key: ObjectKey,
@@ -666,6 +674,12 @@ class FSL2Adapter(L2AdapterInterface):
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
             if os.path.exists(file_path):
                 continue
+            sidecar_path = file_path.with_suffix(FS_SIDECAR_SUFFIX)
+            if self._relative_tmp_dir is not None:
+                sidecar_tmp = tmp_path.with_suffix(FS_SIDECAR_SUFFIX)
+            else:
+                sidecar_tmp = sidecar_path.with_suffix(sidecar_path.suffix + ".tmp")
+            digest_name = is_digest_fs_name(file_path.name)
             try:
                 buf = obj.byte_array
                 size = len(buf)
@@ -681,16 +695,23 @@ class FSL2Adapter(L2AdapterInterface):
                         _write_full(fd, buf)
                     finally:
                         os.close(fd)
+                if digest_name:
+                    sidecar_tmp.write_text(encode_key_sidecar(key), encoding="utf-8")
                 os.replace(tmp_path, file_path)
+                if digest_name:
+                    # Key last: a crash before this leaves the data file without
+                    # a sidecar, which readers treat as a pre-sidecar object.
+                    os.replace(sidecar_tmp, sidecar_path)
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    # Best-effort cleanup: the temp path may not exist, or a
-                    # pre-existing directory may occupy it. Never let cleanup
-                    # abort the rest of the batch.
-                    pass
+                for leftover in (tmp_path, sidecar_tmp):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        # Best-effort cleanup: the temp path may not exist, or a
+                        # pre-existing directory may occupy it. Never let cleanup
+                        # abort the rest of the batch.
+                        pass
                 failed = True
                 continue
             stored.append(key)
@@ -886,6 +907,20 @@ class FSL2Adapter(L2AdapterInterface):
                         file_path,
                     )
                     return None
+                if is_digest_fs_name(file_path.name):
+                    try:
+                        await aiofiles.os.unlink(
+                            file_path.with_suffix(FS_SIDECAR_SUFFIX)
+                        )
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        # The data file is gone; a leftover sidecar is an orphan
+                        # for the scan, not a failed delete.
+                        logger.exception(
+                            "FSL2Adapter failed to delete sidecar of %s",
+                            file_path,
+                        )
             return key, size
 
         results = await asyncio.gather(*(_delete_one(k) for k in keys))
