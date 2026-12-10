@@ -1118,8 +1118,13 @@ class LookupModule(DiscoverableModule):
             )
         # A connector that does not load unfull chunks sends an aligned end
         # and no grid, so it has no candidate. A key carrying chunk hashes
-        # has no tokens to hash an unfull chunk from.
-        if not candidate_boundaries or key.chunk_hashes:
+        # has no tokens to hash an unfull chunk from. A server without an
+        # unfull-chunk L1 holds no unfull chunks.
+        if (
+            not candidate_boundaries
+            or key.chunk_hashes
+            or not self._ctx.stores_unfull_chunks
+        ):
             return 0, 0, {}
         group_layout_descs = (
             self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
