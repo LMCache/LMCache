@@ -290,12 +290,17 @@ def test_deferred_future_completes_on_its_worker():
 
 @pytest.mark.parametrize("wait", [True, False])
 def test_shutdown_fails_a_pending_deferred_and_the_tasks_behind_it(wait):
+    """A waiting task cancelled meanwhile does not stop the others failing."""
     pool = AffinityThreadPool(max_workers=1)
     pending: Deferred[int] = Deferred()
+    other_pending: Deferred[int] = Deferred()
     first = pool.submit(lambda: pending, affinity_key=0)
-    behind = pool.submit(lambda: 2, affinity_key=0)
+    cancelled = pool.submit(lambda: 2, affinity_key=0)
+    behind = pool.submit(lambda: 3, affinity_key=0)
+    other = pool.submit(lambda: other_pending, affinity_key=1)
+    assert cancelled.cancel()
     pool.shutdown(wait=wait)
-    for future in (first, behind):
+    for future in (first, behind, other):
         with pytest.raises(RuntimeError, match="shut down"):
             future.result(timeout=5)
 
@@ -321,13 +326,20 @@ def test_a_waiting_task_that_defers_holds_the_key_again():
     pool.shutdown()
 
 
-def test_a_failed_deferred_fails_the_future():
+class _Stop(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("error", [ValueError("late failure"), _Stop("late failure")])
+def test_a_failed_deferred_fails_the_future(error):
+    """As a task that raised it would; the worker keeps serving."""
     pool = AffinityThreadPool(max_workers=1)
     deferred: Deferred[int] = Deferred()
     future = pool.submit(lambda: deferred, affinity_key=0)
-    deferred.set_exception(ValueError("late failure"))
-    with pytest.raises(ValueError, match="late failure"):
+    deferred.set_exception(error)
+    with pytest.raises(type(error), match="late failure"):
         future.result(timeout=5)
+    assert pool.submit(lambda: 2, affinity_key=0).result(timeout=5) == 2
     pool.shutdown()
 
 

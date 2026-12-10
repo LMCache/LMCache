@@ -39,7 +39,7 @@ def _complete_from(target: "Future[T]", source: MessagingFuture[T]) -> None:
     """Give target the result or exception source was answered with."""
     try:
         target.set_result(source.result())
-    except Exception as exc:
+    except BaseException as exc:
         target.set_exception(exc)
 
 
@@ -163,7 +163,9 @@ class AffinityThreadPool:
         for key in held.values():
             key.future.set_exception(error)
             for task in key.waiting:
-                task.future.set_exception(error)
+                # A waiting task is still pending, so it may be cancelled.
+                if task.future.set_running_or_notify_cancel():
+                    task.future.set_exception(error)
 
     # ------------------------------------------------------------------
     # Routing

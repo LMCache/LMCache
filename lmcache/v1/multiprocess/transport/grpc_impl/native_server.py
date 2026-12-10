@@ -420,12 +420,13 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
                 result.close()
                 raise TypeError(f"{registered.operation} returned a stream")
             response = registered.response_encoder(result).SerializeToString()
-        except Exception as exc:
+        except BaseException as exc:
+            # A Deferred may hold any exception; the call must still end.
             self._fail(method, call_id, exc)
             return
         front.respond(call_id, response)
 
-    def _fail(self, method: _NativeMethod, call_id: int, exc: Exception) -> None:
+    def _fail(self, method: _NativeMethod, call_id: int, exc: BaseException) -> None:
         """Fail a call with the status code for exc (see _run)."""
         registered = method.registered
         if isinstance(exc, NotImplementedError):
@@ -438,7 +439,7 @@ class GrpcNativeMultiprocessServer(GrpcMultiprocessServerBase):
             self._fail_application(registered, call_id, exc)
 
     def _fail_application(
-        self, registered: GrpcRequestHandler, call_id: int, exc: Exception
+        self, registered: GrpcRequestHandler, call_id: int, exc: BaseException
     ) -> None:
         logger.exception("Error in handler %s", registered.operation, exc_info=exc)
         self._front.fail(call_id, _UNKNOWN, f"Exception calling application: {exc}")

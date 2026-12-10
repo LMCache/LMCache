@@ -13,6 +13,7 @@ import pytest
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.request_handler import (
@@ -26,6 +27,7 @@ from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
+from lmcache.v1.transport.futures import MessagingStream
 
 _NATIVE = pytest.param(
     "native",
@@ -122,6 +124,20 @@ def test_a_handler_without_client_affinity_may_not_return_a_deferred() -> None:
 
     with pytest.raises(TypeError, match="client affinity"):
         iter_request_handlers(_Serialized())
+
+
+def test_a_streaming_handler_may_not_return_a_deferred() -> None:
+    """Only unary replies may come later."""
+
+    class _Streaming:
+        @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
+        def subscribe_kv_events(
+            self, instance_id: int, model_name: str, world_size: int, worker_id: int
+        ) -> Deferred[MessagingStream[KVEventBatch]]:
+            return Deferred()
+
+    with pytest.raises(TypeError, match="stream"):
+        iter_request_handlers(_Streaming())
 
 
 def test_closing_the_server_fails_a_pending_call(served) -> None:
