@@ -3,6 +3,7 @@
 """Run shared identity contracts and Rust-specific binding tests."""
 
 # Standard
+from types import MappingProxyType
 import pickle  # noqa: TID251
 
 # Third Party
@@ -43,6 +44,52 @@ def test_identity_fields_are_preserved(identity_class: type[ObjectKeyIdentity]) 
     assert identity.object_group_id == 2
     assert identity.cache_salt == "salt"
     assert identity.tags == {"tenant": "a"}
+
+
+@pytest.mark.parametrize(
+    ("model_name", "group_id", "salt", "message"),
+    [
+        ("bad@model", 0, "", "model_name must not contain"),
+        ("model", -1, "", "object_group_id must be"),
+        ("model", 0, "bad/salt", "cache_salt must not contain"),
+        ("model", 0, "bad@salt", "cache_salt must not contain"),
+        ("model", 0, "bad\\salt", "cache_salt must not contain"),
+        ("model", 0, "bad\x00salt", "cache_salt must not contain"),
+        ("model", 0, "é" * 129, "cache_salt exceeds max length"),
+    ],
+)
+def test_identity_rejects_invalid_fields(
+    identity_class: type[ObjectKeyIdentity],
+    model_name: str,
+    group_id: int,
+    salt: str,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        identity_class(b"chunk", 0, model_name, group_id, salt)
+
+
+def test_identity_accepts_read_only_tags_and_unicode_salt(
+    identity_class: type[ObjectKeyIdentity],
+) -> None:
+    tags = {"tenant": "a"}
+    salt = "é" * 127 + "\ud800"
+    identity = identity_class(b"chunk", 0, "model", 0, salt, MappingProxyType(tags))
+    tags["tenant"] = "b"
+    assert identity.cache_salt == salt
+    assert identity.tags == {"tenant": "a"}
+
+
+def test_identity_tags_are_immutable_and_hashable(
+    identity_class: type[ObjectKeyIdentity],
+) -> None:
+    identity = identity_class(b"chunk", 0, "model", tags={"tenant": "a"})
+    tags = identity.tags
+    original_hash = hash(tags)
+    with pytest.raises(TypeError):
+        tags["tenant"] = "b"  # type: ignore[index]
+    assert identity.tags == {"tenant": "a"}
+    assert hash(identity.tags) == original_hash
 
 
 def test_native_pickle_round_trip() -> None:
