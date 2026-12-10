@@ -199,13 +199,7 @@ set -e
 grep -oE 'torch==[0-9][0-9.]*' /project/pyproject.toml | head -1 > /project/cibw-constraints.txt
 cat /project/cibw-constraints.txt
 if [ "${LMCACHE_BUILD_RUST_CORE:-0}" = 1 ]; then
-  if command -v rustup >/dev/null 2>&1; then
-    rustup toolchain install 1.83.0 --profile minimal
-    rustup default 1.83.0
-  else
-    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/lmcache-rustup.sh &&
-      sh /tmp/lmcache-rustup.sh -y --profile minimal --default-toolchain 1.83.0 --no-modify-path
-  fi
+  # The builder toolchain is also used to install wheel test dependencies.
   cargo --version
 fi
 """
@@ -221,7 +215,7 @@ fi
 # 11.0: Thor (SM110)
 # 12.0: RTX 50-series, RTX Pro; DGX Spark / GB10 (sm_121) via the SM120 family
 # CUDA 13 dropped support for compute capability 7.0 (Volta).
-environment = {PATH = "$HOME/.cargo/bin:$PATH", TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt"}
+environment = {TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt"}
 
 # Use the PyTorch manylinux image version '2_28' that contains CUDA 13.0
 manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.0"
