@@ -669,11 +669,15 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption():
         connector._add_unfull_chunk_stores(scheduler_output, tracker, MagicMock())
 
     assert not tracker.store_scheduled
+    history = MagicMock()
+    connector._recurrent_history = history
     assert connector.request_finished(request, []) == (True, None)
+    history.finish_request.assert_called_once_with(request.request_id, False)
     connector.update_connector_output(
         SimpleNamespace(
             kv_cache_events=None,
             kv_connector_worker_meta=None,
+            finished_recving=set(),
             finished_sending={"req-0"},
         )
     )
@@ -801,6 +805,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     connector.request_trackers = {}
     connector.scheduler_adapter = scheduler_adapter
     connector._reserve_last_token_for_lookup = True
+    connector._recurrent_history = None
     connector._save_unfull_chunk = True
     connector._hit_alignment_tokens = 16
     connector._unfull_chunk_grid = GRID
