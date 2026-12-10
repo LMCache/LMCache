@@ -239,7 +239,9 @@ def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -
         else "register_kv_cache"
     )
     client = Mock()
-    client.get_experimental.return_value.result.return_value = ["ping_registered"]
+    client.get_experimental.return_value.result.side_effect = TimeoutError(
+        "capability discovery timed out"
+    )
     client.ping.return_value.result.return_value = True
     registered = threading.Event()
     registered.set()
@@ -295,6 +297,7 @@ def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -
             client.ping_registered.assert_any_call(
                 connector.instance_id, registration_type
             )
+            client.get_experimental.assert_not_called()
 
 
 @pytest.mark.parametrize("supports_registration_probe", [False, True])
@@ -304,7 +307,8 @@ def test_heartbeat_falls_back_only_on_legacy_server(
     """An ordinary ping cannot mask a failed probe on a capable server."""
     client = Mock()
     client.ping_registered.return_value.result.side_effect = MPRequestError(
-        "INTERNAL", "registration probe failed"
+        "INTERNAL" if supports_registration_probe else "UNIMPLEMENTED",
+        "registration probe failed",
     )
     client.get_experimental.return_value.result.return_value = (
         ["ping_registered"] if supports_registration_probe else []
@@ -313,12 +317,14 @@ def test_heartbeat_falls_back_only_on_legacy_server(
     with _store_connector(client=client) as (connector, _, heartbeat):
         assert heartbeat.register_probe_callback.call_count == 1
         probe = heartbeat.register_probe_callback.call_args.args[0]
+        expected = None if supports_registration_probe else True
+        assert probe() is expected
+        client.ping_registered.assert_called_once_with(
+            connector.instance_id, "register_kv_cache"
+        )
         if supports_registration_probe:
-            assert probe() is None
             client.ping.assert_not_called()
         else:
-            assert probe() is True
-            client.ping_registered.assert_not_called()
             client.ping.assert_called_once_with(connector.instance_id)
 
 

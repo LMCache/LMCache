@@ -50,11 +50,14 @@ def probe_worker_registration(
     instance_id: int,
     registration_type: str,
 ) -> bool | None:
-    """Check whether a reachable MP server still knows the worker.
+    """Probe the worker's registration before checking for legacy support.
+
+    If the registration probe fails, fall back to an ordinary ping only when
+    capability discovery confirms the server does not support the probe.
 
     Args:
-        req_client: Client used for capability discovery and the selected probe.
-        timeout: Total time allowed for both requests.
+        req_client: Client used for the probe and any compatibility requests.
+        timeout: Total time allowed for the probe and fallback requests.
         instance_id: Worker registration to check and refresh.
         registration_type: The registration RPC used by the transfer context.
 
@@ -64,7 +67,17 @@ def probe_worker_registration(
     """
     deadline = time.monotonic() + timeout
     try:
-        # Some older ZMQ servers never answer an unknown RPC.
+        probe = req_client.ping_registered(instance_id, registration_type)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return probe.result(timeout=remaining)
+    except REQUEST_FAILURES:
+        logger.debug("Worker registration probe failed", exc_info=True)
+
+    if time.monotonic() >= deadline:
+        return None
+    try:
         capabilities = req_client.get_experimental()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -73,18 +86,12 @@ def probe_worker_registration(
     except REQUEST_FAILURES:
         logger.debug("Worker heartbeat capability check failed", exc_info=True)
         return None
+    if "ping_registered" in features:
+        return None
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return None
-    if "ping_registered" not in features:
-        return True if send_ping(req_client, remaining, instance_id) else None
-    try:
-        probe = req_client.ping_registered(instance_id, registration_type)
-        remaining = deadline - time.monotonic()
-        return probe.result(timeout=remaining) if remaining > 0 else None
-    except REQUEST_FAILURES:
-        logger.debug("Worker registration probe failed", exc_info=True)
-        return None
+    if remaining > 0 and send_ping(req_client, remaining, instance_id):
+        return True
+    return None
 
 
 class HeartbeatThread(PeriodicThread):

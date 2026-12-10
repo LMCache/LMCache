@@ -167,11 +167,12 @@ sequenceDiagram
     M->>S: Register selected transfer context
     S-->>M: Establish handle or worker-driven context
     M->>M: Confirm registration across TP/PP ranks and start heartbeat
-    M->>S: GET_EXPERIMENTAL
-    alt Server advertises ping_registered
-        M->>S: PING_REGISTERED with instance ID and registration type
-    else Server lacks the registration probe
-        M->>S: PING with instance ID
+    M->>S: PING_REGISTERED with instance ID and registration type
+    alt Registration probe fails and time remains
+        M->>S: GET_EXPERIMENTAL
+        opt Server does not advertise ping_registered
+            M->>S: PING with instance ID
+        end
     end
 ```
 
@@ -184,11 +185,11 @@ without starting heartbeats. The process groups' timeouts bound the wait for
 a missing rank. The MP server's registration grace period covers workers
 waiting for their first heartbeat.
 
-SGLang uses the shared MP `HeartbeatThread` and checks server capabilities
-before each probe. Servers that advertise `ping_registered` are checked for
-the active KV registration. Older servers receive ordinary `PING`. Both
-requests share the heartbeat deadline. The capability check avoids sending
-an unknown RPC that some older ZeroMQ servers silently drop.
+SGLang uses the same registration probe as vLLM with the shared MP
+`HeartbeatThread`. It checks the active KV registration first. If that request
+fails and time remains, the worker checks server capabilities. It falls back
+to ordinary `PING` when a reachable gRPC server reports no `ping_registered`
+support. All requests share one heartbeat deadline.
 
 A failed probe clears the connector's local health state. Existing operation
 consensus propagates the resulting miss or failed transfer across TP/PP ranks,
