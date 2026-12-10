@@ -706,9 +706,11 @@ def record_attached(
 
     Records for *duration* seconds (non-positive = until Ctrl-C); the
     interrupt is absorbed so the partial capture is still rendered. Raises
-    ProfileError if the target is gone, the toolchain is unavailable,
-    recording produces no usable output, or rendering fails.
+    ProfileError if *pid* is non-positive, the target is gone, the toolchain
+    is unavailable, recording produces no usable output, or rendering fails.
     """
+    if pid <= 0:
+        raise ProfileError(f"pid must be a positive integer, got {pid}")
     try:
         os.kill(pid, 0)
     except ProcessLookupError as e:

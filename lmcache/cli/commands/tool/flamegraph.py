@@ -18,7 +18,7 @@ import argparse
 import sys
 
 # First Party
-from lmcache.cli.commands.base import BaseCommand
+from lmcache.cli.commands.base import BaseCommand, positive_int
 
 # Seconds to record when ``--duration`` is not given.
 _DEFAULT_DURATION_SEC = 30.0
@@ -41,7 +41,7 @@ class FlamegraphCommand(BaseCommand):
         """
         parser.add_argument(
             "--pid",
-            type=int,
+            type=positive_int,
             required=True,
             metavar="PID",
             help="Process to profile, e.g. the pid of 'lmcache server'.",
