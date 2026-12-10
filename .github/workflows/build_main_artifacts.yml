@@ -80,7 +80,7 @@ jobs:
                 LMCACHE_BUILD_RUST_CORE: "1"
                 CIBW_TEST_COMMAND: >-
                     python {project}/.github/scripts/assert_native_ops.py &&
-                    python {project}/.github/scripts/assert_native_ops.py lmcache.v1.distributed._rust_core
+                    python -I -c "from lmcache.v1.distributed._rust_core import ObjectKeyIdentity"
               run: |
                 python -m cibuildwheel --output-dir dist
 
