@@ -145,7 +145,7 @@ if __name__ == "__main__":
             )
         rust_options["rust_extensions"] = [
             RustExtension(
-                "lmcache.v1.common._rust_core",
+                "lmcache.v1.distributed._rust_core",
                 path="rust/core/Cargo.toml",
                 binding=Binding.PyO3,
                 cargo_manifest_args=["--locked"],

@@ -16,7 +16,7 @@ from lmcache.v1.common.identity import ObjectKeyIdentity
 def identity_class(request: pytest.FixtureRequest) -> type[ObjectKeyIdentity]:
     if request.param == "python":
         return ObjectKeyIdentity
-    return pytest.importorskip("lmcache.v1.common._rust_core").ObjectKeyIdentity
+    return pytest.importorskip("lmcache.v1.distributed._rust_core").ObjectKeyIdentity
 
 
 def test_identity_equality_and_hash(identity_class: type[ObjectKeyIdentity]) -> None:
@@ -46,7 +46,7 @@ def test_identity_fields_are_preserved(identity_class: type[ObjectKeyIdentity]) 
 
 
 def test_native_pickle_round_trip() -> None:
-    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    native = pytest.importorskip("lmcache.v1.distributed._rust_core")
     identity = native.ObjectKeyIdentity(
         b"chunk", 2**80, "model\ud800", 2, "salt", {"tenant": "a"}
     )
@@ -56,7 +56,7 @@ def test_native_pickle_round_trip() -> None:
 
 
 def test_rejects_truthy_empty_tag_name() -> None:
-    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    native = pytest.importorskip("lmcache.v1.distributed._rust_core")
 
     class TruthyString(str):
         def __bool__(self) -> bool:
@@ -67,7 +67,7 @@ def test_rejects_truthy_empty_tag_name() -> None:
 
 
 def test_rejects_duplicate_encoded_tag_names() -> None:
-    native = pytest.importorskip("lmcache.v1.common._rust_core")
+    native = pytest.importorskip("lmcache.v1.distributed._rust_core")
 
     class IdentityString(str):
         __hash__ = object.__hash__

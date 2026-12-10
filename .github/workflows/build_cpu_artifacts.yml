@@ -7,6 +7,7 @@ name: Build CPU Artifacts
 # 3.12. It is built against the torch version pinned in pyproject.toml.
 
 on:
+    workflow_dispatch:
     workflow_call:
         inputs:
             macos_only:
@@ -24,11 +25,14 @@ on:
             - 'MANIFEST.in'
             - 'csrc/**'
             - 'rust/core/**'
-            - 'tests/v1/common/test_rust_object_key_identity.py'
+            - 'tests/v1/distributed/rust_core_contract/**'
             - 'requirements/common.txt'
             - 'requirements/build.txt'
             - 'lmcache/__init__.py'
             - 'lmcache/v1/common/identity.py'
+            - 'lmcache/v1/common/custom_types.py'
+            - 'lmcache/v1/distributed/**'
+            - 'lmcache/v1/distributed/**'
             - '.github/workflows/build_cpu_artifacts.yml'
             - '.github/actions/build-artifacts/action.yml'
 
@@ -124,9 +128,9 @@ jobs:
               run: |
                 set -e
                 pip install pytest "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
-                python -I -c "from lmcache.v1.common._rust_core import ObjectKeyIdentity"
+                python -I -c "from lmcache.v1.distributed._rust_core import ObjectKeyIdentity"
                 python -I -m pytest --import-mode=importlib -q \
-                  "${GITHUB_WORKSPACE}/tests/v1/common/test_rust_object_key_identity.py"
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract"
                 python -c "
                 import lmcache
                 assert lmcache.torch_device_type == 'cpu', lmcache.torch_device_type
@@ -150,7 +154,7 @@ jobs:
                 env -u LMCACHE_BUILD_RUST_CORE NO_GPU_EXT=1 python -m build \
                   --wheel --no-isolation --skip-dependency-check --outdir "$fallback_dir"
                 contents="$(unzip -Z1 "$fallback_dir"/lmcache-*.whl)"
-                if grep -qE '^lmcache/v1/common/_rust_core\.' <<< "$contents"; then
+                if grep -qE '^lmcache/v1/distributed/_rust_core\.' <<< "$contents"; then
                   echo "::error::default CPU wheel includes the optional Rust core"
                   exit 1
                 fi
@@ -276,10 +280,10 @@ jobs:
                 assert hasattr(native, 'TransferDirection')
                 import lmcache.lmcache_redis
                 import lmcache.lmcache_fs
-                from lmcache.v1.common._rust_core import ObjectKeyIdentity
+                from lmcache.v1.distributed._rust_core import ObjectKeyIdentity
                 "
                 venv-macos-cpu/bin/python -I -m pytest --import-mode=importlib -q \
-                  "${GITHUB_WORKSPACE}/tests/v1/common/test_rust_object_key_identity.py"
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract"
                 venv-macos-cpu/bin/lmcache server --help
 
             - name: Upload Apple Silicon CPU release artifact to GHA

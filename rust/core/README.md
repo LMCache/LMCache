@@ -1,6 +1,6 @@
 # LMCache Rust core
 
-The extension exports `lmcache.v1.common._rust_core.ObjectKeyIdentity` with the
+The extension exports `lmcache.v1.distributed._rust_core.ObjectKeyIdentity` with the
 six identity fields used by LMCache. The existing Python dataclass and server
 keep their current implementation.
 
@@ -24,7 +24,7 @@ the LMCache Python test dependencies installed:
         Linux) library=liblmcache_rust_core.so ;;
     esac
     suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
-    cp -f "rust/core/target/debug/$library" "lmcache/v1/common/_rust_core$suffix"
+    cp -f "rust/core/target/debug/$library" "lmcache/v1/distributed/_rust_core$suffix"
     python -m pytest tests/v1/common/test_rust_object_key_identity.py
 )
 ```
