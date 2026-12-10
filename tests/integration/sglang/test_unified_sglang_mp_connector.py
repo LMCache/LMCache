@@ -51,13 +51,15 @@ def _store_connector(
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
-    if kv_groups is None:
-        kv_groups = [
+    adapter.resolve_registered_groups.return_value = (
+        kv_groups
+        if kv_groups is not None
+        else [
             SGLangKVComponentGroup(
                 "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
             )
         ]
-    adapter.resolve_registered_groups.return_value = kv_groups
+    )
     adapter.is_mla_enabled.return_value = False
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
@@ -1659,29 +1661,17 @@ class TestSGLangRecovery:
         )
 
 
-@pytest.mark.parametrize("layer_count,indexer", [(27, False), (72, False), (2, True)])
-def test_kv_dtype_is_part_of_lookup_and_store_object_keys(
-    layer_count: int, indexer: bool
+@pytest.mark.parametrize("tensor_count", [27, 72])
+def test_uniform_kv_dtype_matches_vllm_in_lookup_and_store_keys(
+    tensor_count: int,
 ) -> None:
-    """Uniform and mixed tags must reach the same lookup and store keys."""
-    tensors = tuple(
-        torch.empty(32, 2, 3, dtype=torch.bfloat16) for _ in range(layer_count)
-    )
-    dtypes: tuple[tuple[str, tuple[torch.dtype, ...]], ...] = ()
-    expected = "bf16"
-    if indexer:
-        tensors += (torch.empty(32, 1, 3, dtype=torch.float8_e4m3fn),)
-        dtypes = (
-            ("attention", (torch.bfloat16,) * layer_count),
-            ("indexer", (torch.float8_e4m3fn,)),
-        )
-        expected = "bf16|indexer:f8e4m3"
+    """Repeated BF16 tensors must use the same object identity tag as vLLM."""
     group = SGLangKVComponentGroup(
         "full",
-        tensors,
-        cache_dtypes=dtypes,
+        tuple(torch.empty(32, 2, 3, dtype=torch.bfloat16) for _ in range(tensor_count)),
         tokens_per_block=4,
         slots_per_block=4,
+        vllm_dtype_tag="bf16",
     )
     client = Mock()
     with _store_connector(client=client, kv_groups=[group]) as (connector, transfer, _):
@@ -1696,12 +1686,12 @@ def test_kv_dtype_is_part_of_lookup_and_store_object_keys(
         objects = ipc_key_to_object_keys(
             key, [bytes(32)], [0], DEFAULT_SHARD_REPLICATION_DESC
         )
-        assert dict(objects[0][0].identity.tags) == {"kv_dtype": expected}
+        assert dict(objects[0][0].identity.tags) == {"kv_dtype": "bf16"}
 
 
-def _group(*dtypes: torch.dtype, name: str = "full") -> SGLangKVComponentGroup:
+def _group(*dtypes: torch.dtype) -> SGLangKVComponentGroup:
     return SGLangKVComponentGroup(
-        name=name, kv_tensors=tuple(torch.empty(0, dtype=dtype) for dtype in dtypes)
+        "full", tuple(torch.empty(0, dtype=dtype) for dtype in dtypes)
     )
 
 
@@ -1712,17 +1702,12 @@ def test_group_dtype_tag_lists_every_group() -> None:
         _groups_kv_dtype_tag,
     )
 
-    full = _group(torch.float16)
-    swa = _group(torch.bfloat16, name="swa")
+    engine_a = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.bfloat16)])
+    engine_b = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.float32)])
 
-    assert _groups_kv_dtype_tag([full, swa]) == "f16|swa:bf16"
-    assert _groups_kv_dtype_tag([swa, full]) == "f16|swa:bf16"
-    assert (
-        _groups_kv_dtype_tag(
-            [_group(torch.bfloat16), _group(torch.float16, name="swa")]
-        )
-        == "bf16|swa:f16"
-    )
+    assert engine_a == "f16;bf16"
+    assert engine_b == "f16;f32"
+    assert engine_a != engine_b
 
 
 def test_group_dtype_tag_keeps_tensor_order() -> None:
@@ -1747,9 +1732,9 @@ def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> No
         _groups_kv_dtype_tag,
     )
 
-    mixed_prefix = [torch.float16, *([torch.bfloat16] * 70)]
-    last_bf16 = [_group(*mixed_prefix, torch.bfloat16)]
-    last_f16 = [_group(*mixed_prefix, torch.float16)]
+    prefix = [torch.float16, *([torch.bfloat16] * 70)]
+    last_bf16 = [_group(*prefix, torch.bfloat16)]
+    last_f16 = [_group(*prefix, torch.float16)]
 
     signature = _groups_kv_dtype_tag(last_bf16)
     changed = _groups_kv_dtype_tag(last_f16)

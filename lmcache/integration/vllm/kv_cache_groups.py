@@ -197,15 +197,7 @@ def group_sliding_window(group: Any, spec: Any) -> int | None:
     return None
 
 
-def is_mamba_spec(spec: Any) -> bool:
-    """Return whether a vLLM leaf spec describes recurrent state.
-
-    Args:
-        spec: The leaf cache spec for a layer.
-
-    Returns:
-        Whether the spec is a MambaSpec or a subclass.
-    """
+def _is_mamba_spec(spec: Any) -> bool:
     return any(cls.__name__ == "MambaSpec" for cls in type(spec).__mro__)
 
 
@@ -259,7 +251,7 @@ def vllm_mamba_cache_mode(vllm_config: Any, kv_cache_config: Any) -> str:
     if hasattr(cache_config, "mamba_cache_mode"):
         return cache_config.mamba_cache_mode
     if kv_cache_config is None or not any(
-        is_mamba_spec(spec)
+        _is_mamba_spec(spec)
         for group in kv_cache_config.kv_cache_groups
         for spec in group_specs(group)
     ):
@@ -274,7 +266,7 @@ def _is_cachable_mamba(group: Any, spec: Any) -> bool:
     boundary. Either way a restore consumes only the last matched block's
     page, so both behave like a cross-chunk sliding window of one block.
     """
-    return is_mamba_spec(spec) and group_mamba_cache_mode(group, spec) in (
+    return _is_mamba_spec(spec) and group_mamba_cache_mode(group, spec) in (
         "align",
         "all",
     )
@@ -302,7 +294,7 @@ def is_align_mode_mamba_group(group: Any) -> bool:
     if _manager_config(group) is None:
         return is_align_mode_mamba_spec(group.kv_cache_spec)
     return any(
-        is_mamba_spec(spec) and group_mamba_cache_mode(group, spec) == "align"
+        _is_mamba_spec(spec) and group_mamba_cache_mode(group, spec) == "align"
         for spec in group_specs(group)
     )
 
@@ -325,7 +317,7 @@ def is_windowed_group(group: Any) -> bool:
     return any(
         _is_sliding_window_spec(spec)
         or _is_chunked_local_attention_spec(spec)
-        or is_mamba_spec(spec)
+        or _is_mamba_spec(spec)
         for spec in group_specs(group)
     )
 

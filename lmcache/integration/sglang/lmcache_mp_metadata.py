@@ -40,8 +40,7 @@ class SGLangKVComponentGroup:
     slots_per_block: int = 0
     tensor_rows_per_block: tuple[int, ...] = ()
     recurrent_state: bool = False
-    # The identity roles need not match the physical allocation group.
-    cache_dtypes: tuple[tuple[str, tuple[torch.dtype, ...]], ...] = ()
+    vllm_dtype_tag: str | None = None
 
 
 @dataclass

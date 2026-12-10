@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
-from collections import defaultdict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 import math
-import re
 import sys
 import time
 
@@ -66,15 +64,11 @@ from lmcache.integration.vllm.kv_cache_group_edits import (
 )
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
-    group_layer_specs,
     group_prefix_replay_tokens,
-    group_sliding_window,
     group_specs,
     is_align_mode_mamba_group,
-    is_mamba_spec,
     is_per_request_state_group,
     is_scratch_group,
-    is_scratch_spec,
     is_windowed_group,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
@@ -102,7 +96,6 @@ from lmcache.v1.common.banner import print_banner_once
 from lmcache.v1.common.custom_types import RequestSnapshotEntry
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
-    kv_dtype_tag,
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
@@ -166,89 +159,7 @@ _REVISION_TAG_KEY = "lmcache.tag.revision"
 _KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
 
 
-def _resolved_kv_cache_dtypes(
-    kv_cache_config: "KVCacheConfig",
-) -> dict[str, list[torch.dtype | str]]:
-    """Collect prefix-cache dtypes by semantic role in model-layer order."""
-    layers = [
-        (name, group, spec)
-        for group in kv_cache_config.kv_cache_groups
-        if getattr(group, "enable_kv_transfer", True)
-        and getattr(group, "prefix_cacheable", True)
-        for name, spec in group_layer_specs(group).items()
-        if not is_scratch_spec(spec)
-    ]
-    # The allocator can reorder groups. Natural layer order keeps layer 2
-    # before layer 10, including when FP8 skip layers have their own group.
-    layers.sort(
-        key=lambda entry: [
-            int(part) if i % 2 else part
-            for i, part in enumerate(re.split(r"(\d+)", entry[0]))
-        ]
-    )
-
-    roles: dict[str, list[torch.dtype | str]] = defaultdict(list)
-    for name, group, spec in layers:
-        if is_mamba_spec(spec):
-            # vLLM rebuilds PLE n-gram history from token IDs. Its cache
-            # spec contains the short convolution only.
-            state_roles = (
-                ("ple.conv",) if "ple" in name.split(".") else ("mamba", "ssm")
-            )
-            for index, (shape, dtype) in enumerate(
-                zip(spec.shapes, spec.dtypes, strict=True)
-            ):
-                if all(shape):
-                    role = (
-                        state_roles[index]
-                        if index < len(state_roles)
-                        else f"mamba.extra{index}"
-                    )
-                    roles[role].append(dtype)
-            continue
-        dtype = getattr(spec, "dtype", None)
-        if dtype is None:
-            # Older engines may not expose the allocated dtype on every spec.
-            return {}
-        if getattr(spec, "cache_role", None) == "indexer" or "indexer" in name.split(
-            "."
-        ):
-            role = "indexer"
-        else:
-            role = (
-                "swa" if group_sliding_window(group, spec) is not None else "attention"
-            )
-
-        # Two packed formats can have the same physical torch dtype. Retain
-        # the spec's layout mode when it specifies something besides plain FP8.
-        quant_mode = getattr(getattr(spec, "kv_quant_mode", None), "name", None)
-        cache_format = getattr(spec, "cache_dtype_str", None)
-        if cache_format in ("fp8_ds_mla", "nvfp4_ds_mla", "mxfp4_mla"):
-            dtype = f"{kv_dtype_tag_code(dtype)}+{cache_format}"
-        elif quant_mode is not None and quant_mode not in ("NONE", "FP8_PER_TENSOR"):
-            mode = (
-                cache_format
-                if quant_mode == "CUSTOM" and cache_format
-                else quant_mode.lower()
-            )
-            dtype = f"{kv_dtype_tag_code(dtype)}+{kv_dtype_tag_code(mode)}"
-        roles[role].append(dtype)
-
-    return roles
-
-
-def _kv_dtype_tag(
-    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig | None" = None
-) -> str:
-    """Encode the resolved KV dtypes, or fall back to older engine configs."""
-    if kv_cache_config is not None:
-        resolved_tag = kv_dtype_tag(_resolved_kv_cache_dtypes(kv_cache_config))
-        if resolved_tag:
-            return resolved_tag
-    return _configured_kv_dtype_tag(vllm_config)
-
-
-def _configured_kv_dtype_tag(vllm_config: "VllmConfig") -> str:
+def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
     """Return the KV dtype signature this engine tags its objects with.
 
     ``cache_dtype`` wins when it is set; ``auto`` means the model dtype.
@@ -823,7 +734,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Identity tag sent with every request; empty when the engine pinned no
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
-        self._kv_dtype_tag = _kv_dtype_tag(vllm_config, kv_cache_config)
+        self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer

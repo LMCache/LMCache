@@ -11,10 +11,10 @@ by SGLang; the selected transfer context moves their KV data.
 from __future__ import annotations
 
 # Standard
-from collections import defaultdict
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -34,7 +34,7 @@ from lmcache.v1.client.heartbeat import HeartbeatThread
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
-    kv_dtype_tag,
+    kv_dtype_tag_code,
 )
 
 if TYPE_CHECKING:
@@ -69,17 +69,27 @@ class _ImmediateFuture:
         del value
 
 
+#: Identity tags are capped at 256 characters; a longer list is digested.
+_MAX_DTYPE_TAG_LEN = 256
+_DTYPE_TAG_DIGEST_PREFIX = "sha256:"
+
+
 def _groups_kv_dtype_tag(groups: Sequence[SGLangKVComponentGroup]) -> str:
-    """Describe the original pool dtypes before tensors are reshaped for IPC."""
-    dtypes: dict[str, list[torch.dtype]] = defaultdict(list)
-    for group in groups:
-        if group.cache_dtypes:
-            for role, group_dtypes in group.cache_dtypes:
-                dtypes[role].extend(group_dtypes)
-        else:
-            role = "attention" if group.name == "full" else group.name
-            dtypes[role].extend(tensor.dtype for tensor in group.kv_tensors)
-    return kv_dtype_tag(dtypes)
+    """Use vLLM's tag for ordinary KV and representable recurrent state."""
+    tags = [group.vllm_dtype_tag or "" for group in groups]
+    if all(tags):
+        return "|".join(tags)
+
+    group_codes: list[list[str]] = [
+        [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
+        for group in groups
+    ]
+    readable = ";".join(",".join(codes) for codes in group_codes)
+    if len(readable) <= _MAX_DTYPE_TAG_LEN:
+        return readable
+    payload = json.dumps(group_codes, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{_DTYPE_TAG_DIGEST_PREFIX}{digest}"
 
 
 class UnifiedLMCacheMPConnector:
