@@ -17,7 +17,7 @@ Top-level test areas:
 - Top-level files like `tests/test_*.py`: cross-cutting tests (utils, serde, telemetry, observability, and similar).
 
 - `tests/v1/inprocess_contract/`: contracts for APIs still shipped by LMCache and used by the external in-process engine. Run with `pytest -q tests/v1/inprocess_contract/`. Device-specific and shared layout tests also live with their implementations.
-- `tests/v1/platform/`: platform abstraction tests. Tests for one device vendor live in `tests/v1/platform/devices/<vendor>/`, next to the production code in `lmcache/v1/platform/devices/<vendor>/`; tests outside that directory don't depend on a specific vendor. `tests/v1/platform/devices/cuda/` also covers ROCm and MACA, which build the same `lmcache.cuda_ops` extension.
+- `tests/v1/platform/`: platform abstraction tests. Tests for `lmcache/v1/platform/base/` live in `tests/v1/platform/base/`. Tests for one device vendor live in `tests/v1/platform/devices/<vendor>/`, next to the production code in `lmcache/v1/platform/devices/<vendor>/`; tests outside that directory don't depend on a specific vendor. `tests/v1/platform/devices/cuda/` also covers ROCm and MACA, which build the same `lmcache.cuda_ops` extension.
 - `tests/v1/multiprocess/`: multiprocess runtime behavior, IPC primitives, engine-driven transfer, and process-interaction scenarios.
 - `tests/v1/transport/`: request transport code shared by clients and servers (futures, wire formats, RPC contracts, authentication). Client and server transport tests live in `tests/v1/client/transport/` and `tests/v1/multiprocess/transport/`; tests that cover both sides stay in `tests/v1/multiprocess/`.
 - `tests/v1/mp_coordinator/`: coordinator lifecycle, worker orchestration, and MP control-plane coordination checks.

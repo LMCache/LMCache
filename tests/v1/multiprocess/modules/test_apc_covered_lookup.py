@@ -81,7 +81,7 @@ def _make_key(n_chunks: int, start_chunks: int = 0) -> IPCCacheServerKey:
 def _ctx_with_hashes(n_chunks: int) -> MagicMock:
     ctx = MagicMock()
     ctx.default_chunk_size = CHUNK_SIZE
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = [
         bytes([i]) * 4 for i in range(n_chunks)
     ]
@@ -95,7 +95,9 @@ def test_resolve_sliding_window_floored_by_key_start():
     ctx = _ctx_with_hashes(1)  # hashes for [3, 4)
     ctx.layout_desc_registry.find_attn_desc.return_value.num_chunks_in_sw = [2]
     key = _make_key(4, start_chunks=3)
-    obj_keys = resolve_prefetched_obj_keys(ctx, key, hit_chunks=4, locked_gids=())
+    obj_keys = resolve_prefetched_obj_keys(
+        ctx, key, 4, (), ctx.layout_desc_registry.get_token_hasher.return_value
+    )
     assert len(obj_keys) == 1
 
 

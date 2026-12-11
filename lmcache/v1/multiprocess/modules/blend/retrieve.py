@@ -248,7 +248,9 @@ class RetrieveMixin:
                 slot_mapping_capacity=0,
                 is_neox=rope_state.is_neox_style,
             )
-            rot = rope_state.rot_for_group(group.engine_group_idx, buf0.dtype)
+            rot = rope_state.rot_for_group(
+                group.engine_group_idx, buf0.dtype, hidden_dim
+            )
             if rot is None or not rope_state.cos_sin_caches:
                 # Skipped group ([], quantized, or NoPE): staging + scatter
                 # only. cos_sin_cache == 0 disables native rope, so the dtype

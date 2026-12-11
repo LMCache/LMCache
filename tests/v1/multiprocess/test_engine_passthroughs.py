@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     ContextEntry,
     LMCacheDrivenTransferModule,
@@ -28,12 +29,13 @@ def test_storage_manager_returns_context_storage_manager() -> None:
 def test_cache_contexts_unwraps_entries_from_gpu_transfer_module() -> None:
     gpu0, gpu1 = MagicMock(name="gpu_ctx_0"), MagicMock(name="gpu_ctx_1")
     gpu_transfer = MagicMock(spec=LMCacheDrivenTransferModule)
+    token_hasher = TokenHasher(256)
     gpu_transfer.context_entries_snapshot.return_value = {
         0: ContextEntry(
-            cache_context=gpu0, model_name="m", world_size=1, chunk_size=256
+            cache_context=gpu0, model_name="m", world_size=1, token_hasher=token_hasher
         ),
         7: ContextEntry(
-            cache_context=gpu1, model_name="m", world_size=1, chunk_size=256
+            cache_context=gpu1, model_name="m", world_size=1, token_hasher=token_hasher
         ),
     }
 

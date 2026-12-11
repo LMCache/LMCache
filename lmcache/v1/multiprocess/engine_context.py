@@ -9,21 +9,24 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
-    L1_ONLY_ATTRIBUTE,
+    UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.distributed.config import StorageManagerConfig
+from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
+
+logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -470,12 +473,20 @@ class MPCacheServerContext:
         self._requires_global_chunk_size = requires_global_chunk_size
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
-        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
 
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
         self._storage_manager = StorageManager(storage_manager_config)
+        self._stores_unfull_chunks = any(
+            m.config.tag == UNFULL_CHUNK_L1_TAG
+            for m in self._storage_manager.l1_managers()
+        )
+        if not self._stores_unfull_chunks:
+            logger.info(
+                "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
+                "unfull chunks are not stored"
+            )
         self._default_token_hasher = TokenHasher(
             chunk_size=chunk_size, hash_algorithm=hash_algorithm
         )
@@ -496,9 +507,9 @@ class MPCacheServerContext:
     def stores_unfull_chunks(self) -> bool:
         """Whether a STORE also writes the key's unfull chunk (its tail).
 
-        False under the ``skip_l1`` store policy: there L1 is only a write
-        buffer that the L2 store empties, and tails never go to L2, so nothing
-        would free them. The full chunks of the same STORE are still written.
+        True when the storage manager has an unfull-chunk L1
+        (``--unfull-chunk-l1-size-gb`` above 0), the only place tails are
+        kept. Without one the full chunks of the same STORE are still written.
         """
         return self._stores_unfull_chunks
 
@@ -593,7 +604,10 @@ class MPCacheServerContext:
         return self._layout_desc_registry
 
     def resolve_obj_keys(
-        self, key: IPCCacheServerKey, object_group_ids: list[int]
+        self,
+        key: IPCCacheServerKey,
+        object_group_ids: list[int],
+        token_hasher: TokenHasher,
     ) -> list[list[ObjectKey]]:
         """Resolve per-object-group object keys from an IPC cache key.
 
@@ -606,6 +620,7 @@ class MPCacheServerContext:
         Args:
             key: IPC cache key describing model/session/token range.
             object_group_ids: Object group ids to produce keys for.
+            token_hasher: Hasher registered for the key's model and world size.
 
         Returns:
             The i-th element is the list of ObjectKeys for
@@ -619,12 +634,10 @@ class MPCacheServerContext:
                 :func:`check_chunk_hash_key`).
         """
         check_chunk_hash_key(self, key)
-        chunk_size = self.layout_desc_registry.get_chunk_size(
+        shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(
             key.model_name, key.world_size
         )
-        token_hasher = self.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
-        )
+        chunk_size = token_hasher.chunk_size
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.update_from_key(key)
         if session.lookup_ipc_key is None:
@@ -638,9 +651,6 @@ class MPCacheServerContext:
         ]
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(
-            key.model_name, key.world_size
-        )
         return ipc_key_to_object_keys(
             key, chunk_hashes, object_group_ids, shard_replication_desc
         )
@@ -649,7 +659,7 @@ class MPCacheServerContext:
         self,
         key: IPCCacheServerKey,
         object_group_ids: list[int],
-        chunk_size: int,
+        token_hasher: TokenHasher,
     ) -> list[ObjectKey]:
         """Resolve the object key of the unfull chunk that ends ``key``'s range.
 
@@ -657,12 +667,13 @@ class MPCacheServerContext:
             key: IPC cache key whose ``end`` is not chunk-aligned (see
                 :meth:`IPCCacheServerKey.has_unfull_chunk`).
             object_group_ids: Object group ids to produce keys for.
-            chunk_size: Effective full chunk size of the registered context.
+            token_hasher: Hasher registered for the key's model and world size.
 
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
             key is tagged with the registration's effective full chunk size
-            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2.
+            and marked ``UNFULL_CHUNK_ATTRIBUTE``: the write policy places it in
+            the unfull-chunk L1, and it is never stored to L2.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -670,9 +681,6 @@ class MPCacheServerContext:
         """
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        token_hasher = self.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
-        )
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.set_tokens(key.token_bytes)
         unfull_hash = TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))
@@ -685,13 +693,12 @@ class MPCacheServerContext:
                 self.layout_desc_registry.find_shard_replication_desc(
                     key.model_name, key.world_size
                 ),
-                chunk_size,
+                token_hasher.chunk_size,
             )
         ]
-        # Lookups read tails from L1 only, so an L2 copy is never read
-        # (#6747). Each key owns its extra_attributes copy.
+        # Each key owns its extra_attributes copy.
         for unfull_key in unfull_keys:
-            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+            unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
         return unfull_keys
 
     @staticmethod

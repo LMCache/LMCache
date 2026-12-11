@@ -204,10 +204,7 @@ def test_hash_key_validation() -> None:
 def test_lock_release_resolves_hash_keys_like_token_keys(hit_chunks: int) -> None:
     """free_lookup_locks resolves the same object keys from either key form."""
     ctx = MagicMock()
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK
-    ctx.layout_desc_registry.get_token_hasher.return_value = TokenHasher(
-        chunk_size=CHUNK, hash_algorithm="blake3"
-    )
+    token_hasher = TokenHasher(chunk_size=CHUNK, hash_algorithm="blake3")
     ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
         num_chunks_in_sw=[-1, 2], world_size=1
     )
@@ -220,10 +217,12 @@ def test_lock_release_resolves_hash_keys_like_token_keys(hit_chunks: int) -> Non
     )
     hash_key = _hash_key(tokens, CHUNK, 6 * CHUNK).no_worker_id_version()
 
-    by_hashes = resolve_prefetched_obj_keys(ctx, hash_key, hit_chunks, ())
+    by_hashes = resolve_prefetched_obj_keys(ctx, hash_key, hit_chunks, (), token_hasher)
 
     assert by_hashes
-    assert by_hashes == resolve_prefetched_obj_keys(ctx, token_key, hit_chunks, ())
+    assert by_hashes == resolve_prefetched_obj_keys(
+        ctx, token_key, hit_chunks, (), token_hasher
+    )
 
 
 @pytest.mark.parametrize("bindings_needed", [False, True])
@@ -247,7 +246,9 @@ def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) ->
             LookupModule(ctx).lookup(hash_key, tp_size=1)
         ctx.event_bus.publish.assert_not_called()
         with pytest.raises(ValueError, match="token ids"):
-            MPCacheServerContext.resolve_obj_keys(ctx, hash_key, [0])
+            MPCacheServerContext.resolve_obj_keys(
+                ctx, hash_key, [0], TokenHasher(CHUNK)
+            )
         ctx.session_manager.get_or_create.assert_not_called()
     else:
         check_chunk_hash_key(ctx, hash_key)
@@ -263,6 +264,7 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
         ctx.layout_desc_registry.find.return_value = None
     tokens = _tokens(4 * CHUNK)
     # Hashed at twice the server's chunk size: half the hashes for [0, end).
+    token_hasher = TokenHasher(CHUNK)
     other = TokenHasher(chunk_size=2 * CHUNK, hash_algorithm="blake3")
     short = IPCCacheServerKey.from_chunk_hashes(
         "m", 1, 0, other.compute_chunk_hashes(tokens), 0, 4 * CHUNK, "req"
@@ -286,7 +288,7 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
         with pytest.raises(ValueError, match="chunk hash"):
             LookupModule(ctx).free_lookup_locks(key, tp_size=1)
         with pytest.raises(ValueError, match="chunk hash"):
-            MPCacheServerContext.resolve_obj_keys(ctx, key, [0])
+            MPCacheServerContext.resolve_obj_keys(ctx, key, [0], token_hasher)
         ctx.event_bus.publish.assert_not_called()
         ctx.session_manager.get_or_create.assert_not_called()
 

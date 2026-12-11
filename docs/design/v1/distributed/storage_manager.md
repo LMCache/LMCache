@@ -102,11 +102,11 @@ controller's decision.
   over the locks of a fresh task but not of one past the read-lock TTL.
 - `tests/v1/distributed/test_object_key_parallel.py`: one row per kv rank,
   folded with `fold_unfold_grouped`.
-- `tests/v1/distributed/test_bitmap_ops.py`: grouped kernels against the flat
-  kernels on random presence.
+- `tests/v1/distributed/bitmap_ops/test_bitmap_ops.py`: grouped kernels
+  against the flat kernels on random presence.
 - `tests/v1/multiprocess/modules/test_query_lookup_hits.py`,
-  `test_p2p_controller.py`, `tests/v1/multiprocess/test_warm_prefetch.py`, blend
-  tests: the rows each caller submits.
+  `test_p2p_controller.py`, `tests/v1/multiprocess/test_warm_prefetch.py`,
+  blend tests: the rows each caller submits.
 - `tests/v1/mp_observability/trace/test_codecs.py`: trace round-trips of the
   request types and of `PrefetchHandle.sliding_windows`.
 
@@ -126,7 +126,11 @@ flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
 group in its selected manager. A key its L1 cannot allocate is omitted from
 the result: there is no overflow to another L1. The default policy sends every
-key to the first L1 in placement order. See
+key to the first L1 in placement order, except unfull-chunk keys
+(`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
+`StorageManagerConfig` appends that L1 to `l1_manager_configs` when
+`--unfull-chunk-l1-size-gb` is above 0; see
+[../multiprocess/unfull_chunk.md](../multiprocess/unfull_chunk.md). See
 `l1_manager/l1-manager-types.md` for the policy registry.
 
 `BaseL1Manager.reserve_write` stamps each new object with its process-local

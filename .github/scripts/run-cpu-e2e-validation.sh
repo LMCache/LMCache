@@ -400,6 +400,7 @@ print(json.dumps({
         'lmcache.mp.port': int('${LMCACHE_REQUEST_PORT}'),
         # CPU tensors use shared memory, not CUDA driver-mapped allocations.
         'lmcache.mp.use_vmm_api': False,
+        'lmcache.mp.heartbeat_interval': int('${VLLM_MP_HEARTBEAT_INTERVAL:-10}'),
     },
 }))")"
   # Optional flags — appended only when set, so unrelated callers stay
@@ -985,6 +986,66 @@ if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
   RR_SERVER_STOPPED=1 bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
   LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
   echo "✅ Shared fault tolerance and restart recovery passed"
+
+  echo "=== Restart between heartbeats (Phase 5) ==="
+  stop_vllm
+  cp "$VLLM_LOG" "$ARTIFACT_DIR/vllm-slow-recovery.log"
+  GAP_DIR="$RESULTS_DIR/heartbeat_gap"
+  mkdir -p "$GAP_DIR"
+  curl -fsS --max-time 10 "http://localhost:${LMCACHE_HTTP_PORT}/status" \
+    > "$GAP_DIR/status-before-vllm-start.json"
+  VLLM_MP_HEARTBEAT_INTERVAL=90
+  # Anchor the deadline before either heartbeat thread can start.
+  HEARTBEAT_START_BOUND=$(python3 -c 'import time; print(time.monotonic())')
+  start_vllm
+  printf '%s\n%s\n' "$LMCACHE_PID" "$VLLM_PID" > "$MP_TEST_PID_FILE"
+
+  (
+    source "$MP_SCRIPTS/workloads/helpers.sh"
+    source "$MP_SCRIPTS/workloads/verification/l1-round-trip-verification.sh"
+    verify_fast_restart_cache() {
+      local phase="$1"
+      PROMPT_FILE="$GAP_DIR/$phase.prompt"
+      OUT_A="$GAP_DIR/$phase.cold"
+      OUT_B="$GAP_DIR/$phase.hit"
+      MAX_TOKENS=8
+      printf '%s %s\n' "$BUILD_ID" "$phase" > "$PROMPT_FILE"
+      l1_round_trip_build_prompt "$GAP_DIR/$phase.body" "$phase" 4
+      cat "$GAP_DIR/$phase.body" >> "$PROMPT_FILE"
+      l1_round_trip_verify_cache_service "$phase"
+    }
+    wait_for_fast_restart_store() {
+      local PROMPT_FILE="$GAP_DIR/recovery_probe.prompt"
+      local MAX_TOKENS=8
+      local writes_before writes_after deadline
+      printf '%s recovery probe\n' "$BUILD_ID" > "$PROMPT_FILE"
+      l1_round_trip_build_prompt "$GAP_DIR/recovery_probe.body" recovery_probe 4
+      cat "$GAP_DIR/recovery_probe.body" >> "$PROMPT_FILE"
+      writes_before=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total)
+      deadline=$((SECONDS + 30))
+      while ((SECONDS < deadline)); do
+        COMPLETION_TIMEOUT=$((deadline - SECONDS + 1)) \
+          l1_round_trip_send_completion "$GAP_DIR/recovery_probe.output" recovery_probe
+        sleep 1
+        writes_after=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total)
+        if ((writes_after > writes_before)); then
+          return 0
+        fi
+      done
+      echo "FAIL: Worker re-registered but completed no L1 writes after the fast restart" >&2
+      return 1
+    }
+    verify_fast_restart_cache before_fast_restart
+    python3 "$MP_SCRIPTS/workloads/verification/heartbeat-gap.py" \
+      "$GAP_DIR" "$HEARTBEAT_START_BOUND" "$VLLM_MP_HEARTBEAT_INTERVAL"
+    wait_for_fast_restart_store
+    verify_fast_restart_cache after_fast_restart
+  )
+  if grep -Fq "entering degraded mode" "$VLLM_LOG"; then
+    echo "❌ vLLM entered degraded mode during the fast-restart scenario"
+    false
+  fi
+  echo "✅ Fast restart recovered without entering degraded mode"
 fi
 
 echo "[Phase 3 / Step 12] Cleaning up"
