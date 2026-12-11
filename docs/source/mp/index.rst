@@ -215,6 +215,11 @@ details. The handler scheduling contract is transport-neutral.
      - (SGLang only) Block until a prefetch job completes, then return its
        hit token count, or ``None`` on timeout. The blocking alternative
        to polling ``QUERY_PREFETCH_STATUS``.
+   * - ``QUERY_ATTENTION_MATCH``
+     - BLOCKING
+     - (vLLM hybrid models only) After a lookup, return the token count that
+       the stored attention data reaches when that is past the hit because
+       no recurrent state is stored there; otherwise 0.
    * - ``FREE_LOOKUP_LOCKS``
      - BLOCKING
      - Release read locks from a cancelled lookup without doing a full

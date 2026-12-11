@@ -32,6 +32,15 @@ message WaitPrefetchStatusResponse {
   optional int64 chunk_count = 1;
 }
 
+message QueryAttentionMatchRequest {
+  string request_id = 1;
+}
+
+// Tokens that the lookup's attention data reaches past its hit; 0 if none.
+message QueryAttentionMatchResponse {
+  int64 tokens = 1;
+}
+
 // A token range left locked by an abandoned lookup; ends at its hit boundary.
 message TokenRange {
   int64 start = 1;
@@ -58,6 +67,8 @@ service LookupService {
       returns (QueryPrefetchStatusResponse);
   rpc WaitPrefetchStatus(WaitPrefetchStatusRequest)
       returns (WaitPrefetchStatusResponse);
+  rpc QueryAttentionMatch(QueryAttentionMatchRequest)
+      returns (QueryAttentionMatchResponse);
   rpc FreeLookupLocks(FreeLookupLocksRequest) returns (FreeLookupLocksResponse);
   rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
 }

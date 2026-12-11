@@ -1672,6 +1672,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return None, True
 
         if ret == 0:
+            if num_computed_tokens == 0 and not self._shared_prefix_boundary_ready(
+                request, tracker
+            ):
+                # The server's answer is not in yet: vLLM asks again.
+                return None, True
             return 0, False
 
         # A hit ending with an unfull chunk loads it even when vLLM's prefix
@@ -1722,6 +1727,51 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
         return need_to_load, need_to_load > 0
+
+    def _shared_prefix_boundary_ready(
+        self, request: "Request", tracker: LMCacheMPRequestTracker
+    ) -> bool:
+        """Tell vLLM where to save a recurrent state for a shared prefix.
+
+        Only for hybrid models in ``align`` mode, and only when neither vLLM
+        nor LMCache can serve any token of the prompt. LMCache can still hold
+        the attention data of the prompt's first chunks, stored by an earlier
+        prompt that starts with the same tokens, with no recurrent state where
+        those chunks end. vLLM computes the whole prompt in this case. With
+        ``shared_prefix_boundary`` set, it also saves a state at that point,
+        LMCache stores it, and the next prompt with the same prefix gets a
+        hit. vLLM sets the same field when it finds a shared prefix in its own
+        prefix cache.
+
+        The server is asked once for each request, without waiting.
+
+        Args:
+            request: The vLLM request that was just looked up.
+            tracker: The request's tracker.
+
+        Returns:
+            False while the server's answer is awaited; the request must not
+            be scheduled yet. True when there is nothing more to wait for.
+        """
+        if (
+            tracker.attention_match_checked
+            or not self._boundary_state_groups
+            or not hasattr(request, "shared_prefix_boundary")
+        ):
+            return True
+        boundary = self.scheduler_adapter.check_attention_match(request.request_id)
+        if boundary is None:
+            return False
+        tracker.attention_match_checked = True
+        if request.shared_prefix_boundary < boundary < request.num_prompt_tokens:
+            request.shared_prefix_boundary = boundary
+            logger.debug(
+                "Request %s: LMCache holds attention data for %d tokens with no "
+                "recurrent state; asked vLLM to save one there.",
+                request.request_id,
+                boundary,
+            )
+        return True
 
     def on_new_request(self, request: "Request") -> None:
         """Submit an LMCache lookup when a request enters the waiting queue.

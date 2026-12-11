@@ -677,6 +677,10 @@ class LMCacheMPSchedulerAdapter:
         # once resolved, so repeated checks return the same value after the
         # server has handed the hit count over (exactly once).
         self._lookups: dict[str, LookupState] = {}
+        # QUERY_ATTENTION_MATCH replies awaited, with their deadline, by request.
+        self._attention_matches: dict[
+            str, tuple[list[MessagingFuture[int]], float]
+        ] = {}
 
         self.model_name = model_name
         self.parallel_strategy = parallel_strategy
@@ -954,6 +958,49 @@ class LMCacheMPSchedulerAdapter:
             self._mark_lookup_timed_out(url)
         return lookup.get_result()
 
+    def check_attention_match(self, request_id: str) -> int | None:
+        """Ask how far LMCache holds a prompt's attention data past its hit.
+
+        Call it after ``check_lookup_result`` returned the request's result,
+        and call it again while it returns None. It never waits: the first
+        call sends QUERY_ATTENTION_MATCH to every server, and the later calls
+        only check whether the replies are in.
+
+        Args:
+            request_id: The ID of the lookup request.
+
+        Returns:
+            None while a reply is still awaited. Otherwise the smallest token
+            count that the servers report; 0 when a server has no attention
+            data past the hit, when a reply does not arrive within
+            ``mq_timeout``, or when an RPC fails.
+        """
+        if not self.is_healthy:
+            self._attention_matches.pop(request_id, None)
+            return 0
+        try:
+            if request_id not in self._attention_matches:
+                self._attention_matches[request_id] = (
+                    [
+                        self.req_clients[url].query_attention_match(request_id)
+                        for url in self._server_urls
+                    ],
+                    time.monotonic() + self._mq_timeout,
+                )
+            futures, deadline = self._attention_matches[request_id]
+            if time.monotonic() < deadline and not all(f.query() for f in futures):
+                return None
+            del self._attention_matches[request_id]
+            return min((future.result(timeout=0) for future in futures), default=0)
+        except Exception:
+            self._attention_matches.pop(request_id, None)
+            logger.warning(
+                "QUERY_ATTENTION_MATCH for request %s failed.",
+                request_id,
+                exc_info=True,
+            )
+            return 0
+
     def num_blocks_per_chunk(self) -> int:
         """
         Returns:
@@ -974,6 +1021,7 @@ class LMCacheMPSchedulerAdapter:
         lookup = self._lookups.pop(request_id, None)
         if lookup is not None:
             lookup.close()
+        self._attention_matches.pop(request_id, None)
 
     def reset_cache(self) -> bool:
         """Ask every backing LMCache server to best-effort clear idle cache.
