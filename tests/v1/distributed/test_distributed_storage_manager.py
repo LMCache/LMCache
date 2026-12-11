@@ -29,6 +29,7 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdaptersConfig,
 )
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import FSNativeL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
@@ -651,6 +652,39 @@ def test_rows_declare_their_own_reader_count(
 
 class TestStorageManagerL2Prefetch:
     """Tests for prefetching from L2 through StorageManager."""
+
+    def test_fs_native_round_trip_with_l2_backed_preference(
+        self, tmp_path, basic_l1_config, basic_layout
+    ):
+        """The preference must preserve real filesystem store and reload."""
+        config = StorageManagerConfig(
+            l1_manager_config=basic_l1_config,
+            eviction_config=EvictionConfig(
+                eviction_policy="LRU", prefer_l2_backed=True
+            ),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[FSNativeL2AdapterConfig(base_path=str(tmp_path))]
+            ),
+        )
+        sm = StorageManager(config)
+        try:
+            keys = [make_object_key(i) for i in range(3)]
+            reserved = sm.reserve_write(keys, basic_layout)
+            assert len(reserved) == len(keys)
+            sm.finish_write(list(reserved), l1_owners_of(reserved))
+            assert wait_for_condition(
+                lambda: len([p for p in tmp_path.rglob("*") if p.is_file()]) >= 3
+                and all(sm.l1_managers()[0].is_key_evictable(k) for k in keys),
+                timeout=20.0,
+            )
+            sm.clear()
+            handle = sm.submit_prefetch_task(single_row_spec(keys, basic_layout))
+            assert wait_for_prefetch_status(sm, handle) == len(keys)
+            with sm.read_prefetched_results(keys) as objects:
+                assert objects is not None and len(objects) == len(keys)
+            sm.finish_read_prefetched(keys)
+        finally:
+            sm.close()
 
     def test_prefetch_from_l2(self, l2_storage_manager_config, basic_layout):
         """Write to L1 → store to L2 → clear L1 → prefetch from L2."""
