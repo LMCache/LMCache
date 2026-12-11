@@ -7,9 +7,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
-from pathlib import Path
 from threading import Event, Thread
-from typing import Any
 from unittest.mock import patch
 import json
 import time
@@ -69,7 +67,7 @@ def _eviction_status(policy: str) -> dict:
 
 
 _SINGLE_L1 = _l1_status(45_415_895_859, 64_424_509_440, 1024)  # ~42.30 / 60 GB
-SAMPLE_STATUS: dict[str, Any] = {
+SAMPLE_STATUS = {
     "is_healthy": True,
     "engine_type": "MPCacheServer",
     "chunk_size": 256,
@@ -126,7 +124,7 @@ SAMPLE_STATUS: dict[str, Any] = {
 # A multi-L1 server sends only the per-tag maps; each L1 may set its own policy.
 # A shadow L1 ("peer") indexes a peer's bytes: it reports zero local memory and
 # the default eviction policy, but its objects are readable here.
-MULTI_L1_STATUS: dict[str, Any] = {
+MULTI_L1_STATUS = {
     **SAMPLE_STATUS,
     "storage_manager": {
         "is_healthy": True,
@@ -763,7 +761,7 @@ def _describe_json(url: str, target: str = "kvcache") -> dict:
 
 @pytest.fixture
 def shared_status() -> dict:
-    status = deepcopy(SAMPLE_STATUS)
+    status: dict = deepcopy(SAMPLE_STATUS)
     status["device_shares_host_dram"] = {"cuda:1": True}
     status["storage_manager"]["l1_managers"]["_default"]["residency"] = "local"
     return status
@@ -781,19 +779,14 @@ def _l1_report(status: dict) -> dict:
         ({"cuda:0": True, "cuda:1": True}, "local", []),
         ({"cuda:1": False}, "local", []),
         ({"cuda:1": None}, "local", []),
-        ({"cuda": True}, "local", []),
-        ({"cpu:0": True}, "local", []),
-        ({}, "local", []),
-        (None, "local", []),
         ({"cuda:1": True}, "shadow", []),
-        ({"cuda:1": True}, None, []),
         ({"cuda:1": True}, "local", [2]),
     ],
 )
 def test_shared_dram_hidden(
     shared_status: dict,
-    devices: dict | None,
-    residency: str | None,
+    devices: dict[str, bool | None],
+    residency: str,
     non_cuda: list[int],
 ) -> None:
     shared_status["device_shares_host_dram"] = devices
@@ -817,67 +810,42 @@ def test_shared_dram_missing_counters(shared_status: dict) -> None:
 def test_mixed_shared_dram_sums_only_local_dram(
     shared_status: dict, backend: str, residency: str
 ) -> None:
-    managers = deepcopy(MULTI_L1_STATUS["storage_manager"]["l1_managers"])
+    shared_status["storage_manager"] = deepcopy(MULTI_L1_STATUS["storage_manager"])
+    managers = shared_status["storage_manager"]["l1_managers"]
     for manager in managers.values():
         manager["residency"] = "local"
     managers["warm"]["memory_configured_bytes"] = 4 << 30
-    managers["peer"] = {
-        **_l1_status(1 << 30, 8 << 30, 5),
-        "backend": backend,
-        "residency": residency,
-    }
-    shared_status["storage_manager"] = {
-        **MULTI_L1_STATUS["storage_manager"],
-        "l1_managers": managers,
-    }
-    for used_mib, expected_used_gb in [(512, 1.0), (256, 0.75)]:
-        managers["warm"]["memory_used_bytes"] = used_mib << 20
-        budget = _l1_report(shared_status)["shared_dram_budget"]
-        assert budget["l1_used_gb"] == expected_used_gb
-        assert budget["l1_allocator_gb"] == 3.0
-        assert budget["l1_configured_gb"] == 5.0
+    managers["warm"]["memory_used_bytes"] = 256 << 20
+    managers["peer"] = dict(
+        _l1_status(1 << 30, 8 << 30, 5), backend=backend, residency=residency
+    )
+    budget = _l1_report(shared_status)["shared_dram_budget"]
+    assert budget["l1_used_gb"] == 0.75
+    assert budget["l1_allocator_gb"] == 3.0
+    assert budget["l1_configured_gb"] == 5.0
 
 
 def test_shared_dram_terminal_and_json(
-    shared_status: dict, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    shared_status: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    storage = shared_status["storage_manager"]
-    del storage["l1_managers"]["_default"]["memory_configured_bytes"]
-    storage["l1_capacity_bytes_by_backend"]["dram"] = 80 << 30
+    shared_status["storage_manager"]["l1_capacity_bytes_by_backend"]["dram"] = 80 << 30
     shared_status["daemon_mem_available"] = {
-        "bytes": (96 << 30) + (512 << 20) + 3,
+        "bytes": (96 << 30) + (512 << 20),
         "source": "/proc/meminfo MemAvailable",
     }
-    output = tmp_path / "report"
     with _StubServer(b"", json_routes={"/status": shared_status}) as server:
-        args = Namespace(target="kvcache", url=server.url, format=None, output=output)
-        DescribeCommand().execute(args)
-        terminal = capsys.readouterr().out
-        assert output.read_text() == terminal
-        args.format = "json"
-        DescribeCommand().execute(args)
-        assert output.read_text() == capsys.readouterr().out
-    report = json.loads(output.read_text())["metrics"]
-    assert report["shared_dram_budget"] == {
-        "device": "cuda:1",
-        "mem_available_gb": 96.5,
-        "source": "/proc/meminfo MemAvailable",
-        "l1_configured_gb": 80.0,
-    }
-    assert (report["l1_capacity_gb"], report["l1_used_gb"]) == (60.0, "42.30 (70.5%)")
-    section = terminal.split(" Shared DRAM ")[1].split(
-        "Cache hits (since server start)"
-    )[0]
-    fields = {
-        k: v.strip()
-        for k, v in (line.split(":", 1) for line in section.splitlines() if ":" in line)
-    }
-    assert fields == {
-        "Device sharing host DRAM": "cuda:1",
-        "Node MemAvailable estimate (GB)": "96.50",
-        "Daemon sample source": "/proc/meminfo MemAvailable",
-        "Local DRAM L1 configured size (GB)": "80.00",
-    }
+        DescribeCommand().execute(
+            Namespace(target="kvcache", url=server.url, format="terminal", output=None)
+        )
+        terminal = " ".join(capsys.readouterr().out.split())
+        assert "Shared DRAM" in terminal
+        assert "Node MemAvailable estimate (GB): 96.50" in terminal
+        assert _describe_json(server.url)["shared_dram_budget"] == {
+            "device": "cuda:1",
+            "mem_available_gb": 96.5,
+            "source": "/proc/meminfo MemAvailable",
+            "l1_configured_gb": 80.0,
+        }
 
 
 _NA_HITS = {

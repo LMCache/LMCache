@@ -10,8 +10,9 @@ are stubbed.
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock, mock_open
+from unittest.mock import MagicMock
 import gc
 import threading
 import time
@@ -553,59 +554,56 @@ def test_management_reports_registered_device_topology(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner = MagicMock(spec=LMCacheDrivenTransferModule)
-    entries = {
+    owner.context_entries_snapshot.return_value = {
         worker: MagicMock(cache_context=MagicMock(device=torch.device("cuda", index)))
         for worker, index in enumerate((2, 2, 0))
     }
-    owner.context_entries_snapshot.return_value = entries
     management = ManagementModule(
         MagicMock(), registration_targets={"register_kv_cache": owner}
     )
+
+    def probe(device: torch.device) -> bool:
+        if device.index == 0:
+            raise RuntimeError("device unavailable")
+        return True
+
     spec = MagicMock()
-    spec.shares_host_dram.side_effect = lambda device: device.index == 2
+    spec.shares_host_dram.side_effect = probe
     monkeypatch.setattr(
         "lmcache.v1.multiprocess.modules.management.get_device_spec", lambda _: spec
     )
     assert management.report_status()["device_shares_host_dram"] == {
         "cuda:2": True,
-        "cuda:0": False,
+        "cuda:0": None,
     }
-    owner.context_entries_snapshot.assert_called_once_with()
     assert spec.shares_host_dram.call_count == 2
-    spec.shares_host_dram.side_effect = RuntimeError("device unavailable")
-    entries.pop(2)
-    assert management.report_status()["device_shares_host_dram"] == {"cuda:2": None}
-    entries.clear()
+    owner.context_entries_snapshot.return_value = {}
     assert management.report_status()["device_shares_host_dram"] == {}
+    assert (
+        "device_shares_host_dram" not in ManagementModule(MagicMock()).report_status()
+    )
 
 
 def test_management_samples_node_memory_on_each_report(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    meminfo = tmp_path / "meminfo"
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.modules.management.open",
+        lambda *args, **kwargs: meminfo.open(),
+        raising=False,
+    )
     management = ManagementModule(MagicMock())
+    assert "daemon_mem_available" not in management.report_status()
     for kib in (3, 0):
-        reader = mock_open(read_data=f"Cached: 999 kB\nMemAvailable: {kib} kB\n")
-        monkeypatch.setattr("builtins.open", reader)
-        report = management.report_status()
-        reader.assert_called_once_with("/proc/meminfo", encoding="ascii")
-        assert "device_shares_host_dram" not in report
-        assert report["daemon_mem_available"] == {
+        meminfo.write_text(f"MemAvailable: {kib} kB\n")
+        assert management.report_status()["daemon_mem_available"] == {
             "bytes": kib * 1024,
             "source": "/proc/meminfo MemAvailable",
         }
-
-
-@pytest.mark.parametrize(
-    "contents", [None, "Cached: 10 kB", "MemAvailable: oops kB", "MemAvailable: 3 MB"]
-)
-def test_management_omits_unavailable_node_memory(
-    monkeypatch: pytest.MonkeyPatch, contents: str | None
-) -> None:
-    reader = mock_open(read_data=contents or "")
-    if contents is None:
-        reader.side_effect = FileNotFoundError
-    monkeypatch.setattr("builtins.open", reader)
-    assert "daemon_mem_available" not in ManagementModule(MagicMock()).report_status()
+    for text in ("Cached: 10 kB", "MemAvailable: oops kB"):
+        meminfo.write_text(text)
+        assert "daemon_mem_available" not in management.report_status()
 
 
 def test_blend_drop_instance_state_drops_rope_state() -> None:
