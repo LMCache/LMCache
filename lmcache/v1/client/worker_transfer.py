@@ -399,7 +399,6 @@ class TransferContext(ABC):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
-        engine_id: str | None = None,
     ) -> None:
         """Register the paged Q ring with the server under the same worker
         instance ID but different model_name (model_name##query).
@@ -703,7 +702,6 @@ class LMCacheDrivenTransferContext(TransferContext):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
-        engine_id: str | None = None,
     ) -> None:
         wrappers = wrap_kv_caches(q_caches)
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
@@ -716,7 +714,6 @@ class LMCacheDrivenTransferContext(TransferContext):
                 layout_hints or {},
                 list(engine_group_infos),
                 self._chunk_size,
-                engine_id,
             )
             future.result(timeout=mq_timeout)
 

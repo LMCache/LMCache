@@ -712,8 +712,7 @@ class LookupModule(DiscoverableModule):
                 from the hit).
 
         Raises:
-            ValueError: If ``key`` carries chunk hashes the server cannot use
-                (see ``check_chunk_hash_key``).
+            ValueError: If the key's hash count does not match the lookup's chunk size.
         """
         if key.start >= key.end and not extra_ranges:
             return
@@ -724,7 +723,7 @@ class LookupModule(DiscoverableModule):
         lookup_layout = session.lookup_layout
         token_hasher = session.hasher
         chunk_size = token_hasher.chunk_size
-        check_chunk_hash_key(self._ctx, key, chunk_size)
+        key.check_chunk_hash_count(chunk_size)
         if session.prefetch_hit_chunks < 0:
             # The lookup result has not reached the session yet (no
             # QUERY/WAIT_PREFETCH_STATUS consumed it). Hand it over now so
@@ -867,8 +866,6 @@ class LookupModule(DiscoverableModule):
         lookup_layout: LookupLayout | None = None,
     ) -> list[ObjectKey]:
         """Resolve every object key of a request across all object groups.
-
-        The order of the returned keys is unspecified.
 
         Args:
             key: The IPC key (model/world/worker, salt).

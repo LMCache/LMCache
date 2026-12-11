@@ -975,9 +975,6 @@ logging, tracing).
      - ``10.0``
      - Seconds between extra-logging emissions.
 
-Engine layout routing
----------------------
-
 Workers and scheduler can share a replica-specific ``engine_id`` to select a
 layout. Clients without an ID prefer the legacy registration.
 

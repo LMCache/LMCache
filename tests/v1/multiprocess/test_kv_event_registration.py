@@ -14,10 +14,7 @@ import pytest
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import (
-    EngineType,
-    KVEventProfile,
-)
+from lmcache.v1.common.custom_types import EngineType, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -335,7 +332,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     qstore = get_method_codec_registry().by_full_name[
         "lmcache.mp.QStoreService.RegisterQCache"
     ]
-    qstore_payload = (*payload[:7], None, None)
+    qstore_payload = (*payload[:7], None)
     assert (
         qstore.request_encoder(qstore_payload, {}).SerializeToString()
         == old.SerializeToString()

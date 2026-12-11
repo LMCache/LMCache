@@ -61,9 +61,7 @@ def layout_registry_key(key: IPCCacheServerKey) -> tuple[str, int, str | None]:
     return key.model_name, key.world_size, get_engine_id(key.request_configs)
 
 
-def check_chunk_hash_key(
-    ctx: "MPCacheServerContext", key: IPCCacheServerKey, chunk_size: int | None = None
-) -> None:
+def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
     """Reject a chunk-hash key the server cannot use.
 
     KV-event and coordinator reporting bind every stored chunk to its token
@@ -92,9 +90,6 @@ def check_chunk_hash_key(
             "without --coordinator-event-reporting or --trace-level events, "
             "or turn off client chunk hashes"
         )
-    if chunk_size is not None:
-        key.check_chunk_hash_count(chunk_size)
-        return
     registry = ctx.layout_desc_registry
     layout_key = layout_registry_key(key)
     if registry.find(*layout_key) is not None:

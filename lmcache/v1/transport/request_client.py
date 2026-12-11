@@ -90,7 +90,6 @@ class RequestClient(Protocol):
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
         chunk_size: int | None = None,
-        engine_id: str | None = None,
     ) -> MessagingFuture[None]: ...
 
     @rpc_method

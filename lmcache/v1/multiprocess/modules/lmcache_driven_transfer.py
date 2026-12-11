@@ -687,13 +687,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
 
-        for instance_id, entry in self.context_entries_snapshot().items():
+        entries = self.context_entries_snapshot().items()
+        for instance_id, entry in sorted(
+            entries, key=lambda item: item[1].engine_id is not None
+        ):
             registered_gpu_ids.append(instance_id)
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
-                "engine_id": entry.engine_id,
-                "chunk_size": entry.chunk_size,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
             }

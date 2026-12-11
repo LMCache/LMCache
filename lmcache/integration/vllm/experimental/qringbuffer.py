@@ -931,7 +931,6 @@ class QRingBufferAdapter:
                 self._adapter._mq_timeout,
                 layout_hints=vllm_layout_hints(),
                 engine_group_infos=self.q_engine_group_infos,
-                engine_id=self._adapter.engine_id,
             )
         except TimeoutError:
             raise ConnectionError(
