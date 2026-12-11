@@ -1065,6 +1065,13 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # may still be running); held pinned so L1 does not free/reuse them.
         self._quarantined_objects: list[MemoryObj] = []
         self._quarantined_bytes: int = 0
+        # Objects and payload bytes read successfully from this peer so far.
+        # With one adapter per peer, comparing them across a requester's
+        # adapters shows which holders serve its loads. _loaded_lock keeps
+        # the pair consistent for /status, which reads it from another thread.
+        self._loaded_lock = threading.Lock()
+        self._loaded_objects: int = 0
+        self._loaded_bytes: int = 0
         # Stores in flight to the peer. With writes enabled this, the store
         # task-id counter and the completed stores are shared between the
         # store loop thread and the request client's receive thread.
@@ -1278,9 +1285,15 @@ class P2PL2Adapter(PeerL2AdapterBase):
             self._quarantine_objects(task_id, undrained, "left DMA undrained")
 
         bitmap = Bitmap(len(task.keys))
+        loaded_bytes = 0
         for i, succeeded in enumerate(result.succeeded_mask):
             if succeeded:
                 bitmap.set(i)
+                loaded_bytes += task.objects[i].shm_byte_length
+        loaded_objects = bitmap.popcount()
+        with self._loaded_lock:
+            self._loaded_objects += loaded_objects
+            self._loaded_bytes += loaded_bytes
         del self._load_tasks[task_id]
         return bitmap
 
@@ -1293,8 +1306,18 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
     def report_status(self) -> dict:
+        """Return the peer endpoint and load/store state.
+
+        ``loaded_objects`` and ``loaded_bytes`` count the objects whose load
+        result this adapter reported as successful, and their payload size
+        (``shm_byte_length``; the transfer may move more, rounded up to its
+        alignment). They start at zero when the adapter is created. Loads
+        that time out, fail, or whose result is never polled are not counted.
+        """
         with self._store_lock:
             in_flight_stores = len(self._store_tasks)
+        with self._loaded_lock:
+            loaded_objects, loaded_bytes = self._loaded_objects, self._loaded_bytes
         return {
             **super().report_status(),
             "type": "P2PL2Adapter",
@@ -1302,6 +1325,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 self._config.peer_transfer_channel_server_url
             ),
             "in_flight_loads": len(self._load_tasks),
+            "loaded_objects": loaded_objects,
+            "loaded_bytes": loaded_bytes,
             "write_enabled": self._config.write_enabled,
             "in_flight_stores": in_flight_stores,
             "quarantined_object_count": len(self._quarantined_objects),
