@@ -36,3 +36,13 @@ allowed:
 # Imports that break the tree today, as "<part or package> -> <part or package>".
 # Delete a line once nothing matches it; the check fails on a stale line.
 exceptions: []
+
+# Native device implementation modules checked for direct imports from Core.
+core_device_native_modules:
+  - lmcache.cuda_ops
+  - lmcache.musa_ops
+  - lmcache.npu_ops
+  - lmcache.xpu_ops
+
+# Exact importer -> concrete module imports for server assembly entry points.
+core_device_assembly: {}

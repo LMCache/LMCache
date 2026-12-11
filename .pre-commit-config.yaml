@@ -32,6 +32,13 @@ repos:
     additional_dependencies: ['pyyaml']
     pass_filenames: false
     files: ^(lmcache/.*\.py|tools/check_module_deps\.py|tools/module_deps\.yaml|docs/design/MODULE_DEPENDENCIES\.md)$
+  - id: check-core-device-imports
+    name: Check Core device imports
+    entry: python tools/check_core_device_imports.py
+    language: python
+    additional_dependencies: ['pyyaml']
+    pass_filenames: false
+    files: ^(lmcache/.*\.py|tools/check_(core_device_imports|module_deps)\.py|tools/module_deps\.yaml)$
   - id: ban-cuda-host-register
     name: Ban cudaHostRegister/Unregister outside platform
     entry: >-
