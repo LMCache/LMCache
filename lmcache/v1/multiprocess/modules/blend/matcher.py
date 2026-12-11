@@ -80,15 +80,18 @@ class BlendTokenRangeMatcher:
 
         with self._lock:
             new_idxs: list[int] = []
+            batch_hashes: set[bytes] = set()
             batch_poly: set[int] = set()
             for i in range(n):
-                if token_hashes[i] in self._token_hash_to_compact_id:
+                th = token_hashes[i]
+                if th in self._token_hash_to_compact_id or th in batch_hashes:
                     continue
                 if self._dedup_content:
                     poly_hash = int(chunk_hashes[i])
                     if poly_hash in batch_poly or self._poly_hash_registered(poly_hash):
                         continue
                     batch_poly.add(poly_hash)
+                batch_hashes.add(th)
                 new_idxs.append(i)
             if not new_idxs:
                 return 0
