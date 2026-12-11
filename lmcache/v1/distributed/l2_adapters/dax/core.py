@@ -357,6 +357,7 @@ class DaxCore(Generic[KeyT]):
                 if len(obj.get_shapes()) > 1:
                     continue
                 dst_size = int(obj.get_size())
+                # Exact match: upper-bound serde estimates are unsupported here.
                 if dst_size != reservation.size:
                     logger.warning(
                         "DAX load size mismatch for key %s: destination is %d bytes, "
