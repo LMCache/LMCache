@@ -252,11 +252,19 @@ Custom-certificate setups are a planned follow-up (exposing glide's
   the base class tracks per-salt totals from `_notify_keys_stored` /
   `_notify_keys_deleted` for any quota policy.
 
-`delete(keys)` is synchronous: it submits one DEL per key to the pool,
-waits for each completion (up to `request_timeout`), and fires
-`_notify_keys_deleted` with the per-key sizes captured at store time
-(via `_key_sizes`). Keys whose DEL returned `0` (already absent) are
-silently skipped.
+`delete(keys)` sends one DEL per unpinned key. Both `1` (removed) and `0`
+(already absent) release the recorded size and notify eviction listeners. A key
+without a local record releases zero bytes. A failed or timed-out DEL keeps
+its record for retry.
+
+A successful local SET replaces the key's accounting record, even for a
+same-size rewrite. If the record changed while DEL was outstanding, the
+adapter issues one EXISTS for that key: SET and DEL use independent clients,
+so either could have reached Valkey first. Only a confirmed absence can retire
+the observed record. A failed check or a further rewrite leaves the new record
+for the next eviction pass. Both commands use `request_timeout`. Local store
+and delete notifications are ordered with their accounting updates; no network
+wait holds the accounting lock.
 
 ### Eviction options
 
