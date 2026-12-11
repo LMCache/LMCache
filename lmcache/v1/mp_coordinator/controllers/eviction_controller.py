@@ -27,7 +27,12 @@ from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
 )
 from lmcache.v1.distributed.quota_manager import QuotaManager
-from lmcache.v1.mp_coordinator.api import CacheEventBatch, CacheEventType
+from lmcache.v1.mp_coordinator.api import (
+    UNKNOWN_TOKEN_OFFSET,
+    CacheEventBatch,
+    CacheEventEntry,
+    CacheEventType,
+)
 from lmcache.v1.mp_coordinator.controllers.base import (
     Controller,
     ControllerRuntime,
@@ -131,6 +136,14 @@ class FleetEvictionController(Controller):
     def consume(self, batch: CacheEventBatch) -> None:
         """Apply one gate-admitted batch to the LRU.
 
+        Stores reach the policy one request at a time (see
+        :func:`_split_by_request`), accesses as the batch's whole key list
+        (their entries carry no token offsets), both in emission order. The
+        policy can then put a request's later chunks nearest the LRU head:
+        evicting a chunk strands every chunk after it, since chunk hashes
+        are prefix-chained. Of two requests stored in one batch, the
+        earlier one stays nearer the head.
+
         A delete drops the key from the LRU only once its **last** L2
         placement is gone: usage is per placement, so while another copy
         still holds bytes the key must stay evictable, or those bytes
@@ -144,13 +157,17 @@ class FleetEvictionController(Controller):
         """
         if batch.tier != Tier.L2:
             return
-        for entry in batch.entries:
-            key = entry.key.to_object_key()
-            if batch.event_type == CacheEventType.STORE:
-                self.on_store(key)
-            elif batch.event_type == CacheEventType.ACCESS:
-                self.on_lookup(key)
-            elif batch.event_type == CacheEventType.DELETE:
+        # The policy walks each call's keys in reverse, so a request's last
+        # chunk is the first of its chunks to be evicted.
+        if batch.event_type == CacheEventType.STORE:
+            for keys in _split_by_request(batch.entries):
+                self.on_store(keys)
+            return
+        keys = [entry.key.to_object_key() for entry in batch.entries]
+        if batch.event_type == CacheEventType.ACCESS:
+            self.on_lookup(keys)
+        elif batch.event_type == CacheEventType.DELETE:
+            for key in keys:
                 if self._usage_manager.get_key_bytes(Tier.L2, key) == 0:
                     self.on_remove(key)
 
@@ -162,13 +179,22 @@ class FleetEvictionController(Controller):
             instance_id: The restarted or departed instance (unused).
         """
 
-    def on_store(self, key: ObjectKey) -> None:
-        """Register a stored key in the LRU (bytes go to the usage view)."""
-        self._policy.on_keys_created([key])
+    def on_store(self, keys: list[ObjectKey]) -> None:
+        """Register stored keys in the LRU (bytes go to the usage view).
 
-    def on_lookup(self, key: ObjectKey) -> None:
-        """Touch ``key`` in the LRU (move to MRU end)."""
-        self._policy.on_keys_touched([key])
+        Args:
+            keys: One request's keys in chunk order; the policy puts the
+                last chunk nearest the LRU head.
+        """
+        self._policy.on_keys_created(keys)
+
+    def on_lookup(self, keys: list[ObjectKey]) -> None:
+        """Touch ``keys`` in the LRU (move to MRU end), in chunk order.
+
+        Args:
+            keys: Keys in emission order, as for :meth:`on_store`.
+        """
+        self._policy.on_keys_touched(keys)
 
     def on_remove(self, key: ObjectKey) -> None:
         """Drop ``key`` from the LRU (bytes go to the usage view)."""
@@ -533,6 +559,33 @@ class FleetEvictionController(Controller):
             key_count,
             salt_count,
         )
+
+
+def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
+    """Split a store batch's keys into the requests it holds.
+
+    A request's chunks come in chunk order, so their token offsets rise; a
+    new list starts where a reported offset does not. Entries without an
+    offset stay in the current list.
+
+    Args:
+        entries: The batch's entries, in emission order.
+
+    Returns:
+        The keys, in emission order, split where a reported offset stops
+        rising.
+    """
+    requests: list[list[ObjectKey]] = []
+    last_offset = UNKNOWN_TOKEN_OFFSET
+    for entry in entries:
+        offset = entry.token_offset
+        known = offset != UNKNOWN_TOKEN_OFFSET
+        if not requests or (known and offset <= last_offset):
+            requests.append([])
+        if known:
+            last_offset = offset
+        requests[-1].append(entry.key.to_object_key())
+    return requests
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:
