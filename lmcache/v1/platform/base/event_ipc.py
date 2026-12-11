@@ -17,11 +17,15 @@ from __future__ import annotations
 
 # Standard
 from collections import deque
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 import inspect
+import time
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.v1.common.logging import init_logger
+
+logger = init_logger(__name__)
 
 
 def _accepts_interprocess(event_cls: object) -> bool:
@@ -75,6 +79,10 @@ class EventIPCBackend(Protocol):
     """
 
     device_type: str
+    # True when ``wait_event`` waits for the event on the host instead of on
+    # the stream; ``wait_producer_event`` then polls the fence itself, with an
+    # engine-liveness check and a deadline, before calling ``wait_event``.
+    host_ready_before_imported_wait: bool
 
     def check_event_support(self, device: object) -> None:
         """Validate that event IPC is available for ``device``.
@@ -166,6 +174,105 @@ class EventIPCBackend(Protocol):
 _EXPORTED_EVENT_RING_SIZE = 2048
 
 
+# Host polling of an imported producer event (``wait_producer_event``). A producer
+# fence trails the engine step in flight: a decode step is tens of ms, a prefill
+# step up to about a second.
+_PRODUCER_POLL_S = 0.0005
+_PRODUCER_SLOW_POLL_S = 0.002
+_PRODUCER_SLOW_AFTER_S = 0.1
+_PRODUCER_WARN_AFTER_S = 10.0
+_PRODUCER_WARN_EVERY_S = 60.0
+# Deadline for one producer fence, over 100x the longest engine step. It is half
+# the engine adapters' default mq_timeout (DEFAULT_MQ_TIMEOUT, 300 s, in
+# integration/vllm/vllm_multi_process_adapter.py and
+# integration/atom/multi_process_adapter.py), the longest an engine waits for a
+# store before it reuses that store's KV blocks (flush_inflight_stores). The
+# bound is per fence: the poll blocks the server's GPU affinity worker, and a
+# worker shared by several connections (the default is one worker) can sit
+# behind several stuck fences in a row, so a store queued behind them can start
+# after its engine gave up on it. Give each connection its own worker
+# (--max-gpu-workers) where engines may stall. Without this poll, a fence that
+# never completes leaves a stream wait that blocks that GPU's transfer stream
+# for good.
+_PRODUCER_WAIT_TIMEOUT_S = 150.0
+
+
+class ProducerEventWaitError(RuntimeError):
+    """A producer fence was given up on before it completed.
+
+    Raised by :func:`wait_producer_event` when the fence's engine is no
+    longer registered or the fence is still pending at the deadline. No
+    stream wait has been queued, so the caller must fail the transfer
+    without touching the engine's buffers.
+    """
+
+
+def wait_producer_event(
+    backend: EventIPCBackend,
+    event: object,
+    stream: object,
+    *,
+    is_alive: Callable[[], bool],
+    timeout_s: float = _PRODUCER_WAIT_TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
+) -> None:
+    """Make ``stream`` wait for ``event``, a producer fence imported from
+    another process (``import_event``).
+
+    On a backend with ``host_ready_before_imported_wait`` (the opt-in ROCm
+    host-wait backend), the host polls ``query_event`` until the fence has
+    completed and only then calls ``wait_event``, which then returns at once
+    and queues nothing. Every other backend queues the wait directly;
+    ``is_alive`` and ``timeout_s`` do not apply to it.
+
+    The poll gives up, without queueing the wait, when ``is_alive`` returns
+    False (checked once the poll has slowed down) or the fence is still
+    pending after ``timeout_s``. A pending fence is logged after 10 s and then
+    every 60 s.
+
+    Args:
+        backend: The event IPC backend that imported ``event``.
+        event: The imported producer event.
+        stream: Stream that should wait for ``event``.
+        is_alive: Returns whether the producer's engine is still registered
+            (False once it is unregistered or reaped).
+        timeout_s: Seconds to poll before giving up.
+        clock: Monotonic clock in seconds; injectable for testing.
+        pause: Sleep function in seconds; injectable for testing.
+
+    Raises:
+        ProducerEventWaitError: The poll gave up (engine gone or deadline
+            passed); no stream wait was queued.
+    """
+    if backend.host_ready_before_imported_wait:
+        start = clock()
+        warn_at = _PRODUCER_WARN_AFTER_S
+        while not backend.query_event(event):
+            waited = clock() - start
+            slow = waited >= _PRODUCER_SLOW_AFTER_S
+            if slow and not is_alive():
+                raise ProducerEventWaitError(
+                    f"producer event still pending after {waited:.1f} s and its "
+                    "engine is no longer registered; giving up on it"
+                )
+            if waited >= timeout_s:
+                raise ProducerEventWaitError(
+                    f"producer event still pending after {waited:.0f} s "
+                    f"(limit {timeout_s:.0f} s); giving up on it"
+                )
+            if waited >= warn_at:
+                logger.warning(
+                    "Producer event not complete after %.0f s; its transfer "
+                    "holds the GPU worker until it is (limit %.0f s).",
+                    waited,
+                    timeout_s,
+                )
+                warn_at += _PRODUCER_WARN_EVERY_S
+            pause(_PRODUCER_SLOW_POLL_S if slow else _PRODUCER_POLL_S)
+    backend.wait_event(event, stream)
+
+
 class DefaultEventIPCBackend(EventIPCBackend):
     """Event IPC backend over an injectable event module.
 
@@ -181,6 +288,10 @@ class DefaultEventIPCBackend(EventIPCBackend):
         device_type: Device-type label used in error messages. Defaults to the
             active ``torch_device_type``.
     """
+
+    # See ``wait_producer_event``: whether a producer event must have completed
+    # (host poll) before a stream is made to wait for it.
+    host_ready_before_imported_wait: bool = False
 
     def __init__(
         self,

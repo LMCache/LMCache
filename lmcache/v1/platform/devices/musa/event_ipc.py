@@ -20,6 +20,7 @@ class MusaEventIPCBackend(EventIPCBackend):
     """Event IPC backend backed by TorchMUSA interprocess events."""
 
     device_type: str = "musa"
+    host_ready_before_imported_wait: bool = False
 
     def __init__(self, ipc_module: Any | None = None) -> None:
         """Create a MUSA event IPC backend.

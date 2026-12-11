@@ -45,6 +45,7 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.event_ipc import wait_producer_event
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
 )
@@ -912,10 +913,10 @@ class RetrieveMixin:
             vllm_event = event_backend.import_event(
                 event_ipc_handle, gpu_context.device
             )
-            event_backend.wait_event(vllm_event, retrieve_stream)
 
-            # Stage marks for the scatter_ms log line (CPU enqueue wall time):
-            # fetch = prefetched read, plan = table build, exec = native enqueue.
+            # Stage marks for the scatter_ms log line (CPU wall time): wait =
+            # host wait for the producer fence, fetch = prefetched read, plan =
+            # table build, exec = native enqueue.
             _stage_ms: dict[str, float] = {}
             _stage_t = time.perf_counter()
             # cb.scatter opens mid-try; track it so a failure closes the span.
@@ -956,6 +957,19 @@ class RetrieveMixin:
                             False,
                         )
 
+                    # Inside the read context: a fence given up on
+                    # (ProducerEventWaitError) releases these read locks and
+                    # fails the retrieve through the epilogue below.
+                    _stage_t = time.perf_counter()
+                    wait_producer_event(
+                        event_backend,
+                        vllm_event,
+                        retrieve_stream,
+                        is_alive=lambda: self._transfer_module.is_current_entry(
+                            instance_id, entry
+                        ),
+                    )
+                    _stage_ms["wait"] = (time.perf_counter() - _stage_t) * 1000
                     obj_of = dict(zip(unique_keys, memory_objs, strict=True))
                     memory_objs = [obj_of[k] for k in all_obj_keys]
                     # Per-token scatter handles any cur_st. Each match owns n_read

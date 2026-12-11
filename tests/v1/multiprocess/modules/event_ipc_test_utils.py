@@ -10,6 +10,7 @@ class FakeEventBackend:
     """Record event backend calls while returning opaque fake events."""
 
     device_type = "fake"
+    host_ready_before_imported_wait = False
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
@@ -58,6 +59,9 @@ class NoopDispatcher:
     def start(self) -> None:
         return None
 
+    def stop(self) -> None:
+        return None
+
 
 class FakeStorageManager:
     """Minimal storage surface used by the server handle-path test."""
@@ -85,6 +89,9 @@ class FakeStorageManager:
 
     def prepare_read_completion(self, keys, l1_owners=None):
         return []
+
+    def get_l1_memory_tags(self, l1_manager_id: int) -> object:
+        return None
 
     def unsafe_read(self, keys, l1_owners=None):
         return [], []

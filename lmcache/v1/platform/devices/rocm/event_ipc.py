@@ -55,6 +55,13 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
         sleep: Sleep function in seconds; injectable for testing.
     """
 
+    # The server's waits on engine producer fences go through
+    # ``wait_producer_event``, whose bounded poll (engine liveness, 150 s limit)
+    # fails the transfer instead of reaching this backend's stream-wait
+    # fallback: on ROCm before 7.14 that wait holds a compute unit and can
+    # deadlock against a kernel that needs every compute unit.
+    host_ready_before_imported_wait = True
+
     def __init__(
         self,
         event_module: object,
