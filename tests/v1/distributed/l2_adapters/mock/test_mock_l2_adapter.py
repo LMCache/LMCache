@@ -886,3 +886,40 @@ class TestEvictionInterface:
 
         assert len(l1.stored) == 1
         assert len(l2.stored) == 1
+
+
+def _create_multi_shape_obj(fill: int) -> TensorMemoryObj:
+    """An object packing two shapes in one buffer, as a hybrid model's
+    state object packs several kernel groups: ``meta.shape`` is only the
+    first shape, the size covers both."""
+    shapes = [torch.Size([2, 4]), torch.Size([3, 4])]
+    raw_data = torch.full((20,), fill, dtype=torch.uint8)
+    metadata = MemoryObjMetadata(
+        shape=shapes[0],
+        dtype=torch.uint8,
+        address=0,
+        phy_size=20,
+        fmt=MemoryFormat.KV_2LTD,
+        ref_count=1,
+        shapes=shapes,
+        dtypes=[torch.uint8, torch.uint8],
+    )
+    return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
+
+
+def test_load_of_a_multi_shape_object_copies_every_byte(adapter):
+    key = create_object_key(7)
+    stored = _create_multi_shape_obj(fill=9)
+    loaded = _create_multi_shape_obj(fill=0)
+    adapter.submit_store_task([key], [stored])
+    assert wait_for_event_fd(adapter.get_store_event_fd(), timeout=5.0)
+    adapter.pop_completed_store_tasks()
+
+    task_id = adapter.submit_load_task([key], [loaded])
+
+    assert wait_for_event_fd(adapter.get_load_event_fd(), timeout=5.0), (
+        "the load never completed"
+    )
+    bitmap = adapter.query_load_result(task_id)
+    assert bitmap is not None and bitmap.test(0)
+    assert torch.equal(loaded.raw_data, stored.raw_data)
