@@ -167,10 +167,12 @@ Why the grid tail stops below `P`:
 - The lookup does not know where an earlier request's tail ended. Keeping all
   tails on the grid means it has at most `C / g` lengths to try.
 
-For PD with Mamba, the decode looks up `P - 1` but the exact tail holds the
-state at `P`, so they do not match yet. The decode hits the grid tail instead
-and recomputes `P - 1 - B < g` extra tokens. They will match once the prefill
-stops at `P - 1`, like NIXL does (a separate P/D change).
+For PD with windowed groups (`is_windowed_group`: sliding-window,
+chunked-local, or Mamba), the decode reserves the last prompt token and looks
+up `P - 1`, whereas the exact tail holds the state at `P`, so they do not match
+yet. The decode hits the grid tail instead and recomputes `P - 1 - B < g` extra
+tokens. They will match once the prefill stops at `P - 1`, like NIXL does (a
+separate P/D change).
 
 ### Key
 
@@ -352,19 +354,27 @@ vLLM allocates:
 |---|---|---|
 | Full attention only (default) | `P`, as vLLM's Offloading and Nixl connectors do. The load is async; vLLM allocates blocks for `P` tokens and rolls back to `P - 1` itself. | `[start, P)` |
 | vLLM already holds `P - 1` tokens | `0` (load nothing, as before #6751) | none; FREE_LOOKUP_LOCKS with `end = P` frees every lock, the tail's included |
-| A windowed group: sliding window, chunked local or Mamba (`is_windowed_group`) | `P - 1`, the same condition under which vLLM's Offloading connector subtracts one | `[start, P)`; if token `P - 1` starts a block in some group (`(P - 1) % T == 0`), only the full chunks `[start, kC)` and the tail's lock is released |
+| A windowed group: sliding window, chunked local or Mamba (`is_windowed_group`) | Lookup reserves the last token (`end = P - 1`), so a full-prompt hit reaches at most the grid tail `floor((P - 1) / g) * g` (or `floor((P - 1) / C) * C` with `save_unfull_chunk` off). If a mocked/custom adapter still returns `P`, the connector defensively reports `P - 1`. | `[start, B)` (grid tail with `save_unfull_chunk` on; full chunks `[start, floor((P - 1) / C) * C)` with it off) |
 | SWA bounded replay (DeepSeek-V4.1) | the last chunk boundary below `P` | `[start, kC)`, `[kC, P)` released |
 
-Why windowed groups keep `P - 1`: with `P` reported, vLLM's
-`SlidingWindowManager` null-pads every block below token `P - W + 1`, then
-recomputes token `P - 1`, whose window starts at `P - W`. When
-`P = W - 1 (mod T)` that token's block is the null block (`T = 16`,
-`W = 64`: `P = 207, 223, ...`). With `P - 1` reported, only the blocks
-wholly below token `P - W` are null-padded. Holding a token back leaves the
-block of token `P - 1` unallocated when that token starts a block (#6751), so
-that case loads only the full chunks and vLLM recomputes the tail. Since the
-chunk size is a multiple of every group's block, every case above retrieves
-only into blocks vLLM allocated.
+Why windowed groups reserve the last token at lookup time: with `P` reported,
+vLLM's `SlidingWindowManager` null-pads every block below token `P - W + 1`,
+then recomputes token `P - 1`, whose window starts at `P - W`. When
+`P = W - 1 (mod T)` that token's block is the null block (`T = 16`, `W = 64`:
+`P = 207, 223, ...`). Even when reporting `P - 1` after a full-prompt lookup
+of `P`, on a chunk-aligned prompt (`P % C == 0`) vLLM only allocates and caches
+the trailing `W / T` SWA blocks up to block `P / T - 1`, leaving `W / T - 1`
+blocks below `(P - 1) // T` so every identical repeat misses vLLM's GPU prefix
+cache and reloads from LMCache. Reserving the last token before lookup aligns
+the lookup end to `floor((P - 1) / g) * g` (hitting the grid tail in PD and on
+repeats when `save_unfull_chunk` is on) and ensures `LookupModule` prefetches
+and read-locks the exact trailing SWA window ending there. In default mode
+(`save_unfull_chunk` off), the trade-off is that the first full hit of a prompt
+recomputes up to `C - 1` extra tokens beyond the last token vLLM already
+recomputes (up to `C` tokens total when `P % C == 0`), so vLLM caches the full
+sliding-window tail and subsequent repeats hit GPU memory directly without
+reloading from LMCache. Since the chunk size is a multiple of every group's
+block, every case above retrieves only into blocks vLLM allocated.
 
 ### Object layout
 
