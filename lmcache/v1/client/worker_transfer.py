@@ -269,7 +269,7 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
 @contextmanager
 def _on_kv_device(kv_caches: dict[str, torch.Tensor]) -> Iterator[None]:
     """Run a block with the calling thread on the KV caches' device.
-    
+
     If the switch fails, it is logged and the block runs on the thread's
     current device.
 
