@@ -79,7 +79,7 @@ def pack_token_ids(
 
 
 def unpack_token_ids(
-    packed: bytes | bytearray | memoryview,
+    packed: bytes,
     start: int = 0,
     end: int | None = None,
 ) -> list[int]:
@@ -109,7 +109,7 @@ def unpack_token_ids(
     start_idx, end_idx, _ = slice(start, end).indices(total)
     if end_idx <= start_idx:
         return []
-    view: bytes | bytearray | memoryview = (
+    view: bytes | memoryview = (
         packed
         if start_idx == 0 and end_idx == total
         else memoryview(packed)[start_idx * TOKEN_STRIDE : end_idx * TOKEN_STRIDE]

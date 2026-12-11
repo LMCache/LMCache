@@ -325,7 +325,7 @@ def _spy_unpack(
     calls: list[tuple[int, int | None]] = []
 
     def spy(
-        packed: bytes | bytearray | memoryview,
+        packed: bytes,
         start: int = 0,
         end: int | None = None,
     ) -> list[int]:
