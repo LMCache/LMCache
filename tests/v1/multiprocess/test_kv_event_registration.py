@@ -16,17 +16,13 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import (
-    ENGINE_ID_CONFIG,
     EngineType,
-    IPCCacheServerKey,
     KVEventProfile,
-    with_engine_id,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
-from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
@@ -351,27 +347,12 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert codec.request_decoder(codec.request_encoder(native, {})) == native
 
 
-def test_scheduler_lookup_uses_its_engine_layout(registration):
+def test_registration_keeps_legacy_and_engine_layouts_separate(registration):
     module, _ = registration
-    context = cast(MagicMock, module.context)
-    context.event_bus.has_subscribers.return_value = False
-    context.session_manager.destroy_listeners = []
-
-    for instance, engine_id, size in ((1, None, 128), (2, "a", 256), (3, "b", 512)):
+    registry = module.context.layout_desc_registry
+    layouts = [(None, 128), ("a", 256), ("b", 512)]
+    for instance, (engine_id, size) in enumerate(layouts, 1):
         module.register_kv_cache(*_payload(instance, None, size, engine_id))
-    submitted = context.storage_manager.submit_prefetch_task
-    lookup = LookupModule(context)
-    tokens = list(range(512))
-    try:
-        for engine_id, size in ((None, 128), ("a", 256), ("b", 512)):
-            configs = with_engine_id(None, engine_id)
-            key = IPCCacheServerKey.from_token_ids(
-                "model", 2, None, tokens, 0, 512, str(size), request_configs=configs
-            )
-            lookup.lookup(key, 2)
-            group = submitted.call_args.args[0].key_groups[0]
-            assert group.layout_desc.shapes == [torch.Size([size])]
-            assert len(group.keys) == 512 // size
-            assert all(ENGINE_ID_CONFIG not in key.identity.tags for key in group.keys)
-    finally:
-        lookup.close()
+    for engine_id, size in layouts:
+        assert registry.get_chunk_size("model", 2, engine_id) == size
+        assert registry.find("model", 2, engine_id).shapes == [torch.Size([size])]

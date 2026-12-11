@@ -162,12 +162,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda iid: entry)
     key = SimpleNamespace(
-        request_id="r",
-        cache_salt="",
-        end=2,
-        request_configs=None,
-        has_unfull_chunk=lambda size: False,
+        request_id="r", cache_salt="", end=2, has_unfull_chunk=lambda size: False
     )
+    key.request_configs = None
     yield SimpleNamespace(
         retrieve=lambda: module.retrieve(key, 1, [[0, 1]], b"producer"),
         order=order,

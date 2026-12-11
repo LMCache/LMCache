@@ -27,6 +27,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey, with_engine_id
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.qstore import QRingInfo
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -289,6 +290,7 @@ class LMCacheSDKContext:
                     f"reports {len(kernel_groups)} kernel groups; SDK mode "
                     "supports dense models (one kernel group)"
                 )
+            self._registration = entry
             self._connect_sdk(kernel_groups)
         except LMCacheSDKError:
             raise
@@ -425,12 +427,31 @@ class LMCacheSDKContext:
         query_model = LMCacheSDKCacheKind.QUERY.server_model_name(
             self._kind.base_model_name(self._model_name)
         )
+
+        registration = self._registration
+
+        def validate_layout(info: QRingInfo) -> None:
+            try:
+                response = requests.get(
+                    f"{self._http_url}/status", timeout=self._mq_timeout
+                )
+                response.raise_for_status()
+                status = response.json()
+            except (requests.RequestException, ValueError) as err:
+                raise RingStateError("Cannot verify the Q ring layout") from err
+            entries = status.get(self._kind.status_meta_field(), {})
+            if entries.get(str(info.instance_id)) != registration or layouts[
+                0
+            ] not in status.get("object_layouts", []):
+                raise RingStateError("SDK cache layout changed; reconnect the SDK")
+
         ring = RingMapping(
             self._req_client,
             query_model,
             self._world_size,
             self._mq_timeout,
             engine_id=self._engine_id,
+            validate_layout=validate_layout if registration is not None else None,
         )
         try:
             ring.connect()

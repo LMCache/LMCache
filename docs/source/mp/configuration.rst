@@ -978,10 +978,9 @@ logging, tracing).
 Engine layout routing
 ---------------------
 
-Workers and scheduler share an optional replica-specific ``engine_id`` for
-layout selection. Cache identity is independent. Without an ID, lookup uses
-the legacy model and world size. SDK ``connect()`` and management prefetch prefer
-legacy, then accept a sole scoped layout or require an explicit ID.
+Workers and scheduler can share a replica-specific ``engine_id`` for layout
+selection. Requests without an ID use the legacy registration. SDK and
+management prefetch also accept a sole scoped layout.
 
 vLLM Client Configuration
 --------------------------

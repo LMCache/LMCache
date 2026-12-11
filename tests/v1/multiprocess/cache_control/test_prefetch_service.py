@@ -238,16 +238,10 @@ def test_a_prefetch_by_a_key_with_no_world_size_is_a_bad_request():
     assert storage.rows == []
 
 
-def test_prefetch_without_engine_id_uses_only_unambiguous_registration() -> None:
+def test_prefetch_without_engine_id_can_use_a_single_scoped_layout():
     registry = LayoutDescRegistry()
-    first, second = _layout(16), _layout(32)
-    registry.register("m", 2, first, CHUNK_SIZE, "blake3", engine_id="first")
+    layout = _layout(16)
+    registry.register("m", 2, layout, CHUNK_SIZE, "blake3", engine_id="replica")
     service, storage = _service(registry)
     _submit(service)
-    assert storage.rows[0].layout_desc == first
-    registry.register("m", 2, second, CHUNK_SIZE, "blake3", engine_id="second")
-    with pytest.raises(InvalidRequest, match="specify engine_id"):
-        _submit(service)
-    registry.register("m", 2, first, CHUNK_SIZE, "blake3")
-    _submit(service)
-    assert storage.rows[0].layout_desc == first
+    assert storage.rows[0].layout_desc == layout

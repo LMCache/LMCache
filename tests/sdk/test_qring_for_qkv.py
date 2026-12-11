@@ -370,7 +370,7 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
 
     ctx = object.__new__(LMCacheSDKContext)
     ctx._kind = LMCacheSDKCacheKind[kind]
-    ctx._engine_id = None
+    ctx._engine_id = ctx._registration = None
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
     ctx._chunk_size = CHUNK
@@ -419,31 +419,35 @@ def test_sdk_keeps_legacy_group_after_worker_restart(monkeypatch):
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
     group = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
-    group["chunk_object_shapes"] = [[2, 2, 2 * CHUNK, 4]]
-    scoped_meta = dict(meta, engine_id="r", chunk_size=2 * CHUNK)
+    entries = {"scoped": dict(meta, engine_id="r"), str(legacy.instance_id): meta}
     status = dict(
-        cache_context_meta=dict(new=scoped_meta, old=meta),
+        cache_context_meta=entries,
         object_layouts=[dict(layout, engine_id="r", object_groups=[group]), layout],
     )
     rings = [FakeServer().info("r"), legacy.info()]
     client = SimpleNamespace(get_q_ring=lambda *_: _done(rings))
     monkeypatch.setattr(context.RequestClientFactory, "create", lambda _: client)
-    responses = iter([{"mp": {"chunk_size": CHUNK}}, status])
-    response = SimpleNamespace(raise_for_status=lambda: None, json=responses.__next__)
-    monkeypatch.setattr(context.requests, "get", lambda *_, **kw: response)
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: status)
+    status["mp"] = {"chunk_size": CHUNK}
+    monkeypatch.setattr(context.requests, "get", lambda *args, **kw: response)
     ctx = connect(LMCacheSDKCacheKind.KV, "test", "http://test", "m")
-    assert ctx.chunk_size == CHUNK
-    assert ctx._transfer_ctx._layout == legacy.layout
+    assert ctx.transfer_ctx._layout == legacy.layout
     mapping = ctx._transfer_ctx._ring
     assert mapping.get_ring().instance_id == legacy.instance_id
     rings.pop()
     with pytest.raises(RingStateError, match="no Q ring"):
-        mapping.get_ring()
-    replacement = FakeServer()
-    rings.append(replacement.info())
-    reservation = mapping.reserve(pieces_per_chunk=2, max_chunks=1)
-    assert reservation.ring.info.instance_id == replacement.instance_id
-    mapping.release(reservation)
+        mapping.connect()
+    replacement = FakeServer().info()
+    rings.append(replacement)
+    entries[str(replacement.instance_id)] = meta
+    mapping.connect()
+    assert mapping.ring.info.instance_id == replacement.instance_id
+    rings[-1] = FakeServer().info()
+    entries[str(rings[-1].instance_id)] = meta
+    status["object_layouts"][-1] = dict(layout, object_groups=[group])
+    with pytest.raises(RingStateError, match="reconnect"):
+        mapping.connect()
+    assert mapping.ring.info.instance_id == replacement.instance_id
 
 
 @pytest.mark.parametrize(

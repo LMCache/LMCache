@@ -15,6 +15,7 @@ no ring blocks.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 import dataclasses
 import threading
 import time
@@ -148,6 +149,7 @@ class RingMapping:
         timeout: float,
         *,
         engine_id: str | None = None,
+        validate_layout: Callable[[QRingInfo], None] | None = None,
     ) -> None:
         self._req_client = req_client
         self._model_name = model_name
@@ -155,6 +157,7 @@ class RingMapping:
         self._timeout = timeout
         self._ring: MappedRing | None = None
         self._engine_id = engine_id
+        self._validate_layout = validate_layout
 
     @property
     def req_client(self) -> RequestClient:
@@ -227,6 +230,8 @@ class RingMapping:
             for info in rings:
                 if info.instance_id == current.info.instance_id:
                     return info
+        if self._validate_layout is not None:
+            self._validate_layout(rings[0])
         return rings[0]
 
     def map_ring(self, info: QRingInfo) -> None:
