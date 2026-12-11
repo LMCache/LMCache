@@ -21,8 +21,12 @@ Architecture:
 from __future__ import annotations
 
 # Standard
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from functools import cache
+from itertools import groupby
+from queue import SimpleQueue
 from typing import Any
 import ctypes
 import select
@@ -32,7 +36,7 @@ import threading
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
-from lmcache.v1.distributed.internal_api import L2StoreResult
+from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.key_codec import encode_storage_key
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
@@ -124,6 +128,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
       - drain_completions()
           -> list[tuple[int, bool, str, list[bool]|None]]
       - close()
+
+    ``inventory()`` opts into ObjectKey/MemoryObj requests, native unlock and
+    status, byte-count store completions, and callbacks for ordered events.
     """
 
     # Operation type tags for the pending-ops map
@@ -195,14 +202,34 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Delete capability detection
         self._has_delete = callable(getattr(native_client, "submit_batch_delete", None))
 
-        # Pending delete events for synchronous delete() calls
-        self._pending_delete_events: dict[L2TaskId, threading.Event] = {}
+        # Pending deletes hold the caller's event and whether to wait for delivery.
+        self._pending_delete_events: dict[L2TaskId, tuple[threading.Event, bool]] = {}
 
-        # Per-key size tracking. ``_key_sizes`` lets us look up byte sizes
-        # at delete time (the native completion only carries booleans, not
-        # sizes) so we can pass them to ``_notify_keys_deleted``. Aggregate
-        # and per-user totals live in the base class — see ``get_usage``.
+        # Legacy connectors use these sizes for delete accounting.
         self._key_sizes: dict[ObjectKey, int] = {}
+        # Native replay keeps each live key's size and store batch in event order.
+        self._native_inventory: dict[ObjectKey, tuple[int, object]] = {}
+        self._prepare_request = self._prepare_legacy_request
+        self._native_unlock = self._native_status = None
+        self._notification_lock: AbstractContextManager[object] = nullcontext()
+        self._replay_notifications: dict[
+            object, list[Callable[[L2AdapterListener], None]]
+        ] = {}
+        self._live_notifications: list[Callable[[], None]] | None = None
+        self._drain_args: tuple[Any, ...] = ()
+        if callable(getattr(type(native_client), "inventory", None)):
+            self._max_capacity_bytes, keys, sizes = native_client.inventory()
+            deltas = self._remember_native_store_batch(keys, sizes)
+            self._record_stored_bytes(keys, deltas)
+            # Keep inventory changes and replay updates atomic during a drain.
+            self._notification_lock = threading.RLock()
+            self._prepare_request = lambda keys, objects=None: (keys, objects, None)
+            self._drain_args = (
+                self._on_native_keys_stored,
+                self._on_native_keys_deleted,
+            )
+            self._native_unlock = native_client.submit_unlock
+            self._native_status = native_client.report_status
         # Pending store sizes: native future_id -> (keys, per_key_sizes).
         # Bridges the async store submit → demux completion gap so the
         # demux thread can fire ``_notify_keys_stored(keys, sizes)``.
@@ -214,8 +241,18 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Lock for all shared state above
         self._lock = threading.Lock()
 
-        # Background demux thread
         self._stop = threading.Event()
+        self._notification_queue: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self._notification_thread: threading.Thread | None = None
+        if self._drain_args:
+            self._notification_thread = threading.Thread(
+                target=self._dispatch_notifications,
+                daemon=True,
+                name="l2-adapter-notifications",
+            )
+            self._notification_thread.start()
+
+        # Background demux thread
         self._demux_thread = threading.Thread(
             target=self._demux_loop,
             daemon=True,
@@ -245,28 +282,23 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        key_strings = [_object_key_to_string(k) for k in keys]
-        memviews = [
-            _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
-        ]
-        # Charge the byte count actually submitted to the backend: the
-        # physical (alignment-padded) size when padding is enabled and
-        # present, otherwise the logical size.
-        per_key_sizes = [len(mv) for mv in memviews]
+        connector_keys, buffers, tracked = self._prepare_request(keys, objects)
+        sizes = [len(buffer) for buffer in buffers] if tracked is not None else []
 
         # Register pending op BEFORE submit to avoid race
         # with demux thread. The native submit is
         # non-blocking so holding the lock is brief.
         with self._lock:
             task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_set(key_strings, memviews))
+            future_id = int(self._client.submit_batch_set(connector_keys, buffers))
             self._pending_ops[future_id] = (
                 self._OP_STORE,
                 task_id,
                 len(keys),
                 None,
             )
-            self._pending_store_sizes[future_id] = (list(keys), per_key_sizes)
+            if tracked is not None:
+                self._pending_store_sizes[future_id] = tracked, sizes
 
         return task_id
 
@@ -287,16 +319,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         group_layout_descs: dict[int, MemoryLayoutDesc],
     ) -> L2TaskId:
-        key_strings = [_object_key_to_string(k) for k in keys]
+        connector_keys, _, tracked = self._prepare_request(keys)
 
         with self._lock:
             task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_exists(key_strings))
+            future_id = int(self._client.submit_batch_exists(connector_keys))
             self._pending_ops[future_id] = (
                 self._OP_LOOKUP,
                 task_id,
                 len(keys),
-                list(keys),
+                tracked,
             )
 
         return task_id
@@ -306,6 +338,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             return self._completed_lookups.pop(task_id, None)
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        if self._native_unlock is not None:
+            self._native_unlock(keys)
+            return
         with self._lock:
             for key in keys:
                 if key not in self._locked_keys:
@@ -324,14 +359,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        key_strings = [_object_key_to_string(k) for k in keys]
-        memviews = [
-            _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
-        ]
+        connector_keys, buffers, _ = self._prepare_request(keys, objects)
 
         with self._lock:
             task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_get(key_strings, memviews))
+            future_id = int(self._client.submit_batch_get(connector_keys, buffers))
             self._pending_ops[future_id] = (
                 self._OP_LOAD,
                 task_id,
@@ -352,10 +384,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete a batch of keys from the remote backend.
 
-        Submits a batch delete to the native connector and blocks
-        until the demux thread signals completion (up to 30s timeout).
-        Fires ``_notify_keys_deleted`` on success so eviction policy
-        tracking stays in sync.
+        Submits a batch delete to the native connector and waits up to
+        30s for completion and live listener delivery. A call from the
+        notification worker waits only for the native completion so the
+        worker can deliver the queued notifications after it returns.
 
         No-op if the connector does not expose ``submit_batch_delete``
         or if the key list is empty.
@@ -363,21 +395,26 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         if not keys or not self._has_delete:
             return
 
-        key_strings = [_object_key_to_string(k) for k in keys]
+        connector_keys, _, tracked = self._prepare_request(keys)
         done_event = threading.Event()
+        wait_for_delivery = (
+            self._notification_thread is not None
+            and self._notification_thread is not threading.current_thread()
+        )
 
         with self._lock:
+            if self._stop.is_set():
+                return
             task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_delete(key_strings))
+            future_id = int(self._client.submit_batch_delete(connector_keys))
             self._pending_ops[future_id] = (
                 self._OP_DELETE,
                 task_id,
                 len(keys),
-                list(keys),
+                tracked,
             )
-            self._pending_delete_events[task_id] = done_event
+            self._pending_delete_events[task_id] = (done_event, wait_for_delivery)
 
-        # Block until demux thread signals completion
         if not done_event.wait(timeout=30.0):
             with self._lock:
                 self._pending_delete_events.pop(task_id, None)
@@ -406,6 +443,66 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Status Interface
     # ---------------------------------------------------------------
 
+    def register_listener(self, listener: L2AdapterListener) -> None:
+        if not self._drain_args:
+            return super().register_listener(listener)
+
+        registration = object()
+        pending: list[Callable[[L2AdapterListener], None]] = []
+        with self._notification_lock:
+            inventory = list(self._native_inventory.items())
+            self._replay_notifications[registration] = pending
+
+        try:
+            for _, entries in groupby(inventory, key=lambda entry: entry[1][1]):
+                keys: list[ObjectKey] = []
+                sizes: list[int] = []
+                for key, (size, _) in entries:
+                    keys.append(key)
+                    sizes.append(size)
+                listener.on_l2_keys_stored(keys, sizes)
+
+            while True:
+                with self._notification_lock:
+                    if not pending:
+                        del self._replay_notifications[registration]
+                        super().register_listener(listener)
+                        return
+                    batch = pending.copy()
+                    pending.clear()
+
+                for notify in batch:
+                    notify(listener)
+        finally:
+            with self._notification_lock:
+                self._replay_notifications.pop(registration, None)
+
+    def submit_touch(self, keys: list[ObjectKey]) -> None:
+        # Inventory listeners may receive the access after the caller returns.
+        super().submit_touch(list(keys) if self._drain_args else keys)
+
+    def _notify_listeners(self, notify: Callable[[L2AdapterListener], None]) -> None:
+        if not self._drain_args:
+            return super()._notify_listeners(notify)
+
+        def deliver() -> None:
+            for listener in listeners:
+                try:
+                    notify(listener)
+                except Exception:
+                    logger.exception("Live connector notification failed")
+
+        with self._notification_lock:
+            listeners = tuple(self._listeners)
+            for pending in self._replay_notifications.values():
+                pending.append(notify)
+            if not listeners or self._stop.is_set():
+                return
+            if self._live_notifications is not None:
+                self._live_notifications.append(deliver)
+            else:
+                self._notification_queue.put(deliver)
+
     def report_status(self) -> dict[str, Any]:
         """Return a status dict for this native-connector L2 adapter.
 
@@ -422,6 +519,19 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             "is_healthy": (self._demux_thread.is_alive() and not self._stop.is_set()),
             "type": self._type_name,
         }
+        if self._native_status is not None:
+            native = self._native_status()
+            healthy = status["is_healthy"] and native.get("is_healthy", True)
+            status.update(native, is_healthy=healthy, type=self._type_name)
+            with self._lock:
+                pending = Counter(entry[0] for entry in self._pending_ops.values())
+                for op, completed in (
+                    (self._OP_STORE, self._completed_stores),
+                    (self._OP_LOOKUP, self._completed_lookups),
+                    (self._OP_LOAD, self._completed_loads),
+                ):
+                    status[f"{op}_inflight_task_count"] = pending[op]
+                    status[f"completed_{op}_task_count"] = len(completed)
         status.update(self._extra_status)
         return status
 
@@ -437,6 +547,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._stop.set()
         self._demux_thread.join(timeout=5)
 
+        if self._notification_thread is not None:
+            # A listener may be waiting for a delete as the demux stops.
+            with self._lock:
+                for event, _ in self._pending_delete_events.values():
+                    event.set()
+                self._pending_delete_events.clear()
+            self._notification_queue.put(None)
+            if self._notification_thread is not threading.current_thread():
+                self._notification_thread.join(timeout=5)
+
         self._client.close()
 
         self._store_efd.close()
@@ -447,12 +567,53 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Internal helpers
     # ---------------------------------------------------------------
 
+    def _remember_native_store_batch(
+        self, keys: list[ObjectKey], sizes: list[int]
+    ) -> list[int]:
+        """Update the replay inventory and return each key's usage delta."""
+        batch = object()
+        deltas: list[int] = []
+        for key, size in zip(keys, sizes, strict=True):
+            previous_size, _ = self._native_inventory.pop(key, (0, batch))
+            self._native_inventory[key] = (size, batch)
+            deltas.append(size - previous_size)
+        return deltas
+
+    # Native callbacks run under _notification_lock, which also guards replay.
+    def _on_native_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        deltas = self._remember_native_store_batch(keys, sizes)
+        self._record_stored_bytes(keys, deltas)
+        self._publish_keys_stored(keys, sizes)
+
+    def _on_native_keys_deleted(
+        self, keys: list[ObjectKey], sizes: list[int], capacity_bytes: int | None = None
+    ) -> None:
+        for key in keys:
+            self._native_inventory.pop(key, None)
+        self._notify_keys_deleted(keys, sizes, capacity_bytes)
+
+    def _prepare_legacy_request(
+        self, keys: list[ObjectKey], objects: list[MemoryObj] | None = None
+    ) -> tuple[list[ObjectKey] | list[str], Any, list[ObjectKey] | None]:
+        wire_keys = [_object_key_to_string(key) for key in keys]
+        pad = self._pad_buffers_to_alignment
+        buffers = [_obj_to_memoryview(obj, pad) for obj in objects or ()]
+        return wire_keys, buffers, list(keys)
+
     def _get_next_task_id(self) -> L2TaskId:
         """Increment and return the next task ID.
         Must be called under _lock."""
         task_id = self._next_task_id
         self._next_task_id += 1
         return task_id
+
+    def _dispatch_notifications(self) -> None:
+        """Deliver live inventory notifications in order off the demux thread."""
+        while True:
+            deliver = self._notification_queue.get()
+            if deliver is None:
+                return
+            deliver()
 
     def _demux_loop(self) -> None:
         """Background thread that polls the native
@@ -467,8 +628,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             if not events:
                 continue
 
+            live_notifications: list[Callable[[], None]] = []
             try:
-                completions = self._client.drain_completions()
+                with self._notification_lock:
+                    self._live_notifications = live_notifications
+                    try:
+                        completions = self._client.drain_completions(*self._drain_args)
+                    finally:
+                        self._live_notifications = None
+                        for deliver in live_notifications:
+                            self._notification_queue.put(deliver)
             except Exception:
                 logger.exception("drain_completions failed")
                 continue
@@ -481,14 +650,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             keys_stored: list[ObjectKey] = []
             sizes_stored: list[int] = []
             has_store_completion = False
-            keys_accessed: list[ObjectKey] = []
+            access_batches: list[list[ObjectKey]] = []
             keys_deleted: list[ObjectKey] = []
             sizes_deleted: list[int] = []
-            # Events for synchronous ``delete()`` callers. We set these
-            # AFTER firing ``_notify_keys_deleted`` below so that when
-            # the caller unblocks and calls ``get_usage()``, the base
-            # class's byte counters already reflect the deletion.
-            delete_done_events: list[threading.Event] = []
+            delete_done_events: list[tuple[threading.Event, bool]] = []
 
             with self._lock:
                 for (
@@ -515,7 +680,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
                     if op_type == self._OP_STORE:
                         store_info = self._pending_store_sizes.pop(fid, None)
-                        task_bytes = 0
+                        task_bytes = result_bools if type(result_bools) is int else 0
                         if ok and store_info is not None:
                             store_keys, sizes = store_info
                             for key, size in zip(store_keys, sizes, strict=True):
@@ -564,7 +729,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                 bitmap.set(i)
                             if lookup_keys is not None:
                                 loaded_keys.extend(lookup_keys)
-                        keys_accessed.extend(loaded_keys)
+                        if loaded_keys:
+                            access_batches.append(loaded_keys)
                         self._completed_loads[task_id] = bitmap
                         self._load_efd.notify()
 
@@ -594,14 +760,18 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             # listener cannot stall further demux iterations.
             if keys_stored:
                 self._publish_keys_stored(keys_stored, sizes_stored)
-            if keys_accessed:
-                self._notify_keys_accessed(keys_accessed)
+            # Eviction policies prioritize earlier keys within a request.
+            for keys_accessed in access_batches:
+                try:
+                    self._notify_keys_accessed(keys_accessed)
+                except Exception:
+                    logger.exception("L2 access notification failed")
             if keys_deleted:
                 self._notify_keys_deleted(keys_deleted, sizes_deleted)
-            # Unblock any synchronous ``delete()`` callers only AFTER
-            # ``_notify_keys_deleted`` has updated the base class byte
-            # accounting, so ``get_usage()`` never briefly reports stale
-            # (too-high) usage in the window between ``delete()``
-            # returning and the notify running.
-            for evt in delete_done_events:
-                evt.set()
+            # Byte accounting is complete and native listener callbacks
+            # from this drain are already in the queue.
+            for event, wait_for_delivery in delete_done_events:
+                if wait_for_delivery:
+                    self._notification_queue.put(event.set)
+                else:
+                    event.set()
