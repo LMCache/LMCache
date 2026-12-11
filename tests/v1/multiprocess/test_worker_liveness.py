@@ -549,41 +549,34 @@ def test_management_report_status_summarizes_liveness() -> None:
     assert "worker_liveness" not in ManagementModule(MagicMock()).report_status()
 
 
-def test_lmcache_driven_transfer_reports_registered_device_topology(
+def test_management_reports_registered_device_topology(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = _bare_gpu_module()
+    owner = MagicMock(spec=LMCacheDrivenTransferModule)
     entries = {
-        worker: ContextEntry(
-            cache_context=MagicMock(
-                device=torch.device("cuda", index),
-                report_status=MagicMock(return_value={}),
-            ),
-            model_name="model",
-            world_size=1,
-            token_hasher=TokenHasher(256),
-        )
+        worker: MagicMock(cache_context=MagicMock(device=torch.device("cuda", index)))
         for worker, index in enumerate((2, 2, 0))
     }
-    monkeypatch.setattr(module, "context_entries_snapshot", lambda: dict(entries))
+    owner.context_entries_snapshot.return_value = entries
+    management = ManagementModule(
+        MagicMock(), registration_targets={"register_kv_cache": owner}
+    )
     spec = MagicMock()
     spec.shares_host_dram.side_effect = lambda device: device.index == 2
-    monkeypatch.setattr(gpu_mod, "get_device_spec", lambda _: spec)
-
-    report = module.report_status()
-    assert report["registered_gpu_ids"] == [0, 1, 2]
-    assert report["device_shares_host_dram"] == {
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.modules.management.get_device_spec", lambda _: spec
+    )
+    assert management.report_status()["device_shares_host_dram"] == {
         "cuda:2": True,
         "cuda:0": False,
     }
+    owner.context_entries_snapshot.assert_called_once_with()
     assert spec.shares_host_dram.call_count == 2
-
     spec.shares_host_dram.side_effect = RuntimeError("device unavailable")
     entries.pop(2)
-    assert module.report_status()["device_shares_host_dram"] == {"cuda:2": None}
-
+    assert management.report_status()["device_shares_host_dram"] == {"cuda:2": None}
     entries.clear()
-    assert module.report_status()["device_shares_host_dram"] == {}
+    assert management.report_status()["device_shares_host_dram"] == {}
 
 
 def test_management_samples_node_memory_on_each_report(

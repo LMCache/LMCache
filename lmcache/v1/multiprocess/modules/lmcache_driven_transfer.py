@@ -62,7 +62,6 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -196,31 +195,6 @@ def _fold_shard_replication_desc(
             for g, r in zip(object_groups, replicas, strict=True)
         ),
     )
-
-
-def _device_shares_host_dram(
-    devices: Iterable[torch.device],
-) -> dict[str, bool | None]:
-    """Query shared host-DRAM topology once per distinct registered device.
-
-    Args:
-        devices: Registered cache-context devices from the current snapshot.
-
-    Returns:
-        A mapping from ``str(device)`` to ``True`` (confirmed shared host DRAM),
-        ``False`` (separate device memory), or ``None`` (unknown or query
-        failed). Empty when no devices are provided.
-    """
-    topology: dict[str, bool | None] = {}
-    for device in dict.fromkeys(devices):
-        try:
-            spec = get_device_spec(device.type)
-            shared = spec.shares_host_dram(device) if spec is not None else None
-        except Exception:
-            logger.exception("Could not query shared DRAM capability for %s", device)
-            shared = None
-        topology[str(device)] = shared
-    return topology
 
 
 @dataclass(eq=False)
@@ -705,20 +679,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """Return GPU transfer module status information.
 
         Returns:
-            A dict containing:
-                - ``registered_gpu_ids`` (``list[int]``): Registered instance
-                  IDs.
-                - ``cache_context_meta`` (``dict[str, dict]``): Per-instance
-                  model name, world size, and KV cache layout metadata.
-                - ``device_shares_host_dram`` (``dict[str, bool | None]``):
-                  Per-distinct-device shared host-DRAM capability from the same
-                  registration snapshot.
+            A dict containing registered GPU instance IDs and
+            per-instance KV cache layout metadata.
         """
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
-        entries = self.context_entries_snapshot()
 
-        for instance_id, entry in entries.items():
+        for instance_id, entry in self.context_entries_snapshot().items():
             registered_gpu_ids.append(instance_id)
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
@@ -730,9 +697,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         return {
             "registered_gpu_ids": registered_gpu_ids,
             "cache_context_meta": cache_context_meta,
-            "device_shares_host_dram": _device_shares_host_dram(
-                entry.cache_context.device for entry in entries.values()
-            ),
         }
 
     def close(self) -> None:

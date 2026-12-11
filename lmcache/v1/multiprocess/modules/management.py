@@ -24,7 +24,11 @@ from lmcache.v1.multiprocess.engine_module import (
     _LivenessTargets,
     drop_mirrored_instance_state,
 )
+from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+    LMCacheDrivenTransferModule,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.platform import get_device_spec
 
 logger = init_logger(__name__)
 
@@ -57,6 +61,24 @@ def _sample_daemon_mem_available() -> dict[str, int | str] | None:
     except (OSError, ValueError):
         return None  # procfs may be unavailable or malformed.
     return None
+
+
+def _device_shares_host_dram(
+    owner: LMCacheDrivenTransferModule,
+) -> dict[str, bool | None]:
+    """Query the host DRAM capability once per distinct registered device."""
+    entries = owner.context_entries_snapshot().values()
+    devices = dict.fromkeys(entry.cache_context.device for entry in entries)
+    topology = {}
+    for device in devices:
+        try:
+            spec = get_device_spec(device.type)
+            shared = spec.shares_host_dram(device) if spec is not None else None
+        except Exception:
+            logger.exception("Could not query shared DRAM capability for %s", device)
+            shared = None
+        topology[str(device)] = shared
+    return topology
 
 
 class ManagementModule(DiscoverableModule):
@@ -143,10 +165,12 @@ class ManagementModule(DiscoverableModule):
         return self._ctx
 
     def report_status(self) -> dict:
-        """Return daemon memory availability and worker liveness status.
+        """Return registered device topology, daemon memory and worker liveness.
 
         Returns:
             A dict containing:
+                - ``device_shares_host_dram`` when an LMCache-driven registration
+                  owner is present, keyed by the daemon-local device name.
                 - ``daemon_mem_available`` (``dict[str, int | str]``): Present
                   when Linux ``/proc/meminfo`` reports ``MemAvailable``, with
                   ``"bytes"`` and ``"source"`` keys.
@@ -155,6 +179,9 @@ class ManagementModule(DiscoverableModule):
                   reaper state, timeouts, and tracked instance count.
         """
         status: dict[str, object] = {}
+        owner = self._registration_targets.get("register_kv_cache")
+        if isinstance(owner, LMCacheDrivenTransferModule):
+            status["device_shares_host_dram"] = _device_shares_host_dram(owner)
         sample = _sample_daemon_mem_available()
         if sample is not None:
             status["daemon_mem_available"] = sample
