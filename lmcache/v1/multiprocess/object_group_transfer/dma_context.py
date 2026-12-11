@@ -114,6 +114,10 @@ class DMAContext(ABC):
         """
         on_done(True)
 
+    def abort(self) -> None:  # noqa: B027 -- on-stream contexts keep nothing
+        """Drop the steps kept since the last flush and fail a flush still
+        in progress."""
+
     @abstractmethod
     def close(self) -> None:
         """Release what the engine holds; called once, by the cache context."""
@@ -152,14 +156,23 @@ class RetrieveDMAContexts:
         transfer.
 
         Args:
-            transfers_ran: Whether every transfer ran; if not, nothing is
-                flushed.
+            transfers_ran: Whether every transfer ran; if not, the contexts
+                are aborted and nothing is flushed.
             on_done: Called once, on the thread of the last report: True if
                 every step was queued.
+
+        Raises:
+            Exception: What a context's flush raised; every context is
+                aborted first.
         """
         contexts = list(self._contexts.values())
-        if not transfers_ran or not contexts:
-            on_done(transfers_ran)
+        if not transfers_ran:
+            for context in contexts:
+                context.abort()
+            on_done(False)
+            return
+        if not contexts:
+            on_done(True)
             return
         unreported = set(range(len(contexts)))
         results: list[bool] = []
@@ -177,7 +190,12 @@ class RetrieveDMAContexts:
                 on_done(all(results))
 
         for index, context in enumerate(contexts):
-            context.flush(functools.partial(context_done, index))
+            try:
+                context.flush(functools.partial(context_done, index))
+            except Exception:
+                for other in contexts:
+                    other.abort()
+                raise
 
 
 _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(

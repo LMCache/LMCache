@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Sequence, cast
+from typing import Hashable, Mapping, Sequence, cast
 import enum
 
 # Third Party
@@ -50,8 +50,7 @@ class TransferEngine(enum.Enum):
     NVME_DMA = "nvme_dma"
     """Storage-backed object: a file read or write against GPU memory."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory. Not
-    implemented yet."""
+    """Object a peer owns: a transfer-channel read into GPU memory."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -66,10 +65,10 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 
 
 class _L1TagLookup:
-    """The storage manager's L1 tag lookup, held with the DMA contexts."""
+    """The memory tags of the server's L1s, held with the DMA contexts."""
 
-    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
-        self.get_l1_memory_tags = get_l1_memory_tags
+    def __init__(self, l1_memory_tags: Mapping[int, MemoryTags]) -> None:
+        self.l1_memory_tags = l1_memory_tags
 
     def close(self) -> None:
         """Nothing to release."""
@@ -92,14 +91,14 @@ def select_engine(
         L1 owns (host memory).
 
     Raises:
-        LookupError: The storage manager has no L1 with the owner's id.
-        KeyError: No engine moves objects with the L1's tags.
+        KeyError: The server has no L1 with the owner's id, or no engine
+            moves objects with the L1's tags.
     """
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
-    return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
+    return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
 _ENGINES: dict[TransferEngine, DMAEngine] = {
@@ -128,7 +127,7 @@ def stage(
 
     Raises:
         ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
@@ -143,27 +142,34 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    get_l1_memory_tags: Callable[[int], MemoryTags],
+    l1_memory_tags: Mapping[int, MemoryTags],
 ) -> None:
-    """Build and attach one context per engine.
+    """Build and attach GPU DMA and each engine the server's L1s select.
 
     Call once, before the first transfer. register_kv_cache does, for
     whatever cache context its hook returns.
 
     Args:
         cache_context: A cache context without DMA contexts.
-        get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
-            storage manager; select_engine asks it.
+        l1_memory_tags: The memory tags of the server's L1s by L1 manager
+            id; select_engine looks an object's L1 up in it.
 
     Raises:
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
+    engines = {TransferEngine.GPU_DMA} | {
+        ENGINE_BY_MEMORY_TAGS[tags]
+        for tags in l1_memory_tags.values()
+        if tags in ENGINE_BY_MEMORY_TAGS
+    }
     contexts: dict[Hashable, AttachedDMA] = {
-        _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
+        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
+            if engine not in engines:
+                continue
             context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
@@ -231,7 +237,7 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
             queued on return.
     """

@@ -769,22 +769,20 @@ class StorageManager:
         """
         return list(self._l1_managers)
 
-    def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
-        """Return the memory tags of the L1 manager with the given id.
+    def l1_memory_tags(self) -> dict[int, MemoryTags]:
+        """Return the memory tags of every L1 manager by its id.
 
-        Args:
-            l1_manager_id: The owner id on a memory object
-                (``MemoryObj.get_l1_manager``).
+        The id is the owner id on a memory object
+        (``MemoryObj.get_l1_manager``). The topology is fixed at startup, so
+        the mapping never changes.
 
         Returns:
-            The L1 manager's memory tags.
-
-        Raises:
-            LookupError: No L1 manager of this storage manager has that id.
+            A new dict from L1 manager id to that manager's memory tags.
         """
-        if l1_manager_id not in self._l1_managers_by_id:
-            raise LookupError(f"No L1 manager has id {l1_manager_id}")
-        return self._l1_managers_by_id[l1_manager_id].get_memory_tags()
+        return {
+            l1_manager_id: manager.get_memory_tags()
+            for l1_manager_id, manager in self._l1_managers_by_id.items()
+        }
 
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.

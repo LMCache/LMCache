@@ -132,7 +132,7 @@ class Setup:
             -(-tokens // CHUNK)
         )
         gds = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-        return attach_dma_contexts(context, lambda owner: gds)
+        return attach_dma_contexts(context, {OWNER: gds})
 
 
 @pytest.fixture

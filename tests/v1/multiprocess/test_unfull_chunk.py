@@ -478,7 +478,7 @@ def test_unfull_chunk_round_trip_carries_the_window_lead_block(
         ),
     )
     stub = attach_dma_contexts(
-        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.l1_memory_tags()
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -725,7 +725,7 @@ def test_unfull_chunk_direct_path_matches_the_staged_path(
     stored by either path loads bit-exactly by either, and a direct store
     writes only the blocks it copies."""
     stub = attach_dma_contexts(
-        _StubCacheContext(windows=windows), storage_manager.get_l1_memory_tags
+        _StubCacheContext(windows=windows), storage_manager.l1_memory_tags()
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -826,7 +826,7 @@ def test_unfull_chunk_stays_staged_without_the_batch_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stub = attach_dma_contexts(
-        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.l1_memory_tags()
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -909,7 +909,7 @@ def test_unfull_chunk_deferred_block_ids_are_staged_once_and_only_when_needed(
     front, whichever path each object takes."""
     windows = (CHUNK_SIZE, 8)
     stub = attach_dma_contexts(
-        _CountingStubCacheContext(windows), storage_manager.get_l1_memory_tags
+        _CountingStubCacheContext(windows), storage_manager.l1_memory_tags()
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)

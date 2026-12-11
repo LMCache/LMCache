@@ -21,12 +21,17 @@ from lmcache.usage_telemetry.l2_usage import InitializeL2ConnectorUsage
 from lmcache.usage_telemetry.mp import InitializeMPUsageContext
 from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
+    with_shadow_l1,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.distributed.transfer_channel import (
+    delete_transfer_channel_context,
+)
 from lmcache.v1.mp_observability.config import (
     ObservabilityConfig,
     add_observability_args,
@@ -145,6 +150,9 @@ class MPCacheServer:
         for module in reversed(self._modules):
             module.close()
         self._context.close()
+        # Last: the modules' cache contexts and the storage manager's peer
+        # adapters hold registrations on the transfer channel.
+        delete_transfer_channel_context()
         logger.info("MPCacheServer closed")
 
     # HTTP-layer passthroughs lost in the engine refactor.
@@ -428,6 +436,12 @@ def _start_cache_server(
                     exc_info=True,
                 )
                 mem_cfg.shm_name = ""
+
+    if mp_config.p2p_config.borrows:
+        # Borrowed peer chunks are indexed by a DRAM shadow L1.
+        storage_manager_config = with_shadow_l1(
+            storage_manager_config, MemorySegment.DRAM
+        )
 
     # blend engine: full per-chunk SWA KV (blended chunks reuse at arbitrary
     # positions). full_sw_kv widens attention groups only; recurrent groups
