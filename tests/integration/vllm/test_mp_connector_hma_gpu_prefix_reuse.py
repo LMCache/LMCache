@@ -3,6 +3,7 @@
 
 # Standard
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 # Third Party
@@ -39,50 +40,103 @@ def _make_hma_kv_cache_config(
     block_size: int, sliding_window: int, num_blocks: int = 2048
 ) -> KVCacheConfig:
     """Build a hybrid FullAttention + SlidingWindow KVCacheConfig."""
-    fa_spec = kv_cache_interface.FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-    )
-    sw_spec = kv_cache_interface.SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-        sliding_window=sliding_window,
-    )
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
+    if hasattr(kv_cache_interface, "KVCacheGroup"):
+        # Third Party
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
+        spec = kv_cache_interface.AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+        groups: list[Any] = [
+            kv_cache_interface.KVCacheGroup(
+                kv_cache_specs={"fa.0": spec},
+                manager_config=kv_cache_interface.ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=block_size,
+            ),
+            kv_cache_interface.KVCacheGroup(
+                kv_cache_specs={"sw.0": spec},
+                manager_config=kv_cache_interface.ManagerConfig(
+                    SlidingWindowManager,
+                    SlidingWindowManager.Params(sliding_window=sliding_window),
+                ),
+                block_size=block_size,
+            ),
+        ]
+    else:
+        fa_spec = kv_cache_interface.FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+        sw_spec = kv_cache_interface.SlidingWindowSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=sliding_window,
+        )
+        groups = [
             kv_cache_interface.KVCacheGroupSpec(
                 layer_names=["fa.0"], kv_cache_spec=fa_spec
             ),
             kv_cache_interface.KVCacheGroupSpec(
                 layer_names=["sw.0"], kv_cache_spec=sw_spec
             ),
-        ],
+        ]
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
     )
 
 
 def _make_full_attn_kv_cache_config(
     block_size: int, num_blocks: int = 2048
 ) -> KVCacheConfig:
-    fa_spec = kv_cache_interface.FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-    )
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
+    if hasattr(kv_cache_interface, "KVCacheGroup"):
+        # Third Party
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        fa_spec = kv_cache_interface.AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+        groups: list[Any] = [
+            kv_cache_interface.KVCacheGroup(
+                kv_cache_specs={"fa.0": fa_spec},
+                manager_config=kv_cache_interface.ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=block_size,
+            ),
+        ]
+    else:
+        fa_spec = kv_cache_interface.FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+        groups = [
             kv_cache_interface.KVCacheGroupSpec(
                 layer_names=["fa.0"], kv_cache_spec=fa_spec
             ),
-        ],
+        ]
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
     )
 
 
