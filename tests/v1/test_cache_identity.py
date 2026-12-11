@@ -2,6 +2,7 @@
 """Cache identity tag contracts."""
 
 # Standard
+from collections import UserString
 from dataclasses import replace
 
 # Third Party
@@ -10,6 +11,7 @@ import pytest
 
 # First Party
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     EncodedObjectKey,
@@ -52,6 +54,36 @@ def test_decode_tags_rejects_invalid_tokens(token: str) -> None:
 def test_identity_rejects_invalid_tags(tags: dict[str, str]) -> None:
     with pytest.raises(ValueError):
         ObjectKeyIdentity(chunk_hash=b"1234", kv_rank=1, model_name="model", tags=tags)
+
+
+def test_for_chunks_matches_constructed_identities() -> None:
+    chunks = [(b"1234", 1), (b"5678", 3)]
+
+    identities = ObjectKeyIdentity.for_chunks(
+        chunks, model_name="model", cache_salt="salt", tags={"b": "2", "a": "1"}
+    )
+
+    expected = [
+        ObjectKeyIdentity(h, r, "model", cache_salt="salt", tags={"a": "1", "b": "2"})
+        for h, r in chunks
+    ]
+    assert identities == expected
+    assert list(map(hash, identities)) == list(map(hash, expected))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"model_name": "bad@model"},
+        {"model_name": "model", "cache_salt": "bad/salt"},
+        {"model_name": "model", "tags": freeze_dict({"a": UserString("1")})},
+        {"model_name": "model", "tags": []},
+    ],
+)
+def test_for_chunks_checks_the_shared_fields(fields: dict) -> None:
+    with pytest.raises((ValueError, AttributeError)):
+        ObjectKeyIdentity.for_chunks([(b"1234", 0)], **fields)
+    assert ObjectKeyIdentity.for_chunks([], **fields) == []
 
 
 def test_encoded_object_key_round_trip_preserves_tags() -> None:
@@ -101,6 +133,12 @@ def test_request_tags_reach_expanded_object_keys() -> None:
         key.identity.tags == {"app": "v1", "tenant": "a"}
         for group in groups
         for key in group
+    )
+    assert ipc_key_to_object_keys(
+        ipc_key, [], [0, 1], DEFAULT_SHARD_REPLICATION_DESC
+    ) == [[], []]
+    assert groups[1][0] == ObjectKey(
+        b"1234", "model", groups[1][0].kv_rank, 1, tags={"app": "v1", "tenant": "a"}
     )
 
 

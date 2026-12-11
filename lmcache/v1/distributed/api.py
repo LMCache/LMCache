@@ -936,32 +936,39 @@ def ipc_key_to_object_keys(
         list[list[ObjectKey]]: The i-th element is the list of ObjectKeys
         for ``object_group_ids[i]``.
     """
-    cache_salt = ipc_key.cache_salt
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )
     tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
-    return [
-        [
-            ObjectKey(
-                chunk_hash=chunk_hash,
-                model_name=ipc_key.model_name,
-                kv_rank=kv_rank,
-                object_group_id=object_group_id,
-                cache_salt=cache_salt,
-                extra_attributes=extra_attributes,
-                tags=tags,
-            )
-            for chunk_hash in chunk_hashes
-            for kv_rank in _lookup_kv_ranks(
-                ipc_key,
-                shard_replication_desc.tp_replicas(object_group_id),
-                shard_replication_desc.dcp_shards(object_group_id),
-            )
-        ]
-        for object_group_id in object_group_ids
-    ]
+    if not chunk_hashes:
+        return [[] for _ in object_group_ids]
+
+    keys: list[list[ObjectKey]] = []
+    for object_group_id in object_group_ids:
+        kv_ranks = _lookup_kv_ranks(
+            ipc_key,
+            shard_replication_desc.tp_replicas(object_group_id),
+            shard_replication_desc.dcp_shards(object_group_id),
+        )
+        identities = ObjectKeyIdentity.for_chunks(
+            (
+                (chunk_hash, kv_rank)
+                for chunk_hash in chunk_hashes
+                for kv_rank in kv_ranks
+            ),
+            ipc_key.model_name,
+            object_group_id,
+            ipc_key.cache_salt,
+            tags,
+        )
+        keys.append(
+            [
+                ObjectKey(identity=i, extra_attributes=extra_attributes)
+                for i in identities
+            ]
+        )
+    return keys
 
 
 def ipc_key_to_grouped_object_keys(
@@ -1029,24 +1036,31 @@ def ipc_key_to_grouped_object_keys(
             )
         window = attn_desc.num_chunks_in_sw[object_group_id]
         num_kv_readers = shard_replication_desc.num_kv_readers(object_group_id)
-        for kv_rank in _lookup_kv_ranks(
+        kv_ranks = _lookup_kv_ranks(
             ipc_key,
             shard_replication_desc.tp_replicas(object_group_id),
             shard_replication_desc.dcp_shards(object_group_id),
-        ):
+        )
+        # One batch for the whole group, rank-major: row r is the r-th slice.
+        identities = ObjectKeyIdentity.for_chunks(
+            (
+                (chunk_hash, kv_rank)
+                for kv_rank in kv_ranks
+                for chunk_hash in chunk_hashes
+            ),
+            ipc_key.model_name,
+            object_group_id,
+            ipc_key.cache_salt,
+            tags,
+        )
+        num_chunks = len(chunk_hashes)
+        for row in range(len(kv_ranks)):
+            row_identities = identities[row * num_chunks : (row + 1) * num_chunks]
             rows.append(
                 GroupedObjectKeys(
                     keys=[
-                        ObjectKey(
-                            chunk_hash=chunk_hash,
-                            model_name=ipc_key.model_name,
-                            kv_rank=kv_rank,
-                            object_group_id=object_group_id,
-                            cache_salt=ipc_key.cache_salt,
-                            extra_attributes=extra_attributes,
-                            tags=tags,
-                        )
-                        for chunk_hash in chunk_hashes
+                        ObjectKey(identity=i, extra_attributes=extra_attributes)
+                        for i in row_identities
                     ],
                     object_group_id=object_group_id,
                     layout_desc=layout_desc,
