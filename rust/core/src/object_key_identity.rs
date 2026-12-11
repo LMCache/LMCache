@@ -163,7 +163,7 @@ impl ObjectKeyContext {
                 Ok(())
             };
 
-            if let Ok(dict) = tags.as_any().cast::<PyDict>() {
+            if let Ok(dict) = tags.as_any().cast_exact::<PyDict>() {
                 for (name, value) in dict {
                     insert_tag(name, value)?;
                 }
