@@ -22,28 +22,48 @@ export LMCACHE_DEVICE_BACKEND=npu
 KV='{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":6555}}'
 VLLM_ARGS=(--host 127.0.0.1 --max-model-len 2048 --max-num-seqs 1 --enforce-eager --gpu-memory-utilization 0.4 --no-enable-prefix-caching)
 
-ASCEND_RT_VISIBLE_DEVICES="${NPU_LMCACHE}" \
-    python -m lmcache.cli.main server \
-    --host 127.0.0.1 --port 6555 --http-host 127.0.0.1 --http-port 7555 \
-    --l1-size-gb 2 --no-l1-use-lazy --eviction-policy LRU \
-    --chunk-size 256 --supported-transfer-mode auto \
-    > "${LOG_DIR}/e2e-lmcache.log" 2>&1 &
-LMCACHE_PID=$!
+LMCACHE_PID=""
+BASELINE_PID=""
+LMCACHE_VLLM_PID=""
 
-ASCEND_RT_VISIBLE_DEVICES="${NPU_BASELINE}" \
-    python -m vllm.entrypoints.cli.main serve "${MODEL}" \
-    "${VLLM_ARGS[@]}" --port 9000 > "${LOG_DIR}/e2e-vllm-baseline.log" 2>&1 &
-BASELINE_PID=$!
+# $1 is the log path. The rest is the command. The subshell is not a session
+# leader, so setsid execs in place and the printed PID is the group leader.
+spawn_group() {
+    local log="$1"
+    shift
+    SPAWN_PID="$(
+        setsid "$@" >"${log}" 2>&1 &
+        echo "$!"
+    )"
+}
 
-ASCEND_RT_VISIBLE_DEVICES="${NPU_LMCACHE}" \
-    python -m vllm.entrypoints.cli.main serve "${MODEL}" \
-    "${VLLM_ARGS[@]}" --port 8000 --kv-transfer-config "${KV}" > "${LOG_DIR}/e2e-vllm-lmcache.log" 2>&1 &
-LMCACHE_VLLM_PID=$!
+_signal_group() {
+    local sig="$1" pid="$2"
+    [[ -n "${pid}" ]] || return 0
+    kill "-${sig}" -- "-${pid}" 2>/dev/null || kill "-${sig}" "${pid}" 2>/dev/null || true
+}
 
 cleanup_e2e() {
-    kill "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}" 2>/dev/null || true
-    wait "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}" 2>/dev/null || true
-    local f
+    local pid i alive f
+    local -a pids=()
+    for pid in "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}"; do
+        _signal_group TERM "${pid}"
+    done
+    for ((i = 0; i < 10; i++)); do
+        alive=0
+        for pid in "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}"; do
+            if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+                alive=1
+            fi
+        done
+        [[ "${alive}" -eq 0 ]] && break
+        sleep 1
+    done
+    for pid in "${LMCACHE_PID}" "${BASELINE_PID}" "${LMCACHE_VLLM_PID}"; do
+        _signal_group KILL "${pid}"
+        [[ -n "${pid}" ]] && pids+=("${pid}")
+    done
+    [[ ${#pids[@]} -eq 0 ]] || wait "${pids[@]}" 2>/dev/null || true
     for f in "${LOG_DIR}"/e2e-*.log; do
         [[ -f "${f}" ]] || continue
         redact_addresses < "${f}" > "${f}.tmp" && mv -f "${f}.tmp" "${f}" || rm -f "${f}.tmp"
@@ -51,6 +71,28 @@ cleanup_e2e() {
     cleanup_inner
 }
 trap cleanup_e2e EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+ASCEND_RT_VISIBLE_DEVICES="${NPU_LMCACHE}" \
+    spawn_group "${LOG_DIR}/e2e-lmcache.log" \
+    python -m lmcache.cli.main server \
+    --host 127.0.0.1 --port 6555 --http-host 127.0.0.1 --http-port 7555 \
+    --l1-size-gb 2 --no-l1-use-lazy --eviction-policy LRU \
+    --chunk-size 256 --supported-transfer-mode auto
+LMCACHE_PID="${SPAWN_PID}"
+
+ASCEND_RT_VISIBLE_DEVICES="${NPU_BASELINE}" \
+    spawn_group "${LOG_DIR}/e2e-vllm-baseline.log" \
+    python -m vllm.entrypoints.cli.main serve "${MODEL}" \
+    "${VLLM_ARGS[@]}" --port 9000
+BASELINE_PID="${SPAWN_PID}"
+
+ASCEND_RT_VISIBLE_DEVICES="${NPU_LMCACHE}" \
+    spawn_group "${LOG_DIR}/e2e-vllm-lmcache.log" \
+    python -m vllm.entrypoints.cli.main serve "${MODEL}" \
+    "${VLLM_ARGS[@]}" --port 8000 --kv-transfer-config "${KV}"
+LMCACHE_VLLM_PID="${SPAWN_PID}"
 
 wait_ready() {
     local url="$1" pid="$2" i

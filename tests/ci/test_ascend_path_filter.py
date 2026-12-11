@@ -195,10 +195,31 @@ def test_pick_free_npus_selects_free_and_rejects_busy(
     mod.main()
     assert capsys.readouterr().out.strip() == "1,2"
 
+    monkeypatch.setattr(sys, "argv", ["pick_free_npus.py", "0,1,2"])
+    mod.main()
+    assert capsys.readouterr().out.strip() == "1,2"
+
     for bad_arg in ("0,1", "1,1", "1,5", "1"):
         monkeypatch.setattr(sys, "argv", ["pick_free_npus.py", bad_arg])
         with pytest.raises(SystemExit):
             mod.main()
+
+
+def test_redact_addresses_keeps_cpp_and_pytest_ids() -> None:
+    """The :: rule redacts IPv6 without eating C++ namespaces or pytest node ids."""
+    text = (ASCEND_DIR / "setup-env.sh").read_text()
+    start = text.index("redact_addresses() {")
+    fn = text[start : text.index("\nfail() {", start)]
+    sample = "std::vector test.py::test_bar ::1 2001:db8::1\n"
+    res = subprocess.run(
+        ["bash", "-c", fn + '\nprintf "%s" "$1" | redact_addresses\n', "bash", sample],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "std::vector test.py::test_bar [redacted-ip] [redacted-ip]\n"
 
 
 def test_check_store_load_verifies_write_read_and_matching_text(

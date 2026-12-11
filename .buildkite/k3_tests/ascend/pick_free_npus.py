@@ -4,6 +4,9 @@
 Prints ``<id0>,<id1>`` (logical device IDs for ``ASCEND_RT_VISIBLE_DEVICES``)
 to stdout and exits non-zero if two free NPUs are not available.
 
+An explicit ID list may name more than two devices (a slice). The first two
+under 10% HBM are printed.
+
 Works on 910B, 910C, and inside containers with a subset of ``/dev/davinci*``
 nodes without ``npu-smi`` or DCMI ``ctypes`` bindings.
 
@@ -48,17 +51,20 @@ def main() -> None:
 
     if requested:
         if (
-            len(requested) != 2
+            len(requested) < 2
             or not all(x.isdigit() for x in requested)
-            or requested[0] == requested[1]
+            or len(set(requested)) != len(requested)
         ):
-            raise SystemExit(f"Ascend e2e needs two distinct NPU IDs, got {raw!r}")
-        chosen = [int(x) for x in requested]
-        for idx in chosen:
+            raise SystemExit(
+                f"Ascend e2e needs at least two distinct NPU IDs, got {raw!r}"
+            )
+        candidates = [int(x) for x in requested]
+        for idx in candidates:
             if idx >= count:
                 raise SystemExit(f"NPU {idx} is not visible ({count} visible)")
-            if _is_busy(idx):
-                raise SystemExit(f"NPU {idx} is busy; refusing to start e2e")
+        chosen = [idx for idx in candidates if not _is_busy(idx)][:2]
+        if len(chosen) < 2:
+            raise SystemExit("Ascend e2e needs two free NPUs")
     else:
         chosen = []
         for idx in range(count):

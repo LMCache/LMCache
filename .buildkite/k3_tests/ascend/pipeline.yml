@@ -34,6 +34,7 @@ steps:
 
   - label: "vLLM + LMCache E2E (Ascend)"
     key: "ascend_vllm_e2e"
+    depends_on: "ascend_npu_unit_tests"
     timeout_in_minutes: 30
     concurrency: 1
     concurrency_group: "lmcache/ascend-910b"

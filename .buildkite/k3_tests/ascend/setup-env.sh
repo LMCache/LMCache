@@ -21,7 +21,7 @@ redact_addresses() {
         -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/[redacted-ip]/g' \
         -e 's/\b([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/[redacted-mac]/g' \
         -e 's/\b([0-9A-Fa-f]{0,4}:){3,7}[0-9A-Fa-f]{0,4}\b/[redacted-ip]/g' \
-        -e 's/(^|[^0-9A-Fa-f:])::[0-9A-Fa-f:.]*/\1[redacted-ip]/g'
+        -e 's/(^|[^A-Za-z0-9_:])::[0-9A-Fa-f:.]*/\1[redacted-ip]/g'
 }
 
 fail() {
@@ -75,6 +75,8 @@ else
 fi
 cp -a "${PLUGIN_ROOT}" "${WORK_DIR}/LMCache-Ascend"
 PLUGIN_DIR="${WORK_DIR}/LMCache-Ascend"
+# A pre-provisioned checkout is copied as-is. A stale CMakeCache.txt aborts the next cmake.
+rm -rf "${PLUGIN_DIR}/build"
 
 git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || fail "LMCache checkout is not a git work tree"
@@ -93,7 +95,7 @@ unset NO_NATIVE_EXT NO_CUDA_EXT
 unset BUILDKITE_AGENT_ACCESS_TOKEN BUILDKITE_AGENT_ENDPOINT \
     BUILDKITE_COMMAND_EVAL BUILDKITE_PLUGINS_ENABLED BUILDKITE_SCRIPT_PATH
 
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:${ASCEND_HOME_PATH}/$(uname -i)-linux/devlib"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:${ASCEND_HOME_PATH}/$(uname -m)-linux/devlib"
 for _inc in "${ASCEND_HOME_PATH}"/*/pkg_inc /usr/local/Ascend/cann-*/aarch64-linux/pkg_inc; do
     if [[ -d "${_inc}" ]]; then
         export CPLUS_INCLUDE_PATH="${_inc}:${CPLUS_INCLUDE_PATH:-}"
