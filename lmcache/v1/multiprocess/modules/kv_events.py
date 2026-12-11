@@ -46,6 +46,14 @@ from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
 
 _KIND_LOST = "lost"
+# The bus types this channel receives; recovery only waits on these.
+_KV_EVENT_TYPES = (
+    EventType.MP_TOKENS,
+    EventType.MP_STORE_BINDINGS_RELEASED,
+    EventType.L1_WRITE_FINISHED,
+    EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
+    EventType.L1_KEYS_EVICTED,
+)
 _TOKEN_BINDING_CACHE_SIZE = 65536
 _ChunkKey = tuple[str, int, str, tuple[tuple[str, str], ...], bytes]
 
@@ -223,13 +231,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         if not self._kv_events_enabled:
             return
         self._ctx.event_bus.subscribe_drops(self._record_kv_event_loss)
-        for event_type in (
-            EventType.MP_TOKENS,
-            EventType.MP_STORE_BINDINGS_RELEASED,
-            EventType.L1_WRITE_FINISHED,
-            EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
-            EventType.L1_KEYS_EVICTED,
-        ):
+        for event_type in _KV_EVENT_TYPES:
             self._ctx.event_bus.subscribe(event_type, self._record_kv_event)
         register_gauge(
             "lmcache.kv_events",
@@ -446,10 +448,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             prepared[chunk] = binding, packed
             parent = binding.block_hashes[-1]
         with self._kv_event_lock:
-            if (
-                self._discard_until_empty
-                or self._ctx.event_bus.dropped_events_count() > self._kv_event_dropped
-            ):
+            if self._event_loss_active():
                 raise InvalidRequestError(
                     "native STORE binding unavailable during event loss recovery"
                 )
@@ -470,6 +469,20 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         with self._kv_event_lock:
             state = self._bound.get(_chunk_key(key))
             return (state.binding, state.token_bytes) if state is not None else None
+
+    def _event_loss_active(self) -> bool:
+        """Whether event loss still bars native STORE bindings.
+
+        Caller must hold ``_kv_event_lock``.
+
+        Returns:
+            True while a drop is unaccounted for, or queued events this channel
+            receives have yet to be discarded.
+        """
+        return (
+            self._discard_until_empty
+            or self._ctx.event_bus.dropped_events_count() > self._kv_event_dropped
+        )
 
     def _collect_binding(self, chunk: _ChunkKey) -> None:
         state = self._bound.get(chunk)
@@ -516,15 +529,17 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 self._announced.clear()
                 self._append_kv_event(_KIND_LOST, "", [])
             # Read the drop count before the queue: later overflow stays detectable.
-            self._discard_until_empty = self._ctx.event_bus.queue_depth() > 0
+            # Only subscribed types count: an unsubscribed event is never
+            # delivered here, so it could never establish the empty boundary
+            # and would hold admission closed for good.
+            self._discard_until_empty = (
+                self._ctx.event_bus.queue_depth_of(_KV_EVENT_TYPES) > 0
+            )
 
     def _record_kv_event(self, event: Event) -> None:
         """Translate bus events to ordered records; token bindings precede writes."""
         with self._kv_event_lock:
-            if (
-                self._discard_until_empty
-                or self._ctx.event_bus.dropped_events_count() > self._kv_event_dropped
-            ):
+            if self._event_loss_active():
                 self._record_kv_event_loss()
                 return
             if event.event_type == EventType.MP_STORE_BINDINGS_RELEASED:

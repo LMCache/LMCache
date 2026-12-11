@@ -44,10 +44,13 @@ EventBus loss invalidates ownership and announcement state and appends a loss
 marker. Recovery reads the drop count before checking whether the queue is
 empty. If a producer refilled the queue during loss notification, the module
 discards queued events through an observed empty boundary, including the final
-event that establishes that boundary. Any overflow after that observation has
-a newer count and triggers another reset. A surviving queued completion cannot
-reconstruct readiness across a dropped eviction. Every required object must
-subsequently report a committed copy before another Stored is emitted.
+event that establishes that boundary. Only the types this channel subscribes to
+count towards that boundary: an event it never receives cannot establish one,
+so counting it would hold recovery open for good. Any overflow after that
+observation has a newer count and triggers another reset. A surviving queued
+completion cannot reconstruct readiness across a dropped eviction. Every
+required object must subsequently report a committed copy before another Stored
+is emitted.
 
 ## Token bindings
 
@@ -107,3 +110,5 @@ then. Replay still uses the existing chunk records. Event loss drops
 pending and retained bindings together with the residency projection.
 Admission rejects supplied bindings while loss recovery is discarding queued
 events, since a release could otherwise be discarded without its reservation.
+A rejected store emits no event of its own, so recovery must not depend on one
+to end: admission would otherwise stay closed until the server restarts.

@@ -143,6 +143,54 @@ def test_event_loss_discards_native_binding_even_with_pending_store() -> None:
     assert module.get_store_binding(obj) is None
 
 
+@pytest.mark.parametrize(
+    "refill",
+    [
+        pytest.param(EventType.L1_WRITE_FINISHED, id="kv-refill"),
+        pytest.param(EventType.L1_EVICTION_LOOP_TICK, id="non-kv-refill"),
+    ],
+)
+def test_loss_recovery_readmits_a_bound_store_once_the_bus_drains(
+    refill: EventType,
+) -> None:
+    """A drained bus readmits bound STOREs, whatever refilled it during loss.
+
+    A producer can publish while the loss callback runs, so the queue is
+    non-empty when the callback samples it.  Recovery must not depend on the
+    refilled event being one the KV channel subscribes to: a bound STORE is
+    rejected before it can emit any event of its own, so a rejection that
+    outlives the drain locks the channel out for good.
+    """
+    bus = EventBus(EventBusConfig(max_queue_size=1))
+    refilled = False
+
+    def refill_during_loss() -> None:
+        nonlocal refilled
+        if not refilled:
+            refilled = True
+            bus.publish(Event(refill, metadata={"keys": [], "l1_tag": "_default"}))
+
+    bus.subscribe_drops(refill_during_loss)
+    module, _ = _event_module(bus=bus)
+    obj = _event_key(1)
+    binding = EventBinding(PROFILE, (1, 2), None)
+    key = replace(
+        IPCCacheServerKey.from_token_ids(
+            "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+        ),
+        event_bindings=(binding,),
+    )
+
+    for i in range(3):  # Overflow, so the drop callback runs and refills the queue.
+        bus.publish(Event(EventType.MP_LOOKUP, metadata={"l1_tag": str(i)}))
+    bus.stop()  # Drains, then notifies the drop callback.
+    bus.stop()  # Drains what the callback published.
+
+    assert bus.queue_depth() == 0
+    module.bind_store(key, [obj], PROFILE, 4, "after-drain")
+    assert module.get_store_binding(obj) == (binding, key.token_bytes)
+
+
 _FIRST = EventBinding(PROFILE, (10, 11), None)
 _SECOND = EventBinding(PROFILE, (12, 13), 11)
 
