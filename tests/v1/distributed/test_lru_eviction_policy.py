@@ -14,7 +14,11 @@ These tests verify the basic functionality of the LRUEvictionPolicy:
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.eviction_policy import LRUEvictionPolicy
+from lmcache.v1.distributed.config import EvictionConfig
+from lmcache.v1.distributed.eviction_policy import (
+    CreateEvictionPolicy,
+    LRUEvictionPolicy,
+)
 from lmcache.v1.distributed.internal_api import (
     EvictionDestination,
 )
@@ -474,3 +478,13 @@ def test_backing_notification_order_does_not_override_lru_recency():
     assert policy.get_eviction_actions(0.5)[0].keys == keys[:2]
     policy.on_keys_touched([keys[0]])
     assert policy.get_eviction_actions(0.5)[0].keys == keys[1:3]
+
+
+def test_factory_lru_only_tracks_backing_when_preference_enabled():
+    """An LRU configured without the preference retains ordinary eviction."""
+    pending, backed = map(make_key, range(2))
+    policy = CreateEvictionPolicy(EvictionConfig(eviction_policy="LRU"))
+    policy.on_keys_created([pending])
+    policy.on_keys_created([backed])
+    policy.mark_l2_backed([backed])
+    assert policy.get_eviction_actions(0.5)[0].keys == [pending]

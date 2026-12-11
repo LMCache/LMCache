@@ -164,9 +164,13 @@ any remaining slots in LRU order. See the
 Filesystem integration coverage exercises storing and reloading objects,
 victim selection against an unbacked L1 object, withdrawing that preference
 after L2 deletion or adapter removal, and a deliberately delayed pending
-store. The LRU tracks backed entries by recency so sparse backing does not
-require scanning the full L1 to find backed candidates. GPU throughput
-comparisons still need further validation.
+store. When enabled, the LRU tracks backed entries by recency so sparse backing
+does not require scanning the full L1. An earlier GPU comparison on commit
+`6227b86c` (40 sessions, three turns, 1 GiB L1) measured 249.63 and 252.08 output
+tokens/s with the option off, and 254.68 and 251.45 with it on. This limited
+sample predates the default-path optimization and does not establish a
+throughput improvement; larger workloads and output differences between runs
+need further investigation.
 
 ## License
 

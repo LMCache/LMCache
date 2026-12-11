@@ -22,7 +22,7 @@ def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
         An instance of the specified eviction policy.
     """
     if eviction_config.eviction_policy == "LRU":
-        return LRUEvictionPolicy()
+        return LRUEvictionPolicy(track_l2_backing=eviction_config.prefer_l2_backed)
     elif eviction_config.eviction_policy == "ARC":
         return ARCEvictionPolicy()
     elif eviction_config.eviction_policy == "IsolatedLRU":

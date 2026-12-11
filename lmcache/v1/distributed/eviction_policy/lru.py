@@ -41,6 +41,7 @@ class LRUEvictionPolicy(EvictionPolicy):
     def __init__(
         self,
         default_destination: EvictionDestination = EvictionDestination.DISCARD,
+        track_l2_backing: bool = True,
     ):
         """
         Initialize the LRU eviction policy.
@@ -48,12 +49,14 @@ class LRUEvictionPolicy(EvictionPolicy):
         Args:
             default_destination: The default destination for evicted objects.
                 Defaults to DISCARD.
+            track_l2_backing: Maintain the index for L2-backed preference.
         """
         # Lock for thread-safe operations
         self._lock = threading.Lock()
 
         # OrderedDict to maintain LRU order - keys at the beginning are oldest
         self._order: OrderedDict[ObjectKey, None] = OrderedDict()
+        self._track_l2_backing = track_l2_backing
         self._positions: dict[ObjectKey, int] = {}
         self._next_position = 0
         self._l2_backed: dict[ObjectKey, int] = {}
@@ -97,7 +100,8 @@ class LRUEvictionPolicy(EvictionPolicy):
                 else:
                     # Add new key at the end (most recently used)
                     self._order[key] = None
-                self._update_position(key)
+                if self._track_l2_backing:
+                    self._update_position(key)
 
     def on_keys_touched(self, keys: list[ObjectKey]):
         """
@@ -116,7 +120,8 @@ class LRUEvictionPolicy(EvictionPolicy):
                 if key in self._order:
                     # Move to end (most recently used)
                     self._order.move_to_end(key)
-                    self._update_position(key)
+                    if self._track_l2_backing:
+                        self._update_position(key)
 
     def on_keys_removed(self, keys: list[ObjectKey]):
         """
@@ -133,7 +138,7 @@ class LRUEvictionPolicy(EvictionPolicy):
                 # Remove from LRU order tracking
                 if key in self._order:
                     del self._order[key]
-                    del self._positions[key]
+                    self._positions.pop(key, None)
                     position = self._l2_backed.pop(key, None)
                     if position is not None:
                         del self._backed_order[position]
