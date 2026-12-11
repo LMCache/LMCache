@@ -171,6 +171,10 @@ tokens/s with the option off, and 254.68 and 251.45 with it on. This limited
 sample predates the default-path optimization and does not establish a
 throughput improvement; larger workloads and output differences between runs
 need further investigation.
+In a 100,000-key CPU microbenchmark, maintaining the enabled recency index
+increased the median time for 500,000 touches from 0.103 s to 0.237 s; with
+the option disabled it was 0.102 s. This measures a synthetic operation, not
+end-to-end serving overhead.
 
 ## License
 
