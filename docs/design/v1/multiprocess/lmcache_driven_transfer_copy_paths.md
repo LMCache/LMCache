@@ -202,13 +202,15 @@ before the handler returns today.
 | `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
 | `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
 | `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
+| An `AssembledChunk` (row spans of other objects); its sources must be in `(DRAM, LOCAL)` or `(CXL, LOCAL)` L1s, or no L1 | Assembled DMA | one strided H2D tensor copy per (source, kernel group) into the staging region | `kernel`, staged per batch |
 
 `select_engine` reads the owner id on the object (`get_l1_manager`), asks
 the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
 handed over in `build_dma_contexts`) and looks the engine up in
 `ENGINE_BY_MEMORY_TAGS`. The object's class decides nothing: a
 `BorrowedMemoryObj` of a `(CXL, SHADOW)` L1 has a host pointer and is moved by
-GPU DMA. Tags without an entry raise `KeyError`.
+GPU DMA. Tags without an entry raise `KeyError`. An assembled chunk is
+recognized before any tag lookup: it has no L1 of its own.
 
 `split_into_runs` cuts the group's chunks into consecutive runs of one engine
 and each copy path gets its run as a `[start, end)` chunk range over the full
@@ -317,6 +319,41 @@ That engine is not part of this package yet. `select_engine` already routes
 peer-owned objects to `NIC_DMA`, and its steps already go to
 `NicDmaContext`, so the copy paths do not change when it arrives
 (RFC #6399).
+
+### Assembled DMA
+
+A chunk that is not stored in the reader's form (one TP rank's heads held by
+objects stored at another TP size) arrives as an `AssembledChunk`
+(`lmcache/v1/common/assembled_chunk.py`): per source object, one `RowSpan`
+`(src_offset, dst_offset, width)` per kernel group. `AssembledDmaEngine`
+(`assembled_dma.py`) stages it with one strided copy per (source, kernel group),
+after merging parts of one source whose spans are adjacent in both rows:
+`width` bytes per row, `kv_size * L * T` rows, source pitch = the source
+row, destination pitch = the staging slot's row. The slot then holds an
+ordinary chunk and the block kernel is unchanged:
+
+```
+source objects --2-D H2D, span columns only--> staging slot --kernel--> paged KV
+```
+
+PCIe moves only the reader's bytes, once. Each copy is a strided tensor
+copy, which every device supports. It is not a 2-D DMA: PyTorch first
+gathers the columns on the host into a temporary pageable buffer, so on
+CUDA each copy also costs a host copy of its bytes and waits for the stream
+before it starts. A source must have host
+bytes on this node: `AssembledDmaContext` refuses a step unless every
+source's L1 tags select GPU DMA with `LOCAL` residency
+(`engines.has_local_host_bytes`). That refuses GDS and peer-owned objects,
+and also a borrow from shared CXL
+memory, which GPU DMA moves but which has no local tensor or pointer. A
+source whose host tensor is gone (an invalidated object) is refused too, and
+every chunk's spans are checked before any copy is queued. The lookup view
+counts a cross-TP hit by the same `has_local_host_bytes`.
+
+Assembled chunks always take the kernel path: `AssembledDmaContext` never
+takes the direct path. On the direct path each
+(kv, layer, block) entry would become one 2-D entry per source, multiplying
+entries that already cost ~0.6 us of CPU each.
 
 ## Problem
 
