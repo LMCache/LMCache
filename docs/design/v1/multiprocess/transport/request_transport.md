@@ -106,10 +106,13 @@ An affinity handler may return a `Deferred[T]`
 (`lmcache/v1/multiprocess/deferred.py`) when its answer is not known yet. Its
 worker then serves other clients, and the reply is sent when the `Deferred`
 completes. The contract still holds: the pool keeps the same client's later
-affinity handlers waiting until then. The sync and aio servers send the
-reply from the worker; the native server sends it from the thread that
-completes the `Deferred`. If the server closes first, the request and
-those waiting behind it fail.
+affinity handlers waiting until then, unless the handler called
+`allow_overlap()` on the `Deferred`: the key is then free when the handler
+returns. The sync and aio servers send the
+reply from the worker, or for an overlap-allowed `Deferred` from the thread
+that completes it; the native server always sends it from that thread. If
+the server closes first, the request and those waiting behind it fail; an
+overlap-allowed one is left to whoever completes its `Deferred`.
 Handlers without client affinity may not return a `Deferred`.
 
 Ordering is neither guaranteed nor needed. When two requests are causally

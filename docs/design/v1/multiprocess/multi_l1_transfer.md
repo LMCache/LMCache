@@ -49,7 +49,7 @@ class DMAContext(ABC):
     def run_step(self, step: StepTransfer) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
-    def flush(self, on_done) -> None: ...   # reports when all is queued
+    def flush(self, on_done) -> None: ...   # reports how the retrieve ended
 
     @abstractmethod
     def close(self) -> None: ...            # release what it holds
@@ -59,8 +59,8 @@ class DMAContext(ABC):
 |---|---|---|---|
 | context class | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
 | `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | aligned I/O overlapped on slot streams, else False | False |
-| `run_step`, `flush` | default (on-stream) | default (on-stream), in its own slots | `run_step` rejects the step: not implemented |
-| `close` | nothing to release | drains its slot streams, deregisters its slots | nothing to release |
+| `run_step`, `flush` | default (on-stream) | default (on-stream), in its own slots; with slot streams, queued for its pipeline thread | `run_step` rejects the step: not implemented |
+| `close` | nothing to release | finishes what is queued, drains its slot streams, deregisters its slots | nothing to release |
 
 Every engine states its bulky-transfer path and what it releases; only
 `run_step` and `flush` have a default.
@@ -80,7 +80,9 @@ transfer package, so it sees them as `AttachedDMA` objects that only need
 
 `dma_context.py` also holds `RetrieveDMAContexts` and
 `retrieve_dma_contexts`, which note the contexts one retrieve used and flush
-them.
+them. A flush reports a `DMAFlushResult`: `OK`, `FAILED`
+(the cache context's stream waits for anything still in flight) or
+`UNCONFIRMED` (a DMA may still run, and nothing waits for it).
 
 ## Adding resources to an engine
 
@@ -185,15 +187,52 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   `io_concurrency > 0`, each the size of its staging region with whole
   aligned pages of slab space. A retrieve also needs host block ids with no
   block written twice. Any other run is staged in order.
-- **Overlap.** Chunk i goes to slot stream i % n, after the cache context's
-  stream. A read is checked (`synchronize_and_check`), then scattered and
-  waited for before its slot is reused. A write is gathered, zero-padded to
-  a page, written, and checked. Nothing is in flight when the run returns.
-- **Failure.** A short transfer raises `GdsIOError` after every slot stream
-  drained. If one cannot be drained, the context raises
-  `UnconfirmedDMAError` and never uses or frees its slots again. `retrieve`
-  then keeps the read locks and `store` keeps the write reservations, and
-  both raise, so the engine gets no completion event.
+- **Pipeline thread.** One thread per context alone queues on the slot
+  streams and drains them. A retrieve handler (inside
+  `retrieve_dma_contexts`) clones the run's block ids, queues the run and
+  returns. The handler waits instead when order matters: for an ordered
+  step (it stages in the same slots, on the cache context's stream), and
+  for a run with a block that another chunk of the group also writes, since
+  the handler queues that chunk next, maybe on another engine's stream. A
+  caller outside `retrieve_dma_contexts` (a store) always waits. A waited
+  run owns a clone of its block ids too: if its slot stream will not drain,
+  a kernel may still read them after the next request restaged the buffer.
+- **Overlap.** Chunks take the slot streams round robin. Each waits for an
+  event recorded on the cache context's stream when its run was queued, not
+  for the whole stream: the next request may have queued on it since. A
+  read is checked (`synchronize_and_check`), then its scatter is queued.
+  The host does not wait for the scatter: the slot's next read is queued
+  behind it on the same stream, and the step is kept until an event
+  recorded behind the scatter has signalled. A write is gathered,
+  zero-padded to a page, written, and checked. The next request's chunks
+  take slots as they free up.
+- **Completion.** `flush` queues a marker. Once the retrieve's own reads
+  are checked and their scatters queued, the cache context's stream waits
+  for the last scatter event of each slot stream the retrieve used. Then
+  the pipeline reports `OK`, and the handler's completion records its event
+  on the cache context's stream, behind those waits. The engine waits for
+  that event before it uses the blocks, as with GPU DMA. The reply is a
+  `Deferred`.
+- **Requests overlap.** The context answers `requests_may_overlap()` with
+  True, so the client's next request starts before the reply. Measured in
+  cuFile compat mode (Llama-3.1-8B, 16 clients, `io_concurrency` 4): 20.4
+  to 21.9 req/s and 623 to 680 ms TTFT p50, against 15.0 to 15.2 req/s and
+  960 to 972 ms with the reply awaited.
+- **Failure.** A short transfer drains every slot stream and reports
+  `FAILED` for every request with a chunk in the slots (the drain loses
+  their reads too): read locks are released and the reply is False. If a
+  slot stream cannot be drained, its DMA may still run: the slots are never
+  used or freed again, and each of those requests makes the cache context's
+  stream wait for an event recorded on that slot stream. It reports
+  `FAILED`, so the completion event and the read-lock release come after
+  the DMA. If the DMA never ends, neither does the event: the engine keeps
+  the blocks. Only if that event cannot be recorded or waited for is the
+  request `UNCONFIRMED`: `retrieve` keeps the read locks and the reply is
+  an `UnconfirmedDMAError`. Later requests use no slot and report `FAILED`.
+  Outside `retrieve_dma_contexts` (a store) the two cases raise
+  `GdsIOError` and `UnconfirmedDMAError`, as before.
+- **Close.** The pipeline finishes what is queued, then the slot streams
+  and slots are released. A transfer that arrives later raises.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.

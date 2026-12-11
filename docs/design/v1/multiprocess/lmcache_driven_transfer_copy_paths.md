@@ -76,12 +76,13 @@ class DMAContext:                    # the on-stream default
         )
         step.launch_kernels(self._staging, step.block_ids)
     def flush(self, on_done):        # once per retrieve; nothing is pending
-        on_done(True)
+        on_done(DMAFlushResult.OK)
 ```
 
 | Engine | When its bytes are in the staging | Its context |
 |---|---|---|
-| GPU DMA, NVMe DMA (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
+| GPU DMA, NVMe DMA in order (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
+| NVMe DMA with `io_concurrency` > 0 (off-stream) | Each read is checked on the host before its scatter is queued. | `NvmeDmaContext`: runs and steps are queued for its pipeline thread; `flush` reports once nothing of the retrieve is in flight. See [multi_l1_transfer.md](multi_l1_transfer.md#nvme-dma-overlapped-aligned-io). |
 | NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it will keep each step in `run_step` and submit one batched read and the kernels in `flush`. The engine is not implemented yet, so `run_step` raises `NotImplementedError`. |
 
 `engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;
@@ -92,29 +93,33 @@ A new off-stream engine subclasses `DMAContext`, overrides `run_step` and
 
 A caller that can wait does not tell the two apart. It runs the transfers of
 one retrieve inside `retrieve_dma_contexts()` and asks to be called back
-once all of the retrieve's device work is queued on the stream:
+once the outcome of all its device work is known:
 
 ```python
 with retrieve_dma_contexts() as dma_contexts:
     ...  # the retrieve's transfers
-    dma_contexts.flush(transfers_ran, on_done)
+    dma_contexts.flush(handler_outcome, on_done)
 ```
 
-`RetrieveDMAContexts` holds the context of each engine the retrieve used.
+`RetrieveDMAContexts` holds each context the retrieve used. `flush` flushes
+each once, also after a transfer raised (work may still be in flight), then
+calls `on_done` once with the worst of `handler_outcome` and the contexts'
+results. With only on-stream steps that is before `flush` returns.
 
-| The retrieve | `dma_contexts.flush` |
-|---|---|
-| ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `flush` returns. |
-| had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now |
+| `DMAFlushResult` | Meaning | What the retrieve does |
+|---|---|---|
+| `OK` | every step's kernels are queued behind its bytes | completes |
+| `FAILED` | a transfer failed; the cache context's stream waits for anything still in flight | fails; its read locks are released behind the completion event |
+| `UNCONFIRMED` | a DMA may still be running and nothing waits for it | answers with `UnconfirmedDMAError`; its read locks are kept |
 
 A context that defers takes a completion callback and knows nothing about
 requests or responses. Its contract:
 
-- It calls `on_done` once; a failure is `on_done(False)`. A second call is
-  ignored.
-- It may call `on_done` after `flush` returned and from any thread.
-  `RetrieveDMAContexts.flush` counts each context once under a lock, and
-  `_RetrieveCompletion.finish` may run on any thread.
+- It calls `on_done` once, on any thread, possibly after `flush` returned;
+  a second call is ignored.
+- It reports once the cache context's stream waits for whatever of this
+  flush is still in flight, or `UNCONFIRMED`.
+- When closed, it reports what it still holds.
 - Every step is described against a staging whose slots start at 0, and the
   next step reuses them. A context that keeps several steps therefore stages
   each in slots of its own, and passes that staging to the step's
@@ -131,14 +136,26 @@ A store is a step with direction D2H: `run_step` queues the kernels first
 and stages out after them.
 
 **The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
-either kind. It passes `_RetrieveCompletion.finish(succeeded)` to
+either kind. It passes `_RetrieveCompletion.finish(outcome)` to
 `dma_contexts.flush`; `finish` records the completion event behind the last
 kernel, queues the read-lock release, publishes `MP_RETRIEVE_END` and
-answers, once. A context that reports after its flush returned does so after
-the handler returned, so the handler returns a `Deferred[tuple[bytes, bool]]`
+answers, once. On `UNCONFIRMED` it releases nothing: the reply is an
+`UnconfirmedDMAError` and the engine gets no completion event.
+
+A context that reports after its flush returned does so after the handler
+returned, so the handler returns a `Deferred[tuple[bytes, bool]]`
 (`lmcache/v1/multiprocess/deferred.py`) that `finish` completes; while it is
 pending the pool holds the client's later handlers (see
-[request_transport.md](transport/request_transport.md)).
+[request_transport.md](transport/request_transport.md)). The handler lifts
+that with `Deferred.allow_overlap()` when every context of the retrieve
+answers `requests_may_overlap()` with True (default False): such a context
+keeps its own slots, streams and block ids, so the next handler shares
+nothing in flight. Replies may then arrive out of request order.
+
+STORE does not use `retrieve_dma_contexts()`: each transfer returns with
+nothing in flight, and the handler commits and answers before it returns.
+Answering later was measured and dropped: stores then queued faster than
+the disk took them.
 
 A late report, as the NIC engine of part 4 will make it:
 
@@ -157,15 +174,15 @@ sequenceDiagram
     T ->> P: submit(handler), returns a future
     P ->> H: retrieve(...)
     Note over H: inside entry.running_retrieve(): run the transfers, build C, entry.add_pending_retrieve(C)
-    H ->> D: flush(transfers_ran, C.finish)
+    H ->> D: flush(handler_outcome, C.finish)
     D ->> E: flush(on_done), once per context
     Note over E: keeps its steps and starts the reads (on-stream contexts call on_done here)
     E -->> D: returns without reporting
     D -->> H: returns, C.finish not called yet
     H -->> P: Deferred, not completed
-    Note over P: the worker serves other clients, this client's next request waits
-    E ->> D: on_done(True) once its kernels are queued, from any thread
-    D ->> C: finish(True) after the last context reported
+    Note over P: the worker serves other clients, this client's next request waits (unless the Deferred allows overlap)
+    E ->> D: on_done(OK) once its kernels are queued, from any thread
+    D ->> C: finish(OK) after the last context reported
     Note over C: record the event behind the kernels, release the read locks, publish MP_RETRIEVE_END
     C ->> P: Deferred.set_result((event handle, True)) posts a resume
     P -->> T: the worker completes the future, then runs the waiting requests
@@ -180,7 +197,8 @@ A retrieve is always answered and its read locks released once: a flush
 that raises or an error while completing answers False or the error.
 Unregister, reap and shutdown close the `ContextEntry`, which waits for
 handlers inside `ContextEntry.running_retrieve` (all of a retrieve's device
-work), fails its pending retrieves, then closes the cache context; a handler
+work), closes the DMA contexts so each reports what it had in flight, fails
+the retrieves nobody reported, then closes the cache context; a handler
 that gets there after the close is refused without touching the context.
 Neither the reply nor the completion holds the entry, so IPC memory is still
 reclaimed.
@@ -193,9 +211,10 @@ report every flush.
 
 **Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
 object fails at its first such step with `NotImplementedError`, as before
-(no tokens reported, read locks released, the reply is False). Every
-context reports before its flush returns, so every `Deferred` is completed
-before the handler returns today.
+(no tokens reported, read locks released, the reply is False). The NVMe
+context with `io_concurrency` > 0 reports after its flush returned; every
+other context reports before, so those `Deferred`s are completed before the
+handler returns.
 
 | Memory tags of the object's L1 | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
@@ -300,7 +319,8 @@ flowchart TD
 - **One thread per context.** The handlers' client affinity makes one thread
   drive a context's stream and staging slots; the engines rely on it. A
   retrieve that returned a pending `Deferred` keeps that: the client's later
-  handlers wait for it.
+  handlers wait for it, unless the `Deferred` allows overlap (NVMe: its
+  pipeline thread alone drives the slots).
 
 ### NIC DMA
 
@@ -470,7 +490,8 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   reaches its context at the flush, and `flush` reports each case (CPU only).
 - `tests/v1/multiprocess/modules/test_retrieve_completion.py`: the RETRIEVE
   handler completes a retrieve once and answers when its last context
-  reports, also when a flush fails or raises (CPU only).
+  reports, also when a flush fails or raises; an unconfirmed DMA keeps the
+  read locks (CPU only).
 - `tests/v1/multiprocess/test_deferred_response.py`: a handler's `Deferred`
   reply is sent when it completes (CPU only).
 - `tests/v1/multiprocess/object_group_transfer/test_staged_loop.py`: the
@@ -480,3 +501,6 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   a group split across engines gives the same bytes as one engine moving it
   whole, with the skipped prefix in a direct or a staged run and host runs on
   the direct copy or the native plan.
+- `tests/v1/multiprocess/test_nvme_dma_context.py`: the NVMe context's
+  overlap and its pipeline: queued runs, the flush outcomes, requests
+  sharing the slots, close (CPU only, fakes).
