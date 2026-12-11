@@ -116,8 +116,8 @@ Server:
 
 | Interface | Change |
 |---|---|
-| `MPCacheServerContext` | `resolve_unfull_chunk_obj_keys(key, object_group_ids, token_hasher)` uses the registered hasher to resolve the tail's object key per group and tag it with the effective chunk size. Each key has `extra_attributes[UNFULL_CHUNK_ATTRIBUTE]` (`"_lmcache_internal.unfull_chunk"`) set to `True`: the write policy places it in the unfull-chunk L1, and the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` floors `end` to a full chunk boundary. |
-| `api` | New `UNFULL_CHUNK_ATTRIBUTE` and `is_unfull_chunk(key)`; it replaces `L1_ONLY_ATTRIBUTE`. `is_l1_only(key)` keeps its meaning (the object must never be stored to L2) and is true for unfull-chunk keys. |
+| `MPCacheServerContext` | `resolve_unfull_chunk_obj_keys(key, object_group_ids, token_hasher)` uses the registered hasher to resolve the tail's object key per group and tag it with the effective chunk size. Each key has `extra_attributes[UNFULL_CHUNK_ATTRIBUTE]` (`"_lmcache_internal.unfull_chunk"`) set to `True`: the write policy places it in the unfull-chunk L1, and the store controller never sends it to L2. The mark is not part of the key's identity. When the tail replaces one the request's own lookup locked, the keys also carry `REPLACES_UNFULL_CHUNK_ATTRIBUTE` (see [Replaced tails](#replaced-tails)). `resolve_obj_keys` floors `end` to a full chunk boundary. |
+| `api` | New `UNFULL_CHUNK_ATTRIBUTE` and `is_unfull_chunk(key)`; it replaces `L1_ONLY_ATTRIBUTE`. `is_l1_only(key)` keeps its meaning (the object must never be stored to L2) and is true for unfull-chunk keys. New `REPLACES_UNFULL_CHUNK_ATTRIBUTE` (`"_lmcache_internal.replaces_unfull_chunk"`): on a new tail's key, the chunk hash of the tail it replaces (see [Replaced tails](#replaced-tails)). |
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |
@@ -125,7 +125,7 @@ Server:
 | `DefaultWritePolicy` | Places unfull-chunk keys (`is_unfull_chunk`) in the L1 tagged `_unfull_chunks` and the rest in the first L1, as before. Without that L1 it logs a warning and places unfull-chunk keys in the first L1; callers store tails only when `stores_unfull_chunks` is `True`, so this does not happen in serving. |
 | `StoreController` | Never queues a key for which `is_l1_only` is true, so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
 | `config` | New `--unfull-chunk-l1-size-gb` (default `0`) and `StorageManagerConfig.unfull_chunk_l1_size_in_bytes`: above 0, initialization appends the unfull-chunk L1's configuration (reserved tag `_unfull_chunks`) to `l1_manager_configs`. |
-| `eviction_policy` | New `FIFOEvictionPolicy`: LRU bookkeeping that ignores touches. Used by the unfull-chunk L1 only; not a `--eviction-policy` choice. |
+| `eviction_policy` | New `FIFOEvictionPolicy`: LRU bookkeeping that ignores touches. Used by the unfull-chunk L1 only; not a `--eviction-policy` choice. A key carrying `REPLACES_UNFULL_CHUNK_ATTRIBUTE` moves the key it names to the eviction end once its write finishes (`on_keys_created`); its reservation (`on_keys_reserved`) only tracks it. |
 | `MPCacheServerContext` | New `stores_unfull_chunks`: `True` when the server has an unfull-chunk L1. Without one `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
 | `group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
@@ -509,6 +509,65 @@ multiple of `T`.)
 - DRAM only, with the main L1's lock TTLs, alignment and lazy allocation
   setting (with its initial size);
   no shared memory, hugepages or Device-DAX.
+
+### Replaced tails
+
+A request reads the tail its lookup locked and then stores its own prompt,
+which reaches further: a longer tail of the same chunk, or one in a later
+chunk once the old tail's chunk is full. From then on no lookup of that
+conversation asks for the old tail, yet in store order it would stay until
+it is the oldest, and every such dead tail pushes out a tail that a next
+round still waits for. So the new tail names the old one, and the
+unfull-chunk L1's eviction policy evicts the old one first:
+
+```
+round 1 stores tail T1 (boundary 18,432)
+round 2 lookup: 1 full chunk + T1 locked     session: hit chunks 1, owners {..., T1}
+round 2 store:  new tail T2 (boundary 22,528, on the grid)
+                T2.extra_attributes["_lmcache_internal.replaces_unfull_chunk"] = hash(T1)
+finish_write(T2) -> FIFOEvictionPolicy.on_keys_created([T2]) -> T1 to the eviction end
+next eviction pass: T1 goes first (unless a reader still holds it locked)
+```
+
+- `MPCacheServerContext.resolve_unfull_chunk_obj_keys` names the old tail
+  when it resolves the new tail's keys, from the request's session as the
+  lookup left it: the old tail
+  lies in the chunk after the lookup's full-chunk hit, at the lookup's end
+  or a point of its grid (`lmcache.hint.unfull_chunk_grid`) below the new
+  tail; it is the candidate whose hash is among the keys the lookup locked.
+  It names one only when the new tail ends on that grid, the lookup's (the
+  connector sends the hint with lookups, not with stores): a longer prompt's
+  lookup probes no other point, so a tail off the grid (an exact one)
+  replaces nothing.
+- The mark rides on the store's own keys to `finish_write`, so the old tail
+  is demoted only once its successor is committed, per object group and per
+  rank. A store that fails demotes nothing; a temporary tail is not tracked
+  by the eviction policy and demotes nothing either.
+- Nothing is deleted at once and nothing new is called: the old tail stays
+  readable until the next eviction pass reaches it, and a tail another
+  request holds locked (a branch reading the same prefix) is skipped like
+  any locked key. A conversation that later branches from the old point (an
+  edit or a regenerate of an earlier turn) may find no tail there and
+  computes those tokens again, less than one chunk.
+- A prompt whose last grid point is a chunk boundary stores no tail, so it
+  names nothing, although the full chunk it stores covers the old tail: the
+  old tail ages out in store order. In the replay below that is about 13% of
+  the replaced tails.
+
+In the replay above (store order, 95% / 5%, 250 GiB; eight recorded
+hours), next rounds that lose their tail fell from 357 to 368 an hour (7.7
+to 7.8%) to 103 to 104 (2.1 to 2.3%). A delete at the replacing store,
+which also covers the full-chunk case above, loses 65 to 67 (1.3 to 1.5%);
+naming that case too would bring the demotion level with it (67 to 68).
+With the demotion the pool stays as full as without it: an eviction pass
+about every 10 s (about 80 an hour with a delete), and no tail store failed
+with the eviction loop at 1 or 2 s (1.5 to 9.4 an hour at 5 s). Demoting
+every tail a lookup reads instead loses 588 (12.7%), more than doing
+nothing: many follow-ups read a tail and grow by less than a grid step, so
+the tail they read is still the live one. Measured on the same agent load
+(Kimi K3.1 Pro, 8x B300) with an earlier form of the tail bound (the newest
+160 tails per engine rank) and a delete, removing replaced tails raised total
+throughput from 208,962 to 214,109 tokens a second (+2.5%).
 
 ### Temporary tails and locks
 
