@@ -271,12 +271,25 @@ class P2PConfig:
     """Used fraction of the local DRAM L1 at which newly written objects are
     stored into a peer instead of staying local, in (0, 1]."""
 
+    lookup_skip: bool = False
+    """Serve this server's L1 chunk hashes to its peers, and skip lookups to
+    peers whose served hashes hold none of the keys. A peer without the flag
+    is asked on every lookup. Refused with ``enable_write``, whose freshly
+    written keys a peer's set lacks until the next poll."""
+
+    lookup_skip_interval: float = 1.0
+    """Seconds between polls of each peer's L1 chunk hashes. A key stored on
+    a peer since the last poll is not in its set yet, so its hit can be
+    missed for up to two intervals: a set no poll has refreshed for two
+    intervals is dropped, so the peer is asked again."""
+
     def __post_init__(self) -> None:
-        """Validate the write settings.
+        """Validate the write and lookup-skip settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If the store timeout or the lookup-skip interval is not
+                positive, the usage threshold is outside (0, 1], or lookup
+                skipping is combined with writes.
         """
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
@@ -284,6 +297,21 @@ class P2PConfig:
             raise ValueError(
                 "P2P write L1 usage threshold must be in (0, 1], got "
                 f"{self.write_l1_usage_threshold}"
+            )
+        if self.lookup_skip and self.enable_write:
+            raise ValueError(
+                "--p2p-lookup-skip cannot be combined with --enable-p2p-write: "
+                "a key just written into a peer is missing from that peer's "
+                "key set until the next poll, so its lookups would skip the "
+                "peer and recompute it."
+            )
+        if (
+            not math.isfinite(self.lookup_skip_interval)
+            or self.lookup_skip_interval <= 0
+        ):
+            raise ValueError(
+                "P2P lookup skip interval must be a finite number > 0, got "
+                f"{self.lookup_skip_interval}"
             )
 
     @property
@@ -819,6 +847,26 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-lookup-skip",
+        action="store_true",
+        default=False,
+        help="Experimental. Serve this server's L1 chunk hashes to its peers "
+        "over the P2P "
+        "RPC port, and skip lookups to peers whose hashes hold none of the "
+        "requested keys. Run every server with it; a peer without it is asked "
+        "on every lookup. Keys stored since the last poll can be missed, so it "
+        "cannot be combined with --enable-p2p-write. Default is off.",
+    )
+    group.add_argument(
+        "--p2p-lookup-skip-interval",
+        type=float,
+        default=1.0,
+        help="Seconds between polls of each peer's L1 chunk hashes when "
+        "--p2p-lookup-skip is on. A key stored on a peer since the last poll "
+        "can be missed for up to two intervals; polls send only what "
+        "changed, so short intervals are cheap. Default is 1.",
+    )
     return parser
 
 
@@ -843,6 +891,8 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        lookup_skip=getattr(args, "p2p_lookup_skip", False),
+        lookup_skip_interval=getattr(args, "p2p_lookup_skip_interval", 1.0),
     )
 
 

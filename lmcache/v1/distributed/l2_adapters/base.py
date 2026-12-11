@@ -361,6 +361,38 @@ class L2AdapterInterface(ABC):
         """
         pass
 
+    def has_lookup_hint(self) -> bool:
+        """Return whether :meth:`may_hold` can rule out a lookup.
+
+        The prefetch controller lists a request's missing keys only for
+        adapters that return ``True``, so adapters without a hint cost
+        nothing. The default has none.
+
+        Returns:
+            ``True`` if :meth:`may_hold` may return ``False``.
+        """
+        return False
+
+    def may_hold(self, keys: list[ObjectKey]) -> bool:
+        """Return whether this adapter may hold any of ``keys``.
+
+        A local, cheap hint the prefetch controller checks before submitting a
+        lookup when :meth:`has_lookup_hint` is ``True``: ``False`` skips this
+        adapter's lookup for the request, and loses any hit that lookup would
+        have found. An adapter returns ``False`` only for keys it holds none
+        of, except for the keys it documents it may miss (for example keys
+        stored since its hint was last refreshed). The default never skips.
+
+        Args:
+            keys: The keys a lookup on this adapter could still add to the
+                request's plan.
+
+        Returns:
+            ``False`` only if the adapter holds none of ``keys``, apart from
+            the keys it documents it may miss.
+        """
+        return True
+
     #####################
     # Memory Tags Interface
     #####################

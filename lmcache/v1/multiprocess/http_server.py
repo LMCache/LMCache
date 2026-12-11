@@ -302,7 +302,7 @@ def run_http_server(
     Raises:
         ValueError: If P2P is enabled without a coordinator URL, or with an L1
             tier that is not a single registerable memory region; if P2P
-            writes are enabled without P2P; or if
+            writes or lookup skipping are enabled without P2P; or if
             coordinator event reporting or ``--trace-level events`` is enabled
             with observability disabled (the cache-event stream rides the
             event bus).
@@ -328,6 +328,8 @@ def run_http_server(
         storage_manager_config = _with_p2p_write_policies(
             storage_manager_config, mp_config.p2p_config
         )
+    if mp_config.p2p_config.lookup_skip and not mp_config.p2p_config.enabled:
+        raise ValueError("--p2p-lookup-skip requires P2P: set --p2p-advertise-url.")
     if coordinator_config.event_reporting and not obs_config.enabled:
         raise ValueError(
             "--coordinator-event-reporting rides the observability event "

@@ -12,6 +12,7 @@ import threading
 import time
 
 # Third Party
+import numpy as np
 import pytest
 import torch
 
@@ -35,6 +36,7 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterBase,
 )
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.peer_l1_keys import PeerL1Keys, l1_key_hash
 from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
@@ -148,6 +150,7 @@ def _adapter(
     load_timeout_s: float = 10.0,
     write_enabled: bool = False,
     store_timeout_s: float = 10.0,
+    l1_keys: PeerL1Keys | None = None,
 ):
     req_client = MagicMock(spec=P2PClient)
     tc_ctx = MagicMock()
@@ -175,6 +178,7 @@ def _adapter(
             load_timeout_s=load_timeout_s,
             write_enabled=write_enabled,
             store_timeout_s=store_timeout_s,
+            l1_keys=l1_keys,
         )
         adapter = P2PL2Adapter(config)
         try:
@@ -1769,3 +1773,19 @@ def test_closing_with_a_lookup_in_flight_logs_no_error(caplog, monkeypatch):
         ack.resolve(exc=MPServerUnavailableError("CANCELLED", "channel closed"))
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert adapter.report_status()["is_healthy"] is True
+
+
+def test_may_hold_follows_the_peer_key_set():
+    """Without a key set every lookup may hit; with one, only keys it holds
+    do."""
+    held, other = _key(0), _key(1)
+    l1_keys = PeerL1Keys(max_age=3.0)
+    with _adapter(l1_keys=l1_keys) as (adapter, *_):
+        assert adapter.may_hold([other])
+        l1_keys.view = (
+            np.array([l1_key_hash(held.chunk_hash)], dtype=np.uint64),
+            time.monotonic(),
+        )
+        assert not adapter.may_hold([other])
+        assert adapter.may_hold([other, held])
+        assert not adapter.may_hold([])

@@ -453,6 +453,17 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-store-timeout``
      - ``30.0``
      - Seconds before a store into a peer counts as a failure.
+   * - ``--p2p-lookup-skip``
+     - off
+     - Experimental. Serve this server's L1 chunk hashes to its peers and skip lookups to
+       peers whose hashes hold none of the requested keys. Run every server
+       with it. A key stored on a peer is missed until the next poll (up to
+       2 s with the defaults). Cannot be combined with
+       ``--enable-p2p-write``.
+   * - ``--p2p-lookup-skip-interval``
+     - ``1.0``
+     - Seconds between polls of each peer's L1 chunk hashes when
+       ``--p2p-lookup-skip`` is on.
 
 L1 Memory Manager
 ------------------

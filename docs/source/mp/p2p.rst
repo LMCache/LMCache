@@ -111,6 +111,19 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-store-timeout SECONDS``
      - Deadline for a store into a peer before it counts as a failure
        (default ``30``). Only used with ``--enable-p2p-write``.
+   * - ``--p2p-lookup-skip``
+     - Experimental. Serve this server's L1 chunk hashes to its peers over the P2P RPC
+       port (no other port is needed), poll each peer's, and skip
+       lookups to peers whose hashes hold none of the requested keys. Off by
+       default. Run every server with it: a peer without it is asked on
+       every lookup. A key stored on a peer is missed until the next poll
+       (up to 2 s by default). Each server holds every peer's set (8 bytes
+       per chunk per peer), so it suits deployments of up to a few tens of
+       servers. Cannot be combined with ``--enable-p2p-write``, whose freshly
+       written keys would be skipped for that window.
+   * - ``--p2p-lookup-skip-interval SECONDS``
+     - Seconds between polls of each peer's L1 chunk hashes (default
+       ``1``). Only used with ``--p2p-lookup-skip``.
 
 P2P also reuses the coordinator connection flags (``--coordinator-url``,
 ``--coordinator-advertise-ip``, ``--coordinator-heartbeat-interval``); the

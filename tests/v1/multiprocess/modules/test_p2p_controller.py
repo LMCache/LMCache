@@ -4,7 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Third Party
 import httpx
@@ -26,10 +26,17 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
 )
+from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.p2p import P2PClient
 from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
+from lmcache.v1.multiprocess.config import (
+    CoordinatorConfig,
+    MPServerConfig,
+    P2PConfig,
+)
 from lmcache.v1.multiprocess.modules import p2p_controller
 from lmcache.v1.multiprocess.modules.p2p_controller import (
     _MAX_MISSES,
@@ -37,6 +44,11 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     _P2PState,
     _PeerInstance,
 )
+from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+    build_grpc_request_server,
+)
+from lmcache.v1.transport.errors import MPServerUnavailableError
+from lmcache.v1.transport.futures import MessagingFuture
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
 
@@ -853,3 +865,281 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 
     ctx.storage_manager.add_l2_adapter.assert_not_called()
     assert controller.report_status()["p2p_peers"] == []
+
+
+# ---------------------------------------------------------------------------
+# --p2p-lookup-skip: serving this server's L1 key log and polling the peers'
+# ---------------------------------------------------------------------------
+
+_SKIP = P2PConfig(lookup_skip=True, lookup_skip_interval=1.0)
+_KV_LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([16, 2, 64])], dtypes=[torch.bfloat16])
+
+
+@pytest.fixture
+def dram_l1():
+    manager = DramL1Manager(
+        L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=64 * 1024 * 1024,
+                use_lazy=False,
+                init_size_in_bytes=64 * 1024 * 1024,
+                align_bytes=0x1000,
+            ),
+            write_ttl_seconds=600,
+            read_ttl_seconds=300,
+        )
+    )
+    yield manager
+    manager.close()
+
+
+def _store(l1: DramL1Manager, keys: list[ObjectKey]) -> None:
+    l1.reserve_write(keys, [False] * len(keys), _KV_LAYOUT)
+    l1.finish_write(keys)
+
+
+class _PeerClient:
+    """Stands in for a P2PClient: answers polls from a peer controller's own
+    handler, or fails like an unreachable or silent peer."""
+
+    def __init__(self, peer: P2PController | Exception | None) -> None:
+        self.peer = peer
+        self.closed = False
+        self.polls: list[tuple[int, int]] = []
+        self.unanswered: list[MessagingFuture] = []
+
+    def p2p_read_l1_keys(self, epoch: int, since: int) -> MessagingFuture:
+        if self.closed:  # as gRPC does on a closed channel
+            raise ValueError("Cannot invoke RPC on closed channel!")
+        self.polls.append((epoch, since))
+        future: MessagingFuture = MessagingFuture()
+        if self.peer is None:
+            self.unanswered.append(future)
+        if isinstance(self.peer, Exception):
+            future.set_exception(self.peer)
+        elif self.peer is not None:  # None never answers
+            future.set_result(self.peer.p2p_read_l1_keys(epoch, since))
+        return future
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _requester(
+    peers: dict[str, P2PController | Exception | None],
+    interval: float = 1.0,
+) -> tuple[P2PController, dict[str, P2PL2AdapterConfig], dict[str, _PeerClient]]:
+    """A server polling ``peers``, each at 10.0.0.<n>:5555."""
+    config = P2PConfig(lookup_skip=True, lookup_skip_interval=interval)
+    ctx = MagicMock()
+    controller = P2PController(ctx, config, CoordinatorConfig(), "self")
+    ips = {f"10.0.0.{n}": peer_id for n, peer_id in enumerate(peers, start=1)}
+    clients: dict[str, _PeerClient] = {}
+
+    def client(url: str) -> _PeerClient:
+        peer_id = ips[url.split("//")[1].split(":")[0]]
+        clients[peer_id] = _PeerClient(peers[peer_id])
+        return clients[peer_id]
+
+    with patch.object(p2p_controller, "P2PClient", client):
+        controller._apply_state(
+            _P2PState.REGISTERED,
+            {peer_id: _peer(peer_id, ip=ip) for ip, peer_id in ips.items()},
+        )
+    configs = {
+        ips[c.args[0].peer_mq_server_url.split("//")[1].split(":")[0]]: c.args[0]
+        for c in ctx.storage_manager.add_l2_adapter.call_args_list
+    }
+    return controller, configs, clients
+
+
+def _server(l1: DramL1Manager, instance_id: str = "peerA") -> P2PController:
+    controller = P2PController(MagicMock(), _SKIP, CoordinatorConfig(), instance_id)
+    controller._start_l1_key_log(l1)
+    return controller
+
+
+def test_polls_of_a_peers_l1_key_log_follow_its_l1(dram_l1):
+    """A peer's lookups are skipped for keys its L1 lacks, and asked as soon
+    as a poll sees them stored; evicted keys are skipped after the next
+    poll."""
+    held, other = _make_key(1), _make_key(2)
+    requester, configs, _ = _requester({"peerA": _server(dram_l1)})
+    l1_keys = configs["peerA"].l1_keys
+
+    assert not l1_keys.excludes_all([other])  # no poll yet: ask
+    assert requester._l1_keys_cycle().success
+    assert l1_keys.excludes_all([held, other])  # empty L1
+
+    _store(dram_l1, [held])
+    assert l1_keys.excludes_all([held])  # stored after the last poll
+    requester._l1_keys_cycle()
+    assert not l1_keys.excludes_all([held])
+    assert l1_keys.excludes_all([other])
+
+    dram_l1.delete([held])
+    requester._l1_keys_cycle()
+    assert l1_keys.excludes_all([held])
+
+
+def test_a_peer_that_fails_to_answer_does_not_hold_back_another(dram_l1):
+    """A down peer, a silent one (the cycle waits half an interval for all),
+    one without --p2p-lookup-skip and one whose channel was just closed are
+    each asked on every lookup; the others keep their sets."""
+    off = P2PController(MagicMock(), P2PConfig(), CoordinatorConfig(), "peerD")
+    requester, configs, clients = _requester(
+        {
+            "peerA": _server(dram_l1),
+            "peerB": MPServerUnavailableError("UNAVAILABLE", "down"),
+            "peerC": None,
+            "peerD": off,
+            "peerE": _server(dram_l1, "peerE"),
+        },
+        interval=0.2,
+    )
+    clients["peerE"].close()  # removed while the cycle was listing peers
+    with patch.object(p2p_controller.logger, "info") as info:
+        for _ in range(3):
+            assert not requester._l1_keys_cycle().success
+    key = [_make_key(1)]
+    assert configs["peerA"].l1_keys.excludes_all(key)
+    for peer_id in ("peerB", "peerC", "peerD", "peerE"):
+        assert not configs[peer_id].l1_keys.excludes_all(key)
+    # Each failing peer is pointed out once, not on every poll.
+    assert sorted(c.args[1] for c in info.call_args_list) == [
+        "peerB",
+        "peerC",
+        "peerD",
+        "peerE",
+    ]
+
+
+def test_an_answer_from_another_instance_is_not_used(dram_l1):
+    """A reused address must not hand one peer another's set."""
+    requester, configs, _ = _requester({"peerA": _server(dram_l1, "peerZ")})
+    assert not requester._l1_keys_cycle().success
+    assert not configs["peerA"].l1_keys.excludes_all([_make_key(1)])
+
+
+def test_removing_a_peer_closes_its_poll_channel(dram_l1):
+    requester, _, clients = _requester({"peerA": _server(dram_l1)})
+    requester._apply_state(_P2PState.UNREGISTERED, {})
+    for _ in range(_MAX_MISSES):
+        requester._apply_state(_P2PState.REGISTERED, {})
+    assert clients["peerA"].closed
+
+
+def test_without_the_flag_no_poll_channel_is_opened():
+    controller, ctx = _make_controller()
+    with patch.object(p2p_controller, "P2PClient") as client:
+        controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    client.assert_not_called()
+    assert ctx.storage_manager.add_l2_adapter.call_args.args[0].l1_keys is None
+
+
+def test_no_log_is_served_if_l1_held_objects_when_it_attached(dram_l1):
+    """The log sees only later changes, so it must not hide what L1 holds."""
+    _store(dram_l1, [_make_key(1)])
+    assert not _server(dram_l1).p2p_read_l1_keys(-1, 0).served
+
+
+def test_close_detaches_the_log_from_l1(dram_l1):
+    peer = _server(dram_l1)
+    assert peer.p2p_read_l1_keys(-1, 0).served
+    peer.close()
+    assert not peer.p2p_read_l1_keys(-1, 0).served
+
+
+def test_a_poll_over_grpc_follows_the_peers_l1(dram_l1):
+    """End to end over the P2P RPC port: a key stored in the peer's L1 is
+    asked for after the next poll; a key it never held is skipped."""
+    peer = _server(dram_l1)
+    server = build_grpc_request_server(
+        [peer],
+        MPServerConfig(transport="grpc", host="127.0.0.1", port=0),
+        rpc_client=P2PClient,
+    )
+    server.start()
+    ctx = MagicMock()
+    requester = P2PController(ctx, _SKIP, CoordinatorConfig(), "self")
+    try:
+        requester._apply_state(
+            _P2PState.REGISTERED,
+            {"peerA": _peer("peerA", ip="127.0.0.1", mq_port=server.bound_port)},
+        )
+        l1_keys = ctx.storage_manager.add_l2_adapter.call_args.args[0].l1_keys
+        held, absent = _make_key(1), _make_key(2)
+        _store(dram_l1, [held])
+
+        assert requester._l1_keys_cycle().success
+        assert not l1_keys.excludes_all([held])
+        assert l1_keys.excludes_all([absent])
+    finally:
+        requester.close()
+        server.close(wait=True)
+        peer.close()
+
+
+def test_a_silent_peer_has_one_poll_in_flight(dram_l1):
+    """Unanswered polls are not stacked up cycle after cycle."""
+    requester, _, clients = _requester({"peerC": None}, interval=0.02)
+    for _ in range(4):
+        assert not requester._l1_keys_cycle().success
+    assert len(clients["peerC"].polls) == 1
+    assert requester.report_status()["p2p_l1_key_poll_failures"] == 4
+
+
+def test_a_late_answer_is_applied_by_the_next_cycle(dram_l1):
+    """A snapshot that arrives after its cycle stopped waiting is used, and
+    the next poll asks for the changes since it rather than a new snapshot."""
+    peer = _server(dram_l1)
+    requester, configs, clients = _requester({"peerA": peer}, interval=0.2)
+    client = clients["peerA"]
+    client.peer = None  # the first poll goes unanswered for now
+    assert not requester._l1_keys_cycle().success
+    assert configs["peerA"].l1_keys.cursor[0] == -1
+
+    _store(dram_l1, [_make_key(1)])
+    client.peer = peer
+    client.unanswered[0].set_result(peer.p2p_read_l1_keys(*client.polls[0]))
+    assert requester._l1_keys_cycle().success
+    assert client.polls[1][0] != -1
+    assert not configs["peerA"].l1_keys.excludes_all([_make_key(1)])
+    assert configs["peerA"].l1_keys.excludes_all([_make_key(2)])
+    status = requester.report_status()
+    assert status["p2p_l1_key_polls"] == 2
+    assert status["p2p_l1_key_snapshots"] == 1
+
+
+def test_a_peer_added_again_is_not_held_by_its_old_poll(dram_l1):
+    """A poll left unanswered by a removed peer neither blocks nor fills the
+    set of the peer added again under the same ID."""
+    peer = _server(dram_l1)
+    requester, _, clients = _requester({"peerA": None})
+    assert not requester._l1_keys_cycle().success  # left in flight
+    requester._apply_state(_P2PState.UNREGISTERED, {})
+    for _ in range(_MAX_MISSES):
+        requester._apply_state(_P2PState.REGISTERED, {})
+    assert clients["peerA"].closed
+
+    again = _PeerClient(peer)
+    with patch.object(p2p_controller, "P2PClient", lambda _url: again):
+        requester._apply_state(
+            _P2PState.REGISTERED, {"peerA": _peer("peerA", ip="10.0.0.1")}
+        )
+    clients["peerA"].unanswered[0].set_result(peer.p2p_read_l1_keys(-1, 0))
+    assert requester._l1_keys_cycle().success
+    assert again.polls == [(-1, 0)]
+    assert requester.report_status()["p2p_l1_key_polls"] == 1
+
+
+def test_a_peer_that_goes_away_loses_its_set_at_once(dram_l1):
+    """A disconnect is not a slow answer: the set stops being used on the
+    first failed poll, not when it ages out."""
+    requester, configs, clients = _requester({"peerA": _server(dram_l1)})
+    assert requester._l1_keys_cycle().success
+    assert configs["peerA"].l1_keys.excludes_all([_make_key(1)])
+    clients["peerA"].peer = MPServerUnavailableError("UNAVAILABLE", "down")
+    assert not requester._l1_keys_cycle().success
+    assert not configs["peerA"].l1_keys.excludes_all([_make_key(1)])
+    assert configs["peerA"].l1_keys.cursor[0] == -1

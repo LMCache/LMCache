@@ -129,6 +129,14 @@ Commonly used flags include:
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation for P2P reads (default ``nixl``).
+   * - ``--p2p-lookup-skip``
+     - Experimental. Serve this server's L1 chunk hashes to its peers and skip lookups to
+       peers whose hashes hold none of the requested keys (default off). Run
+       every server with it; cannot be combined with
+       ``--enable-p2p-write``. See :doc:`/mp/p2p`.
+   * - ``--p2p-lookup-skip-interval SECONDS``
+     - Seconds between polls of each peer's L1 chunk hashes (default
+       ``1``).
    * - ``--server-module JSON``
      - Import out-of-tree ``DiscoverableModule`` classes. Repeatable.
        See :doc:`/developer_guide/extending_lmcache/server_modules`.
