@@ -37,7 +37,10 @@ from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.engine_context import (
+    MPCacheServerContext,
+    layout_registry_key,
+)
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
     EngineModule,
@@ -919,18 +922,14 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         (``<model>##query``) follow the Q ring's own, which ``store_q`` stored
         them with, in the same engine group as the transfer request.
         """
-        engine_id = get_engine_id(key.request_configs)
+        layout_key = layout_registry_key(key)
         kv_entries = (
             self._kv_module.context_entries_snapshot().values()
             if self._kv_module is not None
             else ()
         )
         for entry in [*kv_entries, *self.context_entries_snapshot().values()]:
-            if (entry.model_name, entry.world_size, entry.engine_id) == (
-                key.model_name,
-                key.world_size,
-                engine_id,
-            ):
+            if (entry.model_name, entry.world_size, entry.engine_id) == layout_key:
                 return entry
         return None
 

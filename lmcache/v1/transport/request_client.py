@@ -65,7 +65,6 @@ class RequestClient(Protocol):
         ``event_profile`` is required; pass None to retain current event output.
         ``chunk_size`` is the effective logical chunk size; ``None`` uses the
         server default.
-        ``engine_id`` optionally scopes the layout to the worker group.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
         A rejection raises MPRequestError with code INVALID_ARGUMENT and the

@@ -92,7 +92,11 @@ def registration(
     monkeypatch.setattr(transfer, "create_cache_context", create_context)
     monkeypatch.setattr(transfer, "get_event_ipc_backend", MagicMock())
     monkeypatch.setattr(
-        transfer, "get_layout_desc", lambda *a, **kw: MemoryLayoutDesc([], [])
+        transfer,
+        "get_layout_desc",
+        lambda _, size, object_group_id: MemoryLayoutDesc(
+            [torch.Size([size])], [torch.bfloat16]
+        ),
     )
     monkeypatch.setattr(transfer, "torch_dev", MagicMock())
     module = transfer.LMCacheDrivenTransferModule(context)
@@ -347,16 +351,12 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert codec.request_decoder(codec.request_encoder(native, {})) == native
 
 
-def test_scheduler_lookup_uses_its_engine_layout(registration, monkeypatch):
+def test_scheduler_lookup_uses_its_engine_layout(registration):
     module, _ = registration
     context = cast(MagicMock, module.context)
     context.event_bus.has_subscribers.return_value = False
     context.session_manager.destroy_listeners = []
 
-    def layout(cache, size, object_group_id):
-        return MemoryLayoutDesc([torch.Size([size])], [torch.bfloat16])
-
-    monkeypatch.setattr(transfer, "get_layout_desc", layout)
     for instance, engine_id, size in ((1, None, 128), (2, "a", 256), (3, "b", 512)):
         module.register_kv_cache(*_payload(instance, None, size, engine_id))
     submitted = context.storage_manager.submit_prefetch_task
@@ -364,14 +364,9 @@ def test_scheduler_lookup_uses_its_engine_layout(registration, monkeypatch):
     tokens = list(range(512))
     try:
         for engine_id, size in ((None, 128), ("a", 256), ("b", 512)):
+            configs = with_engine_id(None, engine_id)
             key = IPCCacheServerKey.from_token_ids(
-                "model",
-                2,
-                None,
-                tokens,
-                end=512,
-                request_id=str(size),
-                request_configs=with_engine_id(None, engine_id),
+                "model", 2, None, tokens, 0, 512, str(size), request_configs=configs
             )
             lookup.lookup(key, 2)
             group = submitted.call_args.args[0].key_groups[0]

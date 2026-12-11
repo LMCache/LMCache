@@ -444,7 +444,7 @@ class _FakeLayoutRegistry:
     layout: Optional[object] = None
     lookup_calls: list[tuple[str, int]] = field(default_factory=list)
 
-    def list_engine_ids(self, model_name: str, world_size: int) -> tuple[str, ...]:
+    def list_engine_ids(self, *_: object) -> tuple[str, ...]:
         return ()
 
     def find_group_layout_descs(
@@ -453,9 +453,7 @@ class _FakeLayoutRegistry:
         self.lookup_calls.append((model_name, world_size))
         return None if self.layout is None else {0: self.layout}
 
-    def find_attn_desc(
-        self, model_name: str, world_size: int, engine_id: str | None = None
-    ) -> AttnWindowDesc:
+    def find_attn_desc(self, model_name, world_size, *_: object) -> AttnWindowDesc:
         if self.layout is None:
             raise ValueError(f"no attention-window descriptor for {model_name!r}")
         return replace(DEFAULT_ATTN_WINDOW_DESC, world_size=world_size)
@@ -467,9 +465,7 @@ class _FakeLayoutRegistry:
             raise ValueError(f"no shard replication descriptor for {model_name!r}")
         return ShardReplicationDesc()
 
-    def get_token_hasher(
-        self, model_name: str, world_size: int, engine_id: str | None = None
-    ) -> "_FakeTokenHasher":
+    def get_token_hasher(self, model_name: str, *_: object) -> "_FakeTokenHasher":
         return _FakeTokenHasher()
 
 

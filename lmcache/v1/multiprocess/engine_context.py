@@ -177,7 +177,7 @@ class LayoutDescRegistry:
         *,
         engine_id: str | None = None,
     ) -> None:
-        """Register a layout descriptor for the engine layout key.
+        """Register a layout descriptor for a (model_name, world_size) pair.
 
         Re-registering the same pair increments the active registration
         count if the shard geometry matches the active registration.
@@ -452,7 +452,6 @@ class LayoutDescRegistry:
     def _registered_entry(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> _LayoutDescEntry:
-        """Read the registration under ``_lock``."""
         entry = self._registry.get((model_name, world_size, engine_id))
         if entry is None:
             raise ValueError(

@@ -258,20 +258,20 @@ class LMCacheSDKContext:
                 the model, the layout is unsupported, or no Q ring is
                 registered.
         """
-        entry = next(
+        entry = min(
             (
                 e
                 for e in self._engine_meta_conf.values()
                 if e.get("model_name") == self._model_name
                 and (self._engine_id is None or e.get("engine_id") == self._engine_id)
             ),
-            None,
+            key=lambda e: e.get("engine_id") is not None,
+            default=None,
         )
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
-                f"model_name={self._model_name!r}, "
-                f"engine_id={self._engine_id!r}; start the inference engine "
+                f"model_name={self._model_name!r}; start the inference engine "
                 "with query transfer enabled first."
             )
         try:
@@ -326,6 +326,8 @@ class LMCacheSDKContext:
             and int(entry.get("world_size", 0)) == self._world_size
             and (self._engine_id is None or entry.get("engine_id") == self._engine_id)
         ]
+        legacy = [layout for layout in layouts if layout.get("engine_id") is None]
+        layouts = legacy or layouts
         if len(layouts) > 1:
             raise LMCacheSDKError(
                 f"Multiple engine layouts match {self._model_name!r}; specify engine_id"
@@ -424,13 +426,15 @@ class LMCacheSDKContext:
         query_model = LMCacheSDKCacheKind.QUERY.server_model_name(
             self._kind.base_model_name(self._model_name)
         )
+        rings = {
+            int(i): info.get("engine_id")
+            for i, info in self._q_context_meta.items()
+            if info.get("model_name") == query_model
+        }
         instances = None
-        if self._engine_id is not None:
+        if self._engine_id is not None or any(rings.values()):
             instances = {
-                int(i)
-                for i, info in self._q_context_meta.items()
-                if info.get("engine_id") == self._engine_id
-                and info.get("model_name") == query_model
+                i for i, engine_id in rings.items() if engine_id == self._engine_id
             }
         ring = RingMapping(
             self._req_client,

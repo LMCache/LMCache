@@ -27,7 +27,6 @@ def connect(
         http_url: HTTP endpoint URL for fetching server configuration.
         model_name: Model name used by the running LMCache server instance.
         timeout: Timeout in seconds for blocking server calls. Defaults to 60.
-        engine_id: Select a registered engine group and its Q ring.
 
     Returns:
         An initialized LMCacheSDKContext for the requested kind.

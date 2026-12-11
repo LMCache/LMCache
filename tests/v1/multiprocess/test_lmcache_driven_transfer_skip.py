@@ -554,16 +554,16 @@ def _end_marker_bytes(event_type: EventType) -> int:
     return markers[-1]["metadata"]["total_bytes"]
 
 
-def _unfull_key(*, request_configs: dict[str, object] | None = None):
+def _unfull_key(**kwargs):
     return SimpleNamespace(
         request_id="req",
-        request_configs=request_configs,
         model_name="m",
         world_size=1,
         worker_id=1,
         cache_salt="salt",
         end=3,
         has_unfull_chunk=lambda chunk_size: True,
+        **kwargs,
     )
 
 
@@ -641,7 +641,7 @@ def test_store_skips_an_unfull_chunk_that_does_not_fit_the_staging_buffer(
     )
 
     _handle, ok, _mask = module.store_with_chunk_mask(
-        _unfull_key(),
+        _unfull_key(request_configs=None),
         1,
         [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
         b"producer",
@@ -660,7 +660,7 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     )
 
     _handle, ok, mask = module.store_with_chunk_mask(
-        _unfull_key(),
+        _unfull_key(request_configs=None),
         1,
         # Two blocks per full chunk, then the unfull chunk's block.
         [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
@@ -693,7 +693,7 @@ def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
     module.context.stores_unfull_chunks = False
 
     _handle, ok, mask = module.store_with_chunk_mask(
-        _unfull_key(),
+        _unfull_key(request_configs=None),
         1,
         [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
         b"producer",
@@ -739,7 +739,9 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
 
     monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
 
-    _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x").result()
+    _handle, ok = module.retrieve(
+        _unfull_key(request_configs=None), 1, [[4], [5], [6]], b"x"
+    ).result()
 
     assert ok is True
     assert read_calls == [["g0u", "g1u"]]

@@ -38,7 +38,6 @@ def with_engine_id(
 
 
 def get_engine_id(configs: Mapping[str, object] | None) -> str | None:
-    """Read the optional engine routing ID from metadata."""
     engine_id = (configs or {}).get(ENGINE_ID_CONFIG)
     if engine_id is not None and (not isinstance(engine_id, str) or not engine_id):
         raise ValueError(f"{ENGINE_ID_CONFIG} must be a non-empty string")

@@ -360,7 +360,7 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
 # Context: building the wrapper from the engine's /status.
 
 
-def _connect(world_size=1, mutate=lambda _: None, kind="KV", **kernel_group):
+def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_group):
     """Connect a bare KV context as /status would: object layouts from
     qstore's report, the kernel group from the registration's layout."""
     # First Party
@@ -369,14 +369,13 @@ def _connect(world_size=1, mutate=lambda _: None, kind="KV", **kernel_group):
 
     ctx = object.__new__(LMCacheSDKContext)
     ctx._kind = LMCacheSDKCacheKind[kind]
-    ctx._engine_id = kernel_group.pop("engine_id", None)
+    ctx._engine_id, ctx._q_context_meta = None, {}
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
     ctx._chunk_size = CHUNK
     ctx._mq_timeout = 1.0
     ctx._mp_conf = {}
-    server = FakeServer()
-    ctx._req_client = server  # type: ignore[assignment]
+    ctx._req_client = FakeServer()  # type: ignore[assignment]
     ctx._transfer_ctx = None
     groups = [
         {
@@ -395,27 +394,51 @@ def _connect(world_size=1, mutate=lambda _: None, kind="KV", **kernel_group):
             "object_groups": groups,
         }
     ]
-    if ctx._engine_id is not None:
-        ctx._object_layouts[0]["engine_id"] = ctx._engine_id
-        ctx._q_context_meta = {
-            str(server.instance_id): dict(
-                model_name="m##query", engine_id=ctx._engine_id
-            )
-        }
     ctx._connect_sdk(
         [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}]
     )
     return ctx
 
 
-@pytest.mark.parametrize("engine_id", [None, "replica"])
-def test_the_context_builds_the_wrapper_from_the_reported_object_layout(engine_id):
+def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
     """The context builds a writable KV wrapper from the reported object layout."""
-    wrapper = _connect(engine_id=engine_id)._transfer_ctx
+    wrapper = _connect()._transfer_ctx
 
     assert isinstance(wrapper, RingSDKTransferWrapper)
     assert wrapper._writable
     assert wrapper._layout == _kv_layout()
+
+
+def test_sdk_prefers_legacy_layout_and_ring_in_mixed_registration(monkeypatch):
+    # First Party
+    from lmcache.sdk import LMCacheSDKCacheKind, connect, context
+
+    bare = _connect()
+    legacy, scoped = bare._req_client, FakeServer()
+    layout = bare._object_layouts[0]
+    kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
+    meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
+    group = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
+    status = dict(
+        cache_context_meta=dict(
+            new=dict(meta, engine_id="r", chunk_size=2 * CHUNK), old=meta
+        ),
+        object_layouts=[dict(layout, engine_id="r", object_groups=[group]), layout],
+        q_context_meta={
+            str(scoped.instance_id): dict(model_name="m##query", engine_id="r"),
+            str(legacy.instance_id): dict(model_name="m##query"),
+        },
+    )
+    rings = [scoped.info(), legacy.info()]
+    client = SimpleNamespace(get_q_ring=lambda *_: _done(rings))
+    monkeypatch.setattr(context.RequestClientFactory, "create", lambda _: client)
+    responses = iter([{"mp": {"chunk_size": CHUNK}}, status])
+    response = SimpleNamespace(raise_for_status=lambda: None, json=responses.__next__)
+    monkeypatch.setattr(context.requests, "get", lambda *_, **kw: response)
+    ctx = connect(LMCacheSDKCacheKind.KV, "test", "http://test", "m")
+    assert ctx.chunk_size == CHUNK
+    assert ctx._transfer_ctx._layout == legacy.layout
+    assert ctx._transfer_ctx._ring.get_ring().instance_id == legacy.instance_id
 
 
 @pytest.mark.parametrize(

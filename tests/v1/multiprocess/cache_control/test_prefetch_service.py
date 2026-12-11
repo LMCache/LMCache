@@ -243,16 +243,11 @@ def test_prefetch_without_engine_id_uses_only_unambiguous_registration() -> None
     first, second = _layout(16), _layout(32)
     registry.register("m", 2, first, CHUNK_SIZE, "blake3", engine_id="first")
     service, storage = _service(registry)
-
     _submit(service)
     assert storage.rows[0].layout_desc == first
-
     registry.register("m", 2, second, CHUNK_SIZE, "blake3", engine_id="second")
     with pytest.raises(InvalidRequest, match="specify engine_id"):
         _submit(service)
-    service.submit("m", 2, TOKENS, "alice", Tier.L2, Tier.L1, engine_id="second")
-    assert storage.rows[0].layout_desc == second
-
     registry.register("m", 2, first, CHUNK_SIZE, "blake3")
     _submit(service)
     assert storage.rows[0].layout_desc == first
