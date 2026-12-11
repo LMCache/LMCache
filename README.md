@@ -164,7 +164,9 @@ any remaining slots in LRU order. See the
 Filesystem integration coverage exercises storing and reloading objects,
 victim selection against an unbacked L1 object, withdrawing that preference
 after L2 deletion or adapter removal, and a deliberately delayed pending
-store. GPU throughput comparisons still need further validation.
+store. The LRU tracks backed entries by recency so sparse backing does not
+require scanning the full L1 to find backed candidates. GPU throughput
+comparisons still need further validation.
 
 ## License
 

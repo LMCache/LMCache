@@ -444,3 +444,33 @@ def test_lru_listener_forgets_backing_on_adapter_detach():
     listener.on_l2_keys_stored([backed], [1])
 
     assert policy.get_eviction_actions(0.5)[0].keys == [pending]
+
+
+def test_sparse_backing_does_not_scan_every_unbacked_key():
+    """A single backed key should not require eligibility checks for all keys."""
+    policy = LRUEvictionPolicy()
+    keys = [make_key(i) for i in range(1000)]
+    for key in keys:
+        policy.on_keys_created([key])
+    policy.mark_l2_backed([keys[-1]])
+    examined = []
+
+    def eligible(key):
+        examined.append(key)
+        return True
+
+    actions = policy.get_eviction_actions(0.01, eligible)
+    assert actions[0].keys == [keys[-1], *keys[:9]]
+    assert len(examined) <= 11
+
+
+def test_backing_notification_order_does_not_override_lru_recency():
+    """Out-of-order stores and subsequent touches retain the true LRU order."""
+    policy = LRUEvictionPolicy()
+    keys = [make_key(i) for i in range(4)]
+    for key in keys:
+        policy.on_keys_created([key])
+    policy.mark_l2_backed([keys[2], keys[0], keys[1]])
+    assert policy.get_eviction_actions(0.5)[0].keys == keys[:2]
+    policy.on_keys_touched([keys[0]])
+    assert policy.get_eviction_actions(0.5)[0].keys == keys[1:3]

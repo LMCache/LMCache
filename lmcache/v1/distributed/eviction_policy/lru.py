@@ -8,6 +8,9 @@ from collections import OrderedDict
 from collections.abc import Callable
 import threading
 
+# Third Party
+from sortedcontainers import SortedDict
+
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.eviction import EvictionPolicy
@@ -51,7 +54,10 @@ class LRUEvictionPolicy(EvictionPolicy):
 
         # OrderedDict to maintain LRU order - keys at the beginning are oldest
         self._order: OrderedDict[ObjectKey, None] = OrderedDict()
-        self._l2_backed: set[ObjectKey] = set()
+        self._positions: dict[ObjectKey, int] = {}
+        self._next_position = 0
+        self._l2_backed: dict[ObjectKey, int] = {}
+        self._backed_order: SortedDict[int, ObjectKey] = SortedDict()
 
         # List of registered eviction destinations
         self._destinations: list[EvictionDestination] = []
@@ -91,6 +97,7 @@ class LRUEvictionPolicy(EvictionPolicy):
                 else:
                     # Add new key at the end (most recently used)
                     self._order[key] = None
+                self._update_position(key)
 
     def on_keys_touched(self, keys: list[ObjectKey]):
         """
@@ -109,6 +116,7 @@ class LRUEvictionPolicy(EvictionPolicy):
                 if key in self._order:
                     # Move to end (most recently used)
                     self._order.move_to_end(key)
+                    self._update_position(key)
 
     def on_keys_removed(self, keys: list[ObjectKey]):
         """
@@ -125,7 +133,10 @@ class LRUEvictionPolicy(EvictionPolicy):
                 # Remove from LRU order tracking
                 if key in self._order:
                     del self._order[key]
-                    self._l2_backed.discard(key)
+                    del self._positions[key]
+                    position = self._l2_backed.pop(key, None)
+                    if position is not None:
+                        del self._backed_order[position]
 
     def mark_l2_backed(self, keys: list[ObjectKey]) -> None:
         """Prefer evicting tracked keys whose L2 store completed successfully.
@@ -134,7 +145,11 @@ class LRUEvictionPolicy(EvictionPolicy):
             keys: Keys confirmed by the backing adapter.
         """
         with self._lock:
-            self._l2_backed.update(key for key in keys if key in self._order)
+            for key in keys:
+                if key in self._positions and key not in self._l2_backed:
+                    position = self._positions[key]
+                    self._l2_backed[key] = position
+                    self._backed_order[position] = key
 
     def remove_l2_backing(self, keys: list[ObjectKey]) -> None:
         """Withdraw preference for keys deleted from the backing adapter.
@@ -143,12 +158,16 @@ class LRUEvictionPolicy(EvictionPolicy):
             keys: Keys whose backing copy was deleted.
         """
         with self._lock:
-            self._l2_backed.difference_update(keys)
+            for key in keys:
+                position = self._l2_backed.pop(key, None)
+                if position is not None:
+                    del self._backed_order[position]
 
     def clear_l2_backing(self) -> None:
         """Withdraw backing preferences when the tracked adapter detaches."""
         with self._lock:
             self._l2_backed.clear()
+            self._backed_order.clear()
 
     def get_eviction_actions(
         self,
@@ -200,21 +219,21 @@ class LRUEvictionPolicy(EvictionPolicy):
             if target_count == 0:
                 return []
 
-            backed: list[ObjectKey] = []
-            ordinary: list[ObjectKey] = []
-            for key in self._order:
-                if key_eligible_filter is not None and not key_eligible_filter(key):
-                    continue
-                if key in self._l2_backed:
-                    backed.append(key)
-                    if len(backed) == target_count:
+            keys_to_evict: list[ObjectKey] = []
+            for key in self._backed_order.values():
+                if key_eligible_filter is None or key_eligible_filter(key):
+                    keys_to_evict.append(key)
+                    if len(keys_to_evict) == target_count:
                         break
-                elif len(ordinary) < target_count:
-                    ordinary.append(key)
-                    if not self._l2_backed and len(ordinary) == target_count:
+            if len(keys_to_evict) < target_count:
+                for key in self._order:
+                    if key in self._l2_backed:
+                        continue
+                    if key_eligible_filter is not None and not key_eligible_filter(key):
+                        continue
+                    keys_to_evict.append(key)
+                    if len(keys_to_evict) == target_count:
                         break
-
-            keys_to_evict = backed + ordinary[: target_count - len(backed)]
             if not keys_to_evict:
                 return []
 
@@ -230,6 +249,17 @@ class LRUEvictionPolicy(EvictionPolicy):
     # Methods below are NOT part of the EvictionPolicy interface.
     # They are provided for testing and debugging purposes only.
     # =========================================================================
+
+    def _update_position(self, key: ObjectKey) -> None:
+        """Keep the backed-key index in the same order as L1 recency."""
+        position = self._l2_backed.get(key)
+        if position is not None:
+            del self._backed_order[position]
+        self._next_position += 1
+        self._positions[key] = self._next_position
+        if position is not None:
+            self._l2_backed[key] = self._next_position
+            self._backed_order[self._next_position] = key
 
     def get_num_tracked_keys(self) -> int:
         """
