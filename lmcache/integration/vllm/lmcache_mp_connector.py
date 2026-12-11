@@ -722,12 +722,22 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config, kv_cache_config
         )
         self._prefix_replay_tokens = get_prefix_replay_tokens(kv_cache_config)
-        # Windowed groups need a full-prompt hit reported as P - 1.
+        # Windowed groups need a full-prompt hit held back from P.
         self._full_hit_holds_back_last_token = kv_cache_config is not None and any(
             is_windowed_group(group) for group in kv_cache_config.kv_cache_groups
         )
         mamba_cache_mode = vllm_mamba_cache_mode(vllm_config, kv_cache_config)
-        self._reserve_last_token_for_lookup = mamba_cache_mode in ("align", "all")
+        # Reserve the final prompt token before aligning the lookup range for
+        # prefix-cacheable windowed groups as well as snapshotting Mamba modes.
+        # Reporting an unaligned P - 1 hit on a chunk-aligned prompt lets
+        # vLLM's SlidingWindowManager skip the first block of the window needed
+        # by an identical repeat (max_cache_hit_length = P - 1 excludes the
+        # last block), leaving one block too few cached in GPU memory for a
+        # prefix hit. Reserving before lookup also ensures the server prefetches
+        # and locks the sliding-window chunks ending at the aligned boundary.
+        self._reserve_last_token_for_lookup = (
+            mamba_cache_mode in ("align", "all") or self._full_hit_holds_back_last_token
+        )
         scheduler_block_size = get_vllm_scheduler_block_size(
             vllm_config, kv_cache_config
         )
