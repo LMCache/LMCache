@@ -186,6 +186,12 @@ Rules:
 - optional verification on load
 - recovery by loading the latest durable checkpoint and rebuilding the in-memory
   index
+- the two checkpoint copies are written in turn and recovery picks the copy
+  with the highest sequence number. Startup therefore always continues from
+  the highest sequence found on the device, including when the checkpoint is
+  not applied (`load_checkpoint_on_init=false`, or a layout or `device_path`
+  mismatch). Otherwise the first checkpoint of such a run would be numbered 1
+  and lose to an older copy on the next start.
 - header recovery dispatches by the engine's `max_batch_size`. Engines with
   `max_batch_size == 1` (such as posix) validate per-slot headers with an
   internal pool of 8 reader threads, while engines with `max_batch_size > 1`

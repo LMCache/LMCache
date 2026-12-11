@@ -754,6 +754,7 @@ def test_raw_block_core_io_uring_put_many_single_submit(tmp_path: Path) -> None:
         specs = [encode_object_key(make_object_key(i)) for i in range(10)]
         objects = [make_memory_obj(bytes([i + 1]) * 1024) for i in range(10)]
 
+        waits_before_put = fake.wait_iouring_count
         put_result = core.put_many(specs, objects)
 
         assert put_result.results == [True] * 10
@@ -764,7 +765,7 @@ def test_raw_block_core_io_uring_put_many_single_submit(tmp_path: Path) -> None:
         assert len(call.offsets) == 20
         assert len(call.buffer_byte_lens) == 20
         assert len(call.total_lens) == 20
-        assert fake.wait_iouring_count == 1
+        assert fake.wait_iouring_count - waits_before_put == 1
     finally:
         core.close()
 
@@ -782,12 +783,13 @@ def test_raw_block_core_io_uring_put_many_chunks_large_batches(
         payloads = [bytes([i + 1]) * 1024 for i in range(len(keys))]
         objects = [make_memory_obj(payload) for payload in payloads]
 
+        waits_before_put = fake.wait_iouring_count
         put_result = core.put_many(keys, objects)
 
         assert put_result.results == [True] * len(keys)
         assert put_result.stored_keys == [spec.encoded for spec in specs]
         assert [len(call.offsets) for call in fake.batched_write_calls] == [128, 12]
-        assert fake.wait_iouring_count == 2
+        assert fake.wait_iouring_count - waits_before_put == 2
 
         loaded = make_empty_memory_obj(len(payloads[0]))
         assert core.load_many_into([specs[0].encoded], [loaded]) == [True]
@@ -1318,6 +1320,7 @@ def test_raw_block_core_io_uring_put_many_completion_failure_rolls_back(
         specs = [encode_object_key(make_object_key(i)) for i in range(74, 78)]
         objects = [make_memory_obj(bytes([i]) * 1024) for i in range(4)]
 
+        waits_before_put = fake.wait_iouring_count
         result = core.put_many(specs, objects)
 
         assert result.results == [False] * 4
@@ -1325,7 +1328,7 @@ def test_raw_block_core_io_uring_put_many_completion_failure_rolls_back(
         # One submission, awaited once, with every header/payload entry written.
         assert len(fake.batched_write_calls) == 1
         assert len(fake.batched_write_calls[0].offsets) == 8
-        assert fake.wait_iouring_count == 1
+        assert fake.wait_iouring_count - waits_before_put == 1
         assert len(fake.store) == 8
 
         status = core.report_status()
@@ -1410,6 +1413,56 @@ def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
         loaded = make_empty_memory_obj(len(payload))
         assert recovered.load_many_into([spec.encoded], [loaded]) == [True]
         assert memory_obj_bytes(loaded) == payload
+    finally:
+        recovered.close()
+
+
+@requires_rust_raw_block_io
+@pytest.mark.parametrize(
+    "second_run_overrides",
+    [
+        {"load_checkpoint_on_init": False},
+        {"slot_bytes": 2 * RAW_BLOCK_CI_SLOT_BYTES},
+    ],
+    ids=["checkpoint_load_skipped", "checkpoint_rejected_for_layout"],
+)
+def test_raw_block_core_recovers_checkpoint_of_run_that_adopted_none(
+    tmp_path, second_run_overrides
+):
+    """A run that adopts no checkpoint must still leave the newest one behind.
+
+    The first run leaves its newest checkpoint in the second metadata copy.
+    The second run starts without adopting it, stores a key and closes, which
+    writes one checkpoint. The third start must recover that checkpoint, not
+    the first run's.
+    """
+    path = make_raw_block_file(tmp_path)
+    first_config = make_raw_block_core_config(path)
+    old_specs = [encode_object_key(make_object_key(i)) for i in (1, 2)]
+    new_spec = encode_object_key(make_object_key(3))
+
+    core = RawBlockCore(first_config)
+    try:
+        for spec in old_specs:
+            assert core.put_many([spec], [make_memory_obj(b"old")]).results == [True]
+            core.checkpoint_now()
+    finally:
+        core.close()
+
+    second_config = replace(first_config, **second_run_overrides)
+    core = RawBlockCore(second_config)
+    try:
+        assert core.put_many([new_spec], [make_memory_obj(b"new")]).results == [True]
+    finally:
+        core.close()
+
+    recovered = RawBlockCore(replace(second_config, load_checkpoint_on_init=True))
+    try:
+        assert recovered.contains_key(new_spec.encoded) is True
+        assert recovered.contains_key(old_specs[1].encoded) is False
+        loaded = make_empty_memory_obj(len(b"new"))
+        assert recovered.load_many_into([new_spec.encoded], [loaded]) == [True]
+        assert memory_obj_bytes(loaded) == b"new"
     finally:
         recovered.close()
 

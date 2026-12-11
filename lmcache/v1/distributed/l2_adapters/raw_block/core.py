@@ -284,10 +284,7 @@ class RawBlockCore:
 
         try:
             self._ensure_capacity_and_layout()
-            if self.load_checkpoint_on_init:
-                self._load_checkpoint_from_device()
-            else:
-                logger.info("RawBlockCore: skipping on-device metadata checkpoint load")
+            self._load_checkpoint_from_device()
 
             if self.meta_enable_periodic:
                 self._meta_thread = threading.Thread(
@@ -2359,10 +2356,21 @@ class RawBlockCore:
         ]
 
     def _load_checkpoint_from_device(self) -> None:
-        """Load the newest valid checkpoint from the raw device if present."""
+        """Adopt the newest valid on-device checkpoint, or at least its sequence.
+
+        The checkpoint is applied only when ``load_checkpoint_on_init`` is set
+        and its layout matches this core. Its sequence number is adopted either
+        way: recovery picks the copy with the highest sequence, so a run that
+        restarted the count would write checkpoints that lose to an older copy
+        still on the device.
+        """
         header, payload = self._select_latest_checkpoint()
         if header is None:
             logger.info("RawBlockCore: no valid on-device metadata checkpoint found")
+            return
+        self._meta_seq = int(header["seq"])
+        if not self.load_checkpoint_on_init:
+            logger.info("RawBlockCore: skipping on-device metadata checkpoint load")
             return
         if payload is None:
             logger.warning("RawBlockCore: checkpoint header had no payload")
@@ -2375,7 +2383,6 @@ class RawBlockCore:
         if not self.apply_loaded_state(data):
             logger.warning("RawBlockCore: metadata payload rejected by checks")
             return
-        self._meta_seq = int(header["seq"])
         logger.info(
             "RawBlockCore loaded checkpoint (entries=%d next_slot=%d seq=%d device=%s)",
             len(self._index),
