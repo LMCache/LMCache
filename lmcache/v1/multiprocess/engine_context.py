@@ -172,7 +172,8 @@ class LayoutDescRegistry:
     so object geometry and key derivation cannot diverge. Multiple worker
     instances can share an entry, which remains until the last matching
     registration is unregistered.
-    The registration field cache_format must match the request tag kv_dtype.
+    When present, the optional request tag ``kv_dtype`` must match
+    ``cache_format``; requests without it select ``cache_format=""``.
     """
 
     def __init__(self) -> None:

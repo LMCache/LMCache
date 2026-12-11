@@ -35,9 +35,10 @@ class RequestClient(Protocol):
     """Typed, transport-neutral contract for multiprocess RPC clients.
 
     For ``store``, ``retrieve``, and the engine-driven prepare and commit
-    calls, the caller must set ``key.model_name`` and ``key.world_size`` to
-    match the KV cache registration selected by ``instance_id``. The server
-    relies on this match to reuse the registered token hasher for transfer.
+    calls, the caller must set ``key.model_name``, ``key.world_size``, and
+    any ``lmcache.tag.kv_dtype`` tag to match the KV cache registration
+    selected by ``instance_id``. The server relies on this match to reuse the
+    registered token hasher for transfer.
 
     For ``store_q``, the same fields must match the Q ring registration.
     For ``sdk_store`` and ``sdk_retrieve``, the key identifies the target

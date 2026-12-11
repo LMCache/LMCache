@@ -1119,14 +1119,16 @@ KV precision isolation
 
 When engines with different KV cache precisions (for example BF16 and FP8)
 share an LMCache server or an L2 store such as Mooncake, the vLLM and SGLang
-connectors automatically tag every request with ``lmcache.tag.kv_dtype`` and
-register their worker layouts under the same ``cache_format`` token.
+connectors tag requests with ``lmcache.tag.kv_dtype`` (when a KV dtype is
+known) and register their worker layouts under the same ``cache_format``
+token. Engines or clients without a ``kv_dtype`` tag use the default untagged
+(``""``) layout namespace.
 
 The server keys its layout registry by ``(model_name, world_size, cache_format)``
-and uses the request's ``kv_dtype`` identity tag to select the matching layout
-for lookup, transfer, cleanup, CacheBlend, QStore/SDK transfers, KV event
-residency, and management prefetch. The model name and cache salt keep their
-existing meanings.
+and uses the optional ``kv_dtype`` identity tag (defaulting to ``""`` when
+absent) to select the matching layout for lookup, transfer, cleanup,
+CacheBlend, QStore/SDK transfers, KV event residency, and management prefetch.
+The model name and cache salt keep their existing meanings.
 
 Upgrade clients and servers together so registration and request tags match.
 Tagged requests never fall back to untagged layouts, whose precision is

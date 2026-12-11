@@ -943,6 +943,52 @@ def test_cpu_events_do_not_combine_objects_from_other_namespaces(other: str) -> 
     assert [r.kind for r in module.read_kv_events("model", 0, 8).events] == ["stored"]
 
 
+def test_cpu_events_isolate_kv_dtype_and_support_untagged_keys() -> None:
+    """Optional kv_dtype selects its own geometry; untagged keys use cache_format=''."""
+    module, bus = _event_module(size=8, groups=1)
+    registry = module.context.layout_desc_registry
+    registry.register(
+        "model",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_size=256,
+        hash_algorithm="blake3",
+        group_layout_descs={0: MemoryLayoutDesc([], []), 1: MemoryLayoutDesc([], [])},
+        cache_format="bf16",
+    )
+
+    # Untagged keys (no kv_dtype tag) resolve against the default "" layout (1 group).
+    untagged = _event_key(1)
+    _bind_kv(bus, [untagged])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[untagged])
+    first_page = module.read_kv_events("model", 0, 8)
+    assert [r.kind for r in first_page.events] == ["stored"]
+
+    # Tagged bf16 keys resolve against the 2-group "bf16" registration, not "".
+    bf16_g0 = ObjectKey(
+        identity=replace(
+            _event_key(2).identity,
+            tags={"kv_dtype": "bf16"},
+        ),
+        object_group_id=0,
+    )
+    bf16_g1 = ObjectKey(identity=bf16_g0.identity, object_group_id=1)
+    _bind_kv(bus, [bf16_g0])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[bf16_g0])
+    assert module.read_kv_events("model", first_page.next_cursor, 8).events == []
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[bf16_g1])
+    second_page = module.read_kv_events("model", first_page.next_cursor, 8)
+    assert [r.kind for r in second_page.events] == ["stored"]
+
+    # A key with an unregistered kv_dtype does not fall back to the "" registration.
+    fp8 = ObjectKey(
+        identity=replace(_event_key(3).identity, tags={"kv_dtype": "fp8_e4m3"}),
+    )
+    _bind_kv(bus, [fp8])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[fp8])
+    assert module.read_kv_events("model", second_page.next_cursor, 8).events == []
+
+
 @pytest.mark.parametrize("groups", [None, {}])
 def test_cpu_events_require_registered_nonempty_geometry(
     groups: dict[int, MemoryLayoutDesc] | None,
