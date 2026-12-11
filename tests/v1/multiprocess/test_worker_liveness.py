@@ -733,49 +733,40 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
     world_size: int,
 ) -> None:
     """Redundant L1 copies cannot mask a missing shard or cause early removal."""
-    module, bus = _event_module(size=16, world_size=world_size)
+    module, bus = _event_module(
+        size=16,
+        world_size=world_size,
+        shard_replication_desc=ShardReplicationDesc((world_size,)),
+    )
+    registry = module.context.layout_desc_registry
+    layout = MemoryLayoutDesc([], [])
+    registry.register("model", world_size, layout, 256, "blake3", engine_id="retired")
     keys = [
         _event_key(1, rank=rank, world_size=world_size) for rank in range(world_size)
     ]
+    keys[-1].extra_attributes["lmcache.routing.engine_id"] = "retired"
     _bind_kv(bus, keys[:1])
     for tag in ("_default", "second"):
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag=tag, keys=keys)
     first = module.read_kv_events("model", 0, 8)
     assert [record.kind for record in first.events] == ["stored"]
-    keys[0].extra_attributes["lmcache.routing.engine_id"] = "retired"
+    registry.unregister("model", world_size, "retired")
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag="second", keys=keys)
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys)
+    assert module.read_kv_events("model", first.next_cursor, 8).events == []
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[1:])
     assert module.read_kv_events("model", first.next_cursor, 8).events == []
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
     removed = module.read_kv_events("model", first.next_cursor, 8)
     assert [record.kind for record in removed.events] == ["removed"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
     assert module.read_kv_events("model", removed.next_cursor, 8).events == []
-    keys[0].extra_attributes.clear()
+    keys[-1].extra_attributes.clear()
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
     assert [
         record.kind
         for record in module.read_kv_events("model", removed.next_cursor, 8).events
     ] == ["stored"]
-
-
-def test_cpu_events_keep_chunk_when_other_engine_still_has_its_shards() -> None:
-    module, bus = _event_module(
-        world_size=2, shard_replication_desc=ShardReplicationDesc((2,))
-    )
-    registry = module.context.layout_desc_registry
-    layout = MemoryLayoutDesc([], [])
-    registry.register("model", 2, layout, 256, "blake3", engine_id="retired")
-    keys = [_event_key(1, rank=rank, world_size=2) for rank in range(2)]
-    keys[1].extra_attributes["lmcache.routing.engine_id"] = "retired"
-    _bind_kv(bus, keys[:1])
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys)
-    registry.unregister("model", 2, "retired")
-    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[1:])
-    assert [e.kind for e in module.read_kv_events("model", 0, 8).events] == ["stored"]
-    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[:1])
-    events = module.read_kv_events("model", 0, 8).events
-    assert [e.kind for e in events] == ["stored", "removed"]
 
 
 def test_cpu_events_refresh_a_committed_chunk_after_its_record_ages_out() -> None:

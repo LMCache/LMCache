@@ -4,6 +4,7 @@ result: its read locks are released when the session is destroyed."""
 
 # Standard
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Callable
 from unittest.mock import MagicMock
 
@@ -42,16 +43,11 @@ def _module_with_unconsumed_lookup(
     ctx = MagicMock()
     registry = ctx.layout_desc_registry = LayoutDescRegistry()
     layout = MemoryLayoutDesc([], [])
-    registry.register(
-        "m",
-        2,
-        layout,
-        CHUNK_SIZE,
-        "blake3",
-        shard_replication_desc=ShardReplicationDesc((2,)),
-        engine_id="a",
+    register = partial(registry.register, "m", 2, layout, hash_algorithm="blake3")
+    register(
+        CHUNK_SIZE, shard_replication_desc=ShardReplicationDesc((2,)), engine_id="a"
     )
-    registry.register("m", 2, layout, 512, "blake3", engine_id="b")
+    register(512, engine_id="b")
     ctx.session_manager = SessionManager(
         token_hasher, ttl=session_ttl, cleanup_interval=None
     )
@@ -95,25 +91,12 @@ def _expire_session(module: LookupModule, ctx: MagicMock) -> None:
     assert ctx.session_manager.cleanup_expired() == 1
 
 
-def _consume_and_end(module: LookupModule, ctx: MagicMock) -> None:
-    ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
-        hit_cells=[Bitmap(NUM_CHUNKS, 2)],
-        l1_hit_cells=[Bitmap(NUM_CHUNKS, 2)],
-        l2_hit_cells=[Bitmap(NUM_CHUNKS)],
-        l1_owners=ctx.get_read_owners.return_value,
-    )
-    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
-    module.free_lookup_locks(ctx.session_manager.get(REQUEST_ID).lookup_ipc_key, 2)
-    module.end_session(REQUEST_ID)
-    ctx.storage_manager.abandon_prefetch_task.assert_not_called()
-
-
 @pytest.mark.parametrize(
     ("destroy_session", "session_ttl"),
-    [(_end_session, 600.0), (_expire_session, -1.0), (_consume_and_end, 600.0)],
-    ids=["end_session", "session_ttl", "free_locks"],
+    [(_end_session, 600.0), (_expire_session, -1.0)],
+    ids=["end_session", "session_ttl"],
 )
-def test_request_releases_its_locks_after_engine_unregister(
+def test_ended_request_releases_the_locks_of_its_unconsumed_lookup(
     destroy_session: Callable[[LookupModule, MagicMock], None], session_ttl: float
 ) -> None:
     """The locks the storage manager hands over are released on the L1 that
@@ -146,3 +129,25 @@ def test_ended_request_releases_nothing_the_storage_manager_keeps() -> None:
     )
     ctx.storage_manager.finish_read_prefetched.assert_not_called()
     assert module.report_status()["active_prefetch_jobs"] == 0
+
+
+def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
+    """Once the engine has the result, the retrieve or FREE_LOOKUP_LOCKS owns
+    the release; releasing again would strip another reader's lock."""
+    module, ctx = _module_with_unconsumed_lookup()
+    owners = ctx.get_read_owners.return_value
+    ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
+        hit_cells=[Bitmap(NUM_CHUNKS, 2)],
+        l1_hit_cells=[Bitmap(NUM_CHUNKS, 2)],
+        l2_hit_cells=[Bitmap(NUM_CHUNKS)],
+        l1_owners=owners,
+    )
+    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
+    module.free_lookup_locks(ctx.session_manager.get(REQUEST_ID).lookup_ipc_key, 2)
+
+    module.end_session(REQUEST_ID)
+
+    ctx.storage_manager.abandon_prefetch_task.assert_not_called()
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        list(owners), read_locks=2, l1_owners=owners
+    )
