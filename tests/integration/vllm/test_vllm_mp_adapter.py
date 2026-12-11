@@ -1729,6 +1729,46 @@ def test_unexpected_transfer_error_stays_fatal(fake_adapter) -> None:
         adapter.get_finished({"store"})
 
 
+@pytest.mark.parametrize(
+    "ends_by",
+    ["done", "failed", "not_a_writer", "unhealthy_at_submit", "unhealthy_later"],
+)
+def test_pinned_store_reports_its_pin_once_when_it_ends(
+    fake_adapter, monkeypatch, ends_by: str
+) -> None:
+    """A store that reads pinned blocks reports its pin exactly once, when it
+    ends in any way ``get_finished`` would end it; a store without a pin
+    reports nothing."""
+    adapter, _send_mock, _ = fake_adapter
+    monkeypatch.setattr(adapter, "_ensure_heartbeat_started", lambda: None)
+    monkeypatch.setattr(
+        LMCacheMPWorkerAdapter,
+        "is_kv_writer",
+        property(lambda self: ends_by != "not_a_writer"),
+    )
+    running = MagicMock(name="running")
+    running.query.return_value = False
+    adapter.transfer_ctx = MagicMock()
+    adapter.transfer_ctx.submit_store.side_effect = [
+        _FailedFuture("query") if ends_by == "failed" else running,
+        MagicMock(name="unpinned"),
+    ]
+    if ends_by == "unhealthy_at_submit":
+        adapter._health_event.clear()
+
+    adapter.submit_store_request("req-0", replace(_op([[0]]), pin_id=7), None)
+    adapter.submit_store_request("req-1", _op([[1]]), None)
+
+    if ends_by in ("done", "unhealthy_later"):
+        assert adapter.pop_ended_pins() == []
+        if ends_by == "done":
+            running.query.return_value = True
+        else:
+            adapter._health_event.clear()
+    assert adapter.pop_ended_pins() == [7]
+    assert adapter.pop_ended_pins() == []
+
+
 def test_dropped_retrieve_reported_once_via_healthy_get_finished(
     fake_adapter,
 ) -> None:

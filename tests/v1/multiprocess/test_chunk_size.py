@@ -120,8 +120,9 @@ def test_lookup_early_exit_preserves_registered_token_hasher(
             expected = TokenHasher(chunk_size, "blake3").compute_packed_chunk_hashes(
                 store_key.token_bytes
             )
+            hasher = ctx.layout_desc_registry.get_token_hasher("model-a", 1)
             assert [
-                k.chunk_hash for k in ctx.resolve_obj_keys(store_key, [0])[0]
+                k.chunk_hash for k in ctx.resolve_obj_keys(store_key, [0], hasher)[0]
             ] == expected
         finally:
             module.close()
@@ -180,7 +181,10 @@ def test_engine_driven_inline_transfer_uses_registered_token_hasher(
             module.prepare_retrieve(key, instance_id=1)
             ctx.session_manager.remove("req-ed")
             assert module.commit_retrieve(key, instance_id=1) is True
-            assert [k.chunk_hash for k in ctx.resolve_obj_keys(key, [0])[0]] == expected
+            hasher = ctx.layout_desc_registry.get_token_hasher("model-b", 1)
+            assert [
+                k.chunk_hash for k in ctx.resolve_obj_keys(key, [0], hasher)[0]
+            ] == expected
         finally:
             module.close()
             ctx.close()
