@@ -83,7 +83,7 @@ lmcache/v1/mp_coordinator/
     __init__.py         # build_controllers: scans this package + named ones
     base.py             # Controller: construction + run(); views only
     eviction_controller.py  # the fleet L2 control loop: quota + usage + LRU + pins
-    eviction_http_api.py    # the /quota and /cache/pins endpoints it owns
+    eviction_http_api.py    # the /quota, /cache/pins and /cache/delete endpoints it owns
     prefetch_manager.py # dispatches warm prefetch to a named MP server
   http_routes.py        # HttpRoutes: a controller registering its own endpoints
   http_apis/
@@ -91,7 +91,7 @@ lmcache/v1/mp_coordinator/
     dependencies.py     # shared FastAPI dependencies (registry, key directory, ...)
     instances_api.py    # /instances REST resource
     health_api.py       # /healthz
-    cache_api.py        # /cache/prefetches, /cache/delete
+    cache_api.py        # /cache/prefetches
     events_api.py       # /events (fleet cache-event ingest)
     directory_api.py    # /directory/lookup, /directory/blend-lookup, /directory/keys, ...
     instances_usage_api.py  # /instances/usage, /instances/{id}/usage
@@ -107,11 +107,17 @@ sequenceDiagram
     participant API as POST /instances
     participant Reg as InstanceRegistry
 
-    C->>API: POST /instances {instance_id, ip, http_port}
-    API->>API: validate JSON body
+    C->>API: POST /instances {instance_id, ip, http_port, chunk_size?}
+    API->>API: reject URL delimiters in the bare IP address or resolver host name
     API->>Reg: register(MPInstance(...))
     API-->>C: 200 {instance_id, re_registered}
 ```
+
+Chunk size is a fleet invariant. Coordinator initializes its `TokenHasher` and
+optional `BlendIndex` from its configured chunk size. Every MP server includes
+its configured size in `POST /instances`; a mismatch is rejected with HTTP 409.
+MP servers using different configured chunk sizes therefore need separate
+coordinators.
 
 Heartbeat is `PUT /instances/{id}/heartbeat` → `registry.update_heartbeat`; a
 404 tells the client to re-register. The health loop (in `app.py`, started by
@@ -126,6 +132,7 @@ sequenceDiagram
     participant M as mp server HTTP API
 
     Ctl->>Reg: get(instance_id) -> ip, http_port
+    Ctl->>Ctl: build URL from separate scheme, host, port, and path components
     Ctl->>M: <VERB> http://ip:http_port/<resource> (e.g. DELETE /cache/objects)
     M-->>Ctl: 200 / 204 JSON
 ```
@@ -146,7 +153,7 @@ To add a capability (e.g. a new domain resource):
 
 1. `http_apis/<domain>_api.py` — a module-level `router` (FastAPI
    `APIRouter`). `create_app` auto-discovers it (via
-   `lmcache/v1/utils/router_discovery.py`, the same convention as the mp
+   `lmcache/v1/server_common/router_discovery.py`, the same convention as the mp
    server's HTTP API). No edits elsewhere for the route to appear; the router
    reads what it needs from `app.state`, and to push it resolves an instance's
    `ip`/`http_port` and calls that mp server's endpoint.
@@ -198,7 +205,7 @@ it. It holds no cache state itself. See [ingest.md](ingest.md).
   partition to. It is the only cursor — the consumer group never commits
   — so the resume point moves only when a checkpoint is written, and the
   offset in a checkpoint always describes the state stored beside it. A
-  partition it has never seen falls back to `auto.offset.reset`.
+  partition it has never seen is read from its beginning.
 - `event_gate.py` — the admission point for every source. Owns the
   per-emitter stream cursor: incarnation fencing (a restart voids the
   emitter's L1 facts), `seq` dedup, and gap detection. Scan sources
@@ -313,6 +320,14 @@ The previous design — `blend_directory.py` (`GlobalBlendMatcher`) with its own
   stream, so after a coordinator restart they start empty and refill as
   events arrive — quotas under-report until they do.
 
+## Observability
+
+Every answer the coordinator gives is derived from the cache-event stream,
+so its observability is organized around ingest fidelity, freshness, and
+control-loop liveness rather than request rates. Metrics catalog,
+`/status`, cardinality rules, and phasing: see
+[observability.md](observability.md).
+
 ## Running
 
 ```
@@ -322,7 +337,8 @@ lmcache coordinator [--host HOST] [--port PORT] \
     [--trigger-watermark FRACTION] \
     [--chunk-size TOKENS] [--hash-algorithm ALGO] \
     [--blend-probe-stride POSITIONS] \
-    [--timeout-keep-alive SECS]
+    [--timeout-keep-alive SECS] \
+    [--http-log-level LEVEL] [--[no-]http-access-log]
 ```
 
 (or, equivalently, `python -m lmcache.v1.mp_coordinator`).

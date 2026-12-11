@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Shared environment setup for both the PR smoke-test and the post-merge full
-# unit-test run on the "metax-maca" bare-metal queue. Sourced, not executed
-# directly -- both run-smoke-tests.sh and run-unit-tests.sh `source` this
-# before their respective pytest invocations, so a change to how the venv,
-# MACA SDK env, or install steps work only needs to happen in one place.
+# Shared environment setup for both the PR smoke test and the manually
+# triggered full unit-test run on the "metax-maca" bare-metal queue. Sourced,
+# not executed directly -- both run-smoke-tests.sh and run-unit-tests.sh
+# `source` this before their respective pytest invocations, so a change to how
+# the venv, MACA SDK env, or install steps work only needs to happen in one place.
 set -euo pipefail
 
 echo "$PWD" # for debugging
@@ -72,6 +72,8 @@ uv pip install -r requirements/maca_core.txt \
 uv pip install "mcpy==3.5.3.3" "triton==3.6.0+metax3.8.2.2" \
     --index-url https://repos.metax-tech.com/r/maca-pypi/simple
 
+. tools/ensure_rust.sh
+uv pip install -c requirements/build.txt setuptools-rust
 BUILD_WITH_MACA=1 uv pip install -e . --no-build-isolation
 uv pip freeze
 

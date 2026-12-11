@@ -5,14 +5,15 @@ Most tests are pure (no GPU storage library): they exercise the public interface
 (singleton/no-op semantics, the <=16 MiB region split through the backend object,
 and the registered-region mapping driven through
 :meth:`GDSContext.transfer_async`). Round-trip tests cover cuFile on NVIDIA,
-hipFile on AMD ROCm, or an explicitly configured uGDS device, and are skipped
-unless the corresponding stack is available.
+hipFile on AMD ROCm, NDS on Ascend, or an explicitly configured uGDS device,
+and are skipped unless the corresponding stack is available.
 """
 
 # Standard
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 import os
 import tempfile
@@ -40,8 +41,8 @@ from lmcache.v1.memory_management import GDSMemoryObject
 
 
 def _fake_stream(handle: int):
-    """A stand-in for ``torch_dev.current_stream()`` (no CUDA needed)."""
-    return SimpleNamespace(cuda_stream=handle, synchronize=lambda: None)
+    """A stand-in for a platform stream (no accelerator needed)."""
+    return SimpleNamespace(raw_handle=handle, synchronize=lambda: None)
 
 
 def _use_fake_stream(monkeypatch: pytest.MonkeyPatch, handle: int) -> None:
@@ -54,7 +55,7 @@ def _use_fake_stream(monkeypatch: pytest.MonkeyPatch, handle: int) -> None:
     monkeypatch.setattr(
         gds_context.platform_stream,
         "stream_handle",
-        lambda device, stream: stream.cuda_stream,
+        lambda device, stream: stream.raw_handle,
     )
 
 
@@ -66,8 +67,27 @@ def _gds_available() -> bool:
     the GDS-capable driver/filesystem is absent hipFile still round-trips
     correctly via its host-bounce fallback, so library loadability is a
     sufficient gate for the correctness checks below.
+    Ascend NPU: ``/dev/p2p_device`` plus a loadable ``libnds.so``
+    (``NDS_LIBRARY_PATH``, else ``/usr/local/lib/libnds.so``, else the loader).
     """
-    if torch_device_type != "cuda" or not torch_dev.is_available():
+    if not torch_dev.is_available():
+        return False
+    if torch_device_type == "npu":
+        if not os.path.exists("/dev/p2p_device"):
+            return False
+        # Standard
+        import ctypes
+
+        library = os.environ.get("NDS_LIBRARY_PATH")
+        if not library:
+            default = "/usr/local/lib/libnds.so"
+            library = default if os.path.isfile(default) else "libnds.so"
+        try:
+            ctypes.CDLL(library)
+        except OSError:
+            return False
+        return True
+    if torch_device_type != "cuda":
         return False
     if torch.version.hip is not None:
         # Standard
@@ -92,7 +112,7 @@ def _ugds_device() -> str:
     device = os.environ.get("UGDS_TEST_DEVICE", "")
     if not device or not os.path.exists(device):
         return ""
-    if not torch.cuda.is_available():
+    if torch_device_type != "cuda" or not torch_dev.is_available():
         return ""
     # Standard
     import ctypes
@@ -106,7 +126,10 @@ def _ugds_device() -> str:
 
 requires_gds = pytest.mark.skipif(
     not _gds_available(),
-    reason="needs CUDA + nvidia-fs or ROCm + libhipfile.so (real GPUDirect Storage)",
+    reason=(
+        "needs CUDA + nvidia-fs, ROCm + libhipfile.so, "
+        "or Ascend NPU + /dev/p2p_device + libnds.so"
+    ),
 )
 requires_ugds = pytest.mark.skipif(
     not _ugds_device(),
@@ -126,7 +149,8 @@ def _skip_unless_gds_registrable(directory: Path) -> None:
     ``GDSContext`` opens its slab. Registration fails on filesystems the
     driver does not support; on NVIDIA, nvidia-fs rejects files on
     device-mapper volumes (LVM) with cuFile error 5008 whenever cuFile compat
-    mode is disabled.
+    mode is disabled; on Ascend, NDS rejects files not backed by a local block
+    device.
 
     Args:
         directory: The directory in which the roundtrip test would place the
@@ -142,8 +166,8 @@ def _skip_unless_gds_registrable(directory: Path) -> None:
                     pass
             finally:
                 backend.close_driver()
-    except (OSError, RuntimeError) as exc:
-        # OSError: open/fallocate; RuntimeError: cufile/hipfile registration.
+    except (OSError, RuntimeError, ValueError) as exc:
+        # OSError: open/fallocate/nds; RuntimeError: cufile/hipfile.
         pytest.skip(
             f"GDS driver cannot register files under {directory} ({exc}); "
             "point LMCACHE_GDS_TEST_DIR at a GDS-capable filesystem"
@@ -162,7 +186,9 @@ def gds_slab_dir(tmp_path: Path) -> Iterator[Path]:
     up for GDS, and OS disks commonly use LVM/device-mapper volumes that
     nvidia-fs cannot register, where cuFile either fails with error 5008 or,
     with compat mode enabled, silently falls back to POSIX IO, so a passing
-    test would not have exercised the DMA path it claims to.
+    test would not have exercised the DMA path it claims to. On Ascend NPU
+    the same variable is required: the slab must sit on a local NVMe
+    filesystem, so ``tmp_path`` on the OS disk is not a valid target.
 
     On AMD ROCm ``tmp_path`` is used when the variable is unset: per
     :func:`_gds_available`, library loadability is a sufficient gate for
@@ -178,7 +204,8 @@ def gds_slab_dir(tmp_path: Path) -> Iterator[Path]:
             pytest.skip(
                 "set LMCACHE_GDS_TEST_DIR to a directory on a GDS-capable "
                 "filesystem to run the real-DMA roundtrip tests (pytest's "
-                "tmp_path may silently use the POSIX compat fallback)"
+                "tmp_path may live on the OS disk or silently use the POSIX "
+                "compat fallback)"
             )
         _skip_unless_gds_registrable(tmp_path)
         yield tmp_path
@@ -244,6 +271,41 @@ class TestRegisterGpuBuffer:
         ctx.register_gpu_buffer(buf)
 
         assert sizes == [16 << 20, 16 << 20, 8 << 20]
+
+    def test_rolls_back_regions_when_registration_fails(self, monkeypatch):
+        backend = Mock(spec=GDSBackend)
+        ctx = GDSContext(backend)
+        ctx.initialized = True
+        registered_sizes: list[int] = []
+        deregistered_sizes: list[int] = []
+        stream_registrations: list[int] = []
+        stream_deregistrations: list[int] = []
+
+        def register_buffer(region):
+            registered_sizes.append(region.numel() * region.element_size())
+            if len(registered_sizes) == 2:
+                raise RuntimeError("registration failed")
+
+        monkeypatch.setattr(backend, "register_buffer", register_buffer)
+        monkeypatch.setattr(
+            backend,
+            "deregister_buffer",
+            lambda region: deregistered_sizes.append(
+                region.numel() * region.element_size()
+            ),
+        )
+        monkeypatch.setattr(backend, "register_stream", stream_registrations.append)
+        monkeypatch.setattr(backend, "deregister_stream", stream_deregistrations.append)
+        _use_fake_stream(monkeypatch, 7)
+
+        with pytest.raises(RuntimeError, match="registration failed"):
+            ctx.register_gpu_buffer(torch.empty(40 << 20, dtype=torch.uint8))
+
+        assert registered_sizes == [16 << 20, 16 << 20]
+        assert deregistered_sizes == [16 << 20]
+        assert stream_registrations == [7]
+        assert stream_deregistrations == [7]
+        assert ctx._base_ptrs == []
 
 
 class TestResolveBuffer:
@@ -353,19 +415,32 @@ def test_ugds_context_roundtrip():
 
         expected = (torch.arange(chunk_bytes, dtype=torch.int64) % 251).to(torch.uint8)
         buffer.copy_(expected.cuda())
-        torch.cuda.synchronize()
+        torch_dev.synchronize()
         ctx.transfer_async(objects[0], buffer, SlabDirection.WRITE)
-        torch.cuda.synchronize()
+        torch_dev.synchronize()
 
         buffer.zero_()
-        torch.cuda.synchronize()
+        torch_dev.synchronize()
         ctx.transfer_async(objects[0], buffer, SlabDirection.READ)
-        torch.cuda.synchronize()
+        torch_dev.synchronize()
 
         assert torch.equal(buffer.cpu(), expected)
         ctx.deregister_gpu_buffer(buffer)
     finally:
         ctx.close()
+
+
+def _gds_staging_buffer(nbytes: int) -> torch.Tensor:
+    """Byte buffer the active backend can register.
+
+    NDS rejects a VA that is not 2 MiB aligned. cuFile and hipFile do not.
+    """
+    if torch_device_type != "npu":
+        return torch.empty(nbytes, dtype=torch.uint8, device=torch_device_type)
+    align = 2 * 1024 * 1024
+    raw = torch.empty(nbytes + align, dtype=torch.uint8, device=torch_device_type)
+    pad = (-raw.data_ptr()) % align
+    return raw[pad : pad + nbytes]
 
 
 @requires_gds
@@ -380,7 +455,7 @@ def test_gds_two_stream_write_read(gds_slab_dir: Path):
     def register_and_write(stream, pattern):
         """Register a buffer on ``stream`` and write ``pattern`` to a chunk."""
         with torch_dev.stream(stream):
-            buf = torch.empty(chunk_bytes, dtype=torch.uint8, device=torch_device_type)
+            buf = _gds_staging_buffer(chunk_bytes)
             ctx.register_gpu_buffer(buf)
             err, objs = mgr.allocate(
                 MemoryLayoutDesc(
@@ -425,13 +500,13 @@ def test_gds_two_stream_write_read(gds_slab_dir: Path):
 
 @requires_gds
 def test_gds_write_read_roundtrip(gds_slab_dir: Path):
-    """Cold write then read of a chunk through the real cuFile DMA path."""
+    """Cold write then read of a chunk through the real GDS DMA path."""
     cfg = GdsL1Config(file_location=str(gds_slab_dir), size_in_bytes=64 << 20)
     ctx = GDSContext()
     ctx.initialize(cfg)
     try:
         chunk_bytes = 8 << 20
-        buf = torch.empty(chunk_bytes, dtype=torch.uint8, device=torch_device_type)
+        buf = _gds_staging_buffer(chunk_bytes)
         ctx.register_gpu_buffer(buf)
 
         mgr = GDSL1MemoryManager(cfg)
@@ -460,7 +535,7 @@ def test_gds_write_read_roundtrip(gds_slab_dir: Path):
 
 @requires_gds
 def test_gds_chunk_larger_than_region_roundtrip(gds_slab_dir: Path):
-    """A chunk larger than the 16 MiB cuFile region cap round-trips correctly.
+    """A chunk larger than the 16 MiB GDS region cap round-trips correctly.
 
     Exercises the multi-region registration and the split (per-segment) DMA
     path: a 24 MiB chunk is registered/transferred as a 16 MiB + 8 MiB pair.
@@ -470,7 +545,7 @@ def test_gds_chunk_larger_than_region_roundtrip(gds_slab_dir: Path):
     ctx.initialize(cfg)
     try:
         chunk_bytes = 24 << 20  # > 16 MiB -> two registered regions / two DMAs
-        buf = torch.empty(chunk_bytes, dtype=torch.uint8, device=torch_device_type)
+        buf = _gds_staging_buffer(chunk_bytes)
         ctx.register_gpu_buffer(buf)
 
         mgr = GDSL1MemoryManager(cfg)
@@ -496,5 +571,96 @@ def test_gds_chunk_larger_than_region_roundtrip(gds_slab_dir: Path):
         torch_dev.synchronize()
 
         assert torch.equal(buf.cpu(), pattern)
+    finally:
+        ctx.close()
+
+
+def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backend):
+    """Owner routing must reject a second slab before native registration."""
+    monkeypatch.setattr(gds_context, "create_backend", lambda name: backend)
+    backend.name = "test"
+    backend.open_slab.return_value.path = "/test/slab"
+    config = GdsL1Config("/test", 4096)
+    owner = 9001
+    gds_context.initialize_l1_gds_context(owner, config)
+    try:
+        context = gds_context.get_l1_gds_context(owner)
+        register = Mock()
+        deregister = Mock()
+        monkeypatch.setattr(context, "register_gpu_buffer", register)
+        monkeypatch.setattr(context, "deregister_gpu_buffer", deregister)
+        tensor = torch.empty(4096, dtype=torch.uint8)
+        gds_context.register_gds_gpu_buffer(tensor)
+        gds_context.deregister_gds_gpu_buffer(tensor)
+        register.assert_called_once_with(tensor)
+        deregister.assert_called_once_with(tensor)
+        with pytest.raises(ValueError, match="one GDS"):
+            gds_context.initialize_l1_gds_context(owner + 1, config)
+        with pytest.raises(ValueError, match="one GDS"):
+            initialize_gds_context(config)
+        with pytest.raises(ValueError, match="Unknown GDS L1 owner"):
+            gds_context.get_l1_gds_context(owner + 1)
+    finally:
+        gds_context.close_l1_gds_context(owner)
+    backend.close_driver.assert_called_once()
+    with pytest.raises(ValueError, match="Unknown GDS L1 owner"):
+        gds_context.get_l1_gds_context(owner)
+    gds_context.initialize_l1_gds_context(owner + 1, config)
+    gds_context.close_l1_gds_context(owner + 1)
+
+
+@requires_gds
+def test_gds_aligned_streams_overlap_writes_and_reads(gds_slab_dir: Path):
+    """Four chunks written then read back, each on its own aligned stream,
+    all in flight at once; the size is not a whole page, so padding moves.
+    Each slot is registered on its own: the 24 MiB slots do not line up with
+    the 16 MiB registration regions."""
+    cfg = GdsL1Config(
+        file_location=str(gds_slab_dir), size_in_bytes=64 << 20, io_concurrency=4
+    )
+    ctx = GDSContext()
+    ctx.initialize(cfg)
+    if not ctx.io_concurrency:
+        ctx.close()
+        pytest.skip("this GDS backend has no aligned streams")
+    mgr = GDSL1MemoryManager(cfg)
+    size, stride = (4 << 20) + 100, 24 << 20
+    err, objs = mgr.allocate(
+        MemoryLayoutDesc(shapes=[torch.Size([size])], dtypes=[torch.uint8]), 4
+    )
+    assert err == L1Error.SUCCESS
+    device = torch.device(torch_device_type)
+    staging = torch.zeros(4 * stride + 65536, dtype=torch.uint8, device=device)
+    first = -staging.data_ptr() % 65536
+    staging = staging[first : first + 4 * stride]
+    streams = [torch_dev.Stream() for _ in range(4)]
+    padded = -(-size // 4096) * 4096
+    slots = [staging[i * stride : (i + 1) * stride] for i in range(4)]
+    regions = [slot[:padded] for slot in slots]
+    try:
+        for slot in slots:
+            ctx.register_gpu_buffer(slot)
+        for stream in streams:
+            ctx.register_aligned_stream(device, stream)
+        for i, region in enumerate(regions):
+            region[:size].fill_(i + 1)
+        torch_dev.synchronize()
+        for direction in (SlabDirection.WRITE, SlabDirection.READ):
+            if direction is SlabDirection.READ:
+                staging.zero_()
+                torch_dev.synchronize()
+            for stream, obj, region in zip(streams, objs, regions, strict=True):
+                with torch_dev.stream(stream):
+                    ctx.transfer_aligned_async(
+                        cast(GDSMemoryObject, obj), region, direction
+                    )
+            for stream in streams:
+                ctx.synchronize_and_check(device, stream)
+        for i, region in enumerate(regions):
+            assert torch.all(region[:size] == i + 1).item()
+        for stream in streams:
+            ctx.deregister_aligned_stream(device, stream)
+        for slot in slots:
+            ctx.deregister_gpu_buffer(slot)
     finally:
         ctx.close()

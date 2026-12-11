@@ -136,7 +136,7 @@ Verify it is up:
     # Run from the repository root of LMCache.
     cd /path/to/LMCache
 
-    lmcache server \
+    LMCACHE_HTTP_API_KEY=backend-local-key lmcache server \
         --l1-size-gb 2 \
         --eviction-policy LRU \
         --http-host 0.0.0.0 --http-port 8085 \
@@ -185,6 +185,8 @@ Alternatively, use the provided example script (accepts the
 
 .. code-block:: bash
 
+    LMCACHE_API_KEY=frontend-local-key \
+    LMCACHE_FRONTEND_BACKEND_API_KEY=backend-local-key \
     python3 -m lmcache.lmcache_frontend.app \
         --port 8000 \
         --host 0.0.0.0 \
@@ -196,12 +198,77 @@ node's ``apiAddress`` — with ``report-host`` set to ``127.0.0.1``
 above, this always resolves back to the local MP server on
 ``:8085``.
 
+When frontend authentication is enabled, enter the frontend key in the
+dashboard's **Frontend API key** field. The browser keeps it in
+``sessionStorage``, so it is cleared when the tab is closed and is never
+written to the URL. ``/`` and ``/static/`` remain public so the browser can
+load the login controls. ``/health`` remains public for probes and ``/metrics``
+remains public for Prometheus scraping; other data and management endpoints
+require a valid key. API callers can use ``Authorization: Bearer <key>`` or
+``X-LMCache-API-Key: <key>`` through the shared HTTP authentication adapter.
+
+The backend key is independent: the dashboard replaces the browser's
+``Authorization`` value with this key when it proxies to an authenticated
+LMCache server. Both caller credential headers are removed when frontend
+authentication or a backend key is configured. Prefer distinct high-entropy keys
+for the dashboard and the
+server. API keys do not encrypt traffic; terminate TLS at a trusted reverse
+proxy when traffic crosses an untrusted network.
+
+When a backend key is configured, a frontend API key is required as well. The
+frontend exits with an error if the backend key is set without frontend
+authentication, preventing unauthenticated callers from using the proxy.
+
+The literal ``*-local-key`` values above are only for this local walkthrough.
+For a deployment, generate independent high-entropy values and inject them
+through secret files or environment variables instead of putting them in shell
+history.
+
+Socket targets have a separate authorization boundary: the dashboard only
+connects to paths declared by the operator through ``--nodes``, ``--config``, or
+``--uds-allowlist``. Nodes learned from ``--node-supplier-url`` may use a socket
+path only when it matches an allowlist entry; otherwise they answer ``403`` and
+metrics reports an error. Paths are compared after ``realpath``, so ``..`` and
+symlinks cannot escape a declared directory. TCP nodes, from every source, keep
+using the registered host and port allowlist.
+
 .. note::
    The dashboard auto-refreshes the node list from the supplier URL
    at most once every 30 seconds when the homepage is loaded.
 
 Dashboard Features
 ------------------
+
+Node Management uses **Is Proxy Node** to register a proxy. To add a child,
+leave that box unchecked and enter its parent proxy's name in **Proxy ID**.
+The table labels the proxy flag and parent ID separately. **Edit** retains
+the original node identity, so changing **Node Name** renames that entry.
+
+**Edit** and **Delete** use the selected row's identity. Child names can match
+a proxy or children of other proxies; the original parent remains part of the
+identity when saving or deleting a child. Editing **Proxy ID** does not move an
+existing child to another parent.
+
+Management clients can scope ``PUT`` and ``DELETE /api/nodes/{node_name}`` with
+``is_proxy=true`` for a proxy, or ``is_proxy=false&proxy_id={original_parent}``
+for a child. Incomplete or conflicting selectors return 400. Scoped requests
+return 404 when the selected target is absent and 409 when its identity is
+ambiguous. A scoped rename also rejects a name already
+used in that namespace. Omitting both selectors retains the legacy proxy-first
+lookup.
+The management table lists proxies followed by their child nodes. A child's
+**Proxy ID** identifies its parent, and **Edit** fills the child's details.
+
+The **Config** tab reads MP server configuration from ``GET /config``.
+A configuration key selects a top-level MP configuration section; an unknown
+section returns an empty object. HTTP errors, including 404, appear as failures.
+Configuration writes still use the legacy API and are not supported
+on MP servers.
+
+The environment filter's **Clear** button resets the proxy and target selection,
+node badge, and diagnostic tab contents. Select a proxy and target again before
+requesting diagnostics.
+
 
 - **Node tree view** — shows all proxies and their child nodes in a
   collapsible tree.
@@ -237,11 +304,18 @@ CLI Reference
    * - ``--config``
      - *(built-in)*
      - Path to a JSON config file listing proxy nodes.  Used when
-       ``--node-supplier-url`` is not set.
+       ``--node-supplier-url`` is not set. Unix socket paths in this file are
+       added to the startup UDS allowlist.
    * - ``--nodes``
      - *(none)*
      - Inline JSON array of node dicts, e.g.
        ``'[{"name":"n1","host":"127.0.0.1","port":"8085"}]'``.
+       Unix socket paths in this value are added to the startup UDS allowlist.
+   * - ``--uds-allowlist``
+     - *(none)*
+     - Socket path or directory the dashboard may reach. Repeatable and
+       comma-separated; a directory, or a value ending in ``/``, covers every
+       socket below it. Needed for supplier-discovered sockets.
    * - ``--heartbeat-url``
      - *(none)*
      - If set, the dashboard itself also sends heartbeats to this URL.
@@ -257,6 +331,16 @@ CLI Reference
      - ``false``
      - Disable the HTTP server; only the heartbeat loop runs.  Used
        internally by the MP plugin.
+   * - ``--api-key-file``
+     - *(none)*
+     - Read an accepted frontend Bearer key from a file. Repeat the option
+       during key rotation. Environment alternatives are
+       ``LMCACHE_API_KEY_FILE`` and ``LMCACHE_API_KEY``.
+   * - ``--backend-http-api-key-file``
+     - *(none)*
+     - Read the Bearer key sent to backend LMCache HTTP servers. Environment
+       alternatives are ``LMCACHE_FRONTEND_BACKEND_API_KEY_FILE`` and
+       ``LMCACHE_FRONTEND_BACKEND_API_KEY``. Configure exactly one source.
 
 Plugin Config Keys
 ------------------

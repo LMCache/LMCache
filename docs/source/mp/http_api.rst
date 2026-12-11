@@ -2,36 +2,36 @@ HTTP API
 ========
 
 When the MP server is started via ``lmcache server`` (the recommended entry
-point), a FastAPI-based HTTP frontend is exposed alongside the selected ZMQ or
-gRPC request endpoint used by vLLM. This HTTP API is intended for operators,
+point), a FastAPI-based HTTP frontend is exposed alongside the gRPC request
+endpoint used by vLLM. This HTTP API is intended for operators,
 orchestrators (e.g. Kubernetes), and debugging tools — it is **not** on the
 inference data path.
 
 Where the routes come from
 --------------------------
 
-Routes are assembled from three sources, all merged into one FastAPI app by
+Routes are assembled from two sources, both merged into one FastAPI app by
 :class:`~lmcache.v1.multiprocess.http_api_registry.HTTPAPIRegistry` at startup:
 
 - **MP-native routes** — any module named ``*_api.py`` under
   ``lmcache/v1/multiprocess/http_apis/`` that exposes a module-level
   ``router`` (a :class:`fastapi.APIRouter`) is auto-discovered. This covers
   the operational surface: status, cache control, L2 management, quota, and
-  runtime reconfiguration.
+  runtime reconfiguration. The basic-info group
+  ``lmcache/v1/multiprocess/http_apis/info_api.py`` serves ``/``,
+  ``/healthcheck``, ``/status``, ``/version``, ``/lmc_version``, and
+  ``/commit_id``.
 - **Shared "common" routes** —
   ``lmcache/v1/multiprocess/http_apis/common_api.py`` aggregates every
-  compatible router under ``lmcache/v1/internal_api_server/common/`` (skipping
-  any module listed in ``_MP_INCOMPATIBLE_MODULES``, currently empty) and
-  forwards them to the auto-discovery pipeline. These are the cross-server
-  diagnostics shared with the vLLM-embedded API server (``/env``,
-  ``/loglevel``, ``/metrics``, ``/threads``, ``/periodic-threads*``,
-  ``/run_script``). Adding a new compatible module under
-  ``internal_api_server/common`` requires no wiring changes on the MP side.
-- **Re-exported version routes** — the basic-info group
-  ``lmcache/v1/multiprocess/http_apis/info_api.py`` includes the router
-  from ``lmcache/v1/internal_api_server/vllm/version_api.py``, exposing
-  ``/version``, ``/lmc_version``, and ``/commit_id`` alongside ``/``,
-  ``/healthcheck`` and ``/status``.
+  compatible router under ``lmcache/v1/multiprocess/http_apis/common/``
+  (skipping any module listed in ``_MP_INCOMPATIBLE_MODULES``, currently
+  empty) and forwards them to the auto-discovery pipeline. These are the
+  cross-server diagnostics (``/env``, ``/loglevel``, ``/metrics``,
+  ``/threads``, ``/periodic-threads*``, ``/run_script``), also served by the
+  vLLM-embedded API server in the external
+  `LMCache_inprocess <https://github.com/LMCache/LMCache_inprocess>`_ package.
+  Adding a new compatible module under ``http_apis/common`` requires no wiring
+  changes on the MP side.
 
 .. contents::
    :local:
@@ -49,11 +49,34 @@ Server Configuration
      - Description
    * - ``--http-host``
      - ``127.0.0.1``
-     - Host to bind the HTTP server. The admin API has no authentication;
-       only bind a non-loopback address on a trusted network.
+     - Host to bind the HTTP server.
    * - ``--http-port``
      - ``8080``
      - Port to bind the HTTP server.
+   * - ``--http-log-level``
+     - ``info``
+     - Log level of the HTTP server (uvicorn), including its access log.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - on
+     - Log one line per HTTP request, e.g. every ``/metrics`` scrape.
+   * - ``--api-key-file``
+     - unset
+     - Read a bearer API key from a file. Repeat the option to accept multiple
+       keys during rotation. Authentication is disabled when no CLI or
+       environment key source is configured.
+
+The environment variables ``LMCACHE_API_KEY_FILE`` and
+``LMCACHE_API_KEY`` provide deployment-friendly alternatives for one key
+file or one key value. Environment sources and repeated
+``--api-key-file`` options are cumulative, so old and new keys can overlap
+during rotation. The ``/env`` endpoint redacts ``LMCACHE_API_KEY`` while
+leaving the non-secret key-file path visible.
+
+``--http-api-key-file`` remains a compatibility alias. The legacy
+``LMCACHE_HTTP_API_KEY`` and ``LMCACHE_HTTP_API_KEY_FILE`` variables are used
+when their corresponding ``LMCACHE_API_KEY`` variables are unset or empty.
+The unified key sources are shared by authentication-enabled HTTP and request
+transport adapters; separate per-protocol keys are not configured.
 
 Example:
 
@@ -61,18 +84,38 @@ Example:
 
     lmcache server \
         --l1-size-gb 100 --eviction-policy LRU \
-        --http-host 0.0.0.0 --http-port 8080
+        --http-host 0.0.0.0 --http-port 8080 \
+        --api-key-file /run/secrets/lmcache-http-api-key
 
 All examples below assume the server is reachable at
-``http://localhost:8080``.
+``http://localhost:8080``. When authentication is enabled, include the key as
+``Authorization: Bearer <api-key>`` or ``X-LMCache-API-Key: <api-key>``.
+Both headers use the same accepted keys; if both are present, either valid
+key authenticates the request. The ``/`` and ``/healthcheck`` routes
+remain public for liveness and readiness probes; every other route requires a
+valid key. For example:
+
+.. code-block:: bash
+
+    curl -H "Authorization: Bearer $(cat /run/secrets/lmcache-http-api-key)" \
+        http://localhost:8080/status
+
+For proxies that consume ``Authorization``, such as the Kubernetes API-server
+proxy, send the raw LMCache key in ``X-LMCache-API-Key`` instead. Treat this
+header as a secret in proxy and access-log configurations as well.
+
+Use a high-entropy value such as ``openssl rand -hex 32`` and restrict the key
+file so only the LMCache server process can read it. API-key authentication
+does not encrypt traffic; use TLS at a trusted reverse proxy when requests
+cross an untrusted network.
 
 Endpoint Overview
 -----------------
 
 The routes are grouped by purpose below. The operational surface (health,
-status, cache and storage control) lives at top-level paths; routes inherited
-from the shared ``internal_api_server`` package keep their original paths for
-compatibility with the vLLM-embedded API server.
+status, cache and storage control) lives at top-level paths; the shared
+``http_apis/common`` routes keep the same paths as on the vLLM-embedded API
+server.
 
 .. note::
 
@@ -237,7 +280,7 @@ compatibility with the vLLM-embedded API server.
      - Prometheus exposition format.
    * - POST
      - ``/metrics/reset``
-     - Reset all observability metrics to their initial state.
+     - Compatibility no-op in MP mode; returns ``ok`` without resetting.
 
 **Diagnostics and debugging**
 
@@ -529,15 +572,15 @@ the engine is initialized, it just has no L2 storage).
 Version descriptors. Each returns a bare JSON **string** (not an object):
 
 - ``GET /version`` — the combined descriptor from
-  ``lmcache.utils.get_version()``, formatted ``"<version>-<commit_id>"``
+  ``lmcache.v1.common.utils.get_version()``, formatted ``"<version>-<commit_id>"``
   (e.g. ``"0.3.1-ca79ea33"``). On a source checkout without build-time
   version metadata, each missing component falls back to the literal
   ``"NA"`` (so a metadata-less build returns ``"NA-NA"``).
 - ``GET /lmc_version`` — the raw package version string
-  (``lmcache.utils.VERSION``); empty string ``""`` when the generated
+  (``lmcache.v1.common.utils.VERSION``); empty string ``""`` when the generated
   ``lmcache._version`` module is absent.
 - ``GET /commit_id`` — the git commit id baked into the build
-  (``lmcache.utils.COMMIT_ID``); empty string ``""`` when unavailable.
+  (``lmcache.v1.common.utils.COMMIT_ID``); empty string ``""`` when unavailable.
 
 All three are unconditional ``200 OK``.
 
@@ -725,6 +768,10 @@ skip read/write-locked keys unless ``force`` is set. Blocking adapter I/O is run
 off the event loop. When the tier includes L2 the primary (or selected) L2
 adapter must be configured, else ``503``; a pure ``l1`` delete needs no adapter.
 
+Deletion is best effort. It does not wait for or cancel store or write-back
+tasks already in flight for these keys, so such a task can make a key resident
+again after the call returns. This also holds for ``tier=all`` and ``force``.
+
 Per-key successful L2 deletions fire ``on_l2_keys_deleted`` on the
 adapter's listeners — when the coordinator is wired (see
 ``--coordinator-event-reporting``), the deletions show up at the
@@ -767,11 +814,14 @@ Each ``EncodedObjectKey`` is
       "model_name": "meta-llama/Llama-3-8B",
       "kv_rank": 0,
       "object_group_id": 0,
-      "cache_salt": "user-a"
+      "cache_salt": "user-a",
+      "tags": {"adapter_revision": "abc123"}
     }
 
-``object_group_id`` (default ``0``) and ``cache_salt`` (default ``""``)
-are optional for backward compatibility with older wire payloads.
+``object_group_id`` (default ``0``), ``cache_salt`` (default ``""``), and
+``tags`` (default ``{}``) are optional for backward compatibility with older
+wire payloads. Tags are identity fields: names must be nonempty strings and
+values must be strings.
 
 **Response** (``200 OK``):
 
@@ -810,7 +860,8 @@ with ``ok=false`` and an ``error`` field carrying the reason.
             "tier": "all",
             "keys": [
               {"chunk_hash_hex": "aa", "model_name": "m",
-               "kv_rank": 0, "object_group_id": 0, "cache_salt": "user-a"}
+               "kv_rank": 0, "object_group_id": 0, "cache_salt": "user-a",
+               "tags": {"adapter_revision": "abc123"}}
             ]
         }'
     # -> {"deleted": 2, "skipped": 0, "ok": true}
@@ -865,7 +916,8 @@ cause keys to appear, disappear, or shift between pages.
             "model_name": "meta-llama/Llama-3-8B",
             "kv_rank": 0,
             "object_group_id": 0,
-            "cache_salt": "user-a"
+            "cache_salt": "user-a",
+            "tags": {"adapter_revision": "abc123"}
           },
           "size_bytes": 4194304
         }
@@ -906,10 +958,13 @@ the requests that will use them, so the first request hits L1 instead of
 paying the L2 fetch inline. Useful when a workload is about to be routed to a
 node (a traffic shift, a hot shared system prompt).
 
-The caller describes content by **token ids**, never by internal cache keys (a
-key is a content hash plus a per-rank layout bitmap, which callers cannot
-construct). The server hashes the tokens, expands each chunk across the node's
-ranks, and submits a *warm* prefetch: loaded chunks are **retained**
+The caller describes content by **token ids**, or by **keys** it already holds
+(for example from the coordinator's directory). Supply exactly one. Token ids
+always cover every chunk from position 0, since chunk hashes are
+prefix-chained; keys reach a chunk in the middle of a prompt without its prefix
+chunks. A key names its chunk: whichever object group and rank it carries, the
+chunk is warmed in every group and rank. The server expands each chunk across
+the node's object groups and ranks, and submits a *warm* prefetch: loaded chunks are **retained**
 (permanent) and left **unlocked** — there is no downstream reader to pin them
 for, so a later real lookup takes its own lock. The call returns immediately;
 the load runs in the storage manager's own thread. It coalesces across all
@@ -924,21 +979,32 @@ configured L2 adapters, so there is no ``?adapter=`` selector.
    * - Field
      - Type
      - Description
+   * - ``keys``
+     - list[object]
+     - Keys form. Each ``{"chunk_hash_hex", "model_name", "kv_rank",
+       "object_group_id", "cache_salt", "tags"}``; they must agree on model,
+       world size (packed in ``kv_rank``), ``cache_salt`` and ``tags``; at
+       most 10,000 keys. The token-form fields below are then ignored.
    * - ``model_name``
      - string
-     - The served model id, exactly as registered (e.g. ``Qwen/Qwen3-8B``).
+     - Tokens form, required. The served model id, exactly as registered
+       (e.g. ``Qwen/Qwen3-8B``).
    * - ``world_size``
      - int
-     - The value vLLM registered for the node's KV layout and rank fan-out
-       (``1`` for a single-GPU, TP=1 deployment).
+     - Tokens form, required. The value vLLM registered for the node's KV
+       layout and rank fan-out (``1`` for a single-GPU, TP=1 deployment).
    * - ``token_ids``
      - list[int]
-     - The prompt token ids. Must use the same tokenizer / special-token
-       settings as the store, and contain at least one full ``chunk_size`` of
-       tokens — only complete chunks are warmed.
+     - Tokens form. The prompt token ids. Must use the same tokenizer /
+       special-token settings as the store; only complete chunks are warmed.
    * - ``cache_salt``
      - string
      - Per-tenant key isolation; must match the store (default ``""``).
+   * - ``tags``
+     - map[string, string]
+     - Matching tags used when the content was stored, without the
+       ``lmcache.tag.`` prefix (default ``{}``). Empty tags select only
+       untagged content.
 
 **Response** (``202 Accepted``):
 
@@ -956,12 +1022,24 @@ no ``request_id`` to poll:
 **HTTP status codes:**
 
 - ``202``: submitted (or a ``noop`` as above).
-- ``400``: ``token_ids`` exceeds the per-request cap, or ``cache_salt``
-  violates its invariants.
-- ``409``: no layout registered for ``(model_name, world_size)`` — the model
-  has not allocated KV cache on this node yet (start vLLM first).
-- ``422``: request body fails field-level validation.
-- ``503``: engine not initialized.
+- ``400``: ``token_ids`` exceeds the per-request cap, ``cache_salt``
+  violates its invariants, or ``keys`` disagree on model, world size,
+  ``cache_salt`` or ``tags`` or pack no world size in ``kv_rank``.
+- ``422``: request body fails field-level validation, supplies both or
+  neither of ``keys`` / ``token_ids``, omits ``model_name`` or
+  ``world_size`` in the tokens form, or carries more than 10,000 keys.
+- ``503``: engine not initialized, or no layout registered for
+  ``(model_name, world_size)`` — the model has not allocated KV cache on this
+  node yet (start vLLM first).
+
+.. note::
+
+   **Sliding-window models:** the two forms load different chunks. The tokens
+   form keeps each object group's attention window, and a warm prefetch plans
+   nothing for a model with a sliding-window group. The keys form names chunks
+   that need not be a contiguous prefix, so it has no window to keep: it loads
+   every named chunk in every group and retains it in L1 until evicted. Serving
+   is unaffected, since a lookup still applies each group's window.
 
 **Example:**
 
@@ -970,8 +1048,17 @@ no ``request_id`` to poll:
     curl -s -X POST http://localhost:8080/cache/prefetches \
         -H 'Content-Type: application/json' \
         -d '{"model_name": "Qwen/Qwen3-8B", "world_size": 1,
-             "token_ids": [101, 102, 103], "cache_salt": "user-a"}'
+             "token_ids": [101, 102, 103], "cache_salt": "user-a",
+             "tags": {"adapter_revision": "abc123"}}'
     # -> {"request_id": "abc123", "chunks": 1, "status": "submitted"}
+
+    # Keys form: warm one mid-prompt chunk.
+    curl -s -X POST http://localhost:8080/cache/prefetches \
+        -H 'Content-Type: application/json' \
+        -d '{"keys": [{"chunk_hash_hex": "aa12...", "model_name": "Qwen/Qwen3-8B",
+                       "kv_rank": 16777472, "object_group_id": 0,
+                       "cache_salt": "user-a", "tags": {}}]}'
+    # -> {"request_id": "def456", "chunks": 1, "status": "submitted"}
 
 ``GET /cache/prefetches/{request_id}``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1275,15 +1362,20 @@ paths contain slashes. The accepted operations and fields are:
      - Body fields
    * - ``add``
      - ``device_path`` (str, required), ``size`` (int byte count or string
-       such as ``"100GiB"``, required), ``adapter_index`` (default ``0``).
+       such as ``"100GiB"``, required), ``offset`` (int or string, default
+       ``0``), ``adapter_index`` (default ``0``).
    * - ``remove``
-     - ``device_path`` (str, required), ``mode`` (``migrate`` | ``evict`` |
-       ``drain``, default ``migrate``), ``force`` (bool, default ``false``),
-       ``adapter_index`` (default ``0``).
-   * - ``resize``
-     - ``device_path`` (str, required), ``size`` (int or string, required),
-       ``mode`` (``migrate`` | ``evict``, default ``migrate``), ``force``
+     - ``device_path`` (str, required), ``offset`` (default ``0``), ``mode``
+       (``migrate`` | ``evict`` | ``drain``, default ``migrate``), ``force``
        (bool, default ``false``), ``adapter_index`` (default ``0``).
+   * - ``resize``
+     - ``device_path`` (str, required), ``offset`` (default ``0``), ``size``
+       (int or string, required), ``mode`` (``migrate`` | ``evict``, default
+       ``migrate``), ``force`` (bool, default ``false``), ``adapter_index``
+       (default ``0``).
+
+``device_path`` and ``offset`` identify a mapped range as passed to ``add``.
+A range overlapping one this server already maps, in L1 or L2, returns ``409``.
 
 ``size`` accepts an integer byte count or a string with a base-1024 unit
 suffix (``b``, ``kib``, ``mib``, ``gib``, ``tib`` and the ``k``/``m``/``g``/``t``
@@ -1300,7 +1392,7 @@ dict). A successful DAX ``add`` looks like:
       "status": "ok",
       "operation": "add",
       "adapter_index": 0,
-      "device": {"device_path": "/dev/dax0.0", "state": "active", "size_bytes": 107374182400}
+      "device": {"device_path": "/dev/dax0.0", "offset_bytes": 0, "state": "active", "size_bytes": 107374182400}
     }
 
 **HTTP status codes:**
@@ -1321,7 +1413,7 @@ dict). A successful DAX ``add`` looks like:
         -H 'Content-Type: application/json' \
         -d '{"device_path": "/dev/dax0.0", "size": "100GiB"}'
 
-See :doc:`/kv_cache/storage_backends/dax` for detailed request examples,
+See :doc:`/mp/l2_storage/dax` for detailed request examples,
 mode semantics, and validation guidance.
 
 Runtime L1 Reconfiguration (Device-DAX)
@@ -1329,7 +1421,9 @@ Runtime L1 Reconfiguration (Device-DAX)
 
 These routes manage the Device-DAX L1 arena pool configured with
 ``--l1-devdax-path``. Devices must already be provisioned, and requests do not
-use ``adapter_index``.
+use ``adapter_index``. Every arena maps ``[offset, offset + size)`` of its
+device; the same device may be added more than once with disjoint ranges, and
+independent servers can share one device the same way.
 
 ``GET /reconfigure/dax/l1/status``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1347,7 +1441,8 @@ use ``adapter_index``.
           "free_bytes": 12884901888,
           "active_allocations": 2048,
           "state": "active",
-          "is_primary": false
+          "is_primary": false,
+          "offset_in_bytes": 0
         }
       ]
     }
@@ -1355,8 +1450,10 @@ use ``adapter_index``.
 ``POST /reconfigure/dax/l1/add``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Request body:** ``device_path`` (string) and ``size`` (integer byte count or a
-string such as ``"16GiB"``).
+**Request body:** ``device_path`` (string), ``size`` (integer byte count or a
+string such as ``"16GiB"``), and optional ``offset`` (non-negative byte count
+or size string, default ``0``): where in the device the mapping starts. A
+range that overlaps one this pool already maps is rejected with ``409``.
 
 **Response** (``200 OK``): ``{"added": <arena>}``.
 
@@ -1366,7 +1463,7 @@ string such as ``"16GiB"``).
 
     curl -s -X POST http://localhost:8080/reconfigure/dax/l1/add \
         -H 'Content-Type: application/json' \
-        -d '{"device_path": "/dev/dax1.2", "size": "16GiB"}'
+        -d '{"device_path": "/dev/dax1.2", "size": "16GiB", "offset": "512GiB"}'
 
 ``POST /reconfigure/dax/l1/remove``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1374,10 +1471,13 @@ string such as ``"16GiB"``).
 Only drain mode is supported. A draining arena accepts no new allocations and
 is unmapped after its live allocations are freed. The primary arena cannot be
 removed.
-Use the exact device path supplied when adding the arena.
+``device_path`` and ``offset`` together identify the arena; pass the exact
+values used when adding it. ``offset`` defaults to ``0``, so omitting it
+addresses the arena at the start of the device.
 
-**Request body:** ``device_path`` (string) and optional ``mode`` (``drain``;
-default ``drain``).
+**Request body:** ``device_path`` (string), optional ``mode`` (``drain``;
+default ``drain``), and optional ``offset`` (byte count or size string,
+default ``0``).
 
 **Response** (``200 OK``):
 
@@ -1439,9 +1539,12 @@ metrics body.
 ``POST /metrics/reset``
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Resets all LMCache observability metrics to their initial state
-(``reset_observability_metrics``). Intended for test harnesses and
-benchmarks — not for production.
+Retained for compatibility. In MP mode this endpoint is currently a
+**no-op**: it returns ``ok`` but does not reset any metric. MP metrics are
+OpenTelemetry cumulative instruments, which cannot be reset in place.
+
+To measure an experiment, scrape ``GET /metrics`` before and after it and
+use the difference between the two readings.
 
 **Response** (``200 OK``, ``text/plain``):
 
@@ -1451,7 +1554,7 @@ benchmarks — not for production.
 
 **HTTP status codes:**
 
-- ``200``: metrics reset.
+- ``200``: request accepted (no metrics are reset).
 
 **Example:**
 
@@ -1549,7 +1652,7 @@ by each thread's name, ``ident``, and current stack trace.
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Returns a JSON snapshot of the
-:class:`~lmcache.v1.periodic_thread.PeriodicThreadRegistry`: counts by
+:class:`~lmcache.v1.common.periodic_thread.PeriodicThreadRegistry`: counts by
 level plus per-thread status (last run timestamp, latest summary, etc.).
 
 .. list-table::
@@ -1792,14 +1895,11 @@ will pick the module up automatically at startup — no central
 registration list to edit.
 
 If the route is generic enough to be shared with the vLLM-embedded API
-server, add it under ``lmcache/v1/internal_api_server/common/`` instead.
-It will be picked up on the MP side via ``common_api.py`` unless its
-module name is listed in ``_MP_INCOMPATIBLE_MODULES`` there (reserved
-for modules that require vLLM-specific ``app.state`` attributes; the
-list is currently empty). A handler that lives under
-``internal_api_server/vllm/`` can still be surfaced on the MP server by
-including its router from a group module under ``http_apis/`` (as
-``info_api.py`` does for the version endpoints).
+server in the external ``LMCache_inprocess`` package, add it under
+``lmcache/v1/multiprocess/http_apis/common/`` instead. It will be picked up
+on the MP side via ``common_api.py`` unless its module name is listed in
+``_MP_INCOMPATIBLE_MODULES`` there (reserved for modules that require
+vLLM-specific ``app.state`` attributes; the list is currently empty).
 
 When adding a new endpoint, please also add a matching section to this
 page documenting the endpoint's purpose, request/response schema, and

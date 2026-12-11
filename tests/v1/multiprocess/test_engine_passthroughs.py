@@ -2,12 +2,13 @@
 """Regression: HTTP-layer passthroughs dropped by the engine refactor."""
 
 # Standard
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     ContextEntry,
     LMCacheDrivenTransferModule,
@@ -28,9 +29,14 @@ def test_storage_manager_returns_context_storage_manager() -> None:
 def test_cache_contexts_unwraps_entries_from_gpu_transfer_module() -> None:
     gpu0, gpu1 = MagicMock(name="gpu_ctx_0"), MagicMock(name="gpu_ctx_1")
     gpu_transfer = MagicMock(spec=LMCacheDrivenTransferModule)
+    token_hasher = TokenHasher(256)
     gpu_transfer.context_entries_snapshot.return_value = {
-        0: ContextEntry(cache_context=gpu0, model_name="m", world_size=1),
-        7: ContextEntry(cache_context=gpu1, model_name="m", world_size=1),
+        0: ContextEntry(
+            cache_context=gpu0, model_name="m", world_size=1, token_hasher=token_hasher
+        ),
+        7: ContextEntry(
+            cache_context=gpu1, model_name="m", world_size=1, token_hasher=token_hasher
+        ),
     }
 
     engine = MPCacheServer(MagicMock(), modules=[MagicMock(), gpu_transfer])
@@ -61,3 +67,15 @@ def test_clear_raises_without_management_module() -> None:
     engine = MPCacheServer(MagicMock(), modules=[])
     with pytest.raises(RuntimeError, match="no ManagementModule"):
         engine.clear()
+
+
+def test_close_reverses_module_order_before_releasing_context() -> None:
+    calls = MagicMock()
+    dependency, dependent, context = MagicMock(), MagicMock(), MagicMock()
+    calls.attach_mock(dependency.close, "dependency")
+    calls.attach_mock(dependent.close, "dependent")
+    calls.attach_mock(context.close, "context")
+
+    MPCacheServer(context, [dependency, dependent]).close()
+
+    assert calls.mock_calls == [call.dependent(), call.dependency(), call.context()]

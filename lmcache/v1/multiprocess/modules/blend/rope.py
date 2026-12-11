@@ -9,13 +9,20 @@ from typing import Any
 import torch
 
 # First Party
-from lmcache.v1.gpu_connector.kv_format import get_spec_class
+from lmcache.v1.common.kv_format import get_spec_class
 
 # torch dtype -> at::ScalarType (rope dispatch); missing -> Python fallback.
 _TORCH_TO_AT_SCALAR = {
     torch.float16: 5,  # at::ScalarType::Half
     torch.float32: 6,  # at::ScalarType::Float
     torch.bfloat16: 15,  # at::ScalarType::BFloat16
+}
+
+# Declared fp8 flavor -> at::ScalarType (vLLM's uint8 KV can't name its own
+# bit layout). Values pinned by a static_assert in csrc/cuda/pos_kernels.cu.
+_FP8_FLAVOR_TO_AT_SCALAR = {
+    "fp8_e4m3": 24,  # at::ScalarType::Float8_e4m3fn
+    "fp8_e5m2": 23,  # at::ScalarType::Float8_e5m2
 }
 
 
@@ -37,6 +44,8 @@ class _CBRopeState:
     # Required for MLA: inference would rotate the latent's content dims.
     group_rot: "list[tuple[int, int] | None]" = field(default_factory=list)
     group_head_size: list[int] = field(default_factory=list)
+    # fp8 flavor of the paged KV ("fp8_e4m3"/"fp8_e5m2"); "" = unquantized.
+    kv_quant: str = ""
 
     def head_size_for_group(self, engine_group_idx: int) -> int:
         """The scatter head size for one engine group.
@@ -55,7 +64,10 @@ class _CBRopeState:
         return self.head_size
 
     def rot_for_group(
-        self, engine_group_idx: int, dtype: "torch.dtype | None" = None
+        self,
+        engine_group_idx: int,
+        dtype: "torch.dtype | None" = None,
+        hidden_dim: "int | None" = None,
     ) -> "tuple[int, int] | None":
         """The rotation window for one kernel group.
 
@@ -65,8 +77,10 @@ class _CBRopeState:
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. Legacy registrations (empty ``group_rot``) get ``(0, head_size)``
-        with no dtype-based skip.
+        rows. The exception is a per-tensor fp8 MLA latent (uint8 under a
+        declared fp8 ``kv_quant``): its ``hidden_dim``-wide row is the one the
+        window ends, which an index row is not. Legacy registrations (empty
+        ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
             ``(offset_elems, width_elems)``, or ``None`` when the group's
@@ -84,7 +98,16 @@ class _CBRopeState:
         if not self.group_rot:
             return (0, self.head_size)
         if dtype is not None and not dtype.is_floating_point:
-            return None
+            rot = None
+            if (
+                dtype == torch.uint8
+                and self.kv_quant in _FP8_FLAVOR_TO_AT_SCALAR
+                and engine_group_idx < len(self.group_rot)
+            ):
+                rot = self.group_rot[engine_group_idx]
+            if rot is None or rot[0] <= 0 or rot[0] + rot[1] != hidden_dim:
+                return None
+            return rot
         if engine_group_idx >= len(self.group_rot):
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "

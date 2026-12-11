@@ -35,6 +35,12 @@ use io_uring::squeue::{Entry as SqueueEntry, Entry128};
 use io_uring::types::Fd;
 use io_uring::{opcode, IoUring};
 
+mod align;
+mod aligned_buf;
+
+use align::round_up;
+use aligned_buf::AlignedBuf;
+
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
 #[derive(Clone)]
@@ -234,6 +240,7 @@ const O_DIRECT: i32 = libc::O_DIRECT;
 #[cfg(not(target_os = "linux"))]
 const O_DIRECT: i32 = 0;
 const RING_SIZE: usize = 256;
+const MAX_FIXED_BUFFER_REGION_SIZE: usize = 1 << 30;
 
 fn parse_use_iouring(io_engine: Option<String>, use_iouring: bool) -> PyResult<bool> {
     match io_engine {
@@ -250,14 +257,108 @@ fn parse_use_iouring(io_engine: Option<String>, use_iouring: bool) -> PyResult<b
 
 ///Per batch tracking for in flight I/O operation
 type BatchTracking = (Arc<AtomicU64>, Arc<Condvar>);
-type IoUringCompletionErrors = Vec<(usize, String)>;
-type IoUringBatchResults = (Vec<bool>, IoUringCompletionErrors);
+type IoUringBatchResults<E> = (Vec<bool>, Vec<(usize, E)>);
 
-/// Round up to nearest multiple of alignment (required for O_DIRECT).
-#[allow(clippy::manual_div_ceil)]
-// Small helper used to align sizes for O_DIRECT I/O.
-fn round_up(x: usize, align: usize) -> usize {
-    (x + align - 1) / align * align
+/// One kernel-registered fixed-buffer region.
+///
+/// Regions are stored in ascending `start` order and use half-open address
+/// ranges: `[start, end)`. `index` remains the index assigned by the original
+/// iovec order passed to io_uring, even when the userspace region list is
+/// sorted for lookup.
+#[derive(Clone, Copy, Debug)]
+struct FixedBufferRegion {
+    start: usize,
+    end: usize,
+    index: u16,
+}
+
+/// Resolve a request to one registered fixed-buffer index.
+///
+/// Fixed I/O is safe only when the complete half-open request range fits in a
+/// single region. Requests that are empty, overflow the address space, cross a
+/// region boundary, or are not covered fall back to ordinary io_uring I/O.
+fn resolve_fixed_buffer_idx(regions: &[FixedBufferRegion], ptr: usize, len: usize) -> Option<u16> {
+    if len == 0 {
+        return None;
+    }
+
+    let request_end = ptr.checked_add(len)?;
+    let insertion = regions.partition_point(|region| region.start <= ptr);
+    if insertion == 0 {
+        return None;
+    }
+
+    let region = &regions[insertion - 1];
+    (request_end <= region.end).then_some(region.index)
+}
+
+/// Validate fixed-buffer inputs and return sorted lookup regions.
+fn build_fixed_buffer_regions(
+    buffer_ptrs: &[usize],
+    buffer_sizes: &[usize],
+) -> PyResult<Vec<FixedBufferRegion>> {
+    if buffer_ptrs.len() != buffer_sizes.len() {
+        return Err(PyValueError::new_err(
+            "buffer_ptrs and buffer_sizes must have same length",
+        ));
+    }
+    if buffer_ptrs.is_empty() {
+        return Err(PyValueError::new_err(
+            "at least one buffer must be provided",
+        ));
+    }
+    if buffer_ptrs.len() > usize::from(u16::MAX) + 1 {
+        return Err(PyValueError::new_err(format!(
+            "too many fixed buffers: {} exceeds the u16 index space",
+            buffer_ptrs.len()
+        )));
+    }
+
+    let mut regions = Vec::with_capacity(buffer_ptrs.len());
+    for (idx, (&ptr, &size)) in buffer_ptrs.iter().zip(buffer_sizes).enumerate() {
+        if ptr == 0 {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer {idx} has a null pointer"
+            )));
+        }
+        if size == 0 {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer {idx} has zero size"
+            )));
+        }
+        if size > MAX_FIXED_BUFFER_REGION_SIZE {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer {idx} size {size} exceeds the 1 GiB limit"
+            )));
+        }
+        let end = ptr.checked_add(size).ok_or_else(|| {
+            PyValueError::new_err(format!("fixed buffer {idx} address range overflows"))
+        })?;
+        let index = u16::try_from(idx)
+            .map_err(|_| PyValueError::new_err("fixed buffer index exceeds u16"))?;
+        regions.push(FixedBufferRegion {
+            start: ptr,
+            end,
+            index,
+        });
+    }
+
+    regions.sort_unstable_by_key(|region| region.start);
+    for pair in regions.windows(2) {
+        if pair[0].end > pair[1].start {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer regions overlap: [{:#x}, {:#x}) and [{:#x}, {:#x})",
+                pair[0].start, pair[0].end, pair[1].start, pair[1].end
+            )));
+        }
+    }
+    Ok(regions)
+}
+
+fn submission_capacity(ring_size: usize, in_flight: usize, queued_sqes: usize) -> usize {
+    ring_size
+        .saturating_sub(in_flight)
+        .min(ring_size.saturating_sub(queued_sqes))
 }
 
 // Fetch errno for the last libc call on this thread.
@@ -679,63 +780,6 @@ struct NvmeCmdData {
     dspec: u16,     // Directive Specific
 }
 
-/// Aligned buffer for O_DIRECT I/O.
-/// Allocated with posix_memalign so the pointer satisfies alignment requirements.
-/// Automatically freed on drop.
-struct AlignedBuf {
-    ptr: *mut u8,
-    #[allow(dead_code)]
-    len: usize,
-    #[allow(dead_code)]
-    align: usize,
-}
-
-unsafe impl Send for AlignedBuf {}
-unsafe impl Sync for AlignedBuf {}
-
-impl AlignedBuf {
-    // Allocate an aligned buffer suitable for O_DIRECT.
-    fn new(len: usize, align: usize) -> Result<Self, PyErr> {
-        let mut p: *mut libc::c_void = std::ptr::null_mut();
-        // SAFETY: posix_memalign writes to p.
-        let rc = unsafe { libc::posix_memalign(&mut p as *mut *mut libc::c_void, align, len) };
-        if rc != 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "posix_memalign failed rc={rc}"
-            )));
-        }
-        if p.is_null() {
-            return Err(PyRuntimeError::new_err("posix_memalign returned null"));
-        }
-        Ok(Self {
-            ptr: p as *mut u8,
-            len,
-            align,
-        })
-    }
-
-    // Mutable pointer for read/write syscalls.
-    fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    // Const pointer for write syscalls.
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr as *const u8
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                libc::free(self.ptr as *mut libc::c_void);
-            }
-            self.ptr = std::ptr::null_mut();
-        }
-    }
-}
-
 /// Source description for one prepared io_uring write.
 ///
 /// Fields:
@@ -905,7 +949,7 @@ impl IoCompletion {
 // Convert a batch's completion objects into a success bitmap and sparse errors.
 fn collect_iouring_completion_results(
     completions: Option<Vec<Arc<IoCompletion>>>,
-) -> IoUringBatchResults {
+) -> IoUringBatchResults<PyErr> {
     let Some(completions) = completions else {
         return (Vec::new(), Vec::new());
     };
@@ -917,7 +961,7 @@ fn collect_iouring_completion_results(
             Ok(()) => results.push(true),
             Err(error) => {
                 results.push(false);
-                errors.push((operation_index, error.to_string()));
+                errors.push((operation_index, error));
             }
         }
     }
@@ -1155,6 +1199,114 @@ fn fail_submissions(
     shutdown.store(true, Ordering::Relaxed);
 }
 
+pyo3::create_exception!(
+    lmcache_rust_raw_block_io,
+    NvmeUnrecoveredReadError,
+    PyOSError
+);
+
+fn nvme_completion_error(sub: &IoSubmission, status: i32) -> PyErr {
+    if is_unrecovered_read_error(sub.nvme_cmd_data.is_some(), sub.is_write, status) {
+        NvmeUnrecoveredReadError::new_err((
+            status,
+            format!(
+                "offset={} len={} status=0x{status:04x}",
+                sub.offset, sub.len
+            ),
+        ))
+    } else {
+        PyOSError::new_err((status, "io_uring_cmd NVMe error"))
+    }
+}
+
+/// Return whether a completion result is an NVMe Unrecovered Read Error.
+///
+/// UECC is only observable on passthrough (`io_uring_cmd`) reads: plain
+/// io_uring and POSIX reads surface the kernel's `-ENODATA`/`-EIO` errno
+/// instead of the NVMe status word. `res` is the completion result, which
+/// for `io_uring_cmd` carries the NVMe status field (SCT in bits 10:8 via
+/// the masked compare, SC in bits 7:0). The `0x07ff` mask ignores the CRD,
+/// More and DNR bits, so every retry/durability variant of SCT 2 / SC 0x81
+/// counts. Every other result keeps its current handling.
+fn is_unrecovered_read_error(is_passthrough: bool, is_write: bool, res: i32) -> bool {
+    is_passthrough && !is_write && res > 0 && (res & 0x07ff) == 0x0281
+}
+
+#[cfg(test)]
+mod unrecovered_read_error_tests {
+    use super::*;
+
+    #[test]
+    fn matches_unrecovered_read_error_statuses() {
+        assert!(is_unrecovered_read_error(true, false, 0x0281));
+        // DNR set in bit 14 (0x4000) is ignored by the status mask.
+        assert!(is_unrecovered_read_error(true, false, 0x4281));
+    }
+
+    #[test]
+    fn batch_reports_uecc_on_only_the_failed_entry() {
+        pyo3::prepare_freethreaded_python();
+        let sub = IoSubmission {
+            offset: 8192,
+            len: 4096,
+            nvme_cmd_data: Some(NvmeCmdData {
+                nsid: 1,
+                lba_shift: 12,
+                dtype: 0,
+                dspec: 0,
+            }),
+            ..IoSubmission::default()
+        };
+        let sibling = Arc::new(IoCompletion::new());
+        sibling.set(Ok(()));
+        sub.completion.set(Err(nvme_completion_error(&sub, 0x4281)));
+        let (hits, errors) =
+            collect_iouring_completion_results(Some(vec![sibling, sub.completion]));
+        assert_eq!(hits, vec![true, false]);
+        assert_eq!(errors.len(), 1);
+        let (index, error) = &errors[0];
+        assert_eq!(*index, 1);
+        Python::with_gil(|py| {
+            assert!(error.is_instance_of::<NvmeUnrecoveredReadError>(py));
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                0x4281
+            );
+            assert_eq!(
+                value
+                    .getattr("strerror")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "offset=8192 len=4096 status=0x4281"
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_other_statuses_and_errnos() {
+        for res in [
+            -libc::EIO,
+            -libc::ENODATA,
+            -libc::EINTR,
+            0x0081,
+            0x0282,
+            0x0287,
+        ] {
+            assert!(!is_unrecovered_read_error(true, false, res), "res={res}");
+        }
+    }
+
+    #[test]
+    fn rejects_regular_reads_and_passthrough_writes() {
+        // A non-passthrough read completing with a byte count must keep its
+        // regular-I/O handling even when the value collides with the mask.
+        assert!(!is_unrecovered_read_error(false, false, 641));
+        assert!(!is_unrecovered_read_error(true, true, 0x0281));
+    }
+}
+
 const SUBMISSION_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(1);
 const SUBMISSION_RETRY_MAX_DELAY: Duration = Duration::from_millis(100);
 const SUBMISSION_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1361,9 +1513,8 @@ struct RawBlockDevice {
     // Shutdown signal for worker thread
     shutdown: Option<Arc<AtomicBool>>,
     worker_error: Arc<Mutex<Option<String>>>,
-    // Map from buffer pointer address to registered fixed buffer index
-    // Used for zero-copy I/O with pre-registered buffers
-    fixed_buffer_map: Arc<Mutex<HashMap<usize, (u16, usize)>>>,
+    // Sorted, non-overlapping fixed-buffer regions used for containment lookup.
+    fixed_buffer_regions: Arc<Mutex<Vec<FixedBufferRegion>>>,
     // Flag indicating if fixed buffers have been registered
     fixed_buffers_registered: Arc<AtomicBool>,
     // Count of currently in-flight I/O operations (global)
@@ -1630,9 +1781,8 @@ impl RawBlockDevice {
                 } else if is_uring_cmd {
                     // Non-zero result indicates NVMe command error
                     if cqe_result != 0 {
-                        let code = cqe_result;
                         let _ = sub.bounce.take();
-                        Err(PyOSError::new_err((code, "io_uring_cmd NVMe error")))
+                        Err(nvme_completion_error(sub, cqe_result))
                     } else {
                         // io_uring_cmd successful completion (result == 0)
                         // For reads with bounce buffer, copy data back to original buffer
@@ -1747,9 +1897,9 @@ impl RawBlockDevice {
                         IoUringWrapper::Big(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission()
-                                    .push(&sqe128)
-                                    .expect("failed to push sqe128");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(_) => {
@@ -1791,13 +1941,17 @@ impl RawBlockDevice {
                             let mut ring = ring.lock().unwrap();
                             let sqe128: Entry128 = sqe.into();
                             unsafe {
-                                ring.submission().push(&sqe128).expect("failed to push sqe");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission().push(&sqe).expect("failed to push sqe");
+                                ring.submission().push(&sqe).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                     }
@@ -2069,7 +2223,14 @@ impl RawBlockDevice {
                             let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
                             let batch_len = batch.len();
 
-                            let available = ring_size - ring_clone.submission_len();
+                            // Submitted SQEs disappear from the SQ before completing.
+                            // Keep their CQ capacity reserved until they are reaped.
+                            ring_clone.submission_sync();
+                            let available = submission_capacity(
+                                ring_size,
+                                in_flight.len(),
+                                ring_clone.submission_len(),
+                            );
                             let to_submit_count = std::cmp::min(available, batch_len);
 
                             if to_submit_count < batch_len {
@@ -2251,7 +2412,7 @@ impl RawBlockDevice {
             worker: worker_opt,
             shutdown: shutdown_opt,
             worker_error,
-            fixed_buffer_map: Arc::new(Mutex::new(HashMap::new())),
+            fixed_buffer_regions: Arc::new(Mutex::new(Vec::new())),
             fixed_buffers_registered: Arc::new(AtomicBool::new(false)),
             in_flight_count: in_flight_count_opt.unwrap_or_else(|| Arc::new(AtomicU64::new(0))),
             in_flight_cvar: in_flight_cvar_opt.unwrap_or_else(|| Arc::new(Condvar::new())),
@@ -2372,6 +2533,22 @@ impl RawBlockDevice {
         fetch_fdp_status(self.fd, nsid)
     }
 
+    /// Return a consistent snapshot of fixed-buffer registration.
+    ///
+    /// Returns `(registered, registered_bytes)` for buffers accepted by the
+    /// kernel. Before successful registration and after close, this is
+    /// `(false, 0)`. Failed registration attempts do not contribute bytes.
+    fn fixed_buffer_status(&self) -> (bool, usize) {
+        let regions = self.fixed_buffer_regions.lock().unwrap();
+        let registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let registered_bytes = if registered {
+            regions.iter().map(|region| region.end - region.start).sum()
+        } else {
+            0
+        };
+        (registered, registered_bytes)
+    }
+
     /// Register fixed buffers for zero-copy io_uring operations.
     ///
     /// - Pre-registering memory buffers with the kernel
@@ -2384,6 +2561,7 @@ impl RawBlockDevice {
     ///
     /// Registration must happen BEFORE any I/O using these buffers.
     /// The buffers must remain valid (not freed) until unregistered.
+    /// Registration is one-shot for the lifetime of the device.
     #[pyo3(signature = (buffer_ptrs, buffer_sizes))]
     fn register_fixed_buffers(
         &self,
@@ -2393,57 +2571,53 @@ impl RawBlockDevice {
         if !self.use_iouring {
             return Err(PyRuntimeError::new_err("io_uring not enabled"));
         }
-        if buffer_ptrs.len() != buffer_sizes.len() {
-            return Err(PyValueError::new_err(
-                "buffer_ptrs and buffer_sizes must have same length",
-            ));
+        let regions = build_fixed_buffer_regions(&buffer_ptrs, &buffer_sizes)?;
+        let iovecs = buffer_ptrs
+            .iter()
+            .zip(&buffer_sizes)
+            .map(|(&ptr, &size)| libc::iovec {
+                iov_base: ptr as *mut libc::c_void,
+                iov_len: size,
+            })
+            .collect::<Vec<_>>();
+
+        // Serialize registration and userspace publication. The region table is
+        // published only after the kernel has accepted the matching iovec table.
+        let mut published_regions = self.fixed_buffer_regions.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if buffer_ptrs.is_empty() {
-            return Err(PyValueError::new_err(
-                "at least one buffer must be provided",
+        if self.fixed_buffers_registered.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err(
+                "fixed buffers are already registered",
             ));
         }
 
-        {
-            let mut map = self.fixed_buffer_map.lock().unwrap();
-            map.clear();
-            for (idx, (ptr, size)) in buffer_ptrs.iter().zip(buffer_sizes.iter()).enumerate() {
-                map.insert(*ptr, (idx as u16, *size));
-            }
-        }
-
-        if let Some(ring) = &self.ring {
-            let mut iovecs: Vec<libc::iovec> = Vec::new();
-            for (ptr, size) in buffer_ptrs.iter().zip(buffer_sizes.iter()) {
-                iovecs.push(libc::iovec {
-                    iov_base: *ptr as *mut libc::c_void,
-                    iov_len: *size,
-                });
-            }
-            unsafe {
-                let result = match ring {
-                    IoUringWrapper::Standard(ring) => {
-                        let ring = ring.lock().unwrap();
-                        ring.submitter().register_buffers(&iovecs)
-                    }
-                    IoUringWrapper::Big(ring) => {
-                        let ring = ring.lock().unwrap();
-                        ring.submitter().register_buffers(&iovecs)
-                    }
-                };
-                match result {
-                    Ok(_) => {
-                        self.fixed_buffers_registered.store(true, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        return Err(PyRuntimeError::new_err(format!(
-                            "register_buffers failed: {}",
-                            e
-                        )))
-                    }
+        let ring = self
+            .ring
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("io_uring ring is unavailable"))?;
+        let result = unsafe {
+            match ring {
+                IoUringWrapper::Standard(ring) => {
+                    let ring = ring.lock().unwrap();
+                    ring.submitter().register_buffers(&iovecs)
+                }
+                IoUringWrapper::Big(ring) => {
+                    let ring = ring.lock().unwrap();
+                    ring.submitter().register_buffers(&iovecs)
                 }
             }
+        };
+        if let Err(e) = result {
+            return Err(PyRuntimeError::new_err(format!(
+                "register_buffers failed: {}",
+                e
+            )));
         }
+
+        *published_regions = regions;
+        self.fixed_buffers_registered.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2616,13 +2790,13 @@ impl RawBlockDevice {
         let use_odirect = self.use_odirect;
         let alignment = self.alignment;
         let use_uring_cmd = self.use_uring_cmd;
-        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Relaxed);
-        // Clone the fixed buffer map before releasing GIL to avoid lock contention
-        let fixed_buffer_map: HashMap<usize, (u16, usize)> = if fixed_buffers_registered {
-            let map = self.fixed_buffer_map.lock().unwrap();
-            map.clone()
+        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        // Clone the fixed-buffer regions before releasing the GIL to avoid lock contention.
+        let fixed_buffer_regions = if fixed_buffers_registered {
+            let regions = self.fixed_buffer_regions.lock().unwrap();
+            regions.clone()
         } else {
-            HashMap::new()
+            Vec::new()
         };
 
         let nvme_cmd_data_base = if use_uring_cmd {
@@ -2659,7 +2833,7 @@ impl RawBlockDevice {
                 let comp = Arc::new(IoCompletion::new());
 
                 // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-                let fixed_idx = fixed_buffer_map.get(&ptrs[i]).map(|(idx, _)| *idx);
+                let fixed_idx = resolve_fixed_buffer_idx(&fixed_buffer_regions, ptrs[i], total_len);
 
                 let prepared = prepare_iouring_write_buffer(
                     ptrs[i],
@@ -2777,7 +2951,25 @@ impl RawBlockDevice {
     /// batch ID is returned, I/O completion failures are reported in both
     /// returned collections.
     #[pyo3(signature = (batch_id))]
-    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults> {
+    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults<String>> {
+        let (results, errors) = self.wait_iouring_exceptions(py, batch_id)?;
+        Ok((
+            results,
+            errors
+                .into_iter()
+                .map(|(i, err)| (i, err.to_string()))
+                .collect(),
+        ))
+    }
+
+    /// Consume a batch like wait_iouring, returning the original Python exception
+    /// objects in the sparse (operation_index, exception) list.
+    #[pyo3(signature = (batch_id))]
+    fn wait_iouring_exceptions(
+        &self,
+        py: Python<'_>,
+        batch_id: u64,
+    ) -> PyResult<IoUringBatchResults<PyErr>> {
         if !self.use_iouring {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -2913,11 +3105,11 @@ impl RawBlockDevice {
         };
 
         // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-        let use_fixed = self.fixed_buffers_registered.load(Ordering::Relaxed);
+        let use_fixed = self.fixed_buffers_registered.load(Ordering::Acquire);
         let fixed_idx = if use_fixed && ptr_aligned {
-            let map = self.fixed_buffer_map.lock().unwrap();
+            let regions = self.fixed_buffer_regions.lock().unwrap();
             let ptr_addr = ptr as usize;
-            map.get(&ptr_addr).map(|(idx, _)| *idx)
+            resolve_fixed_buffer_idx(&regions, ptr_addr, total_len)
         } else {
             None
         };
@@ -3066,11 +3258,11 @@ impl RawBlockDevice {
         };
 
         // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-        let use_fixed = self.fixed_buffers_registered.load(Ordering::Relaxed);
+        let use_fixed = self.fixed_buffers_registered.load(Ordering::Acquire);
         let fixed_idx = if use_fixed && ptr_aligned {
-            let map = self.fixed_buffer_map.lock().unwrap();
+            let regions = self.fixed_buffer_regions.lock().unwrap();
             let ptr_addr = ptr as usize;
-            map.get(&ptr_addr).map(|(idx, _)| *idx)
+            resolve_fixed_buffer_idx(&regions, ptr_addr, total_len)
         } else {
             None
         };
@@ -3255,13 +3447,13 @@ impl RawBlockDevice {
         let use_odirect = self.use_odirect;
         let use_uring_cmd = self.use_uring_cmd;
         let alignment = self.alignment;
-        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Relaxed);
-        // Clone the fixed buffer map before releasing GIL to avoid lock contention
-        let fixed_buffer_map: HashMap<usize, (u16, usize)> = if fixed_buffers_registered {
-            let map = self.fixed_buffer_map.lock().unwrap();
-            map.clone()
+        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        // Clone the fixed-buffer regions before releasing the GIL to avoid lock contention.
+        let fixed_buffer_regions = if fixed_buffers_registered {
+            let regions = self.fixed_buffer_regions.lock().unwrap();
+            regions.clone()
         } else {
-            HashMap::new()
+            Vec::new()
         };
         // Get NVMe data for io_uring_cmd
         let nvme_cmd_data = self._build_nvme_cmd_data(0, 0)?;
@@ -3332,7 +3524,8 @@ impl RawBlockDevice {
                     } else {
                         // Fixed buffers are pre-registered with io_uring,
                         // enabling true zero-copy I/O.
-                        let fixed_idx = fixed_buffer_map.get(&ptrs[i]).map(|(idx, _)| *idx);
+                        let fixed_idx =
+                            resolve_fixed_buffer_idx(&fixed_buffer_regions, ptrs[i], total_len);
                         (ptrs[i], fixed_idx, None, None, None)
                     };
 
@@ -3691,6 +3884,12 @@ impl RawBlockDevice {
     /// Accepted io_uring requests retain their buffers until terminal completion.
     /// Shutdown may wait indefinitely if they cannot complete or be cancelled.
     fn do_close(&mut self) -> Result<(), PyErr> {
+        // Serialize close with fixed-buffer registration. Holding this guard
+        // until `closed` is published prevents a concurrent registration from
+        // succeeding after the ring has already been torn down.
+        let fixed_regions_state = Arc::clone(&self.fixed_buffer_regions);
+        let mut published_regions = fixed_regions_state.lock().unwrap();
+
         if self.use_iouring {
             if let (Some(queue), Some(shutdown)) = (&self.queue, &self.shutdown) {
                 stop_submissions(queue, shutdown);
@@ -3709,7 +3908,7 @@ impl RawBlockDevice {
                 guard = g;
             }
 
-            if self.fixed_buffers_registered.load(Ordering::Relaxed) {
+            if self.fixed_buffers_registered.load(Ordering::Acquire) {
                 if let Some(ring) = &self.ring {
                     let _ = match ring {
                         IoUringWrapper::Standard(ring) => {
@@ -3723,8 +3922,8 @@ impl RawBlockDevice {
                     };
                 }
                 self.fixed_buffers_registered
-                    .store(false, Ordering::Relaxed);
-                self.fixed_buffer_map.lock().unwrap().clear();
+                    .store(false, Ordering::Release);
+                published_regions.clear();
             }
         }
 
@@ -3752,7 +3951,11 @@ impl Drop for RawBlockDevice {
 }
 
 #[pymodule]
-fn lmcache_rust_raw_block_io(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn lmcache_rust_raw_block_io(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "NvmeUnrecoveredReadError",
+        py.get_type::<NvmeUnrecoveredReadError>(),
+    )?;
     m.add_class::<RawBlockDevice>()?;
     Ok(())
 }

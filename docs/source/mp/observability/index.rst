@@ -7,7 +7,7 @@ optional OTel log forwarding), and **tracing** (OTel spans for per-request
 latency).
 
 All three modes are powered by an internal **EventBus** that decouples
-producers (L1Manager, StorageManager, MPCacheServer) from subscribers.
+producers (BaseL1Manager, StorageManager, MPCacheServer) from subscribers.
 
 .. contents::
    :local:
@@ -224,6 +224,10 @@ Configuration
    * - ``--disable-metrics``
      - off
      - Skip metrics subscribers (Prometheus endpoint is not started).
+   * - ``--disable-grpc-metrics``
+     - off
+     - Skip gRPC Python runtime metrics while keeping LMCache EventBus
+       metrics enabled.
    * - ``--disable-logging``
      - off
      - Skip logging subscribers.

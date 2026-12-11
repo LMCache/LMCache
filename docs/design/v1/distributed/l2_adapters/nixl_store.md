@@ -29,6 +29,8 @@ Metadata record for a single cached object in Nixl storage:
 - `size` — byte size of the stored object.
 - `layout` — optional `MemoryLayoutDesc` (shapes/dtypes) for reconstruction.
 - `pin_count` — reference count preventing eviction while a load is in flight.
+  It has no lock of its own: every read and transition happens under the
+  adapter lock (see Locking invariant).
 
 #### `NixlObjPool`
 Thread-safe integer index pool representing the fixed set of pre-allocated
@@ -51,7 +53,14 @@ The public adapter implementing `L2AdapterInterface`. It owns:
 - Three Linux event-fds (store / lookup / load) used to signal completion
   to the caller without polling.
 - A shared `dict[ObjectKey, NixlStoreObj]` as the in-memory index.
-- A single `threading.Lock` protecting all shared state.
+- A single `threading.Lock` (`_lock`) protecting all shared state.
+  **Locking invariant:** every read of `_memory_objects` membership and
+  every `NixlStoreObj.pin_count` transition — lookup pin, the eviction
+  check-and-remove in `delete()`, and the decrement queued by
+  `submit_unlock` — happens while holding `_lock`; `submit_unlock` itself
+  stays fire-and-forget (it only queues). `NixlStoreObj` carries no lock
+  of its own: with every transition serialized by `_lock`, a per-object
+  lock would only add one allocation per stored object.
 
 ---
 
@@ -77,7 +86,9 @@ submit_lookup_and_lock_task(keys)
   └─ signals lookup event-fd
 
 submit_unlock(keys)
-  └─ schedules pin_count decrement for each key (fire-and-forget)
+  └─ schedules pin_count decrement for each key (fire-and-forget; the
+     queued callback runs on the event-loop thread under the adapter
+     lock — see Locking invariant)
 ```
 
 ### Load
@@ -97,8 +108,8 @@ submit_load_task(keys, objects)
 | Thread | Role |
 |---|---|
 | Caller thread(s) | Call `submit_*` / `query_*`; never touch storage directly |
-| Event-loop thread | Executes all Nixl DMA coroutines; owns `_memory_objects` mutations |
-| Shared lock | Protects `_memory_objects`, task result dicts, and task-id counter |
+| Event-loop thread | Executes all Nixl DMA coroutines |
+| Shared lock | Protects `_memory_objects` membership, every `NixlStoreObj.pin_count` transition, task result dicts, and task-id counter |
 
 Lookup is synchronous (scheduled via `call_soon_threadsafe`); store and load
 are async coroutines (scheduled via `run_coroutine_threadsafe`).
@@ -140,7 +151,7 @@ and using deterministic file names derived from `ObjectKey`.
 
 | Aspect | Static | Dynamic |
 |---|---|---|
-| File lifecycle | All opened at init, closed at shutdown | Opened per store/load, closed after each transfer |
+| File lifecycle | All opened at init, closed and deleted at shutdown | Opened per store/load, closed after each transfer |
 | File naming | Random UUID (`obj_{i}_{uuid}.bin`) | Readable fields (`{model}_{rank}_{group}_{hash}[@{cache_salt}].bin`) |
 | Nixl registration | Single prepped dlist for all storage | Per-operation register → transfer → deregister |
 | Pool / page indices | `NixlObjPool` manages fixed slots | No pool; `NixlStoreObj.page_indices` unused (`[]`) |
@@ -189,7 +200,8 @@ Same `L2AdapterInterface` contract as the static adapter. Differences:
   `_total_bytes / _max_capacity_bytes` for the eviction controller.
 - **Close:** Stops the event loop first (waits for in-flight tasks);
   when `persist_enabled`, data files are kept on disk, otherwise all
-  data files are deleted.
+  indexed data files are deleted. Unless `shared` is set, it then
+  deletes leftover `*.tmp.*` files.
 - **Lookup:** A lookup miss always falls through to a synchronous
   secondary lookup on disk; see the Persist / Secondary Lookup section
   below.
@@ -219,7 +231,9 @@ submit_load_task(keys, objects)
 ```
 
 Lookup and unlock are identical to the static adapter (in-memory index
-lookup + pin count management).
+lookup + pin count management), including the locking invariant; the
+dynamic adapter's secondary-lookup recovery also inserts into
+`_memory_objects` and updates `_total_bytes` under its `_lock`.
 
 ---
 
@@ -254,7 +268,27 @@ In `close()`, after the event loop has stopped:
 
 - If `persist_enabled`, data files are left on disk untouched.
 - Otherwise, every file in `_memory_objects` is `os.unlink`'d to avoid
-  orphaned storage.
+  orphaned storage. `_memory_objects` includes keys that secondary
+  lookup found on disk, not only keys this adapter stored.
+- Unless `shared` is set, `cleanup()` then walks `file_path` and deletes
+  every `*.tmp.*` file. By this point the adapter's own temp files are
+  gone: a store renames its temp file on success and unlinks it on
+  failure or cancellation. Any temp file left belongs to another process,
+  either one that crashed mid-store or a live server mid-store.
+
+#### Shared directories
+
+With `shared: true` (several servers on one `file_path`), shutdown deletes
+no files:
+
+- `cleanup()` is skipped, because a temp file may be a live peer's
+  in-flight store. Deleting it makes the peer's `rename()` fail with
+  `ENOENT`, so the peer loses that store. The cost is that temp files
+  from crashed stores are not collected automatically.
+- `persist_enabled: false` is rejected at construction. Secondary lookup
+  indexes files that other servers wrote, and with deterministic file
+  names even a file this server wrote may be in use by a peer, so no
+  data file can safely be deleted at shutdown.
 
 No metadata JSON is written — the deterministic `ObjectKey → filename`
 mapping is sufficient to rediscover each file on restart.

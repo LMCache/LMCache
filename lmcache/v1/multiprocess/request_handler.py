@@ -4,11 +4,13 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, TypeVar, get_type_hints
+from typing import Any, Callable, TypeVar, get_origin, get_type_hints
 import inspect
 
 # First Party
-from lmcache.v1.multiprocess.rpc import RpcOperation, get_rpc_spec
+from lmcache.v1.multiprocess.deferred import unwrap_deferred_type
+from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.rpc import RpcOperation, get_rpc_spec
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -18,7 +20,7 @@ _HANDLER_OPTIONS_ATTR = "__lmcache_request_handler_options__"
 class HandlerType(Enum):
     """Select how a request handler is executed."""
 
-    SYNC = auto()
+    SERIALIZED = auto()
     BLOCKING = auto()
     NON_BLOCKING = auto()
 
@@ -42,7 +44,7 @@ class BoundRequestHandler:
 
 
 def request_handler(
-    handler_type: HandlerType = HandlerType.SYNC,
+    handler_type: HandlerType = HandlerType.SERIALIZED,
     *,
     operation: RpcOperation | None = None,
     requires_client_affinity: bool = False,
@@ -76,8 +78,42 @@ def _normalize_none_type(value: Any) -> Any:
     return type(None) if value is None else value
 
 
-def _validate_handler(operation: RpcOperation, handler: Callable[..., Any]) -> None:
-    spec = get_rpc_spec(operation)
+def get_handler_response_type(handler: Callable[..., Any]) -> Any:
+    """Return the type a handler puts on the wire: its return annotation,
+    with Deferred[T] read as T.
+
+    Raises:
+        TypeError: If a handler without client affinity, or a streaming
+            handler, returns a Deferred.
+    """
+    return_annotation = get_type_hints(handler).get(
+        "return", inspect.signature(handler).return_annotation
+    )
+    response_type = unwrap_deferred_type(return_annotation)
+    if response_type is not return_annotation:
+        options = get_request_handler_options(handler)
+        if options is None or not options.requires_client_affinity:
+            raise TypeError(
+                f"Handler {handler.__qualname__} returns a Deferred, which "
+                "requires client affinity"
+            )
+        if get_origin(response_type) is MessagingStream:
+            raise TypeError(
+                f"Handler {handler.__qualname__} returns a Deferred stream, "
+                "which is not supported"
+            )
+    return response_type
+
+
+def validate_handler(
+    operation: RpcOperation,
+    handler: Callable[..., Any],
+    rpc_client: type | None = None,
+) -> None:
+    """Check handler against operation's RPC types; raise TypeError on mismatch
+    or if a handler without client affinity, or a streaming handler, returns
+    a Deferred."""
+    spec = get_rpc_spec(operation, rpc_client)
     handler_signature = inspect.signature(handler)
     hints = get_type_hints(handler)
     parameters = tuple(handler_signature.parameters.values())
@@ -86,14 +122,16 @@ def _validate_handler(operation: RpcOperation, handler: Callable[..., Any]) -> N
     payload_types = tuple(
         hints.get(parameter.name, parameter.annotation) for parameter in parameters
     )
-    response_type = hints.get("return", handler_signature.return_annotation)
+    response_type = get_handler_response_type(handler)
     if payload_types != spec.payload_types:
         raise TypeError(
             f"Handler {handler.__qualname__} payload annotations "
             f"{payload_types!r} do not match RPC {operation!r} types "
             f"{spec.payload_types!r}"
         )
-    if _normalize_none_type(response_type) != _normalize_none_type(spec.response_type):
+    if _normalize_none_type(response_type) != _normalize_none_type(
+        spec.handler_response_type
+    ):
         raise TypeError(
             f"Handler {handler.__qualname__} return annotation "
             f"{response_type!r} does not match RPC {operation!r} type "
@@ -101,7 +139,9 @@ def _validate_handler(operation: RpcOperation, handler: Callable[..., Any]) -> N
         )
 
 
-def iter_request_handlers(module: object) -> tuple[BoundRequestHandler, ...]:
+def iter_request_handlers(
+    module: object, rpc_client: type | None = None
+) -> tuple[BoundRequestHandler, ...]:
     """Discover decorated module handlers and validate them against RPC specs."""
     handlers: list[BoundRequestHandler] = []
     seen: set[RpcOperation] = set()
@@ -116,7 +156,7 @@ def iter_request_handlers(module: object) -> tuple[BoundRequestHandler, ...]:
             raise ValueError(
                 f"{module_type.__name__} has multiple handlers for {operation!r}"
             )
-        _validate_handler(operation, handler)
+        validate_handler(operation, handler, rpc_client)
         seen.add(operation)
         handlers.append(
             BoundRequestHandler(

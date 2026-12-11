@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Base class for platform device specification.
 
-Each built-in accelerator sub-package under ``platform/devices`` (for example,
-``cuda`` or ``musa``) provides a concrete :class:`DeviceSpec` subclass that
-describes how to detect the device and which ops backend to load. External
+Each built-in accelerator sub-package under ``platform/devices`` provides a
+concrete :class:`DeviceSpec` subclass that describes how to detect the device
+and which ops backend to load. External
 packages can expose the same class through the ``lmcache.device_plugins``
 Python entry-point group.
 
@@ -22,8 +22,7 @@ package metadata.
 implementation used when no accelerator sub-package matches the
 detected device: all capabilities default to a safe "no-op / False"
 behaviour, and ``device_type`` / ``torch_module_name`` default to an
-empty string (concrete backends -- including CPU via
-:class:`~lmcache.v1.platform.devices.cpu.CpuDeviceSpec` -- override them).
+empty string that concrete backends override.
 """
 
 # Future
@@ -34,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 # First Party
 from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
+from lmcache.v1.platform.transfer_mode import MPTransferMode
 
 if TYPE_CHECKING:
     # First Party
@@ -53,7 +53,7 @@ class DeviceSpec:
 
     Instantiating :class:`DeviceSpec` directly yields the fallback
     implementation with "no-op / all False" semantics -- this is the
-    behaviour used for CPU-only or unknown device types.
+    behaviour used when no registered backend matches the device.
     """
 
     # Cached pin-memory backend instance (lazy-initialized).
@@ -63,12 +63,11 @@ class DeviceSpec:
 
     @property
     def device_type(self) -> str:
-        """Device type string (e.g. ``"cuda"``, ``"musa"``, ``"mlu"``).
+        """The ``torch.device.type`` string this spec handles.
 
         Concrete backends override this; the base returns an empty
         string so a bare ``DeviceSpec()`` instance is never mistaken
-        for a real accelerator (CPU is represented by
-        :class:`~lmcache.v1.platform.devices.cpu.CpuDeviceSpec`).
+        for a real device.
         """
         return ""
 
@@ -78,8 +77,9 @@ class DeviceSpec:
 
         ``device_type`` is tied to torch device naming, so multiple specs may
         legitimately share it (for example, two different implementations of
-        ``"cuda"``). ``backend_name`` is the LMCache-specific disambiguator for
-        those cases and must therefore be unique across all registered specs.
+        one torch device type). ``backend_name`` is the LMCache-specific
+        disambiguator for those cases and must therefore be unique across all
+        registered specs.
 
         The base implementation reuses :attr:`device_type`, which keeps today's
         built-in backends unchanged. Specialised backends that share a
@@ -92,9 +92,8 @@ class DeviceSpec:
     def torch_module_name(self) -> str:
         """Attribute name on the ``torch`` package for the device module.
 
-        For example, ``"cuda"`` corresponds to ``torch.cuda``.  The
-        base returns an empty string; concrete backends (including
-        :class:`~lmcache.v1.platform.devices.cpu.CpuDeviceSpec`) override it.
+        A name ``"<name>"`` corresponds to ``torch.<name>``. The base
+        returns an empty string; concrete backends override it.
         """
         return ""
 
@@ -141,10 +140,37 @@ class DeviceSpec:
         """
         return False
 
-    def is_handle_transfer_available(self) -> bool:
-        """Return ``True`` when the device is usable for handle transfer."""
-        # TODO(chunxiaozheng): implement on subclasses
-        return True
+    def is_lmcache_driven_available(self) -> bool:
+        """Return ``True`` when the device can serve the lmcache-driven path.
+
+        The base default is ``False``: the fallback spec and devices
+        without a handle-transfer stack (KV wrapper factory, event IPC)
+        stay on the engine-driven data path. Devices with a complete
+        stack override this to return ``True``, or to probe at runtime.
+        """
+        return False
+
+    def default_mp_transfer_mode(self) -> MPTransferMode:
+        """Default MP transfer mode when neither the caller nor
+        ``LMCACHE_MP_TRANSFER_MODE`` specifies one.
+
+        Worker-side ``auto`` resolves to this value. The base
+        implementation derives it from :meth:`is_lmcache_driven_available`:
+        devices with a lmcache-driven stack default to ``LMCACHE_DRIVEN``,
+        everything else falls back to ``ENGINE_DRIVEN``. Devices whose
+        lmcache-driven stack is available but opt-in only override this to
+        ``ENGINE_DRIVEN``.
+
+        Implementations must return a concrete mode: returning ``AUTO``
+        would silently route to the engine-driven path.
+
+        Returns:
+            The derived (or overridden) concrete
+            :class:`MPTransferMode` member.
+        """
+        if self.is_lmcache_driven_available():
+            return MPTransferMode.LMCACHE_DRIVEN
+        return MPTransferMode.ENGINE_DRIVEN
 
     def current_stream(self, device: object) -> object:
         """Return the current stream for ``device`` on the active platform."""
@@ -219,6 +245,23 @@ class DeviceSpec:
         """
         return None
 
+    @property
+    def ipc_wrapper_types(self) -> tuple[type[DeviceIPCWrapper], ...]:
+        """Every :class:`DeviceIPCWrapper` subclass this device can receive.
+
+        Each wrapper's ``wire_type`` joins the set of descriptors that
+        :meth:`DeviceIPCWrapper.Deserialize` accepts, so a device brings its
+        own wire format without editing the platform base. The default is
+        :attr:`ipc_wrapper_cls` alone. Override it when the exporting process
+        can pick among several wrappers, so the receiver accepts each of them.
+
+        Returns:
+            The receivable wrapper classes; empty when the device has no IPC
+            wrapper support.
+        """
+        wrapper_cls = self.ipc_wrapper_cls
+        return () if wrapper_cls is None else (wrapper_cls,)
+
     def _get_pin_backend(self) -> PinMemoryBackend:
         """Return the cached pin-memory backend, instantiating on first use."""
         backend = self._pin_backend_cache
@@ -234,8 +277,8 @@ class DeviceSpec:
         Args:
             ptr: Raw pointer (data_ptr) to the memory region.
             size: Size in bytes of the region to pin.
-            flags: Platform-specific registration flags (e.g.
-                ``cudaHostRegisterDefault = 0``).
+            flags: Platform-specific registration flags passed to the
+                backend's host-register call; ``0`` requests the default.
 
         Returns:
             True if pinning succeeded, False otherwise.
@@ -265,8 +308,8 @@ class DeviceSpec:
     def create_cache_context(self, *args: Any, **kwargs: Any) -> "BaseCacheContext":
         """Instantiate the ``BaseCacheContext`` implementation for this device.
 
-        Subclasses that ship a ``cache_context`` module (e.g. ``cuda``,
-        ``cpu``) must override this hook: perform a lazy import of the
+        Subclasses that ship a ``cache_context`` module must override
+        this hook: perform a lazy import of the
         concrete subclass and forward ``*args`` / ``**kwargs`` verbatim
         so the call site in
         :func:`lmcache.v1.platform.cache_context.create_cache_context`
@@ -274,7 +317,7 @@ class DeviceSpec:
 
         The default implementation raises :class:`NotImplementedError`
         so a missing override surfaces loudly instead of silently
-        falling back to the CPU path.
+        falling back to another backend's path.
         """
         raise NotImplementedError(
             "DeviceSpec for device_type=%r does not provide a "

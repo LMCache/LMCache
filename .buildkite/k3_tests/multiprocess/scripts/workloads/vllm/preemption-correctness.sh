@@ -43,7 +43,7 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
-CORRECTNESS_DIR="${REPO_ROOT}/.buildkite/correctness"
+CORRECTNESS_DIR="${REPO_ROOT}/.buildkite/k3_tests/common_scripts/correctness"
 
 VLLM_PORT="${VLLM_PORT:-8000}"
 VLLM_BASELINE_PORT="${VLLM_BASELINE_PORT:-9000}"
@@ -52,8 +52,7 @@ BUILD_ID="${BUILD_ID:-local_$$}"
 RESULTS_DIR="${RESULTS_DIR:-/tmp/lmcache_ci_results_${BUILD_ID}}"
 OUT="${RESULTS_DIR}/preemption_correctness"
 
-# ShareGPT must already be on the runner (same expectation as
-# .buildkite/scripts/vllm-correctness.sh).
+# Pre-seeding ShareGPT on the runner avoids downloading it for each run.
 SHAREGPT_PATH="${SHAREGPT_PATH:-$HOME/correctness/.ShareGPT_V3_unfiltered_cleaned_split.json}"
 
 NUM_REQUESTS="${PREEMPT_NUM_REQUESTS:-100}"
@@ -69,8 +68,11 @@ if [ ! -s "$SHAREGPT_PATH" ]; then
     # Pre-seeding $SHAREGPT_PATH on the agent skips this 670 MB download.
     echo "[INFO] ShareGPT not found at $SHAREGPT_PATH, downloading..."
     mkdir -p "$(dirname "$SHAREGPT_PATH")"
-    if ! wget -q "$SHAREGPT_URL" -O "$SHAREGPT_PATH"; then
-        rm -f "$SHAREGPT_PATH"
+    # Publish only complete downloads so parallel jobs cannot read partial JSON.
+    SHAREGPT_DOWNLOAD="$(mktemp "${SHAREGPT_PATH}.XXXXXX")"
+    if ! curl -fsSL --connect-timeout 30 --max-time 600 \
+        -o "$SHAREGPT_DOWNLOAD" "$SHAREGPT_URL" || ! mv -f "$SHAREGPT_DOWNLOAD" "$SHAREGPT_PATH"; then
+        rm -f "$SHAREGPT_DOWNLOAD"
         echo "[ERROR] could not download the ShareGPT dataset"
         exit 1
     fi
