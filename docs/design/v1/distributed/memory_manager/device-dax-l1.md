@@ -307,9 +307,13 @@ the last cached entry is deleted. It accepts real `/dev/dax` devices via
 ## Shared Region Mapping
 
 `SharedDevDaxRegion` (`memory_manager/shared_devdax_region.py`) is a standalone
-mapping with `view`, `owns_range` and `close`. It maps the orchestrator's region
-at the configured path/offset through `DevDaxMemoryAllocator.open_devdax_mapping`,
-requires GPU registration and returns parentless views of granted extents.
+mapping with `view`, `owns_range` and `close`. It maps a device range through
+`DevDaxMemoryAllocator.open_devdax_mapping`, requires GPU registration and
+returns parentless views of extents in it. `SharedDevDaxRegion(path, offset,
+capacity, alignment)` maps any range, such as a CXL peer's slab
+([`../l2_adapters/cxl_peer_l2_adapter.md`](../l2_adapters/cxl_peer_l2_adapter.md));
+`SharedDevDaxRegion.for_contract(config, contract)` maps an orchestrator's
+region at the configured path and offset.
 Dropping a view frees nothing. The caller drains copies before closing the
 mapping. Unregistration ends view creation and GPU use. If exported tensors
 prevent unmapping, `close()` raises `BufferError` and keeps the mmap and file

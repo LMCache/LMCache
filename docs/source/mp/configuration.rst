@@ -437,6 +437,16 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
+   * - ``--p2p-load-mode``
+     - ``l1``
+     - ``l1`` copies a peer's KV into the local DRAM L1 at lookup. ``cxl``
+       borrows it in place from a CXL pool every server maps; it turns P2P on
+       without ``--p2p-advertise-url`` and needs a Device-DAX L1 and
+       ``--p2p-cxl-pool-id``. See :ref:`p2p-cxl-borrowing`.
+   * - ``--p2p-cxl-pool-id``
+     - ``""``
+     - Name of the shared CXL pool for ``--p2p-load-mode cxl``; servers with
+       the same name borrow from each other.
    * - ``--enable-p2p-write``
      - off
      - Store objects into peers' L1 once the local DRAM L1 is fuller than

@@ -25,6 +25,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
+    with_shadow_l1,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.config import (
@@ -428,6 +429,11 @@ def _start_cache_server(
                     exc_info=True,
                 )
                 mem_cfg.shm_name = ""
+
+    shadow_segment = mp_config.p2p_config.shadow_segment
+    if shadow_segment is not None:
+        # Borrowed peer chunks are indexed by a shadow L1 of their segment.
+        storage_manager_config = with_shadow_l1(storage_manager_config, shadow_segment)
 
     # blend engine: full per-chunk SWA KV (blended chunks reuse at arbitrary
     # positions). full_sw_kv widens attention groups only; recurrent groups

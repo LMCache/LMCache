@@ -59,12 +59,14 @@ Requirements
 * **A single, contiguous L1 region.** The transfer channel registers the whole
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+  server refuses to start in those configurations. The exception is
+  ``--p2p-load-mode cxl`` (see :ref:`p2p-cxl-borrowing`).
 
 Configuration
 -------------
 
-P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
+P2P is enabled per server by the ``--p2p-advertise-url`` flag, or by
+``--p2p-load-mode cxl``. The relevant
 ``lmcache server`` flags are:
 
 .. list-table::
@@ -92,6 +94,10 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
+   * - ``--p2p-load-mode MODE``
+     - ``l1`` (default) copies a peer's KV into the local L1 at lookup;
+       ``cxl`` reads it in place from a shared CXL pool. See
+       :ref:`p2p-cxl-borrowing`.
    * - ``--enable-p2p-write``
      - Also store objects into peers' memory once the local L1 fills up, and
        drop the local copy. Off by default. See :doc:`p2p_deployment`.
@@ -114,6 +120,44 @@ heartbeat interval doubles as the peer-discovery poll interval. See
    alignment lets the transfer channel issue bigger, better-aligned RDMA reads
    and noticeably improves transfer performance. The default (4 KB) is fine for
    non-P2P deployments.
+
+.. _p2p-cxl-borrowing:
+
+CXL borrowing
+-------------
+
+When several hosts attach the same CXL memory pool, a peer's KV is already
+addressable on every host. With ``--p2p-load-mode cxl`` each server's L1 is
+its own slab of the pool, and a server borrows a peer's chunk in place: the
+owner keeps its read lock, the borrower maps the owner's slab and copies the
+chunk from that mapping into GPU memory at retrieve. Nothing crosses the
+network and nothing is stored in the borrower's L1.
+
+.. code-block:: bash
+
+   lmcache server ... --coordinator-url http://coord:9300 \
+     --l1-devdax-path /dev/dax0.0 --l1-size-gb 64 --l1-devdax-offset-gb 0 \
+     --l1-align-bytes 2097152 --no-l1-use-lazy --shm-name "" \
+     --p2p-load-mode cxl --p2p-cxl-pool-id pool0
+
+Give every server the same device and pool id and its own range: the next
+server above uses ``--l1-devdax-offset-gb 64``. Requirements and limits:
+
+* The L1 is a single Device-DAX L1, and ``--l1-align-bytes`` is the device
+  alignment (2 MiB on most devices).
+* No ``--p2p-advertise-url``: servers find each other through the
+  coordinator, which lists each server's slab. Only servers of the same pool
+  connect.
+* ``--enable-p2p-write`` is refused, and ``--l1-read-ttl-seconds`` must be
+  above 5 s, the time a queued copy has to finish before the owner's lock may
+  lapse. Every server of a pool must use the same value: each registers its
+  TTL, and a server with another value is not connected (logged once as an
+  error).
+* An owner restart is noticed at the borrower's next coordinator poll, when
+  the owner's new registration replaces its old one. Chunks borrowed before
+  the restart and read in between may already be overwritten. While old
+  borrows are still being read the old connection cannot close; it is
+  retried at each poll and the new one is made once it closes.
 
 Transfer engine backends
 ------------------------

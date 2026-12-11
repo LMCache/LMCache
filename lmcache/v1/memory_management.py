@@ -848,15 +848,22 @@ _ReadMany = Callable[[int, Sequence[tuple["BorrowedMemoryObj", int]]], PendingRe
 
 
 class BorrowedMemoryObj(MemoryObj):
-    """An object whose bytes a peer owns, held under a lease; no local tensor.
+    """An object whose bytes a peer owns, held under a lease.
 
     :class:`ShadowL1MemoryManager` creates it as a placeholder: layout
-    metadata, no bytes, no lease. A borrower's load :meth:`bind`\\ s it to a
-    lease and to the borrower's batch read, which :meth:`read_many` uses to
-    read the bytes into a registered local device region at retrieve time,
-    several objects of one source in one transfer. The tensor accessors
-    report no local bytes. ``is_valid()`` is False before binding, after
-    :meth:`release`, and once the lease ended.
+    metadata, no bytes, no lease. A borrower's load binds it once, in one of
+    two ways:
+
+    - bind: to a lease and the borrower's batch read, which
+      :meth:`read_many` uses to read the bytes into a registered local device
+      region at retrieve time (the peer's DRAM, GPU-direct). The tensor
+      accessors report no local bytes.
+    - bind_view: to a lease and a view of the owner's bytes mapped into this
+      process (a peer's slab of a shared CXL pool). The tensor accessors
+      return the view until :meth:`release`.
+
+    ``is_valid()`` is False before binding, after :meth:`release`, and once
+    the lease ended.
     """
 
     def __init__(self, metadata: MemoryObjMetadata) -> None:
@@ -865,6 +872,7 @@ class BorrowedMemoryObj(MemoryObj):
         self._lock = threading.Lock()
         self._lease: Lease | None = None
         self._read_many: _ReadMany | None = None
+        self._view: torch.Tensor | None = None
         self._source = ""
 
     @property
@@ -902,14 +910,33 @@ class BorrowedMemoryObj(MemoryObj):
             RuntimeError: If the object is already bound.
             ValueError: If ``address`` is negative or ``source`` is empty.
         """
-        if self._lease is not None:
-            raise RuntimeError("BorrowedMemoryObj is already bound")
-        if address < 0 or not source:
-            raise ValueError("borrowed bytes need the owner's address and source")
+        self._bind_lease(lease, address, source)
         self._read_many = read_many
-        self.meta.address = address
-        self._source = source
-        self._lease = lease
+
+    def bind_view(
+        self, lease: Lease, *, view: torch.Tensor, address: int, source: str
+    ) -> None:
+        """Bind the placeholder to its lease and a view of the bytes mapped
+        into this process; once per object.
+
+        Args:
+            lease: The owner's reservation.
+            view: The owner's bytes as mapped here: uint8, the object's size.
+            address: The owner's address of the bytes.
+            source: The owner; with address it identifies the bytes.
+
+        Raises:
+            RuntimeError: If the object is already bound.
+            ValueError: If address is negative, source is empty, or view is
+                not the object's size in bytes.
+        """
+        if view.dtype != torch.uint8 or view.numel() != self.meta.phy_size:
+            raise ValueError(
+                f"view of {view.numel()} {view.dtype} elements does not match "
+                f"the object's {self.meta.phy_size} bytes"
+            )
+        self._bind_lease(lease, address, source)
+        self._view = view
 
     @property
     def lease(self) -> Lease:
@@ -953,10 +980,12 @@ class BorrowedMemoryObj(MemoryObj):
         self._lease = lease
 
     def release(self) -> None:
-        """Invalidate the object and end its lease; repeated calls are no-ops."""
+        """Invalidate the object, drop its view and end its lease; repeated
+        calls are no-ops."""
         if not self.valid:
             return
         self.invalidate()
+        self._view = None
         if self._lease is not None:
             self._lease[1]()
 
@@ -1066,39 +1095,69 @@ class BorrowedMemoryObj(MemoryObj):
         """Return None: no local allocator backs a borrowed object."""
         return None
 
-    # -- MemoryObj: no local bytes -------------------------------------------
+    # -- MemoryObj: local bytes only under a view --------------------------
 
     @property
-    def tensor(self) -> None:
-        """Return None: the bytes are not in local memory."""
-        return None
+    def tensor(self) -> torch.Tensor | None:
+        """Return the first group's tensor over the view; None without one."""
+        return self.get_tensor(0)
 
     @property
-    def raw_tensor(self) -> None:
-        """Return None: the bytes are not in local memory."""
-        return None
+    def raw_tensor(self) -> torch.Tensor | None:
+        """Return the uint8 view; None unless bound to one and unreleased."""
+        return self._view
 
-    def get_tensor(self, index: int) -> None:
-        """Return None: the bytes are not in local memory."""
-        return None
+    def get_tensor(self, index: int) -> torch.Tensor | None:
+        """Return group index's tensor over the view.
+
+        Args:
+            index: Object-group index within the object.
+
+        Returns:
+            The tensor; None without a view or for an index out of range.
+        """
+        view = self._view
+        shapes, dtypes = self.get_shapes(), self.get_dtypes()
+        if view is None or not 0 <= index < len(shapes):
+            return None
+        start = sum(
+            shape.numel() * dtype.itemsize
+            for shape, dtype in zip(shapes[:index], dtypes[:index], strict=True)
+        )
+        size = shapes[index].numel() * dtypes[index].itemsize
+        return view[start : start + size].view(dtypes[index]).view(shapes[index])
 
     @property
-    def byte_array(self) -> bytes:
-        """Raise: the bytes are not in local memory; use :meth:`read_many`.
+    def byte_array(self) -> memoryview:
+        """Return the view's bytes.
 
         Raises:
-            RuntimeError: Always.
+            RuntimeError: Without a view; use :meth:`read_many`.
         """
-        raise RuntimeError("BorrowedMemoryObj has no local bytes; use read_many")
+        return memoryview(self._require_view().numpy())
 
     @property
     def data_ptr(self) -> int:
-        """Raise: the bytes are not in local memory; use :meth:`read_many`.
+        """Return the view's address.
 
         Raises:
-            RuntimeError: Always.
+            RuntimeError: Without a view; use :meth:`read_many`.
         """
-        raise RuntimeError("BorrowedMemoryObj has no local bytes; use read_many")
+        return self._require_view().data_ptr()
+
+    def _bind_lease(self, lease: Lease, address: int, source: str) -> None:
+        if self._lease is not None:
+            raise RuntimeError("BorrowedMemoryObj is already bound")
+        if address < 0 or not source:
+            raise ValueError("borrowed bytes need the owner's address and source")
+        self.meta.address = address
+        self._source = source
+        self._lease = lease
+
+    def _require_view(self) -> torch.Tensor:
+        if self._view is None:
+            raise RuntimeError("BorrowedMemoryObj has no local bytes; use read_many")
+        return self._view
 
 
 class AddressManager:

@@ -79,7 +79,7 @@ def test_views_alias_the_region_and_reject_invalid_extents(
     config, contract = region_config
     assert config.devdax_path is not None
     region = Path(config.devdax_path)
-    with closing(SharedDevDaxRegion(config, contract)) as mapping:
+    with closing(SharedDevDaxRegion.for_contract(config, contract)) as mapping:
         for name in ("allocate", "free", "get_memory_usage", "memcheck"):
             assert not hasattr(mapping, name)
         first = mapping.view(ALIGN, ALIGN, LAYOUT)
@@ -102,7 +102,7 @@ def test_views_alias_the_region_and_reject_invalid_extents(
 def test_view_after_close_is_rejected(
     region_config: tuple[L1MemoryManagerConfig, RegionContract],
 ) -> None:
-    region = SharedDevDaxRegion(*region_config)
+    region = SharedDevDaxRegion.for_contract(*region_config)
     region.close()
     with pytest.raises(RuntimeError, match="closed"):
         region.view(0, ALIGN, LAYOUT)
@@ -116,7 +116,7 @@ def test_close_with_exported_tensor_can_be_retried(
     config, contract = region_config
     unpin = Mock()
     monkeypatch.setattr(current_device_spec, "unpin_memory", unpin)
-    region = SharedDevDaxRegion(config, contract)
+    region = SharedDevDaxRegion.for_contract(config, contract)
     view = region.view(0, ALIGN, LAYOUT)
     assert view.raw_tensor is not None
     tensor = view.raw_tensor.detach()
@@ -155,13 +155,13 @@ def test_registration_failure_and_close_release_resources(
     unpin = Mock()
     monkeypatch.setattr(current_device_spec, "unpin_memory", unpin)
     if registration_succeeds:
-        region = SharedDevDaxRegion(config, contract)
+        region = SharedDevDaxRegion.for_contract(config, contract)
         region.close()
         region.close()
         unpin.assert_called_once()
     else:
         with pytest.raises(RuntimeError, match="must be GPU-registered"):
-            SharedDevDaxRegion(config, contract)
+            SharedDevDaxRegion.for_contract(config, contract)
         unpin.assert_not_called()
     assert len(opened_mappings) == 1
     fd, mapped = opened_mappings[0]
