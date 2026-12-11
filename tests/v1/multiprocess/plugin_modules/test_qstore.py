@@ -476,7 +476,7 @@ def test_a_newer_report_wins_over_a_completed_store() -> None:
 
 def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
     module = _module()
-    _ring_state(module, instance_id=7)
+    _ring_state(module, instance_id=7).engine_id = "replica"
     _ring_state(module, instance_id=3)
     _ring_state(module, instance_id=9, model_name="other##query")
     module.report_q_ring_state(7, 0, [0], 1)
@@ -485,6 +485,7 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
     rings = module.get_q_ring(*REGISTER_ARGS)
 
     assert [(r.instance_id, r.worker_id) for r in rings] == [(7, 0), (3, 1)]
+    assert [r.engine_id for r in rings] == ["replica", None]
     assert rings[0].q_caches == module._q_rings[7].q_caches
 
 

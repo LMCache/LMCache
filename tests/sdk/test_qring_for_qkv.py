@@ -100,7 +100,7 @@ class FakeServer:
         self.alloc_on_call = False
         self.fail = False
 
-    def info(self) -> QRingInfo:
+    def info(self, engine_id: str | None = None) -> QRingInfo:
         return QRingInfo(
             instance_id=self.instance_id,
             worker_id=0,
@@ -110,6 +110,7 @@ class FakeServer:
             ],
             used_blocks=list(self.used),
             num_alloc=self.num_alloc,
+            engine_id=engine_id,
         )
 
     def get_q_ring(self, model_name: str, world_size: int):
@@ -369,7 +370,7 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
 
     ctx = object.__new__(LMCacheSDKContext)
     ctx._kind = LMCacheSDKCacheKind[kind]
-    ctx._engine_id, ctx._q_context_meta = None, {}
+    ctx._engine_id = None
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
     ctx._chunk_size = CHUNK
@@ -409,28 +410,22 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
     assert wrapper._layout == _kv_layout()
 
 
-def test_sdk_prefers_legacy_layout_and_ring_in_mixed_registration(monkeypatch):
+def test_sdk_keeps_legacy_group_after_worker_restart(monkeypatch):
     # First Party
     from lmcache.sdk import LMCacheSDKCacheKind, connect, context
 
     bare = _connect()
-    legacy, scoped = bare._req_client, FakeServer()
-    layout = bare._object_layouts[0]
+    legacy, layout = bare._req_client, bare._object_layouts[0]
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
     group = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
     group["chunk_object_shapes"] = [[2, 2, 2 * CHUNK, 4]]
+    scoped_meta = dict(meta, engine_id="r", chunk_size=2 * CHUNK)
     status = dict(
-        cache_context_meta=dict(
-            new=dict(meta, engine_id="r", chunk_size=2 * CHUNK), old=meta
-        ),
+        cache_context_meta=dict(new=scoped_meta, old=meta),
         object_layouts=[dict(layout, engine_id="r", object_groups=[group]), layout],
-        q_context_meta={
-            str(scoped.instance_id): dict(model_name="m##query", engine_id="r"),
-            str(legacy.instance_id): dict(model_name="m##query"),
-        },
     )
-    rings = [scoped.info(), legacy.info()]
+    rings = [FakeServer().info("r"), legacy.info()]
     client = SimpleNamespace(get_q_ring=lambda *_: _done(rings))
     monkeypatch.setattr(context.RequestClientFactory, "create", lambda _: client)
     responses = iter([{"mp": {"chunk_size": CHUNK}}, status])
@@ -439,7 +434,16 @@ def test_sdk_prefers_legacy_layout_and_ring_in_mixed_registration(monkeypatch):
     ctx = connect(LMCacheSDKCacheKind.KV, "test", "http://test", "m")
     assert ctx.chunk_size == CHUNK
     assert ctx._transfer_ctx._layout == legacy.layout
-    assert ctx._transfer_ctx._ring.get_ring().instance_id == legacy.instance_id
+    mapping = ctx._transfer_ctx._ring
+    assert mapping.get_ring().instance_id == legacy.instance_id
+    rings.pop()
+    with pytest.raises(RingStateError, match="no Q ring"):
+        mapping.get_ring()
+    replacement = FakeServer()
+    rings.append(replacement.info())
+    reservation = mapping.reserve(pieces_per_chunk=2, max_chunks=1)
+    assert reservation.ring.info.instance_id == replacement.instance_id
+    mapping.release(reservation)
 
 
 @pytest.mark.parametrize(

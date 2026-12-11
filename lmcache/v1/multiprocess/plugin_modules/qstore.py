@@ -176,6 +176,7 @@ class _QRingState:
     q_caches: KVCache
     model_name: str
     world_size: int
+    engine_id: str | None = None
     used_blocks: set[int] = field(default_factory=set)
     worker_id: int = -1
     num_alloc: int = 0
@@ -588,6 +589,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 q_caches=list(q_caches),
                 model_name=model_name,
                 world_size=world_size,
+                engine_id=engine_id,
             )
 
         logger.info(
@@ -909,6 +911,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                         q_caches=list(state.q_caches),
                         used_blocks=sorted(state.used_blocks),
                         num_alloc=state.num_alloc,
+                        engine_id=state.engine_id,
                     )
                 )
         return sorted(rings, key=lambda ring: (ring.worker_id, ring.instance_id))

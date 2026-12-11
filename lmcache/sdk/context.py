@@ -198,7 +198,6 @@ class LMCacheSDKContext:
             status = response.json()
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
             self._object_layouts = status.get("object_layouts", [])
-            self._q_context_meta = status.get("q_context_meta", {})
             l1s = status.get("storage_manager", {}).get("l1_managers", {})
             self._read_ttl = min(
                 (
@@ -426,22 +425,12 @@ class LMCacheSDKContext:
         query_model = LMCacheSDKCacheKind.QUERY.server_model_name(
             self._kind.base_model_name(self._model_name)
         )
-        rings = {
-            int(i): info.get("engine_id")
-            for i, info in self._q_context_meta.items()
-            if info.get("model_name") == query_model
-        }
-        instances = None
-        if self._engine_id is not None or any(rings.values()):
-            instances = {
-                i for i, engine_id in rings.items() if engine_id == self._engine_id
-            }
         ring = RingMapping(
             self._req_client,
             query_model,
             self._world_size,
             self._mq_timeout,
-            instance_ids=instances,
+            engine_id=self._engine_id,
         )
         try:
             ring.connect()

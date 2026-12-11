@@ -45,6 +45,7 @@ message QRingInfo {
   repeated DeviceIpcWrapper q_caches = 3;
   repeated int64 used_blocks = 4;
   int64 num_alloc = 5;
+  optional string engine_id = 6;
 }
 
 message GetQRingResponse {
