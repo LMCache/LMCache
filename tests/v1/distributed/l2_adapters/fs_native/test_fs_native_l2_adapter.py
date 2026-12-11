@@ -398,6 +398,64 @@ def test_lookup_error_fails_batch_while_read_error_zeroes_key(
         client.close()
 
 
+@pytest.mark.parametrize("num_read_workers", [0, 4])
+@pytest.mark.parametrize("kept_bytes", [0, 1000])
+def test_read_of_short_file_removes_it_for_the_next_store(
+    tmp_path: Path, kept_bytes: int, num_read_workers: int
+) -> None:
+    """A read that finds its file shorter than the buffer misses that key and
+    removes the file, so the next store writes the key again. A complete file
+    and a missing key are left as they were. Holds with or without the read
+    pool."""
+    client = LMCacheFSClient(str(tmp_path), 1, "", False, 0, num_read_workers, 0)
+    tracker = _CompletionTracker(client)
+    try:
+        short_obj = _make_key(1)
+        good_obj = _make_key(2)
+        short_key = encode_storage_key(short_obj)
+        good_key = encode_storage_key(good_obj)
+        missing_key = encode_storage_key(_make_key(3))
+        payload = bytes((i * 7) % 251 for i in range(4096))
+        srcs = [bytearray(payload), bytearray(payload)]
+        ok, err, _ = tracker.wait(
+            client.submit_batch_set(
+                [short_key, good_key], [memoryview(b) for b in srcs]
+            )
+        )
+        assert ok, err
+        os.truncate(tmp_path / encode_fs_filename(short_obj), kept_bytes)
+
+        dsts = [bytearray(len(payload)) for _ in range(3)]
+        ok, err, bits = tracker.wait(
+            client.submit_batch_get(
+                [short_key, good_key, missing_key], [memoryview(b) for b in dsts]
+            )
+        )
+        assert ok, err
+        assert bits == [False, True, False]
+        assert bytes(dsts[1]) == payload
+        assert [p.name for p in tmp_path.iterdir()] == [encode_fs_filename(good_obj)]
+        ok, err, bits = tracker.wait(
+            client.submit_batch_exists([short_key, good_key, missing_key])
+        )
+        assert ok, err
+        assert bits == [False, True, False]
+
+        ok, err, _ = tracker.wait(
+            client.submit_batch_set([short_key], [memoryview(srcs[0])])
+        )
+        assert ok, err
+        dst = bytearray(len(payload))
+        ok, err, bits = tracker.wait(
+            client.submit_batch_get([short_key], [memoryview(dst)])
+        )
+        assert ok, err
+        assert bits == [True]
+        assert bytes(dst) == payload
+    finally:
+        client.close()
+
+
 def test_delete_tells_missing_key_from_failed_delete(tmp_path: Path) -> None:
     """A delete reports a key that is already gone as deleted, and a key it
     could not remove as not deleted."""
