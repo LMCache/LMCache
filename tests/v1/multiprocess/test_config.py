@@ -440,3 +440,27 @@ def test_kv_load_policy_default_and_flag():
         _parse_mp(["--kv-load-policy", "my_pkg.policies:Custom"]).kv_load_policy
         == "my_pkg.policies:Custom"
     )
+
+
+def test_device_host_event_wait_defaults_to_off():
+    assert _parse_mp([]).device_host_event_wait == "off"
+    assert MPServerConfig().device_host_event_wait == "off"
+
+
+@pytest.mark.parametrize(
+    ("argv", "mode"),
+    [
+        (["--device-host-event-wait"], "all"),
+        (["--device-host-event-wait", "all"], "all"),
+        (["--device-host-event-wait", "store"], "store"),
+        (["--device-host-event-wait", "retrieve"], "retrieve"),
+        (["--device-host-event-wait", "off"], "off"),
+    ],
+)
+def test_device_host_event_wait_flag(argv, mode):
+    assert _parse_mp(argv).device_host_event_wait == mode
+
+
+def test_device_host_event_wait_rejects_unknown_mode():
+    with pytest.raises(SystemExit):
+        _parse_mp(["--device-host-event-wait", "both"])

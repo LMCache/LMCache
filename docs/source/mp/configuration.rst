@@ -162,6 +162,19 @@ Source: ``lmcache/v1/multiprocess/config.py``
        by the vLLM MP connector only; the default stays ``false`` until
        the integrations that still create raw CUDA interprocess events
        (SGLang, TensorRT-LLM, CacheBlend, qstore) migrate.
+   * - ``--device-host-event-wait [{off,all,store,retrieve}]``
+     - ``off``
+     - Wait for the engine's producer events on the host, polling until
+       they complete, instead of queueing a wait on the server's transfer
+       stream. Use it where such a pending stream wait slows the engine's
+       kernels. Given without a value, or as
+       ``all``, every event wait in the server does so; ``store`` or
+       ``retrieve`` limits it to the waits of STORE or RETRIEVE requests,
+       which keep the stream wait otherwise. A host wait blocks the
+       request's worker thread until the event completes, and after 10 s
+       falls back to the stream wait. Ignored with ``--isolated-ipc``.
+       On ROCm, ``LMCACHE_ROCM_HOST_EVENT_WAIT=1`` still makes every wait
+       a host wait whatever this flag says.
    * - ``--runtime-plugin-locations``
      - ``[]``
      - Zero or more paths to runtime plugin scripts or directories to

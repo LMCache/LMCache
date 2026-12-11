@@ -269,7 +269,9 @@ def get_event_ipc_backend(device: object) -> EventIPCBackend:
             ``torch_device_type``.
 
     Returns:
-        The registered ``EventIPCBackend`` for the resolved device type.
+        The registered ``EventIPCBackend`` for the resolved device type,
+        wrapped for the device host event wait when that is on (see
+        :mod:`lmcache.v1.platform.base.host_event_wait`).
 
     Raises:
         RuntimeError: If the device type has no registered ``DeviceSpec`` or
@@ -289,4 +291,7 @@ def get_event_ipc_backend(device: object) -> EventIPCBackend:
     backend = spec.event_ipc_backend
     if backend is None:
         raise RuntimeError(f"Device type {device_type!r} does not support event IPC.")
-    return backend
+    # First Party
+    from lmcache.v1.platform.base.host_event_wait import apply_host_event_wait
+
+    return apply_host_event_wait(backend)
