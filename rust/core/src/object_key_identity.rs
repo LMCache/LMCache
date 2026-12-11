@@ -144,8 +144,7 @@ impl ObjectKeyContext {
 
         let mut encoded_tags = BTreeMap::new();
         if let Some(tags) = tags {
-            for item in tags.items()? {
-                let (name, value) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let mut insert_tag = |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| -> PyResult<()> {
                 let (Ok(name), Ok(value)) = (name.cast::<PyString>(), value.cast::<PyString>())
                 else {
                     return Err(PyValueError::new_err(
@@ -160,6 +159,18 @@ impl ObjectKeyContext {
                 }
                 if encoded_tags.insert(name, encode_string(value)?).is_some() {
                     return Err(PyValueError::new_err("duplicate encoded tag name"));
+                }
+                Ok(())
+            };
+
+            if let Ok(dict) = tags.as_any().cast::<PyDict>() {
+                for (name, value) in dict {
+                    insert_tag(name, value)?;
+                }
+            } else {
+                for item in tags.items()? {
+                    let (name, value) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+                    insert_tag(name, value)?;
                 }
             }
         }
