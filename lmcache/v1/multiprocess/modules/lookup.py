@@ -553,10 +553,15 @@ class LookupModule(DiscoverableModule):
             self._ctx.event_bus.has_subscribers(EventType.MP_TOKENS)
             and self._ctx.storage_manager.l2_adapters()
         ):
-            token_ids = unpack_token_ids(key.token_bytes)
+            base_offset = start_chunk * chunk_size
+            end_offset = base_offset + len(suffix_hashes) * chunk_size
+            token_ids = unpack_token_ids(
+                key.token_bytes,
+                start=base_offset,
+                end=end_offset,
+            )
             token_offsets = [
-                (start_chunk + index) * chunk_size
-                for index in range(len(suffix_hashes))
+                base_offset + index * chunk_size for index in range(len(suffix_hashes))
             ]
             self._ctx.event_bus.publish(
                 Event(
@@ -565,8 +570,8 @@ class LookupModule(DiscoverableModule):
                     metadata={
                         "chunk_hashes": suffix_hashes,
                         "token_chunks": [
-                            token_ids[offset : offset + chunk_size]
-                            for offset in token_offsets
+                            token_ids[index * chunk_size : (index + 1) * chunk_size]
+                            for index in range(len(suffix_hashes))
                         ],
                         "token_offsets": token_offsets,
                         "parent_hashes": [
