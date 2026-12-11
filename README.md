@@ -165,12 +165,13 @@ Filesystem integration coverage exercises storing and reloading objects,
 victim selection against an unbacked L1 object, withdrawing that preference
 after L2 deletion or adapter removal, and a deliberately delayed pending
 store. When enabled, the LRU tracks backed entries by recency so sparse backing
-does not require scanning the full L1. An earlier GPU comparison on commit
-`6227b86c` (40 sessions, three turns, 1 GiB L1) measured 249.63 and 252.08 output
-tokens/s with the option off, and 254.68 and 251.45 with it on. This limited
-sample predates the default-path optimization and does not establish a
-throughput improvement; larger workloads and output differences between runs
-need further investigation.
+does not require scanning the full L1. A GPU comparison on code at commit
+`b7452637` (40 sessions, three turns, 1 GiB L1) measured 273.99 and 259.10
+output tokens/s with the option off, and 248.68 and 261.76 with it on. All
+four runs completed 120 requests and recorded cache reads. This small sample
+does not establish a throughput improvement; larger workloads need further
+validation. Third-turn outputs varied between repeated runs even when the
+option was unchanged, and require further investigation.
 In a 100,000-key CPU microbenchmark, maintaining the enabled recency index
 increased the median time for 500,000 touches from 0.103 s to 0.237 s; with
 the option disabled it was 0.102 s. This measures a synthetic operation, not
