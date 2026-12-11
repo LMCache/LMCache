@@ -54,6 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          TRIGGERING_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -65,13 +66,17 @@ jobs:
             > "$workdir/jobs_raw.json"
 
           python - "$workdir" <<'PY'
-          import json, pathlib, subprocess, sys
+          import json, os, pathlib, subprocess, sys
 
           workdir = pathlib.Path(sys.argv[1])
-          repo = __import__("os").environ["REPO"]
+          repo = os.environ["REPO"]
           raw = json.loads((workdir / "jobs_raw.json").read_text(encoding="utf-8"))
           jobs = raw["jobs"] if isinstance(raw, dict) else raw
           run = json.loads((workdir / "run.json").read_text(encoding="utf-8"))
+          # A manual rerun may have started after this attempt completed.
+          # Do not inspect replacement jobs as though they belonged to the event.
+          if int(run.get("run_attempt") or 1) != int(os.environ["TRIGGERING_ATTEMPT"]):
+              jobs = []
           if run.get("name") == "Code Quality":
               # Only the CPU device legs; Test and pre-commit failures are not ours.
               jobs = [j for j in jobs if j.get("name", "").startswith("CPU device / ")]
@@ -98,6 +103,7 @@ jobs:
             --run "$workdir/run.json" \
             --jobs "$workdir/jobs.json" \
             --annotations "$workdir/annotations.json" \
+            --triggering-attempt "$TRIGGERING_ATTEMPT" \
             --decision-out "$workdir/decision.json" \
             --summary-out "$workdir/summary.md"
 

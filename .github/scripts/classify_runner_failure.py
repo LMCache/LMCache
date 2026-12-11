@@ -112,16 +112,22 @@ class JobDecision:
 
 @dataclass(frozen=True)
 class Decision:
-    """The classification of one workflow run."""
+    """The classification of one workflow run and its triggering attempt."""
 
     rerun_job_ids: tuple[int, ...]
     jobs: tuple[JobDecision, ...] = field(default_factory=tuple)
     notes: tuple[str, ...] = field(default_factory=tuple)
+    triggering_attempt: int = 1
+    current_attempt: int = 1
+    superseded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable form for the workflow."""
         return {
             "rerun_job_ids": list(self.rerun_job_ids),
+            "triggering_attempt": self.triggering_attempt,
+            "current_attempt": self.current_attempt,
+            "superseded": self.superseded,
             "notes": list(self.notes),
             "jobs": [
                 {
@@ -260,6 +266,7 @@ def classify(
     annotations: Mapping[int, Sequence[Mapping[str, Any]]],
     *,
     signals: Sequence[str] = DEFAULT_SIGNALS,
+    triggering_attempt: int | None = None,
 ) -> Decision:
     """Classify a whole workflow run.
 
@@ -268,11 +275,26 @@ def classify(
         jobs: Jobs of that run.
         annotations: Check-run annotations keyed by job id.
         signals: Infrastructure signals that may justify a rerun.
+        triggering_attempt: Attempt in the completed workflow-run event. When
+            omitted, classify the current attempt for local callers.
 
     Returns:
         The decision, with one entry per failed job.
     """
     attempt = int(run.get("run_attempt") or 1)
+    if triggering_attempt is None:
+        triggering_attempt = attempt
+    if triggering_attempt != attempt:
+        return Decision(
+            rerun_job_ids=(),
+            notes=(
+                f"triggering attempt {triggering_attempt} differs from current "
+                f"attempt {attempt}; recovery was superseded, no rerun requested",
+            ),
+            triggering_attempt=triggering_attempt,
+            current_attempt=attempt,
+            superseded=attempt > triggering_attempt,
+        )
     event = str(run.get("event") or "")
     is_pull_request = event == "pull_request"
 
@@ -297,12 +319,25 @@ def classify(
     rerun_ids = tuple(d.job_id for d in decisions if d.rerun)
     if len(rerun_ids) > 1:
         notes.append(f"{len(rerun_ids)} jobs classified as rerunnable")
-    return Decision(rerun_job_ids=rerun_ids, jobs=tuple(decisions), notes=tuple(notes))
+    return Decision(
+        rerun_job_ids=rerun_ids,
+        jobs=tuple(decisions),
+        notes=tuple(notes),
+        triggering_attempt=triggering_attempt,
+        current_attempt=attempt,
+    )
 
 
 def render_summary(decision: Decision) -> str:
     """Render a markdown job summary for the workflow."""
-    lines = ["## CPU Device Tests rerun classification", ""]
+    lines = [
+        "## CPU Device Tests rerun classification",
+        "",
+        f"Triggering attempt: {decision.triggering_attempt}; "
+        f"current attempt: {decision.current_attempt}; "
+        f"superseded: {'yes' if decision.superseded else 'no'}.",
+        "",
+    ]
     if decision.rerun_job_ids:
         lines.append(
             "Rerun requested for: "
@@ -357,6 +392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--decision-out", type=Path, default=None)
     parser.add_argument("--summary-out", type=Path, default=None)
+    parser.add_argument("--triggering-attempt", type=int, default=None)
     args = parser.parse_args(argv)
 
     run = _load_json(args.run)
@@ -366,7 +402,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         int(job_id): value for job_id, value in dict(raw_annotations).items()
     }
 
-    decision = classify(run, jobs, annotations)
+    decision = classify(
+        run, jobs, annotations, triggering_attempt=args.triggering_attempt
+    )
 
     if args.decision_out is not None:
         args.decision_out.write_text(
