@@ -10,5 +10,5 @@ use pyo3::prelude::*;
 #[pymodule]
 fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ObjectKeyIdentity>()?;
-    ObjectKeyBatch::add_to_module(module)
+    module.add_class::<ObjectKeyBatch>()
 }
