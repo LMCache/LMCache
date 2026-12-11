@@ -164,7 +164,8 @@ any remaining slots in LRU order. See the
 Filesystem integration coverage exercises storing and reloading objects,
 victim selection against an unbacked L1 object, withdrawing that preference
 after L2 deletion or adapter removal, and a deliberately delayed pending
-store. When enabled, the LRU tracks backed entries by recency so sparse backing
+store. Runtime reconfiguration also clears backing hints for wrapped adapters;
+a regression test covers the wrapper identity used for detachment. When enabled, the LRU tracks backed entries by recency so sparse backing
 does not require scanning the full L1. A GPU comparison on code at commit
 `b7452637` (40 sessions, three turns, 1 GiB L1) measured 273.99 and 259.10
 output tokens/s with the option off, and 248.68 and 261.76 with it on. All

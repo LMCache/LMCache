@@ -1103,6 +1103,7 @@ class StorageManager:
         adapters = []
         for adapter_index, (
             l2_adapter_index,
+            _outer_adapter,
             adapter,
         ) in enumerate(self._list_reconfigurable_l2_adapters()):
             status = dict(adapter.reconfigure_status())
@@ -1179,9 +1180,11 @@ class StorageManager:
                 if operation in ("add", "resize")
                 else nullcontext()
             ):
-                adapter = self._get_reconfigurable_l2_adapter(adapter_index)
+                outer_adapter, adapter = self._get_reconfigurable_l2_adapter(
+                    adapter_index
+                )
                 for controller in self._eviction_controllers:
-                    controller.detach_l2_backing(adapter)
+                    controller.detach_l2_backing(outer_adapter)
                 result = adapter.reconfigure(
                     operation,
                     payload,
@@ -1819,26 +1822,27 @@ class StorageManager:
 
     def _list_reconfigurable_l2_adapters(
         self,
-    ) -> list[tuple[int, L2ReconfigurableAdapter]]:
+    ) -> list[tuple[int, L2AdapterInterface, L2ReconfigurableAdapter]]:
         items = [
             (adapter_id, adapter)
             for adapter_id, _desc, adapter in self._snapshot_adapters()
         ]
-        adapters: list[tuple[int, L2ReconfigurableAdapter]] = []
+        adapters: list[tuple[int, L2AdapterInterface, L2ReconfigurableAdapter]] = []
         for l2_adapter_index, adapter in items:
             reconfigurable_adapter = self._unwrap_reconfigurable_l2_adapter(adapter)
             if reconfigurable_adapter is not None:
-                adapters.append((l2_adapter_index, reconfigurable_adapter))
+                adapters.append((l2_adapter_index, adapter, reconfigurable_adapter))
         return adapters
 
     def _get_reconfigurable_l2_adapter(
         self,
         adapter_index: int,
-    ) -> L2ReconfigurableAdapter:
+    ) -> tuple[L2AdapterInterface, L2ReconfigurableAdapter]:
         adapters = self._list_reconfigurable_l2_adapters()
         if adapter_index < 0 or adapter_index >= len(adapters):
             raise L2ReconfigureError(404, "L2 adapter not reconfigurable")
-        return adapters[adapter_index][1]
+        _, outer_adapter, adapter = adapters[adapter_index]
+        return outer_adapter, adapter
 
 
 def l1_owners_of(objects: Mapping[ObjectKey, MemoryObj]) -> dict[ObjectKey, int]:
