@@ -6,7 +6,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import json
 import time
 import urllib.error
@@ -17,9 +17,19 @@ from lmcache.cli.http import UNAUTHORIZED_HINT
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 # ------------------------------------------------------------------ #
 #  Constants                                                           #
@@ -111,7 +121,7 @@ def _make_key(
 
 
 def _send_lookup(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     key: IPCCacheServerKey,
     tp_size: int = 1,
 ) -> bool:
@@ -124,12 +134,16 @@ def _send_lookup(
     The server-side handler returns ``None`` (void) on success, so
     we only distinguish RPC timeout from a completed call.
     """
-    result = _wait_for_result(client.lookup(key, tp_size))
+    result = _wait_for_result(
+        client.lookup(
+            lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=tp_size)
+        )
+    )
     return result is not _TIMEOUT
 
 
 def _poll_prefetch_status(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     request_id: str,
     max_polls: int = 50,
     poll_interval: float = 0.05,
@@ -141,22 +155,28 @@ def _poll_prefetch_status(
     (str), not an integer job handle.
     """
     for _ in range(max_polls):
-        result = _wait_for_result(client.query_prefetch_status(request_id))
+        result = _wait_for_result(
+            client.query_prefetch_status(
+                lookup_pb.QueryPrefetchStatusRequest(request_id=request_id)
+            )
+        )
         if result is _TIMEOUT:
             # RPC timeout — treat as giving up on this poll cycle.
             return None
-        if result is not None:
-            return result
+        if result.HasField("chunk_count"):
+            return result.chunk_count
         time.sleep(poll_interval)
     return None
 
 
 def _send_end_session(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     request_id: str,
 ) -> None:
     """END_SESSION — clean up server-side session state."""
-    _wait_for_result(client.end_session(request_id))
+    _wait_for_result(
+        client.end_session(lookup_pb.EndSessionRequest(request_id=request_id))
+    )
 
 
 # ------------------------------------------------------------------ #
@@ -220,9 +240,11 @@ def _query_checksum(
 # ------------------------------------------------------------------ #
 
 
-def _get_chunk_size(client: RequestClient) -> int:
+def _get_chunk_size(client: GrpcMultiprocessClient) -> int:
     """Query the server's chunk size."""
-    result = _wait_for_result(client.get_chunk_size())
-    if result is _TIMEOUT or result is None:
+    result = _wait_for_result(
+        client.get_chunk_size(management_pb.GetChunkSizeRequest())
+    )
+    if result is _TIMEOUT:
         return 256  # fallback
-    return int(result)
+    return int(result.chunk_size)

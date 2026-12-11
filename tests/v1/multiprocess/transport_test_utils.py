@@ -14,6 +14,10 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 RequestTransport = Literal["grpc"]
 REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
@@ -105,3 +109,8 @@ def create_cache_key(index: int, model: str = "testmodel") -> IPCCacheServerKey:
         end=chunk_size,
         request_id=f"test_request_{index}",
     )
+
+
+def lookup_request(key: IPCCacheServerKey, tp_size: int = 1) -> lookup_pb.LookupRequest:
+    """Build a lookup request for a cache key."""
+    return lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=tp_size)

@@ -31,6 +31,7 @@ from lmcache.v1.multiprocess.modules.lookup import (
 )
 from lmcache.v1.multiprocess.session import Session
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 CHUNK = 16
 
@@ -60,9 +61,9 @@ def _scheduler(
     done: MessagingFuture[None] = MessagingFuture()
     done.set_result(None)
     client.lookup.return_value = done
-    factory = MagicMock(name="request_client_factory")
-    factory.create.return_value = client
-    monkeypatch.setattr(atom_adapter, "RequestClientFactory", factory)
+    monkeypatch.setattr(
+        atom_adapter, "GrpcMultiprocessClient", MagicMock(return_value=client)
+    )
     monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: CHUNK)
     scheduler = AtomMPSchedulerAdapter(
         server_url="tcp://127.0.0.1:5555",
@@ -86,7 +87,7 @@ def test_atom_client_hashes_match_server_token_hasher(
     for length in (3 * CHUNK + 1, 7 * CHUNK, 10 * CHUNK + 5):
         # A fresh request id per lookup: lookups are submitted once per id.
         scheduler.maybe_submit_lookup_request(f"req-{length}", tokens[:length])
-        key = client.lookup.call_args.args[0]
+        key = _sent_key(client.lookup)
         aligned = length - length % CHUNK
         assert key.token_bytes == b""
         assert key.end == aligned
@@ -106,7 +107,7 @@ def test_atom_client_hashes_follow_prompt_growth_and_changes(
 
     for prompt in (tokens[: 4 * CHUNK], tokens, changed):
         scheduler.free_lookup_locks(prompt, 0, len(prompt), "req")
-        key = client.free_lookup_locks.call_args.args[0]
+        key = _sent_key(client.free_lookup_locks)
         assert key.split_chunk_hashes() == server.compute_chunk_hashes(prompt)
 
 
@@ -138,7 +139,7 @@ def test_atom_default_keys_carry_tokens(monkeypatch: pytest.MonkeyPatch) -> None
 
     scheduler.maybe_submit_lookup_request("req", tokens)
 
-    key = client.lookup.call_args.args[0]
+    key = _sent_key(client.lookup)
     assert key.chunk_hashes == b""
     assert key.token_bytes == pack_token_ids(tokens)
 
@@ -320,8 +321,8 @@ def test_caller_hash_lookup_and_lock_keys_match_token_keys(
 
     by_tokens.maybe_submit_lookup_request("req", tokens)
     by_hashes.maybe_submit_lookup_request("req", [], chunk_hashes=hashes)
-    token_key = token_client.lookup.call_args.args[0]
-    hash_key = hash_client.lookup.call_args.args[0]
+    token_key = _sent_key(token_client.lookup)
+    hash_key = _sent_key(hash_client.lookup)
     assert hash_key == token_key
     assert hash_key.chunk_hashes == token_key.chunk_hashes == hashes
     assert hash_key.end == 9 * CHUNK
@@ -335,8 +336,8 @@ def test_caller_hash_lookup_and_lock_keys_match_token_keys(
             "req",
             chunk_hashes=hashes[: end // CHUNK * CHUNK_HASH_BYTES],
         )
-        token_key = token_client.free_lookup_locks.call_args.args[0]
-        hash_key = hash_client.free_lookup_locks.call_args.args[0]
+        token_key = _sent_key(token_client.free_lookup_locks)
+        hash_key = _sent_key(hash_client.free_lookup_locks)
         assert hash_key == token_key
         assert hash_key.chunk_hashes == token_key.chunk_hashes
 
@@ -358,7 +359,7 @@ def test_caller_hashes_must_cover_whole_chunks_to_end(
     scheduler.free_lookup_locks(
         [], CHUNK, 3 * CHUNK + 5, "req", chunk_hashes=hashes[: 3 * CHUNK_HASH_BYTES]
     )
-    assert client.free_lookup_locks.call_args.args[0].end == 3 * CHUNK + 5
+    assert _sent_key(client.free_lookup_locks).end == 3 * CHUNK + 5
 
 
 def test_caller_hashes_need_client_chunk_hashes(
@@ -380,3 +381,7 @@ def test_caller_hashes_need_client_chunk_hashes(
         scheduler.free_lookup_locks([], 0, 0, "req", chunk_hashes=b"")
     client.lookup.assert_not_called()
     client.free_lookup_locks.assert_not_called()
+
+
+def _sent_key(rpc: MagicMock) -> IPCCacheServerKey:
+    return cache_key_from_proto(rpc.call_args.args[0].key)

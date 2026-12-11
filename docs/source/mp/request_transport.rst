@@ -78,15 +78,17 @@ can list and unregister sets.
 gRPC implementation and schema development
 ------------------------------------------
 
-The gRPC client lives under ``lmcache/v1/client/transport/grpc_impl`` and the
-gRPC servers under ``lmcache/v1/multiprocess/transport/grpc_impl``. Both take
+The gRPC client is ``lmcache/v1/transport/grpc/client.py`` and the gRPC
+servers live under ``lmcache/v1/multiprocess/transport/grpc_impl``. Both take
 endpoint parsing, the client-ID metadata key and the protobuf schemas from
-``lmcache/v1/transport/grpc``. They expose the named
-``RequestClient`` operations and annotated engine-module handlers, with
-protobuf defining the gRPC wire format. Schemas live in
-``lmcache/v1/transport/grpc/protos``, grouped by server and then by caller:
-``cache_server/client/`` for the engine and SDK APIs, ``cache_server/p2p/``
-for traffic between cache servers, and ``common.proto`` for shared messages.
+``lmcache/v1/transport/grpc``. ``GrpcMultiprocessClient`` binds one method per
+RPC of a generated service package and takes the generated request messages.
+The servers expose the named ``RequestClient`` operations through annotated
+engine-module handlers, with protobuf defining the gRPC wire format. Schemas
+live in ``lmcache/v1/transport/grpc/protos``, grouped by server and then by
+caller: ``cache_server/client/`` for the engine and SDK APIs,
+``cache_server/p2p/`` for traffic between cache servers, and ``common.proto``
+for shared messages.
 Package builds generate their Python bindings under
 ``lmcache/v1/transport/grpc/_proto_gen`` with the same layout.
 
