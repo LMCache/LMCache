@@ -5,6 +5,7 @@ Unit tests for StorageManager.
 
 # Standard
 import dataclasses
+import threading
 import time
 
 # Third Party
@@ -652,6 +653,72 @@ def test_rows_declare_their_own_reader_count(
 
 class TestStorageManagerL2Prefetch:
     """Tests for prefetching from L2 through StorageManager."""
+
+    @pytest.mark.parametrize("prefer_backed", [False, True])
+    def test_queued_store_eviction_with_real_fs(
+        self, tmp_path, basic_l1_config, basic_layout, prefer_backed, monkeypatch
+    ):
+        """Delay the real store listener to test eviction of a queued write."""
+        config = StorageManagerConfig(
+            l1_manager_config=basic_l1_config,
+            eviction_config=EvictionConfig(
+                eviction_policy="LRU", trigger_watermark=1.0,
+                prefer_l2_backed=prefer_backed,
+            ),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[FSNativeL2AdapterConfig(base_path=str(tmp_path))]
+            ),
+        )
+        sm = StorageManager(config)
+        release = threading.Event()
+        entered = threading.Event()
+        try:
+            backed, queued = [make_object_key(i) for i in range(2)]
+            first = sm.reserve_write([backed], basic_layout)
+            sm.finish_write([backed], l1_owners_of(first))
+            assert wait_for_condition(
+                lambda: any(p.is_file() for p in tmp_path.rglob("*"))
+                and sm.l1_managers()[0].is_key_evictable(backed), timeout=20.0
+            )
+            store = next(iter(sm._store_controllers.values()))
+            listener = store._listener
+            pop = listener.pop_pending_changes
+
+            def delayed_pop():
+                entered.set()
+                if not release.wait(timeout=20.0):
+                    raise TimeoutError("store listener gate timed out")
+                return pop()
+
+            monkeypatch.setattr(listener, "pop_pending_changes", delayed_pop)
+            listener.notify()
+            assert entered.wait(timeout=10.0)
+            second = sm.reserve_write([queued], basic_layout)
+            assert list(second) == [queued]
+            sm.finish_write([queued], l1_owners_of(second))
+            assert store.report_status()["pending_keys_count"] == 1
+            manager = sm.l1_managers()[0]
+            manager.touch_keys([backed])
+            controller = sm._eviction_controllers[0]
+            policy = controller._eviction_policy
+            expected = backed if prefer_backed else queued
+            assert wait_for_condition(
+                lambda: policy.get_eviction_actions(
+                    0.5, manager.is_key_evictable
+                )[0].keys == [expected], timeout=10.0
+            )
+            action = policy.get_eviction_actions(0.5, manager.is_key_evictable)[0]
+            controller.execute_eviction_action(action)
+            assert not manager.is_key_evictable(expected)
+            release.set()
+            if prefer_backed:
+                assert wait_for_condition(
+                    lambda: len([p for p in tmp_path.rglob("*") if p.is_file()]) == 2,
+                    timeout=20.0,
+                )
+        finally:
+            release.set()
+            sm.close()
 
     @pytest.mark.parametrize(
         ("prefer_backed", "withdraw"),
