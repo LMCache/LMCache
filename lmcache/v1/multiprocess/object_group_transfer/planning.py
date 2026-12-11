@@ -52,6 +52,26 @@ def batched_iteration_with_skip(
         batch_start_idx += len(batch)
 
 
+def kept_blocks_per_chunk(cache_context: BaseCacheContext, kernel_group_id: int) -> int:
+    """Return how many trailing blocks of a chunk are copied for a kernel group.
+
+    Args:
+        cache_context: The cache context containing the KV cache information.
+        kernel_group_id: The LMCache KV (kernel) group index.
+
+    Returns:
+        The number of blocks at the end of each chunk that the copy paths move.
+        Equals the whole chunk for full-attention groups.
+    """
+    window_tokens = min(
+        cache_context.lmcache_tokens_per_chunk,
+        cache_context.kv_layer_groups_manager.get_subchunk_sw_size_tokens(
+            kernel_group_id
+        ),
+    )
+    return cache_context.calculate_num_blocks(window_tokens, kernel_group_id)
+
+
 def downsample_and_stage_block_ids(
     cache_context: BaseCacheContext,
     block_ids: list[list[int]],
@@ -95,17 +115,7 @@ def downsample_and_stage_block_ids(
     """
     num_kernel_groups = cache_context.kv_layer_groups_manager.num_kernel_groups
     for kernel_group_id in range(num_kernel_groups):
-        subchunk_sw_size_tokens = (
-            cache_context.kv_layer_groups_manager.get_subchunk_sw_size_tokens(
-                kernel_group_id
-            )
-        )
-        tokens_per_chunk = min(
-            cache_context.lmcache_tokens_per_chunk, subchunk_sw_size_tokens
-        )
-        keep_blocks_per_chunk = cache_context.calculate_num_blocks(
-            tokens_per_chunk, kernel_group_id
-        )
+        keep_blocks_per_chunk = kept_blocks_per_chunk(cache_context, kernel_group_id)
         total_blocks_per_chunk = cache_context.calculate_num_blocks(
             cache_context.lmcache_tokens_per_chunk, kernel_group_id
         )

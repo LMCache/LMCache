@@ -149,6 +149,11 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     )
     monkeypatch.setattr(
         lmcache_driven_transfer,
+        "kept_blocks_per_chunk",
+        lambda cache_context, kernel_group_id: 1,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer,
         "get_layout_desc",
         lambda cache_context, num_tokens, object_group_id: object(),
     )

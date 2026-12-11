@@ -1221,6 +1221,41 @@ def test_store_multigroup_inline_leaves_out_all_null_chunks(monkeypatch) -> None
     assert gathered == [] and committed == [] and prepared == []
 
 
+def test_store_multigroup_leaves_out_chunk_whose_kept_window_is_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group 0 keeps only the trailing block of each 2-block chunk. When that
+    block is the null block the chunk holds no state for the group, even though
+    its first block is real (align-mode Mamba: the engine wrote a checkpoint
+    before the chunk boundary but not at it), so the chunk is left out."""
+    ctx, pctx, _ = _inline_worker_ctx(monkeypatch)
+    calls: list[dict[str, Any]] = []
+
+    def _fake_gather(*_a: Any, **kwargs: Any) -> list[str]:
+        calls.append(kwargs)
+        return [f"chunk{c}" for c in kwargs["chunk_indices"]]
+
+    monkeypatch.setattr(worker_transfer, "gather_paged_kv_to_cpu", _fake_gather)
+    monkeypatch.setattr(pctx, "prepare_store", lambda _k, _i: None)
+    committed: list[Any] = []
+
+    def _commit(_k: Any, _i: int, chunks: Any) -> bool:
+        committed.append(chunks)
+        return True
+
+    monkeypatch.setattr(pctx, "commit_store", _commit)
+    kv = {name: torch.zeros(1) for name in ("layer_0", "layer_1", "layer_2")}
+
+    future = ctx.submit_store(
+        "req", MagicMock(), kv, [[0, 0, 4, 0], [0, 6]], MagicMock(), 2
+    )
+    assert future.result(timeout=1) is True
+    # Group 0's only chunk is skipped, so it is never gathered; group 1 stores
+    # chunk 1 and its payload is the only non-empty one.
+    assert [c.get("chunk_indices") for c in calls] == [[1]]
+    assert committed == [[([], []), ([1], ["chunk1"])]]
+
+
 def test_store_multigroup_shm_asks_server_to_skip_all_null_chunks(
     monkeypatch,
 ) -> None:

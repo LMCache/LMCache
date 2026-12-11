@@ -234,9 +234,13 @@ a block is never listed twice for one request. So when a reported id is
 already in those last positions of the tracker's list, `append_block_ids` sets
 the old position to 0. Without align-mode Mamba and speculative decoding the
 window is 0 and ids are appended as-is.
-The server then sees an all-zero chunk for the Mamba group and skips it, and
-the next hit ends one chunk earlier. This needs object-group separation, which
-is enabled by default, and chunk size equal to the Mamba block size.
+The server then sees a Mamba chunk whose copied blocks are all null and skips
+it, and the next hit ends one chunk earlier. This needs object-group
+separation, which is enabled by default. The check covers the blocks the copy
+paths actually move -- the trailing kept window of the chunk, which is the
+Mamba state block at the chunk boundary -- so it also fires when the chunk
+holds several Mamba blocks and only the boundary one is null (see
+[sparse-null-policy](../../v1/multiprocess/modules/sparse_null_policy.md)).
 
 ## Tensor-parallel replicated groups
 

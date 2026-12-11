@@ -2,8 +2,8 @@
 """Tests for the mamba store-skip / retrieve-window logic in
 ``lmcache_driven_transfer``.
 
-- ``all_null_chunk_masks`` (store side): mark chunks whose block ids are all the
-  null block so ``store`` never commits them.
+- ``all_null_chunk_masks`` (store side): mark chunks whose copied blocks are all
+  the null block so ``store`` never commits them.
 - ``retrieve`` (read side): read/transfer only each object group's in-window
   suffix, None-padding the skipped prefix so the transfer path is unchanged.
 """
@@ -113,6 +113,38 @@ def test_negative_null_marker_preserves_checkpoint_zero() -> None:
     assert masks == [[True, False, True, False]]
 
 
+@pytest.mark.parametrize(
+    ("block_ids", "blocks_per_chunk", "kept_blocks_per_chunk", "expected"),
+    [
+        # Align-mode state blocks, one kept per 12: the boundary column is the
+        # null block although the column before it is real -> skipped. A real
+        # boundary column is stored.
+        ([[0] * 10 + [1, 0]], [12], [1], [[True]]),
+        ([[0] * 11 + [7]], [12], [1], [[False]]),
+        # Sliding window, two kept of four: only the trailing two blocks decide.
+        ([[0, 0, 1, 2, 3, 4, 0, 0]], [4], [2], [[False, True]]),
+    ],
+)
+def test_chunk_is_null_when_its_kept_window_is_null(
+    block_ids: list[list[int]],
+    blocks_per_chunk: list[int],
+    kept_blocks_per_chunk: list[int],
+    expected: list[list[bool]],
+) -> None:
+    """Only the trailing ``kept_blocks_per_chunk`` blocks of a chunk are copied,
+    so a chunk whose kept window is all null is skipped even though earlier
+    blocks of the chunk are real (vLLM + MTP writes no Mamba state at the
+    chunk boundary)."""
+    masks = all_null_chunk_masks(
+        block_ids,
+        [_og([0])],
+        blocks_per_chunk,
+        len(expected[0]),
+        kept_blocks_per_chunk=kept_blocks_per_chunk,
+    )
+    assert masks == expected
+
+
 def _staging_context(
     num_kernel_groups: int,
     object_groups: list[ObjectGroupInfo],
@@ -216,9 +248,16 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
 
 def _make_checkpoint_module(
     monkeypatch: pytest.MonkeyPatch,
+    state_window_tokens: int = 2,
 ) -> tuple[LMCacheDrivenTransferModule, MagicMock, list, list]:
+    """Build a store module with an attention group and a state group of two
+    kernel groups. ``state_window_tokens`` is the window the state groups keep
+    per 2-token chunk (2 = the whole chunk)."""
     module, reads, transfers = _make_module(monkeypatch, 2, [-1, 1])
     context = _staging_context(3, [_og([0]), _og([1, 2])])
+    context.kv_layer_groups_manager.get_subchunk_sw_size_tokens = lambda group: (
+        2 if group == 0 else state_window_tokens
+    )
     context.kv_layer_groups_manager.num_object_groups = 2
     context.kv_layer_groups_manager.get_attn_desc = lambda: SimpleNamespace(
         num_chunks_in_sw=[-1, 1], group_kinds=("attention", "recurrent")
@@ -269,6 +308,43 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
         call(2, 0),
         call(2, 1),
         call(2, 2),
+    ]
+
+
+def test_store_skips_state_chunk_whose_kept_window_is_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Align-mode Mamba under MTP: the state block before the chunk boundary
+    is real but the boundary itself holds the null block, and only the boundary
+    block is copied. The chunk is stored for the attention group only, so the
+    stored mask reports it absent and a later lookup recomputes it."""
+    module, context, _reads, transfers = _make_checkpoint_module(
+        monkeypatch, state_window_tokens=1
+    )
+    key: Any = SimpleNamespace(
+        request_id="req", worker_id=1, has_unfull_chunk=_no_unfull
+    )
+    _handle, ok, mask = module.store_with_chunk_mask(
+        key,
+        1,
+        [[0, 1, 2, 3], [4, -1, -1, 5], [4, -1, -1, 6]],
+        b"producer",
+    )
+    assert ok
+    assert [
+        c.args[0]
+        for c in cast(
+            MagicMock, module.context.storage_manager.reserve_write
+        ).call_args_list
+    ] == [["g0c0", "g0c1"], ["g1c1"]]
+    assert [obj is None for obj in transfers[1][1]] == [True, False]
+    assert mask == [False, True]
+    # One block per state chunk is staged: chunk 0's null block is among them
+    # but never dereferenced, since the transfer skips its None object.
+    assert context.stage_block_ids.call_args.args[0] == [
+        [0, 1, 2, 3],
+        [-1, 5],
+        [-1, 6],
     ]
 
 
