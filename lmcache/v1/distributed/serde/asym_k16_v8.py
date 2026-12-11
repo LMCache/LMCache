@@ -36,6 +36,7 @@ this serde to L2:
 from __future__ import annotations
 
 # Standard
+from typing import Optional
 import math
 
 # Third Party
@@ -96,6 +97,8 @@ class AsymK16V8MultiSerializer(MultiSerializer):
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         scale_scope: ScaleScope = ScaleScope.PER_TENSOR,
         scale_dtype: torch.dtype = torch.float32,
+        head_axis: int = -2,
+        page_axis: Optional[int] = None,
     ) -> None:
         self._codec = AsymK16V8Codec(
             fp8_dtype=fp8_dtype,
@@ -103,6 +106,8 @@ class AsymK16V8MultiSerializer(MultiSerializer):
             scale_dtype=scale_dtype,
         )
         self._fp8_dtype = fp8_dtype
+        self._head_axis = head_axis
+        self._page_axis = page_axis
 
     @property
     def group_size(self) -> int:
@@ -124,7 +129,12 @@ class AsymK16V8MultiSerializer(MultiSerializer):
         if dst.tensor is None:
             raise ValueError("AsymK16V8MultiSerializer: dst.tensor is None")
 
-        enc = self._codec.encode(k_obj.tensor, v_obj.tensor)
+        enc = self._codec.encode(
+            k_obj.tensor,
+            v_obj.tensor,
+            head_axis=self._head_axis,
+            page_axis=self._page_axis,
+        )
         blob = self._codec.to_bytes(enc)
         n = len(blob)
         if dst.tensor.numel() < n:
@@ -202,12 +212,16 @@ class AsymK16V8MultiDeserializer(MultiDeserializer):
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         scale_scope: ScaleScope = ScaleScope.PER_TENSOR,
         scale_dtype: torch.dtype = torch.float32,
+        head_axis: int = -2,
+        page_axis: Optional[int] = None,
     ) -> None:
         self._codec = AsymK16V8Codec(
             fp8_dtype=fp8_dtype,
             scale_scope=scale_scope,
             scale_dtype=scale_dtype,
         )
+        self._head_axis = head_axis
+        self._page_axis = page_axis
 
     @property
     def group_size(self) -> int:
@@ -223,70 +237,63 @@ class AsymK16V8MultiDeserializer(MultiDeserializer):
         src_view = src.tensor.view(torch.uint8).contiguous()
         blob = src_view.numpy().tobytes()
 
-        # Decode through the codec; ``decode`` returns 1-D flat tensors
-        # for K and V, plus the scale tensor.  We reshape into the
-        # caller-provided dst shapes.
         k_obj, v_obj = dst
         if k_obj is None and v_obj is None:
             # Both slots skipped — nothing to do.
             return
-
-        # Pick the V output dtype from whichever dst slot is set.  If
-        # only K is requested we still decode V to the same dtype so
-        # the codec contract (no silent fp16 fallback) stays explicit;
-        # the V tensor is then discarded.
-        if v_obj is not None and v_obj.tensor is not None:
-            target_v_dtype = v_obj.tensor.dtype
-        elif k_obj is not None and k_obj.tensor is not None:
-            target_v_dtype = k_obj.tensor.dtype
-        else:
+        k_tensor = k_obj.tensor if k_obj is not None else None
+        v_tensor = v_obj.tensor if v_obj is not None else None
+        if k_obj is not None and k_tensor is None:
             raise ValueError(
-                "AsymK16V8MultiDeserializer: at least one non-None dst "
-                "slot must have a tensor set"
+                "AsymK16V8MultiDeserializer: non-None K dst slot must have a tensor set"
+            )
+        if v_obj is not None and v_tensor is None:
+            raise ValueError(
+                "AsymK16V8MultiDeserializer: non-None V dst slot must have a tensor set"
             )
 
         enc = self._codec.from_bytes(blob)
-        # Push the K dtype conversion into the codec so the serde
-        # doesn't need a post-decode cast.
-        if k_obj is not None and k_obj.tensor is not None:
-            out_k_dtype = k_obj.tensor.dtype
+        out_k_dtype = k_tensor.dtype if k_tensor is not None else None
+        if v_tensor is not None:
+            target_v_shape = tuple(v_tensor.shape)
+            if enc.v_payload_len % enc.v_dtype.itemsize == 0:
+                expected_v_elems = enc.v_payload_len // enc.v_dtype.itemsize
+                if expected_v_elems != v_tensor.numel():
+                    raise ValueError(
+                        f"AsymK16V8MultiDeserializer: decoded V has "
+                        f"{expected_v_elems} elements, dst V shape "
+                        f"{target_v_shape} expects {v_tensor.numel()}"
+                    )
+            target_v_dtype: Optional[torch.dtype] = v_tensor.dtype
+            v_shape: Optional[tuple[int, ...]] = target_v_shape
         else:
-            out_k_dtype = None
-        k_flat, v_dq_flat, _scales = self._codec.decode(
-            enc, out_k_dtype=out_k_dtype, out_v_dtype=target_v_dtype
+            # V slot skipped — keep V in raw FP8 so decode does not require
+            # v_shape or head/page axes for non-PER_TENSOR scopes.
+            target_v_dtype = None
+            v_shape = None
+
+        k_flat, v_dq, _scales = self._codec.decode(
+            enc,
+            out_k_dtype=out_k_dtype,
+            out_v_dtype=target_v_dtype,
+            v_shape=v_shape,
+            head_axis=self._head_axis,
+            page_axis=self._page_axis,
         )
 
-        if k_obj is not None:
-            if k_obj.tensor is None:
-                raise ValueError(
-                    "AsymK16V8MultiDeserializer: non-None K dst slot "
-                    "must have a tensor set"
-                )
-            target_shape = k_obj.tensor.shape
-            if k_flat.numel() != k_obj.tensor.numel():
+        if k_tensor is not None:
+            target_shape = k_tensor.shape
+            if k_flat.numel() != k_tensor.numel():
                 raise ValueError(
                     f"AsymK16V8MultiDeserializer: decoded K has "
                     f"{k_flat.numel()} elements, dst K shape "
                     f"{tuple(target_shape)} expects "
-                    f"{k_obj.tensor.numel()}"
+                    f"{k_tensor.numel()}"
                 )
-            k_obj.tensor.copy_(k_flat.reshape(target_shape))
+            k_tensor.copy_(k_flat.reshape(target_shape))
 
-        if v_obj is not None:
-            if v_obj.tensor is None:
-                raise ValueError(
-                    "AsymK16V8MultiDeserializer: non-None V dst slot "
-                    "must have a tensor set"
-                )
-            target_shape = v_obj.tensor.shape
-            if v_dq_flat.numel() != v_obj.tensor.numel():
-                raise ValueError(
-                    f"AsymK16V8MultiDeserializer: decoded V has "
-                    f"{v_dq_flat.numel()} elements, dst V shape "
-                    f"{tuple(target_shape)} expects "
-                    f"{v_obj.tensor.numel()}"
-                )
-            v_obj.tensor.copy_(v_dq_flat.reshape(target_shape))
+        if v_tensor is not None:
+            v_tensor.copy_(v_dq)
 
 
 class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
@@ -321,6 +328,8 @@ class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
         # restore that pairs this V blob with its CPU-resident K can
         # cross-check dtype agreement.  Defaults to bfloat16.
         k_dtype_tag: torch.dtype = torch.bfloat16,
+        head_axis: int = -2,
+        page_axis: Optional[int] = None,
     ) -> None:
         # Reuse the same codec instance for header serialization.
         self._codec = AsymK16V8Codec(
@@ -332,6 +341,8 @@ class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
         self._scale_dtype = scale_dtype
         self._scale_scope = scale_scope
         self._k_dtype_tag = k_dtype_tag
+        self._head_axis = head_axis
+        self._page_axis = page_axis
 
     @property
     def group_size(self) -> int:
@@ -364,12 +375,16 @@ class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
             v,
             self._scale_scope,
             fp8_dtype=self._fp8_dtype,
+            head_axis=self._head_axis,
+            page_axis=self._page_axis,
         ).to(self._scale_dtype)
         v_quant = quantize_v_fp8(
             v,
             v_scales,
             self._scale_scope,
             fp8_dtype=self._fp8_dtype,
+            head_axis=self._head_axis,
+            page_axis=self._page_axis,
         )
 
         v_cpu = v_quant.detach().to("cpu").contiguous().clone()
@@ -465,12 +480,16 @@ class AsymK16V8VOnlyMultiDeserializer(MultiDeserializer):
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         scale_scope: ScaleScope = ScaleScope.PER_TENSOR,
         scale_dtype: torch.dtype = torch.float32,
+        head_axis: int = -2,
+        page_axis: Optional[int] = None,
     ) -> None:
         self._codec = AsymK16V8Codec(
             fp8_dtype=fp8_dtype,
             scale_scope=scale_scope,
             scale_dtype=scale_dtype,
         )
+        self._head_axis = head_axis
+        self._page_axis = page_axis
 
     @property
     def group_size(self) -> int:
@@ -510,6 +529,7 @@ class AsymK16V8VOnlyMultiDeserializer(MultiDeserializer):
         # tries to materialize a K tensor via ``torch.frombuffer`` on
         # the empty K slice — which raises ``buffer length 0`` rather
         # than returning an empty tensor.
+        target_shape = v_obj.tensor.shape
         target_v_dtype = v_obj.tensor.dtype
         v_off = enc.k_payload_len  # = 0 for split-tier blobs
         s_off = v_off + enc.v_payload_len
@@ -521,26 +541,28 @@ class AsymK16V8VOnlyMultiDeserializer(MultiDeserializer):
             .reshape(enc.scale_shape)
         )
         v_q = torch.frombuffer(v_bytes, dtype=enc.v_dtype).clone()
+        if v_q.numel() != v_obj.tensor.numel():
+            raise ValueError(
+                f"AsymK16V8VOnlyMultiDeserializer: decoded V has "
+                f"{v_q.numel()} elements, dst V shape "
+                f"{tuple(target_shape)} expects {v_obj.tensor.numel()}"
+            )
+        v_q = v_q.reshape(target_shape)
         if target_v_dtype == enc.v_dtype:
-            v_dq_flat = v_q
+            v_dq = v_q
         else:
             if not target_v_dtype.is_floating_point:
                 raise ValueError(
                     "AsymK16V8VOnlyMultiDeserializer: target V dtype "
                     f"{target_v_dtype} is not floating-point"
                 )
-            v_dq_flat = dequantize_v_fp8(
+            v_dq = dequantize_v_fp8(
                 v_q,
                 scale_tensor,
                 enc.scale_scope,
                 out_dtype=target_v_dtype,
+                head_axis=self._head_axis,
+                page_axis=self._page_axis,
             )
 
-        target_shape = v_obj.tensor.shape
-        if v_dq_flat.numel() != v_obj.tensor.numel():
-            raise ValueError(
-                f"AsymK16V8VOnlyMultiDeserializer: decoded V has "
-                f"{v_dq_flat.numel()} elements, dst V shape "
-                f"{tuple(target_shape)} expects {v_obj.tensor.numel()}"
-            )
-        v_obj.tensor.copy_(v_dq_flat.reshape(target_shape))
+        v_obj.tensor.copy_(v_dq)

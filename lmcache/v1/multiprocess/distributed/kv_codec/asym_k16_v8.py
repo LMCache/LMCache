@@ -17,6 +17,7 @@ from __future__ import annotations
 
 # Standard
 from typing import Optional, Tuple
+import math
 
 # Third Party
 import torch
@@ -66,6 +67,75 @@ def _fp8_max(dtype: torch.dtype) -> float:
     return float(torch.finfo(dtype).max)
 
 
+def _normalize_axis(axis: int, ndim: int, name: str, caller: str) -> int:
+    """Resolve a possibly-negative axis index and validate bounds."""
+    resolved = axis if axis >= 0 else ndim + axis
+    if resolved < 0 or resolved >= ndim:
+        raise UnsupportedConfigError(
+            f"{caller}: {name}={axis} out of range for tensor with ndim={ndim}"
+        )
+    return resolved
+
+
+def _broadcast_v_scales(
+    tensor_shape: Tuple[int, ...],
+    scales: torch.Tensor,
+    scope: ScaleScope,
+    *,
+    head_axis: int,
+    page_axis: Optional[int],
+    caller: str,
+) -> torch.Tensor:
+    """Validate and reshape FP32 scales so they broadcast over `tensor_shape`."""
+    ndim = len(tensor_shape)
+    if scope == ScaleScope.PER_TENSOR:
+        if scales.numel() != 1:
+            raise UnsupportedConfigError(
+                f"{caller}(PER_TENSOR) expects 1 scale element, "
+                f"got shape {tuple(scales.shape)}"
+            )
+        return scales.to(torch.float32).reshape(())
+
+    if scope == ScaleScope.PER_LAYER_HEAD:
+        head = _normalize_axis(head_axis, ndim, "head_axis", caller)
+        if scales.ndim != 1 or scales.shape[0] != tensor_shape[head]:
+            raise UnsupportedConfigError(
+                f"{caller}(PER_LAYER_HEAD) expects scales shape "
+                f"({tensor_shape[head]},) for head_axis={head_axis} "
+                f"(resolved dim {head}), got {tuple(scales.shape)}"
+            )
+        view_shape = [1] * ndim
+        view_shape[head] = scales.shape[0]
+        return scales.to(torch.float32).reshape(*view_shape)
+
+    if scope == ScaleScope.PER_PAGE_HEAD:
+        if page_axis is None:
+            raise UnsupportedConfigError(f"{caller}(PER_PAGE_HEAD) requires page_axis")
+        head = _normalize_axis(head_axis, ndim, "head_axis", caller)
+        page = _normalize_axis(page_axis, ndim, "page_axis", caller)
+        if page == head:
+            raise UnsupportedConfigError(
+                f"{caller}(PER_PAGE_HEAD) requires distinct page_axis and "
+                f"head_axis; both resolved to dim {page} for ndim={ndim}"
+            )
+        expected = (tensor_shape[page], tensor_shape[head])
+        if scales.ndim != 2 or tuple(scales.shape) != expected:
+            raise UnsupportedConfigError(
+                f"{caller}(PER_PAGE_HEAD) expects scales shape {expected} "
+                f"for page_axis={page_axis}, head_axis={head_axis}, "
+                f"got {tuple(scales.shape)}"
+            )
+        view_shape = [1] * ndim
+        view_shape[page] = scales.shape[0]
+        view_shape[head] = scales.shape[1]
+        s = scales.to(torch.float32)
+        if page > head:
+            s = s.transpose(0, 1)
+        return s.reshape(*view_shape)
+
+    raise UnsupportedConfigError(f"unsupported scope: {scope}")
+
+
 def compute_v_scales(
     v: torch.Tensor,
     scope: ScaleScope,
@@ -106,9 +176,9 @@ def compute_v_scales(
     if scope == ScaleScope.PER_LAYER_HEAD:
         # reduce over all dims except head_axis
         ndim = v32.ndim
-        head = head_axis if head_axis >= 0 else ndim + head_axis
+        head = _normalize_axis(head_axis, ndim, "head_axis", "compute_v_scales")
         reduce_dims = tuple(d for d in range(ndim) if d != head)
-        amax = v32.abs().amax(dim=reduce_dims)  # (n_heads,)
+        amax = v32.abs().amax(dim=reduce_dims) if reduce_dims else v32.abs()
         scale = torch.where(
             amax > 0,
             amax / qmax,
@@ -122,16 +192,22 @@ def compute_v_scales(
                 "compute_v_scales(PER_PAGE_HEAD) requires page_axis"
             )
         ndim = v32.ndim
-        head = head_axis if head_axis >= 0 else ndim + head_axis
-        page = page_axis if page_axis >= 0 else ndim + page_axis
+        head = _normalize_axis(head_axis, ndim, "head_axis", "compute_v_scales")
+        page = _normalize_axis(page_axis, ndim, "page_axis", "compute_v_scales")
+        if page == head:
+            raise UnsupportedConfigError(
+                f"compute_v_scales(PER_PAGE_HEAD) requires distinct "
+                f"page_axis and head_axis; both resolved to dim {page} "
+                f"for ndim={ndim}"
+            )
         keep = (page, head)
         reduce_dims = tuple(d for d in range(ndim) if d not in keep)
-        amax = v32.abs().amax(dim=reduce_dims)
+        amax = v32.abs().amax(dim=reduce_dims) if reduce_dims else v32.abs()
         # amax is shaped per the surviving dims in their original
         # order; permute to (n_pages, n_heads) for the on-disk shape.
         if page > head:
             # head dim came first after reduction; transpose
-            amax = amax.transpose(-1, -2)
+            amax = amax.transpose(0, 1)
         scale = torch.where(
             amax > 0,
             amax / qmax,
@@ -164,33 +240,15 @@ def quantize_v_fp8(
     """
     qmax = _fp8_max(fp8_dtype)
     v32 = v.detach().to(torch.float32)
-
-    if scope == ScaleScope.PER_TENSOR:
-        s = scales.to(torch.float32).reshape(())
-        scaled = v32 / s
-    elif scope == ScaleScope.PER_LAYER_HEAD:
-        ndim = v32.ndim
-        head = head_axis if head_axis >= 0 else ndim + head_axis
-        # broadcast (n_heads,) along all other dims
-        view_shape = [1] * ndim
-        view_shape[head] = scales.shape[0]
-        s = scales.to(torch.float32).view(*view_shape)
-        scaled = v32 / s
-    elif scope == ScaleScope.PER_PAGE_HEAD:
-        if page_axis is None:
-            raise UnsupportedConfigError(
-                "quantize_v_fp8(PER_PAGE_HEAD) requires page_axis"
-            )
-        ndim = v32.ndim
-        head = head_axis if head_axis >= 0 else ndim + head_axis
-        page = page_axis if page_axis >= 0 else ndim + page_axis
-        view_shape = [1] * ndim
-        view_shape[page] = scales.shape[0]
-        view_shape[head] = scales.shape[1]
-        s = scales.to(torch.float32).view(*view_shape)
-        scaled = v32 / s
-    else:
-        raise UnsupportedConfigError(f"unsupported scope: {scope}")
+    s = _broadcast_v_scales(
+        tuple(v32.shape),
+        scales,
+        scope,
+        head_axis=head_axis,
+        page_axis=page_axis,
+        caller="quantize_v_fp8",
+    )
+    scaled = v32 / s
 
     # Saturate, then cast.
     saturated = torch.clamp(scaled, min=-qmax, max=qmax)
@@ -208,31 +266,15 @@ def dequantize_v_fp8(
 ) -> torch.Tensor:
     """Inverse of quantize_v_fp8.  Returns out_dtype."""
     q32 = q.detach().to(torch.float32)
-    if scope == ScaleScope.PER_TENSOR:
-        s = scales.to(torch.float32).reshape(())
-        out = q32 * s
-    elif scope == ScaleScope.PER_LAYER_HEAD:
-        ndim = q32.ndim
-        head = head_axis if head_axis >= 0 else ndim + head_axis
-        view_shape = [1] * ndim
-        view_shape[head] = scales.shape[0]
-        s = scales.to(torch.float32).view(*view_shape)
-        out = q32 * s
-    elif scope == ScaleScope.PER_PAGE_HEAD:
-        if page_axis is None:
-            raise UnsupportedConfigError(
-                "dequantize_v_fp8(PER_PAGE_HEAD) requires page_axis"
-            )
-        ndim = q32.ndim
-        head = head_axis if head_axis >= 0 else ndim + head_axis
-        page = page_axis if page_axis >= 0 else ndim + page_axis
-        view_shape = [1] * ndim
-        view_shape[page] = scales.shape[0]
-        view_shape[head] = scales.shape[1]
-        s = scales.to(torch.float32).view(*view_shape)
-        out = q32 * s
-    else:
-        raise UnsupportedConfigError(f"unsupported scope: {scope}")
+    s = _broadcast_v_scales(
+        tuple(q32.shape),
+        scales,
+        scope,
+        head_axis=head_axis,
+        page_axis=page_axis,
+        caller="dequantize_v_fp8",
+    )
+    out = q32 * s
     return out.to(out_dtype)
 
 
@@ -416,13 +458,18 @@ class AsymK16V8Codec:
         out_k_dtype: Optional[torch.dtype] = None,
         out_v_dtype: Optional[torch.dtype] = None,
         device: Optional[torch.device] = None,
+        v_shape: Optional[Tuple[int, ...]] = None,
+        head_axis: int = -2,
+        page_axis: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Decode an EncodedKV into (K, V_quant_or_dequant, scales).
 
         If `out_v_dtype` is None, V is returned at its native FP8
         dtype (storage_only=False, native asym pathway).  If
         `out_v_dtype` is FP16/BF16, V is dequantized into that
-        dtype.
+        dtype.  For non-`PER_TENSOR` scopes (`PER_LAYER_HEAD`,
+        `PER_PAGE_HEAD`), `v_shape` (and `head_axis` / `page_axis`)
+        must be supplied so scales can broadcast onto the right axes.
 
         K is returned at `out_k_dtype` if specified, else at the
         encoded dtype.
@@ -453,8 +500,15 @@ class AsymK16V8Codec:
         )
         scale_tensor = scale_tensor.to(device)
 
-        # V: read as fp8, optionally dequantize
+        # V: read as fp8, optionally reshape and dequantize
         v_q = torch.frombuffer(v_bytes, dtype=enc.v_dtype).clone().to(device)
+        if v_shape is not None:
+            if any(d < 0 for d in v_shape) or math.prod(v_shape) != v_q.numel():
+                raise UnsupportedConfigError(
+                    f"decode: v_shape {v_shape} incompatible with {v_q.numel()} "
+                    f"encoded V elements"
+                )
+            v_q = v_q.reshape(v_shape)
 
         if out_v_dtype is None or out_v_dtype == enc.v_dtype:
             return k_tensor, v_q, scale_tensor
@@ -464,10 +518,20 @@ class AsymK16V8Codec:
             raise UnsupportedConfigError(
                 f"decode: out_v_dtype {out_v_dtype} is not floating-point"
             )
+        if (
+            enc.scale_scope in (ScaleScope.PER_LAYER_HEAD, ScaleScope.PER_PAGE_HEAD)
+            and v_shape is None
+        ):
+            raise UnsupportedConfigError(
+                f"decode: v_shape is required to dequantize scope "
+                f"{enc.scale_scope.name}"
+            )
         v_dq = dequantize_v_fp8(
             v_q,
             scale_tensor,
             enc.scale_scope,
             out_dtype=out_v_dtype,
+            head_axis=head_axis,
+            page_axis=page_axis,
         )
         return k_tensor, v_dq, scale_tensor

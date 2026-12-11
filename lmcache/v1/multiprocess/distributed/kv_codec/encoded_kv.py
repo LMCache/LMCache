@@ -217,20 +217,21 @@ def _dtype_to_int(dtype: Optional[torch.dtype]) -> int:
     # First Party
     from lmcache.v1.common.protocol import DTYPE_TO_INT
 
-    if dtype not in DTYPE_TO_INT:
+    if dtype is None or dtype not in DTYPE_TO_INT:
         raise UnsupportedConfigError(
             f"dtype {dtype} not in protocol DTYPE_TO_INT mapping"
         )
     return DTYPE_TO_INT[dtype]
 
 
-def _int_to_dtype(idx: int) -> Optional[torch.dtype]:
+def _int_to_dtype(idx: int) -> torch.dtype:
     # First Party
     from lmcache.v1.common.protocol import INT_TO_DTYPE
 
-    if idx not in INT_TO_DTYPE:
+    dtype = INT_TO_DTYPE.get(idx)
+    if dtype is None:
         raise CorruptEncodedKVError(f"unknown dtype index {idx} in encoded header")
-    return INT_TO_DTYPE[idx]
+    return dtype
 
 
 def serialize_header(enc: EncodedKV) -> bytes:
@@ -240,6 +241,16 @@ def serialize_header(enc: EncodedKV) -> bytes:
     last field.  Caller is responsible for ensuring `enc.payload`
     matches `expected_payload_len()`.
     """
+    if any(d < 0 for d in enc.scale_shape):
+        raise UnsupportedConfigError(
+            f"scale_shape dimensions must be non-negative: {enc.scale_shape}"
+        )
+    if enc.k_payload_len < 0 or enc.v_payload_len < 0 or enc.scale_payload_len < 0:
+        raise UnsupportedConfigError(
+            f"payload lengths must be non-negative: "
+            f"K({enc.k_payload_len}), V({enc.v_payload_len}), "
+            f"scales({enc.scale_payload_len})"
+        )
     if len(enc.payload) != enc.expected_payload_len():
         raise UnsupportedConfigError(
             f"payload length {len(enc.payload)} does not match "
@@ -334,11 +345,17 @@ def deserialize_header(buf: bytes) -> EncodedKV:
             f"buffer too short for scale_shape: need {8 * scale_shape_n} bytes"
         )
     scale_shape = tuple(struct.unpack_from(f"<{scale_shape_n}q", mv, off))
+    if any(d < 0 for d in scale_shape):
+        raise CorruptEncodedKVError(f"negative dimension in scale_shape: {scale_shape}")
     off += 8 * scale_shape_n
 
     if off + 24 > len(mv):
         raise CorruptEncodedKVError("truncated payload-lengths field")
     k_len, v_len, s_len = struct.unpack_from("<qqq", mv, off)
+    if k_len < 0 or v_len < 0 or s_len < 0:
+        raise CorruptEncodedKVError(
+            f"negative payload length(s): k_len={k_len}, v_len={v_len}, s_len={s_len}"
+        )
     off += 24
 
     if off + 2 > len(mv):

@@ -43,6 +43,7 @@ from lmcache.v1.distributed.serde.asym_k16_v8 import (
 )
 from lmcache.v1.distributed.serde.multi import MemoryObjGroup
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.distributed.kv_codec import ScaleScope
 
 _TEST_KEY = ObjectKey(chunk_hash=b"\x00" * 32, model_name="test", kv_rank=0)
 
@@ -241,3 +242,42 @@ def test_v_only_deserializer_refuses_storage_only_blob() -> None:
     v_out = _FakeMemoryObj(tensor=torch.zeros_like(v))
     with pytest.raises(ValueError, match="storage-only-dequant"):
         v_only_d.deserialize(buf, _grp(None, v_out), _TEST_KEY)
+
+
+def test_v_only_round_trip_per_layer_head() -> None:
+    """PER_LAYER_HEAD V-only round-trips accurately per head."""
+    s = AsymK16V8VOnlyMultiSerializer(scale_scope=ScaleScope.PER_LAYER_HEAD)
+    d = AsymK16V8VOnlyMultiDeserializer(scale_scope=ScaleScope.PER_LAYER_HEAD)
+
+    magnitudes = torch.tensor([1.0, 100.0, 0.01, 50.0], dtype=torch.bfloat16)
+    v = magnitudes[None, None, :, None].expand(2, 4, 4, 16).contiguous()
+
+    buf = _byte_buffer(v.numel() + 2048)
+    s.serialize(_grp(None, _FakeMemoryObj(tensor=v)), buf, _TEST_KEY)
+
+    v_out = _FakeMemoryObj(tensor=torch.zeros_like(v))
+    d.deserialize(buf, _grp(None, v_out), _TEST_KEY)
+    torch.testing.assert_close(v_out.tensor.float(), v.float(), rtol=2e-2, atol=1e-4)
+
+
+def test_v_only_round_trip_per_page_head_hnd() -> None:
+    """PER_PAGE_HEAD V-only with HND layout (page_axis > head_axis) round-trips."""
+    s = AsymK16V8VOnlyMultiSerializer(
+        scale_scope=ScaleScope.PER_PAGE_HEAD, head_axis=0, page_axis=1
+    )
+    d = AsymK16V8VOnlyMultiDeserializer(
+        scale_scope=ScaleScope.PER_PAGE_HEAD, head_axis=0, page_axis=1
+    )
+
+    magnitudes = torch.tensor(
+        [[1.0, 100.0], [0.01, 10.0], [50.0, 0.1], [0.5, 200.0]],
+        dtype=torch.bfloat16,
+    )
+    v = magnitudes[:, :, None, None].expand(4, 2, 8, 16).contiguous()
+
+    buf = _byte_buffer(v.numel() + 2048)
+    s.serialize(_grp(None, _FakeMemoryObj(tensor=v)), buf, _TEST_KEY)
+
+    v_out = _FakeMemoryObj(tensor=torch.zeros_like(v))
+    d.deserialize(buf, _grp(None, v_out), _TEST_KEY)
+    torch.testing.assert_close(v_out.tensor.float(), v.float(), rtol=2e-2, atol=1e-4)
