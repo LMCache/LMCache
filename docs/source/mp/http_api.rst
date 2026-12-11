@@ -413,9 +413,10 @@ contributes (so the exact key set depends on which modules are active —
 fields). Intended for operators and debugging, not for monitoring (use
 Prometheus metrics for time-series data — see :doc:`observability/index`).
 
-A registered cache context exposes its daemon-local ``device`` and
-``shares_host_dram``. The latter is true for confirmed shared physical
-capacity, false for confirmed separate memory and null for unknown topology.
+The LMCache-driven transfer module reports ``device_shares_host_dram`` for each
+distinct registered device, e.g. ``{"cuda:0": true}``. Values are true for shared
+physical DRAM, false for separate memory, and null for unknown topology. An empty
+map means there are no registered cache devices in the LMCache-driven module.
 On each status request, the daemon reads Linux ``MemAvailable`` from its own
 ``/proc/meminfo``. When available, ``daemon_mem_available`` contains the node
 estimate in ``bytes`` and its ``source``.

@@ -275,18 +275,18 @@ Shared DRAM
 -----------
 
 When all KV registrations use the same CUDA device and that device shares host
-DRAM with a local DRAM L1, the terminal shows the device, the serving node's
+DRAM with a local DRAM L1, the report shows the device, the serving node's
 ``MemAvailable`` estimate and source, and the local DRAM L1 configured size.
 On these systems the GPU and the local L1 draw from the same physical memory.
-As in the overview, the terminal divides bytes by 1024³ and labels the result GB.
+Terminal and JSON output express sizes in GB (bytes divided by 1024³), rounded
+to two decimal places.
 When other L1 tiers are present the section also shows capacity and usage
 for the local DRAM L1 managers. In an all-local-DRAM deployment those totals
 are already visible in the overview.
 
 The daemon samples ``MemAvailable`` even for a remote client. A container may
 have a lower allocation limit. An unavailable sample displays as ``N/A``.
-JSON output includes exact byte counts for availability, configured size,
-allocator capacity and usage.
+The daemon's ``/status`` endpoint provides the exact byte counts.
 
 Engine KV Shape Abbreviations
 -----------------------------

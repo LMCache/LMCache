@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 # Third Party
 import msgspec
 import pytest
-import torch
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -27,7 +26,7 @@ from lmcache.v1.transport.grpc.method_registry import (
     get_method_codec_registry,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
-import lmcache.v1.transport.grpc._proto_gen.lmcache_driven_service_pb2 as transfer_pb2
+import lmcache.v1.transport.grpc._proto_gen.cache_server.client.lmcache_driven_service_pb2 as transfer_pb2  # noqa: E501
 
 PROFILE = KVEventProfile("engine:sha256:bytes:v1", 16)
 GROUP = EngineGroupInfo(0, (0,), tokens_per_block=16)
@@ -73,7 +72,7 @@ def registration(
     created: list[MagicMock] = []
 
     def create_context(*args: Any, **kwargs: Any) -> MagicMock:
-        cache = MagicMock(num_layers=1, device=torch.device("cuda:2"))
+        cache = MagicMock(num_layers=1)
         cache.kv_layer_groups_manager.num_object_groups = 1
         cache.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc([-1])
         created.append(cache)
@@ -91,28 +90,6 @@ def registration(
         yield module, created
     finally:
         module.close()
-
-
-@pytest.mark.parametrize("shared", [True, False, None])
-def test_status_queries_the_cache_context_device(
-    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
-    monkeypatch: pytest.MonkeyPatch,
-    shared: bool | None,
-) -> None:
-    module, _ = registration
-    spec = MagicMock()
-    spec.shares_host_dram.return_value = shared
-    monkeypatch.setattr(transfer, "get_device_spec", lambda _: spec)
-    module.register_kv_cache(*_payload())
-    spec.shares_host_dram.assert_not_called()
-
-    meta = module.report_status()["cache_context_meta"]["1"]
-    assert meta["device"] == "cuda:2"
-    assert meta["shares_host_dram"] is shared
-    spec.shares_host_dram.assert_called_once_with(torch.device("cuda:2"))
-
-    module.unregister_kv_cache(1)
-    assert module.report_status()["cache_context_meta"] == {}
 
 
 @pytest.mark.parametrize("profile_id,block_size", [("", 16), ("v1", 0), ("v1", -1)])

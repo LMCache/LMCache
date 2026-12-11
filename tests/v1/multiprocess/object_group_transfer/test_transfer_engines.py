@@ -312,6 +312,43 @@ def test_a_retrieve_is_queued_once_after_every_context_reported(
     assert done == [False]
 
 
+def test_a_context_reporting_twice_does_not_stand_in_for_another(cache_context):
+    """The retrieve is queued only once every context reported."""
+    kept: list = []
+
+    class _Context(DMAContext):
+        def __init__(self, flush) -> None:
+            super().__init__(MagicMock(), cache_context)
+            self._flush = flush
+
+        def run_step(self, step: StepTransfer) -> None:
+            pass
+
+        def flush(self, on_done) -> None:
+            self._flush(on_done)
+
+        def maybe_execute_bulky_transfer(self, transfer) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+    def twice(on_done) -> None:
+        on_done(True)
+        on_done(True)
+
+    contexts = {NIC: _Context(twice), GPU: _Context(kept.append)}
+    cache_context.dma_context = contexts.__getitem__
+    done: list[bool] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
+        run_step(GPU, cache_context, _step([_host()], [torch.arange(2)], []))
+        dma_contexts.flush(True, done.append)
+    assert done == []
+    kept[0](True)
+    assert done == [True]
+
+
 @pytest.mark.parametrize(
     "pattern, expected",
     [

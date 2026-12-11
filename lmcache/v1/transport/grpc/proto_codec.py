@@ -552,20 +552,6 @@ def compile_request_decoder(
     return decode_subset, payload_types
 
 
-def compile_response_encoder(
-    message_cls: Any,
-    handler: Callable[..., Any],
-) -> tuple[ResponseEncoder, Any]:
-    """Compile a protobuf response encoder from a handler return annotation."""
-    sig = inspect.signature(handler)
-    hints = get_type_hints(handler)
-    response_type = hints.get("return", sig.return_annotation)
-    if response_type is inspect.Signature.empty:
-        response_type = Any
-    encoder = compile_response_encoder_for_type(message_cls, response_type)
-    return encoder, response_type
-
-
 def compile_response_encoder_for_type(
     message_cls: Any,
     response_type: Any,

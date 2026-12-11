@@ -29,6 +29,36 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 logger = init_logger(__name__)
 
 
+def _sample_daemon_mem_available() -> dict[str, int | str] | None:
+    """Read the kernel's node memory availability estimate at status request time.
+
+    Parses the ``MemAvailable`` entry (in KiB) from Linux ``/proc/meminfo``.
+
+    Returns:
+        A dict with ``"bytes"`` (``int``) and ``"source"`` (``str``,
+        ``"/proc/meminfo MemAvailable"``) when available, or ``None`` when
+        ``/proc/meminfo`` cannot be read or does not contain a valid
+        ``MemAvailable`` line.
+    """
+    try:
+        with open("/proc/meminfo", encoding="ascii") as meminfo:
+            for line in meminfo:
+                fields = line.split()
+                if (
+                    len(fields) == 3
+                    and fields[0] == "MemAvailable:"
+                    and fields[1].isdecimal()
+                    and fields[2] == "kB"
+                ):
+                    return {
+                        "bytes": int(fields[1]) * 1024,
+                        "source": "/proc/meminfo MemAvailable",
+                    }
+    except (OSError, ValueError):
+        return None  # procfs may be unavailable or malformed.
+    return None
+
+
 class ManagementModule(DiscoverableModule):
     """Handles management and utility operations for the cache engine.
 
@@ -113,23 +143,31 @@ class ManagementModule(DiscoverableModule):
         return self._ctx
 
     def report_status(self) -> dict:
-        """Return module-specific status information.
+        """Return daemon memory availability and worker liveness status.
 
         Returns:
-            A dict with a ``worker_liveness`` summary when reaping targets
-            are present, otherwise empty.
+            A dict containing:
+                - ``daemon_mem_available`` (``dict[str, int | str]``): Present
+                  when Linux ``/proc/meminfo`` reports ``MemAvailable``, with
+                  ``"bytes"`` and ``"source"`` keys.
+                - ``worker_liveness`` (``dict[str, bool | float | int]``):
+                  Present when reaping targets are configured, summarizing
+                  reaper state, timeouts, and tracked instance count.
         """
-        if not self._liveness_targets:
-            return {}
-        tracked = sum(t.tracked_instance_count() for t in self._liveness_targets)
-        return {
-            "worker_liveness": {
+        status: dict[str, object] = {}
+        sample = _sample_daemon_mem_available()
+        if sample is not None:
+            status["daemon_mem_available"] = sample
+        if self._liveness_targets:
+            status["worker_liveness"] = {
                 "enabled": self._reaper is not None,
                 "reap_timeout_seconds": self._reap_timeout,
                 "registration_grace_seconds": self._reap_grace,
-                "tracked_instances": tracked,
+                "tracked_instances": sum(
+                    t.tracked_instance_count() for t in self._liveness_targets
+                ),
             }
-        }
+        return status
 
     def close(self) -> None:
         """Stop the reaper, if one is running."""

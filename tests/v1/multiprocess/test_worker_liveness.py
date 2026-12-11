@@ -11,7 +11,7 @@ are stubbed.
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, mock_open
 import gc
 import threading
 import time
@@ -26,6 +26,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     MemoryLayoutDesc,
@@ -144,7 +145,9 @@ def _bare_gpu_module() -> LMCacheDrivenTransferModule:
     liveness methods can be exercised without GPU hardware.
     """
     module = LMCacheDrivenTransferModule.__new__(LMCacheDrivenTransferModule)
-    module._ctx = MagicMock(name="ctx")
+    ctx = MagicMock(name="ctx", default_chunk_size=256)
+    ctx.layout_desc_registry.get_token_hasher.return_value = TokenHasher(256)
+    module._ctx = ctx
     module._cache_contexts = {}
     module._lock = threading.Lock()
     return module
@@ -215,7 +218,9 @@ def test_gpu_noop_register_refreshes_without_latching(monkeypatch) -> None:
 def test_gpu_touch_latches_get_does_not() -> None:
     """touch_instance marks ping-proven; get_and_touch_context_entry only refreshes."""
     module = _bare_gpu_module()
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, last_seen=0.0)
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, TokenHasher(256), last_seen=0.0
+    )
 
     module.get_and_touch_context_entry(1)
     assert module._cache_contexts[1].last_seen > 0.0
@@ -231,10 +236,15 @@ def test_gpu_reap_two_tier_windows() -> None:
     until the larger registration grace."""
     module = _bare_gpu_module()
     old = time.monotonic() - 1000.0
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, old, True)
-    module._cache_contexts[2] = ContextEntry(MagicMock(), "m", 1, 256, old, False)
+    token_hasher = TokenHasher(256)
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, token_hasher, old, True
+    )
+    module._cache_contexts[2] = ContextEntry(
+        MagicMock(), "m", 1, token_hasher, old, False
+    )
     module._cache_contexts[3] = ContextEntry(
-        MagicMock(), "m", 1, 256, time.monotonic(), True
+        MagicMock(), "m", 1, token_hasher, time.monotonic(), True
     )
 
     reaped = module.reap_stale_instances(120.0, 3600.0)
@@ -249,7 +259,9 @@ def test_gpu_reap_two_tier_windows() -> None:
 def test_gpu_unregister_cleans_up() -> None:
     """unregister_kv_cache pops and releases; missing id is a no-op."""
     module = _bare_gpu_module()
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, time.monotonic())
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, TokenHasher(256), time.monotonic()
+    )
 
     module.unregister_kv_cache(1)
     assert module.tracked_instance_count() == 0
@@ -265,12 +277,13 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     'strategy present iff entry present'."""
     module = _bare_non_gpu_module()
     old = time.monotonic() - 1000.0
+    token_hasher = TokenHasher(256)
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, True, worker_set_id="p1"
+        MagicMock(), "m", 1, token_hasher, old, True, worker_set_id="p1"
     )
     module._strategies[1] = MagicMock()
     module._engine_driven_contexts[2] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, False, worker_set_id="p1"
+        MagicMock(), "m", 1, token_hasher, old, False, worker_set_id="p1"
     )
     module._strategies[2] = MagicMock()
 
@@ -287,7 +300,7 @@ def test_non_gpu_resolve_for_transfer_refreshes_and_raises() -> None:
     last_seen; an unknown id raises ValueError."""
     module = _bare_non_gpu_module()
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, 0.0, False
+        MagicMock(), "m", 1, TokenHasher(256), 0.0, False
     )
     strategy = MagicMock()
     module._strategies[1] = strategy
@@ -353,9 +366,9 @@ def test_registration_probe_detects_reaped_context_on_live_server(
     """A successful ordinary PING must not hide a missing KV registration."""
     gpu = _bare_gpu_module()
     engine = _bare_non_gpu_module()
-    gpu._cache_contexts[42] = ContextEntry(MagicMock(), "m", 1, chunk_size=256)
+    gpu._cache_contexts[42] = ContextEntry(MagicMock(), "m", 1, TokenHasher(256))
     engine._engine_driven_contexts[42] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, chunk_size=256
+        MagicMock(), "m", 1, token_hasher=TokenHasher(256)
     )
     engine._strategies[42] = MagicMock()
     management = ManagementModule(
@@ -534,6 +547,72 @@ def test_management_report_status_summarizes_liveness() -> None:
         mgmt.close()
 
     assert "worker_liveness" not in ManagementModule(MagicMock()).report_status()
+
+
+def test_lmcache_driven_transfer_reports_registered_device_topology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _bare_gpu_module()
+    entries = {
+        worker: ContextEntry(
+            cache_context=MagicMock(
+                device=torch.device("cuda", index),
+                report_status=MagicMock(return_value={}),
+            ),
+            model_name="model",
+            world_size=1,
+            token_hasher=TokenHasher(256),
+        )
+        for worker, index in enumerate((2, 2, 0))
+    }
+    monkeypatch.setattr(module, "context_entries_snapshot", lambda: dict(entries))
+    spec = MagicMock()
+    spec.shares_host_dram.side_effect = lambda device: device.index == 2
+    monkeypatch.setattr(gpu_mod, "get_device_spec", lambda _: spec)
+
+    report = module.report_status()
+    assert report["registered_gpu_ids"] == [0, 1, 2]
+    assert report["device_shares_host_dram"] == {
+        "cuda:2": True,
+        "cuda:0": False,
+    }
+    assert spec.shares_host_dram.call_count == 2
+
+    spec.shares_host_dram.side_effect = RuntimeError("device unavailable")
+    entries.pop(2)
+    assert module.report_status()["device_shares_host_dram"] == {"cuda:2": None}
+
+    entries.clear()
+    assert module.report_status()["device_shares_host_dram"] == {}
+
+
+def test_management_samples_node_memory_on_each_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    management = ManagementModule(MagicMock())
+    for kib in (3, 0):
+        reader = mock_open(read_data=f"Cached: 999 kB\nMemAvailable: {kib} kB\n")
+        monkeypatch.setattr("builtins.open", reader)
+        report = management.report_status()
+        reader.assert_called_once_with("/proc/meminfo", encoding="ascii")
+        assert "device_shares_host_dram" not in report
+        assert report["daemon_mem_available"] == {
+            "bytes": kib * 1024,
+            "source": "/proc/meminfo MemAvailable",
+        }
+
+
+@pytest.mark.parametrize(
+    "contents", [None, "Cached: 10 kB", "MemAvailable: oops kB", "MemAvailable: 3 MB"]
+)
+def test_management_omits_unavailable_node_memory(
+    monkeypatch: pytest.MonkeyPatch, contents: str | None
+) -> None:
+    reader = mock_open(read_data=contents or "")
+    if contents is None:
+        reader.side_effect = FileNotFoundError
+    monkeypatch.setattr("builtins.open", reader)
+    assert "daemon_mem_available" not in ManagementModule(MagicMock()).report_status()
 
 
 def test_blend_drop_instance_state_drops_rope_state() -> None:

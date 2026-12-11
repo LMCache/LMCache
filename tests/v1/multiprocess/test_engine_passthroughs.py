@@ -2,49 +2,19 @@
 """Regression: HTTP-layer passthroughs dropped by the engine refactor."""
 
 # Standard
-from unittest.mock import MagicMock, call, mock_open
+from unittest.mock import MagicMock, call
 
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     ContextEntry,
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.server import MPCacheServer
-
-
-def test_report_status_samples_node_memory_on_each_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = MPCacheServer(MagicMock(), modules=[])
-    for available_kib in (3, 0):
-        reader = mock_open(
-            read_data=f"Cached: 999 kB\nMemAvailable: {available_kib} kB\n"
-        )
-        monkeypatch.setattr("builtins.open", reader)
-        sample = server.report_status()["daemon_mem_available"]
-        reader.assert_called_once_with("/proc/meminfo", encoding="ascii")
-        assert sample == {
-            "bytes": available_kib * 1024,
-            "source": "/proc/meminfo MemAvailable",
-        }
-
-
-@pytest.mark.parametrize(
-    "contents", [None, "Cached: 10 kB", "MemAvailable: oops kB", "MemAvailable: 3 MB"]
-)
-def test_report_status_omits_unavailable_node_memory(
-    monkeypatch: pytest.MonkeyPatch, contents: str | None
-) -> None:
-    reader = mock_open(read_data=contents or "")
-    if contents is None:
-        reader.side_effect = FileNotFoundError
-    monkeypatch.setattr("builtins.open", reader)
-    server = MPCacheServer(MagicMock(), modules=[])
-    assert "daemon_mem_available" not in server.report_status()
 
 
 def test_storage_manager_returns_context_storage_manager() -> None:
@@ -59,12 +29,13 @@ def test_storage_manager_returns_context_storage_manager() -> None:
 def test_cache_contexts_unwraps_entries_from_gpu_transfer_module() -> None:
     gpu0, gpu1 = MagicMock(name="gpu_ctx_0"), MagicMock(name="gpu_ctx_1")
     gpu_transfer = MagicMock(spec=LMCacheDrivenTransferModule)
+    token_hasher = TokenHasher(256)
     gpu_transfer.context_entries_snapshot.return_value = {
         0: ContextEntry(
-            cache_context=gpu0, model_name="m", world_size=1, chunk_size=256
+            cache_context=gpu0, model_name="m", world_size=1, token_hasher=token_hasher
         ),
         7: ContextEntry(
-            cache_context=gpu1, model_name="m", world_size=1, chunk_size=256
+            cache_context=gpu1, model_name="m", world_size=1, token_hasher=token_hasher
         ),
     }
 

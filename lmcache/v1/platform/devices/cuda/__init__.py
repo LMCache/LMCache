@@ -155,7 +155,21 @@ class CudaDeviceSpec(DeviceSpec):
         return (CudaIPCWrapper, RawCudaIPCWrapper, VmmCudaIPCWrapper)
 
     def shares_host_dram(self, device: object) -> bool | None:
-        """Check the registered CUDA device's physical memory topology."""
+        """Check whether a registered CUDA device shares host physical DRAM.
+
+        Reads PyTorch's ``cudaDeviceProp.is_integrated`` flag for an indexed
+        CUDA device.
+
+        Args:
+            device: The registered device object; must expose ``type == "cuda"``
+                and an integer ``index``.
+
+        Returns:
+            ``True`` when the CUDA device is integrated with host memory,
+            ``False`` for discrete device memory, or ``None`` when the backend
+            is not CUDA, ``device`` lacks a CUDA index, device properties are
+            unavailable, or ``is_integrated`` is missing or non-binary.
+        """
         if self.backend_name != "cuda" or getattr(device, "type", None) != "cuda":
             return None
         index = getattr(device, "index", None)

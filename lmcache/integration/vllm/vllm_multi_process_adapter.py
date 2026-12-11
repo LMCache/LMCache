@@ -524,6 +524,11 @@ class LoadStoreOp:
     """Number of tokens to skip writing at the beginning of the retrieve
     range. Used to avoid overwriting APC-shared GPU blocks during retrieve."""
 
+    pin_id: int | None = None
+    """For a store: an id the scheduler gave the blocks it holds for this
+    store, reported back by :meth:`LMCacheMPWorkerAdapter.pop_ended_pins`
+    once the store ended. None when the scheduler holds nothing for it."""
+
     @property
     def flat_block_ids(self) -> list[int]:
         """Return all block IDs flattened for group-blind error paths.
@@ -1468,6 +1473,10 @@ class LMCacheMPWorkerAdapter:
 
         # Request futures
         self.store_futures: dict[str, MessagingFuture[StoreResult]] = {}
+        # Stores that read blocks the scheduler pinned, by ``op.pin_id``,
+        # until they end; then the pin ids until pop_ended_pins reports them.
+        self._pinned_store_futures: dict[int, MessagingFuture[StoreResult]] = {}
+        self._ended_pins: list[int] = []
         # request_id -> (future, block_ids)
         self.retrieve_futures: dict[
             str, tuple[MessagingFuture[RetrieveResult], list[int]]
@@ -1983,7 +1992,8 @@ class LMCacheMPWorkerAdapter:
         receipt from this rank: a call that creates no store future (a
         non-writer rank, or a drop while the server is unhealthy) reports
         completion immediately, because the scheduler unpins the request's
-        blocks only after collecting one receipt per worker rank.
+        blocks only after collecting one receipt per worker rank. Likewise, a
+        store with ``op.pin_id`` ends exactly once in :meth:`pop_ended_pins`.
 
         Args:
             request_id: The ID of the request
@@ -2005,9 +2015,13 @@ class LMCacheMPWorkerAdapter:
             # server's TP ranks; the server would reserve nothing for this STORE.
             if self.lazy_offload:
                 self._completed_store_requests[request_id] = 1
+            if op.pin_id is not None:
+                self._ended_pins.append(op.pin_id)
             return
 
         if not self.is_healthy:
+            if op.pin_id is not None:
+                self._ended_pins.append(op.pin_id)
             if self.lazy_offload:
                 logger.warning(
                     "Dropping store for request %s while the server is "
@@ -2039,6 +2053,31 @@ class LMCacheMPWorkerAdapter:
         self.store_futures[request_id] = future
         if event is not None:
             self.store_events[request_id] = event
+        if op.pin_id is not None:
+            self._pinned_store_futures[op.pin_id] = future
+
+    def pop_ended_pins(self) -> list[int]:
+        """Return the pins whose store ended on this rank since the last call.
+
+        A store ends as in :meth:`get_finished`: when its future is done,
+        successful or failed, or at once when this rank sends nothing (it
+        writes no group, or the server is unhealthy). Once the server is
+        unhealthy every running store ends. Each pin is returned once.
+
+        Returns:
+            The ``op.pin_id`` of each ended store submitted with one.
+        """
+        drain = not self.is_healthy
+        for pin_id, future in list(self._pinned_store_futures.items()):
+            try:
+                ended = drain or future.query()
+            except REQUEST_FAILURES:
+                ended = True
+            if ended:
+                del self._pinned_store_futures[pin_id]
+                self._ended_pins.append(pin_id)
+        ended_pins, self._ended_pins = self._ended_pins, []
+        return ended_pins
 
     @_lmcache_nvtx_annotate
     def submit_retrieve_request(
