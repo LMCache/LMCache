@@ -611,6 +611,7 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
+                cache_format=getattr(self, "_kv_dtype_tag", ""),
             )
         except Exception:
             try:

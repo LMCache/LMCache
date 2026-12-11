@@ -321,6 +321,7 @@ class ContextEntry:
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
         shard_geometry: Non-default shard geometry in kernel group order.
+        cache_format: Opaque precision token selecting this registration's layout.
     """
 
     cache_context: BaseCacheContext
@@ -333,6 +334,7 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+    cache_format: str = ""
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
@@ -663,7 +665,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for entry in entries:
             entry.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.cache_format
             )
         del entry
         entries.clear()
@@ -726,6 +728,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        cache_format: str = "",
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -747,6 +750,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
+            cache_format: Configured KV precision identity; empty selects
+                legacy layouts, matching requests without a precision tag.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -826,12 +831,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != model_name
                     or existing.world_size != world_size
                     or existing.chunk_size != chunk_size
+                    or existing.cache_format != cache_format
                 ):
                     raise ValueError(
                         f"Instance {instance_id} is already registered with "
                         f"model={existing.model_name!r}, "
                         f"world_size={existing.world_size}, "
-                        f"chunk_size={existing.chunk_size}"
+                        f"chunk_size={existing.chunk_size}, "
+                        f"cache_format={existing.cache_format!r}"
                     )
                 if existing.shard_geometry != shard_geometry:
                     raise InvalidRequestError(
@@ -889,13 +896,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                cache_format=cache_format,
             )
         except ValueError:
             cache_context.close()
             raise
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, cache_format
         )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
@@ -909,6 +917,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
+                cache_format=cache_format,
             )
 
         logger.info(

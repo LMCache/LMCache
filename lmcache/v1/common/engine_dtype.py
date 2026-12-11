@@ -8,9 +8,12 @@ the dtype it actually writes through the request tags.
 # Standard
 from typing import Any
 
+#: Identity tag key inside ``ObjectKeyIdentity.tags``.
+KV_DTYPE_TAG_KEY = "kv_dtype"
+
 #: Request-configuration key that turns into an identity tag. It is part of the
 #: object name, so the value stays short.
-KV_DTYPE_TAG_NAME = "lmcache.tag.kv_dtype"
+KV_DTYPE_TAG_NAME = f"lmcache.tag.{KV_DTYPE_TAG_KEY}"
 
 #: Per-token-head modes have long names, so they get short codes.
 _ENGINE_DTYPE_CODES = {

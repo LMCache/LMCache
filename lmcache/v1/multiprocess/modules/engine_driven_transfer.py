@@ -68,6 +68,7 @@ class EngineDrivenContextEntry:
         worker_set_id: ID shared by workers that can be unregistered together.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
+        cache_format: Opaque precision token selecting this registration's layout.
     """
 
     metadata: EngineDrivenContextMetadata
@@ -77,6 +78,7 @@ class EngineDrivenContextEntry:
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     worker_set_id: str | None = None
+    cache_format: str = ""
 
     @property
     def chunk_size(self) -> int:
@@ -331,7 +333,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if obj_keys:
                 self._ctx.storage_manager.finish_read_prefetched(obj_keys)
 
-        self._ctx.layout_desc_registry.unregister(entry.model_name, entry.world_size)
+        self._ctx.layout_desc_registry.unregister(
+            entry.model_name, entry.world_size, entry.cache_format
+        )
 
     @staticmethod
     def _make_transfer_key(key: IPCCacheServerKey, instance_id: int) -> TransferKey:
@@ -405,12 +409,14 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != payload.model_name
                     or existing.world_size != payload.world_size
                     or existing.chunk_size != payload.chunk_size
+                    or existing.cache_format != payload.cache_format
                 ):
                     raise ValueError(
                         f"Instance {payload.instance_id} is already registered "
                         f"with model={existing.model_name!r}, "
                         f"world_size={existing.world_size}, "
-                        f"chunk_size={existing.chunk_size}"
+                        f"chunk_size={existing.chunk_size}, "
+                        f"cache_format={existing.cache_format!r}"
                     )
                 existing.last_seen = now
                 logger.info(
@@ -514,6 +520,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
+                cache_format=payload.cache_format,
             )
         else:
             self._ctx.layout_desc_registry.register(
@@ -522,9 +529,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 layout_desc,
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
+                cache_format=payload.cache_format,
             )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            payload.model_name, payload.world_size
+            payload.model_name, payload.world_size, payload.cache_format
         )
         # Build the entry and strategy outside the lock, then insert the pair
         # atomically so a concurrent reap can never strand one without the
@@ -537,6 +545,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             last_seen=now,
             has_liveness_signal=False,
             worker_set_id=worker_set_id,
+            cache_format=payload.cache_format,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,

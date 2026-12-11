@@ -1110,10 +1110,29 @@ lookup) is sent literally; pinning a commit hash keeps the identity stable
 across restarts. Engines that do not pass ``--revision`` add no tag and keep
 their existing cache namespace.
 
-The KV layout registry is keyed by model name and world size, so engines at two
-revisions of one model ID share the registered layout. That is correct as long
-as the revisions keep the same cache layout, which is the case for weights-only
-revisions.
+The KV layout registry is keyed by model name, world size, and the precision
+format described below. Revision tags do not select a different layout, so
+revisions sharing a precision format must keep the same cache layout.
+
+KV precision isolation
+~~~~~~~~~~~~~~~~~~~~~~
+
+When engines with different KV cache precisions (for example BF16 and FP8)
+share an LMCache server or an L2 store such as Mooncake, the vLLM and SGLang
+connectors automatically tag every request with ``lmcache.tag.kv_dtype`` and
+register their worker layouts under the same ``cache_format`` token.
+
+The server keys its layout registry by ``(model_name, world_size, cache_format)``
+and uses the request's ``kv_dtype`` identity tag to select the matching layout
+for lookup, transfer, cleanup, CacheBlend, QStore/SDK transfers, KV event
+residency, and management prefetch. The model name and cache salt keep their
+existing meanings.
+
+Upgrade clients and servers together so registration and request tags match.
+Tagged requests never fall back to untagged layouts, whose precision is
+unknown. For cache-management operations on tagged objects, pass the engine's
+precision token as the ``kv_dtype`` entry in ``tags``, alongside any revision,
+tenant, or LoRA tags.
 
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

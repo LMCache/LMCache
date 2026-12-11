@@ -35,6 +35,7 @@ message RegisterKvCacheEngineDrivenContextRequest {
   int64 num_physical_slots = 9;
   repeated GroupLayout group_layouts = 10;
   optional string worker_set_id = 12;
+  string cache_format = 13;
 }
 
 message RegisterKvCacheEngineDrivenContextResponse {

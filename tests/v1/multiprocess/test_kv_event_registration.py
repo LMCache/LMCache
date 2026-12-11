@@ -45,6 +45,7 @@ def _payload(
     instance: int = 1,
     profile: KVEventProfile | None = PROFILE,
     chunk_size: int | None = None,
+    cache_format: str = "",
 ) -> tuple[Any, ...]:
     return (
         instance,
@@ -57,6 +58,7 @@ def _payload(
         profile,
         chunk_size,
         None,
+        cache_format,
     )
 
 
@@ -308,6 +310,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
         None,
         None,
         None,
+        "",
     )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
@@ -321,7 +324,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     qstore = get_method_codec_registry().by_full_name[
         "lmcache.mp.QStoreService.RegisterQCache"
     ]
-    qstore_payload = (*payload[:7], None)
+    qstore_payload = (*payload[:7], None, "")
     assert (
         qstore.request_encoder(qstore_payload, {}).SerializeToString()
         == old.SerializeToString()
@@ -333,4 +336,13 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert qstore.response_encoder(None).SerializeToString() == b""
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
-    assert codec.request_decoder(native) == _payload()
+    decoded = codec.request_decoder(native)
+    assert decoded == _payload()
+    assert decoded[-4] == PROFILE
+    assert decoded[-3] is None
+    assert decoded[-2] is None
+    assert decoded[-1] == ""
+    tagged = (*_payload()[:-1], "fp8")
+    assert codec.request_decoder(codec.request_encoder(tagged, {})) == tagged
+    tagged_q = (*qstore_payload[:-1], "fp8")
+    assert qstore.request_decoder(qstore.request_encoder(tagged_q, {})) == tagged_q

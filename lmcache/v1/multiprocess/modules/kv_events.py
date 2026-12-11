@@ -16,6 +16,7 @@ from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
 )
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_KEY
 from lmcache.v1.distributed.api import ObjectKey, get_kv_worker_ids
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
@@ -104,7 +105,9 @@ class CommittedKVResidency:
             Different L1 tags may supply different required objects.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        geometry = self._layouts.find_group_shard_geometry(key.model_name, world_size)
+        geometry = self._layouts.find_group_shard_geometry(
+            key.model_name, world_size, key.identity.tags.get(KV_DTYPE_TAG_KEY, "")
+        )
         if not world_size or geometry is None:
             return False
         groups, replication = geometry
