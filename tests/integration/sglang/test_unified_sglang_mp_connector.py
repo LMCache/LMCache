@@ -661,6 +661,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector.chunk_size = 256
         connector._mq_timeout = 5.0
         connector._mp_transfer_mode = "engine_driven"
+        connector._kv_dtype_tag = "bf16"
         transfer_ctx = Mock()
 
         with patch(
@@ -684,6 +685,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             engine_group_infos=[],
             engine_type=EngineType.SGLANG,
             lmcache_chunk_tokens=256,
+            cache_format="bf16",
         )
         self.assertIs(connector._transfer_ctx, transfer_ctx)
         self.assertTrue(connector._registered)

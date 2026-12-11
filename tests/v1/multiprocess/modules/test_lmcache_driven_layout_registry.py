@@ -450,3 +450,51 @@ def test_registry_keeps_shard_geometry_until_last_unregister() -> None:
     assert registry.find("m", 4) is None
     registry.register("m", 4, layout, 256, "blake3", shard_replication_desc=replicated)
     assert registry.find_shard_replication_desc("m", 4) == replicated
+
+
+def test_registry_isolates_cache_formats_and_untagged_namespace() -> None:
+    """Distinct cache formats coexist under one (model, world_size)."""
+    # First Party
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    untagged = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 16, 32])], dtypes=[torch.float16]
+    )
+    bf16 = MemoryLayoutDesc(shapes=[torch.Size([2, 16, 32])], dtypes=[torch.bfloat16])
+    fp8 = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 16, 32])], dtypes=[torch.float8_e4m3fn]
+    )
+
+    registry.register("m", 2, untagged, chunk_size=256, hash_algorithm="blake3")
+    registry.register(
+        "m",
+        2,
+        bf16,
+        chunk_size=256,
+        hash_algorithm="blake3",
+        cache_format="bf16",
+    )
+    registry.register(
+        "m",
+        2,
+        fp8,
+        chunk_size=512,
+        hash_algorithm="blake3",
+        cache_format="fp8_e4m3",
+    )
+
+    assert registry.find("m", 2) is untagged
+    assert registry.find("m", 2, "") is untagged
+    assert registry.find("m", 2, "bf16") is bf16
+    assert registry.find("m", 2, "fp8_e4m3") is fp8
+    assert registry.find("m", 2, "other") is None
+    assert registry.get_chunk_size("m", 2, "bf16") == 256
+    assert registry.get_chunk_size("m", 2, "fp8_e4m3") == 512
+    assert registry.get_token_hasher("m", 2, "fp8_e4m3").chunk_size == 512
+
+    registry.unregister("m", 2, "bf16")
+    assert registry.find("m", 2, "bf16") is None
+    assert registry.find("m", 2, "fp8_e4m3") is fp8
+    assert registry.find("m", 2) is untagged

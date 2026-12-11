@@ -976,6 +976,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 parallel_strategy=parallel_strategy,
                 extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
+                cache_format=self._kv_dtype_tag,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()

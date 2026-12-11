@@ -19,6 +19,7 @@ message RegisterKvCacheRequest {
   optional KVEventProfile event_profile = 8;
   optional int64 chunk_size = 9;
   optional string worker_set_id = 10;
+  string cache_format = 11;
 }
 
 message RegisterKvCacheResponse {

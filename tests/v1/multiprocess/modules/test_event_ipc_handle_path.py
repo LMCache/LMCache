@@ -77,6 +77,7 @@ def test_worker_exports_events_through_platform_backend(
     arguments = signature.bind(*call.args, **call.kwargs).arguments
     assert arguments["chunk_size"] == 256
     assert arguments["worker_set_id"] == "p1"
+    assert arguments["cache_format"] == ""
     unregister_future = context.unregister()
     stream = MagicMock(name="current_stream")
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: stream)

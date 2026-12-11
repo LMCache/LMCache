@@ -180,6 +180,7 @@ class TestPrefixLegNoGpuContext:
     def _key(self):
         return SimpleNamespace(
             request_id="req-ctx",
+            request_configs=None,
             model_name="m",
             world_size=2,
             token_bytes=pack_token_ids([1, 2, 3]),
@@ -374,6 +375,7 @@ class TestLookupOnlyRequestEnds:
     def _key(self, rid, n_chunks):
         return SimpleNamespace(
             request_id=rid,
+            request_configs=None,
             model_name="m",
             world_size=2,
             token_ids=list(range(n_chunks * _CHUNK)),
