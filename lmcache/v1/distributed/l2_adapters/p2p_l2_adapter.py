@@ -1252,21 +1252,25 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        """Return the transport bitmap on completion, even on a late poll.
+
+        An unfinished read stays pending up to its deadline. If it times out,
+        quarantine its destinations before reporting failure.
+        """
         task = self._load_tasks.get(task_id)
         if task is None:
             return None
         if task.failed:
             del self._load_tasks[task_id]
             return Bitmap(len(task.keys))
-        if time.monotonic() > task.deadline:
+        result = self._tc_client.query_status(task.read_task_id)
+        if not result.is_finished():
+            if time.monotonic() <= task.deadline:
+                return None
             self._quarantine_objects(task_id, task.objects, "timed out")
             del self._load_tasks[task_id]
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
-
-        result = self._tc_client.query_status(task.read_task_id)
-        if not result.is_finished():
-            return None
 
         undrained_mask = getattr(result, "undrained_mask", None)
         if isinstance(undrained_mask, (list, tuple)) and undrained_mask:
