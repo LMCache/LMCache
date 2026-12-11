@@ -30,7 +30,9 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdaptersConfig,
 )
-from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import FSNativeL2AdapterConfig
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+    FSNativeL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
@@ -662,7 +664,8 @@ class TestStorageManagerL2Prefetch:
         config = StorageManagerConfig(
             l1_manager_config=basic_l1_config,
             eviction_config=EvictionConfig(
-                eviction_policy="LRU", trigger_watermark=1.0,
+                eviction_policy="LRU",
+                trigger_watermark=1.0,
                 prefer_l2_backed=prefer_backed,
             ),
             l2_adapter_config=L2AdaptersConfig(
@@ -677,8 +680,11 @@ class TestStorageManagerL2Prefetch:
             first = sm.reserve_write([backed], basic_layout)
             sm.finish_write([backed], l1_owners_of(first))
             assert wait_for_condition(
-                lambda: any(p.is_file() for p in tmp_path.rglob("*"))
-                and sm.l1_managers()[0].is_key_evictable(backed), timeout=20.0
+                lambda: (
+                    any(p.is_file() for p in tmp_path.rglob("*"))
+                    and sm.l1_managers()[0].is_key_evictable(backed)
+                ),
+                timeout=20.0,
             )
             store = next(iter(sm._store_controllers.values()))
             listener = store._listener
@@ -703,9 +709,11 @@ class TestStorageManagerL2Prefetch:
             policy = controller._eviction_policy
             expected = backed if prefer_backed else queued
             assert wait_for_condition(
-                lambda: policy.get_eviction_actions(
-                    0.5, manager.is_key_evictable
-                )[0].keys == [expected], timeout=10.0
+                lambda: (
+                    policy.get_eviction_actions(0.5, manager.is_key_evictable)[0].keys
+                    == [expected]
+                ),
+                timeout=10.0,
             )
             action = policy.get_eviction_actions(0.5, manager.is_key_evictable)[0]
             controller.execute_eviction_action(action)
@@ -731,7 +739,8 @@ class TestStorageManagerL2Prefetch:
         config = StorageManagerConfig(
             l1_manager_config=basic_l1_config,
             eviction_config=EvictionConfig(
-                eviction_policy="LRU", trigger_watermark=1.0,
+                eviction_policy="LRU",
+                trigger_watermark=1.0,
                 prefer_l2_backed=prefer_backed,
             ),
             l2_adapter_config=L2AdaptersConfig(
@@ -749,8 +758,10 @@ class TestStorageManagerL2Prefetch:
             assert list(second) == [backed]
             sm.finish_write([backed], l1_owners_of(second))
             assert wait_for_condition(
-                lambda: any(p.is_file() for p in tmp_path.rglob("*"))
-                and sm.l1_managers()[0].is_key_evictable(backed),
+                lambda: (
+                    any(p.is_file() for p in tmp_path.rglob("*"))
+                    and sm.l1_managers()[0].is_key_evictable(backed)
+                ),
                 timeout=20.0,
             )
             # The selected eviction action is not exposed by StorageManager.
@@ -800,8 +811,10 @@ class TestStorageManagerL2Prefetch:
             assert len(reserved) == len(keys)
             sm.finish_write(list(reserved), l1_owners_of(reserved))
             assert wait_for_condition(
-                lambda: len([p for p in tmp_path.rglob("*") if p.is_file()]) >= 3
-                and all(sm.l1_managers()[0].is_key_evictable(k) for k in keys),
+                lambda: (
+                    len([p for p in tmp_path.rglob("*") if p.is_file()]) >= 3
+                    and all(sm.l1_managers()[0].is_key_evictable(k) for k in keys)
+                ),
                 timeout=20.0,
             )
             sm.clear()
