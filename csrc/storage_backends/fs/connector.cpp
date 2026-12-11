@@ -47,6 +47,18 @@ static size_t read_all(int fd, void* buf, size_t len) {
   return total;
 }
 
+// A file shorter than its read is taken as one a crash left behind, and
+// removing it lets the next store write it again.  Skipped if `path` now names
+// another file, such as one a concurrent store just renamed into place.
+static void remove_short_file(int fd, const std::filesystem::path& path) {
+  struct stat read_st{};
+  struct stat path_st{};
+  if (::fstat(fd, &read_st) == 0 && ::stat(path.c_str(), &path_st) == 0 &&
+      read_st.st_dev == path_st.st_dev && read_st.st_ino == path_st.st_ino) {
+    ::unlink(path.c_str());
+  }
+}
+
 static bool try_enable_odirect(int& flags, const void* buf, size_t len,
                                size_t disk_block_size) {
 #ifdef O_DIRECT
@@ -177,6 +189,7 @@ void FSConnector::do_single_get(WorkerFSConn& conn, const std::string& key,
       n = read_all(fd, buf, len);
     }
     if (n != len) {
+      remove_short_file(fd, file_path);
       throw std::runtime_error("incomplete read for " + file_path.string() +
                                ": expected " + std::to_string(len) + ", got " +
                                std::to_string(n));
