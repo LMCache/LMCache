@@ -46,10 +46,17 @@ def attempt_permute_to_contiguous_view(
     """Return a contiguous view of *kv_caches*, metadata-only (no copy).
 
     For a tensor leaf: reorders the dims by stride magnitude so shape
-    lines up with a contiguous layout. For a list: recurses into each
-    element. Tensor leaves alias the input's storage; list nodes are
-    freshly allocated but hold the same tensor objects (or their
-    permuted views).
+    lines up with a contiguous layout. A leaf that is already contiguous
+    and free of size-0 and size-1 dims is returned unchanged, not
+    re-viewed. For a list: recurses into each element. Tensor leaves alias
+    the input's storage; list nodes are freshly allocated but hold the
+    same tensor objects (or their permuted views).
+
+    Note:
+        Only a leaf with at least one dim can be returned unchanged: a
+        0-dim tensor still goes through the permute path. A qualifying
+        leaf is the input object itself, so callers must not assume a
+        fresh view.
 
     Recovers the vLLM HND case: tensors allocated physically as
     ``[2, NB, NH, BS, HS]`` but exposed logically as
@@ -77,6 +84,12 @@ def attempt_permute_to_contiguous_view(
     preserved.
     """
     if isinstance(kv_caches, torch.Tensor):
+        if kv_caches.is_contiguous() and kv_caches.ndim > 0:
+            shape = kv_caches.shape
+            # Contiguous and free of size-0/1 ties: the sort is the identity.
+            # Empty tensors report is_contiguous() == True regardless of stride.
+            if 1 not in shape and 0 not in shape:
+                return kv_caches
         strides = kv_caches.stride()
         shape = kv_caches.shape
         # A size-1 dim can tie on stride with its neighbour (e.g. one head
