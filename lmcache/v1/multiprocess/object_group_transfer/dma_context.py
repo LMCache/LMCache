@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Callable
+import functools
+import threading
 
 # First Party
 from lmcache.v1.multiprocess.object_group_transfer.api import (
@@ -107,8 +109,8 @@ class DMAContext(ABC):
         """Report when every step's kernels are queued; once per retrieve.
 
         Args:
-            on_done: Called once, on the thread that called flush, possibly
-                after it returns: True if all were queued.
+            on_done: Called once, possibly after flush returns and from
+                another thread: True if all were queued.
         """
         on_done(True)
 
@@ -152,22 +154,30 @@ class RetrieveDMAContexts:
         Args:
             transfers_ran: Whether every transfer ran; if not, nothing is
                 flushed.
-            on_done: Called once, on the calling thread: True if every step
-                was queued.
+            on_done: Called once, on the thread of the last report: True if
+                every step was queued.
         """
         contexts = list(self._contexts.values())
         if not transfers_ran or not contexts:
             on_done(transfers_ran)
             return
+        unreported = set(range(len(contexts)))
         results: list[bool] = []
+        lock = threading.Lock()
 
-        def context_done(result: bool) -> None:
-            results.append(result)
-            if len(results) == len(contexts):
+        def context_done(index: int, result: bool) -> None:
+            # A context that reports twice must not stand in for another.
+            with lock:
+                if index not in unreported:
+                    return
+                unreported.discard(index)
+                results.append(result)
+                last = not unreported
+            if last:
                 on_done(all(results))
 
-        for context in contexts:
-            context.flush(context_done)
+        for index, context in enumerate(contexts):
+            context.flush(functools.partial(context_done, index))
 
 
 _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(
