@@ -6,13 +6,18 @@ evidence says GitHub lost the runner, never when a test or an install step
 failed. That decision lives here, away from the workflow, so it can be tested
 with recorded API payloads instead of trusting a shell `if` in YAML.
 
-The input is a snapshot assembled by the workflow from three read-only GitHub
-API calls:
+The input is a snapshot of the attempt that triggered the workflow, assembled
+from read-only GitHub API calls:
 
-- ``run``: one entry from ``GET /repos/{owner}/{repo}/actions/runs/{id}``
-- ``jobs``: entries from ``GET /repos/{owner}/{repo}/actions/runs/{id}/jobs``
+- ``run``: ``GET /repos/{owner}/{repo}/actions/runs/{id}/attempts/{attempt}``
+- ``jobs``: entries from
+  ``GET /repos/{owner}/{repo}/actions/runs/{id}/attempts/{attempt}/jobs``
 - ``annotations``: ``{job_id: [...]}`` from
   ``GET /repos/{owner}/{repo}/check-runs/{job_id}/annotations``
+- ``current_attempt``: ``run_attempt`` of
+  ``GET /repos/{owner}/{repo}/actions/runs/{id}``, which follows the latest
+  attempt. When it is newer than the triggering attempt, someone already
+  reran the run and recovery is superseded.
 
 The output is a :class:`Decision` per failed job plus the ids that may be
 rerun. Unknown evidence is never a rerun.
@@ -92,6 +97,7 @@ IGNORED_STEP_MARKERS: tuple[str, ...] = (
 REASON_RERUN = "lost_runner"
 REASON_NOT_PULL_REQUEST = "not_a_pull_request"
 REASON_ALREADY_RETRIED = "already_retried"
+REASON_SUPERSEDED = "superseded_by_newer_attempt"
 REASON_JOB_NOT_FAILED = "job_not_failed"
 REASON_WORK_STARTED = "work_started"
 REASON_FAILED_STEP_NOT_PREPARATORY = "failed_step_not_preparatory"
@@ -115,13 +121,23 @@ class Decision:
     """The classification of one workflow run."""
 
     rerun_job_ids: tuple[int, ...]
+    attempt: int
+    current_attempt: int
     jobs: tuple[JobDecision, ...] = field(default_factory=tuple)
     notes: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def superseded(self) -> bool:
+        """True when a newer attempt started before recovery ran."""
+        return self.current_attempt > self.attempt
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable form for the workflow."""
         return {
             "rerun_job_ids": list(self.rerun_job_ids),
+            "attempt": self.attempt,
+            "current_attempt": self.current_attempt,
+            "superseded": self.superseded,
             "notes": list(self.notes),
             "jobs": [
                 {
@@ -210,6 +226,7 @@ def classify_job(
     *,
     attempt: int,
     is_pull_request: bool,
+    superseded: bool = False,
     signals: Sequence[str] = DEFAULT_SIGNALS,
 ) -> JobDecision:
     """Decide whether one failed job may be rerun automatically."""
@@ -221,6 +238,8 @@ def classify_job(
         return JobDecision(job_id, job_name, False, REASON_JOB_NOT_FAILED, texts)
     if not is_pull_request:
         return JobDecision(job_id, job_name, False, REASON_NOT_PULL_REQUEST, texts)
+    if superseded:
+        return JobDecision(job_id, job_name, False, REASON_SUPERSEDED, texts)
     if attempt > 1:
         return JobDecision(job_id, job_name, False, REASON_ALREADY_RETRIED, texts)
 
@@ -259,14 +278,18 @@ def classify(
     jobs: Sequence[Mapping[str, Any]],
     annotations: Mapping[int, Sequence[Mapping[str, Any]]],
     *,
+    current_attempt: int,
     signals: Sequence[str] = DEFAULT_SIGNALS,
 ) -> Decision:
-    """Classify a whole workflow run.
+    """Classify one attempt of a workflow run.
 
     Args:
-        run: The workflow-run payload.
-        jobs: Jobs of that run.
+        run: The payload of the attempt that triggered recovery.
+        jobs: Jobs of that attempt.
         annotations: Check-run annotations keyed by job id.
+        current_attempt: The run's latest attempt number. A value above the
+            triggering attempt means someone already reran the run, so no
+            job is rerun again.
         signals: Infrastructure signals that may justify a rerun.
 
     Returns:
@@ -275,10 +298,16 @@ def classify(
     attempt = int(run.get("run_attempt") or 1)
     event = str(run.get("event") or "")
     is_pull_request = event == "pull_request"
+    superseded = current_attempt > attempt
 
     notes: list[str] = []
     if not is_pull_request:
         notes.append(f"event is {event!r}, not 'pull_request'")
+    if superseded:
+        notes.append(
+            f"attempt {current_attempt} started before recovery ran; the jobs "
+            f"above are from attempt {attempt}, and no rerun is requested"
+        )
     if attempt > 1:
         notes.append(f"run_attempt is {attempt}, automatic rerun happens once")
 
@@ -290,6 +319,7 @@ def classify(
             annotations.get(job_id, ()),
             attempt=attempt,
             is_pull_request=is_pull_request,
+            superseded=superseded,
             signals=signals,
         )
         decisions.append(decision)
@@ -297,7 +327,13 @@ def classify(
     rerun_ids = tuple(d.job_id for d in decisions if d.rerun)
     if len(rerun_ids) > 1:
         notes.append(f"{len(rerun_ids)} jobs classified as rerunnable")
-    return Decision(rerun_job_ids=rerun_ids, jobs=tuple(decisions), notes=tuple(notes))
+    return Decision(
+        rerun_job_ids=rerun_ids,
+        attempt=attempt,
+        current_attempt=current_attempt,
+        jobs=tuple(decisions),
+        notes=tuple(notes),
+    )
 
 
 def render_summary(decision: Decision) -> str:
@@ -310,6 +346,10 @@ def render_summary(decision: Decision) -> str:
         )
     else:
         lines.append("No rerun requested.")
+    lines.append("")
+    lines.append(f"- Triggering attempt: {decision.attempt}")
+    lines.append(f"- Current attempt: {decision.current_attempt}")
+    lines.append(f"- Superseded: {'yes' if decision.superseded else 'no'}")
     lines.append("")
     lines.append("| Job | Decision | Reason | Evidence |")
     lines.append("| --- | --- | --- | --- |")
@@ -355,6 +395,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="JSON object mapping job id to its check-run annotations",
     )
+    parser.add_argument(
+        "--current-attempt",
+        required=True,
+        type=int,
+        help="latest run_attempt of the run, to detect a newer manual rerun",
+    )
     parser.add_argument("--decision-out", type=Path, default=None)
     parser.add_argument("--summary-out", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -366,7 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         int(job_id): value for job_id, value in dict(raw_annotations).items()
     }
 
-    decision = classify(run, jobs, annotations)
+    decision = classify(run, jobs, annotations, current_attempt=args.current_attempt)
 
     if args.decision_out is not None:
         args.decision_out.write_text(
