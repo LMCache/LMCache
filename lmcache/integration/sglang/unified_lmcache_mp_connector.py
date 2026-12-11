@@ -14,6 +14,7 @@ from __future__ import annotations
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -31,6 +32,10 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.engine_dtype import (
+    KV_DTYPE_TAG_NAME,
+    kv_dtype_tag_code,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -62,6 +67,29 @@ class _ImmediateFuture:
 
     def retain_reference(self, value: object) -> None:
         del value
+
+
+#: Identity tags are capped at 256 characters; a longer list is digested.
+_MAX_DTYPE_TAG_LEN = 256
+_DTYPE_TAG_DIGEST_PREFIX = "sha256:"
+
+
+def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
+    """Return the per-group dtype signature for the identity tag.
+
+    Groups are separated by ``;`` and tensors by ``,`` in registration order.
+    A signature over ``_MAX_DTYPE_TAG_LEN`` becomes its SHA-256 digest.
+    """
+    group_codes: list[list[str]] = [
+        [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
+        for group in groups
+    ]
+    readable = ";".join(",".join(codes) for codes in group_codes)
+    if len(readable) <= _MAX_DTYPE_TAG_LEN:
+        return readable
+    payload = json.dumps(group_codes, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{_DTYPE_TAG_DIGEST_PREFIX}{digest}"
 
 
 class UnifiedLMCacheMPConnector:
@@ -282,6 +310,8 @@ class UnifiedLMCacheMPConnector:
         self.device = kv_tensors[0].device
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._kv_caches = {f"kv_{i}": tensor for i, tensor in enumerate(kv_tensors)}
+        # One entry per registered group: groups can disagree on dtype.
+        self._kv_dtype_tag = _groups_kv_dtype_tag(wire_groups)
         self._kv_groups = tuple(wire_groups)
         (
             self._engine_group_info_specs,
@@ -572,19 +602,6 @@ class UnifiedLMCacheMPConnector:
         ]
         self._is_kv_writer = is_kv_writer(engine_group_infos, self.kv_worker_id)
         try:
-            capacity = self._sglang_kv_adapter.engine_kv_capacity_bytes()
-        except (
-            ImportError,
-            AttributeError,
-            TypeError,
-            ValueError,
-            RuntimeError,
-            IndexError,
-        ):
-            # Optional owner introspection must tolerate other SGLang versions.
-            logger.debug("SGLang KV backing capacity unavailable", exc_info=True)
-            capacity = None
-        try:
             transfer_ctx.register(
                 self._kv_caches,
                 self.model_name,
@@ -594,7 +611,6 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
-                engine_kv_capacity_bytes=capacity,
             )
         except Exception:
             try:
@@ -703,6 +719,12 @@ class UnifiedLMCacheMPConnector:
             request_configs = {
                 **(request_configs or {}),
                 "lmcache.tag.revision": self._model_revision,
+            }
+        dtype_tag = getattr(self, "_kv_dtype_tag", "")
+        if dtype_tag:
+            request_configs = {
+                **(request_configs or {}),
+                KV_DTYPE_TAG_NAME: dtype_tag,
             }
         return IPCCacheServerKey.from_token_ids(
             model_name=self.model_name,

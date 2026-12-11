@@ -204,6 +204,36 @@ engine_launch lmcache "$ENGINE_PORT" "$GPU_FOR_ENGINE" "$ENGINE_LOG_FILE" \
 echo "$ENGINE_PID" >> "$PID_FILE"
 wait_for_server "$ENGINE_PORT" "${MAX_WAIT_SECONDS:-900}" "$ENGINE_LOG_FILE"
 
+echo "--- Check shared DRAM reporting after SGLang registration"
+status_url="http://127.0.0.1:${LMCACHE_HTTP_PORT}"
+"${SERVER_VENV}/bin/lmcache" describe kvcache --url "$status_url" --format json > "$OUT_DIR/describe.json"
+env "${DEVICE_AFFINITY_VAR}=${GPU_FOR_ENGINE}" "${SERVER_VENV}/bin/python" -I - \
+    "$status_url" "$OUT_DIR/describe.json" <<'PYTHON'
+import json
+import sys
+from urllib.request import urlopen
+
+import torch
+
+with urlopen(f"{sys.argv[1]}/status", timeout=10) as response:
+    status = json.load(response)
+with open(sys.argv[2]) as output:
+    metrics = json.load(output)["metrics"]
+
+# This workload gives both the daemon and the SGLang worker one visible CUDA device.
+assert len(status["registered_gpu_ids"]) == 1, "expected one registered SGLang worker"
+integrated = getattr(torch.cuda.get_device_properties(0), "is_integrated", None)
+shared = bool(integrated) if integrated in (0, 1) else None
+assert status["device_shares_host_dram"] == {"cuda:0": shared}, status["device_shares_host_dram"]
+if shared:
+    budget = metrics["shared_dram_budget"]
+    assert budget["device"] == "cuda:0", budget
+    configured = status["storage_manager"]["l1_capacity_bytes_by_backend"]["dram"]
+    assert budget["l1_configured_gb"] == round(configured / 1024**3, 2), budget
+else:
+    assert "shared_dram_budget" not in metrics, metrics.get("shared_dram_budget")
+PYTHON
+
 DEVICE_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader \
     -i "$GPU_FOR_ENGINE" 2>/dev/null | head -n 1 || true)"
 SGLANG_VERSION="$(python3 -c 'from importlib.metadata import version; print(version("sglang"))')"

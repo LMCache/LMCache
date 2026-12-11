@@ -4,10 +4,12 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, TypeVar, get_type_hints
+from typing import Any, Callable, TypeVar, get_origin, get_type_hints
 import inspect
 
 # First Party
+from lmcache.v1.multiprocess.deferred import unwrap_deferred_type
+from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.rpc import RpcOperation, get_rpc_spec
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -76,12 +78,41 @@ def _normalize_none_type(value: Any) -> Any:
     return type(None) if value is None else value
 
 
+def get_handler_response_type(handler: Callable[..., Any]) -> Any:
+    """Return the type a handler puts on the wire: its return annotation,
+    with Deferred[T] read as T.
+
+    Raises:
+        TypeError: If a handler without client affinity, or a streaming
+            handler, returns a Deferred.
+    """
+    return_annotation = get_type_hints(handler).get(
+        "return", inspect.signature(handler).return_annotation
+    )
+    response_type = unwrap_deferred_type(return_annotation)
+    if response_type is not return_annotation:
+        options = get_request_handler_options(handler)
+        if options is None or not options.requires_client_affinity:
+            raise TypeError(
+                f"Handler {handler.__qualname__} returns a Deferred, which "
+                "requires client affinity"
+            )
+        if get_origin(response_type) is MessagingStream:
+            raise TypeError(
+                f"Handler {handler.__qualname__} returns a Deferred stream, "
+                "which is not supported"
+            )
+    return response_type
+
+
 def validate_handler(
     operation: RpcOperation,
     handler: Callable[..., Any],
     rpc_client: type | None = None,
 ) -> None:
-    """Check handler against operation's RPC types; raise TypeError on mismatch."""
+    """Check handler against operation's RPC types; raise TypeError on mismatch
+    or if a handler without client affinity, or a streaming handler, returns
+    a Deferred."""
     spec = get_rpc_spec(operation, rpc_client)
     handler_signature = inspect.signature(handler)
     hints = get_type_hints(handler)
@@ -91,7 +122,7 @@ def validate_handler(
     payload_types = tuple(
         hints.get(parameter.name, parameter.annotation) for parameter in parameters
     )
-    response_type = hints.get("return", handler_signature.return_annotation)
+    response_type = get_handler_response_type(handler)
     if payload_types != spec.payload_types:
         raise TypeError(
             f"Handler {handler.__qualname__} payload annotations "

@@ -7,6 +7,7 @@ Usage::
 """
 
 # Standard
+from collections.abc import Mapping
 from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Iterable
 import argparse
@@ -24,9 +25,11 @@ from lmcache.cli.commands.base import BaseCommand
 from lmcache.cli.http import (
     DEFAULT_URLS,
     CLIHTTPError,
+    add_api_key_file_arg,
 )
 from lmcache.cli.http import fetch_json as _fetch_json
 from lmcache.cli.http import (
+    lmcache_auth_headers,
     normalize_url,
 )
 
@@ -86,14 +89,21 @@ HIT_COUNTER_NAMES: tuple[str, ...] = (
 )
 
 
-def fetch_json(url: str, timeout: int = 10) -> dict:
+def fetch_json(
+    url: str, timeout: int = 10, headers: Mapping[str, str] | None = None
+) -> dict:
     """GET *url* and return the parsed JSON body.
+
+    Args:
+        url: The URL to fetch.
+        timeout: Request timeout in seconds.
+        headers: Extra request headers, such as an API key.
 
     Raises:
         DescribeError: On network/HTTP errors.
     """
     try:
-        return _fetch_json(url, timeout=timeout)
+        return _fetch_json(url, timeout=timeout, headers=headers)
     except CLIHTTPError as exc:
         raise DescribeError(str(exc)) from exc
 
@@ -123,7 +133,10 @@ def fetch_health(url: str, timeout: int = 10) -> bool:
 
 
 def fetch_metric_totals(
-    url: str, names: Iterable[str], timeout: int = METRICS_TIMEOUT
+    url: str,
+    names: Iterable[str],
+    timeout: int = METRICS_TIMEOUT,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, float]:
     """Sum Prometheus metric families from a ``/metrics`` page.
 
@@ -138,6 +151,7 @@ def fetch_metric_totals(
         names: Metric family names to read.
         timeout: Socket timeout in seconds. It bounds inactivity (connecting
             and each read), not the total time of the fetch.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         A mapping from each requested family found on the page to its sum.
@@ -148,7 +162,7 @@ def fetch_metric_totals(
     wanted = set(names)
     try:
         with urllib.request.urlopen(
-            urllib.request.Request(url), timeout=timeout
+            urllib.request.Request(url, headers=dict(headers or {})), timeout=timeout
         ) as resp:
             text = resp.read().decode()
     except (urllib.error.URLError, OSError, IncompleteRead, UnicodeDecodeError):
@@ -173,6 +187,11 @@ def fetch_metric_totals(
         return {}
     # The exposition format allows NaN and +/-Inf, which no count can hold.
     return {name: total for name, total in totals.items() if math.isfinite(total)}
+
+
+def _size_gb(n_bytes: object) -> float | None:
+    """Convert an available byte counter to GB for the report."""
+    return round(n_bytes / 1024**3, 2) if isinstance(n_bytes, int) else None
 
 
 def fmt_bytes(n: int) -> str:
@@ -267,7 +286,6 @@ class KVCacheDescriber:
         """Run all section builders and emit."""
         self.add_overview()
         self.add_l1_storage()
-        self.add_shared_dram_budget()
         self.add_cache_hits()
         self.add_models()
         self.add_l2_adapters()
@@ -283,7 +301,7 @@ class KVCacheDescriber:
         self.metrics.add("chunk_size", "Chunk size", self.data.get("chunk_size"))
 
     def add_l1_storage(self) -> None:
-        """L1 totals across all L1s, plus one section per L1 when there are several.
+        """L1 totals across all L1s, per-L1 sections, and optional shared DRAM.
 
         Reads the per-tag ``l1_managers`` and ``l1_eviction_controllers`` maps,
         which ``/status`` sends for any number of L1s. The single-L1 keys
@@ -320,65 +338,7 @@ class KVCacheDescriber:
             for tag, manager in managers.items():
                 self._add_l1_section(tag, manager, evictions[tag])
 
-    def add_shared_dram_budget(self) -> None:
-        """Report the daemon's node estimate and local DRAM L1 budget in bytes."""
-        contexts = self.data.get("cache_context_meta", {})
-        if not contexts or self.data.get("registered_non_cuda_instance_ids"):
-            return
-        if any(ctx.get("shares_host_dram") is not True for ctx in contexts.values()):
-            return
-        devices = {ctx.get("device") for ctx in contexts.values()}
-        if len(devices) != 1:
-            return
-        device = devices.pop()
-        if not isinstance(device, str) or not re.fullmatch(r"cuda:[0-9]+", device):
-            return
-
-        managers = safe_get(self.data, "storage_manager", "l1_managers") or {}
-        dram = [
-            m
-            for m in managers.values()
-            if m.get("backend") == "dram" and m.get("residency") == "local"
-        ]
-        if not dram:
-            return
-
-        sec = self.metrics.add_section("shared_dram_budget", "Shared DRAM budget")
-        sec.add("device", "Daemon device", device)
-        sample = self.data.get("daemon_mem_available", {})
-        sec.add(
-            "mem_available_bytes",
-            "Node MemAvailable estimate (bytes)",
-            sample.get("bytes"),
-        )
-        sec.add("source", "Daemon sample source", sample.get("source"))
-        sec.add("sampled_at", "Sampled at", sample.get("sampled_at"))
-        # Worker-local byte counts cannot identify shared pools across registrations.
-        pool_bytes = (
-            next(iter(contexts.values())).get("engine_kv_capacity_bytes")
-            if len(contexts) == 1
-            else None
-        )
-        sec.add(
-            "engine_kv_capacity_bytes", "Engine KV pool capacity (bytes)", pool_bytes
-        )
-        for key, label, field in (
-            (
-                "l1_configured_bytes",
-                "L1 configured limit (bytes)",
-                "memory_configured_bytes",
-            ),
-            (
-                "l1_allocator_bytes",
-                "L1 current allocator capacity (bytes)",
-                "memory_total_bytes",
-            ),
-            ("l1_used_bytes", "L1 current usage (bytes)", "memory_used_bytes"),
-        ):
-            total = (
-                sum(m[field] for m in dram) if all(field in m for m in dram) else None
-            )
-            sec.add(key, label, total)
+        self._add_shared_dram_budget(managers)
 
     def add_cache_hits(self) -> None:
         """Lookup hit counts and rates since the server started.
@@ -560,6 +520,56 @@ class KVCacheDescriber:
         sec.add("cached_objects", "Cached objects", manager["total_object_count"])
         sec.add("eviction_policy", "Eviction policy", eviction["eviction_policy"])
 
+    def _add_shared_dram_budget(self, managers: dict[str, dict]) -> None:
+        """Add node memory and local L1 sizes for a confirmed shared device.
+
+        Args:
+            managers: Per-tag L1 status dicts from ``storage_manager.l1_managers``.
+        """
+        devices = self.data.get("device_shares_host_dram")
+        if self.data.get("registered_non_cuda_instance_ids"):
+            return
+        if not isinstance(devices, dict) or len(devices) != 1:
+            return
+        device, shared = next(iter(devices.items()))
+        if shared is not True or not re.fullmatch(r"cuda:[0-9]+", device):
+            return
+
+        dram = [
+            m
+            for m in managers.values()
+            if m.get("backend") == "dram" and m.get("residency") == "local"
+        ]
+        if not dram:
+            return
+
+        sec = self.metrics.add_section("shared_dram_budget", "Shared DRAM")
+        sec.add("device", "Device sharing host DRAM", device)
+
+        sample = self.data.get("daemon_mem_available", {})
+        available_gb = _size_gb(safe_get(sample, "bytes"))
+        sec.add("mem_available_gb", "Node MemAvailable estimate (GB)", available_gb)
+        sec.add("source", "Daemon sample source", safe_get(sample, "source"))
+
+        rows = [("l1_configured", "configured size", "memory_configured_bytes")]
+        reported_limit = None
+        if len(dram) == len(managers):
+            storage = self.data.get("storage_manager", {})
+            reported_limit = safe_get(storage, "l1_capacity_bytes_by_backend", "dram")
+        else:
+            rows += [
+                ("l1_allocator", "allocator capacity", "memory_total_bytes"),
+                ("l1_used", "usage", "memory_used_bytes"),
+            ]
+        for key, label, field in rows:
+            size = reported_limit if field == "memory_configured_bytes" else None
+            if size is None:
+                try:
+                    size = sum(m[field] for m in dram)
+                except (KeyError, TypeError):
+                    size = None  # An incomplete subtotal is unknown.
+            sec.add(f"{key}_gb", f"Local DRAM L1 {label} (GB)", _size_gb(size))
+
     def _hit_tokens(self, name: str) -> int | None:
         """Return the summed counter *name* as a token count, or ``None``."""
         value = self.hit_totals.get(name)
@@ -694,10 +704,16 @@ class DescribeCommand(BaseCommand):
                 "http://localhost:8000 for engine)."
             ),
         )
+        add_api_key_file_arg(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
         if getattr(args, "url", None) is None:
             args.url = DEFAULT_URLS[args.target]
+        if args.target == "engine" and getattr(args, "api_key_file", None):
+            # The key authenticates to LMCache; sending it to the engine
+            # would hand an LMCache credential to another service.
+            print("--api-key-file applies only to describe kvcache", file=sys.stderr)
+            sys.exit(2)
         if args.target == "kvcache":
             self._describe_kvcache(args)
         elif args.target == "engine":
@@ -705,13 +721,16 @@ class DescribeCommand(BaseCommand):
 
     def _describe_kvcache(self, args: argparse.Namespace) -> None:
         base_url = normalize_url(args.url)
+        headers = lmcache_auth_headers(args)
         try:
-            data = fetch_json(f"{base_url}/status")
+            data = fetch_json(f"{base_url}/status", headers=headers)
         except DescribeError as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(1)
 
-        hit_totals = fetch_metric_totals(f"{base_url}/metrics", HIT_COUNTER_NAMES)
+        hit_totals = fetch_metric_totals(
+            f"{base_url}/metrics", HIT_COUNTER_NAMES, headers=headers
+        )
         metrics = self.create_metrics("LMCache KV Cache Service", args, width=50)
         KVCacheDescriber(metrics, data, base_url, hit_totals).describe()
 

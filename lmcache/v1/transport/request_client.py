@@ -32,7 +32,18 @@ from lmcache.v1.transport.server_module import (
 
 
 class RequestClient(Protocol):
-    """Typed, transport-neutral contract for multiprocess RPC clients."""
+    """Typed, transport-neutral contract for multiprocess RPC clients.
+
+    For ``store``, ``retrieve``, and the engine-driven prepare and commit
+    calls, the caller must set ``key.model_name`` and ``key.world_size`` to
+    match the KV cache registration selected by ``instance_id``. The server
+    relies on this match to reuse the registered token hasher for transfer.
+
+    For ``store_q``, the same fields must match the Q ring registration.
+    For ``sdk_store`` and ``sdk_retrieve``, the key identifies the target
+    cache registration and ``instance_id`` identifies the Q ring used for
+    the transfer.
+    """
 
     @rpc_method
     def register_kv_cache(
@@ -47,14 +58,12 @@ class RequestClient(Protocol):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
-        engine_kv_capacity_bytes: int | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
         ``event_profile`` is required; pass None to retain current event output.
         ``chunk_size`` is the effective logical chunk size; ``None`` uses the
-        server default. A worker can report verified engine KV backing capacity
-        in bytes for this registration, omitting it when unknown.
+        server default.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
         A rejection raises MPRequestError with code INVALID_ARGUMENT and the

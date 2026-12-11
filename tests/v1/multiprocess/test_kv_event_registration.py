@@ -3,14 +3,12 @@
 
 # Standard
 from collections.abc import Iterator
-from datetime import datetime
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock, mock_open
+from unittest.mock import MagicMock
 
 # Third Party
 import msgspec
 import pytest
-import torch
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -28,7 +26,7 @@ from lmcache.v1.transport.grpc.method_registry import (
     get_method_codec_registry,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
-import lmcache.v1.transport.grpc._proto_gen.lmcache_driven_service_pb2 as transfer_pb2
+import lmcache.v1.transport.grpc._proto_gen.cache_server.client.lmcache_driven_service_pb2 as transfer_pb2  # noqa: E501
 
 PROFILE = KVEventProfile("engine:sha256:bytes:v1", 16)
 GROUP = EngineGroupInfo(0, (0,), tokens_per_block=16)
@@ -74,7 +72,7 @@ def registration(
     created: list[MagicMock] = []
 
     def create_context(*args: Any, **kwargs: Any) -> MagicMock:
-        cache = MagicMock(num_layers=1, device=torch.device("cuda:2"))
+        cache = MagicMock(num_layers=1)
         cache.kv_layer_groups_manager.num_object_groups = 1
         cache.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc([-1])
         created.append(cache)
@@ -92,63 +90,6 @@ def registration(
         yield module, created
     finally:
         module.close()
-
-
-@pytest.mark.parametrize("same_device", [True, False])
-def test_registered_device_memory_status(
-    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
-    monkeypatch: pytest.MonkeyPatch,
-    same_device: bool,
-) -> None:
-    module, _ = registration
-    spec = MagicMock()
-    spec.shares_host_dram.return_value = True
-    monkeypatch.setattr(transfer, "get_device_spec", lambda _: spec)
-    payload = list(_payload())
-    payload[1] = [
-        MagicMock(device_uuid="gpu-A"),
-        MagicMock(device_uuid="gpu-A" if same_device else "gpu-B"),
-    ]
-    module.register_kv_cache(*payload)
-    module.register_kv_cache(*payload)
-    meminfo = mock_open(read_data="Cached: 999 kB\nMemAvailable: 3 kB\n")
-    monkeypatch.setattr("builtins.open", meminfo)
-    status = module.report_status()
-    meta = status["cache_context_meta"]["1"]
-    assert meta["device"] == "cuda:2"
-    if same_device:
-        assert meta["shares_host_dram"] is True
-        spec.shares_host_dram.assert_called_once_with(torch.device("cuda:2"))
-        sample = status["daemon_mem_available"]
-        assert sample["bytes"] == 3072
-        assert sample["source"] == "/proc/meminfo MemAvailable"
-        assert datetime.fromisoformat(sample["sampled_at"]).tzinfo is not None
-        monkeypatch.setattr("builtins.open", mock_open(read_data="Cached: 9 kB\n"))
-        assert "daemon_mem_available" not in module.report_status()
-    else:
-        assert meta["shares_host_dram"] is None
-        assert "daemon_mem_available" not in status
-
-    module.unregister_kv_cache(1)
-    assert module.report_status()["cache_context_meta"] == {}
-
-
-def test_worker_capacity_follows_imported_registration(
-    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
-) -> None:
-    module, _ = registration
-    module.register_kv_cache(*(_payload() + (128,)))
-    module.register_kv_cache(*_payload())  # liveness refresh; no new import
-    assert (
-        module.report_status()["cache_context_meta"]["1"]["engine_kv_capacity_bytes"]
-        == 128
-    )
-    module.unregister_kv_cache(1)
-    module.register_kv_cache(*_payload())
-    assert (
-        module.report_status()["cache_context_meta"]["1"]["engine_kv_capacity_bytes"]
-        is None
-    )
 
 
 @pytest.mark.parametrize("profile_id,block_size", [("", 16), ("v1", 0), ("v1", -1)])
@@ -322,16 +263,7 @@ def test_registration_errors_reach_client_and_leave_server_usable(
     server.start()
     client = RequestClientFactory.create(url)
     try:
-        assert (
-            client.register_kv_cache(*(_payload() + (128,))).result(timeout=5)
-            == PROFILE
-        )
-        assert (
-            module.report_status()["cache_context_meta"]["1"][
-                "engine_kv_capacity_bytes"
-            ]
-            == 128
-        )
+        assert client.register_kv_cache(*_payload()).result(timeout=5) == PROFILE
         with pytest.raises(MPRequestError) as error:
             client.register_kv_cache(*_payload(2, KVEventProfile("other", 16))).result(
                 timeout=5
@@ -379,11 +311,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
-    assert codec.request_decoder(request) == (*payload, None)
-    for size in (0, 2**35):
-        reported = codec.request_encoder((*payload, size), {})
-        assert reported.HasField("engine_kv_capacity_bytes")
-        assert codec.request_decoder(reported) == (*payload, size)
+    assert codec.request_decoder(request) == payload
     assert codec.response_encoder(None).SerializeToString() == b""
     assert (
         codec.response_decoder(transfer_pb2.RegisterKvCacheResponse.FromString(b""))
@@ -405,4 +333,4 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert qstore.response_encoder(None).SerializeToString() == b""
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
-    assert codec.request_decoder(native) == (*_payload(), None)
+    assert codec.request_decoder(native) == _payload()

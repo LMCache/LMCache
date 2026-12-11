@@ -9,7 +9,6 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import PlaceholderRange
-    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 # Third Party
@@ -29,79 +28,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 ENGINE_NAME = "vllm-instance"
-
-
-def measured_kv_capacity_bytes(
-    config: "KVCacheConfig | None", caches: Mapping[str, torch.Tensor]
-) -> int | None:
-    """Measure this worker's KV backing when its final allocation plan agrees.
-
-    Args:
-        config: vLLM worker allocation descriptors, or None on older engines.
-        caches: Registered layer tensors after final sizing.
-
-    Returns:
-        Unique CUDA storage bytes, or None for incomplete, mixed-device, or
-        unrecognized layouts. Views sharing a storage count once. Storage
-        lengths are checked against vLLM's dedicated allocation sizes.
-    """
-    descriptors = getattr(config, "kv_cache_tensors", None)
-    if not descriptors or not caches:
-        return None
-
-    covered: set[str] = set()
-    intervals: set[tuple[int, int]] = set()
-    device = None
-    modern = hasattr(descriptors[0], "layers")
-    for descriptor in descriptors:
-        names = getattr(descriptor, "layers" if modern else "shared_by", ())
-        expected_size = getattr(descriptor, "size", None)
-        if (
-            not isinstance(names, (list, tuple))
-            or not names
-            or not isinstance(expected_size, int)
-            or getattr(descriptor, "host_resident", False)
-        ):
-            return None
-        backing = None
-        for name in names:
-            tensor = caches.get(name)
-            if (
-                name in covered
-                or type(tensor) is not torch.Tensor
-                or tensor.device.type != "cuda"
-                or tensor.layout != torch.strided
-            ):
-                return None
-            covered.add(name)
-            if device is None:
-                device = tensor.device
-            elif tensor.device != device:
-                return None
-            try:
-                storage = tensor.untyped_storage()
-                size = storage.nbytes()
-                start = storage.data_ptr()
-            except RuntimeError:
-                # Storage metadata may be inaccessible for wrapped CUDA memory.
-                return None
-            if not start or size <= 0 or size != expected_size:
-                return None
-            interval = (start, start + size)
-            if backing is not None and interval != backing:
-                return None
-            backing = interval
-            intervals.add(interval)
-
-    if covered != caches.keys() or (modern and len(intervals) != 1):
-        return None
-    end = total = 0
-    for start, stop in sorted(intervals):
-        if start < end:
-            return None
-        total += stop - start
-        end = stop
-    return total
 
 
 def is_false(value: str) -> bool:
@@ -392,6 +318,65 @@ def apply_mm_hashes_to_token_ids(
     return token_ids
 
 
+# Rows digested together; vLLM hashes prompt embeds per 16-token block too.
+_EMBEDS_GROUP_ROWS = 16
+
+
+def apply_prompt_embeds_to_token_ids(
+    token_ids: torch.Tensor,
+    prompt_embeds: torch.Tensor,
+    prompt_is_token_ids: list[bool] | None,
+) -> torch.Tensor:
+    """
+    Overwrite the positions of ``token_ids`` fed by ``prompt_embeds`` in-place
+    with values derived from the embeddings.
+
+    vLLM puts token ID 0 at every such position, so without this two prompts
+    with different embeddings would hash to the same chunks and share KV.
+    Rows are digested in groups of 16 positions, with the dtype, and each
+    digest is spread over its group with :func:`mm_hash_to_token_values`.
+    One changed row changes every substituted value in its group, and
+    prompts sharing an embeddings prefix keep the same values for the
+    groups they share. In mixed mode a group holding any embeddings
+    position is substituted whole, its real token IDs digested with the
+    rows, so a lone embedding still gets the full digest rather than one
+    31-bit value. Groups of real token IDs only are left alone.
+
+    Args:
+        token_ids: 1-D tensor of prompt token IDs to modify in-place, one per
+            row of ``prompt_embeds``.
+        prompt_embeds: The request's prompt embeddings,
+            ``[num_prompt_tokens, hidden_size]``.
+        prompt_is_token_ids: vLLM's mixed-mode mask, ``True`` where the
+            position holds a real token ID. ``None`` when every position
+            comes from ``prompt_embeds``.
+
+    Returns:
+        The same ``token_ids`` tensor, modified in-place.
+    """
+    rows = prompt_embeds.cpu().contiguous().view(torch.uint8).numpy()
+    dtype_tag = str(prompt_embeds.dtype).encode()
+    values = token_ids.tolist()
+    for start in range(0, len(rows), _EMBEDS_GROUP_ROWS):
+        end = min(start + _EMBEDS_GROUP_ROWS, len(rows))
+        is_token = (
+            [False] * (end - start)
+            if prompt_is_token_ids is None
+            else prompt_is_token_ids[start:end]
+        )
+        if all(is_token):
+            continue
+        digest = hashlib.sha256(dtype_tag + bytes(is_token))
+        for i in range(start, end):
+            if is_token[i - start]:
+                digest.update(values[i].to_bytes(8, byteorder="big"))
+            else:
+                digest.update(rows[i])
+        values[start:end] = mm_hash_to_token_values(digest.hexdigest(), end - start)
+    token_ids.copy_(torch.tensor(values, dtype=token_ids.dtype))
+    return token_ids
+
+
 def mla_enabled(model_config: "ModelConfig") -> bool:
     return (
         hasattr(model_config, "use_mla")
@@ -466,7 +451,7 @@ def calculate_draft_layers(vllm_config: "VllmConfig") -> int:
                 logger.info("EAGLE detected %d extra layer(s)", num_draft_layers)
             except Exception:
                 logger.info(
-                    "EAGLE detected, but failed to get the number of extra layers"
+                    "EAGLE detected, but failed to get the number of extra layers, "
                     "falling back to 1"
                 )
                 num_draft_layers = 1

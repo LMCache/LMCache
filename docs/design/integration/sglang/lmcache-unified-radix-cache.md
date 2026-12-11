@@ -1,12 +1,5 @@
 # SGLang Unified Radix Cache Integration
 
-## Shared DRAM report
-
-On confirmed shared-memory CUDA systems, `lmcache describe kvcache` can report
-the worker's fixed, unquantized full MHA K/V backing capacity. The connector
-counts dedicated storage once, including padded KV rows. Quantized, hybrid,
-memory-saver, custom-allocator and post-capture pools report unknown.
-
 ## Summary
 
 The SGLang unified radix cache integration connects SGLang's

@@ -249,6 +249,16 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
       LMCache server for external lookup, retrieve, and store operations. The
       server independently manages its CPU and remote cache tiers.
 
+      Once the SGLang worker is ready, inspect the daemon in another terminal:
+
+      .. code-block:: bash
+
+         lmcache describe kvcache --url http://127.0.0.1:8080
+
+      On DGX Spark with one registered CUDA device using LMCache-driven transfer
+      and a local DRAM L1, the **Shared DRAM** section shows the node's available
+      memory estimate and configured L1 size. Discrete GPUs retain the usual L1 overview.
+
       **Test** -- open a new terminal and send two requests whose prompts
       share a prefix. Clear SGLang's local radix cache between them so the
       second request must retrieve the shared prefix from LMCache.

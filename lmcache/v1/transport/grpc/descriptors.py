@@ -45,7 +45,7 @@ def get_service_bindings(rpc_client: type | None = None) -> dict[str, ServiceBin
     package_prefix = f"{_proto_gen.__name__}."
     bindings: dict[str, ServiceBinding] = {}
     operations = get_rpc_specs(rpc_client)
-    for module_info in pkgutil.iter_modules(_proto_gen.__path__, package_prefix):
+    for module_info in pkgutil.walk_packages(_proto_gen.__path__, package_prefix):
         if not module_info.name.endswith("_service_pb2"):
             continue
         proto_module = importlib.import_module(module_info.name)
