@@ -26,6 +26,14 @@ KeyT = TypeVar("KeyT", bound=Hashable)
 _CopyFn = Callable[[int, MemoryObj, int], None]
 
 
+class DaxPutResult(enum.Enum):
+    """Outcome of a store request, including successful no-op stores."""
+
+    INSERTED = enum.auto()
+    SKIPPED = enum.auto()
+    FAILED = enum.auto()
+
+
 class DaxPutFromPtrResult(enum.Enum):
     """Result of copying a reserved source payload into a DAX slot."""
 
@@ -236,13 +244,22 @@ class DaxCore(Generic[KeyT]):
         Raises:
             ValueError: If ``keys`` and ``objs`` have different lengths.
         """
+        return [
+            result is not DaxPutResult.FAILED
+            for result in self.put_many_with_outcomes(keys, objs)
+        ]
+
+    def put_many_with_outcomes(
+        self, keys: list[KeyT], objs: list[MemoryObj]
+    ) -> list[DaxPutResult]:
+        """Store a batch and distinguish new writes from successful no-ops."""
         if len(keys) != len(objs):
             raise ValueError(
                 "keys and objs must have the same length, "
                 f"got {len(keys)} and {len(objs)}"
             )
 
-        results: list[bool] = []
+        results: list[DaxPutResult] = []
         for key, obj in zip(keys, objs, strict=True):
             results.append(
                 self._put_one(
@@ -282,13 +299,14 @@ class DaxCore(Generic[KeyT]):
         Raises:
             RuntimeError: If no slot can be allocated or the copy fails.
         """
-        return self._put_one(
+        result = self._put_one(
             key,
             obj,
             raise_on_full=True,
             raise_on_write_failure=True,
             writer=writer,
         )
+        return result is not DaxPutResult.FAILED
 
     def exists_many(
         self,
@@ -873,17 +891,17 @@ class DaxCore(Generic[KeyT]):
         raise_on_full: bool,
         raise_on_write_failure: bool,
         writer: Optional[_CopyFn] = None,
-    ) -> bool:
+    ) -> DaxPutResult:
         if len(obj.get_shapes()) > 1:
             logger.error(
                 "DaxCore does not support multi-tensor allocations for key %s",
                 key,
             )
-            return False
+            return DaxPutResult.FAILED
 
         size = int(obj.get_size())
         if size > self._slot_bytes:
-            return False
+            return DaxPutResult.FAILED
 
         reserve_result = self._reserve_put(
             key,
@@ -892,9 +910,9 @@ class DaxCore(Generic[KeyT]):
             raise_on_full=raise_on_full,
         )
         if reserve_result is None:
-            return False
+            return DaxPutResult.FAILED
         if reserve_result is True:
-            return True
+            return DaxPutResult.SKIPPED
 
         assert isinstance(reserve_result, _Inflight)
         copy_fn = writer or self._default_do_write
@@ -911,7 +929,7 @@ class DaxCore(Generic[KeyT]):
             raise RuntimeError(
                 f"DAX write failed for key {key}: {write_error}"
             ) from write_error
-        return committed
+        return DaxPutResult.INSERTED if committed else DaxPutResult.FAILED
 
     def _reserve_put(
         self,

@@ -38,6 +38,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.dax.core import (
     DaxCore,
     DaxPutFromPtrResult,
+    DaxPutResult,
     DaxReadReservation,
 )
 from lmcache.v1.distributed.l2_adapters.factory import (
@@ -1222,18 +1223,21 @@ class DaxL2Adapter(L2AdapterInterface):
     ) -> None:
         per_key_results: list[bool] = []
         stored_keys: list[ObjectKey] = []
+        touched_keys: list[ObjectKey] = []
 
         try:
             for key, obj in zip(keys, objects, strict=True):
                 try:
                     with self._device_lock:
-                        ok = self._store_one_locked(key, obj)
+                        result = self._store_one_locked(key, obj)
                 except Exception:
                     logger.exception("DAX L2 store failed for key %s", key)
-                    ok = False
-                per_key_results.append(ok)
-                if ok:
+                    result = DaxPutResult.FAILED
+                per_key_results.append(result is not DaxPutResult.FAILED)
+                if result is DaxPutResult.INSERTED:
                     stored_keys.append(key)
+                elif result is DaxPutResult.SKIPPED:
+                    touched_keys.append(key)
         finally:
             bytes_transferred = self._config.slot_bytes * len(stored_keys)
             with self._lock:
@@ -1247,6 +1251,8 @@ class DaxL2Adapter(L2AdapterInterface):
                     stored_keys,
                     [self._config.slot_bytes] * len(stored_keys),
                 )
+            if touched_keys:
+                self._notify_keys_accessed(touched_keys)
             self._signal_eventfd(self._store_efd)
 
     def _execute_lookup_task(
@@ -1380,22 +1386,22 @@ class DaxL2Adapter(L2AdapterInterface):
                 self._notify_keys_accessed(loaded_keys)
             self._signal_eventfd(self._load_efd)
 
-    def _store_one_locked(self, key: ObjectKey, obj: MemoryObj) -> bool:
+    def _store_one_locked(self, key: ObjectKey, obj: MemoryObj) -> DaxPutResult:
         mapped_entry = self._get_mapped_device_locked(key)
         if mapped_entry is not None and mapped_entry.state in _WRITABLE_STATES:
-            ok = mapped_entry.core.put_many([key], [obj])[0]
-            if ok:
+            result = mapped_entry.core.put_many_with_outcomes([key], [obj])[0]
+            if result is not DaxPutResult.FAILED:
                 self._key_to_device[key] = mapped_entry.device_id
-                return True
+                return result
 
         for entry in self._writable_devices_by_usage_locked(exclude_device_id=None):
             if entry is mapped_entry:
                 continue
-            ok = entry.core.put_many([key], [obj])[0]
-            if ok:
+            result = entry.core.put_many_with_outcomes([key], [obj])[0]
+            if result is not DaxPutResult.FAILED:
                 self._key_to_device[key] = entry.device_id
-                return True
-        return False
+                return result
+        return DaxPutResult.FAILED
 
     def _find_device_for_key_locked(
         self,
