@@ -168,6 +168,9 @@ class RequestClient(Protocol):
     ) -> MessagingFuture[int | None]: ...
 
     @rpc_method
+    def query_attention_match(self, request_id: str) -> MessagingFuture[int]: ...
+
+    @rpc_method
     def free_lookup_locks(
         self,
         key: IPCCacheServerKey,

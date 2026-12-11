@@ -53,6 +53,9 @@ class Session:
     lookup_ipc_key: Optional[IPCCacheServerKey] = None
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
+    #: Tokens that the last lookup's attention data reaches, when that is past
+    #: its hit because no recurrent state is stored there; otherwise 0.
+    attention_match_tokens: int = 0
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -232,7 +235,18 @@ class Session:
             self.lookup_ipc_key = key
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
+            self.attention_match_tokens = 0
             self._prefetch_owners.clear()
+
+    def record_attention_match(self, tokens: int) -> None:
+        """Record how far the current lookup's attention data reaches.
+
+        Args:
+            tokens: Token count that the attention data reaches when that is
+                past the hit, or 0 when it is not.
+        """
+        with self._lock:
+            self.attention_match_tokens = tokens
 
     def record_prefetch_result(
         self,

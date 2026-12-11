@@ -2,12 +2,14 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 import threading
 import time
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
@@ -237,6 +239,35 @@ def resolve_prefetched_obj_keys(
     return obj_keys
 
 
+def _attention_match_chunks(rows: Sequence[Bitmap], windows: Sequence[int]) -> int:
+    """Count the leading chunks that have attention data but no usable state.
+
+    A prefix can be served when every row has it: the full-attention rows and
+    the rows with a window (sliding-window attention or recurrent state). The
+    full-attention rows alone can reach further. The difference is a prefix
+    whose attention data is stored but whose state is not.
+
+    Args:
+        rows: Bitmaps of the looked-up keys that exist, one per key row.
+        windows: Window of each row, parallel to ``rows``; ``<= 0`` means full
+            attention.
+
+    Returns:
+        The number of leading chunks found in every full-attention row, when
+        that is more than the prefix that all rows can serve. Otherwise 0,
+        which is always the case for a request with no row with a window.
+    """
+    attention_rows = [
+        row for row, window in zip(rows, windows, strict=False) if window <= 0
+    ]
+    if not attention_rows or len(attention_rows) == len(rows):
+        return 0
+    attention_windows = [window for window in windows if window <= 0]
+    attention_count = fold_unfold_grouped(attention_rows, attention_windows)[0]
+    servable_count = fold_unfold_grouped(rows, windows)[0]
+    return attention_count if attention_count > servable_count else 0
+
+
 @dataclass
 class _PrefetchJob:
     handle: PrefetchHandle
@@ -284,8 +315,8 @@ class LookupModule(DiscoverableModule):
     """Handles lookup, prefetch polling, lock release, and session lifecycle.
 
     Owns the prefetch-job bookkeeping (``_prefetch_jobs``) and exposes
-    handlers for the LOOKUP, QUERY_PREFETCH_STATUS, FREE_LOOKUP_LOCKS, and
-    END_SESSION request types.
+    handlers for the LOOKUP, QUERY_PREFETCH_STATUS, QUERY_ATTENTION_MATCH,
+    FREE_LOOKUP_LOCKS, and END_SESSION request types.
 
     Args:
         ctx: Shared engine context providing storage manager, token hasher,
@@ -681,6 +712,27 @@ class LookupModule(DiscoverableModule):
         return self.query_prefetch_status(request_id)
 
     @request_handler(HandlerType.BLOCKING)
+    def query_attention_match(self, request_id: str) -> int:
+        """Return how far the request's lookup found attention data past its hit.
+
+        A model with recurrent state (a hybrid model) can only reuse a prefix
+        when its attention data and a recurrent state at its end are both
+        stored. When the attention data reaches further than the hit, the
+        state at that point is missing. The engine can save one there while it
+        computes the prompt, so that a later request with the same prefix gets
+        a hit.
+
+        Args:
+            request_id: The request ID of a lookup whose status was returned.
+
+        Returns:
+            The token count that the attention data reaches, or 0 when it does
+            not reach past the hit or the request is unknown.
+        """
+        session = self._ctx.session_manager.get(request_id)
+        return session.attention_match_tokens if session is not None else 0
+
+    @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
         self,
         key: IPCCacheServerKey,
@@ -981,10 +1033,18 @@ class LookupModule(DiscoverableModule):
             l1_found_count, _l1_retain = fold_unfold_grouped(
                 result.l1_hit_cells, job.row_windows
             )
+            # ``found_cells`` has every key that exists. ``hit_cells`` cannot
+            # be used here: it has only the keys of the hit.
+            attention_count = (
+                _attention_match_chunks(result.found_cells, job.row_windows)
+                if result.found_cells is not None
+                else 0
+            )
         else:
             # Nothing was submitted (early exit), so nothing can be hit.
             found_count = 0
             l1_found_count = 0
+            attention_count = 0
 
         # The fold covers only the looked-up sub-range: the tier split is
         # attributed on it, so the covered prefix never counts as an L1 hit.
@@ -1019,6 +1079,11 @@ class LookupModule(DiscoverableModule):
         )
 
         chunk_size = job.chunk_size
+        # Keep the point where attention data is stored with no recurrent
+        # state, for ``query_attention_match``.
+        session.record_attention_match(
+            (job.start_chunk + attention_count) * chunk_size if attention_count else 0
+        )
         covered_tokens = job.engine_covered_chunks * chunk_size
         # A locked unfull chunk extends the full-chunk hit up to its boundary.
         # Only its tokens past the hit prefix are added: the returned count
