@@ -78,17 +78,24 @@ def pack_token_ids(
     return words.tobytes()
 
 
-def unpack_token_ids(packed: bytes) -> list[int]:
-    """Unpack a wire buffer back into token ids.
+def unpack_token_ids(
+    packed: bytes | bytearray | memoryview,
+    start: int = 0,
+    end: int | None = None,
+) -> list[int]:
+    """Unpack a wire buffer (or token sub-range) back into token ids.
 
     Only callers that genuinely need Python ints should do this; hashing
     works directly on the packed form.
 
     Args:
         packed: A buffer whose length is a multiple of ``TOKEN_STRIDE``.
+        start: Start token index, following normal Python slice semantics.
+        end: End token index, following normal Python slice semantics. Defaults
+            to the end of ``packed``.
 
     Returns:
-        The token ids it holds.
+        The selected token ids it holds.
 
     Raises:
         ValueError: If ``packed`` is not a whole number of tokens.
@@ -98,10 +105,19 @@ def unpack_token_ids(packed: bytes) -> list[int]:
             f"packed token buffer of {len(packed)} byte(s) is not a multiple "
             f"of {TOKEN_STRIDE}"
         )
+    total = len(packed) // TOKEN_STRIDE
+    start_idx, end_idx, _ = slice(start, end).indices(total)
+    if end_idx <= start_idx:
+        return []
+    view: bytes | bytearray | memoryview = (
+        packed
+        if start_idx == 0 and end_idx == total
+        else memoryview(packed)[start_idx * TOKEN_STRIDE : end_idx * TOKEN_STRIDE]
+    )
     if not _NATIVE_U32:
-        return list(struct.unpack(f">{num_packed_tokens(packed)}I", packed))
+        return list(struct.unpack(f">{end_idx - start_idx}I", view))
     words = array.array("I")
-    words.frombytes(packed)
+    words.frombytes(view)
     if _SWAP:
         words.byteswap()
     return words.tolist()
