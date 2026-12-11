@@ -97,9 +97,9 @@ already queried is left unchanged, and the call returns an empty map.
 ## Admission
 
 Pending requests start while L1 has room for their loads, not up to a fixed
-count. `_can_admit_new_prefetch(spec)` admits the request at the head of the
-queue when, for every L1 manager that receives loads from a non-draining L2
-adapter, both conditions hold:
+count. `_can_admit_new_prefetch(spec)` admits a queued request when, for every
+L1 manager that receives loads from a non-draining L2 adapter, both conditions
+hold:
 
 ```
 (1) staging_bytes + lookup_bytes + prefetch_locked_bytes + request_bytes
@@ -145,6 +145,26 @@ count, so a burst stays inside the budget.
 Its prefix leg was charged at the worst case of the whole prompt, so it fits
 once in-flight lookups settle, provided the caller submits only what it will
 use: CacheBlend resolves overlapping matches before it submits.
+
+A waiting `HIGH` request does not block the `HIGH` requests behind it: every
+one that passes the checks starts, in arrival order. The head can be waiting
+for another lookup's locks, and that lookup releases them only after its own
+`HIGH` leg, queued behind the head, has run. With strict arrival order the two
+would wait for each other until the read TTL expires, with every `NORMAL`
+request behind them.
+
+```
+budget 10      lookup A: prefix leg holds 1, sparse leg asks for 9
+               lookup B: prefix leg holds 5, sparse leg asks for 4
+HIGH queue     [A sparse, B sparse]
+A sparse       5 (B's locks) + 9 > 10   waits for B to release
+B sparse       1 (A's locks) + 4 <= 10  starts; B retrieves and releases 5
+A sparse       0 + 9 <= 10              starts
+```
+
+A later `HIGH` request cannot starve the head: `NORMAL` requests stay queued
+while any `HIGH` one waits, so no new lookup starts, and each request that
+overtakes belongs to a lookup that then finishes and releases its locks.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by

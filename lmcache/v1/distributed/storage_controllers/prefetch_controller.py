@@ -1223,22 +1223,35 @@ class PrefetchController(StorageControllerInterface):
 
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
-        ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
-        order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits.
+        ``_can_admit_new_prefetch``): every ``HIGH`` priority request that
+        fits, in arrival order, then ``NORMAL`` ones in arrival order, none of
+        which starts while a ``HIGH`` one waits.
         """
-        while self._high_priority_queue or self._pending_queue:
-            queue = self._high_priority_queue or self._pending_queue
-            if not self._can_admit_new_prefetch(queue[0][1]):
+        # A waiting HIGH request must not block the ones behind it: it may be
+        # waiting for objects whose lookup releases them only after its own
+        # HIGH request, queued behind, has run.
+        for item in list(self._high_priority_queue):
+            if self._can_admit_new_prefetch(item[1]):
+                self._high_priority_queue.remove(item)
+                self._start_request(*item)
+        if self._high_priority_queue:
+            return
+        while self._pending_queue:
+            if not self._can_admit_new_prefetch(self._pending_queue[0][1]):
                 return
-            request_id, spec = queue.popleft()
-            try:
-                self._start_lookup_phase(request_id, spec)
-            except Exception:
-                logger.exception("Failed starting prefetch request %d", request_id)
-                request = self._in_flight_requests.get(request_id)
-                if request is not None:
-                    self._abort_request(request)
+            self._start_request(*self._pending_queue.popleft())
+
+    def _start_request(
+        self, request_id: PrefetchRequestId, spec: PrefetchTaskSpec
+    ) -> None:
+        """Start an admitted request, aborting it if its start fails."""
+        try:
+            self._start_lookup_phase(request_id, spec)
+        except Exception:
+            logger.exception("Failed starting prefetch request %d", request_id)
+            request = self._in_flight_requests.get(request_id)
+            if request is not None:
+                self._abort_request(request)
 
     def _can_admit_new_prefetch(self, spec: PrefetchTaskSpec) -> bool:
         """Return whether the pending request ``spec`` may start now.
@@ -1255,7 +1268,7 @@ class PrefetchController(StorageControllerInterface):
         queue.
 
         Args:
-            spec: The request at the head of the pending queue.
+            spec: The queued request being considered.
 
         Returns:
             True if ``spec`` may start.

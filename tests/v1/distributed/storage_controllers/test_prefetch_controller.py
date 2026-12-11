@@ -2727,3 +2727,74 @@ class TestPrefetchLockedBudget:
             ctrl.stop()
             adapter.close()
             l1_manager.close()
+
+    def test_waiting_high_priority_request_does_not_block_a_later_one(
+        self, monkeypatch
+    ):
+        """A HIGH-priority request that fits starts although an earlier
+        HIGH-priority one is still waiting: the earlier one waits for objects
+        that are released only after the later one has run."""
+        # The release itself must wake the queue, without the periodic retry.
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller."
+            "PREFETCH_LOOP_POLL_TIMEOUT_MS",
+            60_000,
+        )
+        l1_manager = make_budget_l1()
+        adapter = make_adapter()
+        layout = make_layout()
+        # Two lookups, each a first leg and a HIGH-priority second leg.
+        a_first, a_second = (
+            [make_object_key(0)],
+            [make_object_key(i) for i in range(10, 14)],
+        )
+        b_first, b_second = (
+            [make_object_key(i) for i in range(20, 23)],
+            [make_object_key(30)],
+        )
+        store_keys_in_l2(adapter, a_first + a_second + b_first + b_second, layout)
+        ctrl = make_controller(
+            l1_manager,
+            [adapter],
+            inflight_watermark=watermark_for(l1_manager, 5.5),
+        )
+        ctrl.start()
+        try:
+            for first_leg in (a_first, b_first):
+                result = wait_for_result(
+                    ctrl, ctrl.submit_prefetch_request(single_row_spec(first_leg))
+                )
+                assert row_bits(result) == list(range(len(first_leg)))
+            assert l1_manager.get_prefetch_locked_bytes() == 4 * OBJECT_BYTES
+
+            # 3 objects of lookup B + 4 requested > the 5.5 budget: waits for B.
+            a_id = ctrl.submit_prefetch_request(
+                single_row_spec(
+                    a_second,
+                    priority=PrefetchPriority.HIGH,
+                    held_bytes=len(a_first) * OBJECT_BYTES,
+                )
+            )
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["high_priority_queue_size"] == 1
+            ), ctrl.report_status()
+            # 1 object of lookup A + 1 requested fits; B releases only after it.
+            b_id = ctrl.submit_prefetch_request(
+                single_row_spec(
+                    b_second,
+                    priority=PrefetchPriority.HIGH,
+                    held_bytes=len(b_first) * OBJECT_BYTES,
+                )
+            )
+            assert row_bits(wait_for_result(ctrl, b_id)) == [0]
+            assert ctrl.report_status()["high_priority_queue_size"] == 1
+            assert ctrl.query_prefetch_result(a_id) is None
+
+            l1_manager.finish_read(b_first + b_second)
+            assert row_bits(wait_for_result(ctrl, a_id)) == [0, 1, 2, 3]
+            l1_manager.finish_read(a_first + a_second)
+            assert l1_manager.get_prefetch_locked_bytes() == 0
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
