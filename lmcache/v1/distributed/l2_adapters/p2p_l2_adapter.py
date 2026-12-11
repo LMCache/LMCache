@@ -60,6 +60,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 )
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
 from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
+from lmcache.v1.distributed.peer_l1_keys import PeerL1Keys
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
@@ -121,11 +122,20 @@ class PeerL2AdapterConfigBase(L2AdapterConfigBase):
     Fields:
     - peer_mq_server_url: Peer request server URL (lookup/unlock RPCs).
     - lookup_timeout_s: deadline for a lookup result before it counts as a miss.
+    - l1_keys: runtime-only set of the peer's L1 chunk hashes, read by
+      ``may_hold`` so the prefetch controller skips lookups it rules out.
+      Not settable from a dict.
     """
 
-    def __init__(self, peer_mq_server_url: str, lookup_timeout_s: float) -> None:
+    def __init__(
+        self,
+        peer_mq_server_url: str,
+        lookup_timeout_s: float,
+        l1_keys: PeerL1Keys | None = None,
+    ) -> None:
         self.peer_mq_server_url = peer_mq_server_url
         self.lookup_timeout_s = lookup_timeout_s
+        self.l1_keys = l1_keys
 
 
 class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
@@ -155,8 +165,9 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
         store_timeout_s: float = 10.0,
         write_l1_usage_threshold: float = 0.7,
         read_ttl_s: float = 300.0,
+        l1_keys: PeerL1Keys | None = None,
     ) -> None:
-        super().__init__(peer_mq_server_url, lookup_timeout_s)
+        super().__init__(peer_mq_server_url, lookup_timeout_s, l1_keys)
         self.read_ttl_s = read_ttl_s
         self.peer_transfer_channel_server_url = peer_transfer_channel_server_url
         self.load_timeout_s = load_timeout_s
@@ -464,6 +475,27 @@ class PeerL2AdapterBase(L2AdapterInterface):
     # --------------------
     # Lookup and Lock Interface
     # --------------------
+
+    def has_lookup_hint(self) -> bool:
+        """Return whether the peer's L1 key set is kept (``--p2p-lookup-skip``)."""
+        return self._config.l1_keys is not None
+
+    def may_hold(self, keys: list[ObjectKey]) -> bool:
+        """Return ``False`` only when the peer's L1 key set rules out every key.
+
+        The set lags the peer's L1 by up to two poll intervals and omits
+        objects the peer stores as temporary; a key in either is skipped.
+
+        Args:
+            keys: The keys a lookup on this peer could still add to the plan.
+
+        Returns:
+            ``True`` without a usable key set (none fetched yet, the peer is
+            not tracked, or the poll is stale) or when the set may hold any
+            of ``keys``.
+        """
+        l1_keys = self._config.l1_keys
+        return l1_keys is None or not l1_keys.excludes_all(keys)
 
     def submit_lookup_and_lock_task(
         self,
