@@ -901,21 +901,33 @@ class KeyDirectory(View):
             return
         token_ids.flags.writeable = False
         binding = self._token_bindings[chunk_hash]
+        had_tokens = bool(binding.token_ids.size)
         # Content changed under a known hash: retire the stale fingerprint.
-        replaced = (
-            self._blend_lookup_enabled
-            and bool(binding.token_ids.size)
-            and not np.array_equal(binding.token_ids, token_ids)
+        content_changed = had_tokens and not np.array_equal(
+            binding.token_ids, token_ids
         )
-        if replaced:
+        if content_changed and self._blend_lookup_enabled:
             self._blend_index.remove_chunk(binding.token_ids, chunk_hash)
-        fresh_content = replaced or not binding.token_ids.size
+        offset_became_known = (
+            not content_changed
+            and binding.token_offset == UNKNOWN_TOKEN_OFFSET
+            and entry.token_offset != UNKNOWN_TOKEN_OFFSET
+        )
         binding.token_ids = token_ids
-        binding.token_offset = entry.token_offset
-        if fresh_content:
+        # Preserve a known offset when a later store for the same content
+        # omits it (e.g. an older emitter); always update when content
+        # itself changed or when a concrete offset is reported.
+        if (
+            content_changed
+            or not had_tokens
+            or entry.token_offset != UNKNOWN_TOKEN_OFFSET
+        ):
+            binding.token_offset = entry.token_offset
+        if content_changed or not had_tokens or offset_became_known:
             # Other namespaces' keys may have attached while the binding had
-            # no content, so claim it for all of them. Steady-state stores
-            # take the single-key path instead of rehashing per rank.
+            # no content or no known offset, so claim it for all of them.
+            # Steady-state stores take the single-key path instead of rehashing
+            # per rank.
             for held in binding.keys:
                 self._claim_binding(chunk_hash, binding, held)
         else:
