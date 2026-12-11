@@ -491,11 +491,12 @@ class MockL2Adapter(L2AdapterInterface):
                 continue
             # load data into the provided memory object
             obj = self._memory_objects[key]
-            src_tensor = obj.tensor
-            dst_tensor = objects[i].tensor
+            # ``.tensor`` fails here, it reshapes all groups' bytes to the first shape
+            src_tensor = obj.raw_tensor
+            dst_tensor = objects[i].raw_tensor
             assert src_tensor is not None
             assert dst_tensor is not None
-            dst_tensor.copy_(src_tensor)
+            dst_tensor[: obj.get_size()].copy_(src_tensor[: obj.get_size()])
             bitmap.set(i)
             total_bytes += obj.get_size()
             accessed_keys.append(key)
