@@ -61,9 +61,8 @@ def _captured_lookup_key_groups(
     ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
         num_chunks_in_sw=[-1] * num_groups
     )
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=16)
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
-    ctx.layout_desc_registry.get_chunk_size.return_value = 16
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
 
     module = LookupModule(ctx)
@@ -124,9 +123,8 @@ def test_lookup_hashing_stops_at_key_end() -> None:
     ctx.default_chunk_size = 16
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.find.return_value = MagicMock()
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=16)
     token_hasher.compute_packed_chunk_hashes.return_value = []
-    ctx.layout_desc_registry.get_chunk_size.return_value = 16
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
     key = IPCCacheServerKey(
         model_name="m",

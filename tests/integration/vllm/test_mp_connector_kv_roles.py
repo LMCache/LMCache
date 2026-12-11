@@ -7,6 +7,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 from weakref import ref
+import gc
+import os
+import weakref
 
 # Third Party
 import pytest
@@ -39,6 +42,7 @@ from vllm.v1.request import Request, RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
 # First Party
+from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
 from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
@@ -52,6 +56,7 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
+from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend  # noqa: E402
 
 
 def _config(transfer_config: KVTransferConfig) -> VllmConfig:
@@ -1471,3 +1476,290 @@ def test_worker_without_ready_hook_keeps_legacy_registration(
         assert worker.get_finished(set()) == (set(), {"request"})
     finally:
         worker.shutdown()
+
+
+def _retrieve_metadata(
+    scheduler: LMCacheMPConnector,
+    mock_io: SimpleNamespace,
+    request_id: str = "request",
+) -> LMCacheMPConnectorMetadata:
+    """Build a step's metadata that holds one retrieve, through the scheduler."""
+    request = _request(request_id)
+    mock_io.scheduler.check_lookup_result.return_value = 8
+    assert scheduler.get_num_new_matched_tokens(request, 4) == (4, True)
+    scheduler.update_state_after_alloc(
+        request, MagicMock(get_block_ids=lambda: ([1, 2],)), 4
+    )
+    metadata = scheduler.build_connector_meta(_schedule())
+    assert isinstance(metadata, LMCacheMPConnectorMetadata)
+    assert [(meta.request_id, meta.direction) for meta in metadata.requests] == [
+        (request_id, "RETRIEVE")
+    ]
+    return metadata
+
+
+class _OrderingEvent:
+    """Stands in for a recorded ordering event; identity is what is tested."""
+
+
+def _submitted_events(mock_io: SimpleNamespace) -> list[Any]:
+    """The ordering events the worker handed to the transfer, per retrieve."""
+    return [call.args[4] for call in mock_io.transfer.submit_retrieve.call_args_list]
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+def test_load_event_is_recorded_at_the_bind_and_used_by_the_load(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+) -> None:
+    """A step with a retrieve records one event at the bind; the load uses it.
+
+    vLLM starts a sync load right after the bind and an async load after it
+    has launched the forward; both are this sequence, with nothing or with the
+    forward between the two calls.
+    """
+    scheduler, worker = connectors
+    create = mock_io.transfer.create_recorded_event
+    create.side_effect = lambda: _OrderingEvent()
+    metadata = _retrieve_metadata(scheduler, mock_io)
+
+    worker.bind_connector_metadata(metadata)
+    assert create.call_count == 1
+    mock_io.transfer.submit_retrieve.assert_not_called()
+
+    worker.start_load_kv(MagicMock())
+    assert create.call_count == 1
+    (event,) = _submitted_events(mock_io)
+    assert isinstance(event, _OrderingEvent)
+    assert worker.worker_adapter.retrieve_events["request"] is event
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+def test_no_load_event_for_a_step_without_a_retrieve(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+) -> None:
+    """A step that only stores, or does nothing, records no event at the bind."""
+    scheduler, worker = connectors
+    create = mock_io.transfer.create_recorded_event
+    create.side_effect = lambda: _OrderingEvent()
+
+    worker.bind_connector_metadata(scheduler.build_connector_meta(_schedule()))
+    worker.start_load_kv(MagicMock())
+    create.assert_not_called()
+
+    request = _request()
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    scheduler.update_state_after_alloc(
+        request, MagicMock(get_block_ids=lambda: ([1],)), 0
+    )
+    metadata = scheduler.build_connector_meta(
+        _schedule(num_tokens=4, block_ids=([1],), new=True)
+    )
+    assert [meta.direction for meta in metadata.requests] == ["STORE"]
+    worker.bind_connector_metadata(metadata)
+    worker.start_load_kv(MagicMock())
+    create.assert_not_called()
+    mock_io.transfer.submit_retrieve.assert_not_called()
+    # The store records its own event where it always did.
+    worker.wait_for_save()
+    assert create.call_count == 1
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+@pytest.mark.parametrize("dropped_by", ["clear", "next_bind"])
+def test_unused_load_event_is_dropped_and_never_reaches_a_later_step(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+    dropped_by: str,
+) -> None:
+    """An event no load took is released, and a later step records its own."""
+    scheduler, worker = connectors
+    created: list[weakref.ref[_OrderingEvent]] = []
+
+    def create() -> _OrderingEvent:
+        event = _OrderingEvent()
+        created.append(weakref.ref(event))
+        return event
+
+    mock_io.transfer.create_recorded_event.side_effect = create
+
+    # Step 1 binds a retrieve and never starts its load.
+    worker.bind_connector_metadata(_retrieve_metadata(scheduler, mock_io))
+    assert len(created) == 1 and created[0]() is not None
+    if dropped_by == "clear":
+        worker.clear_connector_metadata()
+        gc.collect()
+        assert created[0]() is None
+        # A step without a retrieve in between starts nothing and records nothing.
+        worker.bind_connector_metadata(scheduler.build_connector_meta(_schedule()))
+        worker.start_load_kv(MagicMock())
+        worker.clear_connector_metadata()
+        assert len(created) == 1
+
+    # A later step with a retrieve of its own.
+    worker.bind_connector_metadata(_retrieve_metadata(scheduler, mock_io, "second"))
+    gc.collect()
+    assert len(created) == 2
+    assert created[0]() is None
+    worker.start_load_kv(MagicMock())
+    assert len(created) == 2
+    (event,) = _submitted_events(mock_io)
+    assert event is created[1]()
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+def test_second_load_of_a_step_records_its_own_event(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+) -> None:
+    """The bind's event orders one submission; another call records anew."""
+    scheduler, worker = connectors
+    create = mock_io.transfer.create_recorded_event
+    create.side_effect = lambda: _OrderingEvent()
+    worker.bind_connector_metadata(_retrieve_metadata(scheduler, mock_io))
+    worker.start_load_kv(MagicMock())
+    worker.start_load_kv(MagicMock())
+    assert create.call_count == 2
+    first, second = _submitted_events(mock_io)
+    assert isinstance(first, _OrderingEvent) and isinstance(second, _OrderingEvent)
+    assert first is not second
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+@pytest.mark.parametrize("at_bind", ["none", "raises"])
+def test_load_without_an_event_from_the_bind_records_one_as_before(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+    at_bind: str,
+) -> None:
+    """No event at the bind (unhealthy, or not registered): the load's own."""
+    scheduler, worker = connectors
+    create = mock_io.transfer.create_recorded_event
+    metadata = _retrieve_metadata(scheduler, mock_io)
+    if at_bind == "none":
+        create.side_effect = [None, _OrderingEvent()]
+    else:
+        create.side_effect = [RuntimeError("not registered"), _OrderingEvent()]
+    worker.bind_connector_metadata(metadata)
+    assert create.call_count == 1
+    worker.start_load_kv(MagicMock())
+    assert create.call_count == 2
+    (event,) = _submitted_events(mock_io)
+    assert isinstance(event, _OrderingEvent)
+
+    # Still not registered when the load starts: it fails there, as before.
+    create.side_effect = RuntimeError("not registered")
+    worker.bind_connector_metadata(_retrieve_metadata(scheduler, mock_io, "second"))
+    with pytest.raises(RuntimeError, match="not registered"):
+        worker.start_load_kv(MagicMock())
+
+
+def _event_ipc_supported() -> bool:
+    if torch_device_type != "cuda" or not torch_dev.is_available():
+        return False
+    try:
+        get_event_ipc_backend(torch.device("cuda:0")).check_event_support(
+            torch.device("cuda:0")
+        )
+    except Exception:
+        return False
+    return True
+
+
+# ~0.5 s and ~2 s of GPU busy-wait at 2 GHz.
+_BEFORE_BIND_CYCLES = 1_000_000_000
+_FORWARD_CYCLES = 4_000_000_000
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not _event_ipc_supported(),
+    reason="requires a CUDA device with interprocess event support",
+)
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+@pytest.mark.parametrize("event_at", ["bind", "load"])
+def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    event_at: str,
+) -> None:
+    """On a GPU: what the load's event waits for, by where it is recorded.
+
+    The engine's stream gets a slow write (work queued before the bind), then
+    the bind, then a second slow write (the forward), then the load's
+    submission. A second stream waits for the submitted event and reads.
+
+    - ``bind``: the reader sees the first write complete and returns while
+      the second is still running. Work queued before the bind has ended;
+      work queued after it is not waited for.
+    - ``load``: the bind records nothing (the base class's bind), so the load
+      records its own event after the forward, as before this change, and the
+      reader sees the second write. This is the control: it shows the test
+      can tell the two orders apart.
+
+    The margins are the busy-waits (0.5 s and 2 s) against a host path of
+    milliseconds, so a starved host cannot turn a wrong order into a pass for
+    ``bind``; for ``load`` the wait itself enforces the result.
+    """
+    if os.environ.get("CUDA_LAUNCH_BLOCKING") == "1":
+        pytest.skip("synchronous launches leave no window to observe")
+    scheduler, worker = connectors
+    device = torch.device("cuda:0")
+    backend = get_event_ipc_backend(device)
+
+    def create_recorded_event() -> object:
+        # What LMCacheDrivenTransferContext.create_recorded_event does.
+        event = backend.create_event(device)
+        backend.record_event(event, torch_dev.current_stream(device))
+        return event
+
+    mock_io.transfer.create_recorded_event.side_effect = create_recorded_event
+    if event_at == "load":
+        monkeypatch.setattr(
+            LMCacheMPConnector,
+            "bind_connector_metadata",
+            KVConnectorBase_V1.bind_connector_metadata,
+        )
+    metadata = _retrieve_metadata(scheduler, mock_io)
+
+    buf = torch.zeros(1 << 20, device=device)
+    reader_stream = torch_dev.Stream(device=device)
+    # Warm the kernels used below so that no lazy load waits behind the delays.
+    buf.fill_(0.0)
+    with torch_dev.stream(reader_stream):
+        buf.clone()
+    torch_dev.synchronize(device)
+
+    with torch_dev.device(device):
+        torch_dev._sleep(_BEFORE_BIND_CYCLES)
+        buf.fill_(1.0)
+        worker.bind_connector_metadata(metadata)
+        torch_dev._sleep(_FORWARD_CYCLES)
+        buf.fill_(2.0)
+        forward_done = torch_dev.Event()
+        forward_done.record(torch_dev.current_stream(device))
+        worker.start_load_kv(MagicMock())
+
+        (event,) = _submitted_events(mock_io)
+        backend.wait_event(event, reader_stream)
+        with torch_dev.stream(reader_stream):
+            observed = buf.clone()
+        reader_stream.synchronize()
+        forward_was_done = forward_done.query()
+        torch_dev.synchronize(device)
+
+    values = set(observed.unique().tolist())
+    if event_at == "bind":
+        assert values == {1.0}
+        assert not forward_was_done
+    else:
+        assert values == {2.0}
+        assert forward_was_done

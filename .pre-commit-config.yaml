@@ -125,3 +125,15 @@ repos:
     language: system
     types: [text]
     files: ^rust/raw_block/.*\.rs$
+  - id: rust-core-fmt
+    name: Rust Core Format Check
+    entry: cargo fmt --manifest-path rust/core/Cargo.toml --check
+    language: system
+    pass_filenames: false
+    files: ^rust/core/(.*\.rs|Cargo\.(toml|lock))$
+  - id: rust-core-clippy
+    name: Rust Core Clippy Check
+    entry: cargo clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
+    language: system
+    pass_filenames: false
+    files: ^rust/core/(.*\.rs|Cargo\.(toml|lock))$

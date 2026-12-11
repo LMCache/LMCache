@@ -14,92 +14,14 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.rpc import get_rpc_spec
-
-
-class _FakeEventBackend:
-    """Record event backend calls while returning opaque fake events."""
-
-    device_type = "fake"
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[Any, ...]] = []
-        self._next_event = 0
-
-    def check_event_support(self, device: object) -> None:
-        self.calls.append(("check", device))
-
-    def create_event(self, device: object) -> object:
-        event = ("local", self._next_event)
-        self._next_event += 1
-        self.calls.append(("create", device, event))
-        return event
-
-    def export_event(self, event: object, device: object) -> bytes:
-        self.calls.append(("export", event, device))
-        return b"completion-handle"
-
-    def import_event(self, handle: bytes, device: object) -> object:
-        event = ("remote", handle)
-        self.calls.append(("import", handle, device, event))
-        return event
-
-    def record_event(self, event: object, stream: object) -> None:
-        self.calls.append(("record", event, stream))
-
-    def wait_event(self, event: object, stream: object) -> None:
-        self.calls.append(("wait", event, stream))
-
-    def query_event(self, event: object) -> bool:
-        self.calls.append(("query", event))
-        return True
-
-    def synchronize_event(self, event: object, device: object) -> None:
-        self.calls.append(("synchronize", event, device))
-
-
-class _NoopDispatcher:
-    """Record registrations instead of starting native callback threads."""
-
-    payload_types: dict[str, object] = {}
-
-    def register(self, kind: str, handler: object, payload_type: object) -> None:
-        _NoopDispatcher.payload_types[kind] = payload_type
-
-    def start(self) -> None:
-        return None
-
-
-class _FakeStorageManager:
-    """Minimal storage surface used by the server handle-path test."""
-
-    def finish_write(
-        self, keys: list[object], l1_owners: dict[object, int] | None = None
-    ) -> None:
-        return None
-
-    def abort_write(self, keys: list[object], l1_owners: dict[object, int]) -> None:
-        return None
-
-    def finish_read_by_owner(self, batch: list[tuple[int, list[object]]]) -> None:
-        return None
-
-    def finish_read_prefetched(self, keys: list[object]) -> None:
-        return None
-
-    def reserve_write(
-        self,
-        keys: list[object],
-        layout: object,
-    ) -> dict[object, object]:
-        return {}
-
-    def prepare_read_completion(self, keys, l1_owners=None):
-        return []
-
-    def unsafe_read(self, keys, l1_owners=None):
-        return [], []
+from tests.v1.multiprocess.modules.event_ipc_test_utils import (
+    FakeEventBackend,
+    FakeStorageManager,
+    NoopDispatcher,
+)
 
 
 def _resolved_future(result: object) -> MessagingFuture[object]:
@@ -116,7 +38,7 @@ def test_worker_exports_events_through_platform_backend(
     # First Party
     from lmcache.v1.client import worker_transfer
 
-    backend = _FakeEventBackend()
+    backend = FakeEventBackend()
     monkeypatch.setattr(
         worker_transfer,
         "get_event_ipc_backend",
@@ -205,9 +127,9 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     # First Party
     from lmcache.v1.multiprocess.modules import lmcache_driven_transfer
 
-    backend = _FakeEventBackend()
+    backend = FakeEventBackend()
 
-    def unexpected_backend_lookup(_device: object) -> _FakeEventBackend:
+    def unexpected_backend_lookup(_device: object) -> FakeEventBackend:
         raise AssertionError("server should reuse the registered event backend")
 
     monkeypatch.setattr(
@@ -218,7 +140,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     monkeypatch.setattr(
         lmcache_driven_transfer,
         "DeviceHostFuncDispatcher",
-        _NoopDispatcher,
+        NoopDispatcher,
     )
     monkeypatch.setattr(
         lmcache_driven_transfer,
@@ -241,7 +163,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         lambda stream: nullcontext(),
     )
 
-    storage_manager = _FakeStorageManager()
+    storage_manager = FakeStorageManager()
     callbacks: list[tuple[str, object]] = []
     monkeypatch.setattr(
         lmcache_driven_transfer,
@@ -265,7 +187,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
             publish_on_stream=lambda stream, event: None,
             has_subscribers=lambda event_type: False,
         ),
-        resolve_obj_keys=lambda key, group_ids: [[]],
+        resolve_obj_keys=lambda key, group_ids, token_hasher: [[]],
     )
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(
         cast(Any, server_context)
@@ -292,7 +214,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         cache_context=cast(Any, cache_context),
         model_name="model",
         world_size=1,
-        chunk_size=256,
+        token_hasher=TokenHasher(256),
         event_backend=cast(Any, backend),
     )
     monkeypatch.setattr(
@@ -311,7 +233,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         b"completion-handle",
         True,
     )
-    assert module.retrieve(key, 1, [[]], b"retrieve-producer") == (
+    assert module.retrieve(key, 1, [[]], b"retrieve-producer").result() == (
         b"completion-handle",
         False,
     )
@@ -329,7 +251,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         ("release_imported_event", (1, 1)),
     ]
     for kind, payload in callbacks:
-        decoder = msgspec.msgpack.Decoder(type=_NoopDispatcher.payload_types[kind])
+        decoder = msgspec.msgpack.Decoder(type=NoopDispatcher.payload_types[kind])
         module._release_imported_event(decoder.decode(msgspec.msgpack.encode(payload)))
     assert released == [0, 1]
     assert sum(call[0] == "record" for call in backend.calls) == 2

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard
+from collections.abc import Mapping
 from typing import Any
 import json
 import time
@@ -12,9 +13,13 @@ import urllib.error
 import urllib.request
 
 # First Party
+from lmcache.cli.http import UNAUTHORIZED_HINT
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
+
+logger = init_logger(__name__)
 
 # ------------------------------------------------------------------ #
 #  Constants                                                           #
@@ -164,6 +169,7 @@ def _query_checksum(
     block_ids: list[int],
     blocks_per_chunk: int,
     instance_id: int,
+    headers: Mapping[str, str],
 ) -> dict[str, list[str]] | None:
     """Query KV cache checksums via the HTTP API.
 
@@ -173,6 +179,8 @@ def _query_checksum(
     responses return ``None``.
 
     ``instance_id`` selects the registered worker context to hash.
+    ``headers`` are added to the request, such as the API key's
+    ``Authorization``; a 401 is logged as a warning naming how to supply it.
     """
     request = urllib.request.Request(
         http_base.rstrip("/") + "/cache/checksums",
@@ -184,12 +192,16 @@ def _query_checksum(
                 layerwise=True,
             )
         ).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={**headers, "Content-Type": "application/json"},
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             data = json.load(response)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            logger.warning("Checksum query refused: %s", UNAUTHORIZED_HINT)
+        return None
     except (urllib.error.URLError, OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("status") != "success":

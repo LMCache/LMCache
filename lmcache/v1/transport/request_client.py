@@ -32,7 +32,18 @@ from lmcache.v1.transport.server_module import (
 
 
 class RequestClient(Protocol):
-    """Typed, transport-neutral contract for multiprocess RPC clients."""
+    """Typed, transport-neutral contract for multiprocess RPC clients.
+
+    For ``store``, ``retrieve``, and the engine-driven prepare and commit
+    calls, the caller must set ``key.model_name`` and ``key.world_size`` to
+    match the KV cache registration selected by ``instance_id``. The server
+    relies on this match to reuse the registered token hasher for transfer.
+
+    For ``store_q``, the same fields must match the Q ring registration.
+    For ``sdk_store`` and ``sdk_retrieve``, the key identifies the target
+    cache registration and ``instance_id`` identifies the Q ring used for
+    the transfer.
+    """
 
     @rpc_method
     def register_kv_cache(
