@@ -677,8 +677,7 @@ class MPCacheServerContext:
             the unfull-chunk L1, and it is never stored to L2.
             When this unfull chunk replaces an older one that the request's
             own lookup locked, each key also carries that one's hash in
-            ``REPLACES_UNFULL_CHUNK_ATTRIBUTE``, so the unfull-chunk L1
-            evicts it first once this one is written.
+            ``REPLACES_UNFULL_CHUNK_ATTRIBUTE``.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -720,15 +719,8 @@ class MPCacheServerContext:
         unfull_hash: bytes,
         chunk_size: int,
     ) -> bytes | None:
-        """Find the older unfull chunk that the one ending ``key`` replaces.
-
-        The request's lookup locked an unfull chunk; once the request has a
-        longer one that a longer prompt's lookup finds, no lookup of its
-        conversation asks for the old one again. The old one lies in the
-        chunk after the lookup's full-chunk hit, at one of the boundaries
-        that lookup probed: its own end or a point of
-        ``lmcache.hint.unfull_chunk_grid`` below it. The grid is the lookup
-        key's: the connector sends the hint with lookups, not with stores.
+        """Find the older unfull chunk saved by the request from the earlier
+        rounds that will be invalidated and replaced by this request.
 
         Args:
             key: The key whose unfull chunk is being resolved.
