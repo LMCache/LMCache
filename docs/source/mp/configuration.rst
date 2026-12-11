@@ -476,6 +476,12 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - *required without* ``--l1-manager``
      - Size of the L1 tier in GB. Sizes the pinned-DRAM L1 by default, or the
        GDS slab file when ``--gds-l1-path`` is set (see *GDS L1 Tier* below).
+   * - ``--unfull-chunk-l1-size-gb``
+     - ``0``
+     - Size in GB of a separate host DRAM pool that stores unfull chunks
+       (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
+       stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
+       no pool, and the server stores no unfull chunks.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -1159,8 +1165,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
        then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
        (e.g. ``32``; it must divide every KV cache group's block size).
-       Served from L1 only, never offloaded to L2; a server whose store
-       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
+       Served from the server's unfull-chunk L1 only, never offloaded to
+       L2; the server needs ``--unfull-chunk-l1-size-gb`` above ``0``,
+       otherwise it stores no partial chunks. Requires the ``lmcache_driven``
        transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
        compressed-attention models with a per-request ring (DeepSeek-V4.1,
        GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /

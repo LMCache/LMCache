@@ -80,6 +80,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
     LMCacheMPWorkerMetadata,
+    StorePins,
 )
 from lmcache.integration.vllm.lmcache_mp_metrics import (
     LMCacheMPConnectorStats,
@@ -955,9 +956,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # GPU block pool reference
             self._gpu_block_pool: "BlockPool | None" = None
-            # Boundary-state blocks pinned for each request's unfull-chunk
-            # stores, released once the request's stores finish.
-            self._pinned_boundary_state_blocks: dict[str, list[int]] = {}
+            # Blocks held for stores to read; every worker reports each
+            # store's end, so a pin waits for all of vLLM's workers.
+            self._store_pins = StorePins(parallel_strategy.vllm_world_size)
         elif self.role == KVConnectorRole.WORKER:
             # Node routing: a worker connects only to its local LMCache server.
             # Global ranks are assigned to nodes in contiguous blocks:
@@ -978,6 +979,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
+            # The ordering event recorded when the current step's metadata was
+            # bound, until the step's load takes it (bind_connector_metadata).
+            self._bound_load_event: Any = None
             if self.transfer_intermediate_tensors:
                 # First Party
                 from lmcache.integration.vllm.experimental import (
@@ -1108,6 +1112,39 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         assert self._connector_metadata is not None
         return self._connector_metadata
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        """Bind the step's metadata and record the step's load event.
+
+        Customize this function to record the event before LLM forward so
+        that the load can happen before that.
+
+        Args:
+            connector_metadata: The step's metadata from the scheduler.
+        """
+        super().bind_connector_metadata(connector_metadata)
+        self._bound_load_event = None
+        # Only a worker has an adapter; the scheduler side never loads.
+        worker_adapter = getattr(self, "worker_adapter", None)
+        if worker_adapter is None or not isinstance(
+            connector_metadata, LMCacheMPConnectorMetadata
+        ):
+            return
+        if not any(
+            meta.direction == "RETRIEVE" for meta in connector_metadata.requests
+        ):
+            return
+        try:
+            self._bound_load_event = worker_adapter.create_recorded_event()
+        except RuntimeError:
+            # Not registered: start_load_kv creates the event, and raises
+            # there as it did before this event existed.
+            self._bound_load_event = None
+
+    def clear_connector_metadata(self) -> None:
+        """Clear the step's metadata and drop a load event no load took."""
+        super().clear_connector_metadata()
+        self._bound_load_event = None
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Defer registration until readiness, or register immediately on old vLLM.
 
@@ -1171,8 +1208,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """
         Start loading the KV cache from the connector to vLLM's paged
-        KV buffer. This is called from the forward context before the
-        forward pass to enable async loading during model execution.
+        KV buffer. vLLM calls this right after it binds the step's metadata
+        (synchronous loads) or after it has launched the step's forward pass
+        (asynchronous loads).
 
         Args:
             forward_context (ForwardContext): the forward context.
@@ -1203,7 +1241,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if len(request_ids) == 0:
             return
 
-        event = self.worker_adapter.create_recorded_event()
+        event = getattr(self, "_bound_load_event", None)
+        self._bound_load_event = None
+        if event is None:
+            event = self.worker_adapter.create_recorded_event()
 
         self.worker_adapter.batched_submit_retrieve_requests(
             request_ids,
@@ -1378,22 +1419,27 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def build_connector_worker_meta(self) -> LMCacheMPWorkerMetadata | None:
-        """Build this step's lazy-offload store results.
+        """Build this step's store results for the scheduler.
 
         Returns:
-            Completion counts and failed request IDs, or None when lazy
-            offload is disabled or there are no new results.
+            The pins whose store ended on this worker and, with lazy offload,
+            the completion counts and failed request IDs; None when there are
+            no new results.
         """
-        if not self.lazy_offload:
-            return None
-        completed_store_requests = self.worker_adapter.get_completed_store_requests()
-        failed_store_requests = self.worker_adapter.get_failed_store_requests()
-        if completed_store_requests or failed_store_requests:
-            return LMCacheMPWorkerMetadata(
-                completed_store_requests=completed_store_requests or {},
-                failed_store_requests=failed_store_requests or set(),
+        ended_pins = self.worker_adapter.pop_ended_pins()
+        completed_store_requests = failed_store_requests = None
+        if self.lazy_offload:
+            completed_store_requests = (
+                self.worker_adapter.get_completed_store_requests()
             )
-        return None
+            failed_store_requests = self.worker_adapter.get_failed_store_requests()
+        if not (completed_store_requests or failed_store_requests or ended_pins):
+            return None
+        return LMCacheMPWorkerMetadata(
+            completed_store_requests=completed_store_requests or {},
+            failed_store_requests=failed_store_requests or set(),
+            ended_pins=dict.fromkeys(ended_pins, 1),
+        )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """
@@ -1466,6 +1512,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if self.role == KVConnectorRole.SCHEDULER:
             logger.info("Bind GPU block pool in LMCacheMPConnector scheduler")
             self._gpu_block_pool = gpu_block_pool
+            self._store_pins.bind_block_pool(gpu_block_pool)
             if self.lazy_offload:
                 self._lazy_offload_manager.bind_block_pool(gpu_block_pool)
 
@@ -1870,14 +1917,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
         """
+        store_pins = self._store_pins
+        meta = connector_output.kv_connector_worker_meta
+        if isinstance(meta, LMCacheMPWorkerMetadata):
+            store_pins.on_stores_ended(meta.ended_pins)
         # A request's stores are done once its workers report it sent.
         for request_id in connector_output.finished_sending or ():
-            self._release_boundary_state_blocks(request_id)
+            store_pins.release_request(request_id)
 
-        if not self.lazy_offload:
-            return
-        meta = connector_output.kv_connector_worker_meta
-        if not isinstance(meta, LMCacheMPWorkerMetadata):
+        if not self.lazy_offload or not isinstance(meta, LMCacheMPWorkerMetadata):
             return
         actions = self._lazy_offload_manager.on_store_results(
             meta.failed_store_requests,
@@ -1962,11 +2010,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return False, (return_params or None)
 
         # A request preempted after a boundary-state store may store nothing
-        # after it resumes. Its boundary-state blocks stay pinned until it is
-        # reported in finished_sending, so it still delays.
-        delay_free = (
-            delay_free or request.request_id in self._pinned_boundary_state_blocks
-        )
+        # after it resumes. Blocks still pinned (their store has not ended on
+        # every worker) are released at the latest when it is reported in
+        # finished_sending, so it still delays.
+        delay_free = delay_free or self._store_pins.has_pins(request.request_id)
 
         # Notify LMCache to end the session for this request
         self.scheduler_adapter.end_session(request.request_id)
@@ -2459,19 +2506,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 # In lazy_offload mode, add to pending queue instead of immediate store
                 self._lazy_offload_manager.add_store_candidate(r_meta)
             else:
-                self._pin_boundary_state_blocks(request_tracker.request_id, used_blocks)
+                r_meta.op.pin_id = self._store_pins.pin(
+                    request_tracker.request_id, used_blocks
+                )
                 metadata.add_request_metadata(r_meta)
                 request_tracker.store_scheduled = True
 
         if self._save_unfull_chunk:
             self._add_unfull_chunk_stores(scheduler_output, request_tracker, metadata)
-
-    def _pin_boundary_state_blocks(self, request_id: str, block_ids: list[int]) -> None:
-        if block_ids and (pool := self._gpu_block_pool) is not None:
-            pool.touch([pool.blocks[block_id] for block_id in block_ids])
-            self._pinned_boundary_state_blocks.setdefault(request_id, []).extend(
-                block_ids
-            )
 
     def _add_unfull_chunk_stores(
         self,
@@ -2484,7 +2526,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         For align-mode Mamba groups, a grid unfull chunk's state block is a
         boundary-state block vLLM offered this step
         (``boundary_state_offloads``). It is not part of the request's block
-        table, so it is pinned until the request's stores finish.
+        table, so it is pinned until every worker's store of it has ended.
 
         Args:
             scheduler_output: This step's scheduler output.
@@ -2514,22 +2556,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             self._boundary_state_groups,
             num_speculative_tokens=self._num_speculative_tokens,
         ):
-            self._pin_boundary_state_blocks(
+            r_meta.op.pin_id = self._store_pins.pin(
                 tracker.request_id, boundary_state_block_ids
             )
             metadata.add_request_metadata(r_meta)
             tracker.store_scheduled = True
-
-    def _release_boundary_state_blocks(self, request_id: str) -> None:
-        """Unpin the boundary-state blocks a request's stores read.
-
-        Args:
-            request_id: The request whose stores finished.
-        """
-        block_ids = self._pinned_boundary_state_blocks.pop(request_id, [])
-        if block_ids and self._gpu_block_pool is not None:
-            pool = self._gpu_block_pool
-            pool.free_blocks([pool.blocks[block_id] for block_id in block_ids])
 
     def _register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Register KV tensors and dispatch their resolved cache geometry."""

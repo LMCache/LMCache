@@ -247,6 +247,18 @@ class QuotaEntry:
 
 
 @runtime_checkable
+class L1PrefetchProbe(Protocol):
+    """Optional batch operation for callers that only need prefetch hits."""
+
+    @abstractmethod
+    def reserve_prefetch_hits(
+        self, keys: list[ObjectKey], read_locks: int
+    ) -> list[int]:
+        """Acquire and track read locks, returning hit positions in input order."""
+        ...
+
+
+@runtime_checkable
 class L1ManagerInterface(Protocol):
     """The L1 surface ``StorageManager`` and the storage controllers call.
 

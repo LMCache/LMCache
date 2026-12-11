@@ -21,7 +21,11 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.distributed.api import L1_ONLY_ATTRIBUTE, MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import (
+    UNFULL_CHUNK_ATTRIBUTE,
+    MemoryLayoutDesc,
+    ObjectKey,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -367,7 +371,7 @@ class TestStoreControllerSingleAdapter:
             chunk_hash=ObjectKey.IntHash2Bytes(0),
             model_name="test_model",
             kv_rank=0,
-            extra_attributes={L1_ONLY_ATTRIBUTE: True},
+            extra_attributes={UNFULL_CHUNK_ATTRIBUTE: True},
         )
         full = make_object_key(1)
         assert write_keys_to_l1(l1_manager, [tail, full], make_layout()) == [

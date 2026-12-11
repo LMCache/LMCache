@@ -36,7 +36,10 @@ def _is_mla_spec(spec: Any) -> bool:
     """Return whether the KV cache spec is a vLLM MLA spec (one latent head,
     held in full on every TP rank). Checked by class name like
     :func:`_is_attention_spec`."""
-    return any(cls.__name__ == "MLAAttentionSpec" for cls in type(spec).__mro__)
+    return any(
+        cls.__name__ in ("MLAAttentionSpec", "SlidingWindowMLASpec")
+        for cls in type(spec).__mro__
+    )
 
 
 def is_scratch_spec(spec: Any) -> bool:
