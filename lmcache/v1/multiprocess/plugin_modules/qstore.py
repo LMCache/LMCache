@@ -24,12 +24,8 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev
-from lmcache.v1.common.custom_types import (
-    TRANSFER_QUERY,
-    EngineType,
-    IPCCacheServerKey,
-    get_engine_id,
-)
+from lmcache.v1.common import custom_types
+from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheServerKey
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
@@ -665,7 +661,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         entry = self.get_and_touch_context_entry(instance_id)
         if entry is None:
             raise ValueError(f"No Q ring registered for instance ID {instance_id}")
-        if get_engine_id(key.request_configs) != entry.engine_id:
+        if custom_types.get_engine_id(key.request_configs) != entry.engine_id:
             raise ValueError("Request engine ID does not match the Q ring")
         cache_context = entry.cache_context
         model_name = entry.model_name

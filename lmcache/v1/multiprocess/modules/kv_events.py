@@ -80,18 +80,15 @@ class CommittedKVResidency:
         """
         self._owners.setdefault(key, set()).add(l1_tag)
 
-    def evict(self, key: ObjectKey, l1_tag: str) -> None:
-        """Forget one L1 copy, removing owner state when its final copy is gone.
-
-        Args:
-            key: The object removed from L1.
-            l1_tag: The L1 manager that removed it. Unknown copies are ignored.
-        """
+    def evict(self, key: ObjectKey, l1_tag: str) -> bool:
+        """Remove an owner and report whether the object has no known copies."""
         owners = self._owners.get(key)
-        if owners is not None:
-            owners.discard(l1_tag)
-            if not owners:
-                del self._owners[key]
+        if owners is None:
+            return True
+        owners.discard(l1_tag)
+        if not owners:
+            del self._owners[key]
+        return not owners
 
     def is_committed(self, key: ObjectKey) -> bool:
         """Return whether every distinct registered group shard has an L1 copy.
@@ -414,14 +411,15 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             chunks: dict[_ChunkKey, ObjectKey] = {}
             for key in keys:
                 if evicted:
-                    self._residency.evict(key, l1_tag)
+                    if not self._residency.evict(key, l1_tag):
+                        continue
                 else:
                     self._residency.commit(key, l1_tag)
                 chunks[_chunk_key(key)] = key
             for chunk, key in chunks.items():
                 announced = self._announced.get(chunk)
                 if not self._residency.is_committed(key):
-                    if announced is not None:
+                    if evicted and announced is not None:
                         del self._announced[chunk]
                         self._append_kv_event(
                             KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]

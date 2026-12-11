@@ -53,6 +53,10 @@ def _model_kv_heads(hf_model_name: str, world_size: int) -> tuple[int, int]:
     return max(1, num_kv_heads // world_size), head_dim
 
 
+def _reported_head_dims(shape: str) -> list[str]:
+    return shape.split("[", 1)[-1].rstrip("] ").split(",")[3:5]
+
+
 def _attention_kernel_block_size(
     group: Mapping[str, Any],
     num_kv_heads: int,
@@ -69,8 +73,7 @@ def _attention_kernel_block_size(
             f"{group['engine_kv_shape']}; the hybrid path supports "
             "NL x [NB, 2, BS, NH, HS] only"
         )
-    dims = str(group["engine_kv_concrete_shape"]).partition("[")[2].rstrip("] ")
-    heads, width = [int(size) for size in dims.split(",")][3:5]
+    heads, width = map(int, _reported_head_dims(group["engine_kv_concrete_shape"]))
     if (heads, width) == (num_kv_heads, head_dim):
         return tokens_per_block
     if heads != 1 or width != num_kv_heads * head_dim:
@@ -428,7 +431,21 @@ class LMCacheSDKContext:
             self._kind.base_model_name(self._model_name)
         )
 
+        layout_field = self._kind.status_layout_field()
+
+        def registration_layout(entry: Mapping[str, Any]) -> dict[str, Any]:
+            groups = [
+                dict(group)
+                for group in entry.get(layout_field, {}).get("kernel_groups", [])
+            ]
+            for group in groups:
+                shape = group.pop("engine_kv_concrete_shape", "")
+                if hybrid and group.get("engine_kv_format") == "NL_X_NB_TWO_BS_NH_HS":
+                    group["heads"] = _reported_head_dims(shape)
+            return {**entry, layout_field: groups}
+
         registration = self._registration
+        expected_layout = registration_layout(registration or {})
 
         def validate_layout(info: QRingInfo) -> None:
             try:
@@ -440,7 +457,8 @@ class LMCacheSDKContext:
             except (requests.RequestException, ValueError) as err:
                 raise RingStateError("Cannot verify the Q ring layout") from err
             entries = status.get(self._kind.status_meta_field(), {})
-            if entries.get(str(info.instance_id)) != registration or layouts[
+            entry = entries.get(str(info.instance_id), {})
+            if registration_layout(entry) != expected_layout or layouts[
                 0
             ] not in status.get("object_layouts", []):
                 raise RingStateError("SDK cache layout changed; reconnect the SDK")

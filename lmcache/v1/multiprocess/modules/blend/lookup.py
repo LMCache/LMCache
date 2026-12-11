@@ -41,10 +41,8 @@ from lmcache.v1.distributed.storage_manager import PrefetchHandle
 from lmcache.v1.mp_coordinator.api import BlendNamespace
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess.engine_context import (
-    finish_lookup_read,
-    layout_registry_key,
-)
+from lmcache.v1.multiprocess import engine_context
+from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.matcher import (
     _unique_token_coverage,
     covered_chunks,
@@ -170,7 +168,7 @@ class LookupMixin:
             RuntimeError: If the layout has no resolvable blend read set.
         """
         registry = self._ctx.layout_desc_registry
-        layout_key = layout_registry_key(key)
+        layout_key = engine_context.layout_registry_key(key)
         layouts = registry.find_group_layout_descs(*layout_key)
         if not layouts:
             return None
@@ -222,7 +220,7 @@ class LookupMixin:
             layouts,
             attn_desc,
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                *layout_registry_key(key)
+                *engine_context.layout_registry_key(key)
             ),
         )
         # "full" fetching rejects windowed rows.
@@ -452,7 +450,7 @@ class LookupMixin:
                 layouts,
                 attn_desc,
                 self._ctx.layout_desc_registry.find_shard_replication_desc(
-                    *layout_registry_key(key)
+                    *engine_context.layout_registry_key(key)
                 ),
             ),
             fetching_policy="prefix",

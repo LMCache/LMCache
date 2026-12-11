@@ -742,6 +742,8 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag=tag, keys=keys)
     first = module.read_kv_events("model", 0, 8)
     assert [record.kind for record in first.events] == ["stored"]
+    keys[0].extra_attributes["lmcache.routing.engine_id"] = "retired"
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag="second", keys=keys)
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys)
     assert module.read_kv_events("model", first.next_cursor, 8).events == []
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
@@ -749,6 +751,7 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
     assert [record.kind for record in removed.events] == ["removed"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
     assert module.read_kv_events("model", removed.next_cursor, 8).events == []
+    keys[0].extra_attributes.clear()
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
     assert [
         record.kind

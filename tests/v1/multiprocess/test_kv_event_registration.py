@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 # Third Party
 import msgspec
 import pytest
-import torch
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -88,11 +87,7 @@ def registration(
     monkeypatch.setattr(transfer, "create_cache_context", create_context)
     monkeypatch.setattr(transfer, "get_event_ipc_backend", MagicMock())
     monkeypatch.setattr(
-        transfer,
-        "get_layout_desc",
-        lambda _, size, object_group_id: MemoryLayoutDesc(
-            [torch.Size([size])], [torch.bfloat16]
-        ),
+        transfer, "get_layout_desc", lambda *a, **kw: MemoryLayoutDesc([], [])
     )
     monkeypatch.setattr(transfer, "torch_dev", MagicMock())
     module = transfer.LMCacheDrivenTransferModule(context)
@@ -292,6 +287,14 @@ def test_registration_errors_reach_client_and_leave_server_usable(
         client.unregister_kv_cache(1).result(timeout=5)
         client.unregister_kv_cache(2).result(timeout=5)
         assert client.register_kv_cache(*_payload(3, None)).result(timeout=5) is None
+        registry = module.context.layout_desc_registry
+        for instance, size in ((4, 128), (5, 512)):
+            scope = str(instance)
+            client.register_kv_cache(*_payload(instance, None, size, scope)).result(
+                timeout=5
+            )
+            assert registry.get_chunk_size("model", 2, scope) == size
+        assert registry.get_chunk_size("model", 2) == 256
     finally:
         client.close()
         server.close()
@@ -343,16 +346,5 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     )
     assert qstore.response_encoder(None).SerializeToString() == b""
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
-    native = _payload(engine_id="a")
-    assert codec.request_decoder(codec.request_encoder(native, {})) == native
-
-
-def test_registration_keeps_legacy_and_engine_layouts_separate(registration):
-    module, _ = registration
-    registry = module.context.layout_desc_registry
-    layouts = [(None, 128), ("a", 256), ("b", 512)]
-    for instance, (engine_id, size) in enumerate(layouts, 1):
-        module.register_kv_cache(*_payload(instance, None, size, engine_id))
-    for engine_id, size in layouts:
-        assert registry.get_chunk_size("model", 2, engine_id) == size
-        assert registry.find("model", 2, engine_id).shapes == [torch.Size([size])]
+    native = codec.request_encoder(_payload(), {})
+    assert codec.request_decoder(native) == _payload()

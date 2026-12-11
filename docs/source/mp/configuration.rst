@@ -978,9 +978,8 @@ logging, tracing).
 Engine layout routing
 ---------------------
 
-Workers and scheduler can share a replica-specific ``engine_id`` for layout
-selection. Requests without an ID use the legacy registration. SDK and
-management prefetch also accept a sole scoped layout.
+Workers and scheduler can share a replica-specific ``engine_id`` to select a
+layout. Clients without an ID prefer the legacy registration.
 
 vLLM Client Configuration
 --------------------------

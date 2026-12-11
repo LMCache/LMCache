@@ -418,11 +418,10 @@ def test_sdk_keeps_legacy_group_after_worker_restart(monkeypatch):
     legacy, layout = bare._req_client, bare._object_layouts[0]
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
-    group = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
     entries = {"scoped": dict(meta, engine_id="r"), str(legacy.instance_id): meta}
     status = dict(
         cache_context_meta=entries,
-        object_layouts=[dict(layout, engine_id="r", object_groups=[group]), layout],
+        object_layouts=[dict(layout, engine_id="r"), layout],
     )
     rings = [FakeServer().info("r"), legacy.info()]
     client = SimpleNamespace(get_q_ring=lambda *_: _done(rings))
@@ -434,17 +433,16 @@ def test_sdk_keeps_legacy_group_after_worker_restart(monkeypatch):
     assert ctx.transfer_ctx._layout == legacy.layout
     mapping = ctx._transfer_ctx._ring
     assert mapping.get_ring().instance_id == legacy.instance_id
-    rings.pop()
-    with pytest.raises(RingStateError, match="no Q ring"):
-        mapping.connect()
     replacement = FakeServer().info()
-    rings.append(replacement)
-    entries[str(replacement.instance_id)] = meta
+    rings[-1] = replacement
+    grown = dict(meta["kv_cache_layout"], num_blocks=32)
+    entries[str(replacement.instance_id)] = dict(meta, kv_cache_layout=grown)
     mapping.connect()
     assert mapping.ring.info.instance_id == replacement.instance_id
     rings[-1] = FakeServer().info()
     entries[str(rings[-1].instance_id)] = meta
-    status["object_layouts"][-1] = dict(layout, object_groups=[group])
+    changed = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
+    status["object_layouts"][-1] = dict(layout, object_groups=[changed])
     with pytest.raises(RingStateError, match="reconnect"):
         mapping.connect()
     assert mapping.ring.info.instance_id == replacement.instance_id

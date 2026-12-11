@@ -138,7 +138,11 @@ def test_a_registered_group_without_a_layout_is_a_bad_request():
 def test_a_model_without_separate_groups_still_warms_its_one_group():
     """The ordinary case is one group; it must come out exactly as before."""
     windows = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
-    service, storage = _service(_Registry({0: _layout(8)}, windows))
+    registry = LayoutDescRegistry()
+    registry.register(
+        "m", 2, _layout(8), CHUNK_SIZE, "blake3", attn_desc=windows, engine_id="replica"
+    )
+    service, storage = _service(registry)
 
     _submit(service)
 
@@ -236,12 +240,3 @@ def test_a_prefetch_by_a_key_with_no_world_size_is_a_bad_request():
     with pytest.raises(InvalidRequest, match="world size"):
         service.submit_keys([malformed], Tier.L2, Tier.L1)
     assert storage.rows == []
-
-
-def test_prefetch_without_engine_id_can_use_a_single_scoped_layout():
-    registry = LayoutDescRegistry()
-    layout = _layout(16)
-    registry.register("m", 2, layout, CHUNK_SIZE, "blake3", engine_id="replica")
-    service, storage = _service(registry)
-    _submit(service)
-    assert storage.rows[0].layout_desc == layout

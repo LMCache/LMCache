@@ -14,12 +14,8 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.common.custom_types import (
-    EngineType,
-    IPCCacheServerKey,
-    KVEventProfile,
-    get_engine_id,
-)
+from lmcache.v1.common import custom_types
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.logging import init_logger
@@ -1066,7 +1062,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return b"", False, []
-        if get_engine_id(key.request_configs) != entry.engine_id:
+        if custom_types.get_engine_id(key.request_configs) != entry.engine_id:
             raise InvalidRequestError("Request engine ID does not match the worker")
         cache_context = entry.cache_context
         model_name = entry.model_name
@@ -1457,7 +1453,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return Deferred.completed((b"", False))
-        if get_engine_id(key.request_configs) != entry.engine_id:
+        if custom_types.get_engine_id(key.request_configs) != entry.engine_id:
             raise InvalidRequestError("Request engine ID does not match the worker")
         cache_context = entry.cache_context
         model_name = entry.model_name
