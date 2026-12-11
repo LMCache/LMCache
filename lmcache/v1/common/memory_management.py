@@ -4,7 +4,7 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, ClassVar, List, Optional, Tuple, Union
 import abc
 
 # Third Party
@@ -397,6 +397,11 @@ class MemoryObj(metaclass=abc.ABCMeta):
 
 
 class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
+    #: Whether allocations wrap externally registered pinned host pointers that
+    #: must transfer via ``device_ops.lmcache_memcpy_async`` instead of
+    #: ``torch.Tensor.copy_``.
+    uses_native_pinned_dma: ClassVar[bool] = False
+
     @abc.abstractmethod
     def allocate(
         self,
@@ -507,3 +512,19 @@ class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
             f"shapes: {shapes}, dtypes: {dtypes}"
         )
         return shapes, dtypes
+
+
+def uses_native_pinned_dma(allocator: object) -> bool:
+    """Return whether ``allocator`` requires native pointer-mode async DMA.
+
+    Args:
+        allocator: Candidate parent allocator returned by ``memory_obj.parent()``.
+
+    Returns:
+        ``True`` if ``allocator`` implements :class:`MemoryAllocatorInterface`
+        with ``uses_native_pinned_dma = True``, ``False`` otherwise.
+    """
+    return (
+        isinstance(allocator, MemoryAllocatorInterface)
+        and allocator.__class__.uses_native_pinned_dma
+    )

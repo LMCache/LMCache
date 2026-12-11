@@ -21,6 +21,9 @@ from lmcache.v1.common.memory_management import (
 from lmcache.v1.common.memory_management import MemoryFormat as MemoryFormat
 from lmcache.v1.common.memory_management import MemoryObj as MemoryObj
 from lmcache.v1.common.memory_management import MemoryObjMetadata as MemoryObjMetadata
+from lmcache.v1.common.memory_management import (
+    uses_native_pinned_dma as uses_native_pinned_dma,
+)
 from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.platform import current_device_spec as current_device_spec  # noqa: F401
@@ -1484,6 +1487,7 @@ _CORE_EXPORTS = [
     "PendingRead",
     "TensorMemoryObj",
     "torch_device_type",
+    "uses_native_pinned_dma",
 ]
 
 __all__ = list(_CORE_EXPORTS)

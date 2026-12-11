@@ -8,7 +8,7 @@ import torch
 # First Party
 from lmcache import device_ops
 from lmcache.v1.common.ops_types import StagingCopy
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj, uses_native_pinned_dma
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
 )
@@ -39,7 +39,7 @@ def lmcache_memcpy_async_h2d(
             f"Size mismatch: memory_obj nbytes={mem_obj_size}, "
             f"gpu_buffer nbytes={gpu_buffer.nbytes}"
         )
-    if isinstance(memory_obj.parent(), LazyMemoryAllocator):
+    if uses_native_pinned_dma(memory_obj.parent()):
         device_ops.lmcache_memcpy_async(
             gpu_buffer.data_ptr(),
             memory_obj.data_ptr,
@@ -77,7 +77,7 @@ def lmcache_memcpy_async_d2h(
             f"Size mismatch: memory_obj nbytes={mem_obj_size}, "
             f"gpu_buffer nbytes={gpu_buffer.nbytes}"
         )
-    if isinstance(memory_obj.parent(), LazyMemoryAllocator):
+    if uses_native_pinned_dma(memory_obj.parent()):
         device_ops.lmcache_memcpy_async(
             memory_obj.data_ptr,
             gpu_buffer.data_ptr(),
