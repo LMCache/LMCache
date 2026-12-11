@@ -91,10 +91,14 @@ def test_batch_distinguishes_index_errors_from_integer_overflow() -> None:
 
 
 def test_sequence_c_api_normalizes_negative_index_once() -> None:
+    get_size = ctypes.PYFUNCTYPE(ctypes.c_ssize_t, ctypes.py_object)(
+        ("PySequence_Size", ctypes.pythonapi)
+    )
     get_item = ctypes.PYFUNCTYPE(ctypes.py_object, ctypes.py_object, ctypes.c_ssize_t)(
         ("PySequence_GetItem", ctypes.pythonapi)
     )
     batch = native.ObjectKeyBatch([b"a", b"b", b"c"], [0], "model")
+    assert get_size(batch) == len(batch)
     assert get_item(batch, -1).chunk_hash == b"c"
     with pytest.raises(IndexError):
         get_item(batch, -len(batch) - 1)

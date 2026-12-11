@@ -3,9 +3,10 @@
 use super::object_key_identity::{ObjectKeyContext, ObjectKeyIdentity, ObjectKeyRef};
 use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 struct ObjectKeyBatchData {
     hashes: Vec<u8>,
@@ -15,9 +16,7 @@ struct ObjectKeyBatchData {
 }
 
 /// A batch for one group, ordered by chunk hash then by KV rank.
-// PyO3 provides sequence indexing by default. With the sequence flag, CPython
-// adjusts negative indices before our __getitem__ normalizes them again.
-#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[pyclass(frozen, sequence, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyBatch {
     data: Arc<ObjectKeyBatchData>,
     start: isize,
@@ -26,6 +25,45 @@ pub(super) struct ObjectKeyBatch {
 }
 
 impl ObjectKeyBatch {
+    pub(super) fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        static INIT_SEQUENCE_ITEM: Once = Once::new();
+        let batch_type = module.py().get_type::<Self>();
+        INIT_SEQUENCE_ITEM.call_once(|| {
+            let type_ptr = batch_type.as_ptr().cast::<ffi::PyTypeObject>();
+            // SAFETY: PyO3 creates the sequence table for __len__. Install the
+            // callback once, before publishing this type to Python callers.
+            unsafe {
+                (*(*type_ptr).tp_as_sequence).sq_item = Some(Self::sequence_item);
+            }
+        });
+        module.add("ObjectKeyBatch", batch_type)
+    }
+
+    unsafe extern "C" fn sequence_item(
+        batch: *mut ffi::PyObject,
+        index: ffi::Py_ssize_t,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: CPython calls this slot with a live batch and an attached
+        // thread. PyObject_GetItem uses the batch's mapping subscript slot.
+        unsafe {
+            // CPython has already adjusted negative sequence indices.
+            if index < 0 {
+                ffi::PyErr_SetString(
+                    ffi::PyExc_IndexError,
+                    c"object key batch index out of range".as_ptr(),
+                );
+                return std::ptr::null_mut();
+            }
+            let key = ffi::PyLong_FromSsize_t(index);
+            if key.is_null() {
+                return std::ptr::null_mut();
+            }
+            let item = ffi::PyObject_GetItem(batch, key);
+            ffi::Py_DECREF(key);
+            item
+        }
+    }
+
     pub(super) fn from_parts<'a>(
         chunk_hashes: impl ExactSizeIterator<Item = &'a [u8]>,
         kv_ranks: Vec<BigInt>,
