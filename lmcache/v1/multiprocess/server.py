@@ -435,21 +435,23 @@ def _start_cache_server(
     # stock hybrid clients.
     is_blend = mp_config.engine_type == "blend"
 
-    # TODO(chunxiaozheng): Support multiple chunk sizes in CacheBlend and
-    # Coordinator, then remove this compatibility guard.
-    ctx = MPCacheServerContext(
-        storage_manager_config=storage_manager_config,
-        chunk_size=mp_config.chunk_size,
-        hash_algorithm=mp_config.hash_algorithm,
-        null_block_id=mp_config.null_block_id,
-        separate_object_groups=mp_config.separate_object_groups,
-        full_sw_kv=is_blend,
-        session_ttl_seconds=mp_config.session_ttl_seconds,
-        requires_global_chunk_size=is_blend or bool(coordinator_config.url),
-    )
-
-    components = _build_server_components(ctx, mp_config, coordinator_config)
     with ExitStack() as startup_resources:
+        startup_resources.callback(event_bus.stop)
+        startup_resources.callback(shutdown_gc_monitor)
+        # TODO(chunxiaozheng): Support multiple chunk sizes in CacheBlend and
+        # Coordinator, then remove this compatibility guard.
+        ctx = MPCacheServerContext(
+            storage_manager_config=storage_manager_config,
+            chunk_size=mp_config.chunk_size,
+            hash_algorithm=mp_config.hash_algorithm,
+            null_block_id=mp_config.null_block_id,
+            separate_object_groups=mp_config.separate_object_groups,
+            full_sw_kv=is_blend,
+            session_ttl_seconds=mp_config.session_ttl_seconds,
+            requires_global_chunk_size=is_blend or bool(coordinator_config.url),
+        )
+        components = _build_server_components(ctx, mp_config, coordinator_config)
+
         # Registered before the peer listener is built, so a bind failure still
         # releases the modules and the context.
         engine = MPCacheServer(ctx, components.modules)
