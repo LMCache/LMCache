@@ -108,6 +108,12 @@ A full docstring must include:
 ### 4.4 Class Design
 
 - **Minimize the public interface.** Follow the principle of minimal surface area -- only add a new public method or property when there is a concrete need.
+- When a project-owned class intentionally implements a project-owned base
+  interface or `Protocol`, prefer explicit inheritance (e.g.,
+  `class LocalStore(StorageInterface):`) to make that relationship clear. Do not
+  omit inheritance merely because a `Protocol` supports structural typing.
+  Omitting it requires a concrete, explainable benefit, such as adapting an
+  external type that cannot be modified.
 - **Class fields with internal state** must have:
   - A clear, documented meaning
   - A clear invariant (at any point in time, a developer should know what the value should be without running the code)
@@ -150,6 +156,28 @@ A full docstring must include:
   encodings, reflection, metaprogramming, or implicit mutation. Use advanced
   mechanisms only for a demonstrated requirement, document the invariant, and
   test failure behavior.
+
+#### Keep LMCache Core L2-agnostic
+
+- Shared Core code, including the storage manager, store and prefetch
+  controllers, and cache policies, must use
+  [`L2AdapterInterface`](../lmcache/v1/distributed/l2_adapters/base.py) and
+  backend-neutral capability contracts. Do not import concrete adapters or
+  their configs, branch on a backend name or concrete type, or inspect
+  adapter-specific fields or private state from these paths. This rule also
+  applies to fixes and fast paths for an existing adapter.
+- Keep backend-specific configuration validation, I/O, layout, and recovery
+  inside the adapter and its helpers. Backend names and concrete types are
+  appropriate at the registration, configuration parsing, and construction
+  boundary, where a backend is selected and instantiated.
+- If Core needs to coordinate optional behavior, reuse a backend-neutral
+  capability or define a narrow contract for the demonstrated need. Specify
+  behavior for adapters that lack the capability. For example, use
+  `supports_global_eviction` when wiring an adapter into global eviction.
+- Before submitting an L2 change, check whether a different adapter with the
+  same interface and capabilities could use the shared path unchanged. Keep
+  backend-specific regression coverage with the adapter and exercise any
+  changed shared behavior through the common contract.
 
 ---
 
@@ -347,7 +375,7 @@ than adding Python execution machinery to cover unusual indirection.
 
 ### 7.4 Logging
 
-- Use the project's `init_logger(__name__)` from `lmcache.logging`, not bare `logging.getLogger()`.
+- Use the project's `init_logger(__name__)` from `lmcache.v1.common.logging`, not bare `logging.getLogger()`.
 - Operational logs (store/retrieve activity, background task progress) should be at `DEBUG` level, not `INFO`.
 - Log levels must be appropriate: do not use `WARNING` for conditions that are expected during normal concurrent operation (e.g., a key not found due to a benign race condition).
 - Use lazy `%`-formatting, not f-strings, in log calls so interpolation only runs when the record is emitted: `logger.info("instance %s", instance_id)`, not `logger.info(f"instance {instance_id}")`.

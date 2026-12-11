@@ -5,17 +5,19 @@
 from typing import Protocol
 
 # First Party
-from lmcache.utils import EngineType
 from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
     CBMatchResult,
     CBUnifiedLookupResult,
+    EngineType,
     IPCCacheServerKey,
     KVEventBatch,
+    KVEventProfile,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
+    RequestSnapshot,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format.types import LayoutHints
@@ -30,7 +32,18 @@ from lmcache.v1.transport.server_module import (
 
 
 class RequestClient(Protocol):
-    """Typed, transport-neutral contract for multiprocess RPC clients."""
+    """Typed, transport-neutral contract for multiprocess RPC clients.
+
+    For ``store``, ``retrieve``, and the engine-driven prepare and commit
+    calls, the caller must set ``key.model_name`` and ``key.world_size`` to
+    match the KV cache registration selected by ``instance_id``. The server
+    relies on this match to reuse the registered token hasher for transfer.
+
+    For ``store_q``, the same fields must match the Q ring registration.
+    For ``sdk_store`` and ``sdk_retrieve``, the key identifies the target
+    cache registration and ``instance_id`` identifies the Q ring used for
+    the transfer.
+    """
 
     @rpc_method
     def register_kv_cache(
@@ -42,10 +55,28 @@ class RequestClient(Protocol):
         engine_type: EngineType,
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
-    ) -> MessagingFuture[None]: ...
+        event_profile: KVEventProfile | None,
+        chunk_size: int | None = None,
+        worker_set_id: str | None = None,
+    ) -> MessagingFuture[KVEventProfile | None]:
+        """Register caches and return their recorded native identity profile.
+
+        ``event_profile`` is required; pass None to retain current event output.
+        ``chunk_size`` is the effective logical chunk size; ``None`` uses the
+        server default.
+        The returned profile lets a caller detect an older gRPC server that
+        ignored it. Integrations begin comparing profiles when they send one.
+        A rejection raises MPRequestError with code INVALID_ARGUMENT and the
+        server's reason. A transport disconnect raises MPServerUnavailableError,
+        and a caller wait timeout raises LMCacheTimeoutError.
+        Profiles do not activate native event output; bindings come separately.
+        """
+        ...
 
     @rpc_method
-    def unregister_kv_cache(self, instance_id: int) -> MessagingFuture[None]: ...
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> MessagingFuture[None]: ...
 
     @rpc_method
     def register_q_cache(
@@ -57,6 +88,7 @@ class RequestClient(Protocol):
         engine_type: EngineType,
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
+        chunk_size: int | None = None,
     ) -> MessagingFuture[None]: ...
 
     @rpc_method
@@ -153,7 +185,7 @@ class RequestClient(Protocol):
 
     @rpc_method
     def unregister_kv_cache_engine_driven_context(
-        self, instance_id: int
+        self, instance_id: int | None = None, worker_set_id: str | None = None
     ) -> MessagingFuture[None]: ...
 
     @rpc_method
@@ -166,32 +198,46 @@ class RequestClient(Protocol):
 
     @rpc_method
     def commit_store(
-        self, key: IPCCacheServerKey, instance_id: int, data: bytes
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        data: bytes,
+        chunk_start: int = 0,
+        chunk_count: int = 0,
     ) -> MessagingFuture[bool]: ...
 
     @rpc_method
     def prepare_retrieve(
-        self, key: IPCCacheServerKey, instance_id: int
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        chunk_start: int = 0,
+        chunk_count: int = 0,
     ) -> MessagingFuture[PrepareRetrieveResponse]: ...
 
     @rpc_method
     def commit_retrieve(
-        self, key: IPCCacheServerKey, instance_id: int
+        self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
     ) -> MessagingFuture[bool]: ...
 
     @rpc_method
     def clear(self, force: bool = False) -> MessagingFuture[None]: ...
 
     @rpc_method
+    def list_worker_sets(self) -> MessagingFuture[list[str]]: ...
+
+    @rpc_method
     def get_chunk_size(self) -> MessagingFuture[int]: ...
 
     @rpc_method
-    def negotiate_chunk_size(
-        self, required_chunk_alignment: int
-    ) -> MessagingFuture[int]: ...
+    def ping(self, instance_id: int | None) -> MessagingFuture[bool]: ...
 
     @rpc_method
-    def ping(self, instance_id: int | None) -> MessagingFuture[bool]: ...
+    def ping_registered(
+        self, instance_id: int, registration_type: str
+    ) -> MessagingFuture[bool]:
+        """Refresh worker liveness and report whether its KV registration exists."""
+        ...
 
     @rpc_method
     def report_block_allocation(
@@ -200,6 +246,20 @@ class RequestClient(Protocol):
         model_name: str,
         records: list[BlockAllocationRecord],
     ) -> MessagingFuture[None]: ...
+
+    @rpc_method
+    def report_request_snapshot(
+        self, snapshot: RequestSnapshot
+    ) -> MessagingFuture[None]:
+        """Publish observed requests to the server's best-effort event bus.
+
+        Args:
+            snapshot: Immutable scheduler observations, including empty updates.
+
+        Returns:
+            A future for handler completion, not subscriber delivery.
+        """
+        ...
 
     @rpc_method
     def noop(self) -> MessagingFuture[str]: ...

@@ -42,6 +42,12 @@ class TransferChannelTransferResult:
     """ Per-object success flags, aligned with the submitted addresses. Empty while
     the transfer is still in flight. """
 
+    undrained_mask: list[bool] = field(default_factory=list)
+    """ Per-object flags indicating the backend released its handle while DMA may
+    still be writing to the destination buffer (e.g., Mooncake status -2). Empty
+    unless reported by the backend; callers must keep flagged buffers out of the
+    allocator. """
+
     def is_finished(self) -> bool:
         """Whether the transfer reached a terminal state (done or errored)."""
         return self.finished

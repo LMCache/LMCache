@@ -92,7 +92,8 @@ L1[id].reserve_write(keys, ...)    per id; OUT_OF_MEMORY stays the key's result
 `StorePolicy`: an ABC plus a registry (`register_write_policy`,
 `create_write_policy`), selected by `StorageManagerConfig.write_policy`
 (default `"default"`; there is no CLI flag yet). `DefaultWritePolicy` sends
-every key to the first L1 in placement order. The policy sees the live L1
+every key to the first L1 in placement order, and unfull-chunk keys
+(`is_unfull_chunk`) to the L1 tagged `_unfull_chunks`. The policy sees the live L1
 manager instances, so it can place by tags, usage or configuration; its
 answer must place every key exactly once, which `reserve_write` checks before
 touching any L1. Objects carry their owner id, so completion
@@ -119,10 +120,13 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   the engine's writes). No size, no eviction; idle, it costs nothing. A
   borrower wants `(segment, SHADOW)` first, so tag affinity binds it there.
 - **`BorrowedMemoryObj`** (`lmcache/v1/memory_management.py`, with the other
-  memory objects) is a `MemoryObj` with no tensor: a placeholder until the
-  borrower's load binds it to a lease and a `read_into(region, offset)` that
-  reads the bytes into a device region at retrieve time. `Lease` and
-  `PendingRead`, defined beside it, are the borrower's contract types.
+  memory objects) is a placeholder until the borrower's load binds it to a
+  lease and to the borrower's batch read (`read_many`), so every borrowing
+  adapter shares it. The
+  bytes are not addressable here (a peer's DRAM) and are read into a device
+  region at retrieve time; the object has no tensor.
+  `Lease` and `PendingRead`, defined beside it, are the borrower's contract
+  types.
 - **No capacity check** in `reserve_write`; every placeholder is temporary.
   The shadow calls no listener and publishes no L1 event, so its store and
   eviction controllers are inert, and prefetch admission skips an L1 without
@@ -137,6 +141,8 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   `delete_l2_adapter` keeps a failed close for a retry as for any adapter. The
   storage manager knows no borrower; the prefetch controller excludes `SHADOW`
   affinity from `NO_LOCK`.
+- **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
+  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)).
 
 ## Addressing one L1
 
@@ -150,7 +156,7 @@ there is no Device-DAX L1 or more than one). See
 
 ## Tests
 
-`tests/v1/distributed/test_l1_manager_factory.py` (medium per config,
+`tests/v1/distributed/l1_manager/test_l1_manager_factory.py` (medium per config,
 placement order, GDS + DAX rejected, overlapping DAX ranges rejected with the
 earlier managers closed), `test_l1_interface.py` (contract against
 `DramL1Manager`; the medium-specific names are absent from the interface),

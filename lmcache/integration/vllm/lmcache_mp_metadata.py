@@ -27,11 +27,13 @@ import torch
 from lmcache.integration.vllm.utils import (
     apply_lora_tag,
     apply_mm_hashes_to_token_ids,
+    apply_prompt_embeds_to_token_ids,
     extract_mm_features,
     extract_request_configs_from_request,
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
 from lmcache.v1.common.group_view import slice_block_ids_per_group
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import (
     TOKEN_STRIDE,
     num_packed_tokens,
@@ -40,7 +42,14 @@ from lmcache.v1.common.token_codec import (
 
 if TYPE_CHECKING:
     # Third Party
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.request import Request
+
+    # First Party
+    from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata
+
+
+logger = init_logger(__name__)
 
 
 def _make_token_ids_tensor(token_ids: Sequence[int]) -> torch.Tensor:
@@ -136,16 +145,23 @@ class LMCacheMPRequestTracker:
     # time would put the context length back on the scheduler's critical path.
     packed_tokens: bytearray = field(default_factory=bytearray)
 
-    def __init__(self, request: "Request"):
+    def __init__(self, request: "Request") -> None:
         self._request = request
         self.request_id = request.request_id
         self.cache_salt: str = request.cache_salt or ""
-        self.request_configs = apply_lora_tag(
-            extract_request_configs_from_request(request), request.lora_request
-        )
-        self.max_offload_tokens = (self.request_configs or {}).get(
-            "lmcache.max_offload_tokens"
-        )
+        request_configs = extract_request_configs_from_request(request)
+        self.max_offload_tokens = None
+        offload_limit_key = "lmcache.max_offload_tokens"
+        if request_configs is not None and offload_limit_key in request_configs:
+            limit = request_configs[offload_limit_key]
+            if type(limit) is int and limit >= 0:
+                self.max_offload_tokens = limit
+            else:
+                logger.warning(
+                    "Ignoring %s: expected a non-negative integer", offload_limit_key
+                )
+                del request_configs[offload_limit_key]
+        self.request_configs = apply_lora_tag(request_configs, request.lora_request)
         self.lookup_started_at = None
         self.all_token_ids = request.all_token_ids
         self.num_prompt_tokens = request.num_prompt_tokens
@@ -166,11 +182,21 @@ class LMCacheMPRequestTracker:
         self.packed_tokens = bytearray()
         self.mm_adjusted_prompt_ids = []
         mm_hashes, mm_positions = extract_mm_features(request)
-        if mm_hashes and mm_positions:
+        prompt_embeds = getattr(request, "prompt_embeds", None)
+        if (mm_hashes and mm_positions) or prompt_embeds is not None:
             prompt_token_ids = request.prompt_token_ids
-            assert prompt_token_ids is not None
+            if prompt_token_ids is None:
+                # Embeddings only: every position is substituted below.
+                prompt_token_ids = [0] * self.num_prompt_tokens
             prompt_ids = _make_token_ids_tensor(prompt_token_ids)
-            apply_mm_hashes_to_token_ids(prompt_ids, mm_hashes, mm_positions)
+            if mm_hashes and mm_positions:
+                apply_mm_hashes_to_token_ids(prompt_ids, mm_hashes, mm_positions)
+            if prompt_embeds is not None:
+                apply_prompt_embeds_to_token_ids(
+                    prompt_ids,
+                    prompt_embeds,
+                    getattr(request, "prompt_is_token_ids", None),
+                )
             self.mm_adjusted_prompt_ids = prompt_ids.tolist()
 
     ####
@@ -351,6 +377,7 @@ class LMCacheMPRequestMetadata:
         group_tokens_per_block: list[int],
         *,
         save_decode_cache: bool = False,
+        num_hash_lookahead_tokens: int = 0,
     ) -> "LMCacheMPRequestMetadata | None":
         """
         Generate the store metadata for the current request tracker.
@@ -366,6 +393,9 @@ class LMCacheMPRequestMetadata:
             save_decode_cache: Whether to store chunks containing generated
                 tokens. Defaults to storing only complete chunks within the
                 initial prompt, including when decode fills its partial tail.
+            num_hash_lookahead_tokens: vLLM's ``num_hash_lookahead_tokens``:
+                tokens after a block that its hash covers. A chunk is offered
+                only once they exist.
 
         Returns:
             Metadata for newly storable chunks, or None when no complete
@@ -416,7 +446,7 @@ class LMCacheMPRequestMetadata:
             default=0,
         )
         min_available_tokens = min(
-            len(tracker.all_token_ids),
+            len(tracker.all_token_ids) - num_hash_lookahead_tokens,
             allocated_tokens,
             computed_tokens,
         )
@@ -466,6 +496,8 @@ class LMCacheMPRequestMetadata:
         tail_grid_tokens: int,
         boundary_state_blocks: Mapping[int, Mapping[int, int]],
         boundary_state_groups: Collection[int],
+        *,
+        num_speculative_tokens: int = 0,
     ) -> list[tuple["LMCacheMPRequestMetadata", list[int]]]:
         """Generate store metadata for the prompt's newly storable unfull chunks.
 
@@ -482,7 +514,9 @@ class LMCacheMPRequestMetadata:
           once computed.
         - Exact, ``B = P``, for a request that ends at its prompt
           (``tracker.ends_at_prompt``, e.g. a disaggregated prefill) once the
-          prompt is computed. Skipped when ``P`` is a multiple of ``C``.
+          prompt is computed. Skipped when ``P`` is a multiple of ``C``, and
+          for align-mode Mamba models under speculative decoding: draft tokens
+          advance the running state block it would read.
 
         Notes:
             The stored blocks are never rewritten after ``B``: attention rows
@@ -503,6 +537,8 @@ class LMCacheMPRequestMetadata:
                 ``{boundary token: {engine group: block id}}``.
             boundary_state_groups: Engine groups whose state at a grid
                 boundary must come from ``boundary_state_blocks``.
+            num_speculative_tokens: Draft tokens per step; 0 when speculative
+                decoding is off.
 
         Returns:
             One ``(metadata, boundary-state block IDs it reads)`` pair per newly
@@ -537,6 +573,7 @@ class LMCacheMPRequestMetadata:
                 boundaries[tail_boundary] = []
         if (
             tracker.ends_at_prompt
+            and not (boundary_state_groups and num_speculative_tokens > 0)
             and computed_tokens >= num_prompt_tokens
             # A chunk-aligned prompt length is a full chunk's.
             and num_prompt_tokens % lmcache_tokens_per_chunk != 0
@@ -667,12 +704,16 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         super().__init__()
         self.requests: list[LMCacheMPRequestMetadata] = []
+        self.q_requests: list[LMCacheMPQRequestMetadata] = []
         self.need_flush_before_forward: bool = False
         # Requests whose request_finished returned True since the last step.
         self.delay_free_req_ids: set[str] = set()
 
     def add_request_metadata(self, request_metadata: LMCacheMPRequestMetadata):
         self.requests.append(request_metadata)
+
+    def add_q_capture_window(self, window: "LMCacheMPQRequestMetadata"):
+        self.q_requests.append(window)
 
     def __len__(self):
         return len(self.requests)
@@ -714,10 +755,14 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             breaks the request's stored-prefix chain so later chunks are not
             stored unreachable. ``aggregate()`` unions the sets: one rank's
             failure breaks the chain even when the other ranks succeeded.
+        ended_pins: Pins whose store ended on this worker, as
+            ``{pin_id: 1}``; ``aggregate()`` sums the counts per pin. Unlike
+            the fields above, it is filled without lazy offload too.
     """
 
     completed_store_requests: dict[str, int]
     failed_store_requests: set[str] = field(default_factory=set)
+    ended_pins: dict[int, int] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -728,16 +773,131 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             other: The report of another rank, for the same scheduler step.
 
         Returns:
-            A new metadata whose completion counts are summed per request,
-            and whose failed-request sets are unioned.
+            A new metadata whose completion counts are summed per request
+            and per pin, and whose failed-request sets are unioned.
         """
         assert isinstance(other, LMCacheMPWorkerMetadata)
         merged = dict(self.completed_store_requests)
         for k, v in other.completed_store_requests.items():
             merged[k] = merged.get(k, 0) + v
+        ended_pins = dict(self.ended_pins)
+        for pin_id, count in other.ended_pins.items():
+            ended_pins[pin_id] = ended_pins.get(pin_id, 0) + count
         return LMCacheMPWorkerMetadata(
             completed_store_requests=merged,
             failed_store_requests=(
                 self.failed_store_requests | other.failed_store_requests
             ),
+            ended_pins=ended_pins,
         )
+
+
+@dataclass
+class _Pin:
+    request_id: str
+    block_ids: list[int]
+    # Workers that have not reported the store's end yet.
+    pending_workers: int
+
+
+class StorePins:
+    """Pins on vLLM blocks that stores read outside their request's block
+    table, each pin covering the blocks of one store.
+
+    Every pinned block is freed exactly once. Not thread-safe.
+    """
+
+    def __init__(self, num_workers: int) -> None:
+        """
+        Args:
+            num_workers: How many workers report the end of each pin's store.
+        """
+        self._num_workers = num_workers
+        self._block_pool: "BlockPool | None" = None
+        self._next_pin_id = 0
+        self._pins: dict[int, _Pin] = {}
+        self._pin_ids_by_request: dict[str, set[int]] = {}
+
+    def bind_block_pool(self, block_pool: "BlockPool") -> None:
+        """Set the block pool whose blocks are pinned and freed.
+
+        Args:
+            block_pool: The GPU block pool. :meth:`pin` needs it to be set.
+        """
+        self._block_pool = block_pool
+
+    def pin(self, request_id: str, block_ids: Sequence[int]) -> int | None:
+        """Hold the blocks one store of ``request_id`` reads, so they are not
+        reused until the pin is freed.
+
+        Args:
+            request_id: The request the store belongs to.
+            block_ids: The blocks the store reads outside the request's block
+                table.
+
+        Returns:
+            A new pin id, or None when ``block_ids`` is empty.
+
+        Raises:
+            RuntimeError: If ``block_ids`` is not empty and no block pool is
+                set.
+        """
+        if not block_ids:
+            return None
+        pool = self._block_pool
+        if pool is None:
+            raise RuntimeError("StorePins.pin called before bind_block_pool")
+        pool.touch([pool.blocks[block_id] for block_id in block_ids])
+        pin_id = self._next_pin_id
+        self._next_pin_id += 1
+        self._pins[pin_id] = _Pin(request_id, list(block_ids), self._num_workers)
+        self._pin_ids_by_request.setdefault(request_id, set()).add(pin_id)
+        return pin_id
+
+    def on_stores_ended(self, ended: dict[int, int]) -> None:
+        """Count workers' reports that a pin's store ended, and free each pin
+        once ``num_workers`` reports for it have been counted.
+
+        Args:
+            ended: ``{pin_id: number of workers}`` reporting since the last
+                call. Ids of pins already freed are ignored.
+        """
+        for pin_id, count in ended.items():
+            pin = self._pins.get(pin_id)
+            if pin is None:
+                continue
+            pin.pending_workers -= count
+            if pin.pending_workers <= 0:
+                self._free(pin_id)
+
+    def release_request(self, request_id: str) -> None:
+        """Free every pin of ``request_id``, reported or not. No-op for a
+        request without pins.
+
+        Args:
+            request_id: A request none of whose stores reads its pinned blocks
+                any more.
+        """
+        for pin_id in list(self._pin_ids_by_request.get(request_id, ())):
+            self._free(pin_id)
+
+    def has_pins(self, request_id: str) -> bool:
+        """Return whether ``request_id`` has a pin not yet freed.
+
+        Args:
+            request_id: The request to check.
+
+        Returns:
+            True while any pin of the request is held.
+        """
+        return request_id in self._pin_ids_by_request
+
+    def _free(self, pin_id: int) -> None:
+        pin = self._pins.pop(pin_id)
+        pin_ids = self._pin_ids_by_request[pin.request_id]
+        pin_ids.discard(pin_id)
+        if not pin_ids:
+            del self._pin_ids_by_request[pin.request_id]
+        pool = self._block_pool
+        assert pool is not None
+        pool.free_blocks([pool.blocks[block_id] for block_id in pin.block_ids])

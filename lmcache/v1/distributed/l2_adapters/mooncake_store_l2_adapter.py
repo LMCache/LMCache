@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     )
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -78,6 +78,10 @@ class MooncakeStoreL2AdapterConfig(L2AdapterConfigBase):
             per_op_workers
         )
         self.setup_config: dict[str, str] = dict(setup_config)
+
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether the configured protocol needs a single L1 region."""
+        return self.setup_config.get("protocol") == "rdma"
 
     @classmethod
     def from_dict(cls, d: dict[str, object]) -> "MooncakeStoreL2AdapterConfig":
@@ -178,7 +182,7 @@ def _create_mooncake_store_l2_adapter(
     if not isinstance(config, MooncakeStoreL2AdapterConfig):
         raise ValueError(f"Expected MooncakeStoreL2AdapterConfig, got {type(config)}")
     l1_registration = L1RegistrationConfig()
-    if config.setup_config.get("protocol") == "rdma":
+    if config.requires_single_l1_memory_region():
         if l1_memory_desc is None:
             raise ValueError(
                 "RDMA protocol is enabled, but no L1 memory descriptor "
