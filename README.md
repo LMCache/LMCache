@@ -171,7 +171,8 @@ output tokens/s with the option off, and 248.68 and 261.76 with it on. All
 four runs completed 120 requests and recorded cache reads. This small sample
 does not establish a throughput improvement; larger workloads need further
 validation. Third-turn outputs varied between repeated runs even when the
-option was unchanged, and require further investigation.
+option was unchanged. Two no-LMCache control runs also differed at the same
+token position for two requests; the frequency difference remains unexplained.
 In a 100,000-key CPU microbenchmark, maintaining the enabled recency index
 increased the median time for 500,000 touches from 0.103 s to 0.237 s; with
 the option disabled it was 0.102 s. This measures a synthetic operation, not
