@@ -419,6 +419,7 @@ def test_sdk_prefers_legacy_layout_and_ring_in_mixed_registration(monkeypatch):
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
     group = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
+    group["chunk_object_shapes"] = [[2, 2, 2 * CHUNK, 4]]
     status = dict(
         cache_context_meta=dict(
             new=dict(meta, engine_id="r", chunk_size=2 * CHUNK), old=meta
