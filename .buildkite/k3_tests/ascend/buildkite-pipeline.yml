@@ -18,4 +18,9 @@ steps:
       work="$$(mktemp -d)"
       trap 'rm -rf "$$work"' EXIT
       git clone --quiet --depth 1 --branch dev https://github.com/LMCache/LMCache.git "$$work/src"
+      # Before these scripts land on dev, copy the operator-staged directory on the agent.
+      if [[ ! -f "$$work/src/.buildkite/k3_tests/ascend/trusted-bootstrap.sh" ]]; then
+        mkdir -p "$$work/src/.buildkite/k3_tests/ascend"
+        cp -a /opt/lmcache-ascend-ci/. "$$work/src/.buildkite/k3_tests/ascend/"
+      fi
       bash "$$work/src/.buildkite/k3_tests/ascend/trusted-bootstrap.sh"
