@@ -160,7 +160,7 @@ def test_store_owner_callback_round_trip(
         token_hasher=TokenHasher(2),
         event_backend=backend,
     )
-    monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
+    monkeypatch.setattr(module, "get_and_touch_context_entry", lambda *args: entry)
     try:
         _, succeeded = module.store(
             cast(

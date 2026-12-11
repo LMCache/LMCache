@@ -975,8 +975,7 @@ logging, tracing).
      - ``10.0``
      - Seconds between extra-logging emissions.
 
-Workers and scheduler can share a replica-specific ``engine_id`` to select a
-layout. Clients without an ID prefer the legacy registration.
+An optional ``engine_id`` scopes layout selection to one engine replica.
 
 vLLM Client Configuration
 --------------------------

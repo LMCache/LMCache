@@ -83,11 +83,10 @@ class CommittedKVResidency:
     def evict(self, key: ObjectKey, l1_tag: str) -> bool:
         """Remove an owner and report whether the object has no known copies."""
         owners = self._owners.get(key)
-        if owners is None:
-            return True
-        owners.discard(l1_tag)
-        if not owners:
-            del self._owners[key]
+        if owners is not None:
+            owners.discard(l1_tag)
+            if not owners:
+                del self._owners[key]
         return not owners
 
     def is_committed(self, key: ObjectKey, *, any_engine: bool = False) -> bool:
@@ -108,15 +107,13 @@ class CommittedKVResidency:
         engine_id = get_engine_id(key.extra_attributes)
         if self._has_required_shards(key, world_size, engine_id):
             return True
-        if not any_engine:
-            return False
-        return any(
-            self._has_required_shards(key, world_size, candidate)
-            for candidate in (
+        return any_engine and any(
+            self._has_required_shards(key, world_size, other)
+            for other in (
                 None,
                 *self._layouts.list_engine_ids(key.model_name, world_size),
             )
-            if candidate != engine_id
+            if other != engine_id
         )
 
     def _has_required_shards(
@@ -438,16 +435,16 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 chunks[_chunk_key(key)] = key
             for chunk, key in chunks.items():
                 announced = self._announced.get(chunk)
-                if evicted and announced is None:
-                    continue
-                if not self._residency.is_committed(key, any_engine=evicted):
-                    if evicted and announced is not None:
+                if evicted:
+                    if announced is not None and not self._residency.is_committed(
+                        key, any_engine=True
+                    ):
                         del self._announced[chunk]
                         self._append_kv_event(
                             KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]
                         )
                     continue
-                if evicted:
+                if not self._residency.is_committed(key):
                     continue
                 # Refresh aged-out records on a new commit so replay can recover.
                 if announced is not None and announced >= self._kv_event_log[0].seq:

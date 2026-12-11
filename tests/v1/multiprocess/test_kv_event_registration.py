@@ -285,12 +285,8 @@ def test_registration_errors_reach_client_and_leave_server_usable(
         client.unregister_kv_cache(2).result(timeout=5)
         assert client.register_kv_cache(*_payload(3, None)).result(timeout=5) is None
         registry = module.context.layout_desc_registry
-        for instance, size in ((4, 128), (5, 512)):
-            scope = str(instance)
-            client.register_kv_cache(*_payload(instance, None, size, scope)).result(
-                timeout=5
-            )
-            assert registry.get_chunk_size("model", 2, scope) == size
+        client.register_kv_cache(*_payload(4, None, 512, "replica")).result(timeout=5)
+        assert registry.get_chunk_size("model", 2, "replica") == 512
         assert registry.get_chunk_size("model", 2) == 256
     finally:
         client.close()

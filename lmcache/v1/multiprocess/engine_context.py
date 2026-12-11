@@ -2,6 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import TypedDict
 import threading
@@ -162,7 +163,7 @@ class LayoutDescRegistry:
 
     def __init__(self) -> None:
         self._registry: dict[tuple[str, int, str | None], _LayoutDescEntry] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def register(
         self,
@@ -316,6 +317,10 @@ class LayoutDescRegistry:
             if entry is None:
                 return None
             return entry.layout_desc
+
+    def read_registration(self) -> AbstractContextManager[bool]:
+        """Allow related layout reads to observe one registration state."""
+        return self._lock
 
     def list_engine_ids(self, model_name: str, world_size: int) -> tuple[str, ...]:
         with self._lock:

@@ -541,7 +541,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """Return the shared engine context. Exposed for testing only."""
         return self._ctx
 
-    def get_and_touch_context_entry(self, instance_id: int) -> ContextEntry | None:
+    def get_and_touch_context_entry(
+        self, instance_id: int, key: IPCCacheServerKey | None = None
+    ) -> ContextEntry | None:
         """Return the entry for ``instance_id``, refreshing its last-seen time.
 
         The refresh keeps an actively transferring worker from being reaped
@@ -558,6 +560,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             entry = self._cache_contexts.get(instance_id)
             if entry is not None:
+                if key is not None and entry.engine_id != custom_types.get_engine_id(
+                    key.request_configs
+                ):
+                    raise InvalidRequestError("Worker engine ID mismatch")
                 entry.last_seen = now
             return entry
 
@@ -1050,7 +1056,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id)
+        entry = self.get_and_touch_context_entry(instance_id, key)
         if entry is None:
             # The worker can reconnect to a replacement server before its next
             # registration probe. No device work was submitted in that window,
@@ -1063,8 +1069,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return b"", False, []
-        if custom_types.get_engine_id(key.request_configs) != entry.engine_id:
-            raise InvalidRequestError("Request engine ID does not match the worker")
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1444,7 +1448,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id)
+        entry = self.get_and_touch_context_entry(instance_id, key)
         if entry is None:
             # See store(): there is no completion event because no device work
             # was submitted. The False result lets the caller recover or
@@ -1454,8 +1458,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return Deferred.completed((b"", False))
-        if custom_types.get_engine_id(key.request_configs) != entry.engine_id:
-            raise InvalidRequestError("Request engine ID does not match the worker")
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size

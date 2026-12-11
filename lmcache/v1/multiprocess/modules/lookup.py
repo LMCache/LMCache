@@ -14,6 +14,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
@@ -236,6 +237,11 @@ def resolve_prefetched_obj_keys(
     return obj_keys
 
 
+_LookupSnapshot = tuple[
+    IPCCacheServerKey, ShardReplicationDesc, dict[int, MemoryLayoutDesc] | None
+]
+
+
 @dataclass
 class _PrefetchJob:
     handle: PrefetchHandle
@@ -269,10 +275,8 @@ class _PrefetchJob:
     # Names the ``lookup()`` branch that returned before submitting a prefetch
     # task; empty on the normal path.
     early_exit_reason: str = ""
-    # The lookup key, for the unfull-chunk stage that runs once the hit is
-    # known; None on early exits, which never probe an unfull chunk.
-    unfull_chunk_lookup_key: IPCCacheServerKey | None = None
-    shard_replication_desc: ShardReplicationDesc | None = None
+    # Registration snapshot for deferred probes and lock release.
+    lookup: _LookupSnapshot | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -370,9 +374,18 @@ class LookupModule(DiscoverableModule):
                 need token ids, or not one per complete chunk of
                 ``[0, end)`` (see ``check_chunk_hash_key``).
         """
-        check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
         layout_key = layout_registry_key(key)
+        registry = self._ctx.layout_desc_registry
+        with registry.read_registration():
+            check_chunk_hash_key(self._ctx, key)
+            layout_desc = registry.find(*layout_key)
+            if layout_desc is not None:
+                token_hasher = registry.get_token_hasher(*layout_key)
+                attn_desc = registry.find_attn_desc(*layout_key)
+                shards = registry.find_shard_replication_desc(*layout_key)
+                group_layout_descs = registry.find_group_layout_descs(*layout_key)
+                unfull = registry.find_group_unfull_chunk_layout_descs(*layout_key)
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_REQUEST_START,
@@ -386,8 +399,6 @@ class LookupModule(DiscoverableModule):
             )
         )
 
-        registry = self._ctx.layout_desc_registry
-        layout_desc = registry.find(*layout_key)
         if layout_desc is None:
             logger.error(
                 "No GPU context found for model %s with world size %d during lookup!",
@@ -401,7 +412,6 @@ class LookupModule(DiscoverableModule):
             )
             return
 
-        token_hasher = registry.get_token_hasher(*layout_key)
         chunk_size = token_hasher.chunk_size
         chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
         # A prompt shorter than one chunk has no full-chunk hash. A connector
@@ -450,8 +460,6 @@ class LookupModule(DiscoverableModule):
 
         # Submit one key row per (object group, kv rank), each with its own
         # attention window.
-        attn_desc = registry.find_attn_desc(*layout_key)
-        shard_replication_desc = registry.find_shard_replication_desc(*layout_key)
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
         session.update_from_key(key)
         start_chunk = min(max(0, key.start // chunk_size), len(chunk_hashes))
@@ -461,9 +469,8 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
-        session.begin_lookup(key, (attn_desc, shard_replication_desc))
+        session.begin_lookup(key, (attn_desc, shards))
 
-        group_layout_descs = registry.find_group_layout_descs(*layout_key)
         if not group_layout_descs:
             logger.error(
                 "No group layout descs found for model %s with world size %d "
@@ -513,7 +520,7 @@ class LookupModule(DiscoverableModule):
                         key,
                         chunk_hashes[:start_chunk],
                         list(range(attn_desc.num_object_groups)),
-                        shard_replication_desc,
+                        shards,
                     ),
                     start_chunk,
                 )
@@ -533,7 +540,7 @@ class LookupModule(DiscoverableModule):
                 attn_desc=attn_desc,
                 start_chunk=start_chunk,
                 engine_covered_chunks=start_chunk,
-                probe_unfull_chunk=True,
+                lookup=(key, shards, unfull),
             )
             return
 
@@ -576,7 +583,7 @@ class LookupModule(DiscoverableModule):
                 list(range(attn_desc.num_object_groups)),
                 group_layout_descs,
                 attn_desc,
-                shard_replication_desc,
+                shards,
             ),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
@@ -602,8 +609,7 @@ class LookupModule(DiscoverableModule):
                 ),
                 model_name=model_name,
                 cache_salt=key.cache_salt,
-                unfull_chunk_lookup_key=key,
-                shard_replication_desc=shard_replication_desc,
+                lookup=(key, shards, unfull),
             )
         )
 
@@ -905,7 +911,7 @@ class LookupModule(DiscoverableModule):
         start_chunk: int = 0,
         engine_covered_chunks: int = 0,
         early_exit_reason: str = "",
-        probe_unfull_chunk: bool = False,
+        lookup: _LookupSnapshot | None = None,
     ) -> None:
         """Register a job that resolves immediately without a prefetch.
 
@@ -923,9 +929,7 @@ class LookupModule(DiscoverableModule):
             early_exit_reason: The ``lookup()`` branch that returned before
                 submitting a prefetch; empty when the lookup simply had
                 nothing to fetch.
-            probe_unfull_chunk: Probe the unfull chunk after the hit prefix;
-                set when every full chunk is engine-covered or the prompt has
-                no full chunk.
+            lookup: The captured geometry for an unfull chunk probe.
         """
         self._register_prefetch_job(
             _PrefetchJob(
@@ -952,7 +956,7 @@ class LookupModule(DiscoverableModule):
                 model_name=key.model_name,
                 cache_salt=key.cache_salt,
                 early_exit_reason=early_exit_reason,
-                unfull_chunk_lookup_key=key if probe_unfull_chunk else None,
+                lookup=lookup,
             )
         )
 
@@ -1004,15 +1008,7 @@ class LookupModule(DiscoverableModule):
             job.request_id, job.token_hasher
         )
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
-            self._lock_unfull_chunk(
-                job.unfull_chunk_lookup_key,
-                found_count,
-                job.attn_desc,
-                job.token_hasher,
-                session.lookup_layout[1],
-            )
-            if job.unfull_chunk_lookup_key is not None and session.lookup_layout
-            else (0, 0, {})
+            self._lock_unfull_chunk(job, found_count)
         )
         session.record_prefetch_result(
             found_count,
@@ -1072,11 +1068,8 @@ class LookupModule(DiscoverableModule):
 
     def _lock_unfull_chunk(
         self,
-        key: IPCCacheServerKey,
+        job: _PrefetchJob,
         hit_chunks: int,
-        attn_desc: AttnWindowDesc,
-        token_hasher: TokenHasher,
-        shard_replication_desc: ShardReplicationDesc,
     ) -> tuple[int, int, dict[ObjectKey, int]]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
@@ -1088,10 +1081,8 @@ class LookupModule(DiscoverableModule):
         the hint only ``key.end``.
 
         Args:
-            key: The lookup key; the unfull chunks are hashed from its tokens.
+            job: Lookup key, geometry and hasher captured before prefetch.
             hit_chunks: Full chunks the lookup hit.
-            attn_desc: The registration's attention windows.
-            token_hasher: The registered hasher captured by the lookup job.
 
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
@@ -1104,7 +1095,11 @@ class LookupModule(DiscoverableModule):
             read-once (temporary) tail below the hit survives; a candidate
             some object group misses is released by the prefetch itself.
         """
-        chunk_size = token_hasher.chunk_size
+        if job.lookup is None:
+            return 0, 0, {}
+        key, shard_replication_desc, group_layout_descs = job.lookup
+        token_hasher, attn_desc = job.token_hasher, job.attn_desc
+        chunk_size = job.chunk_size
         hit_tokens = hit_chunks * chunk_size
         last_boundary = min(key.end, hit_tokens + chunk_size - 1)
         grid = int((key.request_configs or {}).get("lmcache.hint.unfull_chunk_grid", 0))
@@ -1127,15 +1122,8 @@ class LookupModule(DiscoverableModule):
             not candidate_boundaries
             or key.chunk_hashes
             or not self._ctx.stores_unfull_chunks
+            or not group_layout_descs
         ):
-            return 0, 0, {}
-        group_layout_descs = (
-            self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
-                *layout_registry_key(key)
-            )
-        )
-        # The model may have unregistered since the lookup was submitted.
-        if not group_layout_descs:
             return 0, 0, {}
         object_group_ids = list(range(attn_desc.num_object_groups))
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
@@ -1188,15 +1176,9 @@ class LookupModule(DiscoverableModule):
         l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
         if not l1_owners:
             return
-        if job.unfull_chunk_lookup_key is None:
-            raise ValueError(f"Prefetch job for {session.request_id} has no lookup key")
-        finish_lookup_read(
-            self._ctx,
-            job.unfull_chunk_lookup_key,
-            list(l1_owners),
-            l1_owners,
-            job.shard_replication_desc,
-        )
+        assert job.lookup is not None
+        key, shards, _ = job.lookup
+        finish_lookup_read(self._ctx, key, list(l1_owners), l1_owners, shards)
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

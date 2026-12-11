@@ -96,7 +96,9 @@ def test_retrieve_copies_only_through_the_cache_context(monkeypatch):
     cache_context = module.get_and_touch_context_entry(1).cache_context
 
     _handle, ok = module.retrieve(
-        key=_full_key(cache_salt="salt"),
+        key=SimpleNamespace(
+            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+        ),
         instance_id=1,
         gpu_block_ids=[[1, 2, 3], [0, 0, 9]],
         event_ipc_handle=b"x",
@@ -110,7 +112,7 @@ def test_store_copies_only_through_the_cache_context(monkeypatch):
     module, cache_context, _reads, _copied = _make_checkpoint_module(monkeypatch)
 
     _handle, ok = module.store(
-        _full_key(worker_id=1),
+        SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
@@ -366,12 +368,6 @@ def test_connector_worker_role_routes_through_the_adapter_hook():
 )
 def test_hook_signature_is_stable(hook, expected):
     assert _shape(hook) == expected
-
-
-def _full_key(**fields):
-    return SimpleNamespace(
-        request_id="req", request_configs=None, has_unfull_chunk=_no_unfull, **fields
-    )
 
 
 def _no_unfull(chunk_size: int) -> bool:

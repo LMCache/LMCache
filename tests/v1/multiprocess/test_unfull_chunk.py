@@ -1079,6 +1079,7 @@ def lookup_module(storage_manager):
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
     ctx.get_read_owners.return_value = None
     ctx.event_bus.has_subscribers.return_value = False
+    ctx.layout_desc_registry = mock.MagicMock()
     ctx.layout_desc_registry.find.return_value = LAYOUT
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
     ctx.layout_desc_registry.get_token_hasher.return_value = hasher

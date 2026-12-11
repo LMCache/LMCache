@@ -80,8 +80,8 @@ class PrefetchService:
             Unavailable: no layout registered for the model (not on this node).
         """
         _check_direction(source_tier, target_tier)
-        engine_id, group_layout_descs, attn_desc, shard_replication_desc = (
-            self._registered_descs(model_name, world_size, engine_id)
+        engine_id, layouts, attn_desc, shards = self._registered_descs(
+            model_name, world_size, engine_id
         )
         registry = self._engine.context.layout_desc_registry
         try:
@@ -96,9 +96,9 @@ class PrefetchService:
                 ),
                 chunk_hashes,
                 list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
+                layouts,
                 attn_desc,
-                shard_replication_desc,
+                shards,
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
@@ -144,10 +144,8 @@ class PrefetchService:
             chunks_to_warm = named_chunks_of_keys(keys)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
-        engine_id, group_layout_descs, attn_desc, shard_replication_desc = (
-            self._registered_descs(
-                chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
-            )
+        engine_id, layouts, attn_desc, shards = self._registered_descs(
+            chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
         )
         try:
             key_groups = ipc_key_to_grouped_object_keys(
@@ -160,9 +158,9 @@ class PrefetchService:
                 ),
                 chunks_to_warm.chunk_hashes,
                 list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
+                layouts,
                 attn_desc,
-                shard_replication_desc,
+                shards,
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
