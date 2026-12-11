@@ -97,7 +97,10 @@ def test_retrieve_copies_only_through_the_cache_context(monkeypatch):
 
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            request_configs=None,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=[[1, 2, 3], [0, 0, 9]],
@@ -112,7 +115,12 @@ def test_store_copies_only_through_the_cache_context(monkeypatch):
     module, cache_context, _reads, _copied = _make_checkpoint_module(monkeypatch)
 
     _handle, ok = module.store(
-        SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+        SimpleNamespace(
+            request_id="req",
+            request_configs=None,
+            worker_id=1,
+            has_unfull_chunk=_no_unfull,
+        ),
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
