@@ -78,6 +78,18 @@ def test_batch_indexing_and_slices_keep_sequence_order() -> None:
     assert list(batch[3:1]) == []
 
 
+def test_batch_distinguishes_index_errors_from_integer_overflow() -> None:
+    class OverflowingIndex:
+        def __index__(self) -> int:
+            raise OverflowError("overflow in __index__")
+
+    batch = native.ObjectKeyBatch([b"a"], [0], "model")
+    with pytest.raises(OverflowError, match="overflow in __index__"):
+        batch[OverflowingIndex()]
+    with pytest.raises(IndexError):
+        batch[2**100]
+
+
 def test_sequence_c_api_normalizes_negative_index_once() -> None:
     get_item = ctypes.PYFUNCTYPE(ctypes.py_object, ctypes.py_object, ctypes.c_ssize_t)(
         ("PySequence_GetItem", ctypes.pythonapi)

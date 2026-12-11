@@ -126,7 +126,12 @@ impl ObjectKeyBatch {
             return Ok(Py::new(py, self.slice(slice)?)?.into_any());
         }
 
-        let index = item.extract::<isize>().map_err(|err| {
+        // SAFETY: item is valid while attached to Python. PyNumber_Index returns
+        // a new reference on success or null with a Python exception on failure.
+        let index = unsafe {
+            Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(item.as_ptr()))?
+        };
+        let index = index.extract::<isize>().map_err(|err| {
             if err.is_instance_of::<PyOverflowError>(py) {
                 PyIndexError::new_err("object key batch index out of range")
             } else {
