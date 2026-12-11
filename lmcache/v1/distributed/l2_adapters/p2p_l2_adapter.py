@@ -27,7 +27,9 @@ completions run on the gRPC channel's thread (or on the sending thread when
 the call is already done), so lookup task state is guarded by a lock. With
 writes enabled, the answer to a store's reservation is handled on the request
 client's receive thread, so the store bookkeeping is guarded by a lock too.
-The request client and the transfer-channel client lock internally.
+The transfer-channel client is resolved on first use because the controller
+initializes its context after L2 adapters are built. The request client and
+the transfer-channel client lock internally.
 """
 
 # Standard
@@ -38,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, cast
 import functools
 import itertools
+import math
 import threading
 import time
 
@@ -61,6 +64,10 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
 from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
+from lmcache.v1.distributed.transfer_channel.abstract import (
+    TransferChannelClient,
+    TransferChannelContext,
+)
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
 from lmcache.v1.transport.errors import (
@@ -74,6 +81,34 @@ from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 logger = init_logger(__name__)
 
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+# Delay before retrying a failed transfer-channel handshake. The handshake
+# blocks for the transport's connect timeout, so without a backoff every request
+# that gets a hit on this peer stalls the single prefetch loop thread again.
+_HANDSHAKE_BACKOFF_INITIAL_S = 1.0
+_HANDSHAKE_BACKOFF_MAX_S = 30.0
+_HANDSHAKE_BACKOFF_MAX_EXPONENT = math.ceil(
+    math.log2(_HANDSHAKE_BACKOFF_MAX_S / _HANDSHAKE_BACKOFF_INITIAL_S)
+)
+
+
+def _handshake_backoff_s(failures: int) -> float:
+    """Return the delay before the handshake that follows ``failures`` misses.
+
+    The exponent is capped first: ``2 ** n`` overflows a float after 1,024
+    consecutive failures, which would skip the retry deadline entirely.
+
+    Args:
+        failures: Consecutive failed handshakes so far, at least 1.
+
+    Returns:
+        The delay in seconds, at most ``_HANDSHAKE_BACKOFF_MAX_S``.
+    """
+    exponent = min(failures - 1, _HANDSHAKE_BACKOFF_MAX_EXPONENT)
+    return min(_HANDSHAKE_BACKOFF_INITIAL_S * 2**exponent, _HANDSHAKE_BACKOFF_MAX_S)
+
+
+class HandshakeBackedOffError(RuntimeError):
+    """The next handshake attempt is still deferred after earlier failures."""
 
 
 @dataclass
@@ -1070,27 +1105,36 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # store loop thread and the request client's receive thread.
         self._store_tasks: dict[L2TaskId, _StoreTask] = {}
         self._store_lock = threading.Lock()
+        # Held across the handshake, which blocks for the connect timeout.
+        self._tc_lock = threading.Lock()
+        self._tc_context: TransferChannelContext | None = None
+        self._tc_client: TransferChannelClient | None = None
+        # Consecutive handshake failures and the monotonic time before which
+        # the next handshake is skipped. Guarded by _tc_state_lock, which is
+        # never held across a handshake so report_status does not wait on it.
+        self._tc_state_lock = threading.Lock()
+        self._tc_handshake_failures = 0
+        self._tc_retry_at = 0.0
         super().__init__(config)
 
     def _register_peer_region(self) -> None:
-        """Get or create the transfer-channel client for the configured peer.
+        """Defer transfer-channel registration until the first data transfer.
 
-        The client performs the handshake that imports the peer's registered
-        region, or reuses one the peer's own connection already created.
+        The P2P controller initializes the process-wide transfer-channel
+        context after the storage manager constructs its L2 adapters.
         """
-        self._tc_context = get_transfer_channel_context()
-        self._tc_client = self._tc_context.get_transfer_channel_client(
-            self._config.peer_transfer_channel_server_url
-        )
 
     def _unregister_peer_region(self) -> None:
         """Drop the peer's transfer-channel client through the context.
 
         Called by ``close`` after controllers stop submissions and drain reads.
         """
-        self._tc_context.remove_transfer_channel_client(
-            self._config.peer_transfer_channel_server_url
-        )
+        with self._tc_lock:
+            context = self._tc_context
+            if context is not None:
+                context.remove_transfer_channel_client(
+                    self._config.peer_transfer_channel_server_url
+                )
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Release peer reservations and discard their cached transfer addresses.
@@ -1217,6 +1261,20 @@ class P2PL2Adapter(PeerL2AdapterBase):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
+        """Read each key from the peer into its object.
+
+        A key without a usable remote address, or a peer whose transfer channel
+        cannot be reached, yields a task whose result is a miss for every key.
+        The lookup may still hit while the handshake to the peer is backed off,
+        and only this adapter's keys miss.
+
+        Args:
+            keys: Keys to read, each with an address from a prior lookup.
+            objects: The local objects to read into, one per key.
+
+        Returns:
+            The load task id.
+        """
         task_id = self._next_task_id
         self._next_task_id += 1
 
@@ -1235,10 +1293,26 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 return task_id
             remote_addresses.append(addr)
 
-        local_addresses = self._tc_context.get_transfer_channel_address(
+        try:
+            context, client = self._ensure_transfer_channel()
+        except (HandshakeBackedOffError, TimeoutError, OSError):
+            # A miss for this peer alone: the prefetch loop treats a raised
+            # error as a failure of the whole request and discards the hits
+            # of every other peer.
+            logger.warning(
+                "P2P load task %d cannot reach the transfer channel of %s; "
+                "treating as a failure",
+                task_id,
+                self._config.peer_transfer_channel_server_url,
+            )
+            self._load_tasks[task_id] = _LoadTask(
+                keys=keys, read_task_id=-1, deadline=0.0, failed=True
+            )
+            return task_id
+        local_addresses = context.get_transfer_channel_address(
             [(obj.shm_offset, obj.shm_byte_length) for obj in objects]
         )
-        read_task_id = self._tc_client.submit_read(
+        read_task_id = client.submit_read(
             local_addresses,
             remote_addresses,  # type: ignore
         )
@@ -1264,7 +1338,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
 
-        result = self._tc_client.query_status(task.read_task_id)
+        _context, client = self._ensure_transfer_channel()
+        result = client.query_status(task.read_task_id)
         if not result.is_finished():
             return None
 
@@ -1292,11 +1367,22 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """Return the memory tags of this adapter: a peer's DRAM L1."""
         return MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
-    def report_status(self) -> dict:
+    def report_status(self) -> dict[str, Any]:
+        """Return peer endpoints and the in-flight task counts.
+
+        Unhealthy while lookups to the peer are skipped, and from the first
+        failed transfer-channel handshake until one succeeds. A peer that was
+        never contacted and is still answering lookups counts as healthy.
+        """
+        with self._tc_state_lock:
+            handshake_failures = self._tc_handshake_failures
         with self._store_lock:
             in_flight_stores = len(self._store_tasks)
+        status = super().report_status()
         return {
-            **super().report_status(),
+            **status,
+            "is_healthy": status["is_healthy"] and handshake_failures == 0,
+            "handshake_failures": handshake_failures,
             "type": "P2PL2Adapter",
             "peer_transfer_channel_server_url": (
                 self._config.peer_transfer_channel_server_url
@@ -1407,8 +1493,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
             reserve_future: The answered reservation request.
 
         Returns:
-            A failure when the request failed or the peer reserved nothing,
-            else None: the transfer is in flight.
+            A failure when the request failed, the peer reserved nothing, or
+            the transfer channel of the peer cannot be reached, else None:
+            the transfer is in flight.
         """
         try:
             addresses = reserve_future.result()
@@ -1434,8 +1521,24 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
 
-        task.write_task_id = self._tc_client.submit_write(
-            self._tc_context.get_transfer_channel_address(local_extents),
+        try:
+            context, client = self._ensure_transfer_channel()
+        except (HandshakeBackedOffError, TimeoutError, OSError):
+            # The peer already reserved buffers for these keys, so hand them
+            # back. Otherwise the store only fails at its deadline and the peer
+            # holds the reservation until its TTL.
+            logger.warning(
+                "P2P store to %s failed: cannot reach the transfer channel; "
+                "releasing the reservation",
+                self._config.peer_mq_server_url,
+            )
+            self._req_client.p2p_finish_write(
+                task.reserved_keys, [False] * len(task.reserved_keys)
+            )
+            return L2StoreResult(False, 0)
+
+        task.write_task_id = client.submit_write(
+            context.get_transfer_channel_address(local_extents),
             remote_addresses,
         )
         return None
@@ -1444,7 +1547,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
         self, task: _StoreTask, write_task_id: int, now: float
     ) -> L2StoreResult | None:
         """Once the transfer finished, tell the peer what to commit."""
-        result = self._tc_client.query_status(write_task_id)
+        _context, client = self._ensure_transfer_channel()
+        result = client.query_status(write_task_id)
         if not result.is_finished():
             expired = self._fail_store_if_expired(task, now, "transfer")
             if expired is not None:
@@ -1524,6 +1628,66 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 self._remote_addresses[key] = addr
                 self._locked_lookups[key] = self._locked_lookups.get(key, 0) + 1
         return bitmap
+
+    def _ensure_transfer_channel(
+        self,
+    ) -> tuple[TransferChannelContext, TransferChannelClient]:
+        """Resolve the transfer-channel context and peer client on first use.
+
+        Returns:
+            The process-wide transfer-channel context and this peer's client.
+
+        After a failed handshake the next attempts are skipped for a doubling
+        delay (up to ``_HANDSHAKE_BACKOFF_MAX_S``) instead of blocking on the
+        connect timeout again for every request.
+
+        Raises:
+            RuntimeError: If the adapter is already closed or the transfer
+                channel context has not been initialized yet.
+            HandshakeBackedOffError: If the handshake is backed off after a
+                failure.
+            TimeoutError, OSError: If the handshake fails.
+        """
+        context = self._tc_context
+        client = self._tc_client
+        if context is not None and client is not None:
+            return context, client
+        with self._tc_lock:
+            if self._closed:
+                raise RuntimeError(
+                    "P2P transfer channel client cannot be created after close"
+                )
+            context = self._tc_context
+            client = self._tc_client
+            if context is not None and client is not None:
+                return context, client
+            with self._tc_state_lock:
+                failures = self._tc_handshake_failures
+                retry_at = self._tc_retry_at
+            if retry_at > time.monotonic():
+                raise HandshakeBackedOffError(
+                    f"P2P transfer channel handshake to "
+                    f"{self._config.peer_transfer_channel_server_url} failed "
+                    f"{failures} time(s); retry is backed off"
+                )
+            context = get_transfer_channel_context()
+            try:
+                client = context.get_transfer_channel_client(
+                    self._config.peer_transfer_channel_server_url
+                )
+            except (RuntimeError, TimeoutError, OSError):
+                with self._tc_state_lock:
+                    self._tc_handshake_failures += 1
+                    self._tc_retry_at = time.monotonic() + _handshake_backoff_s(
+                        self._tc_handshake_failures
+                    )
+                raise
+            with self._tc_state_lock:
+                self._tc_handshake_failures = 0
+                self._tc_retry_at = 0.0
+            self._tc_context = context
+            self._tc_client = client
+            return context, client
 
 
 # Self-register config type and adapter factory
